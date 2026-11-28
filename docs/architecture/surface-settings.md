@@ -903,15 +903,12 @@ pinned/visibility contracts.
 
 ### Host numeric pages, Session log upload and the Host category
 
-`/settings → Agent → Parallel tool calls` is the first real single-value DETAIL
-TENANT: it is edited INSIDE the workspace's real Detail pane, so the parent
-Categories/Rows stay painted and readable while it holds the active device.
-`/settings → Tools → Shell execution` is the second real numeric DETAIL TENANT:
-the same hosted presentation edited as ONE GROUP of two fields inside the same
-real Detail pane. Both numeric rows share ONE page implementation and ONE
-per-open controller inside the existing Settings lease; the Agent route commits
-as `single` (one Confirm = stage + save) and the Shell route as `grouped`
-(local field stages + ONE explicit Save). The Root keeps the physical Action
+`/settings → Agent → Parallel tool calls` (single value) and
+`/settings → Tools → Shell execution` (two-field group) share ONE hosted
+Detail page implementation and ONE per-open controller in the existing Settings
+lease. Parent Categories/Rows remain readable when Detail is active. The Agent
+route commits on one Confirm (stage + save); Shell stages locally until one
+explicit Save. The Root keeps the physical Action
 Bar and the ONE Esc affordance, and a painted control delegates to the SAME
 page/controller path a key press uses. The Shell row keeps its internal
 `shell-execution` id, category, order, scope, freshness,
@@ -1693,13 +1690,11 @@ The page never infers a stored key from a route/profile.
   visible. An unavailable result offers `Retry task check`; only a current known
   result enables the destructive action. The check's Host authority and
   Direct/Remote semantics belong to [host-client.md](./host-client.md#provider-credentials-and-deepseek-account).
-- The Watch subscription is the only writer of the page's AccountView. A successful
-  SignIn/Cancel/SignOut call ends local `busy`; until the next complete Watch
+- A successful SignIn/Cancel/SignOut call ends local `busy`; until the next complete Watch
   snapshot arrives, the prior view and its details are last-known and cannot
   authorize another mutation. A failed or unconfirmed mutation shows an explicit
   result notice, is never replayed automatically, and closes any SignOut
-  confirmation. Explicit Refresh releases the old subscription and reopens the
-  official Watch. Older task checks cannot authorize a newer Account view,
+  confirmation. Older task checks cannot authorize a newer Account view,
   confirmation, page or connection.
 - The official `signOut` removes the local grant and leaves remote revocation in
   the background. A failed revocation never restores a local grant, and
@@ -1708,11 +1703,9 @@ The page never infers a stored key from a route/profile.
 - Closing the page ends only the watch subscription; an in-flight browser
   attempt keeps running on the Host, and reopening reads the Host state again.
 
-Authority: `src/tui/commands/settings.ts`
-(`readSettingsWorkspaceSnapshot`, `commitSettingsWorkspaceField`, the Models/
-Account page sources), `src/app/command/credential-workflow.ts`,
-`src/app/command/account-workflow.ts`, `SettingsWorkspacePanel`,
-`ModelsWorkspacePage`, `AccountWorkspacePage`, `TuiApp.openSettingsWorkspace`.
+Implementation entry points: [Settings composition](../../src/tui/commands/settings.ts),
+[credential workflow](../../src/app/command/credential-workflow.ts) and
+[Account workflow](../../src/app/command/account-workflow.ts).
 
 Must-not: add a second store/subscription/write path, fabricate defaults, commit
 after close/replacement, paint a non-ready save as verified, show a secret or
