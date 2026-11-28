@@ -354,6 +354,7 @@ resolver, claims map or ranking implementation.
 
 Implementation entry point: the [shared installed autocomplete provider](../../src/tui/interaction/autocomplete/installed-provider.ts).
 
+
 ## Session `@` completion routing
 
 The Session `@` scope has ONE frozen Host-side router, used by BOTH backends:
@@ -579,6 +580,8 @@ Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
 
 Implementation entry points: the [application shell workflow](../../src/app/submission/user-shell.ts)
 and the [Host execution port](../../src/runtime/host-user-shell-port.ts).
+
+Must-not: put the prefix in the buffer/cursor math, route a shell line through
 slash commands, downgrade sandbox to bypass, call `ctx.sandbox.confine` more than
 once, spawn an argv other than the one it returned, skip the official
 `ctx.subprocess.spawn` seam, replace the one-shot bounded collect with an
