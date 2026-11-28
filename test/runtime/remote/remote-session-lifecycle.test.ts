@@ -328,6 +328,8 @@ test('workspace New refuses malformed raw list rows instead of treating them as 
     { sessionId: 'bad-blank', cwd: '/ws/a', blank: 'yes' },
     { sessionId: 'bad-origin', cwd: '/ws/a', blank: true, origin: 'invalid' },
     { sessionId: 'bad-cwd', cwd: 42, blank: true },
+    { sessionId: 'bad-projections', cwd: '/ws/a', blank: true, projections: [] },
+    { sessionId: 'bad-projection-values', cwd: '/ws/a', blank: true, projections: { values: [] } },
   ]
   for (const row of malformedRows) {
     const h = harness()

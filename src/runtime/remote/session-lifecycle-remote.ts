@@ -549,16 +549,21 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
         result.ok ? 'session/list-result-invalid' : errorCode(result.error) ?? 'session/list-unavailable',
       )
     }
-    if (requireCandidateRows && result.value.items.some(row =>
-      typeof row !== 'object' || row === null
-      || typeof row.sessionId !== 'string' || row.sessionId === ''
-      || (row.blank !== undefined && typeof row.blank !== 'boolean')
-      || (row.origin !== undefined && row.origin !== 'subagent')
-      || (row.cwd !== undefined && (typeof row.cwd !== 'string' || row.cwd === ''))
-      || (row.projections !== undefined
-        && (typeof row.projections !== 'object' || row.projections === null
-          || (row.projections.values !== undefined
-            && (typeof row.projections.values !== 'object' || row.projections.values === null)))))) {
+    if (requireCandidateRows && result.value.items.some(row => {
+      if (typeof row !== 'object' || row === null
+        || typeof row.sessionId !== 'string' || row.sessionId === ''
+        || (row.blank !== undefined && typeof row.blank !== 'boolean')
+        || (row.origin !== undefined && row.origin !== 'subagent')
+        || (row.cwd !== undefined && (typeof row.cwd !== 'string' || row.cwd === ''))) return true
+      if (row.projections !== undefined) {
+        if (typeof row.projections !== 'object' || row.projections === null
+          || Array.isArray(row.projections)) return true
+        if (row.projections.values !== undefined
+          && (typeof row.projections.values !== 'object' || row.projections.values === null
+            || Array.isArray(row.projections.values))) return true
+      }
+      return false
+    })) {
       throw new WorkspaceSelectionError(
         'unavailable',
         'the Host Session list contains an unusable row',
