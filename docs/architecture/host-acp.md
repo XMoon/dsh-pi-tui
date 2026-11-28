@@ -615,8 +615,8 @@ profile's independent `autoStart` preference enables it (see below).
       socket close/error ends that drain wait immediately and keeps its real
       errno as the diagnostic. Every one of these affects ONLY that connection
       and never the Host, an Agent, a Session or a sibling connection.
-  - **Session-only model configuration (ACP v1 subset).** An attached View
-    exposes exactly two standard select options: `model` (`category:'model'`,
+  - **Session-only model configuration (ACP v1 subset).** The model portion
+    of an attached View's config list comprises: `model` (`category:'model'`,
     value `JSON.stringify([providerId, modelId])`) and, only when the exact
     attached model declares non-empty official reasoning metadata,
     `thought_level` (`category:'thought_level'`, value
@@ -806,7 +806,7 @@ profile's independent `autoStart` preference enables it (see below).
     bound (see “Official session facts on the stable v1 wire” below); without
     that seam it is not advertised and fails closed with
     `LOCAL_ACP_LIST_UNAVAILABLE`.
-  - **Scoped cancellation (PO-3B).** `session/cancel` addresses ONLY this
+  - **Scoped cancellation.** `session/cancel` addresses ONLY this
     connection's own unsettled prompt flight, decided from authoritative Host
     facts — never an Agent-global cancel, a status/timing guess or an
     AbortSignal:
@@ -866,7 +866,7 @@ profile's independent `autoStart` preference enables it (see below).
     classified admission with no inserted message on the exact Host identity
     can fail closed and release; loss of the transport alone cannot prove that
     condition.
-  - **Approval ownership (PO-3B).** The official Agent-scoped
+  - **Approval ownership.** The official Agent-scoped
     `approval/request` waterfall has exactly ONE classification seat ahead of
     the TUI forwarding listener. The classifier matches the exact Agent and
     official open turn against the live flight or its transient retired-turn
@@ -976,11 +976,9 @@ profile's independent `autoStart` preference enables it (see below).
 - **Bounded per Host and per connection.** The Host start-time
   `DSH_PI_TUI_ACP_MAX_CONNECTIONS` integer (default 4, valid 1..16, an invalid
   value is a startup failure) caps live connections; an over-limit connection
-  gets one bounded error and is closed. Each connection bounds its single
-  NDJSON frame, its unconsumed input, its outstanding requests and its buffered
-  output in bytes (not JS character length); a breach closes only that
-  connection and never the Host or a sibling connection. A capacity or
-  backpressure fault never affects the official Host/TUI.
+  gets one bounded error and is closed. The per-connection byte and request bounds above isolate capacity and
+  backpressure failures to the affected connection, never the Host/TUI or a
+  sibling connection.
 - **Safe stale reclaim (POSIX).** After the abstract Host seat is held, an
   existing socket inode is reclaimed only when a short connect probe proves it refused
   (`ECONNREFUSED`) and its `(dev,ino,uid)` is unchanged; a live listener is
