@@ -185,6 +185,7 @@ let isPublicObservationPlatformSupported
 /** The ONE test-only public observation seam, initialized from this Scene. */
 let publicObservation
 let inspectInstalledProfileScope
+let materializeBuild
 let createSplitTerminal
 let readOfficialClientRecords
 let waitForTerminalExit
@@ -348,6 +349,7 @@ const modulesReady = Promise.all([
   createPublicObservation = publicObservation.createPublicObservation
   isPublicObservationPlatformSupported = publicObservation.isPublicObservationPlatformSupported
   inspectInstalledProfileScope = localScope.inspectInstalledProfileScope
+  materializeBuild = localScope.materializeBuild
   createSplitTerminal = processClient.createSplitTerminal
   readOfficialClientRecords = processClient.readOfficialClientRecords
   waitForTerminalExit = processClient.waitForTerminalExit
@@ -4068,12 +4070,12 @@ async function handleBootstrapProcess(message) {
       processCandidate.targetDshVersion,
       'process profile',
     )
-    scope = inspectInstalledProfileScope({
+    scope = materializeBuild(inspectInstalledProfileScope({
       dshHome: installation.dshHome,
       profileDir: installation.profileDir,
       packageRoot: installFacts.packageRoot,
       dshVersion: processCandidate.targetDshVersion,
-    })
+    }), installFacts.packageRoot)
     if (scope.buildId !== installFacts.buildId) {
       throw new Error('the read-only installed scope does not name the installed package build')
     }
