@@ -308,6 +308,49 @@ test('workspace New omits sessionId when no eligible blank exists', async () => 
   assert.deepEqual(h.calls.creates, [{ workspaceId: 'ws-a' }])
 })
 
+test('workspace New refuses a baseline without the archive set and dispatches nothing', async () => {
+  const h = harness()
+  h.setWorkspaceRows([{ workspaceId: 'ws-a', path: '/ws/a', title: 'A', sessionIds: ['session-b'] }])
+  h.setFollowFrames([{ type: 'baseline', value: { items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'A', sessionIds: ['session-b'] }] } }])
+  h.setSessionListRows([{ sessionId: 'session-b', cwd: '/ws/a', blank: true }])
+  const capture = h.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  await assert.rejects(h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }, undefined, capture), WorkspaceSelectionError)
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
+  assert.equal(result.outcome.kind, 'rejected')
+  assert.deepEqual(h.calls.creates, [])
+})
+
+test('workspace New refuses malformed raw list rows instead of treating them as an empty candidate set', async () => {
+  const malformedRows: readonly unknown[] = [
+    { cwd: '/ws/a', blank: true },
+    { sessionId: '', cwd: '/ws/a', blank: true },
+    { sessionId: 'bad-blank', cwd: '/ws/a', blank: 'yes' },
+    { sessionId: 'bad-origin', cwd: '/ws/a', blank: true, origin: 'invalid' },
+    { sessionId: 'bad-cwd', cwd: 42, blank: true },
+  ]
+  for (const row of malformedRows) {
+    const h = harness()
+    h.setWorkspaceRows([{ workspaceId: 'ws-a', path: '/ws/a', title: 'A', sessionIds: ['session-b'] }])
+    h.setSessionListRows([row as RemoteSessionListRowLike])
+    const capture = h.lifecycle.captureWorkspaceNewConversation()
+    assert.ok(capture !== undefined)
+    await assert.rejects(h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }, undefined, capture), WorkspaceSelectionError)
+    const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
+    assert.equal(result.outcome.kind, 'rejected')
+    assert.deepEqual(h.calls.creates, [])
+  }
+})
+
+test('ordinary workspace resolve keeps the minimal baseline requirement without an archive set', async () => {
+  const h = harness()
+  h.setWorkspaceRows([{ workspaceId: 'ws-a', path: '/ws/a', title: 'A', sessionIds: [] }])
+  h.setFollowFrames([{ type: 'baseline', value: { items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'A', sessionIds: [] }] } }])
+  const resolved = await h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' })
+  assert.deepEqual(resolved, { workspaceId: 'ws-a', path: '/ws/a' })
+  assert.equal(h.calls.sessionLists, 0)
+})
+
 test('workspace New dispatches one Host create for an exact current binding', async () => {
   const h = harness()
   const first = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-b' })

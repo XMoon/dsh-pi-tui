@@ -282,7 +282,7 @@ function classifyForkFailure(error: unknown): ForkResult['outcome'] {
 
 interface RemoteWorkspaceBaseline {
   readonly items: readonly RemoteWorkspaceViewLike[]
-  readonly archivedSessionIds: readonly string[]
+  readonly archivedSessionIds?: readonly string[]
 }
 
 interface WorkspaceNewConversationProof {
@@ -343,17 +343,17 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       throw new WorkspaceSelectionError('superseded', 'the workspace selection was superseded before it settled')
     }
     if (capture !== undefined) {
-      let baseline: RemoteWorkspaceBaseline
+      let baseline: RemoteWorkspaceBaseline & { readonly archivedSessionIds: readonly string[] }
       let workspace: RemoteWorkspaceViewLike | undefined
       let rows: readonly RemoteSessionListRowLike[]
       if (intent.kind === 'host-path') {
         const adopted = await this.adoptHostPath(captured, intent.path, signal)
-        baseline = await this.readWorkspaceBaseline(captured, signal, adopted.workspaceId)
+        baseline = await this.readWorkspaceBaseline(captured, signal, adopted.workspaceId, true)
         workspace = baseline.items.find(item => item.workspaceId === adopted.workspaceId && item.path === adopted.path)
-        rows = await this.readSessionList(captured, signal)
+        rows = await this.readSessionList(captured, signal, true)
       } else {
-        baseline = await this.readWorkspaceBaseline(captured, signal)
-        rows = await this.readSessionList(captured, signal)
+        baseline = await this.readWorkspaceBaseline(captured, signal, undefined, true)
+        rows = await this.readSessionList(captured, signal, true)
         if (intent.kind === 'workspace-id') {
           workspace = baseline.items.find(item => item.workspaceId === intent.workspaceId)
           if (workspace === undefined) {
@@ -369,7 +369,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
             const adopted = await this.adoptHostPath(captured, headerPath, signal)
             workspace = baseline.items.find(item => item.workspaceId === adopted.workspaceId && item.path === adopted.path)
             if (workspace === undefined) {
-              baseline = await this.readWorkspaceBaseline(captured, signal, adopted.workspaceId)
+              baseline = await this.readWorkspaceBaseline(captured, signal, adopted.workspaceId, true)
               workspace = baseline.items.find(item => item.workspaceId === adopted.workspaceId && item.path === adopted.path)
             }
           }
@@ -464,6 +464,19 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     captured: NonNullable<ReturnType<RemoteConnectionGenerationSource['getSnapshot']>>,
     signal: AbortSignal | undefined,
     expectedWorkspaceId?: string,
+    requireArchivedSessionIds?: false,
+  ): Promise<RemoteWorkspaceBaseline>
+  private async readWorkspaceBaseline(
+    captured: NonNullable<ReturnType<RemoteConnectionGenerationSource['getSnapshot']>>,
+    signal: AbortSignal | undefined,
+    expectedWorkspaceId: string | undefined,
+    requireArchivedSessionIds: true,
+  ): Promise<RemoteWorkspaceBaseline & { readonly archivedSessionIds: readonly string[] }>
+  private async readWorkspaceBaseline(
+    captured: NonNullable<ReturnType<RemoteConnectionGenerationSource['getSnapshot']>>,
+    signal: AbortSignal | undefined,
+    expectedWorkspaceId?: string,
+    requireArchivedSessionIds = false,
   ): Promise<RemoteWorkspaceBaseline> {
     const stream = this.workspace.follow(signal)
     try {
@@ -473,14 +486,27 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
         }
         const items = frame.value?.items
         const archivedSessionIds = frame.value?.archivedSessionIds
-        if (!Array.isArray(items) || !Array.isArray(archivedSessionIds)) {
+        if (!Array.isArray(items) || items.some(item =>
+          typeof item !== 'object' || item === null
+          || typeof item.workspaceId !== 'string' || item.workspaceId === ''
+          || typeof item.path !== 'string' || item.path === ''
+          || !Array.isArray(item.sessionIds)
+          || item.sessionIds.some((sessionId: unknown) => typeof sessionId !== 'string' || sessionId === ''))) {
           throw new WorkspaceSelectionError('unavailable', 'the Host Workspace baseline is incomplete', 'workspace/follow-invalid')
+        }
+        let archived: readonly string[] | undefined
+        if (requireArchivedSessionIds) {
+          if (!Array.isArray(archivedSessionIds)
+            || archivedSessionIds.some(sessionId => typeof sessionId !== 'string' || sessionId === '')) {
+            throw new WorkspaceSelectionError('unavailable', 'the Host Workspace baseline is incomplete', 'workspace/follow-invalid')
+          }
+          archived = archivedSessionIds
         }
         this.requireCurrent(captured, signal)
         if (expectedWorkspaceId !== undefined && !items.some(item => item.workspaceId === expectedWorkspaceId)) {
           throw new WorkspaceSelectionError('unavailable', 'the resolved Host Workspace is absent from its baseline', 'workspace/follow-invalid')
         }
-        return { items, archivedSessionIds }
+        return archived === undefined ? { items } : { items, archivedSessionIds: archived }
       }
       throw new WorkspaceSelectionError('unavailable', 'the Host Workspace stream ended before its baseline', 'workspace/follow-unavailable')
     } catch (error) {
@@ -502,6 +528,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
   private async readSessionList(
     captured: NonNullable<ReturnType<RemoteConnectionGenerationSource['getSnapshot']>>,
     signal: AbortSignal | undefined,
+    requireCandidateRows = false,
   ): Promise<readonly RemoteSessionListRowLike[]> {
     let result: RemoteReadResult<{ readonly items: readonly RemoteSessionListRowLike[] }>
     try {
@@ -520,6 +547,22 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
         'unavailable',
         'the Host Session list is unavailable',
         result.ok ? 'session/list-result-invalid' : errorCode(result.error) ?? 'session/list-unavailable',
+      )
+    }
+    if (requireCandidateRows && result.value.items.some(row =>
+      typeof row !== 'object' || row === null
+      || typeof row.sessionId !== 'string' || row.sessionId === ''
+      || (row.blank !== undefined && typeof row.blank !== 'boolean')
+      || (row.origin !== undefined && row.origin !== 'subagent')
+      || (row.cwd !== undefined && (typeof row.cwd !== 'string' || row.cwd === ''))
+      || (row.projections !== undefined
+        && (typeof row.projections !== 'object' || row.projections === null
+          || (row.projections.values !== undefined
+            && (typeof row.projections.values !== 'object' || row.projections.values === null)))))) {
+      throw new WorkspaceSelectionError(
+        'unavailable',
+        'the Host Session list contains an unusable row',
+        'session/list-result-invalid',
       )
     }
     return result.value.items
