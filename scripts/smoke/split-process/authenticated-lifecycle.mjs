@@ -61,6 +61,7 @@ import {
   waitGone,
 } from '../../lib/split-smoke-processes.mjs'
 import { SplitSmokeAssertionError, SplitSmokeWaitError } from '../../lib/split-smoke-diagnostics.mjs'
+import { withInvalidSignature } from '../../lib/split-smoke-cookie.mjs'
 
 function assert(condition, message) {
   if (!condition) throw new SplitSmokeAssertionError(message)
@@ -475,7 +476,9 @@ export async function runAuthenticatedLifecycle(context) {
     assert((noToken.headers['set-cookie'] ?? []).length === 0, 'T03 no-token /connect minted a Cookie')
     const wrongToken = await rawGet(origin, '/connect?token=deadbeef&interactions=answer')
     assert(wrongToken.status === 401, `T04 wrong-token /connect returned ${String(wrongToken.status)}`)
-    const fakeCookie = await fetchStatus(`${origin}/api/pi-tui.local-host`, { headers: { cookie: 'dsh_session=deadbeef' } })
+    const validCookie = await connectCookie(origin, launch)
+    const forgedCookie = withInvalidSignature(validCookie)
+    const fakeCookie = await fetchStatus(`${origin}/api/pi-tui.local-host`, { headers: { cookie: forgedCookie } })
     assert(fakeCookie.status === 401, `T04 fake Cookie returned ${String(fakeCookie.status)}`)
     const wrongHost = await rawGet(origin, '/api/pi-tui.local-host', { host: 'evil.example' })
     assert(wrongHost.status === 403, `T04 wrong Host authority returned ${String(wrongHost.status)}`)
@@ -484,7 +487,6 @@ export async function runAuthenticatedLifecycle(context) {
     const unauthenticatedIdentity = await fetchStatus(`${origin}/api/pi-tui.local-host`)
     assert([401, 403].includes(unauthenticatedIdentity.status), `T06 unauthenticated identity returned ${String(unauthenticatedIdentity.status)}`)
     assert(!unauthenticatedIdentity.body.includes(hostReady.localHost.instanceId), 'T06 unauthenticated identity leaked the instance id')
-    const validCookie = await connectCookie(origin, launch)
     const identityResponse = await fetchStatus(`${origin}/api/pi-tui.local-host`, { headers: { cookie: validCookie } })
     assert(identityResponse.status === 200, `T02 authenticated identity returned ${String(identityResponse.status)}`)
     assert(/application\/json\b/iu.test(String(identityResponse.headers.get('content-type'))), 'T02 identity response is not JSON')
@@ -525,7 +527,7 @@ export async function runAuthenticatedLifecycle(context) {
       'DS-05 anonymous workspace-object leaked an object fact')
     const forgedObject = await fetchStatus(workspaceObjectRoute, {
       ...workspaceObjectInit,
-      headers: { ...workspaceObjectInit.headers, cookie: 'dsh_session=deadbeef' },
+      headers: { ...workspaceObjectInit.headers, cookie: forgedCookie },
     })
     assert([401, 403].includes(forgedObject.status),
       `DS-05 forged-Cookie workspace-object returned ${String(forgedObject.status)}`)
@@ -566,7 +568,7 @@ export async function runAuthenticatedLifecycle(context) {
     const unauthenticatedWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({}))
     assert([401, 403].includes(unauthenticatedWorkspace.status),
       `T06 unauthenticated workspace/create returned ${String(unauthenticatedWorkspace.status)}`)
-    const fakeCookieWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({ cookie: 'dsh_session=deadbeef' }))
+    const fakeCookieWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({ cookie: forgedCookie }))
     assert(fakeCookieWorkspace.status === 401, `T06 fake-Cookie workspace/create returned ${String(fakeCookieWorkspace.status)}`)
     const wrongOriginWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({ origin: 'http://evil.example' }))
     assert(wrongOriginWorkspace.status === 403, `T06 wrong-Origin workspace/create returned ${String(wrongOriginWorkspace.status)}`)

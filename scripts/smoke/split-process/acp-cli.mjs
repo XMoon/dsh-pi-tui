@@ -33,6 +33,7 @@ import * as acp from '@agentclientprotocol/sdk'
 
 import { seedProfileBuildPolicy } from '../../lib/dsh-profile-build-policy.mjs'
 import { protocolOnly } from '../../lib/split-smoke-acp-wire.mjs'
+import { withInvalidSignature } from '../../lib/split-smoke-cookie.mjs'
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
 import { readKernelProcess, sameKernelProcess } from '../../../src/runtime/native-process/identity.ts'
 import { requestFresh } from './web-cli-m6.mjs'
@@ -316,9 +317,9 @@ async function ownerCookieOf(dshHome, instanceId) {
 /** Assert one response body carries no private path, exception text or token. */
 async function assertSanitized(response, label) {
   const text = await response.text()
-  assert(!/\/private\/|\/run\/|\/home\/|\/Users\/|socket/iu.test(text), `${label}: the reply leaked a private path/socket: ${text}`)
-  assert(!/token=|\bcookie\b/iu.test(text), `${label}: the reply leaked credential material: ${text}`)
-  assert(!/\bat\s+\w+\s*\(/u.test(text), `${label}: the reply leaked an exception stack: ${text}`)
+  assert(!/\/private\/|\/run\/|\/home\/|\/Users\/|socket/iu.test(text), `${label}: the reply leaked a private path/socket`)
+  assert(!/token=|\bcookie\b/iu.test(text), `${label}: the reply leaked credential material`)
+  assert(!/\bat\s+\w+\s*\(/u.test(text), `${label}: the reply leaked an exception stack`)
   return text
 }
 
@@ -405,6 +406,7 @@ export async function runAcpCli(context) {
     // and must leave the authoritative listener state disabled. A GET status
     // probe must not project any business state either.
     const ownerCookie = await ownerCookieOf(dshHome, instanceId)
+    const forgedCookie = withInvalidSignature(ownerCookie)
     const authenticatedStatusProbe = await requestFresh(`${record.origin}${STATUS_ROUTE}`, {
       headers: { cookie: ownerCookie },
     }, 'ACP CLI')
@@ -430,7 +432,7 @@ export async function runAcpCli(context) {
 
     const forgedEnable = await requestFresh(`${record.origin}${CONTROL_ROUTE}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', cookie: 'dsh_session=deadbeef' },
+      headers: { 'content-type': 'application/json', cookie: forgedCookie },
       body: legalEnableBody,
     }, 'ACP CLI')
     assert([401, 403].includes(forgedEnable.status),
@@ -442,7 +444,7 @@ export async function runAcpCli(context) {
 
     for (const [label, headers] of [
       ['anonymous', {}],
-      ['forged', { cookie: 'dsh_session=deadbeef' }],
+      ['forged', { cookie: forgedCookie }],
     ]) {
       const statusProbe = await requestFresh(`${record.origin}${STATUS_ROUTE}`, { headers }, 'ACP CLI')
       assert([401, 403].includes(statusProbe.status),
