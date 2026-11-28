@@ -113,15 +113,12 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   a timer or a roster diff is never a Folder-New settlement. The Welcome chooser
   paints no `New session` and no `Use directory` child row.
 - **Remote explicit New is reuse-or-create, not a second entry.** `/new` and the
-  Folder `New session` action share the existing command-owned transaction. On
-  Remote, one operation captures the Connection generation at the gesture, reads
-  one complete Workspace baseline and one raw official Session list, and asks the
-  official `sessions.create` to reuse the first eligible blank in raw Session-list
-  order (or to create without a candidate when none is eligible). The Host's returned
-  identity is the only committed target. Reusing the exact current binding keeps
-  the current owner, generation, draft, recall, attachments and ingress; a
-  different actual identity follows the ordinary replacement commit. Direct keeps
-  its mandatory pre-generated fresh identity. Browse/Close never creates.
+  Folder `New session` action share the existing command-owned transaction and
+  commit only the official create's returned identity. Direct keeps its mandatory
+  pre-generated fresh identity; Browse/Close never creates. The Host candidate
+  authority and owner dispositions are owned by
+  [Host/Client workspace New](host-client.md) and
+  [actual-id adoption](concurrency.md#actual-id-create-adoption-and-exact-binding-reuse).
 - **The cursor is ONE typed row identity.** `> ` marks the selection; `●` marks
   the current opened Session, and `· Current` marks the one official Workspace
   that uniquely contains it. Selection never changes Current, the Host working
@@ -310,9 +307,9 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
 - **Attention stays inside its Workspace.** Needs/Working are row priorities inside each official Workspace folder, never a cross-folder section or a reason to filter out sibling folders. Browse scope is not narrowed, so the header paints no outside-attention count.
 - **Search stays global.** The panel never re-filters the Host's bounded search
   page by the browse scope; only a real editor text change reaches the read
-  owner's one debounced Host search generation. Known quiet blank rows are
-  excluded from both metadata and content results even when Browse's confirmed
-  active exception makes them visible. The explicit typed-id/prefix direct-match
+  owner's one debounced Host search generation. All known blank rows are excluded
+  from both metadata and content results, including those made visible by Browse's
+  confirmed active exception. The explicit typed-id/prefix direct-match
   path still uses the complete official roster, so an authorized hidden blank can
   be opened deliberately without appearing in ordinary search. `Enter` in the
   editor only moves focus to the first real result; a second `Enter` from the results list is the

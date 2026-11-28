@@ -245,7 +245,6 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
   let disposed = false
   let failNextCatalog = false
   let notReadyNextInit = false
-  let notReadyNextCatalog = false
   const surface: SessionRuntimeSurface = {
     warnRetirement: () => {},
     warnRetirementSkipped: () => {},
@@ -276,10 +275,6 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
     refreshLiveCatalog: async (owner, readiness) => {
       const sessionId = services.owners.sessionId(owner)
       events.push(`catalog:${sessionId}`)
-      if (notReadyNextCatalog) {
-        notReadyNextCatalog = false
-        readiness?.notReady('controlled catalog failed')
-      }
       if (failNextCatalog) {
         failNextCatalog = false
         throw new Error('controlled catalog refresh failure')
@@ -403,7 +398,6 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
     setScopeAuthority: (authority: SessionScopeAuthority): void => { scopeAuthority = authority },
     failNextCatalogRefresh: (): void => { failNextCatalog = true },
     reportNextInitNotReady: (): void => { notReadyNextInit = true },
-    reportNextCatalogNotReady: (): void => { notReadyNextCatalog = true },
     diagnostics,
     queueRecalls,
     recallSettlements,
@@ -1264,6 +1258,23 @@ test('a post-publication completion-seam throw is contained: the transition comp
     'the queued recalls are committed exactly once (the publication is the commit point)')
   assert.ok(h.events.indexOf('recalls:true') < h.events.indexOf('recalls:false'),
     'no recall restore may precede the commit (the trailing empty-list settle(false) from the switch wrapper is a harmless no-op)')
+})
+
+test('a post-publication completion-seam throw degrades an actual-id transition', async () => {
+  const h = harness()
+  h.publishRetained('session-a')
+  h.failNextCompletionOwnerAfterPublication()
+  const next = h.retain('session-b')
+  const result = await h.runtime.transitionTo({
+    target: { header: { cwd: '/workspace' } },
+    create: async () => ({ session: { id: 'session-b' }, client: next }),
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.ok && result.degraded, true, 'the contained commit-seam failure must not report healthy readiness')
+  assert.equal(h.core.currentSessionId(), 'session-b', 'the published actual owner stands')
+  assert.equal(h.countRefs('session-b'), 1)
+  assert.equal(h.countRefs('session-a'), 0, 'OLD is still released by the post-commit retirement')
+  assert.ok(h.events.includes('release:session-a@current=session-b'))
 })
 
 test('a Direct fork post-publication completion-seam throw never rolls back or re-parks the committed child', async () => {

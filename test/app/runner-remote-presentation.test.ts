@@ -5456,7 +5456,7 @@ test('M6 compatible cross-build: a startup Session Browser refusal keeps priorit
   }
 })
 
-test('an uncommitted Remote hydrate becomes Session committed through the production bootstrap', async (t) => {
+test('an uncommitted Remote hydrate is diagnosed and keeps the committed Host owner', async (t) => {
   const life = testLifecycle(t)
   const presetId = 'rbs-1-not-ready-hydrate-preset'
   const host = await mountRemotePresentationHost(life, presetId)
@@ -5497,7 +5497,7 @@ test('an uncommitted Remote hydrate becomes Session committed through the produc
 })
 
 for (const kind of ['failed', 'superseded'] as const) {
-  test(`a ${kind} Remote catalog outcome becomes Session committed through the production bootstrap`, async (t) => {
+  test(`a ${kind} Remote catalog outcome is diagnosed and keeps the committed Host owner`, async (t) => {
     const life = testLifecycle(t)
     const presetId = `rbs-1-not-ready-${kind}-catalog-preset`
     const host = await mountRemotePresentationHost(life, presetId)

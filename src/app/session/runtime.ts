@@ -817,6 +817,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
               // and never a skipped OLD release. The recalls were already
               // settled committed by the commit section.
               transitionCommitted = true
+              postCommitFailed = true
               deps.diag.error('transition commit seam failed after publication (child committed)', {
                 to: committedSessionId,
                 error: safeErrorMessage(error),
@@ -1021,6 +1022,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       },
       recordFailure: (phase, error) => {
         deps.diag.error(`transition ${phase} failed`, { from, error: safeErrorMessage(error) })
+        if (transitionCommitted && phase === 'retire') postCommitFailed = true
         if (opening !== undefined) deps.surface.clearOpening(opening)
       },
       }, steps)

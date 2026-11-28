@@ -19,7 +19,7 @@ production default; TSP keeps the experimental opt-in described in
 - `SessionReader.search(canonicalQuery, signal)` is the sole content-search
   authority. Its bounded page order, snippets and `hasMore` fact are consumed as
   returned. Content hits are intersected with the listed main rows; an unlisted
-  ID never becomes a Browser row. Known blank rows are excluded from both local
+  ID never becomes a Browser row. All known blank rows are excluded from both local
   metadata matches and Host content results, even when Browse's confirmed active
   exception makes them visible there.
 - The Browser does not scan Client/Host files, read session logs, add a
