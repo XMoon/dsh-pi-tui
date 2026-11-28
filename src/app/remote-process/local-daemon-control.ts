@@ -269,6 +269,8 @@ export interface DaemonControlDeps {
 /** One internal snapshot shared by the read-only status and the pre-flight checks. */
 interface Snapshot {
   readonly scope: LocalScopeIdentity
+  /** A strict current-build observation already made by this command, if any. */
+  readonly currentBuildId: string | undefined
   /** The installed-unit fact: the ONLY admission for manager IO. */
   readonly unit: OwnedProfileUnit | undefined
   /** `not-checked` when no unit exists, so no manager query was issued. */
@@ -493,7 +495,12 @@ function applyDarwinLaunchdMigration(
  * even after a unit-identity refusal, so `status` can report a real ready Host
  * beside a foreign unit while still exiting nonzero.
  */
-async function readSnapshot(profile: DaemonControlProfile, deps: DaemonControlDeps, scope: LocalScopeIdentity): Promise<Snapshot> {
+async function readSnapshot(
+  profile: DaemonControlProfile,
+  deps: DaemonControlDeps,
+  scope: LocalScopeIdentity,
+  currentBuildId?: string,
+): Promise<Snapshot> {
   const platform = platformOf(deps)
   let unit: OwnedProfileUnit | undefined
   let unitState: DaemonUnitState = 'not-found'
@@ -766,6 +773,7 @@ async function readSnapshot(profile: DaemonControlProfile, deps: DaemonControlDe
   if ((unitQueryFailure !== undefined || launchdQueryFailure !== undefined) && compatibility === 'none') compatibility = 'unknown'
   return {
     scope,
+    currentBuildId,
     unit,
     launchdUnit,
     launchdService,
@@ -844,7 +852,7 @@ function projectedStatus(
       : snapshot.launchdUnit?.installBuild
   if (target === undefined) return { status, warning: '' }
   try {
-    const current = materializeBuild(snapshot.scope, profile.packageRoot).buildId
+    const current = snapshot.currentBuildId ?? materializeBuild(snapshot.scope, profile.packageRoot).buildId
     return { status: { ...status, compatibility: target === current ? 'compatible' : 'other-build' }, warning: '' }
   } catch {
     return { status: { ...status, compatibility: 'unknown' }, warning: BUILD_FINGERPRINT_WARNING }
@@ -1506,7 +1514,7 @@ async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps):
     // A cold start's completion needs BOTH facts: no blocking failure and
     // authenticated readiness. The warm-start exemption does not apply here.
     try {
-      const post = await readSnapshot(profile, deps, scope)
+      const post = await readSnapshot(profile, deps, scope, strictScope.buildId)
       if (post.failure !== undefined) throw post.failure
       if (post.status.host !== 'ready') throw refuseHostState(post.status)
       return statusResult(post, profile, {}, { commandSuccess: true })
@@ -1624,7 +1632,7 @@ async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps
         profile: profile.name,
         hostStartPolicy: 'public',
       })
-      const post = await readSnapshot(profile, deps, scope)
+      const post = await readSnapshot(profile, deps, scope, strictScope.buildId)
       if (post.failure !== undefined) throw post.failure
       if (post.status.host !== 'ready') throw refuseHostState(post.status)
       // When a verified unit exists it was the ONLY possible public start path,
@@ -1670,6 +1678,7 @@ async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps
     if (pre.unitInspectionFailure !== undefined) throw pre.unitInspectionFailure
     if (pre.unitQueryFailure !== undefined) throw pre.unitQueryFailure
     assertNotAborted(deps.signal)
+    let installedBuildId: string | undefined
     try {
       await installProfileHostUnit(
         {
@@ -1679,7 +1688,11 @@ async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps
           profile: profile.name,
           // Evaluated only when installProfileHostUnit decides a fresh file is
           // needed; an owned historical unit is reused without any dist walk.
-          strictScope: () => materializeBuild(inspected, profile.packageRoot),
+          strictScope: () => {
+            const scope = materializeBuild(inspected, profile.packageRoot)
+            installedBuildId = scope.buildId
+            return scope
+          },
         },
         managerDepsOf(deps),
       )
@@ -1691,7 +1704,7 @@ async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps
     // exactly the same instance afterward — install never migrates or restarts
     // it. A historical install build is a diagnostic, not an install refusal.
     try {
-      const post = await readSnapshot(profile, deps, inspected)
+      const post = await readSnapshot(profile, deps, inspected, installedBuildId)
       if (post.unitInspectionFailure !== undefined) throw post.unitInspectionFailure
       if (post.unitQueryFailure !== undefined) throw post.unitQueryFailure
       if (post.unit === undefined) {
@@ -1787,17 +1800,19 @@ async function runDarwinInstall(profile: DaemonControlProfile, deps: DaemonContr
     if (pre.launchdInspectionFailure !== undefined) throw pre.launchdInspectionFailure
     if (pre.launchdQueryFailure !== undefined) throw pre.launchdQueryFailure
     assertNotAborted(deps.signal)
+    let installedBuildId: string | undefined
     try {
       const facts = pre.launchdFacts ?? launchdFactsOf(inspected, profile)
-      await installLaunchdUnit(facts, launchdDepsOf(deps), () => strictLaunchdFactsOf(
-        materializeBuild(inspected, profile.packageRoot),
-        profile,
-      ))
+      await installLaunchdUnit(facts, launchdDepsOf(deps), () => {
+        const scope = materializeBuild(inspected, profile.packageRoot)
+        installedBuildId = scope.buildId
+        return strictLaunchdFactsOf(scope, profile)
+      })
     } catch (error) {
       throw toDaemonControlError(error)
     }
     try {
-      const post = await readSnapshot(profile, deps, inspected)
+      const post = await readSnapshot(profile, deps, inspected, installedBuildId)
       if (post.launchdInspectionFailure !== undefined) throw post.launchdInspectionFailure
       if (post.launchdQueryFailure !== undefined) throw post.launchdQueryFailure
       if (post.launchdUnit === undefined) {

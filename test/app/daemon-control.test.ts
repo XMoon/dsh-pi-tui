@@ -2475,26 +2475,6 @@ test('darwin mutating verbs take the admin seat and another profile keeps its ow
 
 // ── stop: explicit supervision only ─────────────────────────────────────────
 
-test('stop reaches the verified independent Host without requiring a current build fingerprint', { skip: process.platform !== 'linux' }, async t => {
-  const fx = fixture(t)
-  const record = recordOf(fx.scope)
-  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
-  let stopped = false
-  const signals: Array<{ readonly pid: number; readonly signal: NodeJS.Signals }> = []
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
-    readRecord: () => stopped ? undefined : record,
-    inspectProcess: () => stopped ? 'dead' : 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readStarttime: () => stopped ? undefined : record.hostStarttime,
-    kill: (pid, signal) => { signals.push({ pid, signal }); stopped = true },
-  }))
-  assertCode(result, 0)
-  assert.deepEqual(signals, [{ pid: record.hostPid, signal: 'SIGTERM' }])
-  assert.match(result.stdout, /^host=stopped$/mu)
-  assert.match(result.stdout, /^compatibility=none$/mu)
-  assert.doesNotMatch(result.stderr, /fingerprint unavailable/u, 'stop has no diagnostic comparison target after the Host is gone')
-})
-
 test('restart refuses a broken current build before signalling or replacing the live Host', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope)
@@ -2505,10 +2485,14 @@ test('restart refuses a broken current build before signalling or replacing the 
     readRecord: () => record,
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
+    readStarttime: () => record.hostStarttime,
     kill: () => { signals += 1 },
     ensureHost: async () => { ensured += 1; throw new Error('restart must refuse before starting') },
   }))
   assert.notEqual(result.code, 0)
+  assert.match(result.stderr, /installed payload contains an unresolvable symlink/u)
+  assert.doesNotMatch(result.stderr, /command line is unavailable|not the product Host entry/u)
   assert.equal(signals, 0, 'a failed strict preflight must not stop the original Host')
   assert.equal(ensured, 0, 'a failed strict preflight must not start a replacement')
 })
@@ -2548,9 +2532,10 @@ test('stop uses the unit of an activating supervisor that owns the Host', { skip
   assert.equal(signals, 0, 'a unit-supervised Host is never PID-signalled')
 })
 
-test('stop signals an authenticated independent Host even when a user manager exists', { skip: process.platform !== 'linux' }, async t => {
+test('stop signals an authenticated independent Host without requiring a current build fingerprint', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope)
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   let alive = true
   const signals: Array<[number, NodeJS.Signals]> = []
   const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
@@ -2566,6 +2551,8 @@ test('stop signals an authenticated independent Host even when a user manager ex
   assertCode(result, 0)
   assert.deepEqual(signals, [[record.hostPid, 'SIGTERM']])
   assert.match(result.stdout, /^host=stopped$/mu)
+  assert.match(result.stdout, /^compatibility=none$/mu)
+  assert.doesNotMatch(result.stderr, /fingerprint unavailable/u, 'stop has no diagnostic comparison target after the Host is gone')
 })
 
 test('stop refuses a live Host whose manager state cannot be confirmed', { skip: process.platform !== 'linux' }, async t => {
