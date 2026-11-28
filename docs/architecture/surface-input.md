@@ -243,21 +243,7 @@ Attachment completion and intake are Client-local:
   semantics. Its Image/base64 caches are short-lived: pruned to the
   currently displayed card on render and released on session switch/dispose.
 
-Authority: `src/commands.ts` (`PATH_ARGUMENT_COMMANDS`),
-`src/tui/file-completion/path-argument.ts`,
-`src/tui/interaction/autocomplete/provider.ts`,
-`src/tui/interaction/autocomplete/installed-provider.ts`,
-`src/domain/transcript/content-blocks.ts`,
-`src/tui/components/media/image-thumbnail.ts`,
-`src/tui/components/media/draft-image-preview.ts`,
-`src/client/media/image/placeholder.ts`,
-`src/client/media/image/draft-store.ts`,
-`src/client/media/image/types.ts`,
-`src/app/submission/composer-port.ts`,
-`src/app/surface/application-events.ts`,
-`src/tui/commands/artifacts.ts`,
-`src/app/command/tsp-capability.ts`,
-`src/app/submission/submit-flow.ts`.
+Implementation entry point: [Client attachment intake](../../src/tui/commands/artifacts.ts).
 
 ### Input completion seat
 
@@ -366,13 +352,7 @@ resolver, claims map or ranking implementation.
   the list closed the Composer's own arrows keep their existing meaning, including
   the input-history recall browse.
 
-Authority: `src/commands.ts`,
-`src/tui/interaction/autocomplete/installed-provider.ts`,
-`src/tui/tsp/input-completion.ts`, `src/tui/tsp/editor.ts`,
-`src/tui/tsp/session.ts`, `src/tui/commands/artifacts.ts`,
-`src/app/command/tsp-capability.ts`, `src/app/surface/runtime.ts`,
-`src/runtime/host-file-port.ts`.
-
+Implementation entry point: the [shared installed autocomplete provider](../../src/tui/interaction/autocomplete/installed-provider.ts).
 
 ## Session `@` completion routing
 
@@ -597,24 +577,8 @@ Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
   anchored once when the latest window first returns — never to the global
   tail and never as a fake Session turn.
 
-Authority: `src/tui/interaction/editor-input-mode.ts`
-(`shellPrefixForMode`, `serializeEditorInput`, `editorModeFromHistoryEntry`),
-`src/tui/interaction/tui-editor.ts`, `src/client/shell/compgen.ts`,
-`src/app/submission/user-shell.ts`, `src/app/config/schema.ts`,
-`src/app/host/pi-tui-host-runtime.ts`, `src/runtime/remote/config-remote.ts`,
-`src/runtime/host-user-shell-port.ts`,
-`src/runtime/host-user-shell-execution.ts`,
-`src/runtime/host-shell-capability.ts`,
-`src/runtime/native-process/installed-dsh.ts`,
-`src/runtime/host-shell-completion-port.ts`,
-`src/runtime/direct/host-user-shell-direct.ts`,
-`src/runtime/direct/host-shell-completion-direct.ts`,
-`src/runtime/remote/host-user-shell-remote.ts`,
-`src/runtime/remote/host-shell-completion-remote.ts`,
-`src/runtime/remote/pi-tui-host-user-shell-host-bridge.ts` and
-`src/app/host/features/host-user-shell.ts`.
-
-Must-not: put the prefix in the buffer/cursor math, route a shell line through
+Implementation entry points: the [application shell workflow](../../src/app/submission/user-shell.ts)
+and the [Host execution port](../../src/runtime/host-user-shell-port.ts).
 slash commands, downgrade sandbox to bypass, call `ctx.sandbox.confine` more than
 once, spawn an argv other than the one it returned, skip the official
 `ctx.subprocess.spawn` seam, replace the one-shot bounded collect with an
