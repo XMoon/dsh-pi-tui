@@ -315,8 +315,7 @@ export async function runClientHmrSignals(context) {
         assert(client.records.filter(record => record.m4b2s === 'qualification' && record.op === operation).length === 1,
           `T59 expected exactly one ${operation} record on HMR failure`)
       }
-      await client.waitFor(record => record.m4b2s === 'client-closed', 'T59 final Client owner inventory', 60_000)
-      const closed = client.records.find(record => record.m4b2s === 'client-closed')
+      const closed = await client.waitFor(record => record.m4b2s === 'client-closed', 'T59 final Client owner inventory', 60_000)
       assert(closed !== undefined, 'T59 HMR failure did not emit the final Client owner inventory')
       for (const owner of ['typert', 'connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
         assert(closed.owners?.[owner] === 0, `T59 HMR failure left ${owner} owner alive`)
