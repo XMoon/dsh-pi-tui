@@ -480,7 +480,7 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
 
     // ── H. DS-01: a pruned noncritical payload must not own a live Host ────
     const hostLogPath = join(dshHome, 'run', 'dsh-pi-tui', record.scopeId, 'host.log')
-    assert(lstatSync(hostLogPath).mode & 0o777 === 0o600, 'the Host log did not inherit its private file boundary')
+    assert((lstatSync(hostLogPath).mode & 0o777) === 0o600, 'the Host log did not inherit its private file boundary')
     const readyLine = readFileSync(hostLogPath, 'utf8').split('\n').find(line => line.trim() !== '')
     assert(typeof readyLine === 'string', 'the real Host log has no ready/source line')
     const healthyLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
@@ -528,6 +528,12 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
     assert((damagedLogs.stdout ?? '').includes(readyLine), 'damaged-payload logs lost the real Host log source')
     assertExactLine(runCli(installation, ['web', 'status']), 'web=disabled', 'web status with damaged payload')
     assertExactLine(runCli(installation, ['acp', 'status']), 'acp=disabled', 'acp status with damaged payload')
+    assertExactLine(runCli(installation, ['web', 'enable']), 'web=enabled', 'web enable with damaged payload')
+    assertExactLine(runCli(installation, ['web', 'status']), 'web=enabled', 'web status after damaged enable')
+    assertExactLine(runCli(installation, ['web', 'disable']), 'web=disabled', 'web disable after damaged enable')
+    assertExactLine(runCli(installation, ['acp', 'enable']), 'acp=enabled', 'acp enable with damaged payload')
+    assertExactLine(runCli(installation, ['acp', 'status']), 'acp=enabled', 'acp status after damaged enable')
+    assertExactLine(runCli(installation, ['acp', 'disable']), 'acp=disabled', 'acp disable after damaged enable')
 
     const warm = runCli(installation, ['daemon', 'start'])
     assertExit(warm, 0, 'warm daemon start with damaged payload')
