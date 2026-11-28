@@ -23,19 +23,16 @@ touches the keymap, never a business handler.
 
 ## The modules (`src/tui/keybindings/`)
 
-| Module | Role |
-|---|---|
-| `types.ts` | The contract types: `AppKeybindingId`, `KeybindingScope`, `AppKeybindingDefinition`, `KeybindingContext`, `EffectiveBindingRule`, `KeybindingResolution`, `KeymapSnapshot`, `KeybindingConflict`, `LeaderConfig`/`LeaderBinding` |
-| `definitions.ts` | The SINGLE action table (`APP_KEYBINDINGS`): default keys, description, category, scope, configurable flag. Every default key MUST match the existing behavior |
-| `context.ts` | `deriveKeybindingContext`: the resolver's context, built in ONE place per surface. `editorEmpty` is a LAZY getter — the live editor is only read when a rule predicate needs it (the input path must not add a draft read per keystroke) |
-| `effective-keymap.ts` | The rule compiler + resolver: builtin (100) / composition (100) / user (200) / plugin (10) priorities; conflict detection; `includeScopes` (the HOST keymap resolves the non-capturing scopes only) |
-| `conflicts.ts` | The conflict model: same key + overlapping scope + same priority. Capturing scopes (question/approval/overlay/search/viewer/tasks) are mutually exclusive surfaces — they never conflict with non-capturing scopes or each other |
-| `config.ts` | The user settings parser: string / array / `false` / `<leader>X`; unknown action, invalid key, the RUNTIME-BINDABLE gate (a capability table: modified F-keys / modified Escape / unsupported modified Clear can never be matched), plain-printable-to-host-action (text-producing), the SHARED terminal-ambiguous key inventory (TERMINAL_AMBIGUOUS_KEY_IDS: Ctrl+[ / Ctrl+J/M / Ctrl+I/H / Ctrl+_/- / Ctrl+Backspace) and the editor-owned submit pre-submit set; all fail-soft |
-| `manager.ts` | The stateful facade: user config, safe mode, plugin rules, leader machine, diagnostics, snapshot |
-| `action-dispatcher.ts` | The semantic action → host method router (`AppActionHost`). The dispatcher NEVER re-implements business state |
-| `leader.ts` | The leader state machine: pending prefix, timeout, ambiguous prefix, cancel, paste/typing isolation |
-| `hints.ts` | `formatKeyId` / `formatKeyList` — the ONE place that turns a KeyId into the human label the UI renders |
-| `component-keymap.ts` | The read-only focused-component keymap (QuestionFlow, TaskBrowserPanel) |
+The current action/default inventory and implementation live in
+[`src/tui/keybindings/`](../../src/tui/keybindings/). User rules take precedence
+over builtin and composition rules, which take precedence over plugin rules.
+Capturing scopes are mutually exclusive; the Host resolver handles only
+non-capturing scopes. Derive context once per surface and read live editor state
+only when a candidate predicate needs it. The dispatcher routes semantic actions
+without owning their business state. The leader keeps timeout/cancel and
+paste/typing isolation; labels derive from the effective keymap. Unsupported
+terminal chords, text-producing Host bindings and submit overrides on
+editor-owned pre-submit keys are rejected with fail-soft diagnostics.
 
 ## The input ladder (what must not be broken)
 
@@ -295,14 +292,11 @@ is the pointer equivalent of the same action.
     `configurable: false` + `availability: 'reserved'`: the parser
     rejects any user binding with a diagnostic — never a bindable no-op
     key (convergence §7).
-11. **The static gate** (`scripts/check-host-keybindings.mts`, wired into
-    `verify:release`) forbids NEW hard-coded chord labels in user-facing
-    strings across ALL quote styles (single/double/backtick, either
-    casing) and new `matchesKey(data, 'ctrl+…'/'alt+…'/'shift+…')`
-    chords in `src/tui-app.ts`, with a documented allowlist for the
-    sanctioned seams (read-only viewer guard, the Ctrl+C clear-draft
-    semantic discriminator, approval dialog keys, replacement-editor Enter
-    seams, the effective-submit Shift+Enter exclusion).
+11. **The static gate** ([`scripts/check-host-keybindings.mts`](../../scripts/check-host-keybindings.mts))
+    protects semantic Host routing and user-facing dynamic key labels. Its
+    executable rules own scan scope and existing exceptions. New exceptions
+    must be necessary and scoped to the owning file and exact line, not
+    extensions of legacy global string exemptions.
 12. **Transcript Find has separate View and Full actions with one winner.**
     `app.transcript.search.view` is the configurable global View action, default
     Ctrl+F. `app.transcript.search` keeps its historical Full semantic and is the
@@ -423,32 +417,18 @@ false              -> remove every trigger (builtin included)
 composition        -> additive affordance (never removed by a remap)
 ```
 
-A leader-only declaration is recorded as an EMPTY-ARRAY marker in the
-parsed user bindings, so the effective keymap sees a real user
-declaration and suppresses the builtin (including the editor-owned
-builtin for submit — `resolve(Enter)` is undefined and
-`matches(Enter, submit)` is false for a leader-only submit; the unified
-model has ONE effective truth). The marker is written ONLY after the
-leader prefix is confirmed valid: a missing or
-invalid leader (text-producing, runtime-unbindable, terminal-ambiguous)
-is diagnosed and ignored — fail-soft — and the action falls back to its
-builtin default; the marker must never outlive a leader that was
-rejected. The conflict fail-soft is the only exception: a DIRECT submit
-override that CONFLICTS away (all user rules deactivated) restores the
-builtin Enter — the documented convergence §4.5 rule, never a fabricated
-fallback for a working override. A dead leader (shadowed/ambiguous)
-leaves a leader-only action inert — the diagnostic explains why; no
-silent builtin restoration.
+A valid leader-only override replaces the builtin, including editor-owned
+Enter for submit. Missing or invalid leader configuration is diagnosed and
+ignored, retaining the builtin. A direct submit override that loses all its
+user rules to conflict restores builtin Enter. A leader-only declaration whose
+every completion is blocked by the effective editor submit key likewise
+restores its builtin. A leader disabled by a live prefix collision or ambiguous
+completion does not silently restore a builtin; report the diagnostic instead.
 
-**Conditional affordances are ADDITIVE, never replaced.** A composition
-rule (the empty-editor `↓` task-browser affordance → `app.tasks.open`)
-stays live alongside a user binding of the same action: binding
-`app.tasks.open: ctrl+x` ADDS another trigger — `↓` (with an empty
-editor + active tasks) still opens the browser. Only `false` disables
-the affordance along with every other key of the action. The README
-uses "override" loosely; the effective semantics are: *a user binding
-replaces the action's builtin default keys and adds its triggers;
-`false` removes them all*.
+**Conditional affordances are additive.** A user binding for
+`app.tasks.open` adds a trigger without removing the conditional Down route;
+both obey the [same Task Quick admission](#the-conditional-task-affordance-vs-the-actual-route).
+Explicit `false` removes every trigger, including the composition rule.
 
 ## Diagnostics
 
@@ -523,57 +503,13 @@ the user's live bindings:
   read-only viewer's fixed Esc/Ctrl+O policy, the search overlay's fixed
   keys). Every other mention is shorthand for the default binding and
   must not be relied on as the live binding.
-- **The static gate** also rejects hard-coded chord labels in
-  user-facing string literals. The scan enumerates EVERY production module
-  under `src/tui/**` recursively (`src/tui/keybindings/**` included), plus `src/index.ts`, `src/commands.ts` and `src/tui-app.ts`, and
-  exempts only individual POSITIONS with a documented rationale: fork
-  editor-level keys (Ctrl+Home/End), the keybinding authority's
-  machine-readable vocabulary (the canonical KeyId grammar tables, the
-  KeyId→label map, the pi-tui binding presets, the shared terminal-ambiguous
-  key inventory) and the diagnostics that NAME a fixed key. Each authority
-  exemption is scoped to its OWNING FILE and its EXACT trimmed line, so it
-  fails closed — editing that line, appending a label to it, or reusing the
-  fragment in another module drops the exemption and the gate re-flags it.
-  Its host-interaction chord scan follows the owner: the TuiApp facade
-  remainder plus `src/tui/interaction/approval-runtime.ts`, while focused
-  components keep their own fixed keys.
 
 ## Convergence invariants
 
-The keybinding implementation follows these convergence invariants:
-
-**Canonical physical identity.** `esc`/`escape`, `return`/`enter` and
-modifier order collapse to ONE key identity at every rule entry point
-(`src/tui/keybindings/key-identity.ts`) — aliases can never bypass conflict,
-leader collision or dedup.
-
-**Single effective rule model.** The keymap compiles `declared` rules,
-dedupes same-action canonical keys, deactivates same-priority conflicts,
-and shadows lower-priority overlapping rules. Only `effective` rules
-feed the resolver, the host reservation, the editor submit sync, the
-leader availability check and the read model — `runtime == /keybindings ==
-footer` by construction. No fabricated builtin
-fallback; a guard no-op stays host-owned; a genuinely declined host
-action (pasteMedia with no handler) falls through to the editor/plugin
-remainder exactly once.
-
-**Editor-owned submit as a first-class rule.** `app.input.submit` keeps
-the fork editor's execution semantics while participating in the unified
-model (canonical identity, dedupe, conflict, shadow, fail-soft, read
-model) via its owner/effective state.
-
-**Leader availability.** Escape completions are parser-rejected;
-zero-effective leaders create no machine; completions obey the action's
-context predicate (`canActivate`); direct/leader/remap are blocked in
-viewers alike.
-
-**Semantic interrupt ≠ physical Escape.** Only the physical Escape key
-owns the editor Escape seams; a remapped interrupt goes straight to the
-semantic core. The fixed viewer close stays independent.
-
-**Reserved actions.** Unimplemented session/model actions are
-`configurable: false` + `availability: 'reserved'` — never bindable
-no-ops.
+The key decisions above own canonical identity, effective rules,
+editor-owned submit, leader availability, semantic interrupt and reserved
+actions. The following additional boundaries apply across the runtime and
+the public registration path.
 
 **Remapped interrupt is semantic.** Only the physical Escape key runs
 the editor Escape seams; a remapped interrupt key goes straight to the
