@@ -1,0 +1,409 @@
+/**
+ * Split-process business anchor: sessionless model default persistence,
+ * two-Client Host receive-order serialization, post-dispatch ACK-loss
+ * reconciliation, and cold-Host first-request fallback.
+ *
+ * Evidence is the real packed `/model` surface, official Host Config save and
+ * `session.modelCatalog()` readback, the qualified post-dispatch ACK-loss
+ * transport hook, and the first actual durable `request/header` on a cold Host
+ * over the SAME isolated Profile.
+ */
+
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+import { expect, test } from 'vitest'
+import { parse as parseYaml } from 'yaml'
+
+import {
+  createSplitProcessScene,
+  type SplitProcessClient,
+  type SplitProcessHostHandle,
+  type SplitProcessScene,
+} from '../../../support/split-process-fixture.ts'
+
+const PROVIDER = 'c1-qualification'
+const BASE_MODEL = 'c1'
+const TARGET_MODEL = 'c1-pro'
+const FIRST_REQUEST_MARKER = 'model-default-first-request'
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
+function clientDirectories(scene: SplitProcessScene, label: string): { cwd: string; home: string } {
+  const cwd = join(scene.workDir, 'model-defaults-workspace')
+  const home = join(scene.workDir, `${label}-home`)
+  mkdirSync(cwd, { recursive: true, mode: 0o700 })
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  return { cwd, home }
+}
+
+function profileUserDefaultModel(profileDir: string): { provider?: string; model?: string } | undefined {
+  const patchPath = join(profileDir, 'cordis.patch.yml')
+  if (!existsSync(patchPath)) return undefined
+  const rows = parseYaml(readFileSync(patchPath, 'utf8'))
+  if (!Array.isArray(rows)) return undefined
+  const entry = rows.filter(row => row?.id === 'agent-default-model' && row.config !== undefined).at(-1)
+  return entry?.config as { provider?: string; model?: string } | undefined
+}
+
+async function waitForFrame(
+  client: SplitProcessClient,
+  predicate: (frame: string) => boolean,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<string> {
+  const started = Date.now()
+  for (;;) {
+    const frame = await client.text()
+    if (predicate(frame)) return frame
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: timed out waiting for frame; tail=${JSON.stringify(frame.slice(-2000))}`)
+    }
+    await sleep(50)
+  }
+}
+
+/** Locate the exact route row for `modelId` inside the provider group (never the search box). */
+function routeRow(frame: string, modelId: string): string | undefined {
+  const escaped = modelId.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const routePattern = new RegExp(`(?:^|[│\\s>])(?:${PROVIDER}/)?${escaped}(?![A-Za-z0-9_/-])`, 'u')
+  const lines = frame.split('\n')
+  const groupHeader = lines.findIndex(line => line.includes(`${PROVIDER} ·`))
+  const listLines = groupHeader >= 0 ? lines.slice(groupHeader + 1) : lines
+  return listLines.find(line => routePattern.test(line))
+}
+
+async function closeModelPanel(client: SplitProcessClient, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (!(await client.text()).includes('Models')) return
+    await client.press('Escape')
+    const closed = await waitForFrame(client, frame => !frame.includes('Models'), `${label} Esc`, 2_000)
+      .then(() => true)
+      .catch(() => false)
+    if (closed) return
+  }
+  if ((await client.text()).includes('Models')) {
+    throw new Error(`${label}: the /model panel survived the Esc ladder`)
+  }
+}
+
+async function openModelPanel(client: SplitProcessClient, label: string): Promise<string> {
+  await closeModelPanel(client, `${label} previous panel`)
+  await waitForFrame(client, frame => frame.includes('❯'), `${label} composer seat`, 60_000)
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await client.press('Ctrl+U')
+    await client.type('/model')
+    const echoed = await waitForFrame(client, frame => frame.includes('❯ /model'), `${label} composer echo`, 3_000)
+      .then(() => true)
+      .catch(() => false)
+    if (!echoed) continue
+    await client.press('Enter')
+    const opened = await waitForFrame(
+      client,
+      frame => frame.includes('Models') && !frame.includes('Loading models'),
+      `${label} hydrated model directory`,
+      30_000,
+    ).catch(() => undefined)
+    if (opened !== undefined) return opened
+  }
+  return await waitForFrame(
+    client,
+    frame => frame.includes('Models') && !frame.includes('Loading models'),
+    `${label} hydrated model directory`,
+  )
+}
+
+async function filterModel(client: SplitProcessClient, modelId: string, label: string): Promise<string> {
+  await client.type(modelId)
+  return await waitForFrame(
+    client,
+    frame => routeRow(frame, modelId) !== undefined,
+    `${label} filtered ${modelId}`,
+    60_000,
+  )
+}
+
+async function saveDefaultModel(client: SplitProcessClient, modelId: string, label: string): Promise<void> {
+  await openModelPanel(client, label)
+  await filterModel(client, modelId, label)
+  await client.press('Enter')
+  const afterClose = await waitForFrame(
+    client,
+    frame => !frame.includes('Models'),
+    `${label} picker closed after save`,
+  )
+  const flat = afterClose.replace(/\s+/gu, ' ')
+  const failure = flat.match(/model default save:[^\n]*/u)
+  if (failure !== null) {
+    throw new Error(`${label}: unexpected save failure notice: ${failure[0]}`)
+  }
+}
+
+async function assertHostDefaultRoute(client: SplitProcessClient, expectedModel: string, otherModel: string, label: string): Promise<void> {
+  await openModelPanel(client, `${label} open`)
+  await filterModel(client, expectedModel, `${label} filter ${expectedModel}`)
+  const expectedFrame = await waitForFrame(
+    client,
+    frame => {
+      const row = routeRow(frame, expectedModel)
+      return row !== undefined && row.includes('[default]')
+    },
+    `${label} exact [default] bound to ${expectedModel}`,
+    60_000,
+  )
+  const expectedRow = routeRow(expectedFrame, expectedModel)
+  expect(expectedRow).toBeDefined()
+  expect(expectedRow).toContain('[default]')
+  expect(expectedRow).not.toContain('[current]')
+  await closeModelPanel(client, `${label} close expected`)
+
+  await openModelPanel(client, `${label} verify other`)
+  const otherFrame = await filterModel(client, otherModel, `${label} filter ${otherModel}`)
+  const otherRow = routeRow(otherFrame, otherModel)
+  expect(otherRow).toBeDefined()
+  expect(otherRow).not.toContain('[default]')
+  await closeModelPanel(client, `${label} close other`)
+}
+
+async function exitClientNormally(client: SplitProcessClient, label: string): Promise<void> {
+  if (client.closed) return
+  await closeModelPanel(client, `${label} before exit`)
+  await waitForFrame(client, frame => frame.includes('❯'), `${label} composer seat before exit`, 60_000)
+  await client.press('Ctrl+U')
+  await client.submit('/exit')
+  expect(await client.close()).toEqual({ code: 0, signal: null })
+}
+
+async function assertSameHost(
+  scene: SplitProcessScene,
+  host: SplitProcessHostHandle,
+  before: Record<string, any> | undefined,
+  label: string,
+): Promise<void> {
+  const current = (await scene.hostStatus(host)).localHost
+  expect(current?.instanceId, `${label}: Host instanceId changed`).toBe(before?.instanceId)
+  expect(current?.hostPid, `${label}: Host PID changed`).toBe(before?.hostPid)
+  if (process.platform === 'darwin') {
+    expect(current?.hostKernelIdentity?.uniqueId, `${label}: Host kernel uniqueId changed`)
+      .toBe(before?.hostKernelIdentity?.uniqueId)
+  } else {
+    expect(current?.hostStarttime, `${label}: Host kernel starttime changed`).toBe(before?.hostStarttime)
+  }
+}
+
+test('persists sessionless model defaults in Host receive order and reconciles a lost save acknowledgement', async () => {
+  const scene = await createSplitProcessScene()
+  let testError: unknown
+  const uiClients: SplitProcessClient[] = []
+  try {
+    const idsBefore = new Set(await scene.sessionIds())
+    const logCountBefore = scene.hostSessionLogCount()
+
+    // ── 1. Host #1 (model-defaults) + baseline c1 route verification ────────
+    const host1 = await scene.startHost({ scenario: 'model-defaults' })
+    const host1Facts = (await scene.hostStatus(host1)).localHost
+    expect(host1.ready.localHost?.hostPid).toBeGreaterThan(0)
+
+    const clientA = await scene.startClient({
+      label: 'model-defaults-a',
+      ...clientDirectories(scene, 'model-defaults-a'),
+    })
+    uiClients.push(clientA)
+    expect(clientA.ready.transport).toBe('connected')
+    expect(clientA.ready.surfaceMounted).toBe(true)
+    expect(clientA.ready.sessionOpen).toBe(false)
+    expect(clientA.ready.hostPid).toBe(host1.ready.localHost?.hostPid)
+
+    // Verify both offline routes exist in the live Host directory; establish c1
+    // baseline through the real save owner only if the fresh profile did not
+    // already default to c1.
+    const initialDir = await openModelPanel(clientA, 'model-defaults baseline')
+    const hasBase = routeRow(initialDir, BASE_MODEL) !== undefined
+    const hasTarget = routeRow(initialDir, TARGET_MODEL) !== undefined
+    if (!hasBase || !hasTarget) {
+      throw new Error(`model-defaults STOP: expected both ${PROVIDER}/${BASE_MODEL} and ${PROVIDER}/${TARGET_MODEL} in directory`)
+    }
+    const baseInitiallyDefault = routeRow(initialDir, BASE_MODEL)?.includes('[default]') === true
+    const targetInitiallyDefault = routeRow(initialDir, TARGET_MODEL)?.includes('[default]') === true
+    await closeModelPanel(clientA, 'model-defaults baseline close')
+    if (!baseInitiallyDefault || targetInitiallyDefault) {
+      await saveDefaultModel(clientA, BASE_MODEL, 'model-defaults baseline setup')
+    }
+    await assertHostDefaultRoute(clientA, BASE_MODEL, TARGET_MODEL, 'model-defaults baseline readback')
+    expect(await scene.sessionIds()).toEqual([...idsBefore])
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+
+    // ── 2. Client A saves c1-pro; Host authority + USER row + zero Sessions ─
+    await saveDefaultModel(clientA, TARGET_MODEL, 'model-defaults A save c1-pro')
+    await assertHostDefaultRoute(clientA, TARGET_MODEL, BASE_MODEL, 'model-defaults A reread c1-pro')
+    expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
+      provider: PROVIDER,
+      model: TARGET_MODEL,
+    })
+    expect(await scene.sessionIds()).toEqual([...idsBefore])
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+    await assertSameHost(scene, host1, host1Facts, 'after A save')
+
+    // ── 3. Independent Client B reads c1-pro, writes c1; A agrees ───────────
+    const clientB = await scene.startClient({
+      label: 'model-defaults-b',
+      ...clientDirectories(scene, 'model-defaults-b'),
+    })
+    uiClients.push(clientB)
+    expect(clientB.ready.sessionOpen).toBe(false)
+    expect(clientB.ready.surfaceMounted).toBe(true)
+    expect(clientB.ready.businessPid).not.toBe(clientA.ready.businessPid)
+    expect(clientB.ready.hostPid).toBe(host1.ready.localHost?.hostPid)
+
+    await assertHostDefaultRoute(clientB, TARGET_MODEL, BASE_MODEL, 'model-defaults B initial read')
+    await saveDefaultModel(clientB, BASE_MODEL, 'model-defaults B save c1')
+    await assertHostDefaultRoute(clientB, BASE_MODEL, TARGET_MODEL, 'model-defaults B reread c1')
+    await assertHostDefaultRoute(clientA, BASE_MODEL, TARGET_MODEL, 'model-defaults A reread c1')
+    expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
+      provider: PROVIDER,
+      model: BASE_MODEL,
+    })
+    expect(await scene.sessionIds()).toEqual([...idsBefore])
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+    await assertSameHost(scene, host1, host1Facts, 'after B receive-order save')
+
+    // ── 4. Client D with post-dispatch ACK loss: indeterminate + reconcile ──
+    const clientD = await scene.startClient({
+      label: 'model-defaults-d',
+      ...clientDirectories(scene, 'model-defaults-d'),
+      settingsFault: 'model-default-ack-loss',
+    })
+    uiClients.push(clientD)
+    expect(clientD.ready.sessionOpen).toBe(false)
+    expect(clientD.ready.surfaceMounted).toBe(true)
+    expect(clientD.ready.businessPid).not.toBe(clientA.ready.businessPid)
+    expect(clientD.ready.businessPid).not.toBe(clientB.ready.businessPid)
+
+    await openModelPanel(clientD, 'model-defaults D ACK-loss')
+    await filterModel(clientD, TARGET_MODEL, 'model-defaults D filter c1-pro')
+    await clientD.press('Enter')
+    await waitForFrame(clientD, frame => !frame.includes('Models'), 'model-defaults D panel closed on indeterminate')
+    const ackFrame = await waitForFrame(
+      clientD,
+      frame => {
+        const flat = frame.replace(/\s+/gu, ' ')
+        return /model default save:/u.test(flat) && /may still land|indeterminate/iu.test(flat)
+      },
+      'model-defaults D indeterminate ACK-loss notice',
+      60_000,
+    )
+    expect(ackFrame.replace(/\s+/gu, ' ')).toMatch(/model default save:.*(?:may still land|indeterminate)/iu)
+
+    // Reconcile through fresh authoritative reads without any second save.
+    await assertHostDefaultRoute(clientD, TARGET_MODEL, BASE_MODEL, 'model-defaults D reconcile read')
+    await assertHostDefaultRoute(clientA, TARGET_MODEL, BASE_MODEL, 'model-defaults A cross-check after ACK loss')
+    expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
+      provider: PROVIDER,
+      model: TARGET_MODEL,
+    })
+    expect(await scene.sessionIds()).toEqual([...idsBefore])
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+    await assertSameHost(scene, host1, host1Facts, 'after D ACK-loss reconcile')
+
+    await exitClientNormally(clientD, 'model-defaults-d')
+    await exitClientNormally(clientB, 'model-defaults-b')
+    await exitClientNormally(clientA, 'model-defaults-a')
+    await scene.stopHost(host1)
+
+    // ── 5. Cold Host #2 + fresh Client C first actual request/header ────────
+    const host2 = await scene.startHost({ scenario: 'model-defaults' })
+    const host2Facts = (await scene.hostStatus(host2)).localHost
+    expect(host2Facts?.instanceId).not.toBe(host1Facts?.instanceId)
+    expect(host2Facts?.hostPid).not.toBe(host1Facts?.hostPid)
+    expect(host2Facts?.scopeId).toBe(scene.scope.scopeId)
+    expect(host2Facts?.buildId).toBe(scene.scope.buildId)
+    if (process.platform === 'darwin') {
+      expect(host2Facts?.hostKernelIdentity?.uniqueId).not.toBe(host1Facts?.hostKernelIdentity?.uniqueId)
+    } else {
+      expect(host2Facts?.hostStarttime).not.toBe(host1Facts?.hostStarttime)
+    }
+
+    const clientC = await scene.startClient({
+      label: 'model-defaults-c',
+      ...clientDirectories(scene, 'model-defaults-c'),
+    })
+    uiClients.push(clientC)
+    expect(clientC.ready.sessionOpen).toBe(false)
+    expect(clientC.ready.surfaceMounted).toBe(true)
+    expect(clientC.ready.hostPid).toBe(host2.ready.localHost?.hostPid)
+
+    await assertHostDefaultRoute(clientC, TARGET_MODEL, BASE_MODEL, 'model-defaults C cold readback')
+    expect(await scene.sessionIds()).toEqual([...idsBefore])
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+
+    // Submit one offline prompt from the empty composer without manually picking a model.
+    await waitForFrame(clientC, frame => frame.includes('❯'), 'model-defaults C composer ready', 60_000)
+    await clientC.press('Ctrl+U')
+    await clientC.submit(FIRST_REQUEST_MARKER)
+    const opened = await clientC.waitForSurfaceStatus(
+      record => record.sessionOpen === true && typeof record.openSessionId === 'string',
+      'model-defaults C first Session opened',
+    )
+    const sessionId = String(opened.openSessionId)
+    expect(idsBefore.has(sessionId)).toBe(false)
+    await scene.waitForHostSessionHeader(sessionId, 'model-defaults C Session header')
+    const addedSessions = (await scene.sessionIds()).filter(id => !idsBefore.has(id))
+    expect(addedSessions).toEqual([sessionId])
+
+    await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'turn/end',
+      'model-defaults C first turn completed',
+    )
+    const events = scene.sessionEvents(sessionId) ?? []
+    const userIndex = events.findIndex(
+      event => event.type === 'user/message' && JSON.stringify(event.data ?? {}).includes(FIRST_REQUEST_MARKER),
+    )
+    expect(userIndex).toBeGreaterThanOrEqual(0)
+    const turnStartIndex = events.findIndex(
+      (event, idx) => idx <= userIndex && event.type === 'turn/start',
+    )
+    expect(turnStartIndex).toBeGreaterThanOrEqual(0)
+    const requestHeader = events.slice(userIndex + 1).find(event => event.type === 'request/header')
+    expect(requestHeader).toBeDefined()
+    expect(requestHeader?.data?.header?.config?.provider).toBe(PROVIDER)
+    expect(requestHeader?.data?.header?.config?.model).toBe(TARGET_MODEL)
+    const assistantAnswer = events.slice(userIndex + 1).find(event => event.type === 'assistant/message')
+    expect(assistantAnswer).toBeDefined()
+    const turnEnd = events.slice(userIndex + 1).find(event => event.type === 'turn/end')
+    expect(turnEnd).toBeDefined()
+
+    await exitClientNormally(clientC, 'model-defaults-c')
+    await scene.stopHost(host2)
+  } catch (error) {
+    testError = error
+    throw error
+  } finally {
+    const teardownErrors: Error[] = []
+    for (const client of [...uiClients].reverse()) {
+      if (client.closed) continue
+      try {
+        await closeModelPanel(client, `${client.label} teardown`)
+      } catch (error) {
+        teardownErrors.push(asError(error))
+      }
+    }
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      teardownErrors.push(asError(cleanupError))
+    }
+    if (teardownErrors.length > 0) {
+      if (testError !== undefined) {
+        throw new AggregateError([testError, ...teardownErrors],
+          'the model-defaults business test failed and its Scene cleanup also failed')
+      }
+      throw new AggregateError(teardownErrors,
+        'the model-defaults business test passed but its Scene cleanup failed')
+    }
+  }
+})

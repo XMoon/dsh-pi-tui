@@ -207,11 +207,13 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
   'client-file-upload', 'host-command-attachments',
   'history-search', 'history-queue',
+  'model-defaults', 'session-policy', 'session-policy-replay',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
   'client-file-upload', 'host-command-attachments',
   'history-search', 'history-queue',
+  'model-defaults', 'session-policy', 'session-policy-replay',
 ])
 const PROCESS_HISTORY_SCENARIOS = new Set(['history-search', 'history-queue'])
 const HISTORY_DIRECTORY_TARGETS = {
@@ -227,7 +229,8 @@ const PROCESS_CLIENT_TERMINAL_MODES = new Set([
 ])
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
 const PROCESS_STARTUP_STOP_STAGES = new Set(['domain', 'surface', 'loader-gate', 'before-start'])
-const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval'])
+const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss', 'preset-roster-read'])
+const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences'])
 let EXPECTED_PACKAGE_NAME
 let hostStatusSequence = 0
 let processReadAuthoritySequence = 0
@@ -4960,6 +4963,8 @@ async function handleStartHost(message) {
       const allowedCrossGen = hosts.length === 1 && (
         (hosts[0].scenario === 'shell-execution' && scenario === 'shell-sandbox')
         || (hosts[0].scenario === 'history-search' && scenario === 'history-queue')
+        || (hosts[0].scenario === 'model-defaults' && scenario === 'model-defaults')
+        || (hosts[0].scenario === 'session-policy' && scenario === 'session-policy-replay')
       )
       if (!allowedCrossGen) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST does not allow transitioning from ${String(hosts.at(-1)?.scenario)} to ${String(scenario)}`)
@@ -4972,7 +4977,9 @@ async function handleStartHost(message) {
           ? 'file-probe'
           : scenario === 'history-search' || scenario === 'history-queue'
             ? 'history-extra'
-            : 'default'
+            : scenario === 'model-defaults'
+              ? 'model-defaults'
+              : 'default'
       if (processC1Work !== undefined && processC1WorkKind !== fixtureKind) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST fixture options (${fixtureKind}) conflict with earlier Host workload (${String(processC1WorkKind)})`)
       }
@@ -4983,7 +4990,9 @@ async function handleStartHost(message) {
             ? { fileProbe: true }
             : fixtureKind === 'history-extra'
               ? { historyExtra: true }
-              : {}
+              : fixtureKind === 'model-defaults'
+                ? { keepBaseDefaultModel: true }
+                : {}
         processC1Work = writeC1WorkFixture(scene.installation.profileDir, scene.workDir, fixtureOptions)
         processC1WorkKind = fixtureKind
       }
@@ -5001,10 +5010,26 @@ async function handleStartHost(message) {
             ? 'command-file-receipt'
             : scenario === 'history-queue'
               ? 'long-turn'
-              : scenario
+              : scenario === 'model-defaults'
+                ? 'unowned-job'
+                : scenario === 'session-policy'
+                  ? 'session-policy-f8'
+                  : scenario === 'session-policy-replay'
+                    ? 'session-policy-f8-replay'
+                    : scenario
       env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.patchPath
       env.C1_SCENARIO = c1Selector
       env.C1_WORK_ROOT = workloadRoot
+      if (scenario === 'model-defaults') {
+        env.C1_EXTRA_MODEL = 'c1-pro'
+      }
+      if (scenario === 'session-policy' || scenario === 'session-policy-replay') {
+        const policyWorkspace = join(scene.workDir, 'policy-workspace')
+        mkdirSync(policyWorkspace, { recursive: true, mode: 0o700 })
+        env.C1_F8_SESSION_A = 'policy-session-a'
+        env.C1_F8_SESSION_B = 'policy-session-b'
+        env.C1_F8_CWD = realpathSync(policyWorkspace)
+      }
       if (scenario === 'shell-execution' || scenario === 'shell-sandbox' || scenario === 'shell-lifecycle') {
         const shellWorkspace = join(scene.workDir, 'shell-workspace')
         mkdirSync(shellWorkspace, { recursive: true, mode: 0o700 })
@@ -6377,6 +6402,7 @@ async function handleStartProcessClient(message) {
   }
   const hmr = message.hmr
   const dropPromptAck = message.dropPromptAck === true
+  const settingsFault = message.settingsFault
   const terminalMode = message.terminal ?? 'normal'
   const startupStop = message.startupStop
   const expectedFailure = message.expectedFailure
@@ -6386,6 +6412,16 @@ async function handleStartProcessClient(message) {
   const invalidWorkspacePath = message.invalidWorkspacePath === true
   const recoverFromHostId = message.recoverFromHostId
   const attachRecoveredHostId = message.attachRecoveredHostId
+  if (settingsFault !== undefined && !PROCESS_CLIENT_SETTINGS_FAULTS.has(settingsFault)) {
+    throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT unknown settingsFault ${JSON.stringify(settingsFault)}`)
+  }
+  if (settingsFault !== undefined
+    && (hmr !== undefined || dropPromptAck || terminalMode !== 'normal'
+      || startupStop !== undefined || expectedFailure !== undefined
+      || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath
+      || recoverFromHostId !== undefined || attachRecoveredHostId !== undefined)) {
+    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT settingsFault requires the ordinary mounted terminal path')
+  }
   if (startupStop !== undefined && !PROCESS_STARTUP_STOP_STAGES.has(startupStop)) {
     throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT unknown startup-stop stage ${JSON.stringify(startupStop)}`)
   }
@@ -6548,6 +6584,15 @@ async function handleStartProcessClient(message) {
     if (terminalMode === 'host-replacement-refusal' && host.crashSignal !== 'SIGKILL') {
       throw new Error('START_PROCESS_CLIENT: host-replacement-refusal requires a declared SIGKILL predecessor')
     }
+    if (settingsFault === 'model-default-ack-loss' && (host.scenario !== 'model-defaults' || message.sessionId !== undefined)) {
+      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT model-default-ack-loss requires a sessionless Client on the model-defaults Host')
+    }
+    if (settingsFault === 'preset-roster-read' && (host.scenario !== undefined || message.sessionId !== undefined)) {
+      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT preset-roster-read requires a sessionless Client on an ordinary Host')
+    }
+  }
+  if (settingsFault !== undefined && (fallbackProbe || recovery || attach)) {
+    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT settingsFault requires an active Scene Host')
   }
   const domainAbsence = expectedFailure === 'client-domain-module-absent'
   if (domainAbsence && processInstallationMutation?.fault !== expectedFailure) {
@@ -6575,6 +6620,11 @@ async function handleStartProcessClient(message) {
   const serializeBarrierPath = holdSerialize ? join(clientDir, 'serialize-hold.barrier') : undefined
   const workspaceIntentPath = invalidWorkspacePath ? join(clientDir, 'invalid-workspace') : undefined
   const readAuthorityRequestPath = readAuthorityProof ? join(clientDir, 'read-authority-request.json') : undefined
+  const presetRosterFaultDir = settingsFault === 'preset-roster-read' ? join(scratch, 'preset-roster-fault') : undefined
+  if (presetRosterFaultDir !== undefined) {
+    mkdirSync(presetRosterFaultDir, { recursive: true, mode: 0o700 })
+  }
+  const presetRosterFailMarkerPath = presetRosterFaultDir === undefined ? undefined : join(presetRosterFaultDir, 'fail')
   const readAuthorityKind = readAuthorityProof
     ? (PROCESS_HISTORY_SCENARIOS.has(host?.scenario) ? 'history-search-proof' : 'read-authority-proof')
     : undefined
@@ -6587,6 +6637,7 @@ async function handleStartProcessClient(message) {
     && terminalMode === 'normal'
     && hmr === undefined
     && !dropPromptAck
+    && settingsFault === undefined
     && !recovery
     && !attach
     && !fallbackProbe
@@ -6600,7 +6651,7 @@ async function handleStartProcessClient(message) {
       { mode: 0o700, flag: 'wx' },
     )
   }
-  for (const barrier of [holdBarrier, startupBarrier, serializeBarrierPath, workspaceIntentPath]) {
+  for (const barrier of [holdBarrier, startupBarrier, serializeBarrierPath, workspaceIntentPath, presetRosterFailMarkerPath]) {
     if (barrier !== undefined && existsSync(barrier)) {
       throw new Error(`START_PROCESS_CLIENT: the Supervisor-allocated barrier already exists: ${barrier}`)
     }
@@ -6625,6 +6676,8 @@ async function handleStartProcessClient(message) {
     expectedBuildId: facts.buildId,
     hmr,
     dropPromptAck,
+    settingsFault,
+    presetRosterFailMarkerPath,
     terminalMode,
     startupStop,
     startupBarrier,
@@ -6749,6 +6802,8 @@ async function handleStartProcessClient(message) {
     ...(hmr === 'mount-failure' ? { SPLIT_PROCESS_CLIENT_HMR_FAIL: '1' } : {}),
     ...(hmr === 'hold' ? { SPLIT_PROCESS_CLIENT_HMR_HOLD: `surface@${String(holdBarrier)}` } : {}),
     ...(dropPromptAck ? { SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: '1' } : {}),
+    ...(settingsFault === 'model-default-ack-loss' ? { SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK: '1' } : {}),
+    ...(presetRosterFaultDir === undefined ? {} : { SPLIT_PROCESS_CLIENT_FAIL_PRESET_ROSTER: presetRosterFaultDir }),
     ...(startupStop === 'domain' || startupStop === 'surface'
       ? { SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY: `${startupStop}@${String(startupBarrier)}` }
       : {}),
@@ -6770,6 +6825,8 @@ async function handleStartProcessClient(message) {
         }),
   }
   if (clientCompletionBin !== undefined) delete env.WORKSPACE_COMPLETION_HOST
+  if (settingsFault !== 'model-default-ack-loss') delete env.SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK
+  if (presetRosterFaultDir === undefined) delete env.SPLIT_PROCESS_CLIENT_FAIL_PRESET_ROSTER
   let opened
   try {
     if (handle.owner !== undefined) {
@@ -7063,6 +7120,8 @@ async function handleStartProcessClient(message) {
     businessPids: handle.businessPids,
     hmr: handle.hmr ?? null,
     dropPromptAck: handle.dropPromptAck === true,
+    settingsFault: handle.settingsFault ?? null,
+    presetRosterFailMarkerPath: handle.presetRosterFailMarkerPath ?? null,
     terminal: handle.terminalMode,
     startupStop: handle.startupStop ?? null,
     expectedFailure: handle.expectedFailure ?? null,
@@ -11548,6 +11607,7 @@ const QUALIFICATION_CLIENT_MODES = new Set([
   'cross-home-seat-refusal',
   'peer-stale-question',
   'peer-stale-approval',
+  'peer-preferences',
 ])
 
 /**
@@ -12353,6 +12413,10 @@ async function handleStartQualificationClients(message) {
   if (message.foundationBarrier !== undefined && message.foundationBarrier !== true) {
     throw codedInputError('INPUT_FOUNDATION_BARRIER', 'START_QUALIFICATION_CLIENTS: foundationBarrier must be the boolean true')
   }
+  if (mode === 'peer-preferences' && message.foundationBarrier !== undefined) {
+    throw codedInputError('INPUT_FOUNDATION_BARRIER',
+      'START_QUALIFICATION_CLIENTS: peer-preferences does not accept foundationBarrier')
+  }
   const crossHome = mode === CROSS_HOME_MODE
   let fixedPrimary
   if (crossHome) {
@@ -12572,12 +12636,68 @@ async function handleQualificationClientControl(message) {
     throw new Error('INPUT_UNQUALIFIED: QUALIFICATION_CLIENT_CONTROL requires a control object')
   }
   const op = control.op
-  if (op !== 'qualification-host-foundation' && op !== 'qualification-drop-websocket') {
+  if (op !== 'qualification-host-foundation'
+    && op !== 'qualification-drop-websocket'
+    && op !== 'qualification-tui-preferences') {
     throw codedInputError('INPUT_QUALIFICATION_CONTROL', `QUALIFICATION_CLIENT_CONTROL: unsupported op ${JSON.stringify(op)}`)
   }
   const requestId = control.requestId
   if (typeof requestId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,79}$/u.test(requestId)) {
     throw codedInputError('INPUT_QUALIFICATION_CONTROL', 'QUALIFICATION_CLIENT_CONTROL requires a business requestId')
+  }
+  if (op === 'qualification-tui-preferences') {
+    if (handle.mode !== 'peer-preferences') {
+      throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+        'QUALIFICATION_CLIENT_CONTROL: qualification-tui-preferences requires a peer-preferences Peer')
+    }
+    const ready = handle.readyRecord ?? (handle.records ?? []).find(record => record?.m4a0 === 'ready')
+    if (ready?.phase !== 'peer-ready' || ready.mode !== 'peer') {
+      throw new Error('QUALIFICATION_CLIENT_CONTROL: the preferences Peer has no real peer-ready record')
+    }
+    const host = requireReadyHost('QUALIFICATION_CLIENT_CONTROL')
+    if (handle.expectedHostId !== host.hostId
+      || ready.hostPid !== host.child.pid
+      || ready.hostInstanceId !== host.ready?.localHost?.instanceId) {
+      throw new Error('QUALIFICATION_CLIENT_CONTROL: the preferences Peer is not bound to the same stable ready Host')
+    }
+    const allowedPrefs = new Set([
+      'op', 'requestId', 'tuiPreferencesField', 'tuiPreferencesValue', 'tuiPreferencesRevision',
+    ])
+    for (const key of Object.keys(control)) {
+      if (!allowedPrefs.has(key)) {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL', `QUALIFICATION_CLIENT_CONTROL rejects the field ${key}`)
+      }
+    }
+    const body = { op, requestId }
+    if (control.tuiPreferencesField === undefined) {
+      if (control.tuiPreferencesValue !== undefined || control.tuiPreferencesRevision !== undefined) {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: preference read accepts no value or revision')
+      }
+    } else {
+      const field = control.tuiPreferencesField
+      const value = control.tuiPreferencesValue
+      const revision = control.tuiPreferencesRevision
+      const validPair = (field === 'theme' && (value === 'dark' || value === 'light'))
+        || (field === 'footer' && (value === 'compact' || value === 'custom'))
+      if (!validPair) {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          `QUALIFICATION_CLIENT_CONTROL: unsupported preference pair ${JSON.stringify({ field, value })}`)
+      }
+      if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: tuiPreferencesRevision must be a non-negative safe integer')
+      }
+      body.tuiPreferencesField = field
+      body.tuiPreferencesValue = value
+      body.tuiPreferencesRevision = revision
+    }
+    handle.child.stdin.write(`${JSON.stringify(body)}\n`)
+    return { sent: true, op, requestId }
+  }
+  if (handle.mode === 'peer-preferences') {
+    throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+      `QUALIFICATION_CLIENT_CONTROL: peer-preferences does not admit ${String(op)}`)
   }
   const allowed = new Set(['op', 'requestId', 'workspacePath', 'workspaceResume', 'schedule'])
   for (const key of Object.keys(control)) {
@@ -12755,11 +12875,12 @@ async function handleSignalEntry(message) {
   if (handle.declaredSignal === undefined && handle.kind === 'host-attempt') {
     throw codedInputError('INPUT_ENTRY_SIGNAL', 'SIGNAL_ENTRY: this Host attempt declared no stop signal')
   }
-  if (handle.kind === 'qualification-client' && handle.mode !== 'attach' && !PROCESS_PEER_MODES.has(handle.mode)) {
+  const isStalePeer = handle.mode === 'peer-stale-question' || handle.mode === 'peer-stale-approval'
+  if (handle.kind === 'qualification-client' && handle.mode !== 'attach' && !isStalePeer) {
     throw codedInputError('INPUT_ENTRY_SIGNAL',
       `SIGNAL_ENTRY: qualification Client mode ${String(handle.mode)} has a declared non-signal terminal`)
   }
-  if (PROCESS_PEER_MODES.has(handle.mode) && signal !== 'SIGTERM') {
+  if (isStalePeer && signal !== 'SIGTERM') {
     throw codedInputError('INPUT_ENTRY_SIGNAL', 'SIGNAL_ENTRY: a stale-result Peer admits only SIGTERM')
   }
   if (handle.kind === 'bootstrap-cli' || handle.kind === 'identity-witness') {
@@ -12912,6 +13033,7 @@ const QUALIFICATION_SUCCESS_MODES = new Set([
   'discover-after-host-death',
   'peer-stale-question',
   'peer-stale-approval',
+  'peer-preferences',
 ])
 
 async function validateQualificationClientTerminal(handle, exit) {
@@ -12976,7 +13098,7 @@ async function validateQualificationClientTerminal(handle, exit) {
       expect(ready !== undefined, 'the successful qualification Client never reached Ready')
     }
     if (PROCESS_PEER_MODES.has(mode)) {
-      expect(ready.phase === 'peer-ready' && ready.mode === 'peer', 'the stale-result Peer did not reach real peer-ready')
+      expect(ready.phase === 'peer-ready' && ready.mode === 'peer', 'the Peer did not reach real peer-ready')
     }
     return { outcome: 'normal-exit', readyEmitted: ready !== undefined, generationId: ready?.generationId ?? null }
   }
