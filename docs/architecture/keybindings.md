@@ -31,9 +31,8 @@ non-capturing scopes. Derive context once per surface and read live editor state
 only when a candidate predicate needs it. The dispatcher routes semantic actions
 without owning their business state. The leader keeps timeout/cancel and
 paste/typing isolation; labels derive from the effective keymap. Unsupported
-terminal chords (including unsupported modified F-keys, Escape and Clear),
-text-producing Host bindings and editor-owned pre-submit keys are rejected
-with fail-soft diagnostics.
+terminal chords, text-producing Host bindings and submit overrides on
+editor-owned pre-submit keys are rejected with fail-soft diagnostics.
 
 ## The input ladder (what must not be broken)
 
@@ -293,14 +292,11 @@ is the pointer equivalent of the same action.
     `configurable: false` + `availability: 'reserved'`: the parser
     rejects any user binding with a diagnostic — never a bindable no-op
     key (convergence §7).
-11. **The static gate** (`scripts/check-host-keybindings.mts`, wired into
-    `verify:release`) forbids NEW hard-coded chord labels in user-facing
-    strings across ALL quote styles (single/double/backtick, either
-    casing) and new `matchesKey(data, 'ctrl+…'/'alt+…'/'shift+…')`
-    chords in `src/tui-app.ts`, with a documented allowlist for the
-    sanctioned seams (read-only viewer guard, the Ctrl+C clear-draft
-    semantic discriminator, approval dialog keys, replacement-editor Enter
-    seams, the effective-submit Shift+Enter exclusion).
+11. **The static gate** ([`scripts/check-host-keybindings.mts`](../../scripts/check-host-keybindings.mts))
+    protects semantic Host routing and user-facing dynamic key labels. Its
+    executable rules own scan scope and existing exceptions. New exceptions
+    must be necessary and scoped to the owning file and exact line, not
+    extensions of legacy global string exemptions.
 12. **Transcript Find has separate View and Full actions with one winner.**
     `app.transcript.search.view` is the configurable global View action, default
     Ctrl+F. `app.transcript.search` keeps its historical Full semantic and is the
@@ -507,10 +503,6 @@ the user's live bindings:
   read-only viewer's fixed Esc/Ctrl+O policy, the search overlay's fixed
   keys). Every other mention is shorthand for the default binding and
   must not be relied on as the live binding.
-- The static gate described in [Key decisions](#key-decisions) owns its
-  actual scan scope and existing exceptions; do not duplicate that inventory.
-  New exceptions must be necessary and scoped to the owning file and exact
-  line, rather than extending legacy global string exemptions.
 
 ## Convergence invariants
 
