@@ -478,133 +478,137 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
     assert(!`${logs.stdout}${logs.stderr}`.includes(token), 'the Web URL token leaked into daemon logs')
     trace('m6-web-cli-disabled', { state: 'disabled', hostPid, instance: instanceId.slice(0, 8), spa: afterDisableRoot.status, connect: connect.status, tokenLeaked: false })
 
-    // ── H. DS-01: a pruned noncritical payload must not own a live Host ────
-    const hostLogPath = join(dshHome, 'run', 'dsh-pi-tui', record.scopeId, 'host.log')
-    assert((lstatSync(hostLogPath).mode & 0o777) === 0o600, 'the Host log did not inherit its private file boundary')
-    const readyLine = readFileSync(hostLogPath, 'utf8').split('\n').find(line => line.trim() !== '')
-    assert(typeof readyLine === 'string', 'the real Host log has no ready/source line')
-    const healthyLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
-    assertExit(healthyLogs, 0, 'healthy daemon logs')
-    assert((healthyLogs.stdout ?? '').includes(readyLine), 'daemon logs did not read the real Host log source')
+    // ── H. DS-01 (Linux qualification): a pruned noncritical payload must not own a live Host ──
+    if (process.platform === 'linux') {
+      const hostLogPath = join(dshHome, 'run', 'dsh-pi-tui', record.scopeId, 'host.log')
+      assert((lstatSync(hostLogPath).mode & 0o777) === 0o600, 'the Host log did not inherit its private file boundary')
+      const readyLine = readFileSync(hostLogPath, 'utf8').split('\n').find(line => line.trim() !== '')
+      assert(typeof readyLine === 'string', 'the real Host log has no ready/source line')
+      const healthyLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
+      assertExit(healthyLogs, 0, 'healthy daemon logs')
+      assert((healthyLogs.stdout ?? '').includes(readyLine), 'daemon logs did not read the real Host log source')
 
-    // The original Client path still attaches to this exact running Host. Its
-    // exit must leave the independent Host alive, as before the damage.
-    const attachedClient = new EntryProcess('client', entries.client, base)
-    const attachedReady = await attachedClient.waitFor(
-      outcome => outcome.m4a0 === 'ready' || outcome.m4a0 === 'failure',
-      'DS-01 pre-damage Client ready',
-      120_000,
-    )
-    assert(attachedReady.m4a0 === 'ready', `the pre-damage Client did not attach: ${JSON.stringify(attachedReady)}`)
-    const attachedExit = await attachedClient.shutdown()
-    assert(attachedExit.code === 0, `the pre-damage Client did not exit cleanly: ${JSON.stringify(attachedExit)}`)
-    assert(readRecord(dshHome).instanceId === instanceId, 'the attached Client replaced the running Host')
+      // The original Client path still attaches to this exact running Host. Its
+      // exit must leave the independent Host alive, as before the damage.
+      const attachedClient = new EntryProcess('client', entries.client, base)
+      const attachedReady = await attachedClient.waitFor(
+        outcome => outcome.m4a0 === 'ready' || outcome.m4a0 === 'failure',
+        'DS-01 pre-damage Client ready',
+        120_000,
+      )
+      assert(attachedReady.m4a0 === 'ready', `the pre-damage Client did not attach: ${JSON.stringify(attachedReady)}`)
+      const attachedExit = await attachedClient.shutdown()
+      assert(attachedExit.code === 0, `the pre-damage Client did not exit cleanly: ${JSON.stringify(attachedExit)}`)
+      assert(readRecord(dshHome).instanceId === instanceId, 'the attached Client replaced the running Host')
 
-    const damagedLink = join(installation.profilePackage, 'dist', 'ds01-v2-damaged.mjs')
-    const missingTarget = join(installation.workDir, 'ds01-v2-missing-payload.mjs')
-    assert(!existsSync(missingTarget), 'the DS-01 missing payload target unexpectedly exists')
-    let damagedLinkExisted = true
-    try { lstatSync(damagedLink) } catch (error) {
-      if (error?.code !== 'ENOENT') throw error
-      damagedLinkExisted = false
+      const damagedLink = join(installation.profilePackage, 'dist', 'ds01-v2-damaged.mjs')
+      const missingTarget = join(installation.workDir, 'ds01-v2-missing-payload.mjs')
+      assert(!existsSync(missingTarget), 'the DS-01 missing payload target unexpectedly exists')
+      let damagedLinkExisted = true
+      try { lstatSync(damagedLink) } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+        damagedLinkExisted = false
+      }
+      assert(!damagedLinkExisted, 'the DS-01 damage link path was already occupied')
+      symlinkSync(missingTarget, damagedLink)
+      assert(lstatSync(damagedLink).isSymbolicLink(), 'the DS-01 damage fixture is not a symlink')
+      assert(readlinkSync(damagedLink) === missingTarget, 'the DS-01 damage fixture points at the wrong target')
+      assert(!existsSync(damagedLink), 'the DS-01 damage fixture unexpectedly resolves')
+
+      const damagedStatus = runCli(installation, ['daemon', 'status'])
+      assertExit(damagedStatus, 0, 'daemon status with damaged payload')
+      const damagedFields = statusFields(damagedStatus)
+      assert(damagedFields.host === 'ready' && damagedFields.pid === String(hostPid)
+        && damagedFields.instance === instanceId.slice(0, 8) && damagedFields.compatibility === 'unknown',
+      `damaged status lost the Host identity or compatibility projection: ${JSON.stringify(damagedFields)}`)
+      assert(damagedStatus.stderr === 'dsh-pi-tui daemon: warning: installed build fingerprint unavailable; compatibility is unknown\n',
+        `damaged status emitted the wrong diagnostic: ${JSON.stringify(damagedStatus.stderr)}`)
+
+      const damagedLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
+      assertExit(damagedLogs, 0, 'daemon logs with damaged payload')
+      assert((damagedLogs.stdout ?? '').includes(readyLine), 'damaged-payload logs lost the real Host log source')
+      assertExactLine(runCli(installation, ['web', 'status']), 'web=disabled', 'web status with damaged payload')
+      assertExactLine(runCli(installation, ['acp', 'status']), 'acp=disabled', 'acp status with damaged payload')
+      assertExactLine(runCli(installation, ['web', 'enable']), 'web=enabled', 'web enable with damaged payload')
+      assertExactLine(runCli(installation, ['web', 'status']), 'web=enabled', 'web status after damaged enable')
+      assertExactLine(runCli(installation, ['web', 'disable']), 'web=disabled', 'web disable after damaged enable')
+      assertExactLine(runCli(installation, ['acp', 'enable']), 'acp=enabled', 'acp enable with damaged payload')
+      assertExactLine(runCli(installation, ['acp', 'status']), 'acp=enabled', 'acp status after damaged enable')
+      assertExactLine(runCli(installation, ['acp', 'disable']), 'acp=disabled', 'acp disable after damaged enable')
+
+      const warm = runCli(installation, ['daemon', 'start'])
+      assertExit(warm, 0, 'warm daemon start with damaged payload')
+      const warmFields = statusFields(warm)
+      assert(warmFields.host === 'ready' && warmFields.pid === String(hostPid)
+        && warmFields.instance === instanceId.slice(0, 8) && warmFields.compatibility === 'unknown',
+      `warm start did not reuse the exact damaged-payload Host: ${JSON.stringify(warmFields)}`)
+
+      const damagedRestart = runCli(installation, ['daemon', 'restart'])
+      assertExit(damagedRestart, 3, 'restart with damaged payload')
+      assert(damagedRestart.stdout === '', 'a refused damaged-payload restart must print no success status')
+      assert(/installed payload contains an unresolvable symlink/u.test(damagedRestart.stderr ?? ''),
+        `damaged restart did not fail at strict build preflight: ${String(damagedRestart.stderr)}`)
+      const afterRefusedRestart = readRecord(dshHome)
+      assert(afterRefusedRestart.instanceId === instanceId && afterRefusedRestart.hostPid === hostPid,
+        'a refused damaged-payload restart replaced or stopped the original Host')
+      assert(recordPaths(dshHome).length === 1 && findIsolatedProcesses(dshHome).length === 1,
+        'damaged-payload management created a second Host instance')
+      trace('ds01-damaged-payload-ready', {
+        hostPid,
+        instance: instanceId.slice(0, 8),
+        compatibility: 'unknown',
+        restartRefused: true,
+        singleHost: true,
+      })
+
+      // ── I. Stop the same instance, then prove cold start is still refused ──
+      const stopped = runCli(installation, ['daemon', 'stop'])
+      assertExit(stopped, 0, 'daemon stop with damaged payload')
+      hostStarted = false
+      assert(await waitGone(hostPid, 20_000), 'the original Host PID did not become terminal')
+      assert(readKernelProcess(hostPid).kind === 'gone', 'the original Host kernel identity is not terminal')
+      assert(recordPaths(dshHome).length === 0, 'the stopped Host left a published instance record')
+      assert(findIsolatedProcesses(dshHome).length === 0, 'the stopped Host left an isolated process alive')
+
+      const stoppedDamaged = runCli(installation, ['daemon', 'status'])
+      assertExit(stoppedDamaged, 0, 'status after damaged-payload stop')
+      const stoppedFields = statusFields(stoppedDamaged)
+      assert(stoppedFields.host === 'stopped' && stoppedFields.compatibility === 'none',
+        `stopped damaged status invented a build comparison: ${JSON.stringify(stoppedFields)}`)
+      assert(stoppedDamaged.stderr === '', 'stopped damaged status emitted a fingerprint warning without a comparison target')
+      const refusedCold = runCli(installation, ['daemon', 'start'])
+      assertExit(refusedCold, 3, 'cold start with damaged payload')
+      assert(refusedCold.stdout === '', 'a refused damaged-payload cold start printed success')
+      assert(recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
+        'a refused damaged-payload cold start created a Host')
+
+      unlinkSync(damagedLink)
+      const restored = runCli(installation, ['daemon', 'start'])
+      assertExit(restored, 0, 'cold start after removing the damage')
+      hostStarted = true
+      const restoredFields = statusFields(restored)
+      const restoredRecord = readRecord(dshHome)
+      assert(restoredFields.host === 'ready' && restoredRecord.instanceId !== instanceId,
+        'the restored cold start did not create a new Host instance')
+      recordProcessIdentity?.({
+        role: 'host',
+        pid: restoredRecord.hostPid,
+        instanceId: restoredRecord.instanceId,
+        scopeId: restoredRecord.scopeId,
+        kernelUniqueId: restoredRecord.schema === 2 ? restoredRecord.hostKernelIdentity.uniqueId : restoredRecord.hostStarttime,
+      })
+      const restoredStop = runCli(installation, ['daemon', 'stop'])
+      assertExit(restoredStop, 0, 'stop after restored cold start')
+      hostStarted = false
+      assert(await waitGone(restoredRecord.hostPid, 20_000), 'the restored Host PID did not become terminal')
+      assert(readKernelProcess(restoredRecord.hostPid).kind === 'gone', 'the restored Host kernel identity is not terminal')
+      assert(recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
+        'the restored Host was not quiescent after stop')
+      result.ds01DamagedPayload = 'PASS'
+      trace('ds01-damaged-payload-recovered', { restoredInstance: restoredRecord.instanceId.slice(0, 8), terminal: true })
+    } else {
+      result.ds01DamagedPayload = 'NOT_RUN'
     }
-    assert(!damagedLinkExisted, 'the DS-01 damage link path was already occupied')
-    symlinkSync(missingTarget, damagedLink)
-    assert(lstatSync(damagedLink).isSymbolicLink(), 'the DS-01 damage fixture is not a symlink')
-    assert(readlinkSync(damagedLink) === missingTarget, 'the DS-01 damage fixture points at the wrong target')
-    assert(!existsSync(damagedLink), 'the DS-01 damage fixture unexpectedly resolves')
-
-    const damagedStatus = runCli(installation, ['daemon', 'status'])
-    assertExit(damagedStatus, 0, 'daemon status with damaged payload')
-    const damagedFields = statusFields(damagedStatus)
-    assert(damagedFields.host === 'ready' && damagedFields.pid === String(hostPid)
-      && damagedFields.instance === instanceId.slice(0, 8) && damagedFields.compatibility === 'unknown',
-    `damaged status lost the Host identity or compatibility projection: ${JSON.stringify(damagedFields)}`)
-    assert(damagedStatus.stderr === 'dsh-pi-tui daemon: warning: installed build fingerprint unavailable; compatibility is unknown\n',
-      `damaged status emitted the wrong diagnostic: ${JSON.stringify(damagedStatus.stderr)}`)
-
-    const damagedLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
-    assertExit(damagedLogs, 0, 'daemon logs with damaged payload')
-    assert((damagedLogs.stdout ?? '').includes(readyLine), 'damaged-payload logs lost the real Host log source')
-    assertExactLine(runCli(installation, ['web', 'status']), 'web=disabled', 'web status with damaged payload')
-    assertExactLine(runCli(installation, ['acp', 'status']), 'acp=disabled', 'acp status with damaged payload')
-    assertExactLine(runCli(installation, ['web', 'enable']), 'web=enabled', 'web enable with damaged payload')
-    assertExactLine(runCli(installation, ['web', 'status']), 'web=enabled', 'web status after damaged enable')
-    assertExactLine(runCli(installation, ['web', 'disable']), 'web=disabled', 'web disable after damaged enable')
-    assertExactLine(runCli(installation, ['acp', 'enable']), 'acp=enabled', 'acp enable with damaged payload')
-    assertExactLine(runCli(installation, ['acp', 'status']), 'acp=enabled', 'acp status after damaged enable')
-    assertExactLine(runCli(installation, ['acp', 'disable']), 'acp=disabled', 'acp disable after damaged enable')
-
-    const warm = runCli(installation, ['daemon', 'start'])
-    assertExit(warm, 0, 'warm daemon start with damaged payload')
-    const warmFields = statusFields(warm)
-    assert(warmFields.host === 'ready' && warmFields.pid === String(hostPid)
-      && warmFields.instance === instanceId.slice(0, 8) && warmFields.compatibility === 'unknown',
-    `warm start did not reuse the exact damaged-payload Host: ${JSON.stringify(warmFields)}`)
-
-    const damagedRestart = runCli(installation, ['daemon', 'restart'])
-    assertExit(damagedRestart, 3, 'restart with damaged payload')
-    assert(damagedRestart.stdout === '', 'a refused damaged-payload restart must print no success status')
-    assert(/installed payload contains an unresolvable symlink/u.test(damagedRestart.stderr ?? ''),
-      `damaged restart did not fail at strict build preflight: ${String(damagedRestart.stderr)}`)
-    const afterRefusedRestart = readRecord(dshHome)
-    assert(afterRefusedRestart.instanceId === instanceId && afterRefusedRestart.hostPid === hostPid,
-      'a refused damaged-payload restart replaced or stopped the original Host')
-    assert(recordPaths(dshHome).length === 1 && findIsolatedProcesses(dshHome).length === 1,
-      'damaged-payload management created a second Host instance')
-    trace('ds01-damaged-payload-ready', {
-      hostPid,
-      instance: instanceId.slice(0, 8),
-      compatibility: 'unknown',
-      restartRefused: true,
-      singleHost: true,
-    })
-
-    // ── I. Stop the same instance, then prove cold start is still refused ──
-    const stopped = runCli(installation, ['daemon', 'stop'])
-    assertExit(stopped, 0, 'daemon stop with damaged payload')
-    hostStarted = false
-    assert(await waitGone(hostPid, 20_000), 'the original Host PID did not become terminal')
-    assert(readKernelProcess(hostPid).kind === 'gone', 'the original Host kernel identity is not terminal')
-    assert(recordPaths(dshHome).length === 0, 'the stopped Host left a published instance record')
-    assert(findIsolatedProcesses(dshHome).length === 0, 'the stopped Host left an isolated process alive')
-
-    const stoppedDamaged = runCli(installation, ['daemon', 'status'])
-    assertExit(stoppedDamaged, 0, 'status after damaged-payload stop')
-    const stoppedFields = statusFields(stoppedDamaged)
-    assert(stoppedFields.host === 'stopped' && stoppedFields.compatibility === 'none',
-      `stopped damaged status invented a build comparison: ${JSON.stringify(stoppedFields)}`)
-    assert(stoppedDamaged.stderr === '', 'stopped damaged status emitted a fingerprint warning without a comparison target')
-    const refusedCold = runCli(installation, ['daemon', 'start'])
-    assertExit(refusedCold, 3, 'cold start with damaged payload')
-    assert(refusedCold.stdout === '', 'a refused damaged-payload cold start printed success')
-    assert(recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
-      'a refused damaged-payload cold start created a Host')
-
-    unlinkSync(damagedLink)
-    const restored = runCli(installation, ['daemon', 'start'])
-    assertExit(restored, 0, 'cold start after removing the damage')
-    hostStarted = true
-    const restoredFields = statusFields(restored)
-    const restoredRecord = readRecord(dshHome)
-    assert(restoredFields.host === 'ready' && restoredRecord.instanceId !== instanceId,
-      'the restored cold start did not create a new Host instance')
-    recordProcessIdentity?.({
-      role: 'host',
-      pid: restoredRecord.hostPid,
-      instanceId: restoredRecord.instanceId,
-      scopeId: restoredRecord.scopeId,
-      kernelUniqueId: restoredRecord.schema === 2 ? restoredRecord.hostKernelIdentity.uniqueId : restoredRecord.hostStarttime,
-    })
-    const restoredStop = runCli(installation, ['daemon', 'stop'])
-    assertExit(restoredStop, 0, 'stop after restored cold start')
-    hostStarted = false
-    assert(await waitGone(restoredRecord.hostPid, 20_000), 'the restored Host PID did not become terminal')
-    assert(readKernelProcess(restoredRecord.hostPid).kind === 'gone', 'the restored Host kernel identity is not terminal')
-    assert(recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
-      'the restored Host was not quiescent after stop')
-    result.ds01DamagedPayload = 'PASS'
-    trace('ds01-damaged-payload-recovered', { restoredInstance: restoredRecord.instanceId.slice(0, 8), terminal: true })
   } catch (error) {
     result.status = 'FAILED'
     result.headlessCli = 'FAILED'
