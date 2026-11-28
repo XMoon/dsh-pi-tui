@@ -280,11 +280,11 @@ Compact, Full and expanded Focus all materialize this structure:
 
 The renderer-neutral presentation core is split from the PiTui mechanics without changing product semantics. The canonical direction is
 `PiTui mechanics -> tui/transcript/** -> semantic transcript facts`, enforced by
-the `tui-transcript-imports-renderer-mechanics` architecture rule:
+the `tui-transcript-imports-renderer-mechanics` architecture rule.
 
 The shared structure, Work/Context summaries, preset projections and reveal
-resolution live in [the renderer-neutral presentation core](../../src/tui/transcript/structure.ts)
-and are consumed by [PiTui presentation](../../src/tui/components/transcript/focus-activity.ts).
+resolution live in [the renderer-neutral presentation core](../../src/tui/transcript/)
+and are consumed by [PiTui presentation](../../src/tui/components/transcript/).
 The final-Assistant and visual placement authorities are shared semantic
 owners, not separate algorithms per renderer.
 
