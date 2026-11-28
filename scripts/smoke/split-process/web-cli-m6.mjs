@@ -607,6 +607,14 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       result.ds01DamagedPayload = 'PASS'
       trace('ds01-damaged-payload-recovered', { restoredInstance: restoredRecord.instanceId.slice(0, 8), terminal: true })
     } else {
+      const stopped = runCli(installation, ['daemon', 'stop'])
+      assertExit(stopped, 0, 'daemon stop')
+      hostStarted = false
+      const afterStop = runCli(installation, ['web', 'status'])
+      assertExit(afterStop, 3, 'web status after Host stop')
+      assert(afterStop.stdout === '', 'web status after Host stop must print nothing on stdout')
+      assert(/^dsh-pi-tui web: HOST_NOT_RUNNING: /u.test(afterStop.stderr ?? ''),
+        'web status after Host stop did not report HOST_NOT_RUNNING')
       result.ds01DamagedPayload = 'NOT_RUN'
     }
   } catch (error) {
