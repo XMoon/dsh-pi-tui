@@ -280,27 +280,13 @@ Compact, Full and expanded Focus all materialize this structure:
 
 The renderer-neutral presentation core is split from the PiTui mechanics without changing product semantics. The canonical direction is
 `PiTui mechanics -> tui/transcript/** -> semantic transcript facts`, enforced by
-the `tui-transcript-imports-renderer-mechanics` architecture rule:
+the `tui-transcript-imports-renderer-mechanics` architecture rule.
 
-| Fact / algorithm | Owner |
-|---|---|
-| canonical Work/Context structure (`projectTranscriptStructure`, member indexes) | `src/tui/transcript/structure.ts` |
-| container-owner vocabulary and equality | `src/tui/transcript/container-owner.ts` |
-| Context presentation kind + ambient clustering | `src/tui/transcript/context-structure.ts` |
-| structured Context cluster summary | `src/tui/transcript/context-summary.ts` |
-| Action source classifier, chronology winner, action stats | `src/tui/transcript/process-summary.ts` |
-| renderer-neutral Activity/Work summary | `src/tui/transcript/work-summary.ts` |
-| Compact materialization | `src/tui/transcript/compact-projection.ts` |
-| Focus projection and holdback/ordering policy | `src/tui/transcript/focus-projection.ts` |
-| narrow Work/Context search-reveal resolution | `src/tui/transcript/reveal.ts` |
-| PiTui Focus card + header/body formatters | `src/tui/components/transcript/focus-activity.ts` |
-| PiTui Activity card | `src/tui/components/transcript/compact-work.ts` |
-| PiTui compact slot/Preparing/action presentation + cache signatures | `src/tui/components/transcript/compact-process-preview.ts` |
-| PiTui Context cluster header and standalone Context rows | `src/tui/components/transcript/{context-cluster,context-row}.ts` |
-| rendered-row search geometry/highlight | `src/tui/components/transcript/search-presentation.ts` |
-| final-Assistant qualification (shared by Focus and visuals) | `src/domain/transcript/final-assistant.ts` |
-| published-visual placement + shared-definition context | `src/domain/visual/placement.ts`, `src/domain/visual/presentation.ts` |
-| PiTui ordered Assistant visual body + definition-prefix Markdown | `src/tui/components/transcript/{visual-assistant-body,shared-definitions-markdown}.ts` |
+The shared structure, Work/Context summaries, preset projections and reveal
+resolution live in [the renderer-neutral presentation core](../../src/tui/transcript/)
+and are consumed by [PiTui presentation](../../src/tui/components/transcript/).
+The final-Assistant and visual placement authorities are shared semantic
+owners, not separate algorithms per renderer.
 
 `tui/transcript/**` imports no PiTui, Tern, `TuiApp`, theme/icons, renderer
 registry or concrete TUI component; it reads the semantic owners from
@@ -1766,11 +1752,10 @@ Proof: `test/app/focus-ui.test.ts`, `test/domain/rendering.test.ts`.
 
 ## Single mounted transcript batch
 
-`rebuildMessages()` is the only place that creates a transcript batch; it
-publishes the batch it mounts, and the row-map refresh only re-measures those
-component instances. A zero-height block keeps its component in the batch but is
-never wrapped in a gutter, so it has no mounted row — the identity invariant is
-over the batch's components.
+Structural rebuilds and aligned content commits publish the same transcript
+batch they mount or update. Row-map refresh is measurement-only: it re-measures
+those component instances and preserves their lifecycle. A zero-height block
+keeps its component in the batch but has no mounted gutter row.
 
 Must-not: project a second, unmounted batch for row-map refresh, or
 dispose/replace the mounted component from the refresh
@@ -1780,13 +1765,12 @@ Proof: `test/tui/focus-mounted-batch-refresh.test.ts`.
 
 ## Fullscreen geometry-epoch snapshot reuse
 
-`TuiApp.fullscreenRowsDirty` gates the fullscreen snapshot rebuild. It is raised
-ONLY by `updateTranscriptGeometry()`, `refreshMessageRows()`, the async
-image-settle seam, or a terminal resize. Any future path that changes rendered
-transcript geometry must reach one of those row-map writers or raise the flag;
-otherwise it paints with a stale row map and stale press/release fence
-identities. Pure scroll frames must reuse the committed row snapshot and must
-not remeasure.
+Any change to rendered transcript geometry, including an asynchronous image
+settle or terminal resize, must invalidate the committed row snapshot before
+the next paint and hit publication. Pure scroll frames reuse the committed rows
+without remeasurement; chrome and scroll state still reflect the painted frame.
+Press/release validation re-measures live geometry and must reject a shifted
+target while accepting the same proven target.
 
 Proof: `test/client/fullscreen-scroll-geometry-epoch.test.ts`.
 
