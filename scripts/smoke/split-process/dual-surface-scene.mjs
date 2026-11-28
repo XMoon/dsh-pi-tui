@@ -171,8 +171,17 @@ export function createDualSurfaceSceneTools(context) {
       const frame = await client.viewport()
       lastFrame = frame
       const cursorIndex = frame.findIndex(line => line.startsWith('> '))
-      const targetIndex = frame.findIndex(line => line.includes(short) && !/[▸▾]/u.test(line))
+      const targetIndex = frame.findIndex(line => line.includes(short)
+        && !line.includes('Add directory') && !/[▸▾]/u.test(line))
       if (cursorIndex >= 0 && targetIndex >= 0 && cursorIndex === targetIndex) return
+      if (targetIndex < 0) {
+        const moreIndex = frame.findIndex(line => line.includes('Show more sessions ·'))
+        if (moreIndex >= 0) {
+          client.send(cursorIndex === moreIndex ? '\r' : (moreIndex < cursorIndex ? '\x1b[A' : '\x1b[B'))
+          await sleep(120)
+          continue
+        }
+      }
       if (targetIndex >= 0) client.send(targetIndex < cursorIndex ? '\x1b[A' : '\x1b[B')
       else client.send('\x1b[B')
       await sleep(120)
