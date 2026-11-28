@@ -63,11 +63,6 @@ prevents a settings whole-file replacement from erasing another window's input.
 - Corrupt lines are skipped on load, never fatal.
 - `!` shell commands are stored verbatim (with the `!`), so ↑ recall
   restores them as text and Enter re-runs the shell branch.
-- The runner loads the file per session on Direct (and once at boot for the
-  launch cwd, so a fresh window recalls immediately — see below), and only
-  Direct appends every submitted line. The Daemon/Split Client neither reads
-  nor writes these files; its ↑/↓ recall is the Session-scoped root recall plus
-  the Host seed, and its Ctrl+R reads the Host accepted-history index.
 
 ## Ctrl+R history search
 
@@ -562,9 +557,10 @@ participate and are never guessed. The read is asynchronous: the ownership
 generation is captured before the read and re-checked in the same synchronous
 stack as the recall commit; a Session replacement or teardown aborts the
 in-flight scan, and a superseded read is discarded without touching the recall
-kernel. A global history-read failure is
-diagnosed and falls back to the same Session's CURRENT cwd file (with the
-same optional `writeId` provenance), never to an empty or unfiltered pool.
+kernel. A failed individual file read is diagnosed without discarding rows
+from other files. A global history-read failure is diagnosed and falls back to
+the same Session's CURRENT cwd file (with the same optional `writeId`
+provenance), never to an empty or unfiltered pool.
 With no live session (fresh/deferred start) the recall pool is the whole cwd
 file, v1 legacy rows included. Explicitly **no automatic fallback**: when
 the session's rows run out, ↑ stops (it never silently switches to cwd
@@ -720,68 +716,8 @@ cwd authority; a new mount starts from its own boot seed.
 
 ## Where the code lives
 
-- `src/client/history/memory-recall.ts` — the Daemon/Split Client's ONE
-  Client-root recall authority: exact carrier+Session scope, local accepted
-  rows, the bounded Host seed and their official-rpcId merge (trim, adjacent
-  display dedupe, newest-first, the shared 100 cap; no IO or durable cache).
-  Created once in `src/app/remote-process/client-bootstrap.ts` outside the
-  surface-revision loop; bound at the application publication seams
-  (`src/app/session/runtime.ts`), seeded by the post-hydration read in
-  `src/app/bootstrap.ts`, and consumed by the PiTui editor mirror
-  (`src/tui-app.ts`) and the TSP composer (`src/tui/tsp/session.ts`). Pinned by
-  `test/client/memory-recall.test.ts`, `test/client/tui-app.test.ts` and the
-  Remote runner recall cases.
-- `src/client/history/store.ts` — the pure store: pathing (`historyFilePath`), parsing
-  (`parseHistoryLines` / `parseHistoryRecords`), read-only load
-  (`loadHistoryFile` / `loadHistoryRecords` / `loadRecallHistory`), append
-  rules (`appendHistoryLine` v1 / `appendHistoryRecord` v2). Pinned by
-  `test/client/history.test.ts`.
-- `src/client/history/search.ts` — the Ctrl+R search source (`HistorySearchSource`
-  seam + `FileHistorySearchSource`): scope, bounded recent-first reverse
-  scanning, the global scan budget, the page/continuation contract, legacy
-  cwd recovery, matching, ordering, dedupe, cancellation, and the SAME
-  source's cold `readSessionRecall(sessionId)` editor-recall reader (all
-  files, no content dedupe, newest 100, per-file error isolation). Pinned by
-  `test/client/history-search.test.ts`.
-- `src/client/history/reverse-reader.ts` — the reverse JSONL batch reader
-  (EOF-backwards chunks, cross-chunk/UTF-8-safe line assembly, revision-
-  bound continuation cursors, abort). Pinned by
-  `test/client/history-reverse-reader.test.ts`.
-- `src/runtime/history-search-seat.ts` — the ONE transport-neutral Remote
-  open/query/page/body owner shared by PiTui and TSP: 25-row pages, explicit
-  More, one automatic stale-first-page recovery, exact hash/offset/length body
-  assembly and the captured-scope currentness fence. Pinned by
-  `test/client/remote-search-seat.test.ts`.
-- `src/client/history/remote-scope.ts` / `src/app/remote/history-scope.ts` —
-  the structural Remote scope view and its application capture (exact
-  `workingDirectory` face before the passive cut; sessionless Workspace intent
-  subscription plus `workspace.follow`). Pinned by
-  `test/app/remote-history-scope.test.ts`.
-- `src/runtime/history-search-read-port.ts` / `src/runtime/remote/history-search-remote.ts`
-  — the narrow read port and its Remote implementation over the mounted private
-  namespace (`search`, `readText`, `readSessionRecall`), with
-  denied/failed/superseded outcomes. Pinned by
-  `test/runtime/remote/history-search-remote.test.ts`.
-- `src/app/host/features/history-search.ts` / `history-search-index.ts` — the
-  Host accepted-history service and its disposable SQLite projection
-  (`v3.sqlite`: cursor v2 row anchor, typed pages, exact readText, the bounded
-  session-recall window, optional official rpcId, root-only corpus membership).
-  Pinned by `test/app/pi-tui-history-search-host.test.ts` and the Host runtime
-  tests.
-- `src/tui/panels/history-panel.ts` — the Ctrl+R modal panel (Direct file source
-  or the shared Remote seat; query input, scope tabs, list, details, responsive
-  layout). Its nominal Results/Preview/action slots are derived from the live
-  geometry and expanded state ALONE: every search state paints the same
-  boundaries, and a blank reserve is inert. Pinned by the Direct
-  `test/client/history-panel.test.ts` / `test/client/history-seat-mouse.test.ts`
-  / `test/client/ctrl-r.test.ts` suites and the Remote panel composition test.
-- `src/app/submission/history-persist.ts` — the Direct file-write gate: the pure
-  persist decision (`persistHistoryRecord`) and the deferred-start ordering
-  contract (`persistAfterSession`, which still awaits session resolution when no
-  file writer exists). Pinned by `test/app/history-persist.test.ts`.
-- Runner wiring in `src/app/bootstrap.ts`: Direct boot seed, per-session seed in
-  `initLiveSession`, append on submit (v2 rows, after session creation for
-  agent-facing submissions) and the injected `FileHistorySearchSource`; the
-  Split Client constructs no file owner/source and wires the Remote read and
-  per-open scope capture instead.
-- `docs/README.md` — index.
+For implementation entry points, use the existing Client
+[history source](../../src/client/history/), the shared
+[Remote search seat](../../src/runtime/history-search-seat.ts), and the
+[Host accepted-history contract](./host-client.md#host-accepted-input-history-search-host-owned).
+The repository source and tests own the evolving module and regression inventory.
