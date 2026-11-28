@@ -772,18 +772,8 @@ has exactly ONE per-open finalizer, and every close route funnels through it:
   retired browser's OWN token cannot express this: its `onRetired` legitimately
   clears it, so "the token is clear" cannot be told apart from "someone newer
   owns the slot". (This fence guards a synchronous open during the close.)
-- **The on-demand Task Quick is NOT an overlay**: it is the first-party
-  pinned accessory as the LAST pinned row of both roots — under the whole
-  footer — and `focused` (written by the TUI
-  focus transition) is its one visibility authority. Exiting restores the
-  current seat occupant and the band collapses to zero rows (the separator
-  rule is painted by the band itself and disappears with it). Entering it is a normal
-  `setFocus(taskQuick)` from the keymap-admitted `app.tasks.open`; leaving it
-  restores the CURRENT seat occupant. Every blocking owner terminates it at
-  its own composition commit — before the new owner takes focus — and an
-  ACTIVE projection that empties exits through the component's `onEmpty`
-  (guarded to the real focused component, so a hidden empty commit never
-  re-enters the host lifecycle).
+- **Task Quick is not an overlay**: its focus, exit and geometry contract is
+  owned by [§12](#12-the-on-demand-task-quick-accessory).
 - **The Job workspace closes before its parent browser's physical hide** on an
   explicit close; on a physical disposal the workspace's own finalizer releases
   it. Either way the observer is released exactly once (per-open `releaseOnce`),
@@ -1566,48 +1556,9 @@ becomes a second authority over them or over the editor seat.
   physical retirement are the contract in §11.1 below, which extends — never
   replaces — this seam.
 
-Evidence: `test/domain/editor-seat-optional-tenant.test.ts` (B-01…B-60: activation and
-real key delivery, the REFUSE gate, PARK/restore across Question, Save Location
-and Approval including both FIFOs with a REAL suspended overlay root, the
-host-classified protocol fence on both screens for CURRENT and STALE subjects, a
-capturing overlay opened from a restore callback, a completion-abort that
-cancels the superseding flow, an ACTIVE stale subject at the input and at both
-screen-swap entries, replacement and re-entrant-close identity, a plugin editor
-HMR while parked, regular↔fullscreen, resize cycles, final disposal,
-throwing-cleanup aggregation, a cleanup that preempts the presentation and opens
-a NEWER same-type modal, the failed state's released abort binding, a cancelled
-Save presentation that mounts no frame and hides no root, the Approval A→B
-handover refusing a fresh opener, a callback-created root handed back, the
-rollback's independent repaint and seat publish with identity-preserving
-aggregation, Save preemption by a Question and by an Approval, an Approval +
-Question overlap, a capturing-overlay handoff, the PARKED History tenant, the
-`↓ view` affordance withheld while an ACTIVE tenant owns the seat, a broker
-release that must not resurrect a just-retired tenant, a failed presentation that
-advances a QUEUED successor (Question handover and approval `showNext`), a
-DOUBLY-failing approval park that still presents its queued successor, a throwing
-handover step that cannot clear the successor it installed, a failed
-presentation that cannot dequeue over the newer successor that preempted it, a
-successor that takes its own initial suspension, an auto-focused overlay that
-keeps the keyboard against the seat fallback, a successor superseded INSIDE its
-own initial suspension (the inherited roots stay hidden and the live frame keeps
-the keyboard), a settled approval that never cancels the Save Location its own
-cleanup opened, a throwing seat projection that releases the failed approval and
-keeps the queue and the optional seat usable, the flat identity/order contract of
-multiple rollback failures, a real Advanced blur/reconciliation chain that
-escapes the mount (the registered node unwound, the surviving root intact and the
-healthy tenant restored afterwards), a QUEUED approval whose mount fails rejecting
-its own promise instead of waiting forever, a re-entrant fullscreen swap inside the
-failed mount (the failed Approval unwound on the swapped screen while the
-re-mounted surviving root is never popped as a ghost), a swap interleaved with the
-Approval seat projection itself (the sheet stays projected, focused and answerable
-on the new screen while the suppressed root stays suppressed), a callback's NEWER
-focus (and a capturing overlay it mounted) inside that swap window keeping the
-keyboard against the pre-swap snapshot, an Advanced lease whose OWN mount
-interleaved a swap being re-projected in logical order through the one
-registration authority, a newer capturing overlay mounted inside the Approval
-seat window staying suspended under the blocking sheet and taking the keyboard
-when the sheet releases it, a newer owner that leaves inside the window still
-handing the keyboard to the live Approval, and input routing).
+Evidence: `test/domain/editor-seat-optional-tenant.test.ts` exercises the
+seat ownership, live input, restoration, reentrancy and failure contracts above.
+The executable suite owns its case inventory.
 
 ### 11.1 Session currentness and publication retirement
 
@@ -1659,7 +1610,8 @@ behavior is owned by [surface-behavior.md](./surface-behavior.md#task-quick);
 this section records only the seat/geometry mechanics:
 
 - It is mounted on both roots in the same physical band as the public
-  `input.widget.below` zone. The public slot keeps its registration, ordering,
+  `input.widget.below` zone, as the last pinned row under the whole Footer.
+  The public slot keeps its registration, ordering,
   visible-text contract and lifecycle untouched.
 - It is `Focusable` and keyboard-driven through the normal focus transition:
   entering is a `setFocus(taskQuick)` from the keymap-admitted
