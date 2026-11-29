@@ -183,6 +183,7 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
     activateFirstSession?(trigger: FirstSessionActivationTrigger): FirstSessionActivationAttempt
     capturePendingFirstActivation?(options?: { readonly joinedByInput?: boolean }): FirstSessionActivationAttempt | undefined
     isFirstActivationPending?(): boolean
+    isFirstOwnerDegraded?(): boolean
     beginCommandSettlement(): void
     abortCommandSettlement(): void
     settleCommandSettlement(): void
@@ -1419,6 +1420,10 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         const resolveSession = async (): Promise<string | undefined> => {
           if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) return undefined
           if (capturedActivation !== undefined || (submittedAgent === undefined && deps.session.activateFirstSession !== undefined)) {
+            if (capturedActivation === undefined && !deps.captureMatches(submittedSubject)) {
+              activationSuperseded = true
+              return undefined
+            }
             const attempt = capturedActivation ?? deps.session.activateFirstSession!('input')
             const settled: FirstSessionActivationSettlement = await attempt.promise
             if (deps.isCleanedUp()) return undefined
@@ -2876,7 +2881,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         runLocalCommand(parsed, text, persistHistory, delivery, undefined)
         return
       }
-      if (deps.liveAgent() !== undefined && deps.session.isFirstActivationPending?.() !== true) {
+      if (deps.liveAgent() !== undefined
+        && deps.session.isFirstActivationPending?.() !== true
+        && deps.session.isFirstOwnerDegraded?.() !== true) {
         runLocalCommand(parsed, text, persistHistory, delivery, deps.liveAgent()?.session.id)
         return
       }
@@ -2991,24 +2998,70 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       settleHoldForLegacyRoute()
       const firstActivationPending = deps.session.isFirstActivationPending?.() === true
       // RBS-2: immediate controls (/exit, /quit, /reload-client) and explicit
-      // session navigation (/new, /sessions, /resume, /search, /fork, /rewind)
-      // must bypass first-activation waiting even if commit C just published
-      // the owner and hydrate/catalog are still pending.
+      // session navigation (/new, /sessions, /resume, /search) bypass
+      // first-activation waiting even if commit C just published the owner and
+      // hydrate/catalog are still pending. /fork and /rewind require a real
+      // source Session and must NOT bypass to a sessionless route.
+      const bypassNavOnActivation = SESSION_NAVIGATION_COMMANDS.has(parsed.name)
+        && parsed.name !== 'fork'
+        && parsed.name !== 'rewind'
       if (firstActivationPending
-        && (IMMEDIATE_SESSIONLESS_COMMANDS.has(parsed.name)
-          || SESSION_NAVIGATION_COMMANDS.has(parsed.name))) {
+        && (IMMEDIATE_SESSIONLESS_COMMANDS.has(parsed.name) || bypassNavOnActivation)) {
         runLocalCommand(parsed, text, persistHistory, delivery, undefined)
         return
       }
       // Global / Client-local sessionless commands (e.g. /keybindings,
       // /settings, /plugins, /web, /acp, /schedule, /login, /logout, /reload)
       // open immediately without waiting for first-session activation;
-      // session-dependent controls (/model, /preset, /queue) wait for the
-      // in-flight activation to settle so they address the live Session.
-      const sessionDependentOnActivation = parsed.name === 'model' || parsed.name === 'preset' || parsed.name === 'queue'
+      // session-dependent controls (/model, /preset, /queue, /fork, /rewind)
+      // bind to the in-flight activation's exact settlement.
+      const sessionDependentOnActivation = parsed.name === 'model'
+        || parsed.name === 'preset'
+        || parsed.name === 'queue'
+        || parsed.name === 'fork'
+        || parsed.name === 'rewind'
       if (firstActivationPending && !sessionDependentOnActivation) {
         runLocalCommand(parsed, text, persistHistory, delivery, undefined)
         return
+      }
+      if (firstActivationPending && sessionDependentOnActivation) {
+        const pendingActivation = deps.session.capturePendingFirstActivation?.()
+        if (pendingActivation !== undefined) {
+          runOwned('activation-fenced session command', async () => {
+            const settled = await pendingActivation.promise
+            if (deps.isCleanedUp()) return
+            if (settled.kind === 'ready') {
+              if (!deps.scope.isCurrent(settled.scope)) {
+                deps.app().notify(`/${parsed.name} was cancelled because the session changed — try again`, 'error')
+                return
+              }
+              dispatchViaSession(text, () => persistHistory(undefined), delivery)
+              return
+            }
+            if (settled.kind === 'superseded') {
+              if (settled.reason !== 'lifecycle-aborted') {
+                deps.app().notify(`/${parsed.name} was cancelled because the session changed — try again`, 'error')
+              }
+              return
+            }
+            if (settled.kind === 'committed-not-ready') {
+              deps.app().notify(settled.message, 'error')
+              return
+            }
+            // Activation failed before a live owner existed: /model and /preset
+            // preserve their legitimate sessionless default capability while
+            // /queue, /fork, /rewind refuse truthfully without a Session.
+            if (deps.liveAgent() === undefined && (parsed.name === 'model' || parsed.name === 'preset')) {
+              runLocalCommand(parsed, text, persistHistory, delivery, undefined)
+              return
+            }
+            deps.app().notify(settled.message, 'error')
+          }, {
+            diag: deps.diag,
+            sessionId: () => deps.liveAgent()?.session.id,
+          })
+          return
+        }
       }
       const routeSessionless = (): void => {
         if (deps.liveAgent() === undefined) {
@@ -3017,11 +3070,10 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           dispatchViaSession(text, () => persistHistory(undefined), delivery)
         }
       }
-      if ((firstActivationPending && sessionDependentOnActivation)
-        || (deps.liveAgent() === undefined
-          && deps.ownership.transitionPending()
-          && !IMMEDIATE_SESSIONLESS_COMMANDS.has(parsed.name)
-          && !SESSION_NAVIGATION_COMMANDS.has(parsed.name))) {
+      if (deps.liveAgent() === undefined
+        && deps.ownership.transitionPending()
+        && !IMMEDIATE_SESSIONLESS_COMMANDS.has(parsed.name)
+        && !SESSION_NAVIGATION_COMMANDS.has(parsed.name)) {
         runOwned('transition-fenced sessionless command', async () => {
           await deps.ownership.awaitTransitionSettled()
           if (deps.isCleanedUp()) return

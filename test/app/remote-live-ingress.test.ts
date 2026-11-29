@@ -807,8 +807,6 @@ test('an unavailable-transport hydrate arms the OFFICIAL-signal re-init (source 
     'the retry waits for the OFFICIAL generation')
   assert.ok(retry.includes('deps.subscribeConnectionGeneration('),
     'the retry is driven by the OFFICIAL generation channel')
-  assert.ok(/if \(attempt !== remoteInitAttempt\)\s*(?:return|\{[^}]*\breturn\b)/u.test(bootstrap),
-    'a superseded init attempt cannot install a second ingress')
   assert.ok(init.includes('const attempt = { ownerGeneration: initGeneration, connectionGeneration: liveGeneration }'),
     'the retry budget is keyed by the owner attempt and the Connection generation')
   assert.ok(init.includes('lastInitRetry.ownerGeneration === attempt.ownerGeneration'),

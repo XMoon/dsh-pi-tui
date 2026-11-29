@@ -8,14 +8,16 @@ The TUI command registry is layered: global definitions are visible to every
 agent, and definitions registered through an agent-scoped context are visible
 only to that agent (they can shadow same-name globals). The skill catalog is
 agent-scoped too (`agentPresets.serviceFor(agent, 'skills')`), and only
-human-invocable skills may reach a human entry. A cold start with no `--session`
-has no agent, so global commands and the effective preset's human skills must
-be discoverable without creating an Agent, a Session or a Turn.
+human-invocable skills may reach a human entry. When a surface has no live
+Session (Direct cold start, unselected Workspace, explicit CLI browse/lookup/continue,
+sessionless reexec, or refused activation), global commands and the effective
+preset's human skills must remain discoverable without creating an Agent, a
+Session or a Turn.
 
 ## Cold discovery: the standing scope
 
-Opening a sessionless TUI or reading a catalog creates no Agent or Session
-and writes no Session event. There is no catalog probe. A probe session would be created through
+Catalog discovery itself never creates an Agent or Session and writes no Session
+event. There is no catalog probe. A probe session would be created through
 `agents.create()` and the base permission preset writes three durable knob
 events on `session/created`, so a probe both fails the zero-event gate and
 leaves a durable artifact. The cold surface is read through the preset's standing scope. There is no probe
@@ -43,7 +45,8 @@ CLI Browser/lookup/continue, sessionless reexec, or refused activation) keep
 the standing catalog path after Host Workspace confirmation and never create an
 Agent for catalog discovery. The first real Session's live refresh is awaited
 before its first submission; a failed or unconfirmed read keeps the committed
-owner degraded until a subsequent live refresh or reopen confirms readiness.
+owner degraded until a subsequent live refresh (`/reload` or live invalidation
+on the current transport generation) confirms readiness.
 
 ## Refresh ownership
 

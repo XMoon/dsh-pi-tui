@@ -192,9 +192,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Folder (the existing Folder-New transaction owns that create). The sessionless
   first ordinary submit follows the same admission only after the submission
   owner restored the exact draft and its attachment references: it enters the
-  existing inline Host editor prefilled with the refused proposal, Verify only
-  commits the next-create Workspace, and the user must submit again for the
-  first Session to be created. `unavailable` (a disconnected or unreadable Host)
+  existing inline Host editor prefilled with the refused proposal; on Direct,
+  Verify only commits the next-create Workspace, while on Remote with no owner
+  chooser Verify activates a blank Session for that confirmed Workspace, and in
+  both cases the user must submit again to send the prompt (never
+  auto-resubmitted). `unavailable` (a disconnected or unreadable Host)
   and `superseded` (a newer generation or selection) never navigate, an unknown
   refusal code is never guessed into one, and no post-selection create failure,
   cancellation, teardown or dropped draft opens a chooser or replays the earlier

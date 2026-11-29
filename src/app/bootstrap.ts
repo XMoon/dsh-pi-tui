@@ -2699,8 +2699,13 @@ export function applyRunnerWithRuntime(
         },
       }, { revision: hydrate.revision, transportToken: hydrate.transportToken })
       const hydratedOwner = ownership.owner()
-      if (hydratedOwner !== undefined && ownership.currentSessionId() === sessionId && ownership.generation() === initGeneration) {
-        sessionRuntime.markLiveHydrateReady(hydratedOwner, initGeneration)
+      const hydratedConnGen = remoteSources.commandSource.connectionGeneration()
+      if (hydratedOwner !== undefined
+        && ownership.currentSessionId() === sessionId
+        && ownership.generation() === initGeneration
+        && hydratedConnGen !== undefined
+        && remoteSources.commandSource.isTransportTokenCurrent(sessionId, hydrate.transportToken)) {
+        sessionRuntime.markLiveHydrateReady(hydratedOwner, initGeneration, hydratedConnGen)
       }
       // S3-R0: the Remote ingress now owns event delivery for this committed
       // owner (it is subscribed and its own hydrate→subscribe gap recovery is
@@ -3141,10 +3146,10 @@ export function applyRunnerWithRuntime(
         ...(remoteSources === undefined ? {} : {
           activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
           supersedeFirstActivation: (reason) => sessionRuntime.supersedeFirstActivation(reason),
-          onLiveCatalogApplied: (generation) => {
+          onLiveCatalogApplied: (generation, connectionGeneration) => {
             const owner = ownership.owner()
-            if (owner !== undefined && ownership.generation() === generation) {
-              sessionRuntime.markLiveCatalogReady(owner, generation)
+            if (owner !== undefined && ownership.generation() === generation && connectionGeneration !== undefined) {
+              sessionRuntime.markLiveCatalogReady(owner, generation, connectionGeneration)
             }
           },
         }),
@@ -4130,6 +4135,7 @@ export function applyRunnerWithRuntime(
           activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
           capturePendingFirstActivation: (options) => sessionRuntime.capturePendingFirstActivation(options),
           isFirstActivationPending: () => sessionRuntime.isFirstActivationPending(),
+          isFirstOwnerDegraded: () => sessionRuntime.isFirstOwnerDegraded(),
         }),
         beginCommandSettlement: () => sessionRuntime.beginCommandSettlement(),
         abortCommandSettlement: () => sessionRuntime.abortCommandSettlement(),
@@ -5790,6 +5796,24 @@ export function applyRunnerWithRuntime(
           status.updateWelcomeCard()
           status.refresh()
           if (settled.kind === 'ready' || settled.kind === 'superseded') return
+          // If normal launch activation refused/failed before creating a live
+          // owner while a confirmed Host Workspace exists, restore the standing
+          // catalog path once so true sessionless capability stays available.
+          if (ownership.currentSessionId() === undefined
+            && workspaceNextIntent.snapshot().intent?.kind === 'workspace-id') {
+            runOwned('refused activation standing catalog refresh', () => command.runner().refreshStandingCatalog(
+              command.runner().effectivePresetId,
+              'invalidation',
+            ), {
+              diag,
+              sessionId: () => ownership.currentSessionId(),
+              onResult: (outcome) => {
+                if (outcome !== undefined && outcome.kind === 'applied' && outcome.notice !== undefined) {
+                  surface.display.notify(outcome.notice, 'error')
+                }
+              },
+            })
+          }
           if (settled.joinedByInput === true) return
           surface.display.notify(settled.message, 'error')
         },

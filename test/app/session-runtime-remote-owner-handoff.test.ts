@@ -2743,3 +2743,91 @@ test('Remote first-owner activation with indeterminate create locks automatic re
   assert.equal(explicitUse.scope.sessionId, 'confirmed-ws-a')
   assert.equal(h.creates(), 2)
 })
+
+test('RBS-2 F1: published-with-error blocks implicit retries and cancelled navigation never clears the lock', async () => {
+  let failPublished = true
+  const h = firstActivationHarness({
+    onCreate: async (request) => {
+      if (failPublished) {
+        return {
+          ownership: 'current',
+          outcome: {
+            kind: 'published-with-error',
+            sessionId: 'published-host-id-1',
+            error: { code: 'attach/failed', message: 'local retain failed after Host publication' },
+          },
+        }
+      }
+      const sessionId = `explicit-${request.workspaceId}`
+      return {
+        ownership: 'current',
+        outcome: { kind: 'created', handle: { session: { id: sessionId }, client: h.retain(sessionId) } },
+      }
+    },
+  })
+  const first = await h.runtime.activateFirstSession('launch').promise
+  assert.equal(first.kind, 'published-error')
+  assert.equal(first.sessionId, 'published-host-id-1')
+  assert.equal(h.creates(), 1)
+
+  // A cancelled/aborted navigation must NOT unlock implicit retries.
+  h.runtime.supersedeFirstActivation('navigation')
+  const blocked = await h.runtime.activateFirstSession('input').promise
+  assert.equal(blocked.kind, 'published-error', 'ordinary input must not auto-create after published-with-error')
+  assert.equal(blocked.sessionId, 'published-host-id-1')
+  assert.equal(h.creates(), 1)
+
+  failPublished = false
+  const explicitUse = await h.runtime.activateFirstSession('use').promise
+  assert.equal(explicitUse.kind, 'ready')
+  assert.equal(h.creates(), 2)
+})
+
+test('RBS-2 F2: degraded readiness never mixes hydrate and catalog proofs from different transport generations', async () => {
+  const connA = { id: 'conn-a' }
+  const connB = { id: 'conn-b' }
+  const h = firstActivationHarness({
+    onInit: async (_owner, readiness) => {
+      readiness?.notReady('hydrate interrupted')
+    },
+    onCatalog: async (_owner, readiness) => {
+      readiness?.notReady('catalog interrupted')
+    },
+  })
+  const first = await h.runtime.activateFirstSession('launch').promise
+  assert.equal(first.kind, 'committed-not-ready')
+  assert.equal(h.runtime.isFirstOwnerDegraded(), true)
+
+  const owner = h.core.owner()!
+  const gen = h.core.generation()
+  h.runtime.markLiveHydrateReady(owner, gen, connA)
+  h.runtime.markLiveCatalogReady(owner, gen, connB)
+  assert.equal(h.runtime.isFirstOwnerDegraded(), true,
+    'catalog proof from connB resets hydrate proof from connA instead of mixing generations')
+
+  h.runtime.markLiveHydrateReady(owner, gen, connB)
+  assert.equal(h.runtime.isFirstOwnerDegraded(), false,
+    'hydrate and catalog proofs from the SAME transport generation clear degraded state')
+})
+
+test('RBS-2 F3: post-commit navigation supersession revokes old joined activation without rolling back published owner', async () => {
+  let releaseCatalog!: () => void
+  const catalogHeld = new Promise<void>(resolve => { releaseCatalog = resolve })
+  let catalogEntered!: () => void
+  const entered = new Promise<void>(resolve => { catalogEntered = resolve })
+  const h = firstActivationHarness({
+    onCatalog: async () => {
+      catalogEntered()
+      await catalogHeld
+    },
+  })
+  const attempt = h.runtime.activateFirstSession('launch')
+  await entered
+  assert.equal(h.core.currentSessionId(), 'actual-ws-a-1', 'owner is already published in commit C')
+  h.runtime.supersedeFirstActivation('navigation')
+  releaseCatalog()
+
+  const settled = await attempt.promise
+  assert.equal(settled.kind, 'superseded', 'post-C navigation revokes old joined input authority')
+  assert.equal(h.core.currentSessionId(), 'actual-ws-a-1', 'published owner is never rolled back')
+})

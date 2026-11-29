@@ -5559,9 +5559,8 @@ test('normal public Remote launch activates once before first turn and joins an 
   const host = await mountRemotePresentationHost(life, presetId)
   const createEntered = testGate()
   const createRelease = testGate()
-  life.defer(() => createRelease.open())
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
-  let calls!: ReturnType<typeof countOfficialSessionCalls>
+  let officialCreateDispatches = 0
   const fixture = await mountRemoteRunner(life, {
     presetId,
     host,
@@ -5574,6 +5573,7 @@ test('normal public Remote launch activates once before first turn and joins an 
       }
       const origCreate = sessions.create
       sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        officialCreateDispatches += 1
         createEntered.open()
         await createRelease.promise
         return origCreate.call(this, input)
@@ -5581,7 +5581,7 @@ test('normal public Remote launch activates once before first turn and joins an 
       life.defer(() => { sessions.create = origCreate })
     },
   })
-  calls = countOfficialSessionCalls(life, fixture)
+  life.defer(() => createRelease.open())
   await createEntered.promise
   await waitFor('composer is painted while activation create is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
   const editor = mountedEditor(fixture)
@@ -5603,7 +5603,7 @@ test('normal public Remote launch activates once before first turn and joins an 
     'normal launch plus joined first prompt creates exactly one Session')
   assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
   assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('early prompt during activation')).length, 1)
-  assert.equal(calls.creates.length, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
+  assert.equal(officialCreateDispatches, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
 })
 
 test('normal public Remote launch activates an unselected workspace zero times and reuses an eligible blank on warm launch', async (t) => {
@@ -5668,6 +5668,14 @@ test('normal public Remote launch activates an unselected workspace zero times a
     'warm normal launch reuses the eligible blank without creating a second Session',
   )
   assert.equal(hostEventTexts(host, existingBlankId, 'user/message').length, 0, 'activation starts zero user turns')
+  // Prove the warm reused blank reached genuine readiness (not just binding):
+  // a prompt submits directly to existingBlankId with zero second create.
+  const warmEditor = mountedEditor(warm)
+  warmEditor.setDraft('warm reused prompt')
+  warmEditor.submitDraft()
+  await waitFor('warm reused blank accepts prompt when ready', () =>
+    hostEventTexts(host, existingBlankId, 'user/message').some(value => value.includes('warm reused prompt')), 20_000)
+  assert.equal(warmCreates.length, 1, 'prompt on ready warm blank dispatches zero second creates')
 })
 
 test('normal public Remote launch holds live-only /plan until live catalog applies and executes on the Host', async (t) => {
@@ -5858,22 +5866,32 @@ test('explicit CLI launch intents and non-public launches do not eagerly activat
   // 1. Non-public / reexec launch (`normalPublicLaunch: false`) creates zero Sessions.
   const host1 = await mountRemotePresentationHost(life, presetId)
   const host1Sessions = host1.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  let nonPublicCreates = 0
   const nonPublic = await mountRemoteRunner(life, {
     presetId,
     host: host1,
     productionSerializer: true,
     startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: false },
     launchWorkspace: launchProof(host1.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as { create(input: unknown): Promise<unknown> }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        nonPublicCreates += 1
+        return origCreate.call(this, input)
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
   })
   await waitFor('non-public composer paints', () => nonPublic.vt.getViewport().join('\n').includes('❯'), 20_000)
-  // negative observation window: confirm non-public launch starts no background Session create
-  await new Promise<void>(resolve => setTimeout(resolve, 100))
+  assert.equal(nonPublicCreates, 0, 'non-public/reexec launch dispatches zero creates')
   assert.equal(host1Sessions.list().length, 0, 'non-public/reexec launch creates zero Sessions')
   await nonPublic.runnerFiber.dispose()
 
   // 2. Explicit `--session` browse (`sessionLaunch: { kind: 'browse' }`) creates zero Sessions.
   const host2 = await mountRemotePresentationHost(life, presetId)
   const host2Sessions = host2.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  let browseCreates = 0
   const browseLaunch = await mountRemoteRunner(life, {
     presetId,
     host: host2,
@@ -5881,10 +5899,18 @@ test('explicit CLI launch intents and non-public launches do not eagerly activat
     startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
     sessionLaunch: { kind: 'browse' },
     launchWorkspace: launchProof(host2.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as { create(input: unknown): Promise<unknown> }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        browseCreates += 1
+        return origCreate.call(this, input)
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
   })
   await waitFor('browse launch opens Session Browser', () => browseLaunch.vt.getViewport().join('\n').includes('Sessions'), 20_000)
-  // negative observation window: confirm explicit browse launch starts no background Session create
-  await new Promise<void>(resolve => setTimeout(resolve, 100))
+  assert.equal(browseCreates, 0, 'explicit browse launch dispatches zero creates')
   assert.equal(host2Sessions.list().length, 0, 'explicit browse launch creates zero Sessions')
 })
 

@@ -1332,6 +1332,10 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
       // FIFO and owner-token ordering are identical.
       const resolveSession = async (): Promise<string | undefined> => {
         if (capturedActivation !== undefined || (submittedAgent === undefined && deps.activateFirstSession !== undefined)) {
+          if (capturedActivation === undefined && !deps.isOwnerTokenCurrent(submittedSubject)) {
+            activationSuperseded = true
+            return undefined
+          }
           const attempt = capturedActivation ?? deps.activateFirstSession!('input')
           const settled = await attempt.promise
           if (deps.isDisposed()) return undefined

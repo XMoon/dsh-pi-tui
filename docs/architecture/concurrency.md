@@ -179,14 +179,15 @@ publication commits owner and completion before the generation bump/init, never
 waits for the target Host Turn to become idle, and preserves the sessionless
 draft and staged references. Only a real owner replacement clears outgoing
 unpinned stores. On Remote, normal public launch activation, explicit chooser
-Use/Verify, and a first session-required input share this same actual-id
-first-owner transaction (capturing the exact committed scope synchronously at
-publication) and require both live hydration/ingress and an applied live
-catalog for that `(owner, generation)` before reporting ready; post-commit
-hydrate/catalog failure leaves the committed owner standing as
-committed-not-ready until a current live refresh (`/reload`) or explicit reopen
-confirms readiness, without auto-replaying rejected input or issuing a second
-create. Direct keeps its deferred `commitFirstSession` path unchanged.
+Use/Verify, and a first session-required input share this actual-id first-owner
+transaction (bound to the commit-time scope) and require both live hydration
+and an applied live catalog on the same transport generation before reporting
+ready. Post-commit readiness failure leaves the committed owner standing as
+degraded until a current live refresh (`/reload` or live invalidation) or a
+new explicit Session switch confirms a ready owner, without replaying rejected
+input or issuing a second create. Known-published or indeterminate create
+failures block implicit retries until an explicit Use or committed navigation.
+Direct keeps its deferred `commitFirstSession` path unchanged.
 
 ### Fork dispatch and adoption
 

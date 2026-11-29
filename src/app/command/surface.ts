@@ -351,7 +351,7 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     ensureSession(): Promise<void>
     activateFirstSession?: TuiCommandRunner['activateFirstSession']
     supersedeFirstActivation?: TuiCommandRunner['supersedeFirstActivation']
-    onLiveCatalogApplied?(generation: number): void
+    onLiveCatalogApplied?(generation: number, connectionGeneration?: unknown): void
     awaitWorkspacePreflight?(): Promise<void>
     validateAutoWorkspace?(): Promise<boolean>
     withWriter: CommandSessionRuntime['withWriter']
@@ -986,14 +986,11 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     // is re-established here as well. Passive `skills/change` invalidations go
     // through the coalescing gate below and never re-arm.
     deps.catalog.skills.rearmSkillsChange?.()
-    const targetGeneration = deps.ownership.generation()
-    const outcome = await refresh({
+    return await refresh({
       source,
-      target: { kind: 'agent', key: targetGeneration },
+      target: { kind: 'agent', key: deps.ownership.generation() },
       agent: remoteCatalogTargetOf(sessionId),
     })
-    if (outcome.kind === 'applied') deps.session.onLiveCatalogApplied?.(targetGeneration)
-    return outcome
   }
 
   /** PR-C (TSP-7): the ONE `/model` UI entry — the registered handler's own
@@ -1350,7 +1347,16 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         installSnapshot: (next) => installed.installSnapshot(next),
         enterCatalogTransition: () => installed.enterTransition(),
       }, deps.signal, deps.diag)
-      catalogRefreshRequest = (request) => catalogCoordinator!.refresh(request)
+      // Single authoritative exit for ALL catalog refreshes (startup, switch,
+      // /reload, reconnect, and passive skills/change invalidations) so no
+      // applied live-catalog proof can be missed by first-owner readiness.
+      catalogRefreshRequest = (request) => catalogCoordinator!.refresh(request).then(outcome => {
+        if (outcome.kind === 'applied' && request.target.kind === 'agent') {
+          const connGen = deps.remoteCommandSource?.connectionGeneration()
+          deps.session.onLiveCatalogApplied?.(request.target.key, connGen)
+        }
+        return outcome
+      })
       subscribeSkillsChangeEvents()
       // M3-6 PR2 §13.3.3: the Remote-only Connection-generation
       // invalidation subscription, installed AFTER the coordinator and the
@@ -1873,12 +1879,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     // An explicit owner refresh is the ONLY place a failed private
     // invalidation stream is re-established (never a hidden retry loop).
     deps.catalog.skills.rearmSkillsChange?.()
-    return catalogRefreshRequest(request).then(outcome => {
-      if (outcome.kind === 'applied' && request.target.kind === 'agent') {
-        deps.session.onLiveCatalogApplied?.(request.target.key)
-      }
-      return outcome
-    })
+    return catalogRefreshRequest(request)
   }
   const disposeCatalog = (): void => {
     // M3-6 PR2 §13.3.6: release the Remote generation listener FIRST (a
