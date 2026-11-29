@@ -2498,7 +2498,9 @@ export function applyRunnerWithRuntime(
             remoteRefoldPending = false
             const handle = remoteIngressHandle
             const sessionId = ownership.currentSessionId()
-            if (cleanedUp || handle === undefined || sessionId === undefined) return
+            const refoldOwner = ownership.owner()
+            const refoldGeneration = ownership.generation()
+            if (cleanedUp || handle === undefined || sessionId === undefined || refoldOwner === undefined) return
             // The old window's working-fold proof is VOID: rehydrateFromWindow
             // re-seeds it from the NEW window's fold.
             invalidateWorkingFold()
@@ -2514,6 +2516,15 @@ export function applyRunnerWithRuntime(
             if (outcome === undefined) continue
             if (handle.acknowledgeWindowRefold(outcome.proof)) {
               surface.setTranscriptSearchCoverage(outcome.hasMore ? 'loaded-history-with-more' : 'loaded-history')
+              // R3-F2: a retained ingress recovers across a Connection rollover
+              // via window refold ack rather than destructive re-init; hand the
+              // exact acknowledged transport generation to first-owner readiness
+              // (a no-op once the owner is already ready).
+              if (ownership.owner() === refoldOwner
+                && ownership.currentSessionId() === sessionId
+                && ownership.generation() === refoldGeneration) {
+                sessionRuntime.markLiveHydrateReady(refoldOwner, refoldGeneration, outcome.proof.generation)
+              }
               return
             }
           }

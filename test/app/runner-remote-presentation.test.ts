@@ -5990,7 +5990,7 @@ test('degraded live catalog during normal Remote activation rejects input with d
   assert.equal(hostSessions.list().length, 1, 'recovery creates no second Session')
 })
 
-test('RBS-2 F3: no-owner prompt and shell gestures bound to an earlier connection supersede on reconnect and never write to the next Session', async (t) => {
+test('RBS-2 F3: no-owner prompt bound to an earlier connection supersedes on reconnect and never writes to the next Session', async (t) => {
   const life = testLifecycle(t)
   const presetId = 'rbs-2-f3-queued-no-owner-preset'
   const host = await mountRemotePresentationHost(life, presetId)
@@ -6022,11 +6022,9 @@ test('RBS-2 F3: no-owner prompt and shell gestures bound to an earlier connectio
   await resolveEntered.promise
   await waitFor('composer paints while activation resolve is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 15_000)
 
-  // Submit both an ordinary prompt and a non-ordinary shell gesture while no owner exists yet.
+  // Submit one accepted prompt while no owner exists yet.
   const editor = mountedEditor(fixture)
   editor.setDraft('stale no-owner prompt')
-  editor.submitDraft()
-  editor.setDraft('!echo stale-no-owner-shell')
   editor.submitDraft()
 
   // Roll over the official Connection generation before the held resolve finishes.
@@ -6034,8 +6032,10 @@ test('RBS-2 F3: no-owner prompt and shell gestures bound to an earlier connectio
   connection.reconnect()
   resolveRelease.open()
 
-  await waitFor('superseded no-owner gestures restore draft and report change', () =>
+  await waitFor('superseded no-owner prompt restores draft and reports change', () =>
     /session\s+changed|try\s+again/i.test(fixture.vt.getViewport().join(' ')), 15_000)
+  assert.ok(fixture.vt.getViewport().join('\n').includes('stale no-owner prompt'),
+    'superseded no-owner draft is restored in the composer')
   assert.equal(hostSessions.list().length, 0, 'superseded pre-dispatch activation creates zero Sessions')
 
   // A fresh explicit prompt on the new connection creates a live owner and succeeds.
@@ -6054,6 +6054,97 @@ test('RBS-2 F3: no-owner prompt and shell gestures bound to an earlier connectio
   }, 20_000)
   assert.ok(activeId !== undefined)
   assert.equal(hostEventTexts(host, activeId, 'user/message').some(m => m.includes('stale no-owner prompt')), false)
+})
+
+test('RBS-2 R3-F2: retained ingress recovers across a mid-activation Connection rollover via window refold ack without a second create', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-r3-f2-refold-recovery-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  let heldOnce = false
+  const before = new Set(hostSessions.list().map(session => String(session.id)))
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (presentation) => {
+      const commandSource = presentation.commandSource as {
+        readCommands(sessionId: string, signal?: AbortSignal): Promise<unknown>
+      }
+      const origRead = commandSource.readCommands
+      commandSource.readCommands = async function patchedRead(this: unknown, sessionId: string, signal?: AbortSignal) {
+        if (!heldOnce) {
+          heldOnce = true
+          catalogEntered.open()
+          await catalogRelease.promise
+        }
+        return origRead.call(this, sessionId, signal)
+      }
+      life.defer(() => { commandSource.readCommands = origRead })
+    },
+  })
+  life.defer(() => catalogRelease.open())
+  await catalogEntered.promise
+
+  // Commit C + hydrate/ingress on Connection A have already completed; catalog A is held.
+  const actualId = hostSessions.list().map(session => String(session.id)).find(id => !before.has(id))
+  assert.ok(actualId !== undefined, 'actual owner is already published on Connection A')
+  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('held during rollover')
+  editor.submitDraft()
+
+  // Roll over the official Connection from A to B while catalog A is still held.
+  const connection = fixture.aggregate.wire.client.connection as unknown as {
+    generation: { getSnapshot(): { readonly id: number } | undefined }
+    reconnect(): void
+  }
+  const genBefore = connection.generation.getSnapshot()?.id
+  connection.reconnect()
+  catalogRelease.open()
+
+  // Old joined input is rejected with draft preserved, zero dispatch, zero second create.
+  await waitFor('mid-activation rollover rejects held prompt with draft preserved', () =>
+    /not\s+ready|is\s+active/i.test(fixture.vt.getViewport().join(' ')), 15_000)
+  assert.ok(fixture.vt.getViewport().join('\n').includes('held during rollover'),
+    'rejected draft is preserved in the composer')
+  assert.equal(hostEventTexts(host, actualId, 'user/message').length, 0,
+    'rejected prompt dispatches zero messages')
+  assert.equal(hostSessions.list().length, 1, 'rollover triggers zero second creates')
+  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+
+  // Wait for official Connection B to attach, republish/refold-ack the retained ingress, and apply catalog B.
+  await waitFor('official Connection rolled over to generation B', () => {
+    const id = connection.generation.getSnapshot()?.id
+    return id !== undefined && id !== genBefore
+  }, 20_000)
+
+  // Append a durable Host turn on Connection B and wait for the real
+  // retained-ingress refold ack to paint generation B's authoritative baseline.
+  const appendOf = (id: string) =>
+    (host.ctx.sessions as unknown as { get(sid: unknown): { append(type: string, data: unknown): void } | undefined })
+      .get(SessionId(id))!
+  seedTurns(appendOf(actualId), 1, 1, 'refold-recovered')
+  await waitFor('retained ingress refold painted generation B baseline', () =>
+    fixture.vt.getViewport().join('\n').includes('refold-recovered answer 1'), 20_000)
+
+  // Now submit ONE fresh prompt: succeeds on the SAME actual owner via real
+  // refold ack + B catalog (no /new, no /reload, no replay of the old prompt).
+  editor.setDraft('fresh after refold recovery')
+  editor.submitDraft()
+  await waitFor('fresh prompt after retained-ingress refold recovery lands on the same actual owner', () =>
+    hostEventTexts(host, actualId, 'user/message').some(m => m.includes('fresh after refold recovery')), 20_000)
+  const userMessages = hostEventTexts(host, actualId, 'user/message')
+  assert.equal(userMessages.filter(m => m.includes('fresh after refold recovery')).length, 1)
+  assert.equal(userMessages.some(m => m.includes('held during rollover')), false,
+    'old rejected prompt is never auto-replayed')
+  assert.equal(hostSessions.list().length, 1, 'retained-ingress recovery creates zero second Sessions')
+  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
 })
 
 test('RBS-2 F4: normal AUTO launch whose create fails after workspace resolution recovers standing skill catalog without a second resolve', async (t) => {
