@@ -521,10 +521,9 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       assertExit(damagedStatus, 0, 'daemon status with damaged payload')
       const damagedFields = statusFields(damagedStatus)
       assert(damagedFields.host === 'ready' && damagedFields.pid === String(hostPid)
-        && damagedFields.instance === instanceId.slice(0, 8) && damagedFields.compatibility === 'unknown',
-      `damaged status lost the Host identity or compatibility projection: ${JSON.stringify(damagedFields)}`)
-      assert(damagedStatus.stderr === 'dsh-pi-tui daemon: warning: installed build fingerprint unavailable; compatibility is unknown\n',
-        `damaged status emitted the wrong diagnostic: ${JSON.stringify(damagedStatus.stderr)}`)
+        && damagedFields.instance === instanceId.slice(0, 8) && damagedFields.compatibility === 'compatible',
+      `damaged status lost the Host identity or runtime compatibility: ${JSON.stringify(damagedFields)}`)
+      assert(damagedStatus.stderr === '', `damaged status emitted an obsolete build diagnostic: ${JSON.stringify(damagedStatus.stderr)}`)
 
       const damagedLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
       assertExit(damagedLogs, 0, 'daemon logs with damaged payload')
@@ -542,7 +541,7 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       assertExit(warm, 0, 'warm daemon start with damaged payload')
       const warmFields = statusFields(warm)
       assert(warmFields.host === 'ready' && warmFields.pid === String(hostPid)
-        && warmFields.instance === instanceId.slice(0, 8) && warmFields.compatibility === 'unknown',
+        && warmFields.instance === instanceId.slice(0, 8) && warmFields.compatibility === 'compatible',
       `warm start did not reuse the exact damaged-payload Host: ${JSON.stringify(warmFields)}`)
 
       const damagedRestart = runCli(installation, ['daemon', 'restart'])
@@ -558,7 +557,7 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       trace('ds01-damaged-payload-ready', {
         hostPid,
         instance: instanceId.slice(0, 8),
-        compatibility: 'unknown',
+        compatibility: 'compatible',
         restartRefused: true,
         singleHost: true,
       })

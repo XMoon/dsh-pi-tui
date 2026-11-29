@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
@@ -388,7 +388,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
           writeFileSync(launchPath, originalLaunch, { mode: 0o600 })
         }
         pass('pre-auth-host-negatives', { staleRegistry: true, invalidAuth: true })
-        first = await attach(scene, host)
+        const damagedLink = join(dirname(nativeEntry), 'ds01r-unused-dangling.mjs')
+        symlinkSync(join(scene.installation.dshHome, 'ds01r-missing-payload.mjs'), damagedLink)
+        try {
+          first = await attach(scene, host)
+        } finally {
+          unlinkSync(damagedLink)
+        }
         const initial = ok(first.status(), 'initial status')
         const identity = statusIdentity(initial)
         expect(identity.scopeId).toBe(scene.scope.scopeId)

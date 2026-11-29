@@ -679,7 +679,8 @@ function listInstalledDistFiles(packageRoot: string): readonly string[] {
  * Fingerprint the actual installed payload. Every regular `dist/**` `.mjs`
  * contributes `relative-posix-name NUL sha256(content) LF` in UTF-8 byte
  * order; the bundle and DSH versions close the stream. The value is computed
- * once by the Host at startup and once by each Client from its own install.
+ * once by the Host at startup and by surface Client startup/reexec paths that
+ * need exact process identity.
  */
 export function computeBuildId(packageRoot: string, dshVersion: string): string {
   if (dshVersion === '') throw new Error('local scope: the installed DSH version must not be empty')

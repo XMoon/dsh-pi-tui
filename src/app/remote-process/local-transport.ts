@@ -19,16 +19,14 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
-import {
-  LocalScopeError,
-  type LocalScope,
-} from './local-scope.ts'
+import { LocalScopeError } from './local-scope.ts'
 import {
   assertRecordedHostKernelIdentityCurrent,
   connectForCookie,
   readLaunchMaterial,
   readLocalRecord,
   sameLocalInstanceRecord,
+  type LocalDiscoveryScope,
   type LocalInstanceRecord,
   type VerifiedLocalHost,
 } from './local-discovery.ts'
@@ -131,7 +129,7 @@ export interface StartLocalTransportOptions {
   /** Authenticated Host candidate and this Client process's Cookie. */
   readonly host: VerifiedLocalHost
   /** Client scope used to re-check the authenticated Host identity. */
-  readonly scope: LocalScope
+  readonly scope: LocalDiscoveryScope
   /** Client entry diagnostics sink for the owned socket-opening task. */
   readonly diag: Diag
   /** Qualification-only read-only observer of the official WebSocket carrier.
@@ -768,7 +766,7 @@ function waitForFirstGeneration(
  * generation is ready. A Host replacement between authentication and
  * `connected` is terminal; no operation is replayed.
  */
-function assertIdentityStillCurrent(scope: LocalScope, expected: LocalInstanceRecord): void {
+function assertIdentityStillCurrent(scope: LocalDiscoveryScope, expected: LocalInstanceRecord): void {
   const current = readLocalRecord(scope)
   if (current === undefined) {
     throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'local transport: the Host registry disappeared before connected')
