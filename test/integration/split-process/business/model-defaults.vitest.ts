@@ -90,6 +90,10 @@ async function closeModelPanel(client: SplitProcessClient, label: string): Promi
   }
 }
 
+function footerText(frame: string): string {
+  return frame.split('\n').filter(line => line.trim() !== '').slice(-3).join('\n')
+}
+
 function userMessageText(event: { type?: string; data?: Record<string, any> }): string | undefined {
   if (event.type !== 'user/message') return undefined
   const data = event.data
@@ -149,7 +153,7 @@ async function saveDefaultModel(client: SplitProcessClient, modelId: string, lab
   }
 }
 
-async function assertHostDefaultRoute(client: SplitProcessClient, expectedModel: string, otherModel: string, label: string): Promise<void> {
+async function assertHostDefaultRoute(client: SplitProcessClient, expectedModel: string, otherModel: string, label: string): Promise<string> {
   await openModelPanel(client, `${label} open`)
   await filterModel(client, expectedModel, `${label} filter ${expectedModel}`)
   const expectedFrame = await waitForFrame(
@@ -173,6 +177,7 @@ async function assertHostDefaultRoute(client: SplitProcessClient, expectedModel:
   expect(otherRow).toBeDefined()
   expect(otherRow).not.toContain('[default]')
   await closeModelPanel(client, `${label} close other`)
+  return expectedFrame
 }
 
 async function exitClientNormally(client: SplitProcessClient, label: string): Promise<void> {
@@ -315,13 +320,23 @@ test('persists sessionless model defaults in Host receive order and reconciles a
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
     await assertSameHost(scene, host1, host1Facts, 'after D ACK-loss reconcile')
 
+    // Leave the shared profile on the no-effort c1 route. Host #2 will add
+    // reasoning metadata to THAT route, so the default write stays absent
+    // effort while the display derives low from the real catalog.
+    await saveDefaultModel(clientA, BASE_MODEL, 'model-defaults pre-reasoning c1 setup')
+    await assertHostDefaultRoute(clientA, BASE_MODEL, TARGET_MODEL, 'model-defaults pre-reasoning c1 readback')
+    expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
+      provider: PROVIDER,
+      model: BASE_MODEL,
+    })
+
     await exitClientNormally(clientD, 'model-defaults-d')
     await exitClientNormally(clientB, 'model-defaults-b')
     await exitClientNormally(clientA, 'model-defaults-a')
     await scene.stopHost(host1)
 
     // ── 5. Cold Host #2 + fresh Client C first actual request/header ────────
-    const host2 = await scene.startHost({ scenario: 'model-defaults' })
+    const host2 = await scene.startHost({ scenario: 'model-defaults', reasoningEffort: true })
     const host2Facts = (await scene.hostStatus(host2)).localHost
     expect(host2Facts?.instanceId).not.toBe(host1Facts?.instanceId)
     expect(host2Facts?.hostPid).not.toBe(host1Facts?.hostPid)
@@ -342,7 +357,11 @@ test('persists sessionless model defaults in Host receive order and reconciles a
     expect(clientC.ready.surfaceMounted).toBe(true)
     expect(clientC.ready.hostPid).toBe(host2.ready.localHost?.hostPid)
 
-    await assertHostDefaultRoute(clientC, TARGET_MODEL, BASE_MODEL, 'model-defaults C cold readback')
+    await assertHostDefaultRoute(clientC, BASE_MODEL, TARGET_MODEL, 'model-defaults C cold readback')
+    expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
+      provider: PROVIDER,
+      model: BASE_MODEL,
+    })
     expect(await scene.sessionIds()).toEqual([...idsBefore])
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
 
@@ -416,9 +435,81 @@ test('persists sessionless model defaults in Host receive order and reconciles a
     const requestHeader = turnInterval.find(event => event.type === 'request/header')
     expect(requestHeader, `first request/header inside turn ${String(turnNumber)}`).toBeDefined()
     expect(requestHeader?.data?.header?.config?.provider).toBe(PROVIDER)
-    expect(requestHeader?.data?.header?.config?.model).toBe(TARGET_MODEL)
+    expect(requestHeader?.data?.header?.config?.model).toBe(BASE_MODEL)
     expect(assistantSeq).toBeLessThan(turnEndSeq)
 
+    // A real ordinary blank created by official /new (no prompt and no local
+    // /model) follows the Host default; a live recorded Session does not.
+    const clientE = await scene.startClient({
+      label: 'model-defaults-e',
+      ...clientDirectories(scene, 'model-defaults-e'),
+    })
+    uiClients.push(clientE)
+    await waitForFrame(clientE, frame => frame.includes('❯'), 'model-defaults E composer ready', 60_000)
+    await clientE.press('Ctrl+U')
+    await clientE.submit('/new')
+    const eager = await clientE.waitForSurfaceStatus(
+      record => record.sessionOpen === true && typeof record.openSessionId === 'string',
+      'model-defaults E official blank Session opened',
+    )
+    const eagerId = String(eager.openSessionId)
+    expect(eagerId).not.toBe(sessionId)
+    await scene.waitForHostSessionHeader(eagerId, 'model-defaults E durable blank header')
+    const eagerEventsBefore = scene.sessionEvents(eagerId) ?? []
+    expect(eagerEventsBefore.some(event => event.type === 'user/message' || event.type === 'turn/start')).toBe(false)
+    expect(eagerEventsBefore.some(event => event.type === 'model/selection' || event.type === 'request/header')).toBe(false)
+    const eagerFrameBefore = await waitForFrame(clientE,
+      frame => footerText(frame).includes(`${PROVIDER}/${BASE_MODEL} @low`),
+      'model-defaults E blank displays the real c1 default effort', 60_000)
+    expect(footerText(eagerFrameBefore).includes(`${PROVIDER}/${BASE_MODEL} @low`)).toBe(true)
+
+    const defaultSwitcher = await scene.startClient({
+      label: 'model-defaults-default-switcher',
+      ...clientDirectories(scene, 'model-defaults-default-switcher'),
+    })
+    uiClients.push(defaultSwitcher)
+    const baselineFrame = await assertHostDefaultRoute(
+      defaultSwitcher, BASE_MODEL, TARGET_MODEL, 'model-defaults switcher baseline',
+    )
+    expect(baselineFrame.includes('[low]')).toBe(true)
+    const eventsBeforeDefaultSwitch = scene.sessionEvents(sessionId) ?? []
+    await saveDefaultModel(defaultSwitcher, TARGET_MODEL, 'model-defaults switcher changes Host default')
+    await assertHostDefaultRoute(defaultSwitcher, TARGET_MODEL, BASE_MODEL, 'model-defaults switched default readback')
+    expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
+      provider: PROVIDER,
+      model: TARGET_MODEL,
+    })
+    const eagerFrameAfter = await waitForFrame(clientE,
+      frame => footerText(frame).includes(`${PROVIDER}/${TARGET_MODEL}`),
+      'model-defaults E blank follows the new Host default without a prompt', 60_000)
+    expect(footerText(eagerFrameAfter).includes('@low')).toBe(false)
+    await waitForFrame(clientC, frame => footerText(frame).includes(`${PROVIDER}/${BASE_MODEL} @low`),
+      'model-defaults C Footer keeps its recorded selection and display effort', 60_000)
+    expect((await clientE.waitForSurfaceStatus(
+      record => record.openSessionId === eagerId,
+      'model-defaults E keeps the same blank Session across the peer default change',
+    )).openSessionId).toBe(eagerId)
+    expect((await clientC.waitForSurfaceStatus(
+      record => record.openSessionId === sessionId,
+      'model-defaults C keeps the same recorded Session across the peer default change',
+    )).openSessionId).toBe(sessionId)
+    const eagerEventsAfter = scene.sessionEvents(eagerId) ?? []
+    expect(eagerEventsAfter.some(event => event.type === 'user/message' || event.type === 'turn/start')).toBe(false)
+    expect(eagerEventsAfter.filter(event => event.type === 'model/selection' || event.type === 'request/header').length,
+      'a default update must not write the blank Session').toBe(0)
+    expect((await scene.sessionIds()).sort()).toEqual([...idsBefore, sessionId, eagerId].sort())
+    const eventsAfterDefaultSwitch = scene.sessionEvents(sessionId) ?? []
+    expect(eventsAfterDefaultSwitch.filter(event => event.type === 'model/selection').length,
+      'a peer default change must not write a Session model selection').toBe(
+      eventsBeforeDefaultSwitch.filter(event => event.type === 'model/selection').length,
+    )
+    expect(eventsAfterDefaultSwitch.filter(event => event.type === 'request/header').length,
+      'a display refresh must not fabricate a model request').toBe(
+      eventsBeforeDefaultSwitch.filter(event => event.type === 'request/header').length,
+    )
+
+    await exitClientNormally(defaultSwitcher, 'model-defaults-default-switcher')
+    await exitClientNormally(clientE, 'model-defaults-e')
     await exitClientNormally(clientC, 'model-defaults-c')
     await scene.stopHost(host2)
   } catch (error) {

@@ -61,4 +61,12 @@ export class GenerationCache<T> {
     if (this.value === undefined || !Object.is(this.tag, tag)) return undefined
     return this.detach(this.value)
   }
+
+  /** Read one narrow projection of the current cached value without cloning
+   *  the whole snapshot. The callback MUST return a detached scalar/object and
+   *  must never expose or mutate the cached value itself. */
+  project<Result>(tag: unknown, project: (value: T) => Result): Result | undefined {
+    if (this.value === undefined || !Object.is(this.tag, tag)) return undefined
+    return project(this.value)
+  }
 }

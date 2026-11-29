@@ -1482,13 +1482,15 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           : (deps.remoteFacts?.running(sessionId) ?? false),
         sessionRouting: (sessionId) => {
           if (deps.backend.kind !== 'direct') {
-            // §3.2: provider/model from the modelSelection projection, cwd
-            // from the official session row — never the Client cwd as if it
-            // were the Host session cwd.
+            // Provider/model use the SAME effective-selection port as the
+            // picker/status: a legal empty Session follows the current Host
+            // default, while an absent/malformed/pre-hydration projection stays
+            // unknown. Cwd remains the exact Session's own status fact.
+            const selection = deps.backend.catalog.models.sessionSelection(sessionId)
             const facts = deps.remoteFacts?.sessionStatus(sessionId)
             return {
-              provider: facts?.model?.provider,
-              model: facts?.model?.model,
+              provider: selection?.provider,
+              model: selection?.model,
               cwd: facts?.cwd ?? '',
             }
           }

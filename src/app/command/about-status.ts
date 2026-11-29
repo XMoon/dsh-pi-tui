@@ -40,6 +40,7 @@
 
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
+import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import {
   aboutFactRows,
   serializeAboutStatus,
@@ -50,6 +51,7 @@ import {
 import type { SessionStatsFacts } from '../../domain/status/stats.ts'
 import type { LiveSessionScope, SessionScope } from '../session/scope.ts'
 import type { SessionStatusProjection } from '../../runtime/session-reader-port.ts'
+import type { ModelSelectionValue } from '../../domain/session/model-selection.ts'
 
 /** The injected read operations. All are NONCREATING reads: none may call
  * `requireLiveSessionScope`, `ensureSession`, or any Host write. */
@@ -64,6 +66,14 @@ export interface AboutStatusControllerOps {
   currentSessionStats(scope: LiveSessionScope, signal?: AbortSignal): Promise<SessionStatsFacts | undefined>
   /** The ONE Session-scoped official status read of the EXACT id. */
   readSessionStatus(sessionId: string): SessionStatusProjection | undefined
+  /** Join the existing model-directory read on entry/refresh. A failure is
+   *  isolated to the Model/Effort group and never discards other facts. */
+  loadModelDirectory?(): Promise<unknown>
+  /** The current ordinary-main effective model selection. `undefined` is
+   *  unknown, never permission to borrow the global default. */
+  readEffectiveModel?(sessionId: string): ModelSelectionValue | undefined
+  /** Display-only exact-model provider-default effort. */
+  displayModelEffort?(selection: ModelSelectionValue): string | undefined
   /** TRUE when the last `sessionStatus()` read for this id FAILED (the
    *  projection authority threw): an `undefined` status then means UNKNOWN,
    *  never an ordinary absence. Absent method = no failure signal. */
@@ -318,6 +328,15 @@ export class AboutStatusController {
     try {
       const stale = (): boolean =>
         this.disposed || epoch !== this.epoch || !this.ops.isSessionScopeCurrent(scope)
+      try {
+        const directory = this.ops.loadModelDirectory?.()
+        if (directory !== undefined) await directory
+      } catch (error) {
+        // The Model/Effort group degrades independently; recorded selection
+        // facts may still be readable, and stats/configuration stay valid.
+        this.ops.diag.warn('about model directory read failed', { error: safeErrorMessage(error) })
+      }
+      if (stale()) return
       const stats = await this.readStats(scope)
       if (stale()) return
       // The projection read is SYNCHRONOUS and atomic with its failure bit;
@@ -346,10 +365,26 @@ export class AboutStatusController {
       // (`projectionUnavailable` → the state row), never a fabricated frame.
       const projectionStatus = projection?.status
       const projectionUnavailable = projectionStatus === undefined
+      let model: ModelSelectionValue | undefined
+      try {
+        const selected = this.ops.readEffectiveModel === undefined
+          ? projectionStatus?.model
+          : this.ops.readEffectiveModel(scope.sessionId)
+        if (selected !== undefined && selected.reasoningEffort === undefined) {
+          const effort = this.ops.displayModelEffort?.(selected)
+          model = effort === undefined ? selected : { ...selected, reasoningEffort: effort }
+        } else {
+          model = selected
+        }
+      } catch (error) {
+        this.ops.diag.warn('about effective model read failed', { error: safeErrorMessage(error) })
+      }
       this.publish(viewOf(epoch, this.ops.versionFacts, this.ops.backendKind, {
         kind: projectionUnavailable && stats === undefined ? 'unavailable' : 'ready',
         sessionId: scope.sessionId,
-        ...(projectionStatus === undefined ? {} : this.factsOfProjection(projectionStatus)),
+        ...(projectionStatus === undefined && model === undefined
+          ? {}
+          : this.factsOfProjection(projectionStatus, model)),
         // The projection's OWN failure/absence state word, independent of the
         // stats groups — the ATOMICALLY captured bit distinguishes a thrown
         // authority (`Projection: Failed`) from an answered absence
@@ -422,7 +457,7 @@ export class AboutStatusController {
 
   /** The projection's present facts (each only when its authority answered;
    *  never a fallback from process.cwd() or UI defaults). */
-  private factsOfProjection(status: SessionStatusProjection): {
+  private factsOfProjection(status: SessionStatusProjection | undefined, model: ModelSelectionValue | undefined): {
     readonly title?: string
     readonly provider?: string
     readonly model?: string
@@ -431,12 +466,12 @@ export class AboutStatusController {
     readonly cwd?: string
   } {
     return {
-      ...(status.title === undefined ? {} : { title: status.title }),
-      ...(status.model?.provider === undefined ? {} : { provider: status.model.provider }),
-      ...(status.model?.model === undefined ? {} : { model: status.model.model }),
-      ...(status.model?.reasoningEffort === undefined ? {} : { effort: status.model.reasoningEffort }),
-      ...(status.preset === undefined ? {} : { preset: status.preset }),
-      ...(status.cwd === undefined ? {} : { cwd: status.cwd }),
+      ...(status?.title === undefined ? {} : { title: status.title }),
+      ...(model === undefined ? {} : { provider: model.provider }),
+      ...(model === undefined ? {} : { model: model.model }),
+      ...(model?.reasoningEffort === undefined ? {} : { effort: model.reasoningEffort }),
+      ...(status?.preset === undefined ? {} : { preset: status.preset }),
+      ...(status?.cwd === undefined ? {} : { cwd: status.cwd }),
     }
   }
 

@@ -166,9 +166,15 @@ test('starts one real public daemon Client and Host from the installed CLI', asy
     const sessionId = await scene.waitForNewSessionId(before, 'public cold activated Session')
     const header = await scene.waitForHostSessionHeader(sessionId, 'public cold Session header')
     expect(header.type, 'the durable Session header').toBe('session')
+    await waitForFrameMatch(launch, frame => frame.split('\n').filter(line => line.trim() !== '').slice(-3).join('\n').includes('stub/stub'),
+      'public cold Footer shows the real Host model before the first prompt')
+    // Sample durable events only after the Footer observation: an earlier empty
+    // snapshot says nothing about writes caused while the frame was settling.
     const preSubmitEvents = scene.sessionEvents(sessionId) ?? []
     expect(preSubmitEvents.some(event => event.type === 'user/message' || event.type === 'turn/start'),
       'normal cold launch activates one Session with zero user/message or turn/start before input').toBe(false)
+    expect(preSubmitEvents.some(event => event.type === 'model/selection' || event.type === 'request/header'),
+      'configuration observation must not write a model selection or request before input').toBe(false)
 
     await launch.submit('public cold start')
     await scene.waitForSessionEvent(sessionId, 0,

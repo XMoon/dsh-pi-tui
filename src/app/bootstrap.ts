@@ -133,6 +133,7 @@ import { createPromptPresenceClient, type PromptPresenceClient } from './remote/
 import { installTuiPromptTurnLatch } from './agent/turn-policy.ts'
 import { createProfileDaemonAdmin, profileDaemonAdminRun, resolveDirectDaemonAdminProfile } from '../app/remote-process/local-profile-daemon-admin.ts'
 import type { ModelSelectionDto } from '../runtime/catalog-port.ts'
+import { SupersededReadError } from '../runtime/read-error.ts'
 import { selectApplicationRuntime } from './bootstrap/runtime-selection.ts'
 import { createPresentationBridge } from './bootstrap/presentation-bridge.ts'
 import { createTaskSource } from './bootstrap/task-source.ts'
@@ -2524,6 +2525,7 @@ export function applyRunnerWithRuntime(
                 && ownership.currentSessionId() === sessionId
                 && ownership.generation() === refoldGeneration) {
                 sessionRuntime.markLiveHydrateReady(refoldOwner, refoldGeneration, outcome.proof.generation)
+                backend.catalog.models.markSessionCurrent?.(sessionId)
               }
               return
             }
@@ -2687,6 +2689,7 @@ export function applyRunnerWithRuntime(
           if (changedKeys.includes('title') || changedKeys.includes('goal') || changedKeys.includes('todos')) {
             presentation.applySessionCurrentFacts(id)
           }
+          if (changedKeys.includes('modelSelection')) backend.catalog.models.markSessionCurrent?.(id)
           status.refresh()
           status.updateWelcomeCard()
           // The effective working directory owns the OSC 0 identity fallback:
@@ -2722,6 +2725,10 @@ export function applyRunnerWithRuntime(
         && hydratedConnGen !== undefined
         && remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, hydrate.transportToken)) {
         sessionRuntime.markLiveHydrateReady(hydratedOwner, initGeneration, hydratedConnGen)
+        // Projection faces have no public generation watermark and can retain
+        // pre-reset values during reconnect. This fenced official hydration is
+        // the model catalog's proof that the current binding may answer again.
+        backend.catalog.models.markSessionCurrent?.(sessionId)
       }
       // S3-R0: the Remote ingress now owns event delivery for this committed
       // owner (it is subscribed and its own hydrate→subscribe gap recovery is
@@ -3478,6 +3485,12 @@ export function applyRunnerWithRuntime(
       model: {
         selection: () => model.selected.current,
         currentOf: (agent) => model.currentOf(agent),
+        ...(remoteSources === undefined ? {} : {
+          effectiveSelection: (sessionId: string) => detachedModelSelection(
+            backend.catalog.models.displaySessionSelection?.(sessionId),
+          ),
+          displayEffort: (selection) => backend.catalog.models.displayEffort?.(selection),
+        }),
         defaultSelection: () => model.currentDefault(),
         defaultUnavailable: () => model.defaultUnavailable(),
         marker: () => model.currentMarker(),
@@ -3748,6 +3761,9 @@ export function applyRunnerWithRuntime(
      * failure before that assignment has nothing to retire.
      */
     let exitIntentDisposeRef: (() => void) | undefined
+    /** Remote model-directory observer, installed only after the runner's
+     *  surface wiring and released with that mounted surface. */
+    let disposeModelDirectory: (() => void) | undefined
     const surfaceLifecycle = createSurfaceLifecycle({
       diag,
       isCleanedUp: () => cleanedUp,
@@ -3765,6 +3781,7 @@ export function applyRunnerWithRuntime(
       // Late-bound: the coordinator is created beside the exit controller
       // below; a startup failure before that assignment has nothing to retire.
       disposeExitIntent: () => exitIntentDisposeRef?.(),
+      disposeModelDirectory: () => disposeModelDirectory?.(),
       disposeViewer: () => viewerRef?.dispose(),
       clearDraftImages: () => draftImages.clear(),
       clearDraftFiles: () => draftFiles.clear(),
@@ -5543,6 +5560,23 @@ export function applyRunnerWithRuntime(
     // The pre-mount snapshot installs SYNCHRONOUSLY inside registration —
     // the first terminal input cannot arrive before this call stack unwinds.
     command.register({ snapshot: initialSnapshot, skills: initialSkills })
+    if (remoteSources !== undefined) {
+      // The model directory is a mounted-surface observation, not a startup or
+      // activation barrier. Its adapter installs event subscriptions before the
+      // initial asynchronous read; this seam supplies only task ownership.
+      disposeModelDirectory = backend.catalog.models.subscribeDirectoryChanges?.(() => {
+        if (cleanedUp) return
+        status.refresh()
+        status.updateWelcomeCard()
+      }, (label, task) => {
+        runOwned(label, task, {
+          diag,
+          sessionId: () => ownership.currentSessionId(),
+          isCancellation: error => error instanceof SupersededReadError || lifecycleController.signal.aborted,
+          onResult: () => {},
+        })
+      })
+    }
     // Remote sessionless startup: the FIRST standing read waits for the Host
     // Workspace preflight to commit the confirmed WorkspaceId, then runs the
     // SAME coordinator refresh the Sessions directory actions use. Without a

@@ -30,7 +30,7 @@ import type { SessionWriter } from '../../runtime/session-writer-port.ts'
 import type { SubagentPort } from '../../runtime/subagent-port.ts'
 import type { RemoteConnectionGenerationSource, RemoteSessionsReadSource } from '../../runtime/remote/session-reader-remote.ts'
 import type { PiTuiSkillsRemotes } from '../../runtime/remote/skill-remote.ts'
-import type { RemoteLlmRemotes, RemoteModelRemotes, RemoteModelSessionsSource } from '../../runtime/remote/model-remote.ts'
+import type { RemoteLlmRemotes, RemoteModelDirectoryEvents, RemoteModelRemotes, RemoteModelSessionsSource } from '../../runtime/remote/model-remote.ts'
 import type { RemotePendingSessionsSource } from '../../runtime/remote/pending-input-reader-remote.ts'
 import type { RemoteWriteSessionsSource } from '../../runtime/remote/session-writer-remote.ts'
 import type { RemoteSerializerSessionsSource } from '../../runtime/remote/prompt-serializer-remote.ts'
@@ -306,7 +306,14 @@ export function createRemoteM3ASemantics(
   // the same method-bound `$on` seat, never a second transport and never a
   // duplicate durable status registry (the Session Manager remains the store).
   const sessionStatusEvents = remote.$on.bind(remote) as unknown as RemoteSessionStatusEventsLike
-  const modelCatalog = new RemoteModelCatalog(remote.session, sessions, generation, remote.llm, remote.piTuiDefaultModel)
+  const modelCatalog = new RemoteModelCatalog(
+    remote.session,
+    sessions,
+    generation,
+    remote.llm,
+    remote.piTuiDefaultModel,
+    { $on: forwardedEvents } as unknown as RemoteModelDirectoryEvents,
+  )
   const interaction = new RemoteInteractionPort({
     sessions,
     remote: { userQuestions: remote.userQuestions, $on: forwardedEvents },
