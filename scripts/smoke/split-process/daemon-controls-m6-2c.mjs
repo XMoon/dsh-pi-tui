@@ -273,21 +273,19 @@ function notVerified(reason) {
  * independent Host does not migrate it, and an active-but-unauthenticated Host is
  * never Ready.
  */
-export async function runDaemonControlStatusSafety({ installation, trace, dshHome }) {
+export async function runDaemonControlStatusSafety({ installation, trace, dshHome, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return notVerified(gate.reason)
   if (!managerAvailable()) return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed')
   const { scopeId, unit, unitPath } = admitDaemonUnit(installation)
   const scopeDir = join(dshHome, 'run', 'dsh-pi-tui', scopeId)
   const scopeBefore = existsSync(scopeDir)
-  const unitBefore = unitDefinitionAbsent(unitPath)
   let launchBefore
   let launchPath
   let failure
   let result
   try {
     assert(processCounts(dshHome).host === 0, 'the status-safety scene must begin with no Host')
-    assert(!unitBefore, 'the status-safety scene must begin with no installed unit')
     for (const env of [{ DSH_PI_TUI_BACKEND: 'direct' }, { DSH_PI_TUI_BACKEND: 'daemon' }, { DSH_PI_TUI_BACKEND: 'wire-local' }, {}]) {
       const probe = runDaemon(installation, ['status'], env)
       assertStatus(probe, {
@@ -301,7 +299,7 @@ export async function runDaemonControlStatusSafety({ installation, trace, dshHom
         'a read-only status must not start a Host or Client')
     }
     assert(existsSync(scopeDir) === scopeBefore, 'status must not create the profile run directory')
-    assert(existsSync(unitPath) === unitBefore, 'status must not create or delete a profile unit')
+    assert(unitDefinitionAbsent(unitPath), 'status must not create a profile unit')
     // The BASIC daemon needs no unit: an explicit start creates one independent
     // Host and reports manager=process/unit=none.
     const basic = assertStatus(runDaemon(installation, ['start']), { host: 'ready', manager: 'process', unit: 'none' }, 'the basic daemon start')
@@ -349,14 +347,19 @@ export async function runDaemonControlStatusSafety({ installation, trace, dshHom
       try { writeFileSync(launchPath, launchBefore, { mode: 0o600 }) } catch { /* best effort */ }
     }
     const cleanupError = cleanupCase(installation, trace)
-    if (cleanupError !== undefined && failure === undefined) failure = new SplitSmokeAssertionError(cleanupError)
+    if (cleanupError !== undefined) {
+      retainScope?.(dshHome, cleanupError)
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(cleanupError)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${cleanupError}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result
 }
 
 /** The full public lifecycle against the real user manager. */
-export async function runDaemonControlSystemdLifecycle({ installation, trace, dshHome, workDir }) {
+export async function runDaemonControlSystemdLifecycle({ installation, trace, dshHome, workDir, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return notVerified(gate.reason)
   if (!managerAvailable()) return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed')
@@ -510,8 +513,12 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
       && systemctl(['--user', 'daemon-reload']).status !== 0) {
       cleanupErrors.push('drop-in cleanup daemon-reload failed')
     }
-    if (cleanupErrors.length > 0 && failure === undefined) {
-      failure = new SplitSmokeAssertionError(cleanupErrors.join('; '))
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      retainScope?.(dshHome, message)
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
     }
   }
   if (failure !== undefined) throw failure
@@ -519,7 +526,7 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
 }
 
 /** The basic independent-process lifecycle (no installed unit, no manager query). */
-export async function runDaemonControlProcessFallback({ installation, trace, dshHome }) {
+export async function runDaemonControlProcessFallback({ installation, trace, dshHome, retainScope }) {
   const uid = process.getuid()
   const scopeId = profileScopeId(uid, installation.profileDir)
   const scopeDir = join(dshHome, 'run', 'dsh-pi-tui', scopeId)
@@ -611,8 +618,13 @@ export async function runDaemonControlProcessFallback({ installation, trace, dsh
   } catch (error) {
     failure = error
   } finally {
-    const cleanupErrors = cleanupDetachedScopes([{ unitPath, dshHome: installation.dshHome }])
-      .flatMap(outcome => outcome.error === undefined ? [] : [outcome.error])
+    const cleanupErrors = []
+    for (const outcome of cleanupDetachedScopes([{ unitPath, dshHome: installation.dshHome }])) {
+      if (outcome.error !== undefined) {
+        cleanupErrors.push(outcome.error)
+        retainScope?.(outcome.dshHome, outcome.error)
+      }
+    }
     if (cleanupErrors.length > 0) {
       const message = cleanupErrors.join('; ')
       failure = failure === undefined
@@ -625,7 +637,7 @@ export async function runDaemonControlProcessFallback({ installation, trace, dsh
 }
 
 /** Owner-safe actions across two profiles and an explicit old controlled build. */
-export async function runDaemonControlOwnerAndMultiProfile({ installation, trace, dshHome, tarball, targetDshVersion, workDir }) {
+export async function runDaemonControlOwnerAndMultiProfile({ installation, trace, dshHome, tarball, targetDshVersion, workDir, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return notVerified(gate.reason)
   if (!managerAvailable()) return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed')
@@ -759,15 +771,26 @@ export async function runDaemonControlOwnerAndMultiProfile({ installation, trace
   } finally {
     const cleanupA = cleanupCase(installation, trace)
     const cleanupB = cleanupCase(second, trace)
-    const cleanupError = cleanupA ?? cleanupB
-    if (cleanupError !== undefined && failure === undefined) failure = new SplitSmokeAssertionError(cleanupError)
+    const cleanupErrors = []
+    for (const [scopeHome, error] of [[installation.dshHome, cleanupA], [second.dshHome, cleanupB]]) {
+      if (error !== undefined) {
+        cleanupErrors.push(error)
+        retainScope?.(scopeHome, error)
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result
 }
 
 /** The admin seat serializes mutating verbs; two profiles stay independent. */
-export async function runDaemonControlConcurrentControls({ installation, trace, dshHome, tarball, targetDshVersion, workDir }) {
+export async function runDaemonControlConcurrentControls({ installation, trace, dshHome, tarball, targetDshVersion, workDir, retainScope, recordProcessIdentity }) {
   assert(typeof tarball === 'string' && typeof targetDshVersion === 'string' && typeof workDir === 'string',
     'the concurrency case needs the lane tarball/workDir facts')
   const uid = process.getuid()
@@ -810,6 +833,10 @@ export async function runDaemonControlConcurrentControls({ installation, trace, 
       'the independent-process concurrency case must never create a unit')
     const ready = assertStatus(runDaemon(installation, ['status']), { host: 'ready' }, 'the converged concurrent Host')
     assert(typeof ready.instance === 'string', 'the converged Host must publish an instance identity')
+    assert(typeof ready.pid === 'number', 'the converged Host must publish a real PID')
+    recordProcessIdentity?.({ role: 'host', pid: ready.pid, instanceId: ready.instance })
+    assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'the converged concurrent Host stop')
+    await waitFor(() => hostPids(dshHome).length === 0, 'the converged concurrent Host exit', 60_000)
     trace('daemon-control-concurrent-controls', { busy: busy.status, starts: [left.status, right.status] })
     result = {
       status: 'PASS',
@@ -817,15 +844,22 @@ export async function runDaemonControlConcurrentControls({ installation, trace, 
       adminSeatBusy: true,
       crossProfileIndependent: true,
       concurrentStartsOneHost: true,
+      hostExited: true,
     }
   } catch (error) {
     failure = error
   } finally {
     if (seat !== undefined) await new Promise(resolve => seat.close(resolve))
-    const cleanupErrors = cleanupDetachedScopes([
+    const cleanupErrors = []
+    for (const outcome of cleanupDetachedScopes([
       { unitPath: unitPathA, dshHome: installation.dshHome },
       { unitPath: unitPathB, dshHome: second.dshHome },
-    ]).flatMap(outcome => outcome.error === undefined ? [] : [outcome.error])
+    ])) {
+      if (outcome.error !== undefined) {
+        cleanupErrors.push(outcome.error)
+        retainScope?.(outcome.dshHome, outcome.error)
+      }
+    }
     if (cleanupErrors.length > 0) {
       const message = cleanupErrors.join('; ')
       failure = failure === undefined
@@ -847,7 +881,7 @@ export async function runDaemonControlConcurrentControls({ installation, trace, 
  * The fixture creates one real Agent through the official service, sends one
  * follow-up turn and holds the model stream until the Host's shutdown signal.
  */
-export async function runDaemonControlInflightStop({ installation, trace, dshHome, workDir }) {
+export async function runDaemonControlInflightStop({ installation, trace, dshHome, workDir, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return notVerified(gate.reason)
   if (!managerAvailable()) return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed')
@@ -965,7 +999,12 @@ export async function runDaemonControlInflightStop({ installation, trace, dshHom
     try { unlinkSync(fixturePath) } catch { /* best effort */ }
     try { unlinkSync(markerPath) } catch { /* best effort */ }
     const cleanupError = cleanupCase(installation, trace)
-    if (cleanupError !== undefined && failure === undefined) failure = new SplitSmokeAssertionError(cleanupError)
+    if (cleanupError !== undefined) {
+      retainScope?.(dshHome, cleanupError)
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(cleanupError)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${cleanupError}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result

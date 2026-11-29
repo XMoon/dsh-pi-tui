@@ -167,6 +167,22 @@ let diagnostics
 const { EntryProcess, SurfaceEntryProcess, activeProcesses, createdProcesses, darwinScope, darwinHostSeatFileFree } = createSplitProcessScope()
 /** Detached processes this round owns: PID -> its kernel starttime (if known). */
 const trackedProcesses = new Map()
+/** Optional DSH_HOME association for a tracked process, supplied by native cases. */
+const trackedScopes = new Map()
+
+/** Decide the outer selected-run backstop without overriding a case cleanup refusal. */
+export function planSelectedCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes }) {
+  return {
+    activeProcesses: [...activeProcesses].filter(run => run.role !== 'host'
+      || run.scopeHome === undefined || !retainedScopes.has(run.scopeHome)),
+    trackedProcesses: [...trackedProcesses].filter(([pid]) => {
+      const scopeHome = trackedScopes.get(pid)
+      return scopeHome === undefined || !retainedScopes.has(scopeHome)
+    }),
+    isolatedHomes: dshHome !== undefined && !retainedScopes.has(dshHome) ? [dshHome] : [],
+    preserveWorkDir: retainedScopes.size > 0,
+  }
+}
 
 /**
  * One business milestone: its bounded NAME is announced on stderr by default
@@ -331,8 +347,15 @@ async function main(explicitPath) {
       // diagnostics collector; the runner adds the enclosing case scope.
       runStep: (name, operation) => diagnostics.runStep(name, operation),
       // Backstop only: the case kills its own detached processes first.
-      trackDetachedPid: (pid, identity) => trackedProcesses.set(pid, identity),
-      untrackDetachedPid: pid => trackedProcesses.delete(pid),
+      trackDetachedPid: (pid, identity, scopeHome) => {
+        trackedProcesses.set(pid, identity)
+        if (scopeHome === undefined) trackedScopes.delete(pid)
+        else trackedScopes.set(pid, scopeHome)
+      },
+      untrackDetachedPid: pid => {
+        trackedProcesses.delete(pid)
+        trackedScopes.delete(pid)
+      },
       // The case id a boundary report names (the full lane sets it per scene).
       currentCaseId: undefined,
       /** @see emitBoundaryNotVerified */
@@ -1235,6 +1258,8 @@ async function runSelectedCases(selection) {
   let dshHome
   /** Collected verdicts, printed ONLY after the scoped cleanup finished. */
   let verdictReport
+  /** Case-level cleanup refusals that the outer backstop must not override. */
+  const retainedScopes = new Map()
   try {
     workDir = mkdtempSync(join(tmpdir(), 'dsh-split-process-'))
     // The cleanup scans this exact DSH_HOME even when the profile installation
@@ -1276,8 +1301,16 @@ async function runSelectedCases(selection) {
       // Same lifecycle owner as the full lane: one collector, nested scopes.
       runStep: (name, operation) => diagnostics.runStep(name, operation),
       // Backstop only: the case kills its own detached processes first.
-      trackDetachedPid: (pid, identity) => trackedProcesses.set(pid, identity),
-      untrackDetachedPid: pid => trackedProcesses.delete(pid),
+      trackDetachedPid: (pid, identity, scopeHome) => {
+        trackedProcesses.set(pid, identity)
+        if (scopeHome === undefined) trackedScopes.delete(pid)
+        else trackedScopes.set(pid, scopeHome)
+      },
+      untrackDetachedPid: pid => {
+        trackedProcesses.delete(pid)
+        trackedScopes.delete(pid)
+      },
+      retainScope: (scopeHome, reason) => retainedScopes.set(scopeHome, reason),
       // A selected case may drive a process through a PUBLIC command instead of
       // this lane's constructors (for example the installed `daemon start`).
       // Such a case reports the authoritative identity facts here so the
@@ -1321,15 +1354,16 @@ async function runSelectedCases(selection) {
     })
     throw error
   } finally {
-    for (const run of [...activeProcesses]) {
+    const cleanupPlan = planSelectedCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes })
+    for (const run of cleanupPlan.activeProcesses) {
       if (run.platform === 'darwin') continue
       try { process.kill(-run.child.pid, 'SIGKILL') } catch { /* already gone */ }
     }
     // The backstop for detached processes a case created and registered: the
     // case's own `finally` already killed them, and a stale entry is a no-op.
-    for (const [pid, starttime] of trackedProcesses) killTracked(pid, starttime, 'SIGKILL')
-    if (dshHome !== undefined) killIsolatedProcesses(dshHome)
-    if (FAILPOINT !== undefined && dshHome !== undefined) {
+    for (const [pid, starttime] of cleanupPlan.trackedProcesses) killTracked(pid, starttime, 'SIGKILL')
+    for (const scopeHome of cleanupPlan.isolatedHomes) killIsolatedProcesses(scopeHome)
+    if (FAILPOINT !== undefined && dshHome !== undefined && !retainedScopes.has(dshHome)) {
       // The failpoint proof reads this run's isolated scene: with no scene (a
       // setup failure before the root existed) there is nothing to prove.
       await proveFailpointCleanup(dshHome)
@@ -1338,7 +1372,7 @@ async function runSelectedCases(selection) {
     // Quiescence is decided BEFORE the private work root is removed: a
     // NOT_QUIESCED run must keep its scene for diagnosis, and no verdict may be
     // printed for a run that still owns a live process.
-    if (verdictReport !== undefined) {
+    if (verdictReport !== undefined && !cleanupPlan.preserveWorkDir) {
       await assertSelectedQuiesced(verdictReport)
       const evidencePath = process.env.SPLIT_PROCESS_B0_EVIDENCE
       const evidence = selectedEvidenceFor(verdictReport, 'acp.scoped-mcp-b0')
@@ -1349,9 +1383,16 @@ async function runSelectedCases(selection) {
     }
     if (workDir === undefined) {
       // Nothing was created: setup failed before the work root existed.
-    } else if (!KEEP) rmSync(workDir, { recursive: true, force: true })
-    else console.error(`preserved split-process environment: ${workDir}`)
+    } else if (!KEEP && !cleanupPlan.preserveWorkDir) rmSync(workDir, { recursive: true, force: true })
+    else {
+      console.error(`preserved split-process environment: ${workDir}`)
+      for (const [scopeHome, reason] of retainedScopes) {
+        console.error(`retained split-process scope: ${scopeHome}: ${reason}`)
+      }
+    }
   }
+  assert(retainedScopes.size === 0,
+    `NOT_QUIESCED: case cleanup refused scope reclamation; preserved split-process environment: ${String(workDir)}`)
   // The scoped cleanup finished: only now may the lane name what it proved.
   // A surviving entry process means the run is NOT quiesced, so it cannot
   // print a PASS at all.

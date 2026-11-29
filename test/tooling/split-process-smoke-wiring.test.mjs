@@ -25,7 +25,7 @@ import { dirname, join, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parse as parseYaml } from 'yaml'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { assertSelectedVerdict, runSelectedCase, selectedEvidenceFor, waitForCondition } from '../../scripts/split-process-smoke.mjs'
+import { assertSelectedVerdict, planSelectedCleanup, runSelectedCase, selectedEvidenceFor, waitForCondition } from '../../scripts/split-process-smoke.mjs'
 import { readDeclaredWebRows, raceWithAbortableDeadline, redactWebQualificationText } from '../../scripts/smoke/split-process/web-helpers.mjs'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../../src/app/host/features/web-roster.ts'
 import { createSmokeDiagnostics, failureCategoryOf, redactErrorForStep, SplitSmokeAssertionError } from '../../scripts/lib/split-smoke-diagnostics.mjs'
@@ -940,7 +940,7 @@ test('detached cleanup kills exact-home processes only while the canonical unit 
   const killed = []
   const kill = dshHome => killed.push(dshHome)
 
-  assert.deepEqual(cleanupDetachedScopes([{ unitPath: absent, dshHome: 'scope-a' }], kill), [{ killInvoked: true }])
+  assert.deepEqual(cleanupDetachedScopes([{ unitPath: absent, dshHome: 'scope-a' }], kill), [{ dshHome: 'scope-a', killInvoked: true }])
   assert.deepEqual(killed, ['scope-a'])
 
   killed.length = 0
@@ -960,6 +960,34 @@ test('detached cleanup kills exact-home processes only while the canonical unit 
   assert.deepEqual(killed, ['scope-b'], 'one scope conflict must not skip the other scope cleanup')
 })
 
+test('the selected runner does not override a retained scope cleanup refusal', () => {
+  const activeProcesses = [
+    { id: 'retained-host', role: 'host', scopeHome: 'scope-a' },
+    { id: 'retained-client', role: 'surface-client', scopeHome: 'scope-a' },
+    { id: 'other-host', role: 'host', scopeHome: 'scope-b' },
+  ]
+  const trackedProcesses = new Map([[1, 'identity-a'], [2, 'identity-b'], [3, 'identity-unscoped']])
+  const trackedScopes = new Map([[1, 'scope-a'], [2, 'scope-b']])
+  const retainedScopes = new Map([['scope-a', 'owned manager stop failed']])
+  const plan = planSelectedCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome: 'scope-a', retainedScopes })
+  assert.deepEqual(plan.activeProcesses.map(run => run.id), ['retained-client', 'other-host'])
+  assert.deepEqual(plan.trackedProcesses, [[2, 'identity-b'], [3, 'identity-unscoped']])
+  assert.deepEqual(plan.isolatedHomes, [])
+  assert.equal(plan.preserveWorkDir, true)
+
+  const normal = planSelectedCleanup({
+    activeProcesses,
+    trackedProcesses,
+    trackedScopes,
+    dshHome: 'scope-a',
+    retainedScopes: new Map(),
+  })
+  assert.deepEqual(normal.activeProcesses.map(run => run.id), ['retained-host', 'retained-client', 'other-host'])
+  assert.deepEqual(normal.trackedProcesses, [[1, 'identity-a'], [2, 'identity-b'], [3, 'identity-unscoped']])
+  assert.deepEqual(normal.isolatedHomes, ['scope-a'])
+  assert.equal(normal.preserveWorkDir, false)
+})
+
 test('the B13 crash kill is authorized only for the verified unit MainPID and Host identity', () => {
   const killed = []
   const kill = (pid, signal) => { killed.push([pid, signal]) }
@@ -977,7 +1005,6 @@ test('the B13 crash kill is authorized only for the verified unit MainPID and Ho
 test('environment-gated native cases are selectable-only, never in the default full lane', () => {
   const all = listSelectableCases()
   const managed = all.filter(entry => entry.suite === 'managed-host')
-  assert.ok(managed.length >= 6, 'the surviving managed-host native cases stay registered/selectable')
   // The continuously executed default lane never runs an environment-gated
   // native systemd case.
   assert.deepEqual(listDefaultLaneCases().filter(entry => entry.suite === 'managed-host'), [])

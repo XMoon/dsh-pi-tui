@@ -910,7 +910,7 @@ async function directSubmit(tui, text, label) {
 /** Track one authenticated Host with the runner's identity-checked backstop. */
 function trackRunOwnedHost(context, record) {
   if (typeof context.trackDetachedPid !== 'function') return
-  context.trackDetachedPid(record.hostPid, record.schema === 2 ? record.hostKernelIdentity : record.hostStarttime)
+  context.trackDetachedPid(record.hostPid, record.schema === 2 ? record.hostKernelIdentity : record.hostStarttime, context.dshHome)
 }
 
 /**
@@ -1344,6 +1344,7 @@ export async function runHostDefaultEnvironment(context) {
     }
     if (cleanupErrors.length > 0) {
       const message = `${CASE_ID}: NOT_QUIESCED: ${cleanupErrors.join('; ')}`
+      context.retainScope?.(dshHome, message)
       failure = failure instanceof Error
         ? new SplitSmokeAssertionError(`${failure.message}; ${message}`)
         : new SplitSmokeAssertionError(message)

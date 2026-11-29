@@ -350,11 +350,11 @@ export function cleanupDetachedScopes(scopes, kill = killIsolatedProcesses) {
     } catch (error) {
       if (error?.code === 'ENOENT') {
         kill(dshHome)
-        return { killInvoked: true }
+        return { dshHome, killInvoked: true }
       }
-      return { killInvoked: false, error: `the detached unit path could not be inspected; preserving it and refusing the process kill: ${unitPath}` }
+      return { dshHome, killInvoked: false, error: `the detached unit path could not be inspected; preserving it and refusing the process kill: ${unitPath}` }
     }
-    return { killInvoked: false, error: `a detached service definition is present; preserving it and refusing the process kill: ${unitPath}` }
+    return { dshHome, killInvoked: false, error: `a detached service definition is present; preserving it and refusing the process kill: ${unitPath}` }
   })
 }
 
@@ -459,7 +459,7 @@ class PublicDshScreen {
 }
 
 /** The available-manager positive: one owned unit, the manager's real FragmentPath, Host survives Client exit, SIGTERM stops it. */
-export async function runManagedHostSystemd({ installation, trace, dshHome }) {
+export async function runManagedHostSystemd({ installation, trace, dshHome, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return { status: 'NOT_VERIFIED', reason: gate.reason }
   const uid = process.getuid()
@@ -535,7 +535,12 @@ export async function runManagedHostSystemd({ installation, trace, dshHome }) {
     // not be stopped/removed is a real failure, not a PASS.
     const cleanup = stopAndRemoveManagedUnit(installation, trace, unitBuildId)
     const outcomeError = cleanupOutcomeError(cleanup)
-    if (outcomeError !== undefined && failure === undefined) failure = new SplitSmokeAssertionError(outcomeError)
+    if (outcomeError !== undefined) {
+      retainScope?.(dshHome, outcomeError)
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(outcomeError)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${outcomeError}`)
+    }
     // Only SIGKILL the isolated set when no supervised unit remains; if our unit
     // could not be stopped/removed, killing a still-supervised Host would trip
     // Restart=on-failure, so we leave it and surface the failure above.
@@ -550,7 +555,7 @@ export async function runManagedHostSystemd({ installation, trace, dshHome }) {
  * cold-start, converge on exactly ONE independent Host, authenticate to it, and
  * never create a unit or depend on the user manager.
  */
-export async function runManagedHostConcurrentColdStart({ installation, trace, dshHome }) {
+export async function runManagedHostConcurrentColdStart({ installation, trace, dshHome, retainScope }) {
   const { scopeId, unitPath } = unitFactsFor(installation)
   assert(hostPids(dshHome).length === 0, 'the concurrent cold-start scene must begin with no Host')
   assert(unitDefinitionAbsent(unitPath), 'the basic-daemon scene must begin with no installed unit')
@@ -585,8 +590,13 @@ export async function runManagedHostConcurrentColdStart({ installation, trace, d
     await b.exitWithin(60_000)
     await a.dispose()
     await b.dispose()
-    const cleanupErrors = cleanupDetachedScopes([{ unitPath, dshHome }])
-      .flatMap(outcome => outcome.error === undefined ? [] : [outcome.error])
+    const cleanupErrors = []
+    for (const outcome of cleanupDetachedScopes([{ unitPath, dshHome }])) {
+      if (outcome.error !== undefined) {
+        cleanupErrors.push(outcome.error)
+        retainScope?.(outcome.dshHome, outcome.error)
+      }
+    }
     if (cleanupErrors.length > 0) {
       const message = cleanupErrors.join('; ')
       failure = failure === undefined
@@ -613,7 +623,7 @@ async function waitForCondition(predicate, label, timeoutMs) {
  * on the authenticated identity, and the live Host/unit are neither killed nor
  * replaced.
  */
-export async function runManagedHostAuthFailureNegative({ installation, trace, dshHome }) {
+export async function runManagedHostAuthFailureNegative({ installation, trace, dshHome, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return { status: 'NOT_VERIFIED', reason: gate.reason }
   const uid = process.getuid()
@@ -667,7 +677,12 @@ export async function runManagedHostAuthFailureNegative({ installation, trace, d
     }
     const cleanup = stopAndRemoveManagedUnit(installation, trace)
     const outcomeError = cleanupOutcomeError(cleanup)
-    if (outcomeError !== undefined && failure === undefined) failure = new SplitSmokeAssertionError(outcomeError)
+    if (outcomeError !== undefined) {
+      retainScope?.(dshHome, outcomeError)
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(outcomeError)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${outcomeError}`)
+    }
     if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(dshHome)
   }
   if (failure !== undefined) throw failure
@@ -678,7 +693,7 @@ export async function runManagedHostAuthFailureNegative({ installation, trace, d
  * B13: a crashed managed Host is restarted by systemd `Restart=on-failure` as a
  * NEW authenticated instance under the SAME owned unit.
  */
-export async function runManagedHostCrashRestart({ installation, trace, dshHome }) {
+export async function runManagedHostCrashRestart({ installation, trace, dshHome, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return { status: 'NOT_VERIFIED', reason: gate.reason }
   const uid = process.getuid()
@@ -732,7 +747,12 @@ export async function runManagedHostCrashRestart({ installation, trace, dshHome 
     }
     const cleanup = stopAndRemoveManagedUnit(installation, trace)
     const outcomeError = cleanupOutcomeError(cleanup)
-    if (outcomeError !== undefined && failure === undefined) failure = new SplitSmokeAssertionError(outcomeError)
+    if (outcomeError !== undefined) {
+      retainScope?.(dshHome, outcomeError)
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(outcomeError)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${outcomeError}`)
+    }
     if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(dshHome)
   }
   if (failure !== undefined) throw failure
@@ -744,7 +764,7 @@ export async function runManagedHostCrashRestart({ installation, trace, dshHome 
  * isolated — distinct scopes, Host instances and units; stopping one profile's
  * Host never affects the other.
  */
-export async function runManagedHostTwoProfileIsolation({ installation, trace, dshHome, tarball, targetDshVersion, workDir }) {
+export async function runManagedHostTwoProfileIsolation({ installation, trace, dshHome, tarball, targetDshVersion, workDir, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return { status: 'NOT_VERIFIED', reason: gate.reason }
   const uid = process.getuid()
@@ -801,8 +821,22 @@ export async function runManagedHostTwoProfileIsolation({ installation, trace, d
     }
     const cleanupA = stopAndRemoveManagedUnit(installation, trace)
     const cleanupB = stopAndRemoveManagedUnit(second, trace)
-    const outcomeError = cleanupOutcomeError(cleanupA) ?? cleanupOutcomeError(cleanupB)
-    if (outcomeError !== undefined && failure === undefined) failure = new SplitSmokeAssertionError(outcomeError)
+    const cleanupErrors = []
+    for (const [scopeHome, error] of [
+      [installation.dshHome, cleanupOutcomeError(cleanupA)],
+      [second.dshHome, cleanupOutcomeError(cleanupB)],
+    ]) {
+      if (error !== undefined) {
+        cleanupErrors.push(error)
+        retainScope?.(scopeHome, error)
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
+    }
     if (cleanupA.removed === true || cleanupA.reason === 'absent') killIsolatedProcesses(installation.dshHome)
     if (cleanupB.removed === true || cleanupB.reason === 'absent') killIsolatedProcesses(second.dshHome)
   }
@@ -811,7 +845,7 @@ export async function runManagedHostTwoProfileIsolation({ installation, trace, d
 }
 
 /** The basic daemon: a real independent Host, private 0600 log, survives Client exit, creates no unit. */
-export async function runManagedHostFallback({ installation, trace, dshHome }) {
+export async function runManagedHostFallback({ installation, trace, dshHome, retainScope }) {
   const { scopeId, unitPath } = unitFactsFor(installation)
   const scopeDir = join(dshHome, 'run', 'dsh-pi-tui', scopeId)
   assert(unitDefinitionAbsent(unitPath), 'the basic-daemon case must begin with no installed unit')
@@ -839,8 +873,13 @@ export async function runManagedHostFallback({ installation, trace, dshHome }) {
     failure = error
   } finally {
     await screen.dispose()
-    const cleanupErrors = cleanupDetachedScopes([{ unitPath, dshHome }])
-      .flatMap(outcome => outcome.error === undefined ? [] : [outcome.error])
+    const cleanupErrors = []
+    for (const outcome of cleanupDetachedScopes([{ unitPath, dshHome }])) {
+      if (outcome.error !== undefined) {
+        cleanupErrors.push(outcome.error)
+        retainScope?.(outcome.dshHome, outcome.error)
+      }
+    }
     if (cleanupErrors.length > 0) {
       const message = cleanupErrors.join('; ')
       failure = failure === undefined
