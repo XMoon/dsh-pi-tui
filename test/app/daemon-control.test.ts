@@ -994,6 +994,7 @@ test('an inactive owned unit with no Host is stopped and stop stays an idempoten
   assert.match(status.stdout, /^host=stopped$/mu)
   assert.match(status.stdout, /^manager=unmanaged$/mu)
   assert.match(status.stdout, /^unit-state=inactive$/mu)
+  assert.match(status.stdout, /^compatibility=none$/mu)
   const stop = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
     systemctl: systemctl.run,
     sleep: async () => {},
@@ -1014,7 +1015,17 @@ test('a live Host that fails the authenticated handshake is unresponsive and non
   }))
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
   assert.match(result.stdout, /^host=unresponsive$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
   assert.doesNotMatch(result.stdout, /^host=stopped$/mu)
+  const otherBuild = recordOf(fx.scope, { buildId: 'f'.repeat(64) })
+  const otherResult = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+    readRecord: () => otherBuild,
+    inspectProcess: () => 'alive',
+    authenticate: async () => { throw new LocalScopeError('HOST_AUTH_FAILED', 'no cookie') },
+  }))
+  assertCode(otherResult, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assert.match(otherResult.stdout, /^host=unresponsive$/mu)
+  assert.match(otherResult.stdout, /^compatibility=other-build$/mu)
 })
 
 test('stop acts on a verified unit when Host authentication fails, without a PID signal', { skip: process.platform !== 'linux' }, async t => {
@@ -1494,6 +1505,7 @@ test('darwin status reports a loaded not-running job as stopped and never as lau
   assert.match(result.stdout, /^manager=unmanaged$/mu)
   assert.match(result.stdout, /^host=stopped$/mu)
   assert.match(result.stdout, /^unit-state=not-running$/mu)
+  assert.match(result.stdout, /^compatibility=none$/mu)
   assert.match(result.stdout, new RegExp(`^unit=${buildLaunchdLabel(fx.scope.scopeId)}$`, 'mu'))
 })
 
@@ -1911,6 +1923,7 @@ test('darwin install succeeds for the owned plist without inheriting an unrelate
   assertCode(result, 0)
   assert.equal(result.stderr, '', 'the successful plist command must not print the tolerated Host failure')
   assert.match(result.stdout, /^host=unresponsive$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
   assert.match(result.stdout, /^instance=11111111$/mu)
 })
 
@@ -2825,6 +2838,7 @@ test('status keeps host=ready under a unit query failure but never claims proces
   assert.match(result.stdout, /^host=ready$/mu, 'the authenticated readiness stays truthful')
   assert.match(result.stdout, /^user-manager=error$/mu)
   assert.match(result.stdout, /^manager=unmanaged$/mu, 'without the authoritative unit state, process supervision is unproven')
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
   // A warm start may reuse the authenticated Host, but it must print the SAME
   // unverified attribution instead of asserting an independent process.
   let ensured = 0
@@ -2836,6 +2850,7 @@ test('status keeps host=ready under a unit query failure but never claims proces
   assert.equal(ensured, 0)
   assert.match(start.stdout, /^host=ready$/mu)
   assert.match(start.stdout, /^manager=unmanaged$/mu)
+  assert.match(start.stdout, /^compatibility=compatible$/mu)
 })
 
 test('start reports a manager error for an installed unit without falling back to a process Host', { skip: process.platform !== 'linux' }, async t => {
@@ -3325,6 +3340,7 @@ test('install succeeds for the verified unit without inheriting an unrelated Hos
   assertCode(result, 0)
   assert.equal(result.stderr, '', 'the successful service-definition command must not print the tolerated Host failure')
   assert.match(result.stdout, /^host=unresponsive$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
   assert.match(result.stdout, /^instance=11111111$/mu)
 })
 

@@ -842,21 +842,43 @@ function projectedStatus(
   extras: Partial<DaemonControlStatus> = {},
 ): { readonly status: DaemonControlStatus; readonly warning: string } {
   const status: DaemonControlStatus = { ...snapshot.status, ...extras }
-  if (snapshot.failure !== undefined || status.compatibility === 'incompatible' || status.compatibility === 'unknown') {
-    return { status, warning: '' }
+  if (status.compatibility === 'incompatible') return { status, warning: '' }
+
+  // A live protocol-compatible candidate keeps its own build diagnostic even
+  // when authentication or manager observation fails. This comparison never
+  // grants readiness or control permission; it only preserves the original
+  // compatible/other-build output contract beside the real core failure.
+  if (snapshot.processAlive && snapshot.record !== undefined && !snapshot.hostCompatibilityFailed) {
+    try {
+      const current = snapshot.currentBuildId ?? materializeBuild(snapshot.scope, profile.packageRoot).buildId
+      return {
+        status: { ...status, compatibility: snapshot.record.buildId === current ? 'compatible' : 'other-build' },
+        warning: '',
+      }
+    } catch {
+      return { status: { ...status, compatibility: 'unknown' }, warning: BUILD_FINGERPRINT_WARNING }
+    }
   }
-  const target = status.host === 'ready' && snapshot.record !== undefined
-    ? snapshot.record.buildId
-    : snapshot.unit !== undefined && snapshot.unitState !== 'not-found'
+
+  // Service metadata is only a comparison target on the original no-core-failure
+  // path. A same-build service is `none`, not a claim that a Host is compatible.
+  if (snapshot.failure === undefined && status.compatibility !== 'unknown') {
+    const target = snapshot.unit !== undefined && snapshot.unitState !== 'not-found'
       ? snapshot.unit.installBuild
       : snapshot.launchdUnit?.installBuild
-  if (target === undefined) return { status, warning: '' }
-  try {
-    const current = snapshot.currentBuildId ?? materializeBuild(snapshot.scope, profile.packageRoot).buildId
-    return { status: { ...status, compatibility: target === current ? 'compatible' : 'other-build' }, warning: '' }
-  } catch {
-    return { status: { ...status, compatibility: 'unknown' }, warning: BUILD_FINGERPRINT_WARNING }
+    if (target !== undefined) {
+      try {
+        const current = snapshot.currentBuildId ?? materializeBuild(snapshot.scope, profile.packageRoot).buildId
+        return {
+          status: { ...status, compatibility: target === current ? 'none' : 'other-build' },
+          warning: '',
+        }
+      } catch {
+        return { status: { ...status, compatibility: 'unknown' }, warning: BUILD_FINGERPRINT_WARNING }
+      }
+    }
   }
+  return { status, warning: '' }
 }
 
 /** Format one projected status result without making the diagnostic hash a gate. */
