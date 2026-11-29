@@ -62,6 +62,26 @@ export interface QuestionRequestView {
   readonly signal?: AbortSignal
 }
 
+/** Classify only the invocation's own typed question intent. A non-empty batch
+ *  is plan-review only when EVERY question carries that exact intent; malformed
+ *  input is unprovable rather than a generic Question. */
+export function questionIntentSubtype(questions: unknown): 'question' | 'plan-review' | undefined {
+  if (!Array.isArray(questions)) return undefined
+  if (questions.length === 0) return 'question'
+  let planReview = true
+  for (const entry of questions) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return undefined
+    const intent = (entry as { readonly intent?: unknown }).intent
+    if (intent === undefined) {
+      planReview = false
+      continue
+    }
+    if (typeof intent !== 'object' || intent === null || Array.isArray(intent)) return undefined
+    if ((intent as { readonly kind?: unknown }).kind !== 'plan-review') planReview = false
+  }
+  return planReview ? 'plan-review' : 'question'
+}
+
 /** The live-request listener contract (the answer flows back through the
  * waterfall return value; `next()` delegates to the next answerer). */
 export type UserQuestionProvider = (

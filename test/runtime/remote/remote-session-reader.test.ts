@@ -44,6 +44,7 @@ function binding(values: RemoteProjectionValues & Readonly<Record<string, unknow
           getSnapshot: () => key === 'title' ? values.title
             : key === 'agentPreset' ? values.agentPreset
             : values[key],
+          subscribe: () => () => {},
         }),
       },
     },

@@ -201,21 +201,15 @@ class DirectActivityObservation implements ActivityObservation {
     currentSessionId: string | undefined,
   ): void {
     if (this.disposed) return
-    // `currentSessionId` only raises a read priority; Direct reads are
-    // synchronous, so there is no queue whose order it could change.
+    // Commit identity/epoch state BEFORE any listener runs. Direct reads are
+    // synchronous live-Agent reads; the current Session grants no extra fact.
     void currentSessionId
-    // Commit identity/epoch state BEFORE any listener runs.
     this.rosterRevision = rosterRevision
     this.facts = rows
       .filter(row => row.origin !== 'subagent')
       .map(row => this.factOf(row.id))
     this.revision += 1
     this.emit()
-  }
-
-  setPriorityIds(): void {
-    // No read queue exists on the Direct path: every fact is already a
-    // synchronous live-Agent read, so eligibility cannot reorder any work.
   }
 
   getSnapshot(): ActivityObservationSnapshot {

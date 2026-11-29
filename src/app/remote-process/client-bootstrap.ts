@@ -1521,10 +1521,18 @@ async function startSurfaceLocalClient(
             const projectionsDescriptor = Object.getOwnPropertyDescriptor(target, 'projections')
             const originalState = target.state
             const originalProjections = target.projections
-            const counters = { state: 0, projections: 0, inFlight: 0, peak: 0 }
+            const counters = {
+              state: 0,
+              projections: 0,
+              inFlight: 0,
+              peak: 0,
+              targets: { state: [] as string[], projections: [] as string[] },
+            }
             const counted = (name: 'state' | 'projections', original: (...args: never[]) => unknown) =>
               async (...args: never[]): Promise<unknown> => {
                 counters[name] += 1
+                const target = (args[0] as { readonly sessionId?: unknown } | undefined)?.sessionId
+                if (typeof target === 'string') counters.targets[name].push(target)
                 counters.inFlight += 1
                 counters.peak = Math.max(counters.peak, counters.inFlight)
                 try {
@@ -1566,9 +1574,8 @@ async function startSurfaceLocalClient(
             })
             try {
               // The qualification probe composes no root interaction delivery,
-              // so it proves the CURRENT-session priority input only.
+              // so only the current Session is a legal running-recovery target.
               const probeStatus = status()
-              observation.setPriorityIds(new Set())
               observation.setRoster(rows, 1, probeStatus.openSessionId ?? undefined)
               await new Promise<void>(resolve => setTimeout(resolve, windowMs))
               record()

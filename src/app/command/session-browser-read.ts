@@ -1089,23 +1089,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const handle = facts.observeActivity(panel.controller.signal)
     panel.activityHandle = handle
     panel.activityUnsubscribe = handle.subscribe(() => { onActivityChanged(panel) })
-    handle.setPriorityIds(eligibleIdsOf(panel))
     if (panel.listRevision > 0) {
       handle.setRoster(panel.rosterRows, panel.listRevision, panel.subject.currentSessionId)
     }
-  }
-
-  /** ONE explicit refresh re-opens the observation: rows whose discovery never
-   *  completed (denied/unavailable/cancelled) are retried, while the adapter's
-   *  successful receipts still answer an unchanged source without a read. */
-  const restartActivityObservation = (panel: ActiveRead): void => {
-    if (!isActive(panel) || panel.activityHandle === undefined) return
-    panel.activityUnsubscribe?.()
-    panel.activityUnsubscribe = undefined
-    const previous = panel.activityHandle
-    panel.activityHandle = undefined
-    previous.dispose()
-    startActivityObservation(panel)
   }
 
   /** One Activity publication from the observation: accepted only while it was
@@ -1118,9 +1104,6 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     panel.activitySnapshot = snapshot
     publish(panel)
   }
-
-  const eligibleIdsOf = (panel: ActiveRead): ReadonlySet<string> =>
-    new Set((panel.answerEligibility ?? []).map(entry => entry.sessionId))
 
   /** Release the ONE Workspace handle of this panel (exactly once). */
   const disposeWorkspaceHandle = (panel: ActiveRead): void => {
@@ -1223,9 +1206,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const read = options.forwardedAnswerEligibility
     panel.answerEligibility = read === undefined ? undefined : [...read()]
     // The answer gate repaints in THIS frame (the classification is a fact, not
-    // a deferred animation) and the observation re-reads ONLY the affected ids:
-    // an eligibility change never triggers a roster read.
-    panel.activityHandle?.setPriorityIds(eligibleIdsOf(panel))
+    // a deferred animation); eligibility never triggers Activity or roster IO.
     publish(panel)
   }
 
@@ -1572,16 +1553,18 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         publish(panel, openOptions.initialQuery)
       }
       startWorkspaceFollow(panel)
+      // Subscribe before the first read so an eligibility change cannot land in
+      // the gap between a cached view and its subscription.
+      const subscribeEligibility = options.subscribeForwardedAnswerEligibility
+      if (subscribeEligibility !== undefined) {
+        panel.eligibilitySubscription = subscribeEligibility(() => refreshAnswerEligibility(panel))
+      }
       panel.answerEligibility = options.forwardedAnswerEligibility === undefined
         ? undefined
         : [...options.forwardedAnswerEligibility()]
       // The ONE incremental Activity observation exists for the whole panel
       // lifetime; the first roster commit follows in the list path.
       startActivityObservation(panel)
-      const subscribeEligibility = options.subscribeForwardedAnswerEligibility
-      if (subscribeEligibility !== undefined) {
-        panel.eligibilitySubscription = subscribeEligibility(() => refreshAnswerEligibility(panel))
-      }
       startList(panel)
       return handle
     },
@@ -1591,7 +1574,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         clearTimeout(active.refreshTimer)
         active.refreshTimer = undefined
       }
-      restartActivityObservation(active)
+      active.activityHandle?.refresh?.()
       startRefresh(active)
     },
     dispose() {

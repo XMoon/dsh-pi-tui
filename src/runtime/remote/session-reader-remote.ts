@@ -96,6 +96,7 @@ export interface RemoteSessionListSnapshot {
 /** The official Client Session projection face subset used for a fallback read. */
 export interface RemoteSessionProjectionFace {
   getSnapshot(): unknown
+  subscribe(listener: () => void): () => void
 }
 
 /** The official Client Session binding projection subset used by this adapter. */

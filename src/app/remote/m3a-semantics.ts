@@ -393,7 +393,6 @@ export function createRemoteM3ASemantics(
       modelCatalog.disposeCache()
       presetCatalog.disposeCache()
       interaction.dispose()
-      sessionWorkspaceFacts.dispose()
     },
   }
 }

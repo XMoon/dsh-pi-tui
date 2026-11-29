@@ -178,7 +178,6 @@ interface ControlledActivityObservation {
     readonly rosterRevision: number
     readonly currentSessionId: string | undefined
   }>
-  readonly priorityIds: Array<ReadonlySet<string>>
   readonly disposeCount: () => number
   /** Publish measured facts for a roster revision (defaults to the current). */
   publish(facts: readonly SessionActivityFact[], rosterRevision?: number): void
@@ -250,7 +249,6 @@ function factsSource(initial: readonly SessionActivityFact[] = [], withInspector
       const emit = (): void => { for (const listener of [...listeners]) listener() }
       const observation = {
         rosters: [] as ControlledActivityObservation['rosters'],
-        priorityIds: [] as ReadonlySet<string>[],
         disposeCount: () => disposed,
         publish(next: readonly SessionActivityFact[], publishedRosterRevision?: number): void {
           if (disposed > 0) return
@@ -278,7 +276,6 @@ function factsSource(initial: readonly SessionActivityFact[] = [], withInspector
           revision += 1
           emit()
         },
-        setPriorityIds(ids) { observation.priorityIds.push(new Set(ids)) },
         getSnapshot: () => ({
           rosterRevision,
           revision,
@@ -1546,11 +1543,6 @@ test('the workspace observes Activity incrementally on the read owner roster, ne
   await waitUntil(() => h.view().includes('Current session'), 'the projection titles land')
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.facts.observations[0]!.rosters.length, 1, 'a projection repaint never re-commits the roster')
-  assert.deepEqual(
-    h.facts.observations[0]!.priorityIds.at(-1),
-    new Set([CURRENT]),
-    'the root answer eligibility is forwarded as the ONE scheduling priority hint',
-  )
 })
 
 test('an eligibility loss drops the Needs row immediately without a roster read', async () => {
@@ -1573,11 +1565,6 @@ test('an eligibility loss drops the Needs row immediately without a roster read'
   assert.ok(!h.view().includes('Needs attention'),
     `a revoked need never survives a busy cursor:\n${h.view()}`)
   assert.equal(h.listCalls, listCalls, 'an eligibility change never reads the roster')
-  assert.deepEqual(
-    h.facts.observations[0]!.priorityIds.at(-1),
-    new Set(),
-    'the revoked id is forwarded as the empty scheduling priority set',
-  )
   // The incremental re-measurement of the affected id confirms the new fact.
   h.facts.observations[0]!.publish([activityFact(CURRENT, { attention: 'none', attentionSourceState: 'known' })])
   await h.vt.waitForRender()
@@ -1615,10 +1602,16 @@ test('a failed Activity observation is ONE nonfatal line and keeps the roster an
 })
 
 test('a stale Activity revision never paints onto a newer accepted roster', async () => {
+  const continued = activityFact(CURRENT, {
+    running: false,
+    continuedQuestionCallIds: ['call-continued'],
+    attention: 'question',
+    attentionSourceState: 'known',
+  })
   const h = harness({
     currentSessionId: CURRENT,
-    initialFacts: [questionFact(CURRENT)],
-    eligibility: () => [{ sessionId: CURRENT, kind: 'question', live: true }],
+    initialFacts: [continued],
+    eligibility: () => [],
   })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('Needs attention'), 'the first revision facts paint')
@@ -1634,7 +1627,7 @@ test('a stale Activity revision never paints onto a newer accepted roster', asyn
   // The CURRENT revision's own publication applies truthfully.
   observation.publish([activityFact(CURRENT, { attention: 'none', attentionSourceState: 'known' })], acceptedRevision)
   await waitUntil(() => !h.view().includes('Needs attention'), 'the current revision facts repaint')
-  observation.publish([questionFact(CURRENT)], acceptedRevision)
+  observation.publish([continued], acceptedRevision)
   await waitUntil(() => h.view().includes('Needs attention'), 'the current revision re-proves the need')
 })
 

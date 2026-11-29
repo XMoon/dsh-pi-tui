@@ -83,7 +83,6 @@ test('a live owned-Agent removal revokes the Client and observation Running trut
     workspaceStream: client.workspaceStream,
     initialGeneration: client.initialGeneration,
   })
-  t.after(() => { facts.dispose() })
   const observation = facts.observeActivity(new AbortController().signal)
   t.after(() => { observation.dispose() })
 

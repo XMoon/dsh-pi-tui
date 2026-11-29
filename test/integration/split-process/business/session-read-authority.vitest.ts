@@ -390,17 +390,20 @@ test('reads another Session without retaining it or admitting its Question', asy
     const activity = await waitProbe(clientA, activityDispatched.nonce, 'activity-result',
       'incremental Activity result')
     const counters = activity.counters ?? {}
-    expect(counters.state, 'the observation never sampled the current Session').toBeGreaterThanOrEqual(1)
-    expect(counters.projections, 'the observation never discovered an ordinary row').toBeGreaterThanOrEqual(1)
+    expect(counters.state, 'the initial generation must not run state recovery').toBe(0)
+    expect(counters.projections, 'the observation never exact-read an already-bound row').toBeGreaterThanOrEqual(1)
     expect(counters.peak, 'the unary request capacity was exceeded').toBeLessThanOrEqual(4)
     const snapshots: ProbeRecord[] = activity.snapshots ?? []
     expect(snapshots.length, 'no incremental snapshot was published').toBeGreaterThanOrEqual(1)
     const latest = snapshots.at(-1)!
     expect((latest.facts ?? []).length, 'not one fact per authorized row').toBeGreaterThanOrEqual(2)
-    expect(snapshots.map(snapshot => (snapshot.facts ?? []).find((fact: ProbeRecord) => fact.sessionId === sessionX))
+    const observedX = snapshots.map(snapshot => (snapshot.facts ?? []).find((fact: ProbeRecord) => fact.sessionId === sessionX))
       .filter(fact => fact !== undefined)
-      .some(fact => fact.attention === 'question' && fact.attentionSourceState === 'known' && fact.running === true),
-    'the incremental observation never discovered the real Question').toBe(true)
+    expect(observedX.every(fact => fact.pendingKinds === undefined
+      && !(Array.isArray(fact.continuedQuestionCallIds) && fact.continuedQuestionCallIds.length > 0)
+      && fact.attention === 'unknown'),
+    `the incremental probe fabricated a continued fact without the root token: ${JSON.stringify(observedX)}`).toBe(true)
+    expect(observedX.at(-1)?.running, 'the official list still owns X running truth').toBe(true)
     expect(latest.rosterRevision, 'no separate roster revision').toBeTypeOf('number')
     expect(latest.revision, 'no separate Activity revision').toBeTypeOf('number')
     expectNoNewHostEvents(scene, sessionX, writeBoundary, 'incremental Activity observation')
@@ -745,11 +748,14 @@ test('reads an unanswered continued Question after a clean Host restart without 
     expect(activityDispatched.op, 'wrong cold activity dispatch').toBe('activity')
     const activity = await waitProbe(cold, activityDispatched.nonce, 'activity-result', 'cold Activity result')
     const snapshot = (activity.snapshots ?? []).find((entry: ProbeRecord) =>
-      (entry.facts ?? []).some((item: ProbeRecord) => item.sessionId === sessionX
-        && Array.isArray(item.continuedQuestionCallIds) && item.continuedQuestionCallIds.includes(callId)))
-    expect(snapshot, 'cold Activity never published the continued fact').toBeDefined()
-    expect(snapshot.rosterRevision, 'cold Activity carries no roster revision').toBeTypeOf('number')
-    expect(snapshot.revision, 'cold Activity carries no Activity revision').toBeTypeOf('number')
+      (entry.facts ?? []).some((item: ProbeRecord) => item.sessionId === sessionX))
+    expect(snapshot, 'cold Activity published no row').toBeDefined()
+    expect(activity.counters?.state, 'cold Activity dispatched state').toBe(0)
+    expect(activity.counters?.projections, 'cold Activity dispatched projections').toBe(0)
+    const coldFact = (snapshot!.facts ?? []).find((item: ProbeRecord) => item.sessionId === sessionX)
+    expect(coldFact?.continuedQuestionCallIds, 'cold Activity fabricated a continued candidate').toBeUndefined()
+    expect(snapshot!.rosterRevision, 'cold Activity carries no roster revision').toBeTypeOf('number')
+    expect(snapshot!.revision, 'cold Activity carries no Activity revision').toBeTypeOf('number')
     expectNoNewHostEvents(scene, sessionX, coldReadBoundary, 'cold read and Activity observation')
     expect(await sessionInventory(scene), 'cold read or Activity created a Session').toEqual(originalInventory)
     const coldEvents = scene.sessionEvents(sessionX) ?? []

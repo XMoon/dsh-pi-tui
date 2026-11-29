@@ -194,7 +194,6 @@ test('L5/L4: the exact Inspector read is cold, non-activating, retained-safe and
   })
   t.after(async () => {
     yReference.release()
-    remoteFacts.dispose()
     await client.dispose()
     await hostRuntime.dispose()
     await yHandle.dispose().catch(() => {})
@@ -255,7 +254,6 @@ test('L5/L4: the exact Inspector read is cold, non-activating, retained-safe and
     workspaceStream: client.workspaceStream,
     initialGeneration: client.initialGeneration,
   })
-  t.after(() => { countingFacts.dispose() })
   const remoteSource = countingFacts.openInspector(X, () => {})
   const remoteResult = await remoteSource.read(new AbortController().signal)
   remoteSource.dispose()

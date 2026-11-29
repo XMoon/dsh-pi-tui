@@ -1642,7 +1642,7 @@ workspace/question/approval store and keeps no cross-session cache.
   ONE per-open INCREMENTAL observation the Session Browser drives: it commits
   the caller's roster (identity/epoch first), publishes the official running
   projection in that same frame with every unmeasured row honestly unknown, and
-  commits each measured row as its own publication. Its snapshot carries the
+  commits each proved row as its own publication. Its snapshot carries the
   roster revision it was measured on AND its own monotone Activity revision;
   they never relabel each other. `readActivity(rows, signal)` keeps the EXACT
   precise sample (one fenced complete answer for an explicit roster) for the
@@ -1650,59 +1650,27 @@ workspace/question/approval store and keeps no cross-session cache.
   ordinary roster. Both consume exactly the main rows the caller obtained —
   never an alternative corpus, no added or dropped row, `subagent` children
   excluded — and share the SAME validators/`deriveAttention` classification.
-- **Running.** The official list row (`RemoteSessionListRow.running`) owns the
-  normal running fact: the Client Session Manager replays the Host status
-  mutations into that row, so there is one current authority and no
-  cross-source comparison. A `phase=ready` list is an arrival latch, NOT a
-  fresh generation baseline: only the Client domain's FIRST established
-  Connection generation may claim the list as a running baseline, and a
-  replacement revokes every proven positive. After a rollover only a
-  current-generation forwarded `api-session/status` event or a targeted exact
-  `session.state` may re-prove running; rows without that evidence stay
-  unknown rather than a fabricated idle. `SessionSummary.live` (the old Direct
-  attachment bit) is never a running source, and a missing live Agent is
-  unknown rather than idle.
-- **Bounded scheduling.** The observation owns a fixed budget of at most FOUR
-  actual concurrent unary requests: three for the priority lane (the current
-  Session, locally eligible rows, running rows, positive pending hints) and one
-  reserved background slot for ordinary unresolved discovery. A worker issues
-  each read's `state` and `projections` sequentially, so the limit is on real
-  requests, never on worker count. Only a discovery that promotes a row hands
-  its exact projection to the priority lane; every independent recheck re-reads
-  its own pair, so a failed or malformed projection is never reused. Ordinary
-  unresolved rows receive ONE exact `session.projections` discovery per
-  unchanged relevant source revision — never an all-roster periodic pair scan —
-  and a discovery that proves no active entry leaves `attention: 'unknown'`
-  (the Gateway pending kind was not sampled), never `none`. A completed
-  discovery attempt is remembered as SCHEDULING evidence only, scoped to the
-  Connection generation and the relevant hint witness; it lives for the facts
-  adapter's surface-runtime lifetime, so a close/reopen with an unchanged source
-  does not repeat ordinary discovery. The adapter observes the official list and
-  Connection generation for that whole lifetime (Client-store subscriptions
-  only, no Host work while closed), so a relevant source revision change — the
-  pending-hint witness or an official `running`/status transition, even one that
-  changes and reverts while the panel is closed — deletes the receipt; equal
-  witness values are not proof of the same revision. Receipts are bound to
-  the official authorized roster, are discarded on a generation
-  replacement/loss, record nothing for a denied/unavailable/failed read, and are
-  never an answerability fact, never cached payload and never consulted by the
-  answer gate or the Writer. Only
-  active rows (running, eligible, observed pending, current) keep ONE re-armed
-  20 s recheck, because the Gateway has no global public pending event; ordinary
-  idle rows are never re-sampled. Each read owns an operation identity: an
-  invalidation recorded while its row is in flight is coalesced (priority wins)
-  and dispatched when that read settles, so the newest epoch always converges,
-  and an older completion can never release a newer request's slot.
-- **Connection loss.** A generation loss or replacement immediately revokes
-  every proven positive fact (including a row that only had `running`), cancels
-  queued/in-flight reads, clears the dispatch authority so no new unary read
-  leaves while disconnected, and drops the discovery memory; a valid current
-  generation resumes from the official snapshot plus targeted status/state proof
-  and ONE discovery pass. A latest-known list `running=true` that the new
-  generation has not proved is a SCHEDULING trigger for that targeted read,
-  never a positive fact; a replayed `phase=ready` row can never prove running by
-  itself. Rows stay unknown until re-proved: an old sample can never revive a
-  Working or Needs row.
+- **Bound continued Questions, not cold discovery.** The incremental observer
+  borrows only already-retained `sessions.binding(id)` objects for authorized
+  listed main rows. It subscribes to the public `userQuestions` and `inbox`
+  faces; those values are invalidation witnesses, not exact provenance. A first
+  binding admission, identity/generation replacement, relevant continued/queued
+  witness change or explicit refresh permits ONE targeted passive
+  `session.projections` read. Only a response matching the live binding,
+  Connection generation, operation and witness, with a `sequenced` envelope and
+  readable inbox, can prove a continued candidate. Unbound historical rows cause
+  zero Activity state/projection reads, retains, opens, receipts or timers.
+  Ordinary open-request changes and unrelated inbox messages do not invalidate
+  the continued cut. At most FOUR actual Activity unary requests are in flight;
+  cancelled work keeps its physical slot until the original promise settles.
+- **Running recovery.** The initial official list baseline and current
+  `api-session/status` events own normal running. After a generation loss or
+  replacement every old positive is revoked immediately and no Activity unary
+  leaves while disconnected. A replayed `phase=ready` list is never replacement
+  proof. Only the current Session, an already-bound row, or a latest-known
+  `running=true` main row may receive ONE bounded `session.state` recovery in
+  the new generation; that read proves `running` only. Failure stays unknown
+  until a real status event, a newer generation or explicit user refresh.
 - **Pending.** The two official passive sources are the Host
   `session.state(...).pendingInput` kind sample and the cold-safe
   `session.projections(...).values.userQuestions.active` timed-Question
@@ -1729,7 +1697,10 @@ workspace/question/approval store and keeps no cross-session cache.
   Session reference change is never an answer: a consumer must re-check the
   live forwarded request through the existing interaction lifecycle and must
   never treat `attention:'question'` alone as proof that the request is still
-  answerable. The official request lifecycle decides.
+  answerable. The official request lifecycle decides. The incremental observer
+  does not sample Gateway `pendingInput`, so its `pendingKinds` stays undefined;
+  a live Client-root invocation token is classified independently of Host state
+  or projection readability.
 - **Failure vocabulary.** `remote-access/denied` is `denied`,
   `gateway/invocation-unavailable` is `unavailable` (the optional read method is
   genuinely not registered), and every network/Host/codec/timeout failure is

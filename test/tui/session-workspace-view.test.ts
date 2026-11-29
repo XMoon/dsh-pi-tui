@@ -182,16 +182,11 @@ test('a pending candidate without THIS Client\'s answerability proof is unverifi
   assert.equal(other.rowsById.get('session-x')!.pending, 'unverified')
 })
 
-test('approval needs the approval token; a continued Question candidate is a proved need', () => {
+test('live Approval/Question tokens are independent of Activity; a continued candidate still needs exact proof and capability', () => {
   const built = view({
-    rows: [row('session-approval', 3_000), row('session-continued', 2_000), row('session-wrong-kind', 1_000)],
+    rows: [row('session-approval', 3_000), row('session-continued', 2_000), row('session-live-question', 1_000)],
     activity: [
-      activity('session-approval', {
-        running: false,
-        pendingKinds: ['approval'],
-        attention: 'approval',
-        attentionSourceState: 'known',
-      }),
+      activity('session-approval', { running: false, attention: 'unknown', attentionSourceState: 'denied' }),
       activity('session-continued', {
         running: false,
         pendingKinds: [],
@@ -199,19 +194,36 @@ test('approval needs the approval token; a continued Question candidate is a pro
         attention: 'question',
         attentionSourceState: 'known',
       }),
-      question('session-wrong-kind'),
+      activity('session-live-question', { running: false, attention: 'unknown', attentionSourceState: 'unknown' }),
     ],
-    eligibility: [live('session-approval', 'approval'), live('session-wrong-kind', 'approval')],
+    eligibility: [live('session-approval', 'approval'), live('session-live-question')],
   })
   assert.equal(built.rowsById.get('session-approval')!.answerable, true)
   assert.equal(built.rowsById.get('session-approval')!.pending, 'approval')
+  assert.equal(built.rowsById.get('session-live-question')!.answerable, true)
+  assert.equal(built.rowsById.get('session-live-question')!.pending, 'question')
   // A continued call has no forwarded token: its official candidate proof plus
   // this composition's answer capability is what makes it answerable.
   assert.equal(built.rowsById.get('session-continued')!.answerable, true)
   assert.equal(built.rowsById.get('session-continued')!.pending, 'question')
-  // An approval token never proves an open Question (and vice versa).
-  assert.equal(built.rowsById.get('session-wrong-kind')!.answerable, false)
-  assert.equal(built.rowsById.get('session-wrong-kind')!.pending, 'unverified')
+})
+
+test('live token precedence is Approval before Question, and plan-review requires every token of that invocation', () => {
+  const rows = [row('session-multi', 1_000), row('session-mixed', 2_000), row('session-mismatch', 3_000)]
+  const built = view({
+    rows,
+    eligibility: [
+      live('session-multi'),
+      { sessionId: 'session-multi', kind: 'approval', live: true },
+      { sessionId: 'session-mixed', kind: 'question', subtype: 'plan-review', live: true },
+      live('session-mixed'),
+      { sessionId: 'elsewhere', kind: 'question', subtype: 'plan-review', live: true },
+    ],
+  })
+  assert.equal(built.rowsById.get('session-multi')!.pending, 'approval')
+  assert.equal(built.rowsById.get('session-mixed')!.pending, 'question')
+  assert.equal(built.rowsById.get('session-mismatch')!.pending, 'unknown')
+  assert.equal(built.rowsById.get('session-mismatch')!.answerable, false)
 })
 
 test('a continued call with an unknown inbox stays unverified: no candidate proof, no Needs', () => {
@@ -245,7 +257,7 @@ test('running true + unknown pending is Working; running unknown stays Recent wi
   assert.equal(built.rowsById.get('session-unknown')!.pending, 'unknown')
 })
 
-test('denied/unavailable/absent samples never become Needs and keep their own source state', () => {
+test('denied/unavailable/absent Activity stays truthful, while an independent live token still proves Needs', () => {
   const built = view({
     rows: [row('session-denied', 4_000), row('session-unavailable', 3_000), row('session-missing', 2_000), row('session-none', 1_000)],
     activity: [
@@ -253,7 +265,6 @@ test('denied/unavailable/absent samples never become Needs and keep their own so
       activity('session-unavailable', { attention: 'unknown', attentionSourceState: 'unavailable' }),
       activity('session-none', { attention: 'none', attentionSourceState: 'known' }),
     ],
-    eligibility: [live('session-denied'), live('session-unavailable'), live('session-missing')],
   })
   assert.equal(built.rowsById.get('session-denied')!.pending, 'denied')
   assert.equal(built.rowsById.get('session-unavailable')!.pending, 'unavailable')
@@ -262,6 +273,14 @@ test('denied/unavailable/absent samples never become Needs and keep their own so
   assert.equal(built.rowsById.get('session-none')!.pending, 'none')
   assert.equal(built.rowsById.get('session-none')!.source, 'known')
   assert.deepEqual(built.groups.map(group => group.kind), ['recent'])
+  const token = view({
+    rows: [row('session-denied', 4_000)],
+    activity: [activity('session-denied', { attention: 'unknown', attentionSourceState: 'denied' })],
+    eligibility: [live('session-denied')],
+  })
+  assert.equal(token.rowsById.get('session-denied')!.pending, 'question')
+  assert.equal(token.rowsById.get('session-denied')!.answerable, true)
+  assert.equal(token.rowsById.get('session-denied')!.group, 'needs')
 })
 
 test('same title/cwd/age rows keep distinct ids, and a subagent child never enters the list', () => {

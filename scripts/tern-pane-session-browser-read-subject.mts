@@ -174,7 +174,6 @@ const controlledActivityObservation = (): ActivityObservation => {
       revision += 1
       listener?.()
     },
-    setPriorityIds() {},
     getSnapshot: () => ({ rosterRevision, revision, facts: factsOf() }),
     subscribe(next) {
       listener = next
