@@ -289,6 +289,23 @@ async function leaveSearchToBrowse(client: SplitProcessClient, label: string): P
     `${label}: Shift+Tab restored the browse list`, 30_000)
 }
 
+/** Explicit Remote New intentionally reuses an eligible quiet blank. Give the
+ * first Session one completed authored turn so the next Client's `/new` must
+ * publish a distinct Session instead of adopting the same blank. */
+async function makeSessionNonblank(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+  sessionId: string,
+  label: string,
+): Promise<void> {
+  const eventIndex = durableEvents(scene, sessionId).length
+  await submitAuthoredPrompt(scene, client, sessionId, `${label}-c1-nonblank-seed`, label)
+  await scene.waitForSessionEvent(sessionId, eventIndex,
+    event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('nonblank seed answer'),
+    `${label}: seed answer`)
+  await scene.waitForSessionEvent(sessionId, eventIndex, event => event.type === 'turn/end', `${label}: seed Turn end`)
+}
+
 async function triggerQuestion(
   scene: SplitProcessScene,
   host: SplitProcessHostHandle,
@@ -364,8 +381,10 @@ test('keeps Session Workspace read-only through activity refresh until a Session
     const host = await scene.startHost({ scenario: 'question' })
     const clientA = await scene.startClient({ label: 'workspace-reader-a', ...clientDirectories(scene, 'workspace-reader-a') })
     const sessionY = await openEmptySession(scene, clientA, 'A empty Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'A seed')
     const clientB = await scene.startClient({ label: 'workspace-reader-b', ...clientDirectories(scene, 'workspace-reader-b') })
     const sessionX = await openEmptySession(scene, clientB, 'B own Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'B seed')
 
     await openWorkspace(clientA, 'A opens the Session Workspace')
     await waitFramePredicate(clientA, frame => {
@@ -491,6 +510,7 @@ test('opens Session Workspace from an empty editor but preserves a nonempty draf
     const host = await scene.startHost({ scenario: 'question' })
     const clientA = await scene.startClient({ label: 'workspace-entry-a', ...clientDirectories(scene, 'workspace-entry-a') })
     const sessionY = await openEmptySession(scene, clientA, 'A empty Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'A seed')
     const clientB = await scene.startClient({ label: 'workspace-entry-b', ...clientDirectories(scene, 'workspace-entry-b') })
     const sessionX = await openEmptySession(scene, clientB, 'B own Session')
     const callId = await triggerQuestion(scene, host, clientB, sessionX,
@@ -499,6 +519,7 @@ test('opens Session Workspace from an empty editor but preserves a nonempty draf
     await waitForEmptyComposer(clientA, 'A starts with a strictly empty editor draft')
     const workIndex = workEvents(host).length
     const eventIndex = durableEvents(scene, sessionX).length
+    const yEventIndex = durableEvents(scene, sessionY).length
 
     // Two distinct real Left presses, not one combined key chunk.
     await clientA.press('Left')
@@ -541,7 +562,7 @@ test('opens Session Workspace from an empty editor but preserves a nonempty draf
 
     expectNoInteractionSettlement(scene, host, sessionX, workIndex, eventIndex, callId,
       'Workspace entry and draft controls')
-    expect(durableEvents(scene, sessionY).some(event =>
+    expect(durableEvents(scene, sessionY).slice(yEventIndex).some(event =>
       event.type === 'user/message' || event.type === 'turn/start'),
     'the draft gesture submitted a prompt').toBe(false)
     const hostBefore = await hostIdentity(scene, host)

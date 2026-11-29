@@ -2284,15 +2284,24 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'question') {
+      // The newest AUTHORED user text selects the question form: a marker
+      // asks for the indefinite official `ask` (blocking) or the 1s timed
+      // wait; the environment keeps its historical whole-scenario meaning.
+      const authoredUser = [...(options.messages ?? [])].reverse()
+        .find(message => message?.role === 'user' && message?.source?.kind === 'user')
+      const authoredText = (authoredUser?.content ?? [])
+        .map(part => (typeof part?.text === 'string' ? part.text : '')).join('')
+      // Qualification-only seed: make a Session nonblank without consuming its
+      // one scripted Question, so a later explicit New cannot reuse it.
+      if (authoredText.includes('c1-nonblank-seed')) {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'nonblank seed answer' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'nonblank seed answer' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
-        // The newest AUTHORED user text selects the question form: a marker
-        // asks for the indefinite official `ask` (blocking) or the 1s timed
-        // wait; the environment keeps its historical whole-scenario meaning.
-        const authoredUser = [...(options.messages ?? [])].reverse()
-          .find(message => message?.role === 'user' && message?.source?.kind === 'user')
-        const authoredText = (authoredUser?.content ?? [])
-          .map(part => (typeof part?.text === 'string' ? part.text : '')).join('')
         const timeout = authoredText.includes('acp-question-timed') || process.env.C1_TIMED_QUESTION === '1'
           ? 1
           : authoredText.includes('acp-question-blocking') || authoredText.includes('acp-question-decline')

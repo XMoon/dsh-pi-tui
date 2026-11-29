@@ -310,6 +310,23 @@ async function triggerQuestion(
   return { sessionId, callId: callId as string }
 }
 
+/** Explicit Remote New reuses an eligible quiet blank. Complete one authored
+ * turn on the first Session so a later `/new` proves a distinct Workspace
+ * member rather than same-id blank adoption. */
+async function makeSessionNonblank(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+  sessionId: string,
+  label: string,
+): Promise<void> {
+  const cut = eventCount(scene, sessionId)
+  await submitKnown(client, `${label}-c1-nonblank-seed`, label)
+  await scene.waitForSessionEvent(sessionId, cut,
+    event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('nonblank seed answer'),
+    `${label}: seed answer`)
+  await scene.waitForSessionEvent(sessionId, cut, event => event.type === 'turn/end', `${label}: seed Turn end`)
+}
+
 test('reads another Session without retaining it or admitting its Question', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
@@ -786,6 +803,7 @@ test('follows Host Workspace membership across a replaced carrier without adopti
       label: 'workspace-stream-a', ...clientDirectories(scene, 'workspace-stream-a'), readAuthorityProof: true,
     })
     const sessionY = await openEmptySession(scene, clientA, 'A opens a Host Workspace Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'A seed')
     const peer = clientDirectories(scene, 'workspace-peer-b')
     const clientB = await scene.startClient({
       label: 'workspace-peer-b', ...peer, readAuthorityProof: true,
