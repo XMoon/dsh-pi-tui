@@ -197,9 +197,60 @@ export interface SessionRuntimeDeps {
   /** ONE synchronous scope capture over the same authority (a navigation
    *  intent pins the owner/generation it is leaving BEFORE its first await). */
   captureScope(): SessionScope
+  /** ONE synchronous live-scope capture over the same authority (used inside
+   *  the synchronous publication commit seam to pin the exact committed owner
+   *  before any post-commit await). */
+  captureLiveScope?(): LiveSessionScope | undefined
   /** Diagnostics; the runtime logs per-owner retirement failures and disposes
    *  the sink at the end of the exit retirement (its last consumer). */
   readonly diag: Diag
+}
+
+/** Who triggered a Remote first-owner workspace activation. */
+export type FirstSessionActivationTrigger = 'launch' | 'use' | 'input'
+
+/** Authoritative settlement of ONE Remote first-owner activation attempt. */
+export type FirstSessionActivationSettlement =
+  | {
+    readonly kind: 'ready'
+    readonly scope: LiveSessionScope
+  }
+  | {
+    readonly kind: 'committed-not-ready'
+    readonly scope: LiveSessionScope
+    readonly message: string
+    readonly joinedByInput?: boolean
+  }
+  | {
+    readonly kind: 'refused'
+    readonly message: string
+    readonly error: unknown
+    readonly recoverableWorkspace: boolean
+    readonly joinedByInput?: boolean
+  }
+  | {
+    readonly kind: 'published-error'
+    readonly sessionId: string
+    readonly message: string
+    readonly error: unknown
+    readonly joinedByInput?: boolean
+  }
+  | {
+    readonly kind: 'unknown'
+    readonly message: string
+    readonly error: unknown
+    readonly joinedByInput?: boolean
+  }
+  | {
+    readonly kind: 'superseded'
+    readonly reason: 'navigation' | 'workspace-changed' | 'owner-present' | 'connection-changed' | 'lifecycle-aborted'
+  }
+
+/** Handle to one synchronously registered Remote first-owner activation attempt. */
+export interface FirstSessionActivationAttempt {
+  readonly promise: Promise<FirstSessionActivationSettlement>
+  readonly trigger: FirstSessionActivationTrigger
+  readonly targetRevision: number | undefined
 }
 
 /**
@@ -359,6 +410,33 @@ export interface SessionRuntime {
   commitFirstSession(handle: SessionHandle): Promise<boolean>
   /** Create the first session lazily (deferred session creation). */
   ensureSession(): Promise<void>
+  /**
+   * Remote-only (RBS-2): synchronously register or join the ONE first-owner
+   * workspace activation transaction. Never starts a second concurrent
+   * first-owner create; `use` with a newer workspace revision supersedes an
+   * unpublished earlier attempt and queues behind it on the existing FIFO gate.
+   */
+  activateFirstSession(trigger: FirstSessionActivationTrigger): FirstSessionActivationAttempt
+  /**
+   * Remote-only (RBS-2): synchronously capture an already in-flight first-owner
+   * activation attempt (including one whose owner was published in commit C and
+   * is still awaiting hydrate/catalog readiness) without starting a new one.
+   */
+  capturePendingFirstActivation(options?: { readonly joinedByInput?: boolean }): FirstSessionActivationAttempt | undefined
+  /** Whether a Remote first-owner activation attempt is currently in flight
+   *  (pre-publish or post-publish pending readiness). */
+  isFirstActivationPending(): boolean
+  /** Synchronously revoke takeover authority of an in-flight first-owner
+   *  activation before explicit navigation (`/new`, selected Resume) or a newer
+   *  workspace choice. Never rolls back an already-published Host Session. */
+  supersedeFirstActivation(reason: 'navigation' | 'workspace-changed'): void
+  /** Record that the committed Remote owner's live hydration + ingress settled
+   *  for that exact `(owner, generation)`, clearing degraded-first-owner
+   *  blocking once live catalog is also applied. */
+  markLiveHydrateReady(owner: SessionOwnerRef, generation: number): void
+  /** Record that the committed Remote owner's live catalog applied for that
+   *  exact `(owner, generation)`. */
+  markLiveCatalogReady(owner: SessionOwnerRef, generation: number): void
   /** One sessionless Host preflight of the next-create directory proposal.
    *  Shared with the first create; never creates a Session. */
   preflightWorkspace(): Promise<void>
@@ -612,9 +690,21 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     let preCommitRelease: Promise<void> | undefined
     let transitionCommitted = false
     let postCommitFailed = false
+    let committedScope: LiveSessionScope | undefined
+    let hydrateReady = true
+    let catalogReady = true
     const readinessFailures: string[] = []
-    const readinessSink: SessionReadinessSink = {
-      notReady: (reason) => { readinessFailures.push(reason) },
+    const hydrateReadinessSink: SessionReadinessSink = {
+      notReady: (reason) => {
+        hydrateReady = false
+        readinessFailures.push(reason)
+      },
+    }
+    const catalogReadinessSink: SessionReadinessSink = {
+      notReady: (reason) => {
+        catalogReady = false
+        readinessFailures.push(reason)
+      },
     }
     try {
       const outcome = await runTransitionTo<T>({
@@ -710,6 +800,8 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
             // historical committed-away settlement.
             deps.surface.settlePendingQueueRecalls(!actualId)
             transitionCommitted = true
+            committedScope = deps.captureLiveScope?.()
+            steps.onPublished?.()
             return
           }
           ownerReplaced = oldOwner !== undefined
@@ -722,6 +814,8 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
               }, nextHandle)
               transitionCommitted = true
               core.bumpGeneration()
+              committedScope = deps.captureLiveScope?.()
+              steps.onPublished?.()
               return
             }
             runOrdinaryCommit({
@@ -783,6 +877,8 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
                 // here on does the `finally` below stop restoring the queued
                 // recalls (a pre-publication failure settles them aborted).
                 transitionCommitted = true
+                committedScope = deps.captureLiveScope?.()
+                steps.onPublished?.()
                 return identity
               },
               setCompletionOwner: deps.surface.setCompletionOwner,
@@ -835,8 +931,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         if (nextOwner === oldOwner) {
           if (actualId) {
             try {
-              await deps.surface.refreshLiveCatalog(nextOwner, readinessSink)
+              await deps.surface.refreshLiveCatalog(nextOwner, catalogReadinessSink)
             } catch (error) {
+              catalogReady = false
               postCommitFailed = true
               deps.diag.error('same-binding New catalog refresh failed', {
                 to: committedSessionId,
@@ -990,8 +1087,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           retired.push(`child whenIdle: ${safeErrorMessage(error)}`)
         }
         try {
-          await deps.surface.initLiveSession(nextOwner, readinessSink)
+          await deps.surface.initLiveSession(nextOwner, hydrateReadinessSink)
         } catch (error) {
+          hydrateReady = false
           retired.push(`surface rebuild: ${safeErrorMessage(error)}`)
         }
         // The new owner's catalog refresh is AWAITED before the switch is
@@ -1000,8 +1098,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         // failed attempt still returns a successful switch — the coordinator
         // warns and the transition commands keep re-validating).
         try {
-          await deps.surface.refreshLiveCatalog(nextOwner, readinessSink)
+          await deps.surface.refreshLiveCatalog(nextOwner, catalogReadinessSink)
         } catch (error) {
+          catalogReady = false
           retired.push(`catalog refresh: ${safeErrorMessage(error)}`)
         }
         if (opening !== undefined) deps.surface.clearOpening(opening)
@@ -1026,7 +1125,15 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         if (opening !== undefined) deps.surface.clearOpening(opening)
       },
       }, steps)
-      return outcome.ok ? { ...outcome, ownerReplaced, degraded: postCommitFailed } : outcome
+      return outcome.ok
+        ? {
+          ...outcome,
+          ownerReplaced,
+          degraded: postCommitFailed,
+          ...(committedScope === undefined ? {} : { committedScope }),
+          readiness: { hydrateReady, catalogReady, failures: readinessFailures },
+        }
+        : outcome
     } catch (error) {
       // The commit section started the exactly-once release of an acquired
       // but never-published NEW owner: AWAIT it before this transition
@@ -1863,7 +1970,100 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     return retirementPromise
   }
 
-  let creating: Promise<void> | undefined
+  interface InFlightFirstSession {
+    readonly promise: Promise<void>
+    readonly activation?: {
+      readonly trigger: FirstSessionActivationTrigger
+      readonly targetRevision: number | undefined
+      readonly controller: AbortController
+      readonly settlement: Promise<FirstSessionActivationSettlement>
+      supersededReason?: 'navigation' | 'workspace-changed' | 'owner-present' | 'connection-changed' | 'lifecycle-aborted'
+      published: boolean
+      dispatched: boolean
+      joinedByInput: boolean
+    }
+  }
+
+  let creating: InFlightFirstSession | undefined
+  let degradedFirstOwner: {
+    readonly owner: SessionOwnerRef
+    readonly generation: number
+    hydrateReady: boolean
+    catalogReady: boolean
+    readonly message: string
+  } | undefined
+  let unknownFirstSessionSettlement: {
+    readonly message: string
+    readonly error: unknown
+  } | undefined
+
+  const supportsRemoteActivation = (): boolean =>
+    deps.retirement.navigationKind === 'detach-client'
+    && deps.lifecycle.captureWorkspaceNewConversation !== undefined
+
+  const currentDegradedFirstOwner = () => {
+    if (degradedFirstOwner === undefined) return undefined
+    const owner = core.owner()
+    if (owner === undefined || owner !== degradedFirstOwner.owner || core.generation() !== degradedFirstOwner.generation) {
+      degradedFirstOwner = undefined
+      return undefined
+    }
+    if (degradedFirstOwner.hydrateReady && degradedFirstOwner.catalogReady) {
+      degradedFirstOwner = undefined
+      return undefined
+    }
+    return degradedFirstOwner
+  }
+
+  const markLiveHydrateReady = (owner: SessionOwnerRef, generation: number): void => {
+    if (degradedFirstOwner === undefined) return
+    if (degradedFirstOwner.owner !== owner || degradedFirstOwner.generation !== generation) return
+    degradedFirstOwner.hydrateReady = true
+    if (degradedFirstOwner.hydrateReady && degradedFirstOwner.catalogReady) {
+      degradedFirstOwner = undefined
+    }
+  }
+
+  const markLiveCatalogReady = (owner: SessionOwnerRef, generation: number): void => {
+    if (degradedFirstOwner === undefined) return
+    if (degradedFirstOwner.owner !== owner || degradedFirstOwner.generation !== generation) return
+    degradedFirstOwner.catalogReady = true
+    if (degradedFirstOwner.hydrateReady && degradedFirstOwner.catalogReady) {
+      degradedFirstOwner = undefined
+    }
+  }
+
+  const supersedeFirstActivation = (reason: 'navigation' | 'workspace-changed'): void => {
+    if (reason === 'navigation') {
+      unknownFirstSessionSettlement = undefined
+    }
+    const active = creating?.activation
+    if (active === undefined) return
+    if (active.supersededReason === undefined) {
+      active.supersededReason = reason
+    }
+    // Never abort an already-published owner's post-commit init/catalog; only
+    // pre-publication work is cancelled, while the superseded marker still
+    // prevents any old joined input from targeting a successor owner.
+    if (!active.published) {
+      active.controller.abort()
+    }
+  }
+
+  const isFirstActivationPending = (): boolean => creating?.activation !== undefined
+
+  const capturePendingFirstActivation = (
+    options?: { readonly joinedByInput?: boolean },
+  ): FirstSessionActivationAttempt | undefined => {
+    const active = creating?.activation
+    if (active === undefined) return undefined
+    if (options?.joinedByInput === true) active.joinedByInput = true
+    return {
+      promise: active.settlement,
+      trigger: active.trigger,
+      targetRevision: active.targetRevision,
+    }
+  }
   // Production supplies the runner-lifetime owner. A legacy structural caller
   // may still supply only `initialWorkspaceIntent`; its owner is created at the
   // first create attempt, so a sessionless mount that never creates (and never
@@ -1974,10 +2174,387 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
 
   const awaitWorkspacePreflight = (): Promise<void> => workspacePreflight ?? Promise.resolve()
 
+  const activateFirstSession = (trigger: FirstSessionActivationTrigger): FirstSessionActivationAttempt => {
+    const currentRevision = deps.workspaceNextIntent?.snapshot().revision
+    // 1. Check in-flight activation FIRST (even if owner was just published in
+    //    commit C and is still awaiting hydrate/catalog readiness).
+    const active = creating?.activation
+    if (active !== undefined) {
+      if (trigger === 'use' && currentRevision !== active.targetRevision) {
+        supersedeFirstActivation('workspace-changed')
+      } else {
+        if (trigger === 'input') active.joinedByInput = true
+        return {
+          promise: active.settlement,
+          trigger: active.trigger,
+          targetRevision: active.targetRevision,
+        }
+      }
+    }
+    // 2. If no activation is in flight and a live owner already exists, either
+    //    report ready with its exact scope or refuse if THIS owner's first
+    //    activation committed degraded and has not yet recovered.
+    if (creating === undefined && core.owner() !== undefined) {
+      const liveScope = deps.captureLiveScope?.()
+      const degraded = currentDegradedFirstOwner()
+      if (degraded !== undefined && liveScope !== undefined) {
+        return {
+          promise: Promise.resolve({
+            kind: 'committed-not-ready',
+            scope: liveScope,
+            message: degraded.message,
+            joinedByInput: trigger === 'input',
+          }),
+          trigger,
+          targetRevision: currentRevision,
+        }
+      }
+      if (liveScope !== undefined) {
+        return {
+          promise: Promise.resolve({ kind: 'ready', scope: liveScope }),
+          trigger,
+          targetRevision: currentRevision,
+        }
+      }
+    }
+    // 3. Explicit Use clears a previous indeterminate first-session lock so
+    //    the user can re-confirm through the official roster/identity.
+    if (trigger === 'use') {
+      unknownFirstSessionSettlement = undefined
+    } else if (unknownFirstSessionSettlement !== undefined) {
+      const unknown = unknownFirstSessionSettlement
+      return {
+        promise: Promise.resolve({
+          kind: 'unknown',
+          message: unknown.message,
+          error: unknown.error,
+          joinedByInput: trigger === 'input',
+        }),
+        trigger,
+        targetRevision: currentRevision,
+      }
+    }
+
+    const controller = new AbortController()
+    const onLifecycleAbort = (): void => { controller.abort() }
+    if (deps.lifecycleSignal.aborted) {
+      controller.abort()
+    } else {
+      deps.lifecycleSignal.addEventListener('abort', onLifecycleAbort, { once: true })
+    }
+
+    const activationRecord: NonNullable<InFlightFirstSession['activation']> = {
+      trigger,
+      targetRevision: currentRevision,
+      controller,
+      settlement: undefined as unknown as Promise<FirstSessionActivationSettlement>,
+      published: false,
+      dispatched: false,
+      joinedByInput: trigger === 'input',
+    }
+
+    const supersededReasonOf = (): 'navigation' | 'workspace-changed' | 'owner-present' | 'connection-changed' | 'lifecycle-aborted' | undefined => {
+      if (deps.lifecycleSignal.aborted) return 'lifecycle-aborted'
+      if (activationRecord.supersededReason !== undefined) return activationRecord.supersededReason
+      if (controller.signal.aborted) return 'workspace-changed'
+      if (!activationRecord.published && core.owner() !== undefined) return 'owner-present'
+      return undefined
+    }
+
+    const runActivation = async (): Promise<FirstSessionActivationSettlement> => {
+      const preReason = supersededReasonOf()
+      if (preReason !== undefined) return { kind: 'superseded', reason: preReason }
+      deps.surface.clearResumeFailure()
+      // Only wait for a mount preflight if the current intent actually depends on it
+      // (a manual Use with a confirmed workspace-id does not wait for an older AUTO preflight).
+      if (workspacePreflight !== undefined) {
+        const snap = deps.workspaceNextIntent?.snapshot()
+        if (snap === undefined || snap.status === 'proposed' || snap.status === 'verifying') {
+          await workspacePreflight
+        }
+      }
+      const afterPreflightReason = supersededReasonOf()
+      if (afterPreflightReason !== undefined) return { kind: 'superseded', reason: afterPreflightReason }
+
+      const workspaceIntent = intentOwner().capture()
+      if (workspaceIntent === undefined) {
+        const message = 'Choose a Host workspace before starting a session'
+        const error = new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
+        deps.surface.reportFirstSessionCreateFailure(message)
+        return {
+          kind: 'refused',
+          message,
+          error,
+          recoverableWorkspace: true,
+          joinedByInput: activationRecord.joinedByInput,
+        }
+      }
+      if (currentRevision !== undefined && workspaceIntent.revision !== currentRevision && trigger === 'use') {
+        return { kind: 'superseded', reason: 'workspace-changed' }
+      }
+
+      const workspaceNewCapture = deps.lifecycle.captureWorkspaceNewConversation?.()
+      if (workspaceNewCapture === undefined) {
+        const message = 'the remote connection is not connected'
+        const error = new LifecycleError('rejected', 'current', message)
+        deps.surface.reportFirstSessionCreateFailure(message)
+        return {
+          kind: 'refused',
+          message,
+          error,
+          recoverableWorkspace: false,
+          joinedByInput: activationRecord.joinedByInput,
+        }
+      }
+      const captureCurrent = (): boolean => workspaceNewCapture.isCurrent?.() ?? true
+
+      if (workspaceIntent.provenance === 'auto' && !(await autoWorkspaceEvidenceCurrent())) {
+        const reason = supersededReasonOf()
+        if (reason !== undefined) return { kind: 'superseded', reason }
+        if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+        intentOwner().resetToLaunchCwd()
+        const message = 'The verified local workspace changed before the first session — choose a Host workspace'
+        const error = new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
+        deps.surface.reportFirstSessionCreateFailure(message)
+        return {
+          kind: 'refused',
+          message,
+          error,
+          recoverableWorkspace: true,
+          joinedByInput: activationRecord.joinedByInput,
+        }
+      }
+      const afterAutoReason = supersededReasonOf()
+      if (afterAutoReason !== undefined) return { kind: 'superseded', reason: afterAutoReason }
+      if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+      if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+
+      let workspace: ResolvedWorkspaceSelection
+      try {
+        workspace = await deps.lifecycle.resolveWorkspace(workspaceIntent.intent, controller.signal, workspaceNewCapture)
+      } catch (error) {
+        const reason = supersededReasonOf()
+        if (reason !== undefined) return { kind: 'superseded', reason }
+        if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+        if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+        if (error instanceof WorkspaceSelectionError && error.kind === 'superseded') {
+          return { kind: 'superseded', reason: 'workspace-changed' }
+        }
+        if (error instanceof LifecycleError && error.ownership === 'superseded') {
+          return { kind: 'superseded', reason: 'connection-changed' }
+        }
+        const message = safeErrorMessage(error)
+        intentOwner().rejectCreateResolution(workspaceIntent, message)
+        deps.surface.reportFirstSessionCreateFailure(message)
+        return {
+          kind: 'refused',
+          message,
+          error,
+          recoverableWorkspace: error instanceof WorkspaceSelectionError && error.kind === 'refused',
+          joinedByInput: activationRecord.joinedByInput,
+        }
+      }
+
+      const afterResolveReason = supersededReasonOf()
+      if (afterResolveReason !== undefined) return { kind: 'superseded', reason: afterResolveReason }
+      if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+      if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+
+      const launched = await deps.surface.launchComposition()
+      const afterLaunchReason = supersededReasonOf()
+      if (afterLaunchReason !== undefined) return { kind: 'superseded', reason: afterLaunchReason }
+      if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+      if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+      if (launched.failure !== undefined) deps.surface.setResumeFailure(launched.failure)
+
+      await deps.surface.awaitPendingDefaultWrite(controller.signal)
+      const afterDefaultReason = supersededReasonOf()
+      if (afterDefaultReason !== undefined) return { kind: 'superseded', reason: afterDefaultReason }
+      if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+      if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+
+      if (workspaceIntent.provenance === 'auto' && !(await autoWorkspaceEvidenceCurrent())) {
+        const reason = supersededReasonOf()
+        if (reason !== undefined) return { kind: 'superseded', reason }
+        if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+        intentOwner().resetToLaunchCwd()
+        const message = 'The verified local workspace changed before the first session — choose a Host workspace'
+        const error = new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
+        deps.surface.reportFirstSessionCreateFailure(message)
+        return {
+          kind: 'refused',
+          message,
+          error,
+          recoverableWorkspace: true,
+          joinedByInput: activationRecord.joinedByInput,
+        }
+      }
+      const beforeCreateReason = supersededReasonOf()
+      if (beforeCreateReason !== undefined) return { kind: 'superseded', reason: beforeCreateReason }
+      if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+      if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+
+      let outcome: TransitionOutcome<SessionHandle>
+      try {
+        outcome = await transitionTo<SessionHandle>({
+          target: { header: { cwd: workspace.path } },
+          isCommitCurrent: () => supersededReasonOf() === undefined
+            && workspaceIntent.isCurrent()
+            && captureCurrent(),
+          onPublished: () => {
+            activationRecord.published = true
+          },
+          create: async () => {
+            activationRecord.dispatched = true
+            return requireCreated(await deps.lifecycle.create({
+              workspaceId: workspace.workspaceId,
+              agentPreset: launched.composition.agentPreset,
+              capture: workspaceNewCapture,
+              signal: controller.signal,
+            }))
+          },
+        })
+      } catch (error) {
+        outcome = { ok: false, message: safeErrorMessage(error), error }
+      }
+
+      if (!outcome.ok) {
+        const error = outcome.error
+        if (error instanceof LifecycleError && error.ownership === 'superseded') {
+          deps.diag.warn('first session activation superseded', {
+            settlement: error.settlement,
+            publishedSessionId: error.publishedSessionId,
+            requestedSessionId: error.requestedSessionId,
+          })
+          return { kind: 'superseded', reason: supersededReasonOf() ?? 'connection-changed' }
+        }
+        const reason = supersededReasonOf()
+        if (reason !== undefined && !activationRecord.dispatched) {
+          return { kind: 'superseded', reason }
+        }
+        if (error instanceof LifecycleError && error.settlement === 'published-with-error' && error.publishedSessionId !== undefined) {
+          const message = `Session "${error.publishedSessionId}" was created on the Host, but could not be attached locally (${safeErrorMessage(error)}) — use /resume ${error.publishedSessionId} to open it`
+          deps.surface.reportFirstSessionCreateFailure(message)
+          return {
+            kind: 'published-error',
+            sessionId: error.publishedSessionId,
+            message,
+            error,
+            joinedByInput: activationRecord.joinedByInput,
+          }
+        }
+        if ((error instanceof LifecycleError && error.settlement === 'indeterminate')
+          || (activationRecord.dispatched && !(error instanceof LifecycleError && (error.settlement === 'rejected' || error.settlement === 'cancelled')))) {
+          const message = `First session creation outcome is unconfirmed (${safeErrorMessage(error ?? outcome.message)}) — inspect /sessions or use /new before retrying`
+          unknownFirstSessionSettlement = { message, error: error ?? new Error(outcome.message) }
+          deps.surface.reportFirstSessionCreateFailure(message)
+          return {
+            kind: 'unknown',
+            message,
+            error: error ?? new Error(outcome.message),
+            joinedByInput: activationRecord.joinedByInput,
+          }
+        }
+        const message = safeErrorMessage(error ?? outcome.message)
+        deps.surface.reportFirstSessionCreateFailure(message)
+        return {
+          kind: 'refused',
+          message,
+          error: error ?? new Error(outcome.message),
+          recoverableWorkspace: error instanceof WorkspaceSelectionError && error.kind === 'refused',
+          joinedByInput: activationRecord.joinedByInput,
+        }
+      }
+
+      intentOwner().consumeAfterCommittedCreate(workspaceIntent)
+      deps.surface.notifyResumeFailure()
+      const committedScope = outcome.committedScope ?? deps.captureLiveScope?.()
+      if (committedScope === undefined) {
+        const message = 'first-session activation committed without an observable scope'
+        deps.surface.reportFirstSessionCreateFailure(message)
+        return {
+          kind: 'refused',
+          message,
+          error: new Error(message),
+          recoverableWorkspace: false,
+          joinedByInput: activationRecord.joinedByInput,
+        }
+      }
+      if (outcome.degraded === true) {
+        const details = outcome.readiness?.failures.join('; ')
+        const message = details !== undefined && details !== ''
+          ? `Session "${committedScope.sessionId}" is active, but not ready (${details}) — use /reload or /resume ${committedScope.sessionId}`
+          : `Session "${committedScope.sessionId}" is active, but surface readiness could not be confirmed — use /reload or /resume ${committedScope.sessionId}`
+        const owner = core.owner()
+        if (owner !== undefined) {
+          degradedFirstOwner = {
+            owner,
+            generation: core.generation(),
+            hydrateReady: outcome.readiness?.hydrateReady ?? false,
+            catalogReady: outcome.readiness?.catalogReady ?? false,
+            message,
+          }
+        }
+        return {
+          kind: 'committed-not-ready',
+          scope: committedScope,
+          message,
+          joinedByInput: activationRecord.joinedByInput,
+        }
+      }
+      return {
+        kind: 'ready',
+        scope: committedScope,
+      }
+    }
+
+    const self: InFlightFirstSession = {
+      promise: undefined as unknown as Promise<void>,
+      activation: activationRecord,
+    }
+    const settlementPromise = core.gate.run(() => core.barrier.runTransition(runActivation)).finally(() => {
+      deps.lifecycleSignal.removeEventListener('abort', onLifecycleAbort)
+      if (creating === self) {
+        creating = undefined
+        deps.surface.resetOpening()
+      }
+    })
+    ;(activationRecord as { settlement: Promise<FirstSessionActivationSettlement> }).settlement = settlementPromise
+    ;(self as { promise: Promise<void> }).promise = settlementPromise.then(() => undefined)
+    creating = self
+    return {
+      promise: settlementPromise,
+      trigger,
+      targetRevision: currentRevision,
+    }
+  }
+
   const ensureSession = async (): Promise<void> => {
+    if (supportsRemoteActivation()) {
+      const attempt = activateFirstSession('input')
+      const settled = await attempt.promise
+      if (settled.kind === 'ready') return
+      if (settled.kind === 'superseded') {
+        if (settled.reason === 'lifecycle-aborted') return
+        throw new WorkspaceSelectionError('superseded', 'workspace selection changed before first session creation')
+      }
+      if (settled.kind === 'committed-not-ready') {
+        throw new Error(settled.message)
+      }
+      if (settled.kind === 'refused') {
+        if (settled.recoverableWorkspace && settled.error instanceof WorkspaceSelectionError && settled.error.code === 'workspace/not-selected') {
+          deps.surface.promptWorkspaceSelection?.()
+        }
+        throw settled.error
+      }
+      throw settled.error
+    }
     if (core.owner() !== undefined) return
-    if (creating !== undefined) return creating
-    creating = core.gate.run(() => core.barrier.runTransition(async () => {
+    if (creating !== undefined) return creating.promise
+    const self: InFlightFirstSession = {
+      promise: undefined as unknown as Promise<void>,
+    }
+    const promise = core.gate.run(() => core.barrier.runTransition(async () => {
       // A NEW create attempt replaces the previous attempt's pending notice: a
       // refusal the user then fixed must never be replayed as a false error
       // after this attempt's successful commit.
@@ -2157,10 +2734,14 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       }
       deps.surface.notifyResumeFailure()
     })).finally(() => {
-      creating = undefined
-      deps.surface.resetOpening()
+      if (creating === self) {
+        creating = undefined
+        deps.surface.resetOpening()
+      }
     })
-    return creating
+    ;(self as { promise: Promise<void> }).promise = promise
+    creating = self
+    return promise
   }
   return {
     withWriter,
@@ -2182,6 +2763,12 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     settleCommandSettlement,
     commitFirstSession,
     ensureSession,
+    activateFirstSession,
+    capturePendingFirstActivation,
+    isFirstActivationPending,
+    supersedeFirstActivation,
+    markLiveHydrateReady,
+    markLiveCatalogReady,
     preflightWorkspace,
     awaitWorkspacePreflight,
     isAutoWorkspaceCurrent: autoWorkspaceEvidenceCurrent,

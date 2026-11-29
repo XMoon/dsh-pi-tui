@@ -526,6 +526,15 @@ export interface RunnerStartupSettlement {
    * every composition without a Client OS entry.
    */
   requestClientReload?(): ClientReloadRequestResult
+  /**
+   * Split-Client only (RBS-2): whether THIS surface mount is an eligible normal
+   * public daemon launch (decoded public launch envelope, not an expected-Host
+   * reexec/replacement, initial physical surface mount). Explicit CLI session
+   * launch intents (`--session`, `-c`) and exact session ids are still excluded
+   * inside `bootstrap.ts`. Absent on Direct, qualification/peer surfaces,
+   * reexecs and same-process surface replacements.
+   */
+  readonly normalPublicLaunch?: boolean
 }
 
 /** The neutral Session-scoped facts face. */

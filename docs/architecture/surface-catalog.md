@@ -34,11 +34,16 @@ the TUI never fails to start.
 Direct prefetches the resumed Agent's effective catalog, or the sessionless
 standing human-skill catalog, before mounting; successful snapshots install
 synchronously before the first input. The resumed catalog path is read-only.
-Remote instead reads the resumed Session's live catalog during surface
-initialization, or refreshes the standing catalog after Host Workspace preflight
-confirms a WorkspaceId. A new Workspace target refreshes that standing catalog.
-The first real Session's live refresh is awaited before its first submission;
-a failed read keeps the truthful degradation/transition state.
+Remote reads the resumed Session's live catalog during surface initialization;
+for a normal public daemon launch with a confirmed Host Workspace (and no
+explicit CLI resume/browse/continue intent), Remote runs one first-owner
+actual-id activation and installs that owner's live catalog without a redundant
+standing refresh. True sessionless Remote paths (unselected Workspace, explicit
+CLI Browser/lookup/continue, sessionless reexec, or refused activation) keep
+the standing catalog path after Host Workspace confirmation and never create an
+Agent for catalog discovery. The first real Session's live refresh is awaited
+before its first submission; a failed or unconfirmed read keeps the committed
+owner degraded until a subsequent live refresh or reopen confirms readiness.
 
 ## Refresh ownership
 

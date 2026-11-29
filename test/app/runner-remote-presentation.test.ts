@@ -285,6 +285,10 @@ export async function mountRemoteRunner(
     profileDaemonAdmin?: RemoteApplicationOverride['profileDaemonAdmin']
     /** PR2: the public CLI Session launch intent carried by `tuiStartup`. */
     sessionLaunch?: { readonly kind: 'lookup' | 'browse' | 'continue'; readonly query?: string }
+    /** Optional launch-workspace verdict override (defaults to verified `process.cwd()`). */
+    launchWorkspace?: LaunchWorkspaceVerdict
+    /** Optional exit observer for `/exit` / ExitIntentCoordinator proofs. */
+    onExit?: (code: number) => void
     /** Mount the official profile/credentials prerequisite (Owner peer). */
     readonly hostPluginManagerProfile?: boolean
   } = {},
@@ -358,13 +362,17 @@ export async function mountRemoteRunner(
     else process.env.DSH_HOME = previousHome
   })
 
-  runnerCtx.provide('appExit', (code: number) => { void code })
-  runnerCtx.provide(TUI_STARTUP_SERVICE, {
+  const exitFn = (code: number): void => { options.onExit?.(code) }
+  if (runnerCtx.get('appExit') === undefined) runnerCtx.provide('appExit', exitFn)
+  else runnerCtx.set('appExit', exitFn)
+  const startupValue = {
     sessionId: options.resumeSessionId,
     ...(options.launchPresetId === undefined ? {} : { presetId: options.launchPresetId }),
     ...(options.sessionLaunch === undefined ? {} : { sessionLaunch: options.sessionLaunch }),
     shippedPresetRoot: host.workRoot,
-  })
+  }
+  if (runnerCtx.get(TUI_STARTUP_SERVICE) === undefined) runnerCtx.provide(TUI_STARTUP_SERVICE, startupValue)
+  else runnerCtx.set(TUI_STARTUP_SERVICE, startupValue)
   const override: RemoteApplicationOverride = {
     selected: aggregate.selected,
     presentation: aggregate.presentation,
@@ -393,7 +401,7 @@ export async function mountRemoteRunner(
       // The REAL classifier is proven by its own unit contract and the packed
       // OS lane; this in-process composition only needs a sessionless first
       // create to have a legal Host Workspace target.
-      launchProof(process.cwd()),
+      options.launchWorkspace ?? launchProof(process.cwd()),
     )
   })
   await runnerFiber
@@ -5544,3 +5552,414 @@ for (const kind of ['failed', 'superseded'] as const) {
       'a non-ready catalog must not roll back the committed Host identity')
   })
 }
+
+test('normal public Remote launch activates once before first turn and joins an early prompt held during create', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-normal-launch-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const createEntered = testGate()
+  const createRelease = testGate()
+  life.defer(() => createRelease.open())
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let calls!: ReturnType<typeof countOfficialSessionCalls>
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as {
+        create(input: unknown): Promise<unknown>
+      }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        createEntered.open()
+        await createRelease.promise
+        return origCreate.call(this, input)
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
+  })
+  calls = countOfficialSessionCalls(life, fixture)
+  await createEntered.promise
+  await waitFor('composer is painted while activation create is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+  const editor = mountedEditor(fixture)
+  editor.setDraft('early prompt during activation')
+  editor.submitDraft()
+  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
+    'no Session or prompt exists while activation create is held')
+
+  createRelease.open()
+  let actualId: string | undefined
+  await waitFor('activation commits one Session and delivers the joined prompt', () => {
+    const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+    if (created === undefined) return false
+    actualId = created
+    return hostEventTexts(host, created, 'user/message').some(value => value.includes('early prompt during activation'))
+  }, 20_000)
+  assert.ok(actualId !== undefined)
+  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1,
+    'normal launch plus joined first prompt creates exactly one Session')
+  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+  assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('early prompt during activation')).length, 1)
+  assert.equal(calls.creates.length, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
+})
+
+test('normal public Remote launch activates an unselected workspace zero times and reuses an eligible blank on warm launch', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-warm-reuse-preset'
+
+  // Negative control: unverified workspace never triggers automatic activation.
+  const unselectedHost = await mountRemotePresentationHost(life, presetId)
+  const beforeUnselected = new Set(unselectedHost.ctx.sessions.list().map(session => String(session.id)))
+  const unselected = await mountRemoteRunner(life, {
+    presetId,
+    host: unselectedHost,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: { kind: 'unverified', reason: 'controlled unverified launch cwd' },
+  })
+  await waitFor('unselected composer paints', () => unselected.vt.getViewport().join('\n').includes('❯'), 20_000)
+  assert.equal(unselectedHost.ctx.sessions.list().filter(s => !beforeUnselected.has(String(s.id))).length, 0,
+    'unselected normal launch creates zero Sessions')
+  await unselected.runnerFiber.dispose()
+  await unselected.aggregate.selected.disposeTransport()
+
+  // Warm normal launch in a Host Workspace with an existing eligible blank reuses it.
+  const host = await mountRemotePresentationHost(life, presetId)
+  const existingBlankId = 'rbs-2-existing-eligible-blank'
+  await host.harness.create(SessionId(existingBlankId), { provider: 'smoke', model: 'smoke-model' } as never, { cwd: host.anchorDir })
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ attachSession(id: unknown): Promise<void> }>
+  }
+  const workspace = await registry.create(host.anchorDir)
+  await workspace.attachSession(SessionId(existingBlankId))
+  const beforeWarm = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+
+  const warmCreates: Array<{ readonly input: unknown; readonly result: unknown }> = []
+  const warm = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as {
+        create(input: unknown): Promise<unknown>
+      }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        const result = await origCreate.call(this, input)
+        warmCreates.push({ input, result })
+        return result
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
+  })
+  await waitFor('warm normal launch finishes its activation create', () => warmCreates.length > 0, 20_000)
+  await waitFor('warm normal launch binds the existing eligible blank', () =>
+    warm.aggregate.wire.client.sessions.binding(SessionId(existingBlankId)) !== undefined, 20_000)
+  assert.equal(warmCreates.length, 1, 'warm normal launch dispatches one official create')
+  assert.equal(warmCreates[0]?.result, existingBlankId, 'Host returns the reused eligible blank id')
+  assert.deepEqual(
+    host.ctx.sessions.list().map(session => String(session.id)).filter(id => !beforeWarm.has(id)),
+    [],
+    'warm normal launch reuses the eligible blank without creating a second Session',
+  )
+  assert.equal(hostEventTexts(host, existingBlankId, 'user/message').length, 0, 'activation starts zero user turns')
+})
+
+test('normal public Remote launch holds live-only /plan until live catalog applies and executes on the Host', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-live-catalog-plan-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const planInvocations: Array<{ readonly sessionId: string; readonly rawInput: string }> = []
+  const commandsService = host.ctx.get('commands') as unknown as {
+    register(def: {
+      name: string
+      description: string
+      handler: (inv: { agent: { session: { id: string } }; rawInput: string }) => { kind: 'success'; text: string }
+    }, scope?: unknown): () => void
+  }
+  const agentsService = host.ctx.get('agents') as unknown as {
+    get(id: unknown): unknown
+  }
+  const hostSessions = host.ctx.sessions as unknown as {
+    list(): Array<{ id: unknown }>
+  }
+  const registeredPlanAgents = new Set<string>()
+  const ensureHostScopedPlan = (sessionId: string): void => {
+    if (registeredPlanAgents.has(sessionId)) return
+    const agent = agentsService.get(SessionId(sessionId))
+    if (agent === undefined) return
+    registeredPlanAgents.add(sessionId)
+    const dispose = commandsService.register({
+      name: 'plan',
+      description: 'Enter plan mode (live-only Host command)',
+      handler: (inv) => {
+        planInvocations.push({ sessionId: String(inv.agent.session.id), rawInput: inv.rawInput })
+        return { kind: 'success', text: 'Plan mode enabled' }
+      },
+    }, agent)
+    life.defer(dispose)
+  }
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  const before = new Set(hostSessions.list().map(session => String(session.id)))
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (presentation) => {
+      const commandSource = presentation.commandSource as {
+        readCommands(sessionId: string, signal?: AbortSignal): Promise<unknown>
+      }
+      const origRead = commandSource.readCommands
+      let heldOnce = false
+      commandSource.readCommands = async function patchedRead(this: unknown, sessionId: string, signal?: AbortSignal) {
+        ensureHostScopedPlan(sessionId)
+        if (!heldOnce) {
+          heldOnce = true
+          catalogEntered.open()
+          await catalogRelease.promise
+        }
+        return origRead.call(this, sessionId, signal)
+      }
+      life.defer(() => { commandSource.readCommands = origRead })
+    },
+  })
+  life.defer(() => catalogRelease.open())
+  await catalogEntered.promise
+  const actualId = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+  assert.ok(actualId !== undefined, 'actual owner is already published while live catalog is held')
+  assert.equal(fixture.aggregate.wire.client.sessions.binding(SessionId(actualId)) !== undefined, true)
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/plan')
+  editor.submitDraft()
+  assert.equal(planInvocations.length, 0, 'live-only /plan waits for live catalog before dispatching')
+  assert.equal(hostEventTexts(host, actualId, 'user/message').length, 0,
+    'live-only /plan is not dispatched as a model prompt while catalog is pending')
+
+  catalogRelease.open()
+  await waitFor('live-only /plan executes on the Host after live catalog applies', () =>
+    planInvocations.length === 1, 20_000)
+  assert.deepEqual(planInvocations, [{ sessionId: actualId, rawInput: '' }])
+  assert.equal(hostEventTexts(host, actualId, 'user/message').length, 0,
+    '/plan executed as a Host command with zero model prompt leakage')
+})
+
+test('immediate /exit and global /keybindings bypass a pending normal Remote activation', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-immediate-controls-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const createEntered = testGate()
+  const createRelease = testGate()
+  const exits: number[] = []
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    onExit: (code) => { exits.push(code) },
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as {
+        create(input: unknown): Promise<unknown>
+      }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        createEntered.open()
+        await createRelease.promise
+        return origCreate.call(this, input)
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
+  })
+  // Register AFTER mountRemoteRunner so LIFO teardown releases the gate BEFORE runnerFiber.dispose().
+  life.defer(() => createRelease.open())
+  await createEntered.promise
+  await waitFor('composer paints while activation is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/settings')
+  editor.submitDraft()
+  await waitFor('global /settings opens without waiting for activation create', () =>
+    fixture.vt.getViewport().join('\n').includes('Settings'), 10_000)
+  // Close the workspace via Esc, then verify /exit reaches ExitIntentCoordinator immediately.
+  fixture.vt.sendInput('\x1b')
+  await waitFor('composer returns after closing /settings', () => fixture.vt.getViewport().join('\n').includes('❯'), 10_000)
+
+  editor.setDraft('/exit')
+  editor.submitDraft()
+  await waitFor('/exit commits through ExitIntentCoordinator without waiting for activation create', () =>
+    exits.length > 0, 10_000)
+  assert.deepEqual(exits, [0])
+  // Release the held create so runnerFiber.dispose()'s retirement drain settles cleanly.
+  createRelease.open()
+})
+
+test('competing explicit /new during a pending normal Remote launch supersedes the automatic activation', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-competing-new-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const firstEntered = testGate()
+  const firstRelease = testGate()
+  const createdIds: string[] = []
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as {
+        create(input: unknown): Promise<unknown>
+      }
+      const origCreate = sessions.create
+      let callIndex = 0
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        callIndex += 1
+        if (callIndex === 1) {
+          firstEntered.open()
+          await firstRelease.promise
+        }
+        const id = await origCreate.call(this, input)
+        if (typeof id === 'string') createdIds.push(id)
+        return id
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
+  })
+  life.defer(() => firstRelease.open())
+  await firstEntered.promise
+  await waitFor('composer paints while initial activation is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/new')
+  editor.submitDraft()
+  firstRelease.open()
+
+  await waitFor('explicit /new completes and owns the surface', () =>
+    createdIds.length >= 2
+    && fixture.aggregate.wire.client.sessions.binding(SessionId(createdIds[createdIds.length - 1]!)) !== undefined, 20_000)
+  const winnerId = createdIds[createdIds.length - 1]!
+  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(winnerId)).getSnapshot().referenceCount, 1,
+    'explicit /new owns exactly one active reference')
+})
+
+test('explicit CLI launch intents and non-public launches do not eagerly activate a Remote Session', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-explicit-launch-negative-preset'
+
+  // 1. Non-public / reexec launch (`normalPublicLaunch: false`) creates zero Sessions.
+  const host1 = await mountRemotePresentationHost(life, presetId)
+  const host1Sessions = host1.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  const nonPublic = await mountRemoteRunner(life, {
+    presetId,
+    host: host1,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: false },
+    launchWorkspace: launchProof(host1.anchorDir),
+  })
+  await waitFor('non-public composer paints', () => nonPublic.vt.getViewport().join('\n').includes('❯'), 20_000)
+  // negative observation window: confirm non-public launch starts no background Session create
+  await new Promise<void>(resolve => setTimeout(resolve, 100))
+  assert.equal(host1Sessions.list().length, 0, 'non-public/reexec launch creates zero Sessions')
+  await nonPublic.runnerFiber.dispose()
+
+  // 2. Explicit `--session` browse (`sessionLaunch: { kind: 'browse' }`) creates zero Sessions.
+  const host2 = await mountRemotePresentationHost(life, presetId)
+  const host2Sessions = host2.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  const browseLaunch = await mountRemoteRunner(life, {
+    presetId,
+    host: host2,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    sessionLaunch: { kind: 'browse' },
+    launchWorkspace: launchProof(host2.anchorDir),
+  })
+  await waitFor('browse launch opens Session Browser', () => browseLaunch.vt.getViewport().join('\n').includes('Sessions'), 20_000)
+  // negative observation window: confirm explicit browse launch starts no background Session create
+  await new Promise<void>(resolve => setTimeout(resolve, 100))
+  assert.equal(host2Sessions.list().length, 0, 'explicit browse launch creates zero Sessions')
+})
+
+test('degraded live catalog during normal Remote activation rejects input with draft preserved and recovers without a second create', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-degraded-catalog-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  const recoveredGate = testGate()
+  let failCatalog = true
+  const before = new Set(hostSessions.list().map(session => String(session.id)))
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (presentation) => {
+      const commandSource = presentation.commandSource as {
+        readCommands(sessionId: string, signal?: AbortSignal): Promise<unknown>
+        isTransportTokenCurrent(sessionId: string, token: unknown): boolean
+      }
+      const origRead = commandSource.readCommands
+      const origCurrent = commandSource.isTransportTokenCurrent
+      commandSource.readCommands = async function patchedRead(this: unknown, sessionId: string, signal?: AbortSignal) {
+        if (failCatalog) {
+          catalogEntered.open()
+          await catalogRelease.promise
+        }
+        const result = await origRead.call(this, sessionId, signal)
+        if (!failCatalog) recoveredGate.open()
+        return result
+      }
+      commandSource.isTransportTokenCurrent = function patchedCurrent(this: unknown, sessionId: string, token: unknown) {
+        if (failCatalog) return false
+        return origCurrent.call(this, sessionId, token)
+      }
+      life.defer(() => {
+        commandSource.readCommands = origRead
+        commandSource.isTransportTokenCurrent = origCurrent
+      })
+    },
+  })
+  life.defer(() => catalogRelease.open())
+  await catalogEntered.promise
+  const actualId = hostSessions.list().map(session => String(session.id)).find(id => !before.has(id))
+  assert.ok(actualId !== undefined, 'actual owner is published before catalog fails')
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('held during degraded catalog')
+  editor.submitDraft()
+  catalogRelease.open()
+
+  await waitFor('degraded catalog rejects held prompt and surfaces not-ready notice', () =>
+    /not\s+ready|is\s+active/i.test(fixture.vt.getViewport().join(' ')), 15_000)
+  assert.ok(fixture.vt.getViewport().join('\n').includes('held during degraded catalog'),
+    'rejected draft is preserved in the composer')
+  assert.equal(hostEventTexts(host, actualId, 'user/message').length, 0, 'degraded catalog dispatches zero prompts')
+  assert.equal(hostSessions.list().length, 1, 'degraded catalog triggers zero second creates')
+
+  // Recover catalog via `/reload` and submit a fresh prompt: succeeds on the same actual owner, no replay.
+  failCatalog = false
+  editor.setDraft('/reload')
+  editor.submitDraft()
+  await waitFor('catalog refresh recovers the degraded owner', () =>
+    recoveredGate.entered() && fixture.vt.getViewport().join('\n').includes('commands'), 10_000)
+
+  editor.setDraft('fresh prompt after catalog recovery')
+  editor.submitDraft()
+  await waitFor('fresh prompt lands on the same actual owner', () =>
+    hostEventTexts(host, actualId, 'user/message').some(entry => entry.includes('fresh prompt after catalog recovery')), 20_000)
+  const userMessages = hostEventTexts(host, actualId, 'user/message')
+  assert.equal(userMessages.some(entry => entry.includes('held during degraded catalog')), false,
+    'old rejected draft is never auto-replayed')
+  assert.equal(hostSessions.list().length, 1, 'recovery creates no second Session')
+})

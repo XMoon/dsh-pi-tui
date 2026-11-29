@@ -12,6 +12,7 @@ import test from 'node:test'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { createRemoteSessionOwnerServices } from '../../src/app/remote/session-owners.ts'
 import { createSessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
+import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 import { bindSessionRuntime, type SessionRuntimeSurface } from '../../src/app/session/runtime.ts'
 import { bindSubmissionRuntime } from '../../src/app/submission/runtime.ts'
 import type { SessionOwnerRef } from '../../src/app/session/subject.ts'
@@ -2486,4 +2487,259 @@ test('a Remote client exit releases its reference without cancelling the Host Tu
   assert.equal(owner.cancelCalls(), 0, 'the exit never cancels the Host Turn')
   assert.equal(owner.session.getSnapshot().running, true,
     'the Host Turn keeps running after this Client exited')
+})
+
+function firstActivationHarness(options: {
+  readonly onCreate?: (request: Parameters<SessionLifecycle['create']>[0]) => Promise<CreateResult>
+  readonly onInit?: (owner: SessionOwnerRef, readiness?: { notReady(reason: string): void }) => Promise<void>
+  readonly onCatalog?: (owner: SessionOwnerRef, readiness?: { notReady(reason: string): void }) => Promise<void>
+} = {}) {
+  let creates = 0
+  const live = new Map<string, { binding: FakeBinding; refs: number }>()
+  const retain = (sessionId: string): ClientSessionOwner => {
+    const existing = live.get(sessionId)
+    const entry = existing ?? (() => {
+      const created = { binding: makeBinding(sessionId), refs: 0 }
+      live.set(sessionId, created)
+      return created
+    })()
+    entry.refs += 1
+    let released = false
+    return {
+      bindingIdentity: entry.binding,
+      release: () => {
+        if (released) return
+        released = true
+        entry.refs -= 1
+      },
+    }
+  }
+  const generation: RemoteConnectionGenerationSource = {
+    getSnapshot: () => ({ id: 1 }),
+    subscribe: () => () => {},
+  }
+  const services = createRemoteSessionOwnerServices({
+    binding: (sessionId: string) => live.get(sessionId)?.binding,
+  }, generation)
+  const core = createSessionOwnershipCore({
+    isSurfaceDisposed: () => false,
+    resetForGeneration: () => {},
+  })
+  const scopes = createSessionScopeAuthority({
+    current: () => {
+      const subject = core.captureSubject()
+      const sessionId = core.currentSessionId()
+      const generation = core.generation()
+      return subject === undefined || sessionId === undefined
+        ? { subject: undefined, sessionId: undefined, generation }
+        : { subject, sessionId, generation }
+    },
+    isSubjectCurrent: (subject) => core.isSubjectCurrent(subject),
+  })
+  const workspaceNextIntent = createWorkspaceNextIntentOwner('/workspace-a', 'manual')
+  workspaceNextIntent.setResolvedWorkspace('ws-a', '/workspace-a')
+  let connectionGen = 1
+  const lifecycle: SessionLifecycle = {
+    captureWorkspaceNewConversation: () => {
+      const captured = connectionGen
+      return { generation: captured, isCurrent: () => connectionGen === captured }
+    },
+    resolveWorkspace: async (intent) => {
+      const id = intent.kind === 'workspace-id' ? intent.workspaceId : 'ws-a'
+      return { workspaceId: id, path: id === 'ws-b' ? '/workspace-b' : '/workspace-a' }
+    },
+    create: async (request) => {
+      creates += 1
+      if (options.onCreate !== undefined) return options.onCreate(request)
+      const sessionId = `actual-${request.workspaceId}-${creates}`
+      return {
+        ownership: 'current',
+        outcome: { kind: 'created', handle: { session: { id: sessionId }, client: retain(sessionId) } },
+      }
+    },
+    open: async () => ({ ownership: 'current', outcome: { kind: 'unavailable', message: 'unused' } }),
+    fork: async () => ({ ownership: 'current', outcome: { kind: 'rejected', error: { code: 'unused', message: 'unused' } } }),
+  }
+  const lifecycleController = new AbortController()
+  const surface: SessionRuntimeSurface = {
+    warnRetirement: () => {},
+    warnRetirementSkipped: () => {},
+    isSurfaceDisposed: () => false,
+    beginOpening: (sessionId) => ({ sessionId }),
+    clearOpening: () => {},
+    settlePendingQueueRecalls: () => {},
+    settleLocalSubmitAck: () => {},
+    resetSubmitLatency: () => {},
+    setCompletionOwner: () => {},
+    initLiveSession: async (owner, readiness) => {
+      if (options.onInit !== undefined) return options.onInit(owner, readiness)
+    },
+    refreshLiveCatalog: async (owner, readiness) => {
+      if (options.onCatalog !== undefined) return options.onCatalog(owner, readiness)
+    },
+    reportSwitch: () => {},
+    clearUnpinnedDrafts: () => {},
+    dropOutgoingActiveDraft: () => {},
+    withdrawReplacedPresentation: () => {},
+    bindInputRecallScope: () => {},
+    beginInputHistoryScope: () => {},
+    retireStaleHistorySeat: () => {},
+    reportSwitchFailure: () => {},
+    warnCommittedDurability: () => {},
+    launchComposition: async () => ({ composition: {} }),
+    setResumeFailure: () => {},
+    clearResumeFailure: () => {},
+    reportFirstSessionCreateFailure: () => {},
+    notifyResumeFailure: () => {},
+    awaitPendingDefaultWrite: async () => {},
+    newSessionId: () => 'unused-fresh-id',
+    currentOpening: () => undefined,
+    resetOpening: () => {},
+  }
+  const runtime = bindSessionRuntime(core, {
+    owners: services.owners,
+    retirement: services.retirement,
+    lifecycle,
+    workspaceNextIntent,
+    lifecycleSignal: lifecycleController.signal,
+    surface,
+    isScopeCurrent: (scope) => scopes.isCurrent(scope),
+    captureScope: () => scopes.capture(),
+    captureLiveScope: () => scopes.captureLive(),
+    diag: fakeDiag,
+  })
+  return {
+    core,
+    scopes,
+    runtime,
+    workspaceNextIntent,
+    retain,
+    creates: () => creates,
+    countRefs: (id: string) => live.get(id)?.refs ?? 0,
+    bumpConnection: () => { connectionGen += 1 },
+  }
+}
+
+test('Remote first-owner activation shares one flight across launch and joined input and returns the commit-time scope', async () => {
+  let releaseCreate!: () => void
+  const createHeld = new Promise<void>(resolve => { releaseCreate = resolve })
+  const h = firstActivationHarness({
+    onCreate: async (request) => {
+      await createHeld
+      const sessionId = `host-${request.workspaceId}`
+      return {
+        ownership: 'current',
+        outcome: { kind: 'created', handle: { session: { id: sessionId }, client: h.retain(sessionId) } },
+      }
+    },
+  })
+  const launchAttempt = h.runtime.activateFirstSession('launch')
+  assert.equal(h.runtime.isFirstActivationPending(), true)
+  const joinedAttempt = h.runtime.capturePendingFirstActivation({ joinedByInput: true })
+  assert.ok(joinedAttempt !== undefined)
+  assert.strictEqual(joinedAttempt.promise, launchAttempt.promise, 'input joins the exact same in-flight activation')
+
+  releaseCreate()
+  const [launchSettled, joinedSettled] = await Promise.all([launchAttempt.promise, joinedAttempt.promise])
+  assert.equal(launchSettled.kind, 'ready')
+  assert.equal(joinedSettled.kind, 'ready')
+  assert.equal(h.creates(), 1, 'launch and joined input dispatch exactly one create')
+  assert.equal(joinedSettled.scope.sessionId, 'host-ws-a')
+  assert.equal(h.scopes.isCurrent(joinedSettled.scope), true)
+  assert.equal(h.countRefs('host-ws-a'), 1)
+  assert.equal(h.runtime.isFirstActivationPending(), false)
+})
+
+test('Remote first-owner activation with degraded readiness retains the owner and refuses subsequent input until hydrate and catalog recover', async () => {
+  const h = firstActivationHarness({
+    onCatalog: async (_owner, readiness) => {
+      readiness?.notReady('catalog refresh unavailable')
+    },
+  })
+  const first = await h.runtime.activateFirstSession('launch').promise
+  assert.equal(first.kind, 'committed-not-ready')
+  assert.equal(first.scope.sessionId, 'actual-ws-a-1')
+  assert.equal(h.core.currentSessionId(), 'actual-ws-a-1', 'the committed actual owner stays live')
+  assert.equal(h.creates(), 1)
+
+  const blocked = await h.runtime.activateFirstSession('input').promise
+  assert.equal(blocked.kind, 'committed-not-ready', 'subsequent input is refused while readiness is degraded')
+  assert.equal(h.creates(), 1, 'no second create is dispatched while degraded')
+
+  const owner = h.core.owner()!
+  h.runtime.markLiveCatalogReady(owner, h.core.generation())
+  const recovered = await h.runtime.activateFirstSession('input').promise
+  assert.equal(recovered.kind, 'ready', 'once live catalog applies for this exact owner/generation, input is admitted')
+  assert.equal(recovered.scope.sessionId, 'actual-ws-a-1')
+  assert.equal(h.creates(), 1)
+})
+
+test('Remote first-owner activation superseded by explicit Use revision A->B->A rejects stale A and commits only latest revision', async () => {
+  let firstEntered!: () => void
+  const createEntered = new Promise<void>(resolve => { firstEntered = resolve })
+  let releaseFirst!: () => void
+  const firstHeld = new Promise<void>(resolve => { releaseFirst = resolve })
+  let calls = 0
+  const h = firstActivationHarness({
+    onCreate: async (request) => {
+      calls += 1
+      if (calls === 1) {
+        firstEntered()
+        await firstHeld
+      }
+      const sessionId = `host-${request.workspaceId}-${calls}`
+      return {
+        ownership: 'current',
+        outcome: { kind: 'created', handle: { session: { id: sessionId }, client: h.retain(sessionId) } },
+      }
+    },
+  })
+  const attemptA = h.runtime.activateFirstSession('launch')
+  await createEntered
+  h.workspaceNextIntent.setResolvedWorkspace('ws-b', '/workspace-b')
+  const attemptB = h.runtime.activateFirstSession('use')
+  h.workspaceNextIntent.setResolvedWorkspace('ws-a', '/workspace-a')
+  const attemptA2 = h.runtime.activateFirstSession('use')
+
+  releaseFirst()
+  const [resA, resB, resA2] = await Promise.all([attemptA.promise, attemptB.promise, attemptA2.promise])
+  assert.equal(resA.kind, 'superseded')
+  assert.equal(resB.kind, 'superseded')
+  assert.equal(resA2.kind, 'ready')
+  assert.equal(resA2.scope.sessionId, 'host-ws-a-2')
+  assert.equal(h.core.currentSessionId(), 'host-ws-a-2')
+  assert.equal(h.countRefs('host-ws-a-2'), 1)
+  assert.equal(h.countRefs('host-ws-a-1'), 0, 'the superseded unpublished acquisition is released')
+})
+
+test('Remote first-owner activation with indeterminate create locks automatic retries until explicit Use clears it', async () => {
+  let failIndeterminate = true
+  const h = firstActivationHarness({
+    onCreate: async (request) => {
+      if (failIndeterminate) {
+        return {
+          ownership: 'current',
+          outcome: { kind: 'indeterminate', error: { code: 'transport/lost', message: 'reply lost after dispatch' } },
+        }
+      }
+      const sessionId = `confirmed-${request.workspaceId}`
+      return {
+        ownership: 'current',
+        outcome: { kind: 'created', handle: { session: { id: sessionId }, client: h.retain(sessionId) } },
+      }
+    },
+  })
+  const unknown = await h.runtime.activateFirstSession('launch').promise
+  assert.equal(unknown.kind, 'unknown')
+  assert.equal(h.creates(), 1)
+
+  const blockedInput = await h.runtime.activateFirstSession('input').promise
+  assert.equal(blockedInput.kind, 'unknown', 'ordinary input must not auto-retry an indeterminate create')
+  assert.equal(h.creates(), 1)
+
+  failIndeterminate = false
+  const explicitUse = await h.runtime.activateFirstSession('use').promise
+  assert.equal(explicitUse.kind, 'ready', 'explicit Use clears the unknown lock and re-confirms through Host')
+  assert.equal(explicitUse.scope.sessionId, 'confirmed-ws-a')
+  assert.equal(h.creates(), 2)
 })

@@ -349,6 +349,9 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     readonly workspaceNextIntent?: TuiCommandRunner['workspaceNextIntent']
     readonly cwd?: string
     ensureSession(): Promise<void>
+    activateFirstSession?: TuiCommandRunner['activateFirstSession']
+    supersedeFirstActivation?: TuiCommandRunner['supersedeFirstActivation']
+    onLiveCatalogApplied?(generation: number): void
     awaitWorkspacePreflight?(): Promise<void>
     validateAutoWorkspace?(): Promise<boolean>
     withWriter: CommandSessionRuntime['withWriter']
@@ -983,11 +986,14 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     // is re-established here as well. Passive `skills/change` invalidations go
     // through the coalescing gate below and never re-arm.
     deps.catalog.skills.rearmSkillsChange?.()
-    return await refresh({
+    const targetGeneration = deps.ownership.generation()
+    const outcome = await refresh({
       source,
-      target: { kind: 'agent', key: deps.ownership.generation() },
+      target: { kind: 'agent', key: targetGeneration },
       agent: remoteCatalogTargetOf(sessionId),
     })
+    if (outcome.kind === 'applied') deps.session.onLiveCatalogApplied?.(targetGeneration)
+    return outcome
   }
 
   /** PR-C (TSP-7): the ONE `/model` UI entry — the registered handler's own
@@ -1554,6 +1560,8 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       setTerminalProgressMode: (mode) => deps.surface.setTerminalProgressMode(mode),
       workspaceNextIntent: deps.session.workspaceNextIntent,
       ensureSession: () => deps.session.ensureSession(),
+      ...(deps.session.activateFirstSession === undefined ? {} : { activateFirstSession: deps.session.activateFirstSession }),
+      ...(deps.session.supersedeFirstActivation === undefined ? {} : { supersedeFirstActivation: deps.session.supersedeFirstActivation }),
       awaitWorkspacePreflight: deps.session.awaitWorkspacePreflight === undefined
         ? undefined
         : () => deps.session.awaitWorkspacePreflight!(),
@@ -1865,7 +1873,12 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     // An explicit owner refresh is the ONLY place a failed private
     // invalidation stream is re-established (never a hidden retry loop).
     deps.catalog.skills.rearmSkillsChange?.()
-    return catalogRefreshRequest(request)
+    return catalogRefreshRequest(request).then(outcome => {
+      if (outcome.kind === 'applied' && request.target.kind === 'agent') {
+        deps.session.onLiveCatalogApplied?.(request.target.key)
+      }
+      return outcome
+    })
   }
   const disposeCatalog = (): void => {
     // M3-6 PR2 §13.3.6: release the Remote generation listener FIRST (a

@@ -1134,6 +1134,13 @@ export interface SteerSubmissionDeps {
     persist?: (sessionId: string | undefined) => void,
   ) => Promise<void>
   readonly ensureSession: () => Promise<void>
+  readonly activateFirstSession?: (
+    trigger: import('../session/runtime.ts').FirstSessionActivationTrigger,
+  ) => import('../session/runtime.ts').FirstSessionActivationAttempt
+  readonly capturePendingFirstActivation?: (
+    options?: { readonly joinedByInput?: boolean },
+  ) => import('../session/runtime.ts').FirstSessionActivationAttempt | undefined
+  readonly isLiveScopeCurrent?: (scope: LiveSessionScope) => boolean
   readonly withPromptAdmission: <T>(
     agent: SteerSubmissionAgent,
     hasImages: boolean,
@@ -1267,9 +1274,12 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
   let steerRejectionCode: string | undefined
   // Capture the session identity before the first awaited preparation or
   // deferred-start operation.
-  const submittedAgent = deps.currentAgent()
+  const capturedActivation = deps.capturePendingFirstActivation?.({ joinedByInput: true })
+  const submittedAgent = capturedActivation !== undefined ? undefined : deps.currentAgent()
   const submittedGeneration = deps.currentGeneration()
   const submittedSubject = deps.captureOwnerToken()
+  let activatedScope: LiveSessionScope | undefined
+  let activationSuperseded = false
   // The steered draft's correlation identity, minted before the first
   // asynchronous preparation await.
   const steerRequestId = randomUUID()
@@ -1321,6 +1331,23 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
       // has no file writer, but its resolver still runs so session creation,
       // FIFO and owner-token ordering are identical.
       const resolveSession = async (): Promise<string | undefined> => {
+        if (capturedActivation !== undefined || (submittedAgent === undefined && deps.activateFirstSession !== undefined)) {
+          const attempt = capturedActivation ?? deps.activateFirstSession!('input')
+          const settled = await attempt.promise
+          if (deps.isDisposed()) return undefined
+          if (settled.kind === 'ready') {
+            activatedScope = settled.scope
+            return settled.scope.sessionId
+          }
+          if (settled.kind === 'superseded') {
+            if (settled.reason !== 'lifecycle-aborted') activationSuperseded = true
+            return undefined
+          }
+          if (settled.kind === 'committed-not-ready') {
+            throw new Error(settled.message)
+          }
+          throw settled.error instanceof Error ? settled.error : new Error(settled.message)
+        }
         await deps.ensureSession()
         if (deps.isDisposed()) return undefined
         if (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject)) return undefined
@@ -1341,7 +1368,9 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
       if (deps.persistAfterSession === undefined) await resolveSession()
       else await deps.persistAfterSession(resolveSession, persist)
       if (deps.isDisposed()) return
-      if (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject)) {
+      if (activationSuperseded
+        || (activatedScope !== undefined && deps.isLiveScopeCurrent !== undefined && !deps.isLiveScopeCurrent(activatedScope))
+        || (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject))) {
         // PR3-B §7.3 (F2): the stale restore may be suppressed — only when
         // the pinned owner was genuinely REPLACED and the renderer drops
         // drafts at committed switches (the implementation decides; a

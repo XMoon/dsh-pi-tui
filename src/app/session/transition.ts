@@ -38,14 +38,29 @@
  */
 
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
-import type { SessionScope } from './scope.ts'
+import type { LiveSessionScope, SessionScope } from './scope.ts'
+
+/** Post-commit readiness summary produced by one transition's real hydrate and
+ *  live-catalog seams. Never a second global state machine. */
+export interface TransitionReadinessSummary {
+  readonly hydrateReady: boolean
+  readonly catalogReady: boolean
+  readonly failures: readonly string[]
+}
 
 /** The settled outcome of a transition. A failure carries the RAW abort so a
  *  caller can read a machine-readable cause (e.g. a `LifecycleError` with
  *  `ownership: "superseded"` or a published Session identity) instead of only
  *  a formatted message. */
 export type TransitionOutcome<T> =
-  | { ok: true; next: T; ownerReplaced?: boolean; degraded?: boolean }
+  | {
+    ok: true
+    next: T
+    ownerReplaced?: boolean
+    degraded?: boolean
+    committedScope?: LiveSessionScope
+    readiness?: TransitionReadinessSummary
+  }
   | { ok: false; message: string; error?: unknown }
 
 /**
@@ -146,6 +161,9 @@ export interface TransitionSteps<T> {
   /** Actual-id handoff only: revalidate the original operation at the
    *  synchronous pre-map commit boundary. Never re-capture a newer scope. */
   isCommitCurrent?: () => boolean
+  /** Called synchronously right after the new owner is published into the
+   *  ownership core, before any post-commit await (hydrate/catalog). */
+  onPublished?: () => void
   /** Create or resume the child. A rejection is NEVER retried: the old
    * session stays current and the caller may retry. */
   create: () => Promise<T>

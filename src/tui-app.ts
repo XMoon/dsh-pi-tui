@@ -2200,7 +2200,11 @@ export interface SessionWorkspaceOpenOptions {
   readonly readMarkdown: (sessionId: string, signal: AbortSignal) => Promise<SessionMarkdownReadResult>
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onNewSession?: (workspaceId: string, settle?: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserNewSessionSettlement) => void) => void
-  readonly onAddDirectory?: (path: string, settle: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => void
+  readonly onAddDirectory?: (
+    path: string,
+    settle: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
+    options?: import('./app/command/session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
+  ) => void
   /** Session Workspace PR3: the ONE optional read-only Host directory browse
    *  seam. Installed on the panel ONLY when this open really carries it. */
   readonly onListDirectory?: SessionWorkspacePanelHost['onListDirectory']
@@ -29219,8 +29223,12 @@ export class TuiApp {
         },
       }),
       ...(options.onAddDirectory === undefined ? {} : {
-        onAddDirectory: (path: string, settle: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => {
-          if (this.workspaceLease === record) options.onAddDirectory?.(path, settle)
+        onAddDirectory: (
+          path: string,
+          settle: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
+          addOptions?: import('./app/command/session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
+        ) => {
+          if (this.workspaceLease === record) options.onAddDirectory?.(path, settle, addOptions)
         },
       }),
       // PR3: an absent browse capability stays absent — never a fabricated

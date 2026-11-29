@@ -203,7 +203,11 @@ export interface SessionBrowserReadOwnerOptions {
   readonly subscribeForwardedAnswerEligibility?: (listener: () => void) => () => void
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onWorkspaceNewSession?: (workspaceId: string, closeAfterCommit: () => void, settle?: (outcome: import('./session-browser-presentation.ts').SessionBrowserNewSessionSettlement) => void) => void
-  readonly onAddDirectory?: (path: string, settle: (outcome: import('./session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => void
+  readonly onAddDirectory?: (
+    path: string,
+    settle: (outcome: import('./session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
+    options?: import('./session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
+  ) => void
   /** Session Workspace PR3: the ONE read-only Host directory browse seam,
    *  forwarded VERBATIM to the presentation. The read owner never calls or
    *  caches a directory query itself — the inline editor owns that lifetime. */
@@ -1520,7 +1524,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           // action look enabled.
           onAddDirectory: options.onAddDirectory === undefined
             ? undefined
-            : (path, settle) => options.onAddDirectory?.(path, settle),
+            : (path, settle, addOptions) => options.onAddDirectory?.(path, settle, addOptions),
           // The Host browse capability keeps its optionality: the presentation
           // receives the SAME function only when this composition has one.
           ...(options.onListDirectory === undefined ? {} : { onListDirectory: options.onListDirectory }),

@@ -178,8 +178,15 @@ ordinary publish-new-before-release-old order. With no old owner, first
 publication commits owner and completion before the generation bump/init, never
 waits for the target Host Turn to become idle, and preserves the sessionless
 draft and staged references. Only a real owner replacement clears outgoing
-unpinned stores. Post-commit hydrate/catalog failure leaves the committed owner
-standing and is reported as degraded; the normal first-prompt path is unchanged.
+unpinned stores. On Remote, normal public launch activation, explicit chooser
+Use/Verify, and a first session-required input share this same actual-id
+first-owner transaction (capturing the exact committed scope synchronously at
+publication) and require both live hydration/ingress and an applied live
+catalog for that `(owner, generation)` before reporting ready; post-commit
+hydrate/catalog failure leaves the committed owner standing as
+committed-not-ready until a current live refresh (`/reload`) or explicit reopen
+confirms readiness, without auto-replaying rejected input or issuing a second
+create. Direct keeps its deferred `commitFirstSession` path unchanged.
 
 ### Fork dispatch and adoption
 

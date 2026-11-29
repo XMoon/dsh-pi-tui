@@ -171,10 +171,15 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Host resolve remains the final judge, and dispatches at most one Host
   resolution until it settles; a rejection keeps the text and the previously confirmed intent, while
   a success commits the next-create intent. That chooser returns to the Welcome
-  only after success; ordinary Browser Add returns to Browse, never creates a
-  Session, and its official Verify commits that existing Workspace as the
-  next-create intent — so a sessionless Add IS the standing-Workspace switch
-  (there is no separate Use directory gesture in the ordinary tree).
+  only after success: on a Remote surface with no Session owner, explicit
+  chooser Use (Folder `Enter` or label click) and chooser `Verify` success each
+  start one first-owner activation for the confirmed Workspace before closing
+  (never auto-resubmitting a previously restored draft). Ordinary Browser Add
+  returns to Browse, never creates a Session, and its official Verify commits
+  that existing Workspace as the next-create intent — so a sessionless Add IS
+  the standing-Workspace switch (there is no separate Use directory gesture in
+  the ordinary tree). When a Session is already live, Use/Add only updates the
+  next-create intent without switching or creating.
   `New session` on a Folder reuses the existing `/new` transaction with
   that `workspaceId`, keeps the old Session until the commit, reports a refusal,
   and retires the Browser only after a committed switch.

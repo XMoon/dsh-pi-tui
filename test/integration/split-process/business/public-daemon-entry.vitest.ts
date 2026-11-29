@@ -112,6 +112,7 @@ test('starts one real public daemon Client and Host from the installed CLI', asy
   let launch: PublicDaemonLaunch | undefined
   let testError: unknown
   try {
+    const before = new Set(await scene.sessionIds())
     launch = await scene.startPublicDaemon({
       label: 'cold',
       backend: 'daemon',
@@ -164,17 +165,22 @@ test('starts one real public daemon Client and Host from the installed CLI', asy
     expect(launch.hostAttempt?.winner).toBe(true)
     expect(launch.hostAttempt?.published).toBe(true)
 
-    const before = new Set(await scene.sessionIds())
-    await launch.submit('public cold start')
-    const sessionId = await scene.waitForNewSessionId(before, 'public cold Session')
+    const sessionId = await scene.waitForNewSessionId(before, 'public cold activated Session')
     const header = await scene.waitForHostSessionHeader(sessionId, 'public cold Session header')
     expect(header.type, 'the durable Session header').toBe('session')
+    const preSubmitEvents = scene.sessionEvents(sessionId) ?? []
+    expect(preSubmitEvents.some(event => event.type === 'user/message' || event.type === 'turn/start'),
+      'normal cold launch activates one Session with zero user/message or turn/start before input').toBe(false)
+
+    await launch.submit('public cold start')
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'user/message' && JSON.stringify(event.data ?? {}).includes('public cold start'),
       'public cold user prompt')
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'public cold assistant answer')
+    expect([...(await scene.sessionIds())].sort(), 'first prompt writes to the activated Session without creating a second one')
+      .toEqual([...before, sessionId].sort())
     await waitForFrame(launch, 'stub answer', 'public cold painted answer')
 
     const beforeExitHost = await launch.kernelState()
@@ -220,15 +226,15 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
   const launches: PublicDaemonLaunch[] = []
   let testError: unknown
   try {
+    const beforeHistory = new Set(await scene.sessionIds())
     const seeded = await scene.startPublicDaemon({ label: 'rbs-1-seeded-history', backend: 'daemon', cols: 140, rows: 40 })
     launches.push(seeded)
     await waitForFrame(seeded, '❯', 'RBS-1 seeded composer')
     const hostIdentity = seeded.host?.instanceId
     expect(hostIdentity, 'the public Host identity is authenticated').toBeTruthy()
 
-    const beforeHistory = new Set(await scene.sessionIds())
-    await seeded.submit('started history prompt')
     const historyId = await scene.waitForNewSessionId(beforeHistory, 'RBS-1 started history')
+    await seeded.submit('started history prompt')
     await scene.waitForSessionEvent(historyId, 0,
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'RBS-1 started history answer')
@@ -245,6 +251,25 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
       'the explicit New operation itself starts no Turn').toBe(false)
     await exitPublicLaunch(seeded, 'RBS-1 first blank launch')
 
+    // RBS-2 warm attach with the same preset reuses the eligible quiet blank without creating a new Session.
+    const idsBeforeWarmReuse = [...await scene.sessionIds()].sort()
+    const warmReuse = await scene.startPublicDaemon({
+      label: 'rbs-2-warm-blank-reuse',
+      backend: 'daemon',
+      cols: 140,
+      rows: 40,
+    })
+    launches.push(warmReuse)
+    expect(warmReuse.host?.instanceId, 'warm reuse authenticates the same Host').toBe(hostIdentity)
+    await waitForFrame(warmReuse, '❯', 'RBS-2 warm reuse composer')
+    await waitForFrame(warmReuse, 'Quiet B', 'RBS-2 warm reuse attaches to the eligible blank')
+    expect([...await scene.sessionIds()].sort(), 'warm normal launch reuses the eligible blank without creating a Session')
+      .toEqual(idsBeforeWarmReuse)
+    expect((scene.sessionEvents(firstBlankId) ?? []).some(event => event.type === 'turn/start'),
+      'warm blank reuse starts no Turn').toBe(false)
+    await exitPublicLaunch(warmReuse, 'RBS-2 warm reuse launch')
+
+    const beforeSecondBlank = new Set(await scene.sessionIds())
     const minimal = await scene.startPublicDaemon({
       label: 'rbs-1-second-blank',
       backend: 'daemon',
@@ -255,15 +280,12 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
     launches.push(minimal)
     expect(minimal.host?.instanceId, 'the second blank uses the same authenticated Host').toBe(hostIdentity)
     await waitForFrame(minimal, '❯', 'RBS-1 minimal composer')
-    const beforeSecondBlank = new Set(await scene.sessionIds())
-    await minimal.submit('/new')
     const secondBlankId = await scene.waitForNewSessionId(beforeSecondBlank, 'RBS-1 second quiet blank')
     expect(secondBlankId).not.toBe(firstBlankId)
-    await waitForFrame(minimal, '❯', 'RBS-1 second blank composer')
     await minimal.submit('/title Quiet C')
     await waitForFrame(minimal, 'Quiet C', 'RBS-1 second blank title')
     expect((scene.sessionEvents(secondBlankId) ?? []).some(event => event.type === 'turn/start'),
-      'the different-preset explicit New creates a quiet blank without a Turn').toBe(false)
+      'the different-preset normal launch creates a quiet blank without a Turn').toBe(false)
     await exitPublicLaunch(minimal, 'RBS-1 second blank launch')
 
     const browser = await scene.startPublicDaemon({
@@ -414,14 +436,24 @@ test('two cold public daemon launches converge on one authenticated Host', async
     await waitForFrame(pair.launches[1], 'pair-b-after-a', 'pair B remains usable after A exits')
     await pair.launches[1].press('Ctrl+U')
 
-    const before = new Set(await scene.sessionIds())
+    const sessionsBeforeSubmit = [...(await scene.sessionIds())].sort()
+    expect(sessionsBeforeSubmit.length, 'cold pair launches activated at least one blank Session on the converged Host').toBeGreaterThanOrEqual(1)
     await pair.launches[1].submit('cold pair convergence')
-    const sessionId = await scene.waitForNewSessionId(before, 'cold pair Session')
-    await scene.waitForSessionEvent(sessionId, 0,
+    const waitStarted = Date.now()
+    let sessionId: string | undefined
+    while (sessionId === undefined && Date.now() - waitStarted < 30_000) {
+      const ids = await scene.sessionIds()
+      sessionId = ids.find(id =>
+        (scene.sessionEvents(id) ?? []).some(event =>
+          event.type === 'user/message' && JSON.stringify(event.data ?? {}).includes('cold pair convergence')))
+      if (sessionId === undefined) await sleep(100)
+    }
+    expect(sessionId, 'cold pair convergence prompt landed on an activated Session').toBeDefined()
+    await scene.waitForSessionEvent(sessionId!, 0,
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'cold pair answer')
-    expect([...(await scene.sessionIds())].sort(), 'the pair created exactly one Session')
-      .toEqual([...before, sessionId].sort())
+    expect([...(await scene.sessionIds())].sort(), 'submitting on the activated pair created no additional Session')
+      .toEqual(sessionsBeforeSubmit)
     await exitPublicLaunch(pair.launches[1], 'cold pair launch B')
     const after = await pair.launches[1].kernelState()
     expect(after.hostPid).toBe(hostPid)
@@ -760,13 +792,13 @@ test('resumes a durable public Session through --session and -c without another 
   const launches: PublicDaemonLaunch[] = []
   let testError: unknown
   try {
+    const before = new Set(await scene.sessionIds())
     const seed = await scene.startPublicDaemon({ label: 'session-seed', backend: 'daemon' })
     launches.push(seed)
     const seedHost = seed.host
     await waitForFrame(seed, '❯', 'public session seed composer')
-    const before = new Set(await scene.sessionIds())
-    await seed.submit('public session seed')
     const sessionId = await scene.waitForNewSessionId(before, 'public session seed')
+    await seed.submit('public session seed')
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'public session seed answer')
@@ -897,6 +929,7 @@ test('applies --preset minimal to the first public Session header', async () => 
   const launches: PublicDaemonLaunch[] = []
   let testError: unknown
   try {
+    const beforeMinimal = new Set(await scene.sessionIds())
     const minimal = await scene.startPublicDaemon({
       label: 'preset-minimal',
       backend: 'daemon',
@@ -904,9 +937,8 @@ test('applies --preset minimal to the first public Session header', async () => 
     })
     launches.push(minimal)
     await waitForFrame(minimal, '❯', 'minimal preset composer')
-    const beforeMinimal = new Set(await scene.sessionIds())
-    await minimal.submit('minimal preset prompt')
     const minimalSession = await scene.waitForNewSessionId(beforeMinimal, 'minimal preset Session')
+    await minimal.submit('minimal preset prompt')
     const minimalHeader = await scene.waitForHostSessionHeader(minimalSession, 'minimal preset header')
     const minimalHeaderText = JSON.stringify(minimalHeader)
     expect(minimalHeaderText, `the durable minimal header (${minimalHeaderText})`).toContain('"agentPreset":"minimal"')
@@ -917,12 +949,12 @@ test('applies --preset minimal to the first public Session header', async () => 
       .toEqual([...beforeMinimal, minimalSession].sort())
     await exitPublicLaunch(minimal, 'minimal preset launch')
 
+    const beforeStandard = new Set(await scene.sessionIds())
     const standard = await scene.startPublicDaemon({ label: 'preset-default', backend: 'daemon' })
     launches.push(standard)
     await waitForFrame(standard, '❯', 'default preset composer')
-    const beforeStandard = new Set(await scene.sessionIds())
-    await standard.submit('default preset prompt')
     const standardSession = await scene.waitForNewSessionId(beforeStandard, 'default preset Session')
+    await standard.submit('default preset prompt')
     const standardHeader = await scene.waitForHostSessionHeader(standardSession, 'default preset header')
     const standardHeaderText = JSON.stringify(standardHeader)
     expect(standardHeaderText, `the durable default header (${standardHeaderText})`).toContain('"agentPreset":"standard"')
@@ -966,12 +998,12 @@ test('keeps the surviving public peer and its Session after the other Client lea
   const launches: PublicDaemonLaunch[] = []
   let testError: unknown
   try {
+    const before = new Set(await scene.sessionIds())
     const first = await scene.startPublicDaemon({ label: 'peer-first', backend: 'daemon' })
     launches.push(first)
     await waitForFrame(first, '❯', 'first peer composer')
-    const before = new Set(await scene.sessionIds())
-    await first.submit('peer session seed')
     const sessionId = await scene.waitForNewSessionId(before, 'peer Session')
+    await first.submit('peer session seed')
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'peer seed answer')
@@ -1080,6 +1112,7 @@ test('pins the public alias resume command and replays it against the live Host'
   const alias = 'public-alias'
   let testError: unknown
   try {
+    const before = new Set(await scene.sessionIds())
     const owner = await scene.startPublicDaemon({
       label: 'alias-owner',
       backend: 'daemon',
@@ -1088,9 +1121,8 @@ test('pins the public alias resume command and replays it against the live Host'
     })
     launches.push(owner)
     await waitForFrame(owner, '❯', 'alias owner composer')
-    const before = new Set(await scene.sessionIds())
-    await owner.submit('alias resume seed')
     const sessionId = await scene.waitForNewSessionId(before, 'alias Session')
+    await owner.submit('alias resume seed')
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'alias seed answer')

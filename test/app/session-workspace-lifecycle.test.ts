@@ -388,7 +388,7 @@ interface Harness {
   /** Run any command registered by this harness (e.g. `/search`). */
   runCommand(name: string, rawInput?: string): Promise<{ kind: 'success' } | { kind: 'error'; text: string }>
   /** The Opened `/sessions` UI body, exactly as the CommandSurface calls it. */
-  openSessionBrowser(scope?: 'current' | 'all' | { readonly scope?: 'current' | 'all'; readonly addDirectory?: boolean }): Promise<{ kind: 'success' } | { kind: 'error'; text: string }>
+  openSessionBrowser(scope?: 'current' | 'all' | { readonly scope?: 'current' | 'all'; readonly addDirectory?: boolean; readonly initialDirectoryEntry?: boolean }): Promise<{ kind: 'success' } | { kind: 'error'; text: string }>
   /** Install/replace/clear the ONE Host Editor `←←` control, as bootstrap does. */
   installControl(control?: EditorWorkspaceEntryControl): void
   /** ONE raw terminal Left press through the real input listener. */
@@ -437,6 +437,8 @@ function harness(options: {
   /** The ONE transition seam the Folder-New transaction calls. */
   readonly transitionTo?: TuiCommandRunner['transitionTo']
   readonly transitionToActualId?: TuiCommandRunner['transitionToActualId']
+  readonly activateFirstSession?: TuiCommandRunner['activateFirstSession']
+  readonly supersedeFirstActivation?: TuiCommandRunner['supersedeFirstActivation']
   /** The runner's lifetime signal (cancellation tests). */
   readonly signal?: AbortSignal
   /** PR3: the ONE Host directory browse seam this harness composes. */
@@ -641,6 +643,8 @@ function harness(options: {
     },
     transitionTo: options.transitionTo ?? (async <T>(steps: { create: () => Promise<T> }) => ({ ok: true, next: await steps.create() })),
     ...(options.transitionToActualId === undefined ? {} : { transitionToActualId: options.transitionToActualId }),
+    ...(options.activateFirstSession === undefined ? {} : { activateFirstSession: options.activateFirstSession }),
+    ...(options.supersedeFirstActivation === undefined ? {} : { supersedeFirstActivation: options.supersedeFirstActivation }),
     currentPreset: () => undefined,
     pendingPreset: undefined,
     effectivePresetId: undefined,
@@ -686,7 +690,7 @@ function harness(options: {
       signal: new AbortController().signal,
     })
   const invoke = (rawInput: string): Promise<CommandOutcome> => invokeDefinition(def!, rawInput)
-  const openSessionBrowser = (scope?: 'current' | 'all' | { readonly scope?: 'current' | 'all'; readonly addDirectory?: boolean }): Promise<CommandOutcome> => {
+  const openSessionBrowser = (scope?: 'current' | 'all' | { readonly scope?: 'current' | 'all'; readonly addDirectory?: boolean; readonly initialDirectoryEntry?: boolean }): Promise<CommandOutcome> => {
     const opened = installed.openSessionBrowser
     assert.ok(opened !== undefined, 'the registered /sessions UI body must exist')
     const result = opened(scope)
@@ -3581,4 +3585,133 @@ test('PR3: the full Inspector page reuses the SAME admitted source and a held cu
   await h.vt.waitForRender()
   await waitUntil(() => /^> .*Third session/m.test(h.view()), 'Back restores the same typed list selection')
   assert.equal(h.facts.inspectorSources.length, sources, 'returning to the list reopens no source either')
+})
+
+test('RBS-2: chooser explicit Use and Verify activate once on no-owner Remote, while ordinary Browser Add and Close create zero Sessions', async () => {
+  const activations: Array<{ trigger: string; intent: unknown }> = []
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  const h = harness({
+    backendKind: 'remote',
+    workspaceNextIntent: owner,
+    activateFirstSession: (trigger) => {
+      activations.push({ trigger, intent: owner.snapshot().intent })
+      return {
+        promise: Promise.resolve({ kind: 'ready' as const, scope: {} as never }),
+        trigger,
+        targetRevision: owner.snapshot().revision,
+      }
+    },
+    agents: {
+      resolveWorkspace: (async (intent: { kind: string; path?: string; workspaceId?: string }) => ({
+        workspaceId: intent.workspaceId ?? 'ws-verified',
+        path: intent.path ?? '/host/verified',
+      })) as never,
+    },
+  })
+  try {
+    // 1. Chooser mode (`addDirectory: true`): Enter on a confirmed Folder row activates once and closes chooser.
+    await h.openSessionBrowser({ scope: 'all', addDirectory: true })
+    await h.vt.waitForRender()
+    h.facts.handles[0]!.push(baseline(
+      { workspaceId: 'ws-a', path: '/ws/a', title: 'alpha', sessionIds: [] },
+      { workspaceId: 'ws-b', path: '/ws/b', title: 'beta', sessionIds: [] },
+    ))
+    await waitUntil(() => h.view().includes('alpha'), 'chooser lists the official Workspaces')
+    // Home -> root Add row; Down -> alpha; Enter -> explicit Use.
+    h.vt.sendInput('\x1b[H')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\x1b[B')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\r')
+    await waitUntil(() => activations.length === 1, 'chooser Enter activates once')
+    assert.equal(activations[0]!.trigger, 'use')
+    assert.deepEqual(activations[0]!.intent, { kind: 'workspace-id', workspaceId: 'ws-a' })
+    await waitUntil(() => !h.view().includes('Choose workspace'), 'chooser closes after explicit Use')
+
+    // 2. Chooser mode (`addDirectory: true`): Add & Verify succeeds -> activates once and closes chooser.
+    await h.openSessionBrowser({ scope: 'all', addDirectory: true })
+    await h.vt.waitForRender()
+    h.facts.handles[1]!.push(baseline(
+      { workspaceId: 'ws-a', path: '/ws/a', title: 'alpha', sessionIds: [] },
+    ))
+    await waitUntil(() => h.view().includes('Add directory'), 'chooser renders Add directory')
+    h.vt.sendInput('\x1b[H')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\r')
+    await h.vt.waitForRender()
+    h.vt.sendInput('/host/verified')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\r')
+    await waitUntil(() => activations.length === 2, 'chooser Verify activates once')
+    assert.equal(activations[1]!.trigger, 'use')
+    assert.deepEqual(activations[1]!.intent, { kind: 'workspace-id', workspaceId: 'ws-verified' })
+    await waitUntil(() => !h.view().includes('Choose workspace'), 'chooser closes after successful Verify')
+
+    // 3. Ordinary Browser mode: Add & Verify and Close trigger zero activations.
+    await h.openSessionBrowser({ scope: 'all' })
+    await h.vt.waitForRender()
+    h.facts.handles[2]!.push(baseline(
+      { workspaceId: 'ws-a', path: '/ws/a', title: 'alpha', sessionIds: [] },
+    ))
+    await waitUntil(() => h.view().includes('Add directory'), 'ordinary Browser renders Add directory')
+    h.vt.sendInput('\x1b[H')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\r')
+    await h.vt.waitForRender()
+    h.vt.sendInput('/host/ordinary')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\r')
+    await waitUntil(() => h.view().includes('Directory added: /host/ordinary'), 'ordinary Add commits next-intent only')
+    h.vt.sendInput('\x1b')
+    await waitUntil(() => !h.view().includes('Sessions ·'), 'Esc closes ordinary Browser')
+    assert.equal(activations.length, 2, 'ordinary Browser Add and Close never trigger activation')
+  } finally {
+    h.close()
+  }
+})
+
+test('RBS-2: live-session Add/Use only updates next-intent without triggering first-session activation', async () => {
+  const activations: string[] = []
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  const h = harness({
+    backendKind: 'remote',
+    currentSessionId: CURRENT,
+    workspaceNextIntent: owner,
+    agents: {
+      resolveWorkspace: (async (intent: { kind: string; path?: string; workspaceId?: string }) => ({
+        workspaceId: intent.workspaceId ?? 'ws-added-live',
+        path: intent.path ?? '/host/added-live',
+      })) as never,
+    },
+    activateFirstSession: (trigger) => {
+      activations.push(trigger)
+      return {
+        promise: Promise.resolve({ kind: 'ready' as const, scope: {} as never }),
+        trigger,
+        targetRevision: owner.snapshot().revision,
+      }
+    },
+  })
+  try {
+    await h.openSessionBrowser({ scope: 'all', initialDirectoryEntry: true })
+    await h.vt.waitForRender()
+    h.facts.handles[0]!.push(baseline(
+      { workspaceId: 'ws-other', path: '/ws/other', title: 'other', sessionIds: [] },
+    ))
+    await waitUntil(() => h.view().includes('Add directory'), 'live Browser renders Add directory')
+    h.vt.sendInput('\x1b[H')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\r')
+    await h.vt.waitForRender()
+    h.vt.sendInput('/host/added-live')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\r')
+    await waitUntil(() => {
+      const intent = owner.snapshot().intent
+      return intent?.kind === 'workspace-id' && intent.workspaceId === 'ws-added-live'
+    }, 'live Add updates next-intent')
+    assert.deepEqual(activations, [], 'live-session Add never triggers first-session activation')
+  } finally {
+    h.close()
+  }
 })

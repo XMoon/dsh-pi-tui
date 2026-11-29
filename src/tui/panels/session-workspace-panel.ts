@@ -123,7 +123,11 @@ export interface SessionWorkspacePanelHost {
   readonly readMarkdown: (sessionId: string, signal: AbortSignal) => Promise<SessionMarkdownReadResult>
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onNewSession?: (workspaceId: string, settle?: (outcome: SessionBrowserNewSessionSettlement) => void) => void
-  readonly onAddDirectory?: (path: string, settle: (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => void
+  readonly onAddDirectory?: (
+    path: string,
+    settle: (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
+    options?: import('../../app/command/session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
+  ) => void
   /** Session Workspace PR3: the ONE optional read-only Host directory browse
    *  seam. Absent = this composition has no Host browse capability, and the
    *  editor keeps its manual absolute-path verification only. */
@@ -1448,7 +1452,7 @@ export class SessionWorkspacePanel implements Component {
         this.directoryStatusError = true
       }
       this.host.requestRender()
-    })
+    }, this.chooserMode() ? { activateOnSuccess: true } : undefined)
   }
 
   private chooserMode(): boolean {

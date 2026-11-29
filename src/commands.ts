@@ -344,6 +344,11 @@ export interface TuiCommandRunner {  ctx: Context
   requireLiveSessionScope(): Promise<LiveSessionScope>
   /** Create the first session lazily when none exists (deferred start). */
   ensureSession(): Promise<void>
+  /** Remote-only (RBS-2): trigger or join the ONE first-owner workspace activation. */
+  activateFirstSession?(trigger: import('./app/session/runtime.ts').FirstSessionActivationTrigger): import('./app/session/runtime.ts').FirstSessionActivationAttempt
+  /** Remote-only (RBS-2): synchronously revoke takeover authority of an in-flight
+   *  first-owner activation before explicit navigation (`/new`, selected Resume). */
+  supersedeFirstActivation?(reason: 'navigation' | 'workspace-changed'): void
   /** Await the sessionless mount's in-flight Host Workspace preflight so a
    *  user create captures its committed intent instead of racing it. */
   awaitWorkspacePreflight?(): Promise<void>
