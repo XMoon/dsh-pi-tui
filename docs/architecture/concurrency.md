@@ -11,16 +11,11 @@ Session writer ownership has exactly two layers on the master baseline:
    `SessionOperationBarrier`, and generation/stale fences keep the TUI's
    own surface consistent while it switches sessions.
 
-The in-process layer lives in the session layer (A2): the ownership core
-(`src/app/session/ownership-core.ts`) owns the ONE current-owner slot, the
-session generation, the navigation epoch, the transition gate, the operation
-barrier and the owner-release ledger; the bound runtime
-(`src/app/session/runtime.ts`) runs the four commit shapes
-(`src/app/session/commit-order.ts`) plus the retirement coordination; the
-consumer-owned ports are in `src/app/session/owner-access.ts`; and
-`src/app/direct/owner-registry.ts` + `src/app/direct/owner-retirement.ts` are
-the Direct adapters. The runner keeps the surface providers and the Direct
-composition root.
+The [session ownership core](../../src/app/session/ownership-core.ts) owns the
+current owner, generation, navigation epoch, transition gate, operation barrier
+and owner-release ledger. The bound session runtime coordinates commit and
+retirement through consumer-owned ports. The runner retains surface providers
+and Direct composition; backend adapters own their own retirement semantics.
 
 ## Host writer ownership: DSH SessionHandle + SessionWriteLease
 
@@ -368,19 +363,11 @@ a generic command failure.
   the barrier keeps the barrier's own `TransitionInProgressError` (no automatic
   retry — the caller restores its draft). Collapsing them would misreport a
   stale owner as a frozen transition.
-- The `session/writer-held` caller/UI insertion point is
-  `src/app/submission/runtime.ts` (the lower-level writer admission owner):
-  it owns the submission-facing APPLICATION entrypoints (`submitPrompt`,
-  `deliverBusy`, `steer`, `pullBackQueue`, `executeHostCommandSubmission`,
-  `submitShell`) and, for each, the `WriteOutcome` classification plus the
-  draft/queue/card settlement. Since A5b the caller-side WORKFLOW (the submit
-  FIFO/ack/local-echo state, the dispatch and the shell card lifecycle) lives in
-  `src/app/submission/controller.ts` + `src/app/submission/user-shell.ts`, and
-  the one scope-fenced section helper is
-  `SubmissionController.withWriterSection` — ownership moved, the contract did
-  not. Every write they perform enters through `SessionRuntime.withWriter`, so
-  the future Remote writer-held recovery hangs off this ONE caller-side module
-  rather than every writer site.
+- The [submission runtime](../../src/app/submission/runtime.ts) owns write
+  outcome classification and draft/queue/card settlement. The caller workflow
+  owns ordering, acknowledgements, local echo, dispatch and shell card lifetime.
+  All semantic writes enter through `SessionRuntime.withWriter`; writer-held
+  handling belongs to the submission owner, not individual write sites.
 
 ### Control admission — Stop stays reachable during a transition
 
@@ -1025,10 +1012,7 @@ mounted fatal:
 Surface cleanup is **non-truncating**: every independent surface-owned
 resource is attempted in its original order even when a sibling throws
 (`src/runtime/process/disposal.ts::runSyncDisposalSteps` runs every step, then rethrows the
-single failure by identity or an `AggregateError`). The same primitive
-hardens each owner's own `dispose()` chain (viewer, command catalog, footer
-settings, Plugin Manager, Question, OverlayBroker, `TuiApp.stop/dispose`,
-`SurfaceRuntime.dispose`, and the bootstrap `disposeSurface`). A cleanup
+single failure by identity or an `AggregateError`). Each surface owner applies this same non-truncating disposal rule. A cleanup
 error is recorded (or surfaced) but never reorders or replaces the Session
 retirement / selected-transport disposal: the surface failure is secondary,
 the retirement outcome stays the returned HMR result.
