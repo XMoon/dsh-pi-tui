@@ -379,6 +379,86 @@ describe('one-shot Workspace baseline reader', () => {
     assert.equal(disposed, true)
     assert.equal(listeners.size, 0)
   })
+
+  test('close during asynchronous iterator teardown overrides a selected baseline', async () => {
+    const generation = { id: 1 }
+    const listeners = new Set<() => void>()
+    let closed = false
+    let teardownStarted!: () => void
+    const started = new Promise<void>(resolve => { teardownStarted = resolve })
+    let releaseTeardown!: () => void
+    const teardown = new Promise<void>(resolve => { releaseTeardown = resolve })
+    let disposed = false
+    const pending = readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {
+          try {
+            yield { type: 'baseline', value: { items: [] } }
+          } finally {
+            teardownStarted()
+            await teardown
+          }
+        },
+        dispose: () => { disposed = true },
+      }),
+      generation: {
+        getSnapshot: () => generation,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => closed,
+    }, unavailable)
+    try {
+      await started
+      closed = true
+    } finally {
+      releaseTeardown()
+    }
+    const result = await pending
+    assert.equal(result.kind, 'closed')
+    assert.equal(disposed, true)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('generation replacement during asynchronous iterator teardown overrides a selected baseline', async () => {
+    let current: object | undefined = { id: 1 }
+    const listeners = new Set<() => void>()
+    let teardownStarted!: () => void
+    const started = new Promise<void>(resolve => { teardownStarted = resolve })
+    let releaseTeardown!: () => void
+    const teardown = new Promise<void>(resolve => { releaseTeardown = resolve })
+    let disposed = false
+    const pending = readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {
+          try {
+            yield { type: 'baseline', value: { items: [] } }
+          } finally {
+            teardownStarted()
+            await teardown
+          }
+        },
+        dispose: () => { disposed = true },
+      }),
+      generation: {
+        getSnapshot: () => current,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    try {
+      await started
+      current = { id: 2 }
+      for (const listener of [...listeners]) listener()
+    } finally {
+      releaseTeardown()
+    }
+    const result = await pending
+    assert.equal(result.kind, 'stale')
+    assert.equal(disposed, true)
+    assert.equal(listeners.size, 0)
+  })
 })
 
 test('one Node realm rejects a concurrent composition and releases only its own reservation', () => {

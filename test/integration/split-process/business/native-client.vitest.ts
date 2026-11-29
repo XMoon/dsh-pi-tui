@@ -307,6 +307,13 @@ interface NativeMuxSocket {
   removeEventListener(type: string, listener: (event: { readonly data?: unknown }) => void, options?: { readonly once?: boolean }): void
 }
 
+interface NativeMuxHeldFrame {
+  readonly socket: NativeMuxSocket
+  readonly streamId: string
+  readonly endpoint: string
+  readonly value: Record<string, any>
+}
+
 interface NativeMuxControl {
   arm(endpoint?: string): void
   releaseHeld(): void
@@ -314,6 +321,7 @@ interface NativeMuxControl {
   opens(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }[]
   cancels(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }[]
   rows(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly value: Record<string, any> }[]
+  heldRecords(): readonly NativeMuxHeldFrame[]
   heldCount(): number
   dispose(): void
 }
@@ -335,9 +343,12 @@ async function installNativeMuxControl(
   const opens: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }> = []
   const cancels: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }> = []
   const rows: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly value: Record<string, any> }> = []
-  const held: Array<() => void> = []
+  const held: Array<{ readonly record: NativeMuxHeldFrame; readonly deliver: () => void }> = []
   let armed = false
   let heldEndpoint = options.holdEndpoint
+  let holdNextStream = false
+  let heldStreamId: string | undefined
+  let heldBaseline = false
   const expected = new URL(origin)
   const isTarget = (socket: NativeMuxSocket): boolean => {
     try {
@@ -362,6 +373,9 @@ async function installNativeMuxControl(
       endpoints.set(frame.streamId, frame.endpoint)
       streams.set(this, endpoints)
       opens.push({ socket: this, streamId: frame.streamId, endpoint: frame.endpoint })
+      if (armed && holdNextStream && frame.endpoint === heldEndpoint && heldStreamId === undefined) {
+        heldStreamId = frame.streamId
+      }
     }
     if (frame?.type === 'cancel' && typeof frame.streamId === 'string') {
       const endpoint = streams.get(this)?.get(frame.streamId)
@@ -383,8 +397,17 @@ async function installNativeMuxControl(
           if (endpoint !== undefined && options.observeEndpoints?.includes(endpoint) && typeof frame.value === 'object' && frame.value !== null) {
             rows.push({ socket: this, streamId: frame.streamId, value: frame.value as Record<string, any> })
           }
-          if (armed && endpoint === heldEndpoint) {
-            held.push(() => { wrapper(event) })
+          const baseline = typeof frame.value === 'object' && frame.value !== null
+            && frame.value.type === 'baseline'
+            && typeof frame.value.value === 'object' && frame.value.value !== null
+            && Array.isArray(frame.value.value.items)
+          if (armed && endpoint !== undefined && endpoint === heldEndpoint
+            && (!holdNextStream || (frame.streamId === heldStreamId && baseline && !heldBaseline))) {
+            held.push({
+              record: { socket: this, streamId: frame.streamId, endpoint, value: frame.value as Record<string, any> },
+              deliver: () => { wrapper(event) },
+            })
+            if (holdNextStream) heldBaseline = true
             return
           }
         }
@@ -415,14 +438,18 @@ async function installNativeMuxControl(
   }
   return {
     arm: endpoint => {
-      if (endpoint !== undefined) heldEndpoint = endpoint
+      if (endpoint !== undefined) {
+        heldEndpoint = endpoint
+        holdNextStream = true
+        heldStreamId = undefined
+        heldBaseline = false
+      }
       armed = true
     },
     releaseHeld: () => {
       armed = false
-      for (const deliver of held.splice(0)) {
-        if (deliver !== undefined) deliver()
-      }
+      holdNextStream = false
+      for (const item of held.splice(0)) item.deliver()
     },
     terminate: () => {
       const socket = [...targetSockets].find(candidate => candidate.readyState === 1)
@@ -432,9 +459,11 @@ async function installNativeMuxControl(
     opens: () => opens,
     cancels: () => cancels,
     rows: () => rows,
+    heldRecords: () => held.map(item => item.record),
     heldCount: () => held.length,
     dispose: () => {
       armed = false
+      holdNextStream = false
       held.length = 0
       prototype.send = originalSend
       prototype.addEventListener = originalAdd
@@ -1075,6 +1104,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const observedWorkspace = defined(beforeWorkspaceDrop.find(row => row.workspaceId === observationWorkspaceId), 'observed Workspace in official baseline')
         expect(observedWorkspace.sessionIds).toContain(sessionId)
         const beforeWorkspaceGeneration = ok(workspaceClient.status(), 'status before held Workspace baseline')
+        const workspaceOpensBeforeHold = workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length
         workspaceMux.arm('workspace/follow')
         let heldWorkspaceSettled: NativeResult<readonly NativeWorkspaceSummary[]> | undefined
         const pendingWorkspaces = workspaceClient.listWorkspaces().then(result => {
@@ -1084,6 +1114,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
         try {
           await waitFor('held Workspace baseline reached the control barrier', () => workspaceMux.heldCount(),
             count => count > 0, 20_000)
+          const heldWorkspace = defined(workspaceMux.heldRecords().at(-1), 'held one-shot Workspace baseline frame')
+          expect(heldWorkspace.endpoint).toBe('workspace/follow')
+          expect(heldWorkspace.value.type).toBe('baseline')
+          expect(Array.isArray(heldWorkspace.value.value?.items)).toBe(true)
+          const heldWorkspaceOpen = defined(workspaceMux.opens().find(open => open.streamId === heldWorkspace.streamId
+            && open.socket === heldWorkspace.socket && open.endpoint === heldWorkspace.endpoint), 'held Workspace stream identity')
+          expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeHold + 1)
           expect(heldWorkspaceSettled, 'held read must not publish an early success').toBeUndefined()
           const oldWorkspaceSocket = defined(workspaceMux.terminate(), 'exact Native mux socket for Workspace generation drop')
           await waitFor('replacement public generation after held Workspace baseline', () => workspaceClient.status(),
@@ -1093,6 +1130,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const lateWorkspaces = await pendingWorkspaces
           expect(lateWorkspaces.kind, `late Workspace baseline must not be old success: ${resultSummary(lateWorkspaces)}`).not.toBe('ok')
           expect(['stale', 'unavailable']).toContain(lateWorkspaces.kind)
+          expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeHold + 1)
           const freshWorkspaces = ok(await workspaceClient.listWorkspaces(), 'Workspace baseline on replacement generation')
           const replacementGenerationId = ok(workspaceClient.status(), 'status on replacement generation').generationId
           const freshObserved = defined(freshWorkspaces.find(row => row.workspaceId === observationWorkspaceId), 'observed Workspace after generation drop')
@@ -1100,9 +1138,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(freshObserved.path).toBe(observedWorkspace.path)
           expect(oldWorkspaceSocket.readyState).not.toBe(1)
           const workspaceOpen = defined(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').at(-1), 'official workspace/follow stream open')
+          expect(workspaceOpen.streamId).not.toBe(heldWorkspaceOpen.streamId)
+          expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeHold + 2)
           expect(workspaceMux.cancels().some(cancel => cancel.streamId === workspaceOpen.streamId)
             || workspaceMux.rows().some(row => row.streamId === workspaceOpen.streamId)).toBe(true)
 
+          const workspaceOpensBeforeCloseHold = workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length
           workspaceMux.arm('workspace/follow')
           let closedRead: NativeResult<readonly NativeWorkspaceSummary[]> | undefined
           let closeWorkspaceSettled: NativeResult<readonly NativeWorkspaceSummary[]> | undefined
@@ -1113,12 +1154,18 @@ test('qualifies the installed Native Client business and interaction paths', { t
           try {
             await waitFor('held Workspace baseline before Native close', () => workspaceMux.heldCount(),
               count => count > 0, 20_000)
+            const closeHeldWorkspace = defined(workspaceMux.heldRecords().at(-1), 'held one-shot Workspace baseline before close')
+            expect(closeHeldWorkspace.endpoint).toBe('workspace/follow')
+            expect(closeHeldWorkspace.value.type).toBe('baseline')
+            expect(Array.isArray(closeHeldWorkspace.value.value?.items)).toBe(true)
+            expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeCloseHold + 1)
             expect(closeWorkspaceSettled).toBeUndefined()
             const closing = workspaceClient.close()
             closedRead = await pendingCloseRead
             await closing
             client = undefined
             expect(closedRead?.kind, `pending Workspace read must settle closed: ${resultSummary(closedRead!)}`).toBe('closed')
+            expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeCloseHold + 1)
           } finally {
             workspaceMux.releaseHeld()
             await pendingCloseRead.catch(() => undefined)
@@ -1132,6 +1179,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
             observedMemberCount: freshObserved.sessionIds.length,
             lateReadKind: lateWorkspaces.kind,
             replacementGenerationId,
+            heldWorkspaceStreamId: heldWorkspaceOpen.streamId,
             workspaceOpenStreamId: workspaceOpen.streamId,
             workspaceCancelled: workspaceMux.cancels().some(cancel => cancel.streamId === workspaceOpen.streamId),
             closeReadKind: closedRead?.kind,

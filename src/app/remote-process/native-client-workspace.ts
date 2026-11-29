@@ -20,17 +20,21 @@ export interface NativeWorkspaceReadSource {
   isClosed(): boolean
 }
 
-const CLOSED = {
-  kind: 'closed',
-  code: 'NATIVE_CLIENT_CLOSED',
-  message: 'The Native Client is closed.',
-} as const
+function closedResult(): NativeResult<never> {
+  return { kind: 'closed', code: 'NATIVE_CLIENT_CLOSED', message: 'The Native Client is closed.' }
+}
 
-const STALE = {
-  kind: 'stale',
-  code: 'NATIVE_GENERATION_STALE',
-  message: 'The result belongs to a replaced Connection generation.',
-} as const
+function staleResult(): NativeResult<never> {
+  return { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'The result belongs to a replaced Connection generation.' }
+}
+
+type WorkspaceReadCandidate =
+  | { readonly kind: 'ok'; readonly value: readonly NativeWorkspaceSummary[] }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'unavailable' }
+  | { readonly kind: 'closed' }
+  | { readonly kind: 'stale' }
+  | { readonly kind: 'error'; readonly error: unknown }
 
 function workspaceSummaryOf(value: unknown): NativeWorkspaceSummary {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -57,7 +61,7 @@ export async function readNativeWorkspaceBaseline(
   source: NativeWorkspaceReadSource,
   classifyReadFailure: (error: unknown) => NativeResult<never>,
 ): Promise<NativeResult<readonly NativeWorkspaceSummary[]>> {
-  if (source.isClosed()) return CLOSED
+  if (source.isClosed()) return closedResult()
   const captured = source.generation.getSnapshot()
   if (captured === undefined) {
     return { kind: 'unavailable', code: 'NATIVE_DISCONNECTED', message: 'No authenticated Host generation is current.' }
@@ -71,50 +75,69 @@ export async function readNativeWorkspaceBaseline(
     invalidated = true
     controller.abort(new Error('native-client: Workspace read generation changed'))
   })
-  const settledFailure = (error: unknown): NativeResult<never> => {
-    if (source.isClosed()) return CLOSED
-    if (invalidated || !Object.is(captured, source.generation.getSnapshot())) return STALE
-    return classifyReadFailure(error)
-  }
+  let candidate: WorkspaceReadCandidate = { kind: 'unavailable' }
 
   try {
-    if (source.isClosed()) return CLOSED
-    if (!Object.is(captured, source.generation.getSnapshot())) return STALE
-
-    let stream: NativeWorkspaceFollowHandle
-    try {
-      stream = source.follow(signal)
-    } catch (error) {
-      return settledFailure(error)
-    }
-    try {
-      for await (const frame of stream) {
-        if (source.isClosed()) return CLOSED
-        if (invalidated || !Object.is(captured, source.generation.getSnapshot())) return STALE
-        const baseline = frame.value
-        if (frame.type !== 'baseline' || typeof baseline !== 'object' || baseline === null
-          || !Array.isArray((baseline as Record<string, unknown>).items)) {
-          return { kind: 'unavailable', code: 'NATIVE_INVALID_RESPONSE', message: 'The official Workspace baseline is unusable.' }
-        }
-        let items: readonly NativeWorkspaceSummary[]
-        try {
-          items = ((baseline as Record<string, unknown>).items as unknown[]).map(workspaceSummaryOf)
-        } catch {
-          return { kind: 'unavailable', code: 'NATIVE_INVALID_RESPONSE', message: 'The official Workspace baseline is unusable.' }
-        }
-        if (source.isClosed()) return CLOSED
-        if (invalidated || !Object.is(captured, source.generation.getSnapshot())) return STALE
-        return { kind: 'ok', value: items }
+    if (source.isClosed()) {
+      candidate = { kind: 'closed' }
+    } else if (!Object.is(captured, source.generation.getSnapshot())) {
+      candidate = { kind: 'stale' }
+    } else {
+      let stream: NativeWorkspaceFollowHandle | undefined
+      try {
+        stream = source.follow(signal)
+      } catch (error) {
+        candidate = { kind: 'error', error }
       }
-      if (source.isClosed()) return CLOSED
-      if (invalidated || !Object.is(captured, source.generation.getSnapshot())) return STALE
-      return { kind: 'unavailable', code: 'NATIVE_WORKSPACES_UNAVAILABLE', message: 'The official Workspace stream ended before its baseline.' }
-    } catch (error) {
-      return settledFailure(error)
-    } finally {
-      stream.dispose()
+      if (stream !== undefined) {
+        try {
+          for await (const frame of stream) {
+            if (source.isClosed()) {
+              candidate = { kind: 'closed' }
+              break
+            }
+            if (invalidated || !Object.is(captured, source.generation.getSnapshot())) {
+              candidate = { kind: 'stale' }
+              break
+            }
+            const baseline = frame?.value
+            if (typeof frame !== 'object' || frame === null || frame.type !== 'baseline'
+              || typeof baseline !== 'object' || baseline === null
+              || !Array.isArray((baseline as Record<string, unknown>).items)) {
+              candidate = { kind: 'invalid' }
+              break
+            }
+            try {
+              candidate = {
+                kind: 'ok',
+                value: ((baseline as Record<string, unknown>).items as unknown[]).map(workspaceSummaryOf),
+              }
+            } catch {
+              candidate = { kind: 'invalid' }
+            }
+            break
+          }
+        } catch (error) {
+          candidate = { kind: 'error', error }
+        } finally {
+          stream.dispose()
+        }
+      }
     }
   } finally {
     unsubscribe()
   }
+
+  if (source.isClosed()) return closedResult()
+  if (invalidated || !Object.is(captured, source.generation.getSnapshot())) return staleResult()
+  if (candidate.kind === 'closed') return closedResult()
+  if (candidate.kind === 'stale') return staleResult()
+  if (candidate.kind === 'error') return classifyReadFailure(candidate.error)
+  if (candidate.kind === 'invalid') {
+    return { kind: 'unavailable', code: 'NATIVE_INVALID_RESPONSE', message: 'The official Workspace baseline is unusable.' }
+  }
+  if (candidate.kind === 'unavailable') {
+    return { kind: 'unavailable', code: 'NATIVE_WORKSPACES_UNAVAILABLE', message: 'The official Workspace stream ended before its baseline.' }
+  }
+  return candidate
 }
