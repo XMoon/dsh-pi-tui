@@ -238,19 +238,17 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   provably the Host's.** `@`, the first Session and the standing Skill read
   dispatch nothing while no Host Workspace is chosen: the Welcome says so and
   points at the existing `Choose workspace` Browser. The Client's own launch
-  directory becomes an AUTOMATIC Host-path candidate only when the authenticated
-  local Host identity proves the same directory object — Linux
-  `/proc/<hostPid>/root/<launchCwd>` and the Client launch directory are
-  directories with identical `(dev, ino)`, with the Host PID starttime still
-  equal to the authenticated one. The candidate is re-proved before the Host
-  `workspace.create` and again before its `workspaceId` is adopted, and the
-  automatic proposal is one-shot: a committed create consumes it rather than
-  assuming it later. An explicit Browser/Add choice always outranks it and
-  persists across the Client's next sessionless create.
-- **An unprovable launch directory never degrades into a guess.** A different
-  inode/device (another mount namespace, a symlinked or replaced directory), an
-  unreadable `/proc`, a stale/absent Host identity or a non-Linux Client leaves
-  the surface unselected; the user chooses through the SAME Browser/Add flow.
+  directory becomes an AUTOMATIC Host-path candidate only after the
+  authenticated Host/Client directory-object proof succeeds on a supported
+  platform (Linux, macOS or Windows); the platform-specific eligibility and
+  revalidation requirements belong to
+  [Host/Client sessionless discovery](./host-client.md#sessionless-file-discovery).
+  The automatic proposal is one-shot: a committed create consumes it rather
+  than assuming it later. An explicit Browser/Add choice always outranks it
+  and persists across the Client's next sessionless create.
+- **An unprovable launch directory never degrades into a guess.** A failed,
+  unavailable or revoked directory-object proof leaves the surface unselected;
+  the user chooses through the SAME Browser/Add flow.
   A Direct/sessionless surface keeps its historical launch-directory proposal —
   there the process IS the Host.
 - **The first submit without a selection refuses before any Host write.** An
