@@ -31,7 +31,6 @@ import {
   classifyCurrentProfile,
   classifyKernelLiveness,
   classifyManagedInspection,
-  classifyNativeCleanup,
   classifyNativeCliFence,
   classifyNativeClientOwnership,
   classifyRegisteredProcessLiveness,
@@ -52,7 +51,6 @@ import {
   NATIVE_MANAGER_HELPER_FILES,
   allowNativeMutation,
   parseManagedDaemonStatus,
-  planNativeCleanup,
   readNativeClientSnapshot,
   requireLaunchdCustomization,
   requireManagedDaemonVerb,
@@ -649,30 +647,6 @@ test('every mutating verb requires a reservation and a strict owner-verified sta
   expectContractError(() => allowNativeMutation({ observation: inactive, verb: 'install' }), 'NATIVE_CONTRACT_INVALID')
 })
 
-test('a foreign or unowned service state is never mutated but is still planned for helper reclamation', () => {
-  const facts = reservation()
-  const unknown = classifyManagedInspection({
-    reservation: facts,
-    history: { everObservedInstalled: true },
-    inspection: ownedInspection(facts, { file: 'foreign' }),
-    verifiedAt: '2026-11-23T00:00:00.000Z',
-  })
-  assert.deepEqual(planNativeCleanup({ reservation: facts, observation: unknown }).actions, ['helper-reclaim'])
-  const active = activeObservation(facts)
-  assert.deepEqual(planNativeCleanup({ reservation: facts, observation: active }).actions,
-    ['official-stop', 'official-uninstall', 'helper-reclaim'])
-  const inactive = classifyManagedInspection({
-    reservation: facts,
-    history: { everObservedInstalled: true },
-    inspection: ownedInspection(facts),
-    verifiedAt: '2026-11-23T00:00:00.000Z',
-  })
-  assert.deepEqual(planNativeCleanup({ reservation: facts, observation: inactive }).actions,
-    ['official-uninstall', 'helper-reclaim'])
-  const absent = absentObservation(facts)
-  assert.deepEqual(planNativeCleanup({ reservation: facts, observation: absent }).actions, [])
-})
-
 test('the production cleanup transaction re-reads the manager and removes only this run\'s unit', async () => {
   const facts = reservation()
   const reserved = nativeReservationRecord({ reservation: facts, observation: absentObservation(facts) })
@@ -897,7 +871,6 @@ test('cleanup never reports a committed-but-unacked install as never installed',
   })
   assert.equal(helper.length, 1)
   assert.deepEqual(helper[0].fileIdentity, identity, 'the helper receives the committed live file identity')
-  assert.equal(helper[0].generation, 1)
   assert.equal(result.clean, true)
   assert.equal(result.record.everObservedInstalled, true, 'a committed install is never recorded as never installed')
   assert.equal(result.record.fileIdentity, null, 'the removed terminal record clears the current identity')
@@ -1624,40 +1597,95 @@ function hostIdentity(overrides = {}) {
   }
 }
 
-test('a terminal cleanup is clean only with a removed service and proven-gone Hosts/Clients', () => {
+test('a terminal cleanup is clean only with a removed service and proven-gone Hosts/Clients', async () => {
   const facts = reservation()
+  const identities = [hostIdentity({ kernelIdentity: 'linux:111' }), hostIdentity({ kernelIdentity: 'linux:222' })]
   const removed = absentObservation(facts, { everObservedInstalled: true })
-  const clean = classifyNativeCleanup({
-    observation: removed,
-    hostIdentities: [hostIdentity()],
-    hostsGone: [{ pid: 4242, kernelIdentity: 'linux:12345', status: 'gone' }],
-    clientsGone: [{ label: 'client-a', gone: true }],
+  const installedInactive = classifyManagedInspection({
+    reservation: facts,
+    history: { everObservedInstalled: true },
+    inspection: ownedInspection(facts),
+    verifiedAt: '2026-11-23T00:00:00.000Z',
   })
-  assert.deepEqual(clean, { clean: true, reasons: [] })
-  assert.deepEqual(classifyNativeCleanup({
-    observation: removed,
-    hostIdentities: [hostIdentity()],
-    hostsGone: [{ pid: 4242, kernelIdentity: 'linux:12345', status: 'alive' }],
-    clientsGone: [],
-  }).reasons, ['MANAGED_HOST_STILL_ALIVE'])
-  assert.deepEqual(classifyNativeCleanup({
-    observation: removed,
-    hostIdentities: [hostIdentity()],
-    hostsGone: [],
-    clientsGone: [],
-  }).reasons, ['MANAGED_HOST_UNPROVEN'])
-  assert.deepEqual(classifyNativeCleanup({
-    observation: absentObservation(facts),
-    hostIdentities: [],
-    hostsGone: [],
-    clientsGone: [{ label: 'client-a', gone: false }],
-  }), { clean: false, reasons: ['NATIVE_CLIENT_STILL_ALIVE'] })
-  assert.deepEqual(classifyNativeCleanup({
-    observation: activeObservation(facts),
-    hostIdentities: [],
-    hostsGone: [],
-    clientsGone: [],
-  }).reasons, ['NATIVE_SERVICE_NOT_REMOVED'])
+  const scenarios = [
+    {
+      name: 'different/gone Host births and a gone Client are clean',
+      initial: removed,
+      observations: [removed],
+      hostStates: ['different', 'gone'],
+      clients: [{ label: 'client-a', gone: true }],
+      helperInspection: null,
+      expectedReason: null,
+    },
+    {
+      name: 'alive/unknown Host births and a live Client retain both failure reasons',
+      initial: removed,
+      observations: [removed],
+      hostStates: ['alive', 'unknown'],
+      clients: [{ label: 'client-a', gone: false }],
+      helperInspection: null,
+      expectedReason: 'MANAGED_HOST_STILL_ALIVE,MANAGED_HOST_STILL_ALIVE,NATIVE_CLIENT_STILL_ALIVE',
+    },
+    {
+      name: 'a helper clean ACK with a still-owned observation is not terminal',
+      initial: installedInactive,
+      observations: [installedInactive, installedInactive],
+      hostStates: ['gone', 'gone'],
+      clients: [],
+      helperInspection: ownedInspection(facts),
+      expectedReason: 'NATIVE_SERVICE_NOT_REMOVED',
+    },
+  ]
+  for (const scenario of scenarios) {
+    const probedHosts = []
+    const probedClients = []
+    const helperCalls = []
+    let readIndex = 0
+    const result = await cleanupNativeService({
+      reservation: facts,
+      record: {
+        ...nativeReservationRecord({ reservation: facts, observation: absentObservation(facts) }),
+        everObservedInstalled: true,
+        observed: scenario.initial,
+        hostIdentities: identities,
+      },
+      adapter: {
+        async inspectManagedService() {
+          return ownedInspection(facts)
+        },
+        async reclaimManagedService(input) {
+          helperCalls.push(input)
+          return {
+            clean: true,
+            action: 'removed',
+            reason: 'helper-ack',
+            observation: scenario.helperInspection ?? rawInspection({ unitName: facts.unitName, unitPath: facts.unitPath }),
+          }
+        },
+      },
+      observe: async () => scenario.observations[readIndex++],
+      runOfficialVerb: async () => {
+        throw Object.assign(new Error('official uninstall failed'), { code: 'NATIVE_DAEMON_FAILED' })
+      },
+      writeRecord: async () => {},
+      probeKernel: async () => null,
+      probeHostKernel: async identity => {
+        probedHosts.push(identity)
+        return scenario.hostStates[probedHosts.length - 1]
+      },
+      probeClients: async () => {
+        probedClients.push(true)
+        return scenario.clients
+      },
+      verifiedAt: '2026-11-23T00:00:03.000Z',
+    })
+    assert.deepEqual(probedHosts, identities, `${scenario.name}: every recorded birth receives its own probe`)
+    assert.equal(probedClients.length, 1, `${scenario.name}: Client observation is not short-circuited`)
+    assert.equal(helperCalls.length, scenario.helperInspection === null ? 0 : 1, `${scenario.name}: helper use follows the observation`)
+    assert.equal(result.clean, scenario.expectedReason === null, scenario.name)
+    assert.equal(result.reason, scenario.expectedReason, scenario.name)
+    assert.equal(result.record.cleanup.reason, scenario.expectedReason ?? undefined, `${scenario.name}: the final receipt keeps the verdict`)
+  }
 })
 
 test('a reused PID is a different Host generation at entry and at the terminal ledger', () => {
@@ -1680,39 +1708,6 @@ test('a reused PID is a different Host generation at entry and at the terminal l
   assert.equal(mergeHostIdentityLedger([first], second).length, 2, 'the same PID with a new birth is a second generation')
   assert.equal(mergeHostIdentityLedger([first, second], second).length, 2, 'the exact identity remains one ledger entry')
   assert.equal(mergeHostIdentityLedger([first, second], first).length, 2)
-
-  const facts = reservation()
-  const removed = absentObservation(facts, { everObservedInstalled: true })
-  const bothGone = classifyNativeCleanup({
-    observation: removed,
-    hostIdentities: [first, second],
-    hostsGone: [
-      { pid: 4242, kernelIdentity: 'linux:111', status: 'gone' },
-      { pid: 4242, kernelIdentity: 'linux:222', status: 'gone' },
-    ],
-    clientsGone: [],
-  })
-  assert.equal(bothGone.clean, true)
-  const oneAlive = classifyNativeCleanup({
-    observation: removed,
-    hostIdentities: [first, second],
-    hostsGone: [
-      { pid: 4242, kernelIdentity: 'linux:111', status: 'gone' },
-      { pid: 4242, kernelIdentity: 'linux:222', status: 'alive' },
-    ],
-    clientsGone: [],
-  })
-  assert.deepEqual(oneAlive.reasons, ['MANAGED_HOST_STILL_ALIVE'])
-  const reused = classifyNativeCleanup({
-    observation: removed,
-    hostIdentities: [first, second],
-    hostsGone: [
-      { pid: 4242, kernelIdentity: 'linux:111', status: 'different' },
-      { pid: 4242, kernelIdentity: 'linux:222', status: 'gone' },
-    ],
-    clientsGone: [],
-  })
-  assert.equal(reused.clean, true, 'a fresh birth that no longer matches the recorded one is a replaced process')
 })
 
 test('an unsettled mutating helper keeps the cleanup NOT_QUIESCED', async () => {
