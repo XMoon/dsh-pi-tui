@@ -9,7 +9,10 @@
  * and Workspace Controller rows must be the sole owners of their packages (the
  * controller with a real `workspace` Typert binding), the loopback webserver
  * must be bound, and the TUI/Client-UI rows the Host-only overlay disables must
- * not be active. It never composes a second Host graph.
+ * not be active. The built-in Host Runtime owns and verifies the private Typert
+ * bindings before publishing its readiness marker; this audit requires that
+ * marker and the live required services without repeating the private binding
+ * roster. It never composes a second Host graph.
  *
  * @module app/remote-process/host-bootstrap
  */
@@ -227,19 +230,6 @@ const OFFICIAL_LOADER_OWNER_PACKAGES = [
   { owner: 'deepseekAccount', id: 'deepseek-account', name: '@deepseek-ai/dsh-deepseek-account' },
 ] as const
 
-/** The package's private endpoint bindings. */
-const PRIVATE_TYPERT_BINDINGS = [
-  { serviceKey: 'piTuiFileReferences', namespace: PI_TUI_FILE_REFERENCES_NAMESPACE },
-  { serviceKey: 'piTuiTerminalProgress', namespace: PI_TUI_TERMINAL_PROGRESS_NAMESPACE },
-  { serviceKey: 'piTuiWebAccess', namespace: PI_TUI_WEB_ACCESS_NAMESPACE },
-  { serviceKey: 'piTuiAcpAccess', namespace: PI_TUI_ACP_ACCESS_NAMESPACE },
-  { serviceKey: PI_TUI_SKILLS_NAMESPACE, namespace: PI_TUI_SKILLS_NAMESPACE },
-  { serviceKey: 'piTuiAuthorization', namespace: PI_TUI_AUTHORIZATION_NAMESPACE },
-  { serviceKey: PI_TUI_CREDENTIAL_RECORDS_NAMESPACE, namespace: PI_TUI_CREDENTIAL_RECORDS_NAMESPACE },
-  { serviceKey: PI_TUI_SESSION_POLICY_NAMESPACE, namespace: PI_TUI_SESSION_POLICY_NAMESPACE },
-  { serviceKey: PI_TUI_DEFAULT_MODEL_NAMESPACE, namespace: PI_TUI_DEFAULT_MODEL_NAMESPACE },
-] as const
-
 /**
  * Assert one Host service is readable AND carries the expected Typert binding.
  * A truthy service alone is not proof: the Gateway dispatches on the binding.
@@ -298,49 +288,6 @@ export function collectHostEntryStatus(
   assertRemoteHostPrerequisites(context)
   assertHostOnlyComposition(context)
   const entries = [...loaderOf(context).entries()]
-  const services: Record<string, boolean> = {}
-  for (const service of REMOTE_HOST_PREREQUISITE_SERVICES) {
-    services[service] = context.reflect.get(service) !== undefined
-  }
-  // The foundation services this overlay adds are evidence too: the smoke reads
-  // the readiness record and must not have to infer them from row names alone.
-  for (const service of [
-    'sessionController',
-    'fileUploads',
-    'settingsController',
-    'deepseekAccount',
-    // The Workspace Remote owner this overlay ENABLES is evidence too: `ready`
-    // must not be published while `ctx.remote.workspace` has no Host owner.
-    'workspaceController',
-    // The child directory-picker Remote owner: `directoryPicker/list` has no
-    // Host handler without it.
-    'directoryPickerController',
-    PI_TUI_FILE_REFERENCES_NAMESPACE,
-    PI_TUI_TERMINAL_PROGRESS_NAMESPACE,
-    // The Web frontend toggle is a Host-ready service even though the Web
-    // frontend itself stays OFF by default: the Host must be Ready with Web
-    // disabled, and the toggle must never be a Web-composition prerequisite.
-    PI_TUI_WEB_ACCESS_NAMESPACE,
-    // The ACP listener control facade is a Host-ready service even though the
-    // listener itself stays OFF by default: Ready must not depend on the socket
-    // being enabled, only on the control service being reachable.
-    PI_TUI_ACP_ACCESS_NAMESPACE,
-    PI_TUI_SKILLS_NAMESPACE,
-    PI_TUI_AUTHORIZATION_NAMESPACE,
-    PI_TUI_CREDENTIAL_RECORDS_NAMESPACE,
-    PI_TUI_SESSION_POLICY_NAMESPACE,
-    PI_TUI_DEFAULT_MODEL_NAMESPACE,
-    PI_TUI_HOST_READY_SERVICE,
-    'piTuiPerformanceReady',
-  ]) {
-    services[service] = context.reflect.get(service) !== undefined
-  }
-  // Web-only Host providers the Browser roster owns. They are absent while Web
-  // is off and must not become a Host-ready prerequisite; record them only when
-  // the enabled Web composition publishes them.
-  for (const service of ['messageFeedback', 'pluginInventory', 'sessionReferenceResolver']) {
-    if (context.reflect.get(service) !== undefined) services[service] = true
-  }
   /** Only ACTIVE rows own a service; a disabled/absent row proves nothing. */
   const activeIds = (id: string): readonly string[] => entries
     .filter(entry => entry.options.id === id && entry.fiber?.state === FIBER_ACTIVE)
@@ -405,14 +352,48 @@ export function collectHostEntryStatus(
   // The node-level Loader row is only a carrier: the real registration lives in
   // the official registry. Prove the four Host providers exist exactly once.
   assertHostInspectProviders(context)
-  for (const { serviceKey, namespace } of [...OFFICIAL_TYPERT_BINDINGS, ...PRIVATE_TYPERT_BINDINGS]) {
+  const services: Record<string, boolean> = {}
+  for (const service of REMOTE_HOST_PREREQUISITE_SERVICES) {
+    services[service] = context.reflect.get(service) !== undefined
+  }
+  // The official Gateway dispatch bindings are checked here and their verified
+  // service keys form the readiness projection without a second key roster.
+  for (const { serviceKey, namespace } of OFFICIAL_TYPERT_BINDINGS) {
     assertTypertBinding(context, serviceKey, namespace)
+    services[serviceKey] = true
   }
-  if (context.reflect.get(PI_TUI_HOST_READY_SERVICE) === undefined) {
-    throw new Error(`local host entry: the built-in PiTui Host Runtime did not publish "${PI_TUI_HOST_READY_SERVICE}"`)
+  // The built-in runtime verifies its private bindings before publishing its
+  // marker. The entry still requires every private service and both readiness
+  // markers to be live at this observation, without repeating binding shapes.
+  for (const service of [
+    PI_TUI_FILE_REFERENCES_NAMESPACE,
+    PI_TUI_TERMINAL_PROGRESS_NAMESPACE,
+    // The Web frontend toggle is a Host-ready service even though the Web
+    // frontend itself stays OFF by default: the Host must be Ready with Web
+    // disabled, and the toggle must never be a Web-composition prerequisite.
+    PI_TUI_WEB_ACCESS_NAMESPACE,
+    // The ACP listener control facade is a Host-ready service even though the
+    // listener itself stays OFF by default: Ready must not depend on the socket
+    // being enabled, only on the control service being reachable.
+    PI_TUI_ACP_ACCESS_NAMESPACE,
+    PI_TUI_SKILLS_NAMESPACE,
+    PI_TUI_AUTHORIZATION_NAMESPACE,
+    PI_TUI_CREDENTIAL_RECORDS_NAMESPACE,
+    PI_TUI_SESSION_POLICY_NAMESPACE,
+    PI_TUI_DEFAULT_MODEL_NAMESPACE,
+    PI_TUI_HOST_READY_SERVICE,
+    'piTuiPerformanceReady',
+  ]) {
+    if (context.reflect.get(service) === undefined) {
+      throw new Error(`local host entry: the Host did not publish the "${service}" service`)
+    }
+    services[service] = true
   }
-  if (context.reflect.get('piTuiPerformanceReady') === undefined) {
-    throw new Error('local host entry: the existing pi-tui-performance-host row did not publish piTuiPerformanceReady')
+  // Web-only Host providers the Browser roster owns. They are absent while Web
+  // is off and must not become a Host-ready prerequisite; record them only when
+  // the enabled Web composition publishes them.
+  for (const service of ['messageFeedback', 'pluginInventory', 'sessionReferenceResolver']) {
+    if (context.reflect.get(service) !== undefined) services[service] = true
   }
   if (context.reflect.get('connection') === undefined) {
     throw new Error('local host entry: the Host did not publish the official Connection service')
