@@ -18,8 +18,8 @@ import { readFileSync, readdirSync, writeFileSync, existsSync, unlinkSync, openS
 import { join } from 'node:path'
 
 import xterm from '@xterm/headless'
-import { findIsolatedProcesses, killIsolatedProcesses } from '../../lib/split-smoke-processes.mjs'
-import { cleanupOutcomeError, stopAndRemoveManagedUnit, unitFactsFor } from './managed-host-m6-2b.mjs'
+import { findIsolatedProcesses } from '../../lib/split-smoke-processes.mjs'
+import { cleanupDetachedScopes, unitDefinitionAbsent, unitFactsFor } from './managed-host-m6-2b.mjs'
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
 import { hostSessionHeader, hostSessionEvents, hostAssistantHasText } from '../../lib/split-smoke-sessions.mjs'
 
@@ -252,21 +252,14 @@ async function waitForPaint(output, label, timeoutMs) {
   throw new SplitSmokeAssertionError(`public-entry daemon: ${label} never painted a TUI frame; output tail: ${tailText}`)
 }
 
-/** The cleanup: stop any owned managed unit, reap the CLI group, kill any isolated Host/Client. */
+/** The detached cleanup: reap the CLI group, then kill only while the canonical unit is absent. */
 async function reap(child, installation) {
-  // A public daemon cold start no longer installs a unit (systemd is explicit via
-  // `daemon install`), so this is normally a no-op. If a unit was installed by an
-  // earlier explicit step, stop it through the manager BEFORE killing the Host so
-  // `Restart=on-failure` cannot resurrect it, and remove that owned unit so the
-  // next scene starts from a truly Host-free state. A this-run unit that fails to
-  // clean up must fail the scene instead of leaving a supervised Host behind.
-  const cleanup = stopAndRemoveManagedUnit(installation)
+  const { unitPath } = unitFactsFor(installation)
   try { process.kill(-child.pid, 'SIGTERM') } catch { /* already gone */ }
   await sleep(200)
-  if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(installation.dshHome)
-  const outcomeError = cleanupOutcomeError(cleanup)
-  if (outcomeError !== undefined) {
-    throw Object.assign(new SplitSmokeAssertionError(outcomeError), { cleanupScope: installation.dshHome })
+  const [outcome] = cleanupDetachedScopes([{ unitPath, dshHome: installation.dshHome }])
+  if (outcome.error !== undefined) {
+    throw Object.assign(new SplitSmokeAssertionError(outcome.error), { cleanupScope: installation.dshHome })
   }
 }
 
@@ -327,7 +320,7 @@ async function runPublicDaemonEntryBody(installation, trace) {
     assert(counts.host === 1, `public-entry daemon: expected exactly one Host, saw ${counts.host}`)
     assert(counts.client === 1, `public-entry daemon: expected exactly one Client, saw ${counts.client}`)
     await waitForPaint(positive.output, 'the daemon Client', 120_000)
-    assert(!existsSync(unitFactsFor(installation).unitPath),
+    assert(unitDefinitionAbsent(unitFactsFor(installation).unitPath),
       'a public daemon cold start with no installed unit must not create a systemd unit')
     // P01 on a real host: while the public TUI runs with no installed unit, the
     // read-only status must report the authenticated independent Host and must
@@ -455,18 +448,15 @@ class RealDshScreen {
   }
   send(data) { this.child.stdin.write(data) }
   async dispose() {
-    // Stop an owned managed unit through the manager BEFORE the kill backstop so
-    // `Restart=on-failure` cannot resurrect the Host; no-op without a unit. A
-    // this-run unit that fails to clean up fails the scene rather than leaving a
-    // supervised Host behind.
-    const cleanup = stopAndRemoveManagedUnit(this.installation)
+    // This public-entry scene is detached: never mutate a manager definition.
+    // Preserve an unexpected canonical unit and refuse the exact-home backstop.
+    const { unitPath } = unitFactsFor(this.installation)
     try { process.kill(-this.child.pid, 'SIGTERM') } catch { /* gone */ }
     await Promise.race([this.exit, sleep(4000)])
-    if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(this.installation.dshHome)
+    const [outcome] = cleanupDetachedScopes([{ unitPath, dshHome: this.installation.dshHome }])
     await Promise.race([this.exit, sleep(3000)])
-    const outcomeError = cleanupOutcomeError(cleanup)
-    if (outcomeError !== undefined) {
-      throw Object.assign(new SplitSmokeAssertionError(outcomeError), { cleanupScope: this.installation.dshHome })
+    if (outcome.error !== undefined) {
+      throw Object.assign(new SplitSmokeAssertionError(outcome.error), { cleanupScope: this.installation.dshHome })
     }
   }
 }

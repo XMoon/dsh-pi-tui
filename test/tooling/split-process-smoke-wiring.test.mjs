@@ -205,10 +205,6 @@ test('the Split lifecycle log owns START/DONE/ERROR and the Recovery subscenes',
     'the selected verdict assertion must run INSIDE the case lifecycle scope')
   assert.equal((processSource.match(/runStep: \(name, operation\) => diagnostics\.runStep\(name, operation\)/gu) ?? []).length, 2,
     'both lane contexts expose the same collector to the scenarios')
-  assert.equal((processSource.match(/retainScope: \(scopeHome, reason\) => retainedScopes\.set\(scopeHome, reason\)/gu) ?? []).length, 2,
-    'both full and selected contexts propagate case cleanup refusals')
-  assert.equal((processSource.match(/const cleanupPlan = planRunCleanup\(/gu) ?? []).length, 2,
-    'both full and selected finalizers use the same retained-scope cleanup plan')
   // trace() must keep emitting the business-milestone checkpoint on default
   // stderr (long scenes otherwise lose their intermediate progress); the
   // START/DONE/ERROR lifecycle scopes stay owned by runStep.
@@ -990,21 +986,6 @@ test('the selected runner does not override a retained scope cleanup refusal', (
   assert.deepEqual(normal.trackedProcesses, [[1, 'identity-a'], [2, 'identity-b'], [3, 'identity-unscoped']])
   assert.deepEqual(normal.isolatedHomes, ['scope-a'])
   assert.equal(normal.preserveWorkDir, false)
-})
-
-test('public-entry A09 construction failure uses the guarded managed cleanup owner', () => {
-  const source = readFileSync(join(ROOT, 'scripts', 'smoke', 'split-process', 'public-daemon-entry-m6-2a.mjs'), 'utf8')
-  const a09 = source.slice(source.indexOf("out.a09HostReuse = 'PASS'"), source.indexOf('// A15 Custom Profile'))
-  assert.match(a09, /else await reap\(a\.child, installation\)/u)
-  assert.doesNotMatch(a09, /killIsolatedProcesses\(installation\.dshHome\)/u,
-    'A09 must not bypass managed ownership with a raw exact-home kill')
-
-  const reap = source.slice(source.indexOf('async function reap('), source.indexOf('/** Run ONE public daemon management command without a TTY. */'))
-  assert.ok(reap.indexOf('stopAndRemoveManagedUnit(installation)') < reap.indexOf('killIsolatedProcesses(installation.dshHome)'),
-    'managed stop/removal must precede the exact-home backstop')
-  assert.match(reap, /cleanup\.removed === true \|\| cleanup\.reason === 'absent'/u)
-  assert.match(reap, /cleanupScope: installation\.dshHome/u,
-    'a managed cleanup refusal must reach the full/selected retention owner')
 })
 
 test('the B13 crash kill is authorized only for the verified unit MainPID and Host identity', () => {

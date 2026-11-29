@@ -332,7 +332,7 @@ export function unitFactsFor(installation) {
   }
 }
 
-function unitDefinitionAbsent(path) {
+export function unitDefinitionAbsent(path) {
   try {
     lstatSync(path)
     return false
