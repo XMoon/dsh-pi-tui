@@ -74,7 +74,7 @@ build remains manageable on both Linux and macOS; the recorded install build is
 provenance, not an ownership requirement. `compatibility` describes the
 authenticated Host's required local wire/runtime compatibility, not equality with
 the installed package bytes: `ready` reports `compatible`, `incompatible` reports
-`incompatible`, `stopped`/`starting` omit the value as `none`, and
+`incompatible`, `stopped`/`starting` report `compatibility=none`, and
 `unresponsive`/`unknown` report `unknown`. `status`, `logs`, `stop` and the
 headless Web/ACP controls can still manage an authenticated running Host when the
 installed package's noncritical payload is damaged or pruned. Starting or
