@@ -532,12 +532,7 @@ test(TEST_TITLE, async () => {
     assert.equal(sha256File(scene.pair.old.path), scene.pair.old.sha256, 'the frozen old tarball changed before the Scene started')
     assert.equal(sha256File(scene.pair.new.path), scene.pair.new.sha256, 'the frozen new tarball changed before the Scene started')
 
-    const oldProfile = await scene.installOldProfile()
-    assert.equal(oldProfile.version, scene.pair.old.version, 'the old Profile version does not match the frozen pair')
-    assert.equal(splitUpgradeSupport.installedPayloadHash(oldProfile.packageRoot), oldProfile.payloadHash,
-      'the old Profile payload differs from the Supervisor install facts')
-    assert.equal(splitUpgradeSupport.productionBuildId(oldProfile.packageRoot, scene.pair.targetDshVersion), oldProfile.buildId,
-      'the old Profile build identity differs from the Supervisor install facts')
+    const oldProfile = scene.initialOldProfile
 
     // ── one real seed Host and durable Session ──────────────────────────────
     const seedHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })

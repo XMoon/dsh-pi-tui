@@ -4262,27 +4262,6 @@ async function handleBootstrapUpgrade(message) {
   }
 }
 
-async function handleUpgradeOldProfile() {
-  if (scene?.kind !== 'upgrade') throw new Error('UPGRADE_INSTALL_OLD_PROFILE: no upgrade scene')
-  // BOOTSTRAP already performed the one real old-profile install; this is the
-  // idempotent read-only result method, never a second pnpm transaction.
-  if (nativeRuntime !== undefined) {
-    // The native Scene's current install record is the ONLY authority. This
-    // read-only method must never overwrite a newer native install receipt.
-    const current = nativeRuntime.currentProfile
-    if (current?.role !== 'old') {
-      throw new Error('UPGRADE_INSTALL_OLD_PROFILE: the old Profile is not the current native install')
-    }
-    const recorded = receipt.profile?.old
-    if (recorded === undefined) throw new Error('UPGRADE_INSTALL_OLD_PROFILE: no old Profile install is recorded')
-    return recorded
-  }
-  const facts = installedPackageFacts(scene.installation.profilePackage, scene.pair.old.version, scene.pair.targetDshVersion, 'old profile')
-  scene.profileInstall = facts
-  writeReceipt({ profile: { ...(receipt.profile ?? {}), old: facts } })
-  return facts
-}
-
 async function handleUpgradeInstallSide(message, role) {
   if (scene?.kind !== 'upgrade') throw new Error('UPGRADE_INSTALL_SIDE: no upgrade scene')
   if (role !== 'old' && role !== 'new') throw new Error(`UPGRADE_INSTALL_SIDE: unknown role ${String(role)}`)
@@ -14185,11 +14164,6 @@ async function dispatch(message) {
       case 'BOOTSTRAP_UPGRADE': {
         const payload = await handleBootstrapUpgrade(message)
         if (payload !== undefined && requestId !== undefined) reply(requestId, payload)
-        break
-      }
-      case 'UPGRADE_INSTALL_OLD_PROFILE': {
-        const payload = await handleUpgradeOldProfile()
-        if (requestId !== undefined) reply(requestId, payload)
         break
       }
       case 'UPGRADE_INSTALL_SIDE_OLD': {

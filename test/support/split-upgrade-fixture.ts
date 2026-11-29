@@ -226,7 +226,8 @@ export interface UpgradeScene {
   readonly workRoot: string
   readonly pair: UpgradePairFacts
   readonly installation: InstallationFacts
-  installOldProfile(): Promise<InstalledPackageFacts>
+  /** The historical install facts from this Scene's real bootstrap ACK. */
+  readonly initialOldProfile: InstalledPackageFacts
   installOldSideBySide(): Promise<InstalledPackageFacts>
   installNewSideBySide(): Promise<InstalledPackageFacts>
   startHost(options: { source: 'profile' | 'side-old'; scenario: string }): Promise<OpaqueHostHandle>
@@ -534,6 +535,7 @@ class Scene implements UpgradeScene {
   readonly workRoot: string
   readonly pair: UpgradePairFacts
   readonly installation: InstallationFacts
+  readonly initialOldProfile: InstalledPackageFacts
   readonly #supervisor: SupervisorClient
   readonly #c1Work: { patchPath: string }
   /** The native manager of this Scene, or undefined for a default Scene. */
@@ -563,6 +565,7 @@ class Scene implements UpgradeScene {
     this.workRoot = facts.workDir
     this.pair = facts.pair
     this.installation = facts.installation
+    this.initialOldProfile = facts.oldProfile
     this.#c1Work = facts.c1Work
     this.#supervisor = supervisor
     this.#native = native ?? facts.native
@@ -575,10 +578,6 @@ class Scene implements UpgradeScene {
 
   get supervisorPids(): { worker: number; supervisor: number | undefined } {
     return this.#supervisor.pids
-  }
-
-  async installOldProfile(): Promise<InstalledPackageFacts> {
-    return await this.#supervisor.request('UPGRADE_INSTALL_OLD_PROFILE', {}, { timeoutMs: 30_000 })
   }
 
   async installOldSideBySide(): Promise<InstalledPackageFacts> {

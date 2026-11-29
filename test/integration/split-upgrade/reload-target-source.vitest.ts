@@ -51,7 +51,7 @@ async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<vo
 
 test('one Client PID resolves the manual command from the Profile and the qualification SIGUSR2 from the side target', async () => {
   await runScene(async scene => {
-    const oldProfile = await scene.installOldProfile()
+    const oldProfile = scene.initialOldProfile
     const sideNew = await scene.installNewSideBySide()
     assert.notEqual(sideNew.buildId, oldProfile.buildId, 'the old Profile and the side-new build share one buildId')
 

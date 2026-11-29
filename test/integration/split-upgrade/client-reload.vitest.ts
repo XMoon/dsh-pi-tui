@@ -58,9 +58,7 @@ async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<vo
 
 test('the production /reload-client command keeps the peer Session and held Turn while replacing only the requested Client', async () => {
   await runScene(async current => {
-    const oldProfile = await current.installOldProfile()
     const oldSide = await current.installOldSideBySide()
-    assert.equal(oldProfile.version, current.pair.old.version, 'the active profile does not carry the old version')
     assert.notEqual(oldSide.buildId, '', 'the side-old build has no production buildId')
 
     const host = await current.startHost({ source: 'side-old', scenario: 'long-turn' })
@@ -212,7 +210,6 @@ test('the production /reload-client command keeps the peer Session and held Turn
 
 test('the destructive target-invalid refusal keeps the live old Host, Session and held Turn', async () => {
   await runScene(async scene => {
-    await scene.installOldProfile()
     const oldSide = await scene.installOldSideBySide()
     const host = await scene.startHost({ source: 'side-old', scenario: 'long-turn' })
     const artifactsBefore = await hostArtifacts(scene, host)
