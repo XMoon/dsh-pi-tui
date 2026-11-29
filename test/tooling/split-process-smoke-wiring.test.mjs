@@ -515,7 +515,9 @@ test('every registry entry declares a conservative platform list and the audited
     // The headless Web CLI case drives the public installed `dsh` commands,
     // the same per-platform local Host/scope/identity APIs and the shared
     // loopback HTTP contract; its opener seam selects `open`/`xdg-open` by the
-    // real platform, with no Linux-only process primitive.
+    // real platform. The additional damaged-payload qualification is explicitly
+    // Linux-only and reports NOT_RUN on Darwin, so this dual-platform case never
+    // depends on Linux /proc enumeration for its Darwin arm.
     'web.headless-cli',
     // G-ACP1B/B0 drives the shared Split harness and one real packaged ACP UDS
     // over the platform-specific scope endpoint (Linux fd alias / Darwin short
@@ -1161,6 +1163,23 @@ test('the headless ACP CLI case is selectable-only, dual-platform and rejects in
     /selected acp\.headless-cli/u)
   assert.throws(() => assertSelectedVerdict('acp.headless-cli', { ...complete, headlessCli: 'NOT_RUN' }),
     /selected acp\.headless-cli/u)
+})
+
+test('the headless Web CLI verdict requires damaged-payload proof only on Linux', () => {
+  const complete = {
+    status: 'PASS',
+    headlessCli: 'PASS',
+    hostPidUnchanged: true,
+    tokenExchanged: true,
+    anonymousPostRefused: true,
+    crossSitePostRefused: true,
+    ds01DamagedPayload: process.platform === 'linux' ? 'PASS' : 'NOT_RUN',
+  }
+  assert.equal(assertSelectedVerdict('web.headless-cli', complete), undefined)
+  assert.throws(() => assertSelectedVerdict('web.headless-cli', {
+    ...complete,
+    ds01DamagedPayload: process.platform === 'linux' ? 'NOT_RUN' : 'PASS',
+  }), /selected web\.headless-cli/u)
 })
 
 test('the ACP prompt/turn/event selected verdict accepts only the complete real-L6 proof', () => {

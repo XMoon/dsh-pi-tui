@@ -21,6 +21,7 @@ import {
   inspectInstalledProfileScope,
   LOCAL_PROTOCOL,
   LocalScopeError,
+  materializeBuild,
   readLinuxStarttime,
   type LocalScope,
 } from '../../src/app/remote-process/local-scope.ts'
@@ -109,7 +110,7 @@ function fixture(t: TestContext): Fixture {
     packageRoot,
     dshVersion: DSH_VERSION,
   }
-  const scope = inspectInstalledProfileScope({ dshHome: home, profileDir, packageRoot, dshVersion: DSH_VERSION })
+  const scope = materializeBuild(inspectInstalledProfileScope({ dshHome: home, profileDir, packageRoot, dshVersion: DSH_VERSION }), packageRoot)
   const unitDir = join(root, 'user-units')
   mkdirSync(unitDir, { recursive: true, mode: 0o700 })
   return {
@@ -442,6 +443,7 @@ function assertCode(result: { code: number; stdout: string; stderr: string }, co
 
 test('status with no Host and no unit reports stopped and never queries the manager', async t => {
   const fx = fixture(t)
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const systemctl = unitSystemctl(join(fx.unitDir, fx.unitName))
   assert.equal(existsSync(fx.scope.dir), false, 'the fixture must start without a run directory')
   const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
@@ -456,6 +458,7 @@ test('status with no Host and no unit reports stopped and never queries the mana
   assert.match(result.stdout, /^unit=none$/mu)
   assert.match(result.stdout, /^unit-state=not-found$/mu)
   assert.match(result.stdout, /^compatibility=none$/mu)
+  assert.doesNotMatch(result.stderr, /fingerprint unavailable/u, 'with no comparison target status performs no build walk')
   assert.match(result.stdout, /^acp=unavailable$/mu, 'no live Host can never prove the ACP listener state')
   assert.doesNotMatch(result.stdout, /^acp-socket=/mu, 'an unproven ACP state prints no endpoint')
   assert.equal(existsSync(fx.scope.dir), false, 'status must never create the scope run directory')
@@ -991,6 +994,7 @@ test('an inactive owned unit with no Host is stopped and stop stays an idempoten
   assert.match(status.stdout, /^host=stopped$/mu)
   assert.match(status.stdout, /^manager=unmanaged$/mu)
   assert.match(status.stdout, /^unit-state=inactive$/mu)
+  assert.match(status.stdout, /^compatibility=none$/mu)
   const stop = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
     systemctl: systemctl.run,
     sleep: async () => {},
@@ -1011,7 +1015,17 @@ test('a live Host that fails the authenticated handshake is unresponsive and non
   }))
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
   assert.match(result.stdout, /^host=unresponsive$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
   assert.doesNotMatch(result.stdout, /^host=stopped$/mu)
+  const otherBuild = recordOf(fx.scope, { buildId: 'f'.repeat(64) })
+  const otherResult = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+    readRecord: () => otherBuild,
+    inspectProcess: () => 'alive',
+    authenticate: async () => { throw new LocalScopeError('HOST_AUTH_FAILED', 'no cookie') },
+  }))
+  assertCode(otherResult, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assert.match(otherResult.stdout, /^host=unresponsive$/mu)
+  assert.match(otherResult.stdout, /^compatibility=other-build$/mu)
 })
 
 test('stop acts on a verified unit when Host authentication fails, without a PID signal', { skip: process.platform !== 'linux' }, async t => {
@@ -1261,6 +1275,22 @@ test('a different installed build is reported as other-build while a compatible 
   assert.match(result.stdout, /^compatibility=other-build$/mu)
 })
 
+test('a current-build fingerprint failure keeps an authenticated Host ready and reports unknown compatibility', async t => {
+  const fx = fixture(t)
+  const record = recordOf(fx.scope)
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
+  const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+  }))
+  assertCode(result, 0)
+  assert.match(result.stdout, /^host=ready$/mu)
+  assert.match(result.stdout, /^compatibility=unknown$/mu)
+  assert.match(result.stderr, /^dsh-pi-tui daemon: warning: installed build fingerprint unavailable; compatibility is unknown\n$/mu)
+  assert.doesNotMatch(result.stderr, /missing-payload|\/Users\/|packageRoot/u, 'the diagnostic must not leak a private path or raw payload error')
+})
+
 test('a foreign or unsafe unit file is refused and still reports an authenticated Host', async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
@@ -1475,6 +1505,7 @@ test('darwin status reports a loaded not-running job as stopped and never as lau
   assert.match(result.stdout, /^manager=unmanaged$/mu)
   assert.match(result.stdout, /^host=stopped$/mu)
   assert.match(result.stdout, /^unit-state=not-running$/mu)
+  assert.match(result.stdout, /^compatibility=none$/mu)
   assert.match(result.stdout, new RegExp(`^unit=${buildLaunchdLabel(fx.scope.scopeId)}$`, 'mu'))
 })
 
@@ -1874,6 +1905,26 @@ test('darwin install reuses an old-build owned plist byte-for-byte and never sto
   assert.equal(readFileSync(launchdPlistPathOf(fx), 'utf8'), before, 'an existing old-build owned plist is never rewritten')
   assert.equal(launchctl.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart' || args[0] === 'bootout'), false,
     'install never starts or stops the job')
+})
+
+test('darwin install succeeds for the owned plist without inheriting an unrelated Host authentication failure', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  const fx = fixture(t)
+  const facts = launchdFactsOf(fx)
+  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
+  writeFileSync(launchdPlistPathOf(fx), renderLaunchdPlist(facts), { mode: 0o600 })
+  const record = darwinRecordOf(fx.scope)
+  const launchctl = fakeLaunchd(fx, { loaded: false })
+  const result = await runDaemonControl({ verb: 'install' }, fx.profile, darwinDepsOf(fx, {
+    launchctl: launchctl.run,
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => { throw new Error('Host authentication failed') },
+  }))
+  assertCode(result, 0)
+  assert.equal(result.stderr, '', 'the successful plist command must not print the tolerated Host failure')
+  assert.match(result.stdout, /^host=unresponsive$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
+  assert.match(result.stdout, /^instance=11111111$/mu)
 })
 
 test('darwin cold start migrates a loaded-but-idle old generated plist, then starts through launchd', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
@@ -2437,6 +2488,28 @@ test('darwin mutating verbs take the admin seat and another profile keeps its ow
 
 // ── stop: explicit supervision only ─────────────────────────────────────────
 
+test('restart refuses a broken current build before signalling or replacing the live Host', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const record = recordOf(fx.scope)
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
+  let signals = 0
+  let ensured = 0
+  const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
+    readStarttime: () => record.hostStarttime,
+    kill: () => { signals += 1 },
+    ensureHost: async () => { ensured += 1; throw new Error('restart must refuse before starting') },
+  }))
+  assert.notEqual(result.code, 0)
+  assert.match(result.stderr, /installed payload contains an unresolvable symlink/u)
+  assert.doesNotMatch(result.stderr, /command line is unavailable|not the product Host entry/u)
+  assert.equal(signals, 0, 'a failed strict preflight must not stop the original Host')
+  assert.equal(ensured, 0, 'a failed strict preflight must not start a replacement')
+})
+
 test('stop with no live Host and no owned unit is an idempotent no-op', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const systemctl = unitSystemctl(join(fx.unitDir, fx.unitName), { loadState: 'not-found' })
@@ -2472,9 +2545,10 @@ test('stop uses the unit of an activating supervisor that owns the Host', { skip
   assert.equal(signals, 0, 'a unit-supervised Host is never PID-signalled')
 })
 
-test('stop signals an authenticated independent Host even when a user manager exists', { skip: process.platform !== 'linux' }, async t => {
+test('stop signals an authenticated independent Host without requiring a current build fingerprint', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope)
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   let alive = true
   const signals: Array<[number, NodeJS.Signals]> = []
   const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
@@ -2490,6 +2564,8 @@ test('stop signals an authenticated independent Host even when a user manager ex
   assertCode(result, 0)
   assert.deepEqual(signals, [[record.hostPid, 'SIGTERM']])
   assert.match(result.stdout, /^host=stopped$/mu)
+  assert.match(result.stdout, /^compatibility=none$/mu)
+  assert.doesNotMatch(result.stderr, /fingerprint unavailable/u, 'stop has no diagnostic comparison target after the Host is gone')
 })
 
 test('stop refuses a live Host whose manager state cannot be confirmed', { skip: process.platform !== 'linux' }, async t => {
@@ -2762,6 +2838,7 @@ test('status keeps host=ready under a unit query failure but never claims proces
   assert.match(result.stdout, /^host=ready$/mu, 'the authenticated readiness stays truthful')
   assert.match(result.stdout, /^user-manager=error$/mu)
   assert.match(result.stdout, /^manager=unmanaged$/mu, 'without the authoritative unit state, process supervision is unproven')
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
   // A warm start may reuse the authenticated Host, but it must print the SAME
   // unverified attribution instead of asserting an independent process.
   let ensured = 0
@@ -2773,6 +2850,7 @@ test('status keeps host=ready under a unit query failure but never claims proces
   assert.equal(ensured, 0)
   assert.match(start.stdout, /^host=ready$/mu)
   assert.match(start.stdout, /^manager=unmanaged$/mu)
+  assert.match(start.stdout, /^compatibility=compatible$/mu)
 })
 
 test('start reports a manager error for an installed unit without falling back to a process Host', { skip: process.platform !== 'linux' }, async t => {
@@ -3024,8 +3102,9 @@ test('logs refuses an unavailable unit journal and never falls back to raw files
   assert.equal(fellBack, 0)
 })
 
-test('logs reads the scope host.log when no unit is installed', async t => {
+test('logs reads the scope host.log without materializing a broken current build', async t => {
   const fx = fixture(t)
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const result = await runDaemonControl({ verb: 'logs', lines: 5 }, fx.profile, depsOf(fx, {
     hostLogTail: async (path, lines) => {
       assert.equal(path, join(fx.scope.dir, 'host.log'))
@@ -3208,6 +3287,16 @@ test('a repeat install of the same unit is idempotent', { skip: process.platform
   assert.equal(existsSync(join(fx.unitDir, fx.unitName)), true)
 })
 
+test('install refuses a broken current build before writing a fresh unit', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
+  const systemctl = unitSystemctl(join(fx.unitDir, fx.unitName))
+  const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assert.notEqual(result.code, 0)
+  assert.equal(existsSync(join(fx.unitDir, fx.unitName)), false, 'strict materialization failure must not write a definition')
+  assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false, 'a failed fresh render commits no manager reload')
+})
+
 test('install reuses a verified other-build unit and leaves the unit and running Host unchanged', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const content = renderUnitContent({
@@ -3223,6 +3312,7 @@ test('install reuses a verified other-build unit and leaves the unit and running
   const path = join(fx.unitDir, fx.unitName)
   writeFileSync(path, content, { mode: 0o600 })
   const record = recordOf(fx.scope)
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const systemctl = unitSystemctl(path, { activeState: 'inactive', mainPid: 0 })
   const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, {
     systemctl: systemctl.run,
@@ -3234,6 +3324,24 @@ test('install reuses a verified other-build unit and leaves the unit and running
   assert.equal(readFileSync(path, 'utf8'), content, 'a same-Profile other-build unit is byte-preserved by install')
   assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false, 'an already loaded unit needs no reload')
   assert.match(result.stdout, /^instance=11111111$/mu, 'the running independent Host instance is unchanged')
+})
+
+test('install succeeds for the verified unit without inheriting an unrelated Host authentication failure', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const record = recordOf(fx.scope)
+  const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
+  const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, {
+    systemctl: systemctl.run,
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => { throw new Error('Host authentication failed') },
+  }))
+  assertCode(result, 0)
+  assert.equal(result.stderr, '', 'the successful service-definition command must not print the tolerated Host failure')
+  assert.match(result.stdout, /^host=unresponsive$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
+  assert.match(result.stdout, /^instance=11111111$/mu)
 })
 
 test('install refuses a foreign unit without overwriting it', { skip: process.platform !== 'linux' }, async t => {
