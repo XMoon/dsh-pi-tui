@@ -25,7 +25,7 @@ import {
   win32SeatName,
 } from '../../runtime/native-process/win32.ts'
 import { runSyncDisposalStepsWithPrimary } from '../../runtime/process/disposal.ts'
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, type Stats } from 'node:fs'
 import { createServer } from 'node:net'
 import { userInfo } from 'node:os'
 import { Buffer } from 'node:buffer'
@@ -192,13 +192,15 @@ export function processSeatPath(scopeDir: string, scopeId: string, kind: Process
   return join(scopeDir, `seat-${kind}-${scopeId}.lock`)
 }
 
-/** Validate one already-claimed seat file: a real regular file, owned by this
- * user, readable/writable by this user ONLY, with exactly one link. */
-function assertSeatFileSafe(path: string, uid: number): void {
+/** Read and validate one seat file: a real regular file, owned by this user,
+ * readable/writable by this user ONLY, with exactly one link. Absence is the
+ * normal create path; every other read or validation failure is unsafe. */
+function readSafeSeatFile(path: string, uid: number): Stats | undefined {
   let info
   try {
     info = lstatSync(path)
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} is not accessible`, error)
   }
   if (info.isSymbolicLink()) {
@@ -215,6 +217,7 @@ function assertSeatFileSafe(path: string, uid: number): void {
   if (info.nlink !== 1) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} must have exactly one link`)
   }
+  return info
 }
 
 /** Validate the private 0700 directory the seat file lives in. */
@@ -263,9 +266,11 @@ class DarwinKernelSeat implements ProcessSeat {
     if (directory.dev !== this.dirDev || directory.ino !== this.dirIno) {
       throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat directory ${this.dir} was replaced`)
     }
-    assertSeatFileSafe(this.path, this.uid)
+    const pathInfo = readSafeSeatFile(this.path, this.uid)
+    if (pathInfo === undefined) {
+      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${this.path} is no longer present`)
+    }
     const held = fstatSync(this.fd)
-    const pathInfo = lstatSync(this.path)
     if (held.dev !== pathInfo.dev
       || held.ino !== pathInfo.ino
       || held.uid !== pathInfo.uid
@@ -304,16 +309,7 @@ export async function bindDarwinKernelSeat(scopeDir: string, scopeId: string, ki
   const path = processSeatPath(scopeDir, scopeId, kind)
   // An existing seat file is validated BEFORE the open: O_CREAT must never
   // "repair" a symlink, hardlink or over-permissive file in place.
-  let existing = true
-  try {
-    lstatSync(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} is not accessible`, error)
-    }
-    existing = false
-  }
-  if (existing) assertSeatFileSafe(path, uid)
+  readSafeSeatFile(path, uid)
   let fd: number
   try {
     fd = openSync(path, DARWIN_SEAT_FLAGS, DARWIN_SEAT_FILE_MODE)
@@ -783,9 +779,7 @@ export function inspectInstalledProfileScope(facts: InstalledProfileFacts): Loca
   const dshHome = process.platform === 'darwin'
     ? canonicalOwnedDirectory(facts.dshHome, uid, 'DSH home')
     : canonicalDirectory(facts.dshHome, 'DSH home')
-  const profileRealpath = process.platform === 'darwin'
-    ? canonicalOwnedDirectory(facts.profileDir, uid, 'profile directory')
-    : canonicalDirectory(facts.profileDir, 'profile directory')
+  const profileRealpath = canonicalDirectory(facts.profileDir, 'profile directory')
   const bundleVersion = readBundleVersion(facts.packageRoot)
   // Fixed hash domain: the scope id names one canonical profile + uid pair for
   // the local protocol family. It is not a package-build compatibility key. The

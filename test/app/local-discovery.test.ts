@@ -655,24 +655,45 @@ test('an existing 0755/0775 run chain is accepted without chmodding and new comp
   }
 })
 
-test('an official DSH home outside the current uid is accepted for read-only inspection', LINUX_ONLY, t => {
-  const rootInfo = lstatSync('/tmp')
-  if (rootInfo.uid === process.getuid?.()) {
-    t.skip('no root-owned system directory is available')
+test('foreign-owned official homes and profiles are accepted for read-only POSIX inspection', { skip: process.platform === 'win32' ? 'POSIX scope inspection requires Linux or macOS' : false }, t => {
+  const foreignDirectory = process.platform === 'linux' ? '/tmp' : '/System'
+  const foreignInfo = lstatSync(foreignDirectory)
+  const uid = process.getuid?.()
+  assert.equal(typeof uid, 'number', 'this suite requires a POSIX uid')
+  if (!foreignInfo.isDirectory() || foreignInfo.uid === uid) {
+    t.skip('no foreign-owned system directory is available')
     return
   }
   const value = fixture(t)
   try {
-    // The read-only inspection judges accessibility/type, not ownership: a
-    // root-owned official DSH home (a system install layout) is a legal input.
+    // Read-only scope inspection judges accessibility/type, not ownership. The
+    // ordinary Profile path is not the private run or seat directory.
     const inspected = inspectInstalledProfileScope({
-      dshHome: '/tmp',
-      profileDir: value.profile,
+      dshHome: process.platform === 'linux' ? foreignDirectory : value.home,
+      profileDir: process.platform === 'linux' ? value.profile : foreignDirectory,
       packageRoot: value.packageRoot,
       dshVersion: '0.2.1-rc.4',
     })
-    assert.equal(inspected.dshHome, realpathSync('/tmp'))
+    const canonicalProfile = realpathSync(process.platform === 'linux' ? value.profile : foreignDirectory)
+    const expectedScopeId = createHash('sha256')
+      .update(`dsh-pi-tui/local-scope/1\0${String(uid)}\0${canonicalProfile}`)
+      .digest('hex')
+    assert.equal(inspected.profileRealpath, canonicalProfile)
+    assert.equal(inspected.scopeId, expectedScopeId)
+    assert.equal(inspected.dshHome, realpathSync(process.platform === 'linux' ? foreignDirectory : value.home))
     assert.equal(existsSync(join(inspected.dir)), false, 'read-only inspection must create nothing')
+    if (process.platform === 'darwin') {
+      assert.throws(
+        () => inspectInstalledProfileScope({
+          dshHome: foreignDirectory,
+          profileDir: value.profile,
+          packageRoot: value.packageRoot,
+          dshVersion: '0.2.1-rc.4',
+        }),
+        (error: unknown) => error instanceof LocalScopeError && error.code === 'SCOPE_DIRECTORY_UNSAFE',
+        'the Darwin DSH home still owns the private run chain',
+      )
+    }
   } finally {
     cleanup(value.root)
   }

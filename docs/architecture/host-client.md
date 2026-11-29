@@ -252,7 +252,9 @@ the kernel seat where one is required. The ACP ingress contract is owned by
 
 - **Scope.** The official `resolveDshHome()` / `resolveProfileDir()` results
   canonicalized through `realpath` plus the current POSIX UID or Windows token
-  SID decide the scope. The private run directory is
+  SID decide the scope. Ordinary POSIX Profile canonicalization requires an
+  accessible directory, not current-UID ownership; the Darwin DSH home and
+  private run/seat directories retain their ownership requirements. The private run directory is
   `<DSH_HOME>/run/dsh-pi-tui/<scopeId>/`. On Linux, components THIS product
   creates are 0700, while an existing user layout (an existing 0755/0775
   directory, legal directory symlink or another owner) is used as-is and never

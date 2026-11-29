@@ -23,6 +23,7 @@ import {
   LOCAL_PROTOCOL,
   LocalScopeError,
   materializeBuild,
+  parseProcessStat,
   readLinuxStarttime,
   type LocalScope,
 } from '../../src/app/remote-process/local-scope.ts'
@@ -54,10 +55,11 @@ import {
   type DaemonControlDeps,
   type DaemonControlProfile,
 } from '../../src/app/remote-process/local-daemon-control.ts'
-import type {
-  DarwinLocalInstanceRecord,
-  LinuxLocalInstanceRecord,
-  LocalInstanceRecord,
+import {
+  inspectHostProcess,
+  type DarwinLocalInstanceRecord,
+  type LinuxLocalInstanceRecord,
+  type LocalInstanceRecord,
 } from '../../src/app/remote-process/local-discovery.ts'
 import { darwinAcpSocketPaths } from '../../src/app/remote-process/local-acp-listener.ts'
 import { acpPipeAddress } from '../../src/app/remote-process/local-acp-endpoint.ts'
@@ -968,7 +970,7 @@ test('completed start and restart requests report an unconfirmed expected result
       let signals = 0
       const result = await runDaemonControl({ verb }, fx.profile, depsOf(fx, {
         readRecord: () => (verb === 'restart' && (oldAlive || ensured > 0) ? old : undefined),
-        inspectProcess: () => 'alive',
+        inspectProcess: () => verb === 'restart' && !oldAlive && ensured === 0 ? 'dead' : 'alive',
         authenticate: async record => ({ record, cookie: 'c', identity: record }),
         readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
         readStarttime: () => oldAlive ? old.hostStarttime : undefined,
@@ -2331,20 +2333,33 @@ test('stop uses the unit of an activating supervisor that owns the Host', { skip
 
 test('stop signals an authenticated independent Host when its installed build entry is gone', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
-  const record = recordOf(fx.scope)
+  const sourceStat = readFileSync('/proc/self/stat', 'utf8')
+  const parsed = parseProcessStat(sourceStat)
+  assert.notEqual(parsed, undefined)
+  if (parsed === undefined) throw new Error('the current process stat must be readable')
+  const record = recordOf(fx.scope, { hostPid: process.pid, hostStarttime: parsed.starttime })
+  const procRoot = join(fx.profile.dir, 'proc-fixture')
+  const statPath = join(procRoot, String(record.hostPid), 'stat')
+  mkdirSync(join(procRoot, String(record.hostPid)), { recursive: true, mode: 0o700 })
+  writeFileSync(statPath, sourceStat, { mode: 0o600 })
   unlinkSync(join(fx.profile.packageRoot, 'dist', 'local-host.mjs'))
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
-  let alive = true
+  let now = 0
   const signals: Array<[number, NodeJS.Signals]> = []
   const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
-    readRecord: () => alive ? record : undefined,
-    inspectProcess: () => alive ? 'alive' : 'dead',
+    readRecord: () => record,
+    inspectProcess: recordValue => inspectHostProcess(recordValue, procRoot),
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
     readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
-    readStarttime: () => alive ? record.hostStarttime : undefined,
-    kill: (pid, signal) => { signals.push([pid, signal]); alive = false },
-    sleep: async () => {},
-    now: () => 0,
+    readStarttime: () => record.hostStarttime,
+    kill: (pid, signal) => {
+      signals.push([pid, signal])
+      const stateOffset = sourceStat.lastIndexOf(') ') + 2
+      writeFileSync(statPath, `${sourceStat.slice(0, stateOffset)}Z${sourceStat.slice(stateOffset + 1)}`)
+    },
+    stopTimeoutMs: 100,
+    sleep: async () => { now += 50 },
+    now: () => now,
   }))
   assertCode(result, 0)
   assert.deepEqual(signals, [[record.hostPid, 'SIGTERM']])
@@ -2844,10 +2859,12 @@ test('restart starts a fresh authenticated instance after the old Host stopped',
     // Before ensureHost runs the old registry is still the only candidate; after
     // the start it must resolve to the NEW instance.
     readRecord: () => alive ? oldRecord : (ensured > 0 ? newRecord : undefined),
-    inspectProcess: recordValue => recordValue === undefined ? 'dead' : 'alive',
+    inspectProcess: recordValue => recordValue?.instanceId === oldRecord.instanceId
+      ? (alive ? 'alive' : 'dead')
+      : recordValue?.instanceId === newRecord.instanceId ? 'alive' : 'dead',
     authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
     readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
-    readStarttime: () => alive ? oldRecord.hostStarttime : undefined,
+    readStarttime: () => oldRecord.hostStarttime,
     kill: () => { alive = false },
     ensureHost: async () => { ensured += 1; return { record: newRecord, cookie: 'c', identity: newRecord } },
     sleep: async () => {},
