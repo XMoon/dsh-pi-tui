@@ -30,6 +30,7 @@ import type {
   NativeSessionSummary,
   NativeSessionView,
   NativeSubagentSnapshot,
+  NativeWorkspaceSummary,
 } from '../../../../src/app/remote-process/native-client.ts'
 
 const fixtureHelpers = await import(
@@ -260,7 +261,13 @@ async function createSession(
   scene: SplitProcessScene,
   client: NativeClient,
   label: string,
-): Promise<{ readonly sessionId: string; readonly session: NativeSession; readonly workspacePath: string }> {
+): Promise<{
+  readonly sessionId: string
+  readonly session: NativeSession
+  readonly workspacePath: string
+  readonly workspaceId: string
+  readonly workspaceTitle: string
+}> {
   const workspacePath = join(scene.workDir, `native-workspace-${label}`)
   mkdirSync(workspacePath, { recursive: true, mode: 0o700 })
   writeFileSync(join(workspacePath, 'host-marker.txt'), `native-host-${label}\n`, { mode: 0o600, flag: 'wx' })
@@ -268,7 +275,13 @@ async function createSession(
   expect(workspace.workspace.path).toBe(workspacePath)
   const created = committed(await client.createSession({ workspaceId: workspace.workspace.workspaceId, agentPreset: 'standard' }), `${label}: createSession`)
   const opened = ok(await client.openSession(created.sessionId), `${label}: openSession`)
-  return { sessionId: created.sessionId, session: opened, workspacePath }
+  return {
+    sessionId: created.sessionId,
+    session: opened,
+    workspacePath,
+    workspaceId: workspace.workspace.workspaceId,
+    workspaceTitle: workspace.workspace.title,
+  }
 }
 
 async function attach(
@@ -295,10 +308,11 @@ interface NativeMuxSocket {
 }
 
 interface NativeMuxControl {
-  arm(): void
+  arm(endpoint?: string): void
   releaseHeld(): void
   terminate(): NativeMuxSocket | undefined
   opens(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }[]
+  cancels(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }[]
   rows(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly value: Record<string, any> }[]
   heldCount(): number
   dispose(): void
@@ -319,9 +333,11 @@ async function installNativeMuxControl(
   const streams = new WeakMap<NativeMuxSocket, Map<string, string>>()
   const targetSockets = new Set<NativeMuxSocket>()
   const opens: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }> = []
+  const cancels: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }> = []
   const rows: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly value: Record<string, any> }> = []
   const held: Array<() => void> = []
   let armed = false
+  let heldEndpoint = options.holdEndpoint
   const expected = new URL(origin)
   const isTarget = (socket: NativeMuxSocket): boolean => {
     try {
@@ -341,11 +357,16 @@ async function installNativeMuxControl(
     if (!isTarget(this)) return result
     targetSockets.add(this)
     const frame = frameOf(data)
-    if (frame?.type !== 'open' || typeof frame.streamId !== 'string' || typeof frame.endpoint !== 'string') return result
-    const endpoints = streams.get(this) ?? new Map<string, string>()
-    endpoints.set(frame.streamId, frame.endpoint)
-    streams.set(this, endpoints)
-    opens.push({ socket: this, streamId: frame.streamId, endpoint: frame.endpoint })
+    if (frame?.type === 'open' && typeof frame.streamId === 'string' && typeof frame.endpoint === 'string') {
+      const endpoints = streams.get(this) ?? new Map<string, string>()
+      endpoints.set(frame.streamId, frame.endpoint)
+      streams.set(this, endpoints)
+      opens.push({ socket: this, streamId: frame.streamId, endpoint: frame.endpoint })
+    }
+    if (frame?.type === 'cancel' && typeof frame.streamId === 'string') {
+      const endpoint = streams.get(this)?.get(frame.streamId)
+      if (endpoint !== undefined) cancels.push({ socket: this, streamId: frame.streamId, endpoint })
+    }
     return result
   }
   prototype.addEventListener = function (
@@ -362,7 +383,7 @@ async function installNativeMuxControl(
           if (endpoint !== undefined && options.observeEndpoints?.includes(endpoint) && typeof frame.value === 'object' && frame.value !== null) {
             rows.push({ socket: this, streamId: frame.streamId, value: frame.value as Record<string, any> })
           }
-          if (armed && endpoint === options.holdEndpoint) {
+          if (armed && endpoint === heldEndpoint) {
             held.push(() => { wrapper(event) })
             return
           }
@@ -393,7 +414,10 @@ async function installNativeMuxControl(
     return originalRemove.call(this, type, listener, listenerOptions)
   }
   return {
-    arm: () => { armed = true },
+    arm: endpoint => {
+      if (endpoint !== undefined) heldEndpoint = endpoint
+      armed = true
+    },
     releaseHeld: () => {
       armed = false
       for (const deliver of held.splice(0)) {
@@ -406,6 +430,7 @@ async function installNativeMuxControl(
       return socket
     },
     opens: () => opens,
+    cancels: () => cancels,
     rows: () => rows,
     heldCount: () => held.length,
     dispose: () => {
@@ -562,6 +587,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(hostStatus.localHost.hostPid).toBe(identity.hostPid)
 
         // 2. Workspace/Session/two handles/cold history/typed text+tool stream/config/commands.
+        const initialWorkspaces = ok(await first.listWorkspaces(), 'Workspace discovery before explicit create')
         const created = await createSession(scene, first, 'basic')
         const sibling = ok(await first.openSession(created.sessionId), 'second same-id handle')
         expect(sibling).not.toBe(created.session)
@@ -604,6 +630,36 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(watched.failure()).toBeUndefined()
 
         const configured = await createSession(scene, first, 'config')
+        const rosterBeforeDiscovery = ok(await first.listSessions(), 'Session roster before Workspace discovery')
+        const discoveredWorkspaces = ok(await first.listWorkspaces(), 'Workspace discovery after two registrations')
+        const rosterAfterDiscovery = ok(await first.listSessions(), 'Session roster after Workspace discovery')
+        expect(rosterAfterDiscovery.map(row => row.sessionId)).toEqual(rosterBeforeDiscovery.map(row => row.sessionId))
+        const basicWorkspace = defined(discoveredWorkspaces.find(row => row.workspaceId === created.workspaceId), 'basic Workspace receipt in baseline')
+        const configWorkspace = defined(discoveredWorkspaces.find(row => row.workspaceId === configured.workspaceId), 'config Workspace receipt in baseline')
+        expect(basicWorkspace).toEqual({
+          workspaceId: created.workspaceId,
+          path: created.workspacePath,
+          title: created.workspaceTitle,
+          sessionIds: [created.sessionId],
+        })
+        expect(configWorkspace).toEqual({
+          workspaceId: configured.workspaceId,
+          path: configured.workspacePath,
+          title: configured.workspaceTitle,
+          sessionIds: [configured.sessionId],
+        })
+        expect(basicWorkspace.sessionIds).not.toContain(configured.sessionId)
+        expect(configWorkspace.sessionIds).not.toContain(created.sessionId)
+        const selectedWorkspace = defined(discoveredWorkspaces[1], 'second listed Workspace selected by official id')
+        expect([created.workspaceId, configured.workspaceId]).toContain(selectedWorkspace.workspaceId)
+        const selectedCreated = committed(await first.createSession({ workspaceId: selectedWorkspace.workspaceId, agentPreset: 'standard' }), 'createSession in discovered Workspace')
+        const afterSelectedCreate = ok(await first.listWorkspaces(), 'Workspace discovery after selected create')
+        const selectedAfterCreate = defined(afterSelectedCreate.find(row => row.workspaceId === selectedWorkspace.workspaceId), 'selected Workspace after create')
+        const otherWorkspaceId = selectedWorkspace.workspaceId === created.workspaceId ? configured.workspaceId : created.workspaceId
+        const otherAfterCreate = defined(afterSelectedCreate.find(row => row.workspaceId === otherWorkspaceId), 'other Workspace after selected create')
+        expect(selectedAfterCreate.sessionIds).toContain(selectedCreated.sessionId)
+        expect(otherAfterCreate.sessionIds).not.toContain(selectedCreated.sessionId)
+        expect(otherAfterCreate.sessionIds).toEqual(discoveredWorkspaces.find(row => row.workspaceId === otherWorkspaceId)?.sessionIds)
         const catalog = ok(await first.catalog(), 'catalog')
         expect(catalog.models.groups.some(group => group.id === 'c1-qualification')).toBe(true)
         expect(catalog.presets.presets.some(preset => preset.id === 'standard')).toBe(true)
@@ -735,6 +791,14 @@ test('qualifies the installed Native Client business and interaction paths', { t
           toolResultSeq: seqOf(toolResult),
           catalog: { models: catalog.models.routableProviders, presets: catalog.presets.presets.map(preset => preset.id) },
         })
+        pass('workspace-discovery-and-selected-create', {
+          initialWorkspaceCount: initialWorkspaces.length,
+          discoveredWorkspaceIds: discoveredWorkspaces.map(row => row.workspaceId),
+          selectedWorkspaceId: selectedWorkspace.workspaceId,
+          selectedSessionId: selectedCreated.sessionId,
+          selectedMembership: selectedAfterCreate.sessionIds,
+          otherMembership: otherAfterCreate.sessionIds,
+        })
       } finally {
         await first?.close()
         await second?.close()
@@ -750,10 +814,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
       let client: NativeClient | undefined
       let mux: NativeMuxControl | undefined
       try {
-        mux = await installNativeMuxControl(nativeEntry, origin, { holdEndpoint: 'session/follow' })
+        mux = await installNativeMuxControl(nativeEntry, origin, {
+          holdEndpoint: 'session/follow',
+          observeEndpoints: ['workspace/follow'],
+        })
         client = await attach(scene, host)
         ok(await client.listSessions(), 'initial raw Session roster')
-        const { sessionId, session } = await createSession(scene, client, 'observation')
+        const { sessionId, session, workspaceId: observationWorkspaceId } = await createSession(scene, client, 'observation')
         accepted(await session.prompt({ content: [{ type: 'text', text: 'native observed held turn' }] }), 'observed held prompt')
         await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
@@ -1002,7 +1069,81 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const afterBirth = defined(hostAfterDrop.localHost.hostStarttime, 'replacement-checked Host starttime')
           expect(afterBirth).toBe(initialBirth)
         }
-        off()
+        const workspaceClient = defined(client, 'Native Client for Workspace discovery')
+        const workspaceMux = defined(mux, 'Native mux control for Workspace discovery')
+        const beforeWorkspaceDrop = ok(await workspaceClient.listWorkspaces(), 'Workspace baseline before held interruption')
+        const observedWorkspace = defined(beforeWorkspaceDrop.find(row => row.workspaceId === observationWorkspaceId), 'observed Workspace in official baseline')
+        expect(observedWorkspace.sessionIds).toContain(sessionId)
+        const beforeWorkspaceGeneration = ok(workspaceClient.status(), 'status before held Workspace baseline')
+        workspaceMux.arm('workspace/follow')
+        let heldWorkspaceSettled: NativeResult<readonly NativeWorkspaceSummary[]> | undefined
+        const pendingWorkspaces = workspaceClient.listWorkspaces().then(result => {
+          heldWorkspaceSettled = result
+          return result
+        })
+        try {
+          await waitFor('held Workspace baseline reached the control barrier', () => workspaceMux.heldCount(),
+            count => count > 0, 20_000)
+          expect(heldWorkspaceSettled, 'held read must not publish an early success').toBeUndefined()
+          const oldWorkspaceSocket = defined(workspaceMux.terminate(), 'exact Native mux socket for Workspace generation drop')
+          await waitFor('replacement public generation after held Workspace baseline', () => workspaceClient.status(),
+            result => result?.kind === 'ok' && result.value.transport === 'connected'
+              && result.value.generationId !== beforeWorkspaceGeneration.generationId)
+          workspaceMux.releaseHeld()
+          const lateWorkspaces = await pendingWorkspaces
+          expect(lateWorkspaces.kind, `late Workspace baseline must not be old success: ${resultSummary(lateWorkspaces)}`).not.toBe('ok')
+          expect(['stale', 'unavailable']).toContain(lateWorkspaces.kind)
+          const freshWorkspaces = ok(await workspaceClient.listWorkspaces(), 'Workspace baseline on replacement generation')
+          const replacementGenerationId = ok(workspaceClient.status(), 'status on replacement generation').generationId
+          const freshObserved = defined(freshWorkspaces.find(row => row.workspaceId === observationWorkspaceId), 'observed Workspace after generation drop')
+          expect(freshObserved.sessionIds).toContain(sessionId)
+          expect(freshObserved.path).toBe(observedWorkspace.path)
+          expect(oldWorkspaceSocket.readyState).not.toBe(1)
+          const workspaceOpen = defined(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').at(-1), 'official workspace/follow stream open')
+          expect(workspaceMux.cancels().some(cancel => cancel.streamId === workspaceOpen.streamId)
+            || workspaceMux.rows().some(row => row.streamId === workspaceOpen.streamId)).toBe(true)
+
+          workspaceMux.arm('workspace/follow')
+          let closedRead: NativeResult<readonly NativeWorkspaceSummary[]> | undefined
+          let closeWorkspaceSettled: NativeResult<readonly NativeWorkspaceSummary[]> | undefined
+          const pendingCloseRead = workspaceClient.listWorkspaces().then(result => {
+            closeWorkspaceSettled = result
+            return result
+          })
+          try {
+            await waitFor('held Workspace baseline before Native close', () => workspaceMux.heldCount(),
+              count => count > 0, 20_000)
+            expect(closeWorkspaceSettled).toBeUndefined()
+            const closing = workspaceClient.close()
+            closedRead = await pendingCloseRead
+            await closing
+            client = undefined
+            expect(closedRead?.kind, `pending Workspace read must settle closed: ${resultSummary(closedRead!)}`).toBe('closed')
+          } finally {
+            workspaceMux.releaseHeld()
+            await pendingCloseRead.catch(() => undefined)
+          }
+          const hostAfterWorkspaceClose = await scene.hostStatus(host)
+          expect(hostAfterWorkspaceClose.localHost.instanceId).toBe(host.ready.localHost.instanceId)
+          expect(hostAfterWorkspaceClose.localHost.hostPid).toBe(host.ready.localHost.hostPid)
+          off()
+          pass('workspace-discovery-loss-and-close', {
+            observedWorkspaceId: observationWorkspaceId,
+            observedMemberCount: freshObserved.sessionIds.length,
+            lateReadKind: lateWorkspaces.kind,
+            replacementGenerationId,
+            workspaceOpenStreamId: workspaceOpen.streamId,
+            workspaceCancelled: workspaceMux.cancels().some(cancel => cancel.streamId === workspaceOpen.streamId),
+            closeReadKind: closedRead?.kind,
+            hostAfterClose: {
+              instanceId: hostAfterWorkspaceClose.localHost.instanceId,
+              hostPid: hostAfterWorkspaceClose.localHost.hostPid,
+            },
+          })
+        } finally {
+          workspaceMux.releaseHeld()
+          await pendingWorkspaces.catch(() => undefined)
+        }
         pass('state-only-and-list-currentness', {
           sessionId,
           initialRevision,
