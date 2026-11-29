@@ -12,17 +12,14 @@
  * @module split-process/detached-turn-interactions
  */
 
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { parse as parseYaml } from 'yaml'
 
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
 import { readC1WorkEvents, waitForC1WorkEvent } from '../../lib/split-smoke-fixtures.mjs'
 import {
   alive,
-  assertIdentityFields,
-  hostStatus,
   waitForSurfaceStatus,
   waitGone,
 } from '../../lib/split-smoke-processes.mjs'
@@ -197,18 +194,11 @@ export async function runDetachedTurnInteractions(context) {
       await sleep(500)
       const eventsWhileDetached = readC1WorkEvents(workRoot).filter(event => event.kind === 'job-event' && event.jobId === registered.jobId)
       assert(eventsWhileDetached.every(event => event.event !== 'settled'), 'T47 the Job settled while no Client existed and the barrier was held')
-      const jobLiveness = (await hostStatus(host)).liveness
-      assert(jobLiveness?.verdict === 'BLOCKED', `T47 the Host status did not report BLOCKED while an owned Job ran: ${JSON.stringify(jobLiveness)}`)
-      assert(jobLiveness.reasons?.includes('job-running'), 'T47 the owned Job did not contribute job-running')
-      assert(jobLiveness.sourceStates?.jobs === 'ACTIVE', 'T47 the jobs source is not ACTIVE')
       writeFileSync(jobRelease, 'release\n', { mode: 0o600 })
       const settled = await waitForC1WorkEvent(workRoot, event => event.kind === 'job-event' && event.jobId === registered.jobId && event.event === 'settled', 'T47 job settled without a Client', 120_000)
       assert(settled.status === 'completed', `T47 the Job settled as ${JSON.stringify(settled.status)}`)
       assert(typeof settled.output === 'string' && settled.output.includes('c1-job-done'),
         `T47 the Job output ring did not carry the real process output: ${JSON.stringify(settled.output)}`)
-      const settledLiveness = (await hostStatus(host)).liveness
-      assert(!settledLiveness.reasons?.includes('job-running') && !settledLiveness.reasons?.includes('job-stopping'),
-        `T47 a settled Job left a ghost Job reason: ${JSON.stringify(settledLiveness)}`)
       const { client: c2 } = await startC1Client('T47 C2', { SPLIT_PROCESS_CLIENT_SESSION: sessionId })
       await c2.waitForScreen('job accepted', 'T47 C2 job result')
       await exitC1Client(c2, 'T47 C2')
@@ -216,110 +206,14 @@ export async function runDetachedTurnInteractions(context) {
       trace('t47', { hostPid: ready.pid, sessionId, jobId: registered.jobId, jobStatus: settled.status, hostAlive: true, processOutput: true })
     })
 
-    // Host liveness: one real DSH JobRegistry unowned Job. No Client and no
-    // Agent is involved; the observer must see the registry's unowned list
-    // and event lifecycle directly.
-    await step('unowned-job-arm', async () => {
-      const { host, ready, workRoot } = await startC1Host('unowned-job', 'unowned-job-arm', {
-        C1_UNOWNED_JOB_ARM: join(workDir, 'unowned-job-arm.arm'),
-      })
-      writeFileSync(join(workDir, 'unowned-job-arm.arm'), 'arm\n', { mode: 0o600 })
-      const created = await waitForC1WorkEvent(workRoot, event => event.kind === 'unowned-job-created', 'unowned job created', 120_000)
-      const runningLiveness = (await hostStatus(host)).liveness
-      assert(runningLiveness?.verdict === 'BLOCKED', `the unowned Job did not block: ${JSON.stringify(runningLiveness)}`)
-      assert(runningLiveness.reasons?.includes('job-running'), 'the unowned Job did not contribute job-running')
-      assert(runningLiveness.sourceStates?.jobs === 'ACTIVE', 'the unowned Job did not make the jobs source ACTIVE')
-      writeFileSync(join(workRoot, 'unowned-job.release'), 'release\n', { mode: 0o600 })
-      await waitForC1WorkEvent(workRoot, event => event.kind === 'unowned-job-released' && event.jobId === created.jobId, 'unowned job released', 120_000)
-      await waitForC1WorkEvent(workRoot, event => event.kind === 'job-event' && event.event === 'settled' && event.jobId === created.jobId, 'unowned job settled', 120_000)
-      const settledLiveness = (await hostStatus(host)).liveness
-      assert(!settledLiveness.reasons?.includes('job-running') && !settledLiveness.reasons?.includes('job-stopping'),
-        `a settled unowned Job left a ghost reason: ${JSON.stringify(settledLiveness)}`)
-      assert(settledLiveness.sourceStates?.jobs === 'IDLE', `the unowned Job source did not return to IDLE: ${JSON.stringify(settledLiveness.sourceStates)}`)
-      await stopC1Host(host)
-      trace('unowned-job-arm', { hostPid: ready.pid, jobId: created.jobId, runningVerdict: runningLiveness.verdict, settledJobsState: settledLiveness.sourceStates.jobs })
-    })
-
-    // Host liveness: ONE real armed Goal is the only thing that keeps this
-    // Host from claiming quiescence. The automatic `goal-round-driver` row is
-    // disabled on this Host on purpose: it reserves a round the moment the
-    // Goal is armed, and with the fixture's instant scripted answer that
-    // round ends and the driver then blocks the Goal at `round-limit`. The
-    // armed state would then be a transient window whose Host status depends
-    // on when the read lands, so the driver's own reservation is qualified
-    // separately by the goal-round case below.
-    await step('goal-armed', async () => {
-      const armedPatch = join(workDir, 'goal-armed.patch.yml')
-      const operations = parseYaml(readFileSync(c1Work.patchPath, 'utf8'))
-      operations.push({ id: 'goal-round-driver', disabled: true })
-      writeFileSync(armedPatch, JSON.stringify(operations, null, 2), { mode: 0o600 })
-      const { host, ready, workRoot } = await startC1Host('goal-armed', 'goal-armed', {
-        SPLIT_PROCESS_EXTRA_PATCH: armedPatch,
-      })
-      // The readiness record's Loader rows are the authority that the
-      // automatic driver really is OFF here: a disabled row stays listed with
-      // the `absent` state (a failed or transitional row would report a
-      // `state-N` fiber value), exactly one row may carry the id, and its
-      // name must be the official driver package.
-      const driverRows = ready.entries.filter(entry => entry.id === 'goal-round-driver')
-      assert(driverRows.length === 1
-          && driverRows[0].state === 'absent'
-          && driverRows[0].name === '@deepseek-ai/dsh-goal-round-driver',
-        `the armed-Goal Host did not carry exactly one never-mounted goal-round-driver row: ${JSON.stringify(driverRows)}`)
-      // Only the driver is isolated: the Goal service row stays ACTIVE, so
-      // this Host still reads a real official Goal source.
-      assert(ready.entries.some(entry => entry.id === 'goal'
-          && entry.name === '@deepseek-ai/dsh-goal'
-          && entry.state === 'active'),
-        'the armed-Goal Host lost the real Goal service row instead of only its round driver')
-      const { client } = await startC1Client('goal-armed C1')
-      const sessionId = await openC1Session(client, 'goal-armed prompt', 'goal-armed')
-      const created = await waitForC1WorkEvent(workRoot, event => event.kind === 'goal-created', 'goal-armed goal created', 120_000)
-      assert(created.goalPhase === 'active' && created.activation === 'armed', `goal-armed goal was not armed: ${JSON.stringify(created)}`)
-      const goalLiveness = (await hostStatus(host)).liveness
-      assert(goalLiveness?.verdict === 'BLOCKED', `the armed Goal did not block: ${JSON.stringify(goalLiveness)}`)
-      assert(goalLiveness.reasons?.includes('goal-armed'), 'the armed Goal did not contribute goal-armed')
-      assert(goalLiveness.sourceStates?.goal === 'ACTIVE', 'the goal source is not ACTIVE')
-      // The Goal is the sole blocking source: the Agent itself is idle with
-      // an empty inbox, so neither of its live-work reasons may appear.
-      assert(goalLiveness.sourceStates?.agent !== 'ACTIVE', `the Agent was ACTIVE beside the armed Goal: ${JSON.stringify(goalLiveness.sourceStates)}`)
-      assert(!goalLiveness.reasons?.includes('agent-running') && !goalLiveness.reasons?.includes('agent-inbox'),
-        `the Agent contributed a blocking reason beside the armed Goal: ${JSON.stringify(goalLiveness.reasons)}`)
-      // The C1 Host mounts one active test-only file-URL Loader row through
-      // `c1Work.patchPath`. Reading the REAL `context.loader` must surface it
-      // as an unqualified Host source; the reflect-store probe this replaced
-      // silently missed every active Loader row on the real Host path.
-      assert(goalLiveness.sourceStates?.other === 'UNKNOWN', 'the active test-only Loader row was not observed through the real Loader')
-      assert(goalLiveness.reasons?.includes('unqualified-host-source'), 'the unqualified Host source reason is missing')
-      // The create is the only Goal transition this Host could have made: no
-      // automatic round, so no pause/block/disarm inside the observation.
-      const armedMutations = readC1WorkEvents(workRoot).filter(event => event.kind === 'goal-changed')
-      assert(armedMutations.length === 1 && armedMutations[0].goalId === created.goalId && armedMutations[0].operation === 'create',
-        `the isolated armed Goal moved out of the created state: ${JSON.stringify(armedMutations)}`)
-      await exitC1Client(client, 'goal-armed C1')
-      await stopC1Host(host)
-      trace('goal-armed', {
-        hostPid: ready.pid,
-        sessionId,
-        goalId: created.goalId,
-        verdict: goalLiveness.verdict,
-        goalState: goalLiveness.sourceStates.goal,
-        agentState: goalLiveness.sourceStates.agent,
-      })
-    })
-
     // The REAL `goal-round-driver` owns the automatic reservation: the
     // fixture only creates the governing Goal through the official service
     // and never queues the round itself. This case proves the reservation is
     // a real Agent inbox round and that the one-round budget then ends the
-    // armed state. It reads no Host liveness, because with this driver
-    // mounted the armed Goal is transient by design; the stable armed-Goal
-    // liveness proof is the goal-armed case above.
+    // armed state.
     await step('goal-round', async () => {
       const { host, ready, workRoot } = await startC1Host('goal-round', 'goal-round')
-      // Positive control for the armed case's row vocabulary: the same id,
-      // name and `active` state are what the real driver mounts when the
-      // overlay does not disable it.
+      // The readiness record proves the real automatic driver is mounted.
       const driverRows = ready.entries.filter(entry => entry.id === 'goal-round-driver')
       assert(driverRows.length === 1
           && driverRows[0].state === 'active'
@@ -357,61 +251,6 @@ export async function runDetachedTurnInteractions(context) {
         agentStatus: round.agentStatus,
         blockCode: blocked.blockCode,
       })
-    })
-
-    // Host liveness: Agent.runMaintenance() is really executing while the
-    // public Agent status stays idle. The observer must not claim quiescence;
-    // rc.4 has no synchronous maintenance getter, so UNKNOWN is correct.
-    await step('maintenance-sweep', async () => {
-      const { host, ready, workRoot } = await startC1Host('maintenance', 'maintenance-sweep')
-      const { client } = await startC1Client('maintenance C1')
-      const sessionId = await openC1Session(client, 'maintenance prompt', 'maintenance')
-      const maintenance = await step('maintenance-wait-running', async () => {
-        const running = await waitForC1WorkEvent(workRoot, event => event.kind === 'maintenance' && event.phase === 'running', 'maintenance running', 120_000)
-        assert(running.agentStatus === 'idle', `maintenance ran while the Agent was ${JSON.stringify(running.agentStatus)}`)
-        return running
-      })
-      const maintenanceLiveness = await step('maintenance-read-liveness', async () => {
-        const liveness = (await hostStatus(host)).liveness
-        assert(liveness?.verdict === 'UNKNOWN', `maintenance did not leave the Host UNKNOWN: ${JSON.stringify(liveness)}`)
-        assert(liveness.verdict !== 'OBSERVED_QUIESCENT', 'maintenance was reported as quiescent')
-        assert(liveness.reasons?.includes('agent-maintenance-unproven'), 'the maintenance gap is not reported')
-        return liveness
-      })
-      await step('maintenance-release-and-settle', async () => {
-        writeFileSync(join(workRoot, 'maintenance.release'), 'release\n', { mode: 0o600 })
-        await waitForC1WorkEvent(workRoot, event => event.kind === 'maintenance' && event.phase === 'settled', 'maintenance settled', 120_000)
-        await exitC1Client(client, 'maintenance C1')
-        await stopC1Host(host)
-      })
-      trace('maintenance-sweep', { hostPid: ready.pid, sessionId, agentStatus: maintenance.agentStatus, verdict: maintenanceLiveness.verdict })
-    })
-
-    // Host liveness: the Host-only profile mounts the ONE official Schedule row
-    // (S5-PR4), so this scenario uses the DEFAULT composition — a test-only
-    // second insert would be the duplicate owner the plan forbids. An active
-    // task must block with zero Clients; deleting it must clear the
-    // schedule-active contribution.
-    await step('host-schedule', async () => {
-      const { host, ready, workRoot } = await startC1Host('schedule', 'host-schedule')
-      const scheduleRows = (ready.entries ?? []).filter(entry => entry.id === 'pi-tui-schedule')
-      assert(scheduleRows.length === 1, `expected exactly one Schedule row, found ${scheduleRows.length}`)
-      assert(scheduleRows[0].state === 'active', `the default Schedule row is not active: ${JSON.stringify(scheduleRows[0])}`)
-      const { client } = await startC1Client('schedule C1')
-      const sessionId = await openC1Session(client, 'schedule prompt', 'schedule')
-      const created = await waitForC1WorkEvent(workRoot, event => event.kind === 'schedule-created' && event.status === 'active', 'schedule created', 120_000)
-      await exitC1Client(client, 'schedule C1')
-      const activeLiveness = (await hostStatus(host)).liveness
-      assert(activeLiveness?.verdict === 'BLOCKED', `the active Schedule task did not block: ${JSON.stringify(activeLiveness)}`)
-      assert(activeLiveness.reasons?.includes('schedule-active'), 'the active Schedule task did not contribute schedule-active')
-      assert(activeLiveness.sourceStates?.schedule === 'ACTIVE', 'the schedule source is not ACTIVE')
-      writeFileSync(join(workRoot, 'schedule.delete'), 'delete\n', { mode: 0o600 })
-      await waitForC1WorkEvent(workRoot, event => event.kind === 'schedule-deleted' && event.deleted === true, 'schedule deleted', 120_000)
-      const deletedLiveness = (await hostStatus(host)).liveness
-      assert(!deletedLiveness.reasons?.includes('schedule-active'), `a deleted Schedule task left an active reason: ${JSON.stringify(deletedLiveness)}`)
-      assert(deletedLiveness.sourceStates?.schedule === 'IDLE', `the schedule source did not return to IDLE: ${JSON.stringify(deletedLiveness.sourceStates)}`)
-      await stopC1Host(host)
-      trace('host-schedule', { hostPid: ready.pid, sessionId, scheduleId: created.scheduleId, activeVerdict: activeLiveness.verdict, deletedScheduleState: deletedLiveness.sourceStates.schedule })
     })
 
     // T48: a real continuable Child survives the Client exit; the Child
@@ -453,22 +292,6 @@ export async function runDetachedTurnInteractions(context) {
       trace('t48', { hostPid: ready.pid, parentSessionId: sessionId, childId: started.childId, runId: started.runId, childDurable: true })
     })
 
-    // rc.4 exposes no pending inventory: after a Client detaches, the Host
-    // status must keep the pending source fail-closed as UNKNOWN with the
-    // stable gap reason. This asserts only the absence of an inventory; it
-    // never names a request id or claims an expiry outcome.
-    const assertPendingUnobservable = async (host, before, label) => {
-      const status = await hostStatus(host)
-      assertIdentityFields(status.localHost, before, `${label} Host status identity`)
-      const liveness = status.liveness
-      assert(liveness?.sourceStates?.pending === 'UNKNOWN',
-        `${label} the pending source is not UNKNOWN: ${JSON.stringify(liveness?.sourceStates)}`)
-      assert(liveness.reasons?.includes('pending-interaction-unobservable'),
-        `${label} the pending-interaction gap is not reported: ${JSON.stringify(liveness?.reasons)}`)
-      assert(liveness.verdict !== 'OBSERVED_QUIESCENT',
-        `${label} the Host claimed quiescence around an unobservable pending interaction`)
-      return liveness
-    }
     const startPeer = async (label, extraEnv = {}) => {
       const peer = new EntryProcess('peer', entries.client, {
         ...base,
@@ -542,7 +365,6 @@ export async function runDetachedTurnInteractions(context) {
         const detached = await waitLiveClient(false, liveSequence, 'T49 detached Gateway eligibility')
         liveSequence = detached.sequence
       }
-      await assertPendingUnobservable(host, hostBefore, `${label} detached pending`)
       // A clean Client teardown must not settle the Host question as
       // cancelled: no question-failed proof may appear before C2 answers.
       await sleep(300)
@@ -775,7 +597,6 @@ export async function runDetachedTurnInteractions(context) {
       await c1.dispose()
       assert(alive(ready.pid), `${label} the Host died on the Client SIGKILL`)
       await assertHostIdentityKept(host, hostBefore, `${label} Host after Client detach`)
-      await assertPendingUnobservable(host, hostBefore, `${label} detached pending`)
       await sleep(300)
       assert(readC1WorkEvents(workRoot).every(event => !(event.kind === 'approval-settled')), `${label} the Client teardown settled the Host approval`)
       const { client: c2 } = await startC1Client(`${label.toUpperCase()} C2`, { SPLIT_PROCESS_CLIENT_SESSION: sessionId })

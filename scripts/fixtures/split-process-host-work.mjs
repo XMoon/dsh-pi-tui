@@ -14,8 +14,8 @@
  *
  * Scenario protocol (frozen):
  *   C1_SCENARIO = long-turn | foreground-tool | job | child | question |
- *                 approval-allow | approval-reject | goal-armed | goal-round |
- *                 maintenance | schedule | unowned-job | web-workspace-changes | f1-shell
+ *                 approval-allow | approval-reject | goal-round | unowned-job |
+ *                 web-workspace-changes | f1-shell
  *   C1_WORK_ROOT = private 0700 directory under the isolated work dir
  *   C1_HOLD_<NAME> = absolute barrier file path the smoke releases
  *   C1_HAS_LIVE_CLIENT_PROBE = set to sample Gateway.hasLiveClient() transitions
@@ -78,12 +78,9 @@ const SCENARIOS = new Set([
   // chunk precedes the durable append, and one prompt selects a deliberately
   // INCONSISTENT (provider-rewritten) block the View must fail closed on.
   'acp-transient',
-  // Host-liveness qualification scenarios. They only reach official Host
-  // services (`goals`, `schedule`, `Agent.runMaintenance`) and record facts.
-  'goal-armed',
+  // One real automatic Goal round through the official Goal/driver owners.
   'goal-round',
-  'maintenance',
-  'schedule',
+  // Retained inert alias for existing default-model consumers; it starts no Job.
   'unowned-job',
   // S5-PR5 W5-CHANGES: one real `write` tool call through the official
   // standard preset, so the official `workspace-changes` recorder observes a
@@ -2333,7 +2330,7 @@ class C1Model extends LlmAdapter {
       return
     }
 
-    if (this.scenario === 'goal-armed' || this.scenario === 'goal-round' || this.scenario === 'maintenance' || this.scenario === 'schedule' || this.scenario === 'unowned-job' || this.scenario === 'history-search') {
+    if (this.scenario === 'goal-round' || this.scenario === 'unowned-job' || this.scenario === 'history-search') {
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: `${this.scenario} answer ${token}` }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: `${this.scenario} answer ${token}` } }
@@ -4258,10 +4255,9 @@ export async function apply(ctx) {
     ctx.effect(() => () => clearInterval(timer))
   }
 
-  // M4-C2-A liveness scenarios: produce one official source fact only after
-  // the first real turn, so the Agent is idle at the moment the fact exists.
-  // Every step uses the official Host owner; the fixture only records.
-  if (scenario === 'goal-armed' || scenario === 'goal-round' || scenario === 'maintenance' || scenario === 'schedule') {
+  // Produce one official Goal fact after the first real turn, so the Agent is
+  // idle when the Goal is created. The official driver owns the round.
+  if (scenario === 'goal-round') {
     let sawRunning = false
     let armed = false
     const afterFirstTurn = (callback) => {
@@ -4276,119 +4272,57 @@ export async function apply(ctx) {
         setTimeout(() => { callback(agent) }, 0)
       })
     }
-    if (scenario === 'goal-armed' || scenario === 'goal-round') {
-      // Every durable Goal transition is recorded as the official Host event,
-      // never as a value this fixture invents. The armed case needs the proof
-      // that nothing moved the Goal; the round case needs the automatic
-      // `round-limit` block that ends the armed state.
-      ctx.on('goal/changed', ({ agent, change }) => {
-        record('goal-changed', {
+    // Every durable Goal transition is recorded as the official Host event,
+    // never as a value this fixture invents.
+    ctx.on('goal/changed', ({ agent, change }) => {
+      record('goal-changed', {
+        agentId: String(agent.id),
+        goalId: String(change?.ref?.id ?? ''),
+        revision: change?.goal?.revision ?? change?.ref?.revision,
+        operation: change?.operation,
+        goalPhase: change?.goal?.phase,
+        activation: change?.goal?.activation,
+        roundsStarted: change?.goal?.roundsStarted,
+        blockCode: change?.goal?.blockedReason?.code,
+      })
+    })
+    // The REAL goal-round-driver owns the automatic reservation; this fixture
+    // only creates the governing Goal record through the service.
+    ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+      const source = message?.source
+      if (source?.kind !== 'goal') return
+      record('goal-round-observed', {
+        agentId: String(agent.id),
+        agentStatus: agent.status,
+        goalId: String(source.goalId),
+        revision: source.revision,
+        round: source.round,
+        inboxNextTurn: agent.inbox.nextTurn.length,
+        inboxNextStep: agent.inbox.nextStep.length,
+      })
+    })
+    afterFirstTurn(agent => {
+      const goals = ctx.get('goals')
+      if (goals === undefined) {
+        record('goal', { phase: 'unavailable' })
+        return
+      }
+      try {
+        const view = goals.create(agent, { objective: 'M4-C2-A qualification goal', maxGoalRounds: 1 })
+        record('goal-created', {
           agentId: String(agent.id),
-          goalId: String(change?.ref?.id ?? ''),
-          revision: change?.goal?.revision ?? change?.ref?.revision,
-          operation: change?.operation,
-          goalPhase: change?.goal?.phase,
-          activation: change?.goal?.activation,
-          roundsStarted: change?.goal?.roundsStarted,
-          blockCode: change?.goal?.blockedReason?.code,
+          goalId: String(view.id),
+          revision: view.revision,
+          goalPhase: view.phase,
+          activation: view.activation,
         })
-      })
-      // The REAL goal-round-driver owns the automatic reservation; this
-      // fixture only creates the governing Goal record through the service.
-      ctx.on('agent/inbox/inserted', ({ agent, message }) => {
-        const source = message?.source
-        if (source?.kind !== 'goal') return
-        record('goal-round-observed', {
+      } catch (error) {
+        record('goal-create-failed', {
           agentId: String(agent.id),
-          agentStatus: agent.status,
-          goalId: String(source.goalId),
-          revision: source.revision,
-          round: source.round,
-          inboxNextTurn: agent.inbox.nextTurn.length,
-          inboxNextStep: agent.inbox.nextStep.length,
+          error: error instanceof Error ? error.message : String(error),
         })
-      })
-      afterFirstTurn(agent => {
-        const goals = ctx.get('goals')
-        if (goals === undefined) {
-          record('goal', { phase: 'unavailable' })
-          return
-        }
-        try {
-          const view = goals.create(agent, { objective: 'M4-C2-A qualification goal', maxGoalRounds: 1 })
-          record('goal-created', {
-            agentId: String(agent.id),
-            goalId: String(view.id),
-            revision: view.revision,
-            goalPhase: view.phase,
-            activation: view.activation,
-          })
-        } catch (error) {
-          record('goal-create-failed', {
-            agentId: String(agent.id),
-            error: error instanceof Error ? error.message : String(error),
-          })
-        }
-      })
-    }
-    if (scenario === 'maintenance') {
-      afterFirstTurn(agent => {
-        const release = join(root, 'maintenance.release')
-        record('maintenance', { phase: 'before', agentId: String(agent.id), agentStatus: agent.status })
-        agent.runMaintenance(async (signal) => {
-          record('maintenance', { phase: 'running', agentId: String(agent.id), agentStatus: agent.status })
-          while (!existsSync(release)) {
-            if (signal?.aborted === true) throw signal.reason ?? new Error('m4-c1-host-work: maintenance aborted')
-            await new Promise(resolveWait => setTimeout(resolveWait, 20))
-          }
-          record('maintenance', { phase: 'released', agentId: String(agent.id) })
-          return 'released'
-        }).then(
-          () => { record('maintenance', { phase: 'settled', agentId: String(agent.id), agentStatus: agent.status }) },
-          error => { record('maintenance', { phase: 'failed', agentId: String(agent.id), error: error instanceof Error ? error.message : String(error) }) },
-        )
-      })
-    }
-    if (scenario === 'schedule') {
-      afterFirstTurn(agent => {
-        const schedule = ctx.get('schedule')
-        if (schedule === undefined) {
-          record('schedule', { phase: 'unavailable' })
-          return
-        }
-        // rc.1 Schedule API: `create(request, actorSessionId)` with a typed
-        // `timing` selector, and `edit({ id, action: 'delete' }, actorSessionId)`
-        // for removal. The old `create(sessionId, {...after_seconds})` /
-        // `delete({sessionId,id})` shape no longer exists.
-        schedule.create({
-          prompt: 'M4-C2-A qualification schedule task',
-          title: 'M4-C2-A qualification schedule task',
-          timing: { kind: 'after', after_seconds: 600 },
-        }, agent.id).then(view => {
-          record('schedule-created', {
-            agentId: String(agent.id),
-            scheduleId: String(view.id),
-            status: 'active',
-          })
-          const deleteBarrier = join(root, 'schedule.delete')
-          const timer = setInterval(() => {
-            if (!existsSync(deleteBarrier)) return
-            clearInterval(timer)
-            schedule.edit({ id: view.id, action: 'delete' }, agent.id).then(
-              result => { record('schedule-deleted', { scheduleId: String(view.id), deleted: result.deleted, code: result.code }) },
-              error => { record('schedule-delete-failed', { scheduleId: String(view.id), error: error instanceof Error ? error.message : String(error) }) },
-            )
-          }, 20)
-          timer.unref?.()
-          ctx.effect(() => () => clearInterval(timer))
-        }, error => {
-          record('schedule-create-failed', {
-            agentId: String(agent.id),
-            error: error instanceof Error ? error.message : String(error),
-          })
-        })
-      })
-    }
+      }
+    })
   }
 
   // M4-C2-B B1: observe the one official Gateway eligibility fact rc.4 exposes.
@@ -4444,63 +4378,6 @@ export async function apply(ctx) {
     }, 20)
     timer.unref?.()
     ctx.effect(() => () => clearInterval(timer))
-  }
-
-  // Host-liveness unowned-Job qualification: start one real DSH Job with no
-  // Session owner and hold it until the smoke releases it. The observer must
-  // see it through the unowned registry list and the official event stream.
-  if (scenario === 'unowned-job') {
-    const armBarrier = process.env.C1_UNOWNED_JOB_ARM
-    if (armBarrier !== undefined && armBarrier !== '') {
-      const timer = setInterval(() => {
-        if (!existsSync(armBarrier)) return
-        clearInterval(timer)
-        try {
-          // An unowned Job requires a global controller; the Host-only overlay
-          // does not mount tool-jobs at the root, so this test fixture attaches
-          // its own unscoped controller through the official registry seam.
-          const detachController = ctx.jobs.attachController('c2a-unowned-job')
-          ctx.effect(() => () => detachController())
-          const id = ctx.jobs.start({
-            kind: 'c2a-unowned',
-            label: 'C2A unowned qualification job',
-            run(handle) {
-              record('unowned-job-created', { jobId: String(handle.id), status: 'running' })
-              const release = join(root, 'unowned-job.release')
-              let settle
-              const done = new Promise(resolve => { settle = resolve })
-              let settled = false
-              let poll
-              const finish = outcome => {
-                if (settled) return
-                settled = true
-                if (poll !== undefined) clearInterval(poll)
-                settle(outcome)
-              }
-              poll = setInterval(() => {
-                if (!existsSync(release)) return
-                record('unowned-job-released', { jobId: String(handle.id) })
-                finish({ status: 'completed' })
-              }, 20)
-              poll.unref?.()
-              ctx.effect(() => () => clearInterval(poll))
-              return {
-                cancel(reason) {
-                  record('unowned-job-cancelled', { jobId: String(handle.id), reason })
-                  finish({ status: 'killed', ...(reason === undefined ? {} : { detail: reason }) })
-                },
-                done,
-              }
-            },
-          })
-          record('unowned-job-armed', { jobId: String(id) })
-        } catch (error) {
-          record('unowned-job-start-failed', { error: error instanceof Error ? error.message : String(error) })
-        }
-      }, 20)
-      timer.unref?.()
-      ctx.effect(() => () => clearInterval(timer))
-    }
   }
 
   if (scenario === 'command-cancel') {

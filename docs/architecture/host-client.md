@@ -1127,24 +1127,6 @@ identity, stale revision, untrusted Session, peer retirement),
 `test/integration/host-agent-prompt-parity.test.ts` (Direct/Host model-facing
 parity and the negative cases).
 
-### Host liveness observation
-
-The Host-only entry installs exactly one internal, read-only
-`HostActivityObserver` (`src/app/remote-process/host-activity.ts`) after the
-readiness audit and before it publishes Ready. The observer owns no DSH
-business object and never drives, stops or replaces Host work. Every internal
-status response carries a fresh `HostActivitySnapshot` with a three-state
-verdict, per-source states, diagnostic reasons and a volatile observation
-epoch. `BLOCKED` reports positively observed current work or a future keepalive
-obligation; `UNKNOWN` is the fail-closed answer for an unreadable, unloading or
-unexcluded source; `OBSERVED_QUIESCENT` describes only the covered sources in
-that transient window and is never a shutdown authorization, admission fence or
-reusable lifecycle decision. Sources the installed DSH runtime cannot enumerate
-remain `UNKNOWN`; only explicitly qualified passive Loader rows are treated as
-idle, while any other active row (an official autonomous service, a
-third-party plugin or a future row) fails closed as an unqualified Host source.
-The epoch invalidates overlapping reads but is not an atomic barrier.
-
 ### Subagent settings authority
 
 The official `subagent` limits and `subagent-model-selection-settings`

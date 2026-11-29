@@ -30,7 +30,7 @@ const RECORDS: ReadonlyArray<Record<string, unknown>> = [
   },
   { m4a0: 'diagnostic', processRole: 'host', code: 'acp-autostart-unavailable', failure: 'mutation-failed' },
   { m4a0: 'failure', processRole: 'host', phase: 'startup', code: 'HOST_START_FAILED', error: 'example failure', stack: 'stack must not leak' },
-  { m4a0: 'cleanup-failure', processRole: 'host', step: 'liveness-close', error: 'cleanup failed' },
+  { m4a0: 'cleanup-failure', processRole: 'host', step: 'scratch-remove', error: 'cleanup failed' },
   { m4a0: 'status', processRole: 'host', requestId: 'test-only', services: { credentials: true } },
   { m4b2hf: 'host-rpc-proof', processRole: 'host', path: '/private/fake' },
   { m4a0: 'diag', processRole: 'host', level: 'debug', message: 'debug only' },
@@ -75,7 +75,7 @@ test('the default Host output is concise production text without qualification J
   assert.deepEqual(stderr.trim().split('\n'), [
     'dsh-pi-tui host: warning acp-autostart-unavailable (mutation-failed)',
     'dsh-pi-tui host: startup failed [phase=startup] [code=HOST_START_FAILED]: example failure',
-    'dsh-pi-tui host: cleanup failed [step=liveness-close]: cleanup failed',
+    'dsh-pi-tui host: cleanup failed [step=scratch-remove]: cleanup failed',
     'dsh-pi-tui host: warn: warning for user',
   ])
   const combined = `${stdout}${stderr}`

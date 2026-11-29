@@ -37,7 +37,6 @@ import { attachEntryControl, createEntryDiag, writeEntryRecord, type EntryContro
 import { isAbsolutePath } from './local-acp-projections.ts'
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
 import { initializeHostEnvironment } from './host-environment.ts'
-import { HostActivityObserver } from './host-activity.ts'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../host/features/web-roster.ts'
 import {
   bindProfileKernelSeat,
@@ -2377,7 +2376,6 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
 
   let handle: Awaited<ReturnType<OfficialDshModules['runProfile']>> | undefined
   let registration: PublishedLocalHost | undefined
-  let liveness: HostActivityObserver | undefined
   let acpController: AcpControlController | undefined
   let nativeStopWaiter: Win32StopWaiter | undefined
   const instanceId = randomUUID()
@@ -2465,10 +2463,6 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       // after the profile settled, before the readiness audit and Ready.
       await applyWebStartupPreference(handle.ctx)
       const status = collectHostEntryStatus(handle.ctx, { profile: options.profile, processStartIdentity })
-      // Installed after the Host readiness audit and before Ready. The
-      // observer is Host-process-local: it subscribes to the official live
-      // signals and never owns or stops any DSH business work.
-      liveness = new HostActivityObserver(handle.ctx)
       // R1: signal admission is process-lifetime and precedes the discoverable
       // registry. A signal inside the publication gap becomes ONE pending stop
       // intent; it cannot default-terminate the process and cannot create a
@@ -2495,11 +2489,6 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
             await acpController?.close()
           } catch (error) {
             errors.push({ step: 'local-acp-close', error })
-          }
-          try {
-            liveness?.close()
-          } catch (error) {
-            errors.push({ step: 'liveness-close', error })
           }
           // runProfile already consumed the Host-only overlay. Remove only this
           // process's own scratch under the real scope; a removal failure is one
@@ -2713,30 +2702,13 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
         releaseSignalAdmission()
         return
       }
-      // The first observation is asynchronous (a mounted Schedule catalog can
-      // take up to its bound). A stop admitted during that window owns the
-      // process: wait for it, and never publish Ready after a stop request.
-      const initialLivenessPromise = liveness.snapshot()
-      const livenessBarrier = process.env.SPLIT_PROCESS_HOST_LIVENESS_BARRIER
-      if (livenessBarrier !== undefined && livenessBarrier !== '') {
-        writeEntryRecord({ m4a0: 'qualification', processRole: 'host', op: 'liveness-barrier', pid: process.pid })
-        await waitForQualificationBarrier(livenessBarrier)
-      }
-      const initialLiveness = await initialLivenessPromise
-      if (stopping !== undefined || pendingStop !== undefined) {
-        await stopped
-        releaseSignalAdmission()
-        return
-      }
-      writeEntryRecord({ m4a0: 'ready', ...status, liveness: initialLiveness, localHost: publishedHost.identity })
+      writeEntryRecord({ m4a0: 'ready', ...status, localHost: publishedHost.identity })
       controlChannel = attachEntryControl(async request => {
         if (request.op === 'status') {
-          const snapshot = await liveness!.snapshot()
           writeEntryRecord({
             m4a0: 'status',
             ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
             ...collectHostEntryStatus(handle!.ctx, { profile: options.profile, processStartIdentity }),
-            liveness: snapshot,
             localHost: publishedHost.identity,
           })
           return false
@@ -2796,19 +2768,6 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
           phase: 'after-boot',
           pid: process.pid,
           step: 'local-acp-close',
-          error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-        })
-      }
-      try {
-        liveness?.close()
-      } catch (cleanupError) {
-        priorCleanupFailure ??= cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-        writeEntryRecord({
-          m4a0: 'cleanup-failure',
-          processRole: 'host',
-          phase: 'after-boot',
-          pid: process.pid,
-          step: 'liveness-close',
           error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
         })
       }

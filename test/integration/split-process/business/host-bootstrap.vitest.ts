@@ -100,15 +100,6 @@ test('admits the installed Host composition and refuses missing required owners'
     expect(ready.localHost.buildId).toBe(scene.scope.buildId)
     assertPublishedHostMatchesKernel(ready.localHost as never, 'the Host ready identity')
 
-    const firstStatus = await scene.hostStatus(host)
-    const secondStatus = await scene.hostStatus(host)
-    expect(firstStatus.liveness.verdict).not.toBe('OBSERVED_QUIESCENT')
-    expect(firstStatus.liveness.sourceStates.schedule).toBe('IDLE')
-    expect(firstStatus.liveness.reasons).toContain('pending-interaction-unobservable')
-    expect(firstStatus.liveness.reasons).toContain('inflight-write-unproven')
-    expect(Number.isInteger(firstStatus.liveness.epoch)).toBe(true)
-    expect(secondStatus.liveness.epoch).toBeGreaterThanOrEqual(firstStatus.liveness.epoch)
-
     // 2. The real owner graph: one active owner per required row, the official
     // Workspace registry/controller pair, live private services and the three
     // Direct-only activation prerequisites disabled.
@@ -378,7 +369,7 @@ test('reports Host boot and scratch cleanup failures without claiming readiness 
   }
 })
 
-test('honors stop signals across Host publication and initial liveness observation', async () => {
+test('honors stop signals across Host publication and shutdown', async () => {
   const scene = await createSplitProcessScene()
   let testError: unknown
   try {
@@ -447,30 +438,6 @@ test('honors stop signals across Host publication and initial liveness observati
       expect(existsSync(registryPath)).toBe(false)
       expect(existsSync(join(scene.scopeDir, 'launch.json'))).toBe(false)
       expect(scopeScratchSet(scene.installation.dshHome, scene.scope.scopeId)).toEqual(publicationScratch)
-      await scene.assertEntrySeatsFree()
-    }
-
-    // (b) The first-liveness window is a DIFFERENT production await boundary.
-    // It carries the symmetric SIGTERM/SIGINT proof, not one representative.
-    for (const stopSignal of ['SIGTERM', 'SIGINT'] as const) {
-      const expectedCode = stopSignal === 'SIGINT' ? 130 : 0
-      const livenessScratch = scopeScratchSet(scene.installation.dshHome, scene.scope.scopeId)
-      const [liveness] = await scene.startHostAttempts({ mode: 'stop-during-initial-liveness', signal: stopSignal })
-      const held = await scene.waitEntryRecord(liveness, { m4a0: 'qualification', op: 'liveness-barrier' })
-      expect(held.pid).toBe(liveness.pid)
-      await scene.signalEntry(liveness, stopSignal)
-      const livenessRequested = await scene.waitEntryRecord(liveness, { m4a0: 'stop-requested' })
-      expect(livenessRequested.signal).toBe(stopSignal)
-      expect(livenessRequested.phase).toBe('running')
-      scene.releaseBarrier(liveness, 'liveness')
-      const livenessTerminal = await scene.finishEntry(liveness)
-      expect(livenessTerminal.outcome).toBe('signal-stop')
-      expect(livenessTerminal.exit).toEqual({ code: expectedCode, signal: null })
-      const livenessRecords = await scene.entryRecords(liveness)
-      expect(livenessRecords.some(record => record.m4a0 === 'ready')).toBe(false)
-      expect(livenessRecords.some(record => record.m4a0 === 'failure')).toBe(false)
-      expect(livenessRecords.filter(record => record.m4a0 === 'cleanup' && record.status === 'completed')).toHaveLength(1)
-      expect(scopeScratchSet(scene.installation.dshHome, scene.scope.scopeId)).toEqual(livenessScratch)
       await scene.assertEntrySeatsFree()
     }
 

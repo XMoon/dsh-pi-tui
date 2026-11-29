@@ -98,8 +98,8 @@ export interface SplitProcessScopeFacts {
 
 export type ProcessHostScenario =
   | 'long-turn' | 'job' | 'question' | 'approval-allow' | 'approval-reject'
-  | 'foreground-tool' | 'child' | 'unowned-job' | 'goal-armed' | 'goal-round'
-  | 'maintenance' | 'schedule' | 'plan-review' | 'team-board' | 'acp-po4a'
+  | 'foreground-tool' | 'child' | 'unowned-job' | 'goal-round'
+  | 'plan-review' | 'team-board' | 'acp-po4a'
   | 'native-skill' | 'command-cancel'
   | 'shell-execution' | 'shell-sandbox' | 'shell-lifecycle'
   | 'client-file-upload' | 'host-command-attachments'
@@ -180,9 +180,6 @@ export interface StartProcessHostOptions {
   questionEligibility?: true
   timedQuestion?: true
   cancelAgent?: true
-  goalArmed?: true
-  unownedJob?: true
-  maintenance?: true
   imageProbe?: true
   imageSha256?: string
   commandCancel?: true
@@ -210,11 +207,6 @@ export interface SplitProcessHostHandle {
   readonly timedDuplicateBarrierPath?: string | null
   readonly timedExpiredBarrierPath?: string | null
   readonly cancelAgentBarrierPath?: string | null
-  readonly goalPatchPath?: string | null
-  readonly unownedJobArmPath?: string | null
-  readonly unownedJobReleasePath?: string | null
-  readonly maintenanceReleasePath?: string | null
-  readonly scheduleDeletePath?: string | null
   readonly imageProbePath?: string | null
   readonly commandCancelReleasePath?: string | null
   exited: boolean
@@ -617,7 +609,6 @@ export type HostAttemptMode =
   | 'scratch-removal-failure'
   | 'early-exit'
   | 'stop-during-publication'
-  | 'stop-during-initial-liveness'
 
 export type QualificationClientMode =
   | 'attach'
@@ -1527,9 +1518,6 @@ class ProcessScene implements SplitProcessScene {
       ...(options.questionEligibility === undefined ? {} : { questionEligibility: options.questionEligibility }),
       ...(options.timedQuestion === undefined ? {} : { timedQuestion: options.timedQuestion }),
       ...(options.cancelAgent === undefined ? {} : { cancelAgent: options.cancelAgent }),
-      ...(options.goalArmed === undefined ? {} : { goalArmed: options.goalArmed }),
-      ...(options.unownedJob === undefined ? {} : { unownedJob: options.unownedJob }),
-      ...(options.maintenance === undefined ? {} : { maintenance: options.maintenance }),
       ...(options.imageProbe === undefined ? {} : { imageProbe: options.imageProbe }),
       ...(options.imageSha256 === undefined ? {} : { imageSha256: options.imageSha256 }),
       ...(options.commandCancel === undefined ? {} : { commandCancel: options.commandCancel }),
@@ -1556,11 +1544,6 @@ class ProcessScene implements SplitProcessScene {
       timedDuplicateBarrierPath: payload.timedDuplicateBarrierPath ?? null,
       timedExpiredBarrierPath: payload.timedExpiredBarrierPath ?? null,
       cancelAgentBarrierPath: payload.cancelAgentBarrierPath ?? null,
-      goalPatchPath: payload.goalPatchPath ?? null,
-      unownedJobArmPath: payload.unownedJobArmPath ?? null,
-      unownedJobReleasePath: payload.unownedJobReleasePath ?? null,
-      maintenanceReleasePath: payload.maintenanceReleasePath ?? null,
-      scheduleDeletePath: payload.scheduleDeletePath ?? null,
       imageProbePath: payload.imageProbePath ?? null,
       commandCancelReleasePath: payload.commandCancelReleasePath ?? null,
       exited: false,
