@@ -609,6 +609,7 @@ class RemoteActivityObservation implements ActivityObservation {
         row.stateAttemptGeneration = undefined
         this.removeQueued('state', row.sessionId)
         row.statePending = true
+        if (!this.stateInflight.has(row.sessionId)) this.queue.push({ kind: 'state', sessionId: row.sessionId })
       }
     }
     this.pump()
@@ -712,7 +713,7 @@ class RemoteActivityObservation implements ActivityObservation {
       const listRunning = this.listRunningOf(listed, id)
       const runningChanged = row.listRunning !== listRunning
       row.listRunning = listRunning
-      if (runningChanged) this.onListRunningChanged(row, listRunning)
+      if (runningChanged) changed = this.onListRunningChanged(row, listRunning) || changed
       if (this.capturedGeneration !== undefined
         && Object.is(this.capturedGeneration, this.initialGeneration)
         && listed.phase === 'ready') {
@@ -733,14 +734,23 @@ class RemoteActivityObservation implements ActivityObservation {
     this.pump()
   }
 
-  private onListRunningChanged(row: ActivityRow, running: boolean): void {
+  private onListRunningChanged(row: ActivityRow, running: boolean): boolean {
     if (this.capturedGeneration !== undefined
-      && Object.is(this.capturedGeneration, this.initialGeneration)) return
+      && Object.is(this.capturedGeneration, this.initialGeneration)) return false
     if (!running) {
+      const changed = row.running !== undefined || row.runningSource !== undefined
       this.cancelState(row)
-      return
+      row.running = undefined
+      row.runningSource = undefined
+      return changed
     }
+    if (row.runningSource !== undefined) return false
+    // A falling list transition retired the previous attempt. A later rising
+    // transition is new work even while that cancelled promise is unsettled.
+    this.cancelState(row)
+    row.stateAttemptGeneration = undefined
     this.requestState(row)
+    return false
   }
 
   private onGenerationChanged(): void {
@@ -786,6 +796,7 @@ class RemoteActivityObservation implements ActivityObservation {
     if (row.running === running && row.runningSource === 'status') return
     row.running = running
     row.runningSource = 'status'
+    this.revision += 1
     this.emit()
   }
 

@@ -914,6 +914,77 @@ test('a list callback that arrives before the generation listener cannot replay 
   })
 })
 
+test('a current status transition advances the Activity revision seen by presenters', async () => {
+  const h = harness({ listed: [activityRow('x')], listedRunning: { x: false } })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    const before = observation.getSnapshot().revision
+    h.emitStatus('x', true)
+    const snapshot = observation.getSnapshot()
+    assert.equal(snapshot.facts[0]?.running, true)
+    assert.equal(snapshot.revision, before + 1, 'the status publication is not dropped as a duplicate revision')
+  })
+})
+
+test('a rising list transition during held rollover recovery queues the latest state read', async () => {
+  const gate = deferredActivity()
+  let calls = 0
+  const h = harness({
+    listed: [activityRow('x')],
+    listedRunning: { x: true },
+    states: { x: { result: { running: true, pendingInput: [] } } },
+    stateGate: async () => { if (calls++ === 0) await gate.promise },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    h.setGeneration('gen-2')
+    await waitForActivity(() => h.stateCalls.length === 1, 'the first recovery is held')
+    h.setRunning('x', false)
+    h.notifyList()
+    h.setRunning('x', true)
+    h.notifyList()
+    gate.resolve()
+    await waitForActivity(() => h.stateCalls.length === 2, 'the rising transition queues one trailing recovery')
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.running === true, 'the latest recovery commits')
+  })
+})
+
+test('a falling replacement-generation list transition revokes a state-proved Working row', async () => {
+  const h = harness({
+    listed: [activityRow('x')],
+    listedRunning: { x: true },
+    states: { x: { result: { running: true, pendingInput: [] } } },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    h.setGeneration('gen-2')
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.running === true, 'state proves Working')
+    const before = observation.getSnapshot().revision
+    h.setRunning('x', false)
+    h.notifyList()
+    const snapshot = observation.getSnapshot()
+    assert.equal(snapshot.facts[0]?.running, undefined)
+    assert.equal(snapshot.revision, before + 1, 'the falling transition publishes the revocation')
+  })
+})
+
+test('explicit refresh queues a retry after a failed state recovery', async () => {
+  const h = harness({
+    noGeneration: true,
+    listed: [activityRow('x')],
+    listedRunning: { x: true },
+    states: { x: { failure: { code: 'remote-access/denied' } } },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    h.setGeneration('gen-2')
+    await waitForActivity(() => h.stateCalls.length === 1, 'the first recovery fails')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    observation.refresh?.()
+    await waitForActivity(() => h.stateCalls.length === 2, 'explicit refresh queues the legal retry')
+  })
+})
+
 test('relevant witness changes coalesce one trailing exact read, including W1 to W2 to W1; unrelated inbox churn is inert', async () => {
   const faces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
   const gate = deferredActivity()
