@@ -671,7 +671,6 @@ export function createSplitProcessScope() {
         processRole: this.role,
         elapsedMs: Date.now() - started,
         process: this,
-        frameTail: this.viewportFrameTail(),
       })
     }
 
@@ -700,7 +699,6 @@ export function createSplitProcessScope() {
         processRole: this.role,
         elapsedMs: Date.now() - started,
         process: this,
-        frameTail: this.viewportFrameTail(),
       })
     }
 
@@ -749,15 +747,6 @@ export function createSplitProcessScope() {
         return
       }
       this.child.stdin.write(data)
-    }
-
-    /** One real SGR left-button click at a 1-based terminal cell. */
-    mouseClick(x, y) {
-      if (this.platform === 'darwin') {
-        this.darwin.mouseClick(y, x)
-        return
-      }
-      this.child.stdin.write(`\x1b[<0;${String(x)};${String(y)}M\x1b[<0;${String(x)};${String(y)}m`)
     }
 
     /** Signal the business Client process (never the `script` wrapper / tmux). */

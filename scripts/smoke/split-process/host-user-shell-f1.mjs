@@ -447,7 +447,7 @@ export async function runHostUserShellF1(context) {
     'F1 Client A authenticated reconnect generation', 120_000)
     // The settled local card keeps the full unknown-outcome diagnostic in its
     // retained body; the folded row paints only the first line. Prove THIS
-    // run's card settled, then expand it through the real pointer action.
+    // run's card settled, then expand it through the real Ctrl+O action.
     await waitForLocalShellSettled(clientA, disconnectMarker, 'Host shell execution', 'F1 started-stream disconnect outcome')
     await waitForComposerMode(clientA, 'prompt', 'F1 reconnected prompt restoration')
     clientA.send('x')

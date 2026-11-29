@@ -166,7 +166,7 @@ export async function runSessionWorkspaceActivity(context) {
   // proven on the row frame before Space; this step proves the Peek is
   // read-only (its provenance line), carries no answer affordance and writes
   // no Host event.
-  await clientA.waitForScreen('Transcript ·', 'U-D read-only Peek', 30_000)
+  await clientA.waitForScreen(`Transcript · ${shortSessionId(sessionX)}`, 'U-D read-only Peek', 30_000)
   const peek = await viewportText(clientA)
   assert(peek.includes('Read-only'),
     `U-D the Peek does not state its read-only provenance:\n${peek}`)
@@ -176,7 +176,7 @@ export async function runSessionWorkspaceActivity(context) {
   // The Peek body must really be GONE before the next key: `Sessions ·` is the
   // persistent header and would pass a vacuous wait, and an Enter delivered
   // while the Esc is still in the same chunk parses as Alt+Enter.
-  await clientA.waitForScreenGone('Transcript ·', 'U-D Peek back to the list', 30_000)
+  await clientA.waitForScreenGone(`Transcript · ${shortSessionId(sessionX)}`, 'U-D Peek back to the list', 30_000)
   assert((hostSessionEvents(dshHome, sessionX) ?? []).length === eventsBeforePeek,
     'U-D Peek wrote a Host session event')
 
