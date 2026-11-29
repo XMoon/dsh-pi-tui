@@ -112,6 +112,21 @@ events carry the authoritative message/turn/seq join. Old generations, foreign
 bindings and late answers are dropped; a missing history/live cut requires
 reconciliation rather than a fabricated event. Calls never auto-retry.
 
+For a normally opened Session on its first continuous Connection generation,
+Session or projection state can change without a new journal revision. The
+subscriber reports that change as an empty append at the same revision, not as a
+durable event. A projection load-state of `idle` does not mean already-arrived
+values are absent, and it is not a global readiness or permission claim. Full
+`window.entries` remain readable; consumers do not need to know whether the
+implementation materialized them eagerly or lazily.
+
+`listSessions()` returns one actual Host list sample in the Host's order. A
+failed or superseded read never turns an older cached roster into a successful
+result. A Job observer that loses its Connection generation reports stale and
+recovers from the official replacement roster; a non-carrier terminal failure
+remains a failure. Job recovery does not imply complete Session recovery across
+generations.
+
 Question requests use the official `question/detail/header/options/multiSelect/
 intent` fields and answers use `selected` plus optional `custom`. Approval
 callbacks return one of `allowed-once`, `rejected`, `cancelled` or `unavailable`.

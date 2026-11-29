@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -26,6 +27,7 @@ import type {
   NativeResult,
   NativeSession,
   NativeSessionEvent,
+  NativeSessionSummary,
   NativeSessionView,
   NativeSubagentSnapshot,
 } from '../../../../src/app/remote-process/native-client.ts'
@@ -281,6 +283,139 @@ async function attach(
     expectedInstanceId: host.ready.localHost.instanceId,
     ...options,
   })
+}
+
+interface NativeMuxSocket {
+  readonly url: string
+  readonly readyState: number
+  send(data: string): void
+  terminate(): void
+  addEventListener(type: string, listener: (event: { readonly data?: unknown }) => void, options?: { readonly once?: boolean }): void
+  removeEventListener(type: string, listener: (event: { readonly data?: unknown }) => void, options?: { readonly once?: boolean }): void
+}
+
+interface NativeMuxControl {
+  arm(): void
+  releaseHeld(): void
+  terminate(): NativeMuxSocket | undefined
+  opens(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }[]
+  rows(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly value: Record<string, any> }[]
+  heldCount(): number
+  dispose(): void
+}
+
+async function installNativeMuxControl(
+  nativeEntry: string,
+  origin: string,
+  options: { readonly holdEndpoint?: string; readonly observeEndpoints?: readonly string[] } = {},
+): Promise<NativeMuxControl> {
+  const requireFromNative = createRequire(nativeEntry)
+  const module = await import(pathToFileURL(requireFromNative.resolve('ws')).href) as { readonly default?: unknown }
+  const prototype = (module.default as { readonly prototype: NativeMuxSocket }).prototype
+  const originalSend = prototype.send
+  const originalAdd = prototype.addEventListener
+  const originalRemove = prototype.removeEventListener
+  const wrappers = new WeakMap<NativeMuxSocket, Map<(event: { readonly data?: unknown }) => void, (event: { readonly data?: unknown }) => void>>()
+  const streams = new WeakMap<NativeMuxSocket, Map<string, string>>()
+  const targetSockets = new Set<NativeMuxSocket>()
+  const opens: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }> = []
+  const rows: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly value: Record<string, any> }> = []
+  const held: Array<() => void> = []
+  let armed = false
+  const expected = new URL(origin)
+  const isTarget = (socket: NativeMuxSocket): boolean => {
+    try {
+      const url = new URL(socket.url)
+      return url.host === expected.host && url.pathname === '/api/remote.mux'
+    } catch {
+      return false
+    }
+  }
+  const frameOf = (data: unknown): Record<string, any> | undefined => {
+    const text = typeof data === 'string' ? data : data instanceof Uint8Array ? Buffer.from(data).toString('utf8') : undefined
+    if (text === undefined) return undefined
+    try { return JSON.parse(text) as Record<string, any> } catch { return undefined }
+  }
+  prototype.send = function (data: string): void {
+    const result = originalSend.call(this, data)
+    if (!isTarget(this)) return result
+    targetSockets.add(this)
+    const frame = frameOf(data)
+    if (frame?.type !== 'open' || typeof frame.streamId !== 'string' || typeof frame.endpoint !== 'string') return result
+    const endpoints = streams.get(this) ?? new Map<string, string>()
+    endpoints.set(frame.streamId, frame.endpoint)
+    streams.set(this, endpoints)
+    opens.push({ socket: this, streamId: frame.streamId, endpoint: frame.endpoint })
+    return result
+  }
+  prototype.addEventListener = function (
+    type: string,
+    listener: (event: { readonly data?: unknown }) => void,
+    listenerOptions?: { readonly once?: boolean },
+  ): void {
+    if (type !== 'message') return originalAdd.call(this, type, listener, listenerOptions)
+    const wrapper = (event: { readonly data?: unknown }): void => {
+      if (isTarget(this)) {
+        const frame = frameOf(event.data)
+        if (frame?.type === 'item' && typeof frame.streamId === 'string') {
+          const endpoint = streams.get(this)?.get(frame.streamId)
+          if (endpoint !== undefined && options.observeEndpoints?.includes(endpoint) && typeof frame.value === 'object' && frame.value !== null) {
+            rows.push({ socket: this, streamId: frame.streamId, value: frame.value as Record<string, any> })
+          }
+          if (armed && endpoint === options.holdEndpoint) {
+            held.push(() => { wrapper(event) })
+            return
+          }
+        }
+      }
+      listener.call(this, event)
+    }
+    const socketWrappers = wrappers.get(this) ?? new Map()
+    socketWrappers.set(listener, wrapper)
+    wrappers.set(this, socketWrappers)
+    try {
+      originalAdd.call(this, type, wrapper, listenerOptions)
+    } catch (error) {
+      socketWrappers.delete(listener)
+      throw error
+    }
+  }
+  prototype.removeEventListener = function (
+    type: string,
+    listener: (event: { readonly data?: unknown }) => void,
+    listenerOptions?: { readonly once?: boolean },
+  ): void {
+    const wrapper = wrappers.get(this)?.get(listener)
+    if (wrapper !== undefined) {
+      wrappers.get(this)?.delete(listener)
+      return originalRemove.call(this, type, wrapper, listenerOptions)
+    }
+    return originalRemove.call(this, type, listener, listenerOptions)
+  }
+  return {
+    arm: () => { armed = true },
+    releaseHeld: () => {
+      armed = false
+      for (const deliver of held.splice(0)) {
+        if (deliver !== undefined) deliver()
+      }
+    },
+    terminate: () => {
+      const socket = [...targetSockets].find(candidate => candidate.readyState === 1)
+      socket?.terminate()
+      return socket
+    },
+    opens: () => opens,
+    rows: () => rows,
+    heldCount: () => held.length,
+    dispose: () => {
+      armed = false
+      held.length = 0
+      prototype.send = originalSend
+      prototype.addEventListener = originalAdd
+      prototype.removeEventListener = originalRemove
+    },
+  }
 }
 
 function statusIdentity(status: NativeClientStatus): NativeHostIdentity {
@@ -607,6 +742,267 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
     }
 
+    // Independent Session facts arrive before the held journal, and one-shot list reads never reuse a stale success.
+    {
+      const host = await scene.startHost({ scenario: 'long-turn' })
+      const origin = defined(host.ready.localHost.origin, 'Native Host origin')
+      const expectedHost = new URL(origin).host
+      let client: NativeClient | undefined
+      let mux: NativeMuxControl | undefined
+      try {
+        mux = await installNativeMuxControl(nativeEntry, origin, { holdEndpoint: 'session/follow' })
+        client = await attach(scene, host)
+        const initialRoster = ok(await client.listSessions(), 'initial raw Session roster')
+        if (initialRoster.length === 0) assert.deepEqual(initialRoster, [])
+        const { sessionId, session } = await createSession(scene, client, 'observation')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'native observed held turn' }] }), 'observed held prompt')
+        await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
+          'observed held Native turn')
+        const views: Array<NativeResult<NativeSessionView>> = []
+        const off = session.subscribe(result => { views.push(result) })
+        const initial = defined(await waitFor('initial Native Session cut', () => views.at(-1),
+          result => result?.kind === 'ok'), 'initial Native Session cut')
+        assert(initial.kind === 'ok')
+        const initialRevision = initial.value.window.revision
+        const viewsAtHold = views.length
+        mux.arm()
+
+        const renamed = committed(await session.rename('native observed title'), 'projection-only rename')
+        expect(renamed.title).toBe('native observed title')
+        const projectionObserved = defined(await waitFor('Native projection-only observation before journal delivery', () => views.at(-1),
+          result => result?.kind === 'ok'
+            && result.value.snapshot.running === true
+            && result.value.snapshot.projections.title === 'native observed title'), 'Native projection-only observation')
+        assert(projectionObserved.kind === 'ok')
+        expect(projectionObserved.value.window.revision, `journal hold missed: ${JSON.stringify({
+          opens: mux.opens().map(open => open.endpoint),
+          held: mux.heldCount(),
+        })}`).toBe(initialRevision)
+        expect(projectionObserved.value.window.change).toEqual({ kind: 'append', entries: [] })
+        expect(projectionObserved.value.reconcileRequired).toBe(false)
+        expect(projectionObserved.value.snapshot.projections.state).toBe('idle')
+        const projectionOnlyCallbacks = views.length - viewsAtHold
+        expect(projectionOnlyCallbacks).toBeGreaterThan(0)
+        for (const result of views.slice(viewsAtHold)) {
+          assert(result.kind === 'ok')
+          expect(result.value.snapshot.running).toBe(true)
+          expect(result.value.window.revision).toBe(initialRevision)
+          expect(result.value.window.change).toEqual({ kind: 'append', entries: [] })
+          expect(result.value.reconcileRequired).toBe(false)
+        }
+
+        acceptedVoid(await session.cancel(), 'state-only cancel')
+        const observed = defined(await waitFor('Native status-only observation before journal delivery', () => views.at(-1),
+          result => result?.kind === 'ok'
+            && result.value.snapshot.running === false
+            && result.value.snapshot.projections.title === 'native observed title'), 'Native status-only observation')
+        assert(observed.kind === 'ok')
+        const statusOnlyCallbacks = views.length - viewsAtHold - projectionOnlyCallbacks
+        expect(statusOnlyCallbacks).toBeGreaterThan(0)
+        for (const result of views.slice(viewsAtHold)) {
+          assert(result.kind === 'ok')
+          expect(result.value.window.revision).toBe(initialRevision)
+          expect(result.value.window.change).toEqual({ kind: 'append', entries: [] })
+          expect(result.value.reconcileRequired).toBe(false)
+        }
+
+        mux.releaseHeld()
+        const afterJournal = defined(await waitFor('Native journal delta after held delivery', () => views.at(-1),
+          result => result?.kind === 'ok' && result.value.window.revision > initialRevision), 'Native journal delta')
+        assert(afterJournal.kind === 'ok')
+        const deliveredDeltaSeqs = views.slice(viewsAtHold).flatMap(result => result.kind === 'ok'
+          && result.value.window.change.kind !== 'settle-assistant'
+          ? result.value.window.change.entries.filter(entry => entry.type === 'event').map(entry => entry.event.seq)
+          : [])
+        expect(new Set(deliveredDeltaSeqs).size).toBe(deliveredDeltaSeqs.length)
+        writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
+        const cancelledEnd = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'turn/end', 'observed cancelled turn/end')
+        const cancelledTurn = Number(nearestTurnStart(durableEvents(scene, sessionId), cancelledEnd).data?.turn)
+        await waitForTurnEnd(scene, sessionId, cancelledTurn, 'observed cancelled turn')
+
+        const sibling = ok(await client.openSession(sessionId), 'independent observer sibling')
+        let siblingCalls = 0
+        let throwingCalls = 0
+        const offSibling = sibling.subscribe(() => { siblingCalls += 1 })
+        const offThrow = sibling.subscribe(() => {
+          throwingCalls += 1
+          throw new Error('listener failure must stay observer-local')
+        })
+        const siblingBeforeRename = siblingCalls
+        committed(await session.rename('native sibling title'), 'sibling-observed rename')
+        await waitFor('sibling survives another listener failure', () => siblingCalls, value => value > siblingBeforeRename)
+        expect(throwingCalls).toBe(1)
+        offThrow()
+
+        let reentrantClose: Promise<void> | undefined
+        let reentrantCalls = 0
+        sibling.subscribe(() => {
+          reentrantCalls += 1
+          reentrantClose ??= sibling.close()
+        })
+        expect(reentrantCalls).toBe(1)
+        assert(reentrantClose !== undefined)
+        await reentrantClose
+        expect(sibling.snapshot().kind).toBe('closed')
+        offSibling()
+        expect(session.snapshot().kind).toBe('ok')
+
+        await new Promise<void>(resolve => { queueMicrotask(resolve) })
+        const viewsBeforeUnrelatedList = views.length
+        const unrelated = await createSession(scene, client, 'unrelated-list')
+        await waitFor('unrelated Session in public roster', () => client?.listSessions(),
+          result => result?.kind === 'ok' && result.value.some(row => row.sessionId === unrelated.sessionId))
+        await unrelated.session.close()
+        await new Promise<void>(resolve => { queueMicrotask(resolve) })
+        const unrelatedListCallbacks = views.length - viewsBeforeUnrelatedList
+        expect(unrelatedListCallbacks, 'unrelated Session list changes must not publish the target observer').toBe(0)
+
+        const beforeFailure = ok(await client.listSessions(), 'Session roster before injected read failure')
+        const originalFetch = globalThis.fetch
+        const listRequests: string[] = []
+        let listFailureHit = false
+        globalThis.fetch = async (input, init) => {
+          const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, origin)
+          if (typeof init?.body === 'string') {
+            try {
+              if (JSON.parse(init.body)?.method === 'session/list') listRequests.push(`${url.host}${url.pathname}`)
+            } catch { /* not a JSON Remote request */ }
+          }
+          if (!listFailureHit && url.host === expectedHost && url.pathname === '/api/session/list' && typeof init?.body === 'string') {
+            let method: unknown
+            try { method = JSON.parse(init.body)?.method } catch { method = undefined }
+            if (method === 'session/list') {
+              listFailureHit = true
+              const response = await originalFetch(input, init)
+              await response.body?.cancel()
+              throw new TypeError('qualification: one Session-list transport failure')
+            }
+          }
+          return await originalFetch(input, init)
+        }
+        let failedList: NativeResult<readonly NativeSessionSummary[]> | undefined
+        try {
+          failedList = await client.listSessions()
+        } finally {
+          globalThis.fetch = originalFetch
+        }
+        expect(listFailureHit, `session/list control missed: ${JSON.stringify(listRequests)}`).toBe(true)
+        expect(failedList?.kind, `failed list must not publish cache success: ${resultSummary(failedList!)}`).not.toBe('ok')
+        expect(failedList?.kind).not.toBe('accepted')
+        const recoveredRoster = ok(await client.listSessions(), 'Session roster after injected read failure')
+        expect(recoveredRoster).toEqual(beforeFailure)
+        expect(recoveredRoster.find(row => row.sessionId === sessionId)?.title).toBe('native sibling title')
+
+        let releaseResponse: (() => void) | undefined
+        let responseSeen!: () => void
+        let currentRosterCount = 0
+        const seen = new Promise<void>(resolve => { responseSeen = resolve })
+        let pendingList: Promise<NativeResult<readonly NativeSessionSummary[]>> | undefined
+        let heldListHit = false
+        globalThis.fetch = async (input, init) => {
+          const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, origin)
+          if (!heldListHit && url.host === expectedHost && url.pathname === '/api/session/list' && typeof init?.body === 'string') {
+            let method: unknown
+            try { method = JSON.parse(init.body)?.method } catch { method = undefined }
+            if (method === 'session/list') {
+              heldListHit = true
+              const response = await originalFetch(input, init)
+              responseSeen()
+              const signal = init.signal ?? undefined
+              let onAbort: (() => void) | undefined
+              try {
+                await new Promise<void>((resolve, reject) => {
+                  releaseResponse = resolve
+                  onAbort = () => reject(signal?.reason)
+                  signal?.addEventListener('abort', onAbort, { once: true })
+                  if (signal?.aborted) onAbort()
+                })
+              } finally {
+                if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort)
+              }
+              return response
+            }
+          }
+          return await originalFetch(input, init)
+        }
+        try {
+          const beforeDrop = ok(client.status(), 'status before list generation drop')
+          pendingList = client.listSessions()
+          await seen
+          const oldSocket = defined(mux.terminate(), 'exact Native mux socket for list generation drop')
+          await waitFor('replacement public Connection generation', () => client?.status(),
+            result => result?.kind === 'ok' && result.value.transport === 'connected'
+              && result.value.generationId !== beforeDrop.generationId)
+          releaseResponse?.()
+          const late = await pendingList
+          expect(late.kind, `late list result must be stale: ${resultSummary(late)}`).toBe('stale')
+          const currentRoster = ok(await client.listSessions(), 'Session roster on replacement generation')
+          currentRosterCount = currentRoster.length
+          expect(currentRoster.map(row => row.sessionId)).toEqual(beforeFailure.map(row => row.sessionId))
+          expect(oldSocket.readyState).not.toBe(1)
+        } finally {
+          globalThis.fetch = originalFetch
+          releaseResponse?.()
+          await pendingList?.catch(() => undefined)
+        }
+        const postRollover = defined(await waitFor('Session observer recovery after list generation drop', () => views.at(-1),
+          result => result?.kind === 'ok' && result.value.window.revision > initialRevision), 'Session observer recovery')
+        assert(postRollover.kind === 'ok')
+        rmSync(host.holdReleasePath!, { force: true })
+        const priorHeldCount = fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
+          .filter(event => event.kind === 'long-turn-held' && event.sessionId === sessionId).length
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'native post-rollover held turn' }] }), 'post-rollover held prompt')
+        await waitFor('post-rollover held turn', () => fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
+          .filter(event => event.kind === 'long-turn-held' && event.sessionId === sessionId).length,
+        count => count > priorHeldCount)
+        await waitFor('post-rollover running status', () => session.snapshot(),
+          result => result.kind === 'ok' && result.value.running === true)
+        await new Promise<void>(resolve => { queueMicrotask(resolve) })
+        const viewsBeforePostRolloverState = views.length
+        const heldRevision = defined(views.at(-1), 'post-rollover held revision')
+        assert(heldRevision.kind === 'ok')
+        mux.arm()
+        acceptedVoid(await session.cancel(), 'post-rollover state-only cancel')
+        await waitFor('post-rollover independent status fact', () => session.snapshot(),
+          result => result.kind === 'ok' && result.value.running === false)
+        await new Promise<void>(resolve => { queueMicrotask(resolve) })
+        const postRolloverStateCallbacks = views.length - viewsBeforePostRolloverState
+        expect(postRolloverStateCallbacks, 'replacement generation must not publish first-generation state-only callbacks').toBe(0)
+        mux.releaseHeld()
+        writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
+        const postRolloverDelta = defined(await waitFor('journal delta after post-rollover hold', () => views.at(-1),
+          result => result?.kind === 'ok' && result.value.window.revision > heldRevision.value.window.revision), 'post-rollover journal delta')
+        assert(postRolloverDelta.kind === 'ok')
+        const hostAfterDrop = await scene.hostStatus(host)
+        expect(hostAfterDrop.localHost.instanceId).toBe(host.ready.localHost.instanceId)
+        expect(hostAfterDrop.localHost.hostPid).toBe(host.ready.localHost.hostPid)
+        off()
+        pass('state-only-and-list-currentness', {
+          sessionId,
+          initialRevision,
+          observedRevision: observed.value.window.revision,
+          observedChange: observed.value.window.change,
+          projectionOnlyCallbacks,
+          statusOnlyCallbacks,
+          unrelatedListCallbacks,
+          postRolloverRevision: postRollover.value.window.revision,
+          postRolloverStateCallbacks,
+          listFailureHit,
+          heldListHit,
+          recoveredRosterCount: recoveredRoster.length,
+          currentRosterCount,
+          hostAfterDrop: { instanceId: hostAfterDrop.localHost.instanceId, hostPid: hostAfterDrop.localHost.hostPid },
+        })
+      } finally {
+        mux?.releaseHeld()
+        mux?.dispose()
+        await client?.close()
+        await scene.stopHost(host)
+      }
+    }
+
     // Typed file bytes use official staging and reach durable/model consumers.
     {
       const host = await scene.startHost({ scenario: 'foreground-tool', holdTool: true })
@@ -893,11 +1289,14 @@ test('qualifies the installed Native Client business and interaction paths', { t
       const host = await scene.startHost({ scenario: 'job' })
       let client: NativeClient | undefined
       let reconnect: NativeClient | undefined
+      let mux: NativeMuxControl | undefined
       try {
+        mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!, { observeEndpoints: ['job/list'] })
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'jobs')
         const rows: Array<NativeResult<readonly NativeJob[]>> = []
-        const offFirst = session.observeJobs(result => { rows.push(result) })
+        const releasedRows: Array<NativeResult<readonly NativeJob[]>> = []
+        const offFirst = session.observeJobs(result => { releasedRows.push(result) })
         const offSecond = session.observeJobs(result => { rows.push(result) })
         const prompt = accepted(await session.prompt({ content: [{ type: 'text', text: 'c1-job-start' }] }), 'job prompt')
         const user = await scene.waitForSessionEvent(sessionId, 0,
@@ -916,6 +1315,37 @@ test('qualifies the installed Native Client business and interaction paths', { t
           'Job registered')
         expect(registered.owner).toBe(sessionId)
         expect(registered.status).toBe('running')
+        const releasedCount = releasedRows.length
+        const rowsBeforeLoss = rows.length
+        const beforeLoss = ok(client.status(), 'status before exact Job mux loss')
+        const oldSocket = defined(mux.terminate(), 'exact Native Job mux socket')
+        const staleAfterLoss = defined(await waitFor('same Job observer stale after mux loss', () => rows.at(-1),
+          result => result?.kind === 'stale'), 'same Job observer stale')
+        expect(staleAfterLoss.kind).toBe('stale')
+        await waitFor('public Job Connection generation replaced', () => client?.status(),
+          result => result?.kind === 'ok' && result.value.transport === 'connected'
+            && result.value.generationId !== beforeLoss.generationId)
+        const sameObserverRecovery = defined(await waitFor('same Job observer recovers held running id', () => rows.at(-1),
+          result => result?.kind === 'ok' && result.value.some(item => item.id === job.id && item.status === 'running')),
+        'same Job observer recovery')
+        assert(sameObserverRecovery.kind === 'ok')
+        const recoveredFrame = defined(
+          await waitFor(
+            'actual replacement job/list rows frame',
+            () => mux?.rows().find(frame => frame.socket !== oldSocket && frame.value.type === 'rows'
+              && frame.value.jobs.some((item: Record<string, any>) => item.id === job.id && item.status === 'running')),
+            frame => frame !== undefined,
+          ),
+          'replacement job/list rows frame',
+        )
+        expect(mux.opens().some(open => open.socket === recoveredFrame.socket
+          && open.streamId === recoveredFrame.streamId && open.endpoint === 'job/list')).toBe(true)
+        expect(rows.length).toBeGreaterThan(rowsBeforeLoss)
+        expect(releasedRows.length).toBe(releasedCount)
+        expect(existsSync(join(host.jobWorkRoot!, 'job.release'))).toBe(false)
+        expect(session.snapshot().kind).toBe('ok')
+        expect(ok(client.status(), 'status after same-observer Job recovery').identity.instanceId).toBe(beforeLoss.identity.instanceId)
+        offSecond()
 
         await client.close()
         client = undefined
@@ -969,6 +1399,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
           toolCallId: toolCall.data?.callId,
           job,
           registered,
+          sameObserverRecovery,
+          replacementJobStreamId: recoveredFrame.streamId,
+          releasedObserverCalls: releasedCount,
           settled,
           durableRegistered,
           durableSettled,
@@ -979,6 +1412,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           followupTerminal,
         })
       } finally {
+        mux?.dispose()
         await client?.close()
         await reconnect?.close()
         await scene.stopHost(host)
