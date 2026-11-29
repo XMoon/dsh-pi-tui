@@ -265,7 +265,9 @@ async function reap(child, installation) {
   await sleep(200)
   if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(installation.dshHome)
   const outcomeError = cleanupOutcomeError(cleanup)
-  if (outcomeError !== undefined) throw new SplitSmokeAssertionError(outcomeError)
+  if (outcomeError !== undefined) {
+    throw Object.assign(new SplitSmokeAssertionError(outcomeError), { cleanupScope: installation.dshHome })
+  }
 }
 
 /** Run ONE public daemon management command without a TTY. */
@@ -291,7 +293,16 @@ function runDaemonStatus(installation) {
   return { status: result.status, stderr: result.stderr ?? '', fields }
 }
 
-export async function runPublicDaemonEntry({ installation, trace }) {
+export async function runPublicDaemonEntry({ installation, trace, retainScope }) {
+  try {
+    return await runPublicDaemonEntryBody(installation, trace)
+  } catch (error) {
+    if (error?.cleanupScope !== undefined) retainScope?.(error.cleanupScope, error.message)
+    throw error
+  }
+}
+
+async function runPublicDaemonEntryBody(installation, trace) {
   const { dshInvocation, env, dshHome, profileDir } = installation
   const result = { status: 'PASS', publicEntryDaemon: 'REAL_PUBLIC_DAEMON_L6', negativeFailsClosed: false }
 
@@ -454,7 +465,9 @@ class RealDshScreen {
     if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(this.installation.dshHome)
     await Promise.race([this.exit, sleep(3000)])
     const outcomeError = cleanupOutcomeError(cleanup)
-    if (outcomeError !== undefined) throw new SplitSmokeAssertionError(outcomeError)
+    if (outcomeError !== undefined) {
+      throw Object.assign(new SplitSmokeAssertionError(outcomeError), { cleanupScope: this.installation.dshHome })
+    }
   }
 }
 
