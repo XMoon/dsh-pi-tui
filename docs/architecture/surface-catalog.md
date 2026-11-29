@@ -14,7 +14,8 @@ be discoverable without creating an Agent, a Session or a Turn.
 
 ## Cold discovery: the standing scope
 
-There is no catalog probe. A probe session would be created through
+Opening a sessionless TUI or reading a catalog creates no Agent or Session
+and writes no Session event. There is no catalog probe. A probe session would be created through
 `agents.create()` and the base permission preset writes three durable knob
 events on `session/created`, so a probe both fails the zero-event gate and
 leaves a durable artifact. The cold surface is read through the preset's standing scope. There is no probe
