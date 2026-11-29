@@ -1063,6 +1063,17 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         currentSessionStats: (scope, signal) => runner.currentSessionStats(scope, signal),
         readSessionStatus: (sessionId) => runner.sessionReader.sessionStatus(sessionId),
         sessionStatusFailed: (sessionId) => runner.sessionReader.sessionStatusFailed?.(sessionId) === true,
+        ...(runner.backendKind === 'remote' ? {
+          loadModelDirectory: () => runner.catalog.models.loadDirectory(runner.signal),
+          readEffectiveModel: (sessionId: string) => {
+            const selection = runner.catalog.models.sessionSelection(sessionId)
+            if (selection === undefined) return undefined
+            const effort = runner.catalog.models.displayEffort?.(selection)
+            return effort === undefined ? selection : { ...selection, reasoningEffort: effort }
+          },
+          displayModelEffort: (selection: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }) =>
+            runner.catalog.models.displayEffort?.(selection),
+        } : {}),
         forceContextMeasurementResult: () => runner.forceContextMeasurementResult(),
         versionFacts: { tui: bundleVersion(), dsh: dshVersion() },
         subscribeSessionScopeInvalidation: (listener) => runner.subscribeSessionScopeInvalidation(listener),

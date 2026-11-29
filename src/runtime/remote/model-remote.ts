@@ -26,6 +26,7 @@
 import type {
   ModelCatalog,
   ModelDirectoryDto,
+  ModelDirectoryTaskScheduler,
   ModelDirectoryFailureDto,
   ModelDirectoryGroupDto,
   ModelDiscoveryRequest,
@@ -35,6 +36,7 @@ import type {
 } from '../catalog-port.ts'
 import { GATEWAY_PRE_INVOCATION_CODES, type OperationResult, type WriteOutcome } from '../write-outcome.ts'
 import { GenerationCache } from './generation-cache.ts'
+import { cancellationError } from '../process/tasks.ts'
 import { SupersededReadError } from '../read-error.ts'
 import type { RemoteConnectionGenerationSource } from './session-reader-remote.ts'
 import { remoteRejected, remoteNotDispatched, remoteFailureCode, remoteFailureMessage, copyFailureDetails, settledWriteMessage, type RemoteWriteFailure } from './write-failure.ts'
@@ -64,6 +66,20 @@ export interface RemoteModelRemotes {
   ): Promise<RemoteResultLike<{
     readonly items: readonly { readonly sessionId: string; readonly cwd?: string }[]
   }>>
+}
+
+/** The five global Host events that can change the effective model directory
+ *  or its reasoning metadata. They carry no reusable payload. */
+export type RemoteModelDirectoryEvent =
+  | 'llm/adapters-updated'
+  | 'llm/models-updated'
+  | 'settings/document-updated'
+  | 'credentials/record-updated'
+  | 'credentials/reference-updated'
+
+/** The ONE method-bound Client `$on` seat used for those events. */
+export interface RemoteModelDirectoryEvents {
+  $on(event: RemoteModelDirectoryEvent, listener: () => void): () => void
 }
 
 /** The official generated `llm` Remote namespace the wizard probe needs
@@ -242,12 +258,39 @@ export function classifyRemoteDefaultModelFailure(error: unknown): RemoteWriteFa
   }
 }
 
-/** Read `projection.next ?? projection.lastUsed` off an official face value. */
-function projectedSelection(value: unknown): ModelSelectionDto | undefined {
-  if (typeof value !== 'object' || value === null) return undefined
+type ProjectedSelection =
+  | { readonly kind: 'selected'; readonly selection: ModelSelectionDto }
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'unknown' }
+
+/**
+ * Classify an official `modelSelection` face value at the trust boundary.
+ * The legally unconfigured Session is `{next:null,lastUsed:null}`; an absent
+ * face or a malformed record is unknown, never an authorization to substitute
+ * the global default. `next` already includes `lastUsed` in normal rc.5
+ * producers; the `lastUsed` branch preserves older valid records.
+ */
+function projectedSelection(value: unknown): ProjectedSelection {
+  if (typeof value !== 'object' || value === null) return { kind: 'unknown' }
   const record = value as { readonly next?: unknown; readonly lastUsed?: unknown }
-  return copySelection(record.next) ?? copySelection(record.lastUsed)
+  if (!('next' in record) || !('lastUsed' in record)) return { kind: 'unknown' }
+  if (record.next === null) {
+    if (record.lastUsed === null) return { kind: 'empty' }
+    const lastUsed = copySelection(record.lastUsed)
+    return lastUsed === undefined ? { kind: 'unknown' } : { kind: 'selected', selection: lastUsed }
+  }
+  const next = copySelection(record.next)
+  return next === undefined ? { kind: 'unknown' } : { kind: 'selected', selection: next }
 }
+
+/** The five directory-invalidation events are deliberately one owner. */
+const MODEL_DIRECTORY_EVENTS: readonly RemoteModelDirectoryEvent[] = [
+  'llm/adapters-updated',
+  'llm/models-updated',
+  'settings/document-updated',
+  'credentials/record-updated',
+  'credentials/reference-updated',
+]
 
 /** The experimental Remote model catalog. */
 export class RemoteModelCatalog implements ModelCatalog {
@@ -256,14 +299,31 @@ export class RemoteModelCatalog implements ModelCatalog {
   private readonly piTuiDefaultModel: PiTuiDefaultModelNamespace | undefined
   private readonly sessions: RemoteModelSessionsSource
   private readonly generation: RemoteConnectionGenerationSource
-  /** The last successfully loaded Host-generation directory (default fallback):
-   *  generation-tagged, latest-read-wins, detached on read AND write, and
-   *  invalidated by a reconnect or a committed `session.selectModel`. */
+  private readonly events: RemoteModelDirectoryEvents | undefined
+  /** The single Host-generation directory cache. Read publication, event
+   *  invalidation and reconnect revocation all go through this owner. */
   private readonly directoryCache = new GenerationCache<ModelDirectoryDto>(copyDirectory)
-  /** The Connection generation of the last successful directory load. A
-   *  reconnect hides the (possibly not-yet-reset) live binding projection too,
-   *  so the previous Host's model can never become authoritative. */
-  private lastLoadedGeneration: unknown
+  /** Whether the cached directory is a current authoritative value (not a
+   *  last-known chooser snapshot or an unreadable/unknown default). */
+  private directoryCurrent = false
+  /** The ONE in-flight physical modelCatalog read for the current directory
+   *  generation. Explicit callers and the mounted observer share it. */
+  private directoryFlight:
+    | { readonly generation: unknown; readonly epoch: number; readonly promise: Promise<ModelDirectoryDto> }
+    | undefined
+  /** Invalidating a read (event, local write or reconnect) ends its
+   *  publication right; a burst during a read schedules ONE trailing read. */
+  private directoryEpoch = 0
+  private refreshScheduled = false
+  private refreshTrailing = false
+  private readonly directoryListeners = new Set<() => void>()
+  private directoryScheduler: ModelDirectoryTaskScheduler | undefined
+  private disposeDirectoryEvents: (() => void) | undefined
+  private disposeGenerationEvent: (() => void) | undefined
+  private disposed = false
+  /** The exact Session whose current-generation official hydration/ingress has
+   *  completed. Projection faces alone carry no generation watermark. */
+  private currentProjection: { readonly sessionId: string; readonly generation: unknown } | undefined
   /** Owner token for overlapping same-generation selections (v2 §0.2.5).
    *  adapter-global is accepted ONLY under the current single-live-session TUI
    *  invariant; if one adapter later serves independently writable concurrent
@@ -276,12 +336,14 @@ export class RemoteModelCatalog implements ModelCatalog {
     generation: RemoteConnectionGenerationSource,
     llm?: RemoteLlmRemotes,
     piTuiDefaultModel?: PiTuiDefaultModelNamespace,
+    events?: RemoteModelDirectoryEvents,
   ) {
     this.session = session
     this.sessions = sessions
     this.generation = generation
     this.llm = llm
     this.piTuiDefaultModel = piTuiDefaultModel
+    this.events = events
   }
 
   available(): boolean {
@@ -292,39 +354,120 @@ export class RemoteModelCatalog implements ModelCatalog {
     const captured = this.generation.getSnapshot()
     if (captured === undefined) throw new Error('remote connection is not connected')
     signal?.throwIfAborted()
-    const epoch = this.directoryCache.beginRead()
-    const result = await this.session.modelCatalog()
-    // A generation replaced while the read was in flight must not publish a
-    // directory from the previous Host — and its FAILURE is likewise not the
-    // current Host's failure.
-    if (generationChanged(this.generation, captured)) {
-      throw new SupersededReadError('remote connection changed while loading the model catalog')
+    const read = this.startDirectoryRead(captured)
+    if (signal === undefined) return read
+    let onAbort: (() => void) | undefined
+    const aborted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(cancellationError('model catalog read aborted'))
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) onAbort()
+    })
+    try {
+      return await Promise.race([read, aborted])
+    } finally {
+      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
     }
-    // v2 §0.2.3 order: generation, then a LOCAL abort, then Host classification
-    // — an aborted caller must not surface a stale Host failure.
-    signal?.throwIfAborted()
-    if (!result.ok) throw new Error(`session.modelCatalog failed: ${remoteFailureMessage(result.error)}`)
-    // Latest-only read (v2 §0.2.3): a newer read — or a select invalidation —
-    // that started during the await supersedes this one. Never write the cache
-    // and never return the stale DTO; serve the NEWER value when one exists.
-    if (!this.directoryCache.publish(epoch, captured, result.value)) {
-      const newer = this.directoryCache.snapshot(this.generation.getSnapshot())
-      if (newer !== undefined) return newer
-      throw new SupersededReadError('the model catalog read was superseded by a newer request')
-    }
-    this.lastLoadedGeneration = captured
-    return this.directoryCache.snapshot(captured)!
   }
 
-  /** Whether the cached directory still belongs to the live Connection
-   *  generation (a reconnect invalidates the synchronous projection). */
-  private cachedDirectory(): ModelDirectoryDto | undefined {
-    return this.directoryCache.snapshot(this.generation.getSnapshot())
+  /** Start or join the ONE physical directory read for this generation. */
+  private startDirectoryRead(captured: unknown): Promise<ModelDirectoryDto> {
+    const existing = this.directoryFlight
+    if (existing !== undefined
+      && Object.is(existing.generation, captured)
+      && existing.epoch === this.directoryEpoch) return existing.promise
+    const epoch = ++this.directoryEpoch
+    const cacheEpoch = this.directoryCache.beginRead()
+    let flight!: { readonly generation: unknown; readonly epoch: number; readonly promise: Promise<ModelDirectoryDto> }
+    const promise = (async (): Promise<ModelDirectoryDto> => {
+      try {
+        const result = await this.session.modelCatalog()
+        if (generationChanged(this.generation, captured) || this.disposed) {
+          throw new SupersededReadError('remote connection changed while loading the model catalog')
+        }
+        const stale = (): boolean => this.disposed
+          || this.directoryFlight !== flight
+          || flight.epoch !== this.directoryEpoch
+        if (stale()) {
+          const newer = this.directoryFlight
+          if (newer !== undefined && newer !== flight && Object.is(newer.generation, captured)) return newer.promise
+          const settled = this.directoryCache.snapshot(this.generation.getSnapshot())
+          if (settled !== undefined && this.directoryCurrent) return settled
+          throw new SupersededReadError('the model catalog read was superseded by a newer request')
+        }
+        if (!result.ok) {
+          this.directoryCurrent = false
+          throw new Error(`session.modelCatalog failed: ${remoteFailureMessage(result.error)}`)
+        }
+        if (!this.directoryCache.publish(cacheEpoch, captured, result.value)) {
+          const newer = this.directoryFlight
+          if (newer !== undefined && newer !== flight && Object.is(newer.generation, captured)) return newer.promise
+          const settled = this.directoryCache.snapshot(this.generation.getSnapshot())
+          if (settled !== undefined && this.directoryCurrent) return settled
+          throw new SupersededReadError('the model catalog read was superseded by a newer request')
+        }
+        this.directoryCurrent = true
+        const directory = this.directoryCache.snapshot(captured)!
+        // State is committed before callbacks: a synchronous listener sees the
+        // new value and may invalidate it without the old caller overwriting
+        // that newer decision afterwards.
+        this.notifyDirectoryChanged()
+        if (this.directoryFlight === flight && this.directoryCurrent && !this.disposed) return directory
+        const newer = this.directoryFlight
+        if (newer !== undefined && newer !== flight && Object.is(newer.generation, captured)) return newer.promise
+        throw new SupersededReadError('the model catalog read was superseded after publication')
+      } finally {
+        if (this.directoryFlight === flight) this.directoryFlight = undefined
+      }
+    })()
+    flight = { generation: captured, epoch, promise }
+    this.directoryFlight = flight
+    this.directoryCurrent = false
+    this.notifyDirectoryChanged()
+    return promise
   }
 
+  /** Revoke every retained projection face until official current-generation
+   *  hydration/ingress admits the Session again. */
+  private revokeProjectionCurrentness(): void {
+    this.currentProjection = undefined
+  }
+
+  private projectionCurrent(sessionId: string): boolean {
+    const current = this.generation.getSnapshot()
+    if (current === undefined) {
+      this.revokeProjectionCurrentness()
+      return false
+    }
+    return this.currentProjection?.sessionId === sessionId
+      && Object.is(this.currentProjection.generation, current)
+  }
+
+  /** The composition calls this only after the current binding's official
+   *  hydrate/ingress commit has been fenced by the same Connection generation. */
+  markSessionCurrent(sessionId: string): void {
+    const current = this.generation.getSnapshot()
+    if (current === undefined) return
+    this.currentProjection = { sessionId, generation: current }
+  }
+
+  /** Narrow synchronous reads never clone the whole model directory. */
   defaultSelection(): ModelSelectionDto | undefined {
-    const directory = this.cachedDirectory()
-    return directory === undefined ? undefined : { ...directory.default }
+    const current = this.generation.getSnapshot()
+    if (current === undefined || !this.directoryCurrent) return undefined
+    return this.directoryCache.project(current, directory => ({ ...directory.default }))
+  }
+
+  displayEffort(selection: ModelSelectionDto): string | undefined {
+    if (selection.reasoningEffort !== undefined) return selection.reasoningEffort
+    const current = this.generation.getSnapshot()
+    if (current === undefined || !this.directoryCurrent) return undefined
+    return this.directoryCache.project(current, directory => {
+      const effort = directory.groups
+        .find(group => group.id === selection.provider)
+        ?.models.find(model => model.id === selection.model)
+        ?.reasoning?.defaultEffort
+      return typeof effort === 'string' && effort !== '' ? effort : undefined
+    })
   }
 
   /**
@@ -391,18 +534,14 @@ export class RemoteModelCatalog implements ModelCatalog {
   }
 
   sessionSelection(sessionId: string): ModelSelectionDto | undefined {
-    const current = this.generation.getSnapshot()
-    // A disconnected generation must never expose the previous Host's model as
-    // authoritative; nor may a reconnect reuse a binding projection that was
-    // established under a previous Host generation.
-    if (current === undefined) return undefined
-    if (this.lastLoadedGeneration !== undefined && !Object.is(this.lastLoadedGeneration, current)) return undefined
+    if (this.disposed || !this.projectionCurrent(sessionId)) return undefined
     const binding = this.sessions.binding(sessionId)
     if (binding === undefined) return undefined
-    // The durable projection is display authority; the Host catalog default is
-    // the fallback only while the Session carries no selection.
-    return projectedSelection(binding.session.projections.faceOf('modelSelection').getSnapshot())
-      ?? this.defaultSelection()
+    const projected = projectedSelection(binding.session.projections.faceOf('modelSelection').getSnapshot())
+    if (projected.kind === 'selected') return projected.selection
+    // Only a legally empty current Session may follow the current Host default;
+    // an absent/malformed face stays unknown.
+    return projected.kind === 'empty' ? this.defaultSelection() : undefined
   }
 
   async selectSessionModel(
@@ -475,18 +614,113 @@ export class RemoteModelCatalog implements ModelCatalog {
     return { ownership: superseded ? 'superseded' : 'current', outcome }
   }
 
-  /** Drop the cached Host-generation directory (its default may have changed
-   *  without a provable result); `invalidate` also supersedes any in-flight
-   *  read so it can neither repopulate the pre-select cache nor be returned. */
-  private invalidateDirectory(): void {
-    this.directoryCache.invalidate()
+  /** Notify only after the cache/currentness state is committed. */
+  private notifyDirectoryChanged(): void {
+    for (const listener of [...this.directoryListeners]) listener()
   }
 
-  /** Assembly disposal seam: drop the cache (and any in-flight read's
-   *  publication right) before the Client Context disposal. */
-  disposeCache(): void {
+  /** Schedule at most one background read; events during a physical read mark
+   *  ONE trailing read rather than spawning parallel Host requests. */
+  private requestDirectoryRefresh(): void {
+    if (this.disposed || this.directoryListeners.size === 0) return
+    if (this.directoryFlight !== undefined) {
+      this.refreshTrailing = true
+      return
+    }
+    if (this.refreshScheduled) return
+    const schedule = this.directoryScheduler
+    if (schedule === undefined) return
+    this.refreshScheduled = true
+    schedule('remote model directory refresh', async () => {
+      // Keep the scheduled latch through one microtask so a synchronous event
+      // burst coalesces before the physical read is dispatched.
+      await Promise.resolve()
+      this.refreshScheduled = false
+      if (this.disposed || this.directoryListeners.size === 0) return
+      try {
+        await this.loadDirectory()
+      } finally {
+        if (this.refreshTrailing) {
+          this.refreshTrailing = false
+          this.requestDirectoryRefresh()
+        }
+      }
+    })
+  }
+
+  /** Drop the cached Host-generation directory and every in-flight read's
+   *  publication right. Local writes and all five Host events share this entry. */
+  private invalidateDirectory(): void {
+    if (this.disposed) return
+    this.directoryEpoch += 1
+    this.directoryCurrent = false
     this.directoryCache.invalidate()
-    this.lastLoadedGeneration = undefined
+    this.notifyDirectoryChanged()
+    this.requestDirectoryRefresh()
+  }
+
+  /** Activate one mounted-surface observation. Subscriptions are installed
+   *  BEFORE the initial read, so a synchronous Host notification cannot fall
+   *  into the subscribe/read gap. */
+  subscribeDirectoryChanges(
+    listener: () => void,
+    schedule: ModelDirectoryTaskScheduler,
+  ): () => void {
+    if (this.disposed) return () => {}
+    const first = this.directoryListeners.size === 0
+    this.directoryListeners.add(listener)
+    this.directoryScheduler ??= schedule
+    if (first) {
+      const invalidate = (): void => { this.invalidateDirectory() }
+      let observedGeneration = this.generation.getSnapshot()
+      this.disposeGenerationEvent = this.generation.subscribe(() => {
+        const current = this.generation.getSnapshot()
+        if (Object.is(observedGeneration, current)) return
+        observedGeneration = current
+        this.revokeProjectionCurrentness()
+        this.invalidateDirectory()
+      })
+      // The official `$on` returns one disposer per event; compose them without
+      // changing the shared GenerationCache or creating another event pump.
+      const disposers = MODEL_DIRECTORY_EVENTS.map(event => this.events?.$on(event, invalidate))
+      this.disposeDirectoryEvents = () => { for (const dispose of disposers) dispose?.() }
+      if (!Object.is(observedGeneration, this.generation.getSnapshot())) {
+        this.revokeProjectionCurrentness()
+        this.invalidateDirectory()
+      } else {
+        this.requestDirectoryRefresh()
+      }
+    }
+    return () => {
+      this.directoryListeners.delete(listener)
+      if (this.directoryListeners.size > 0) return
+      this.disposeGenerationEvent?.()
+      this.disposeDirectoryEvents?.()
+      this.disposeGenerationEvent = undefined
+      this.disposeDirectoryEvents = undefined
+      this.directoryScheduler = undefined
+      this.refreshScheduled = false
+      this.refreshTrailing = false
+    }
+  }
+
+  /** Assembly disposal seam: release every observer and revoke cache/in-flight
+   *  publication before the Client Context disposal. */
+  disposeCache(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.disposeGenerationEvent?.()
+    this.disposeDirectoryEvents?.()
+    this.disposeGenerationEvent = undefined
+    this.disposeDirectoryEvents = undefined
+    this.directoryListeners.clear()
+    this.directoryScheduler = undefined
+    this.refreshScheduled = false
+    this.refreshTrailing = false
+    this.directoryEpoch += 1
+    this.directoryCurrent = false
+    this.directoryCache.invalidate()
+    this.revokeProjectionCurrentness()
   }
 
   async discoverModels(request: ModelDiscoveryRequest): Promise<readonly ModelInfoSummary[]> {

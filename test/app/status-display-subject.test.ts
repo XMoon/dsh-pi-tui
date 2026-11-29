@@ -71,6 +71,12 @@ function makeHarness(options: {
   store?: StatusStore
   /** R10 (A6): route the atomic commit through the real `TuiApp.commitDisplaySubject` merge path. */
   commitStatus?: (patch: StatusPatch, legacy: Partial<StatusData>, presentation: DisplaySubjectPresentation | undefined) => void
+  /** The Remote effective-model read that owns recorded/empty/unknown facts. */
+  effectiveSelection?: (sessionId: string) => { provider: string; model: string; reasoningEffort?: string } | undefined
+  /** Display-only exact-model provider-default effort. */
+  displayEffort?: (selection: { provider: string; model: string; reasoningEffort?: string }) => string | undefined
+  /** The Welcome card sink, read through the same StatusRuntime derivation. */
+  welcome?: (card: { model?: string; sessionId: string; preset?: string }) => void
 } = {}): {
   runtime: ReturnType<typeof createStatusRuntime>
   commits: Commit[]
@@ -89,6 +95,11 @@ function makeHarness(options: {
       // Only commitStatus is exercised by refreshStatusCheap.
       app: {} as TuiApp,
       status: { snapshot: () => store.snapshot() },
+      display: {
+        setWelcomeCard: options.welcome ?? (() => {}),
+        setWelcomeIdle: () => {},
+        setWelcomeWorkspace: () => {},
+      },
       commitStatus: options.commitStatus ?? ((
         patch: StatusPatch,
         legacy: Partial<StatusData>,
@@ -110,6 +121,8 @@ function makeHarness(options: {
     model: {
       selection: () => undefined,
       currentOf: () => undefined,
+      ...options.effectiveSelection === undefined ? {} : { effectiveSelection: options.effectiveSelection },
+      ...options.displayEffort === undefined ? {} : { displayEffort: options.displayEffort },
       defaultSelection: () => undefined,
       defaultUnavailable: () => options.defaultUnavailable === true,
       marker: () => undefined,
@@ -693,6 +706,47 @@ test('R10 A5: Remote session switch / effective-cwd change / unavailable cwd nev
   assert.equal(snap.workspace.cwdUnavailable, true, 'unavailable: the fact is stated in words')
   assert.equal(snap.workspace.branch, undefined, 'unavailable: no branch')
   assert.equal(h.commits.at(-1)!.legacy.branch, '', 'unavailable: legacy branch cleared')
+})
+
+test('Remote effective model and display effort drive all main-surface sinks identically', () => {
+  let effective: { provider: string; model: string; reasoningEffort?: string } | undefined
+    = { provider: 'p', model: 'recorded' }
+  const welcome: Array<{ model?: string }> = []
+  const h = makeHarness({
+    remote: true,
+    currentSessionId: () => 'main',
+    effectiveSelection: () => effective,
+    displayEffort: (selection) => selection.provider === 'p' && selection.model === 'recorded' ? 'low' : undefined,
+    welcome: card => { welcome.push(card) },
+  })
+  // A stale raw status row must never leak into a derivation that has an
+  // authoritative effective-model seam.
+  h.setStatus('main', { sessionId: 'main', cwd: '/host', model: { provider: 'old', model: 'stale' } })
+  h.runtime.refresh()
+  h.runtime.updateWelcomeCard()
+  const first = h.store.snapshot()
+  assert.deepEqual(first.composition.model, {
+    provider: 'p', id: 'recorded', displayName: 'recorded', reasoningEffort: 'low',
+  })
+  assert.match(h.commits.at(-1)!.legacy.model ?? '', /p\/recorded/)
+  assert.match(h.commits.at(-1)!.legacy.model ?? '', /@low/)
+  assert.match(welcome.at(-1)!.model ?? '', /p\/recorded/)
+  assert.match(welcome.at(-1)!.model ?? '', /@low/)
+
+  effective = { provider: 'p', model: 'explicit', reasoningEffort: 'high' }
+  h.runtime.refresh()
+  h.runtime.updateWelcomeCard()
+  assert.match(h.commits.at(-1)!.legacy.model ?? '', /p\/explicit @high/)
+  assert.match(welcome.at(-1)!.model ?? '', /p\/explicit @high/)
+
+  effective = undefined
+  h.runtime.refresh()
+  h.runtime.updateWelcomeCard()
+  assert.deepEqual(h.store.snapshot().composition.model, undefined,
+    'an unknown effective model clears the structured fact')
+  assert.equal(h.commits.at(-1)!.legacy.model, 'no model',
+    'unknown never restores the stale raw status model or the global default')
+  assert.equal(welcome.at(-1)!.model, undefined)
 })
 
 test('R10 A6: the real TuiApp legacy merge + Extension + Footer clear an old branch when a Remote live Session takes over', async (t) => {

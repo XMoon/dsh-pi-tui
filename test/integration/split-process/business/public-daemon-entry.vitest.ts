@@ -169,6 +169,10 @@ test('starts one real public daemon Client and Host from the installed CLI', asy
     const preSubmitEvents = scene.sessionEvents(sessionId) ?? []
     expect(preSubmitEvents.some(event => event.type === 'user/message' || event.type === 'turn/start'),
       'normal cold launch activates one Session with zero user/message or turn/start before input').toBe(false)
+    expect(preSubmitEvents.some(event => event.type === 'model/selection' || event.type === 'request/header'),
+      'configuration observation must not write a model selection or request before input').toBe(false)
+    await waitForFrameMatch(launch, frame => frame.includes('stub/stub'),
+      'public cold Footer shows the real Host model before the first prompt')
 
     await launch.submit('public cold start')
     await scene.waitForSessionEvent(sessionId, 0,

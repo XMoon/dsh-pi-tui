@@ -4710,23 +4710,20 @@ test('Remote production lane: /settings → real About panel → [Copy All] clic
     await waitFor('the content focus took the keyboard', () =>
       mountedFixture.vt.getViewport().join('\n').includes('c copy fact'), 15_000)
 
-    // NEGATIVE CONTROL for the completion rule: a short 100×12 frame makes the
-    // CWD fact's FIRST row the last row of the About content area, so its value
-    // is clipped while the pinned action bar still paints as the last row. A
-    // bar row after the group must never be read as "the value ended".
-    mountedFixture.vt.resize(100, 12)
-    await waitFor('the short About frame paints the clipped CWD fact', () =>
-      mountedFixture.vt.getViewport().join('\n').includes('CWD  '), 15_000)
-    const clippedCwd = mountedFixture.vt.getViewport()
+    // NEGATIVE CONTROL for the completion rule: use the REAL painted CWD first
+    // row as the final body row and retain the REAL pinned action row beneath
+    // it. This isolates the parser's content-bottom contract from viewport
+    // auto-scroll; a bar row after the group is never "the value ended".
+    const completionRows = mountedFixture.vt.getViewport()
+    const cwdRow = completionRows.findIndex(line => line.includes('CWD  '))
+    const completionActionRow = completionRows.findIndex(line => line.includes('c copy fact'))
+    assert.ok(cwdRow >= 0 && completionActionRow > cwdRow)
+    const clippedCwd = [...completionRows.slice(0, cwdRow + 1), completionRows[completionActionRow]!]
     const clipped = aboutCwdPaintedValue(clippedCwd)
     assert.equal(clipped.complete, false,
       `a CWD group clipped by the content bottom is never complete:\n${clippedCwd.join('\n')}`)
     assert.ok(clipped.value !== '' && seedHost.anchorDir.startsWith(clipped.value),
       `the clipped CWD paints a non-empty prefix of the official value: ${JSON.stringify(clipped.value)}`)
-    // Restore the production 100×30 surface the rest of the lane drives.
-    mountedFixture.vt.resize(100, 30)
-    await waitFor('the full-size About frame is restored', () =>
-      /Turns\s+1/.test(mountedFixture.vt.getViewport().join('\n')), 15_000)
 
     mountedFixture.vt.sendInput('\x1b[6~') // PageDown: scroll the painted rows to the bottom.
     await waitFor('the scrolled frame settled', () => {
@@ -4769,6 +4766,8 @@ test('Remote production lane: /settings → real About panel → [Copy All] clic
     // THE EXACT official cwd (not just any line).
     assert.ok(lines.includes(`CWD: ${seedHost.anchorDir}`), `the official cwd rides the payload: ${lines.filter(l => l.startsWith('CWD'))}`)
     assert.match(decoded, /Backend: Remote/u)
+    assert.ok(lines.includes('Provider: smoke'), 'the effective provider rides the About payload')
+    assert.ok(lines.includes('Model: smoke'), 'the effective model rides the About payload')
     // The official lifetime + token groups of the seeded turn.
     assert.ok(lines.includes('Turns: 1'), `the lifetime rides the payload: ${lines.filter(l => /^(Turns|Steps|LLM)/.test(l))}`)
     assert.ok(lines.includes('Steps: 1'))
@@ -5604,6 +5603,64 @@ test('normal public Remote launch activates once before first turn and joins an 
   assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
   assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('early prompt during activation')).length, 1)
   assert.equal(officialCreateDispatches, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
+})
+
+test('normal public Remote activation exposes the real Host model before the first prompt without waiting for the directory', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-effective-model-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  let catalogDispatches = 0
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const models = aggregate.selected.backend.catalog.models
+      const original = models.loadDirectory
+      models.loadDirectory = async function patchedModelDirectory(this: unknown, signal?: AbortSignal) {
+        catalogDispatches += 1
+        catalogEntered.open()
+        await catalogRelease.promise
+        return original.call(this, signal)
+      }
+      life.defer(() => { models.loadDirectory = original })
+    },
+  })
+  life.defer(() => catalogRelease.open())
+  await catalogEntered.promise
+  let actualId: string | undefined
+  await waitFor('activation commits while the model directory is still held', () => {
+    actualId = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+    return actualId !== undefined && fixture.vt.getViewport().join('\n').includes('❯')
+  }, 20_000)
+  assert.ok(actualId !== undefined)
+  assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 1)
+
+  catalogRelease.open()
+  await waitFor('Footer/status expose the real Agent model before any prompt', () => {
+    const app = fixture.runnerApp() as unknown as {
+      statusStore: { snapshot(): { composition?: { model?: { provider?: string; id?: string } } } }
+      welcomeCard: { render(width: number): readonly string[] }
+    }
+    const model = app.statusStore.snapshot().composition?.model
+    return model?.provider === 'smoke' && model.id === 'smoke'
+      && app.welcomeCard.render(120).join('\n').includes('smoke/smoke')
+      && fixture.vt.getViewport().join('\n').includes('smoke/smoke')
+  }, 20_000)
+  const agent = host.ctx.agents.get(SessionId(actualId)) as unknown as {
+    model: { current(): { provider: string; model: string } }
+  }
+  assert.deepEqual(agent.model.current(), { provider: 'smoke', model: 'smoke' })
+  assert.equal(catalogDispatches, 1, 'one initial directory read; no activation barrier or retry loop')
+  for (const event of ['user/message', 'turn/start', 'request/header', 'model/selection'] as const) {
+    assert.equal(hostEventTexts(host, actualId, event).length, 0,
+      `${event} must not be invented by configuration observation`)
+  }
 })
 
 test('normal public Remote launch activates an unselected workspace zero times and reuses an eligible blank on warm launch', async (t) => {

@@ -82,6 +82,11 @@ export interface ModelSelectionDto {
   readonly reasoningEffort?: string
 }
 
+/** The application-owned scheduler for a catalog's background refresh. The
+ *  adapter supplies a synchronous task factory; the composition keeps the
+ *  repository's runDetached/runOwned failure semantics. */
+export type ModelDirectoryTaskScheduler = (label: string, task: () => Promise<unknown>) => void
+
 /** One model row returned by provider discovery (the add-provider wizard). */
 export interface ModelInfoSummary {
   readonly id: string
@@ -123,8 +128,24 @@ export interface ModelCatalog {
    *  `piTuiDefaultModel/saveSelection` Host service (which calls the official
    *  `agentDefaultModel.saveSelection`), never a settings/config-RPC write. */
   saveDefaultSelection(selection: ModelSelectionDto): Promise<WriteOutcome<void>>
-  /** The effective selection of one currently live ordinary Session. */
+  /** The effective selection of one currently live ordinary Session. An
+   *  absent answer means unknown/unavailable, never a guessed default. */
   sessionSelection(sessionId: string): ModelSelectionDto | undefined
+  /** The display-only effort for one effective selection: explicit effort when
+   *  present, otherwise the current directory's exact `(provider, model)`
+   *  advertised default. Never changes the business selection or write payload. */
+  displayEffort?(selection: ModelSelectionDto): string | undefined
+  /** Prove that the current Connection generation's official hydration/ingress
+   *  for this Session has completed. Remote projection faces can retain old
+   *  values while a replacement generation is still resetting. */
+  markSessionCurrent?(sessionId: string): void
+  /** Observe the Host-generation directory for one mounted surface. The
+   *  adapter owns subscription/read coalescing; `schedule` owns detached-task
+   *  failure handling. The returned disposer releases only this observer. */
+  subscribeDirectoryChanges?(
+    listener: () => void,
+    schedule: ModelDirectoryTaskScheduler,
+  ): () => void
   /** Select the next model for one Session. The Host owns provider/model
    *  validation, reasoning-effort normalization, the durable Session-local
    *  commit and the best-effort global-default save; a failed default save

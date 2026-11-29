@@ -158,9 +158,10 @@ test('the Remote /preset picker reads blankness + current from the official proj
   submit(fixture.runnerApp(), '/preset')
   // A BLANK resumed session opens the roster (never the started-session
   // refusal): the current preset row is marked with the projection's value.
-  await waitFor('the preset roster opened on the blank session', () => {
+  await waitFor('the preset roster opened with the projection-owned current chip', () => {
     const text = fixture.vt.getViewport().join('\n')
     return text.includes('m3-4-pr2-preset') && text.includes('m3-4-pr5-alt-preset')
+      && text.includes('[current]')
   }, 15_000)
   // The state chip lives in the row's own value slot (rollout PR5b moved it
   // out of the selected row's description block): the selected row's `>` and
@@ -168,9 +169,8 @@ test('the Remote /preset picker reads blankness + current from the official proj
   const lines = fixture.vt.getViewport().join('\n').split('\n').map(line => line.replace(/\x1b\[[0-9;]*m/g, ''))
   const selectedRow = lines.findIndex(line => line.includes('> ') && line.includes('m3-4-pr2-preset'))
   assert.ok(selectedRow !== -1, 'the recorded preset is the picker\'s selected row')
-  const context = lines.slice(selectedRow, selectedRow + 4).join('\n')
-  assert.ok(context.includes('[current]'),
-    'the projection-owned preset row carries the current chip')
+  assert.ok(lines.some(line => line.includes('m3-4-pr2-preset') && line.includes('[current]')),
+    `the projection-owned preset row carries the current chip:\n${lines.join('\n')}`)
   assert.equal(fixture.override.presentation.sessionFacts.sessionStatus(mainId)?.preset, hostPreset,
     'the official agentPreset projection carries the recorded preset')
 })

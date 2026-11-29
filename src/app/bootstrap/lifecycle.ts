@@ -83,6 +83,9 @@ export interface SurfaceLifecycleDeps {
    * never outlive the surface or commit an exit into a dying Client.
    */
   readonly disposeExitIntent: () => void
+  /** Release the mounted Remote model-directory observer before presentation
+   *  teardown; late reads retain no surface listener. */
+  readonly disposeModelDirectory?: () => void
   readonly disposeViewer: () => void
   readonly clearDraftImages: () => void
   readonly clearDraftFiles: () => void
@@ -166,6 +169,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
     surface,
     abortLifecycle,
     disposeExitIntent,
+    disposeModelDirectory = () => {},
     disposeViewer,
     clearDraftImages,
     clearDraftFiles,
@@ -255,6 +259,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       // (the TUI's physical owner.lock / lease / cooling stack is removed
       // legacy).
       () => abortLifecycle(),
+      () => disposeModelDirectory(),
       // M6 UX PR1: the Client-local Exit Choice and any in-flight Stop wait
       // are retired BEFORE the presentation/app resources they would repaint
       // or commit into.

@@ -30,6 +30,8 @@ interface OpsHarness {
   readonly setStats: (stats: SessionStatsFacts | undefined) => void
   readonly setStatus: (status: SessionStatusProjection | undefined) => void
   readonly setStatsFailure: (message: string | undefined) => void
+  readonly setEffectiveModel: (model: { provider: string; model: string; reasoningEffort?: string } | undefined) => void
+  readonly setDirectoryFailure: (message: string | undefined) => void
   readonly statsCalls: () => number
   readonly contextCalls: () => number
   readonly fireInvalidation: () => void
@@ -49,6 +51,8 @@ function harness(initialSession: string | undefined = undefined): OpsHarness {
     context: { contextWindow: 128_000 },
   }
   let statsFailure: string | undefined
+  let effectiveModel: { provider: string; model: string; reasoningEffort?: string } | undefined
+  let directoryFailure: string | undefined
   let statsCalls = 0
   let contextCalls = 0
   let fireInvalidation: () => void = () => {}
@@ -68,6 +72,8 @@ function harness(initialSession: string | undefined = undefined): OpsHarness {
       return stats
     },
     readSessionStatus: (sessionId) => status !== undefined && status.sessionId === sessionId ? status : undefined,
+    readEffectiveModel: (sessionId) => sessionId === scope?.sessionId ? effectiveModel : undefined,
+    displayModelEffort: (selection) => selection.provider === 'p' ? 'low' : undefined,
     forceContextMeasurementResult: () => {
       contextCalls += 1
       return { value: 12_345, observation: 'fresh' }
@@ -79,17 +85,63 @@ function harness(initialSession: string | undefined = undefined): OpsHarness {
     },
     diag: quietDiag,
   }
+  const modelDirectoryOps = ops as { loadModelDirectory?: () => Promise<unknown> }
   return {
     ops,
     setScope: (sessionId) => { scope = sessionId === undefined ? undefined : liveScope(sessionId) },
     setStats: (next) => { stats = next },
     setStatus: (next) => { status = next },
     setStatsFailure: (message) => { statsFailure = message },
+    setEffectiveModel: (model) => { effectiveModel = model },
+    setDirectoryFailure: (message) => {
+      directoryFailure = message
+      if (message === undefined) delete modelDirectoryOps.loadModelDirectory
+      else modelDirectoryOps.loadModelDirectory = async () => { throw new Error(message) }
+    },
     statsCalls: () => statsCalls,
     contextCalls: () => contextCalls,
     fireInvalidation: () => fireInvalidation(),
   }
 }
+
+test('About reads the effective model and isolates a directory failure from other groups', async () => {
+  const h = harness('main')
+  h.setEffectiveModel({ provider: 'p', model: 'recorded' })
+  h.setDirectoryFailure('directory unavailable')
+  const controller = new AboutStatusController(h.ops)
+  controller.enter()
+  await new Promise<void>(resolve => { setImmediate(resolve) })
+  const view = controller.snapshotView()
+  const facts = view.session as { provider?: string; model?: string; effort?: string }
+  assert.equal(facts.provider, 'p')
+  assert.equal(facts.model, 'recorded')
+  assert.equal(facts.effort, 'low')
+  assert.ok((facts as { stats?: unknown }).stats !== undefined,
+    'a failed model directory read never discards stats')
+
+  h.setStatus(undefined)
+  controller.refresh()
+  await new Promise<void>(resolve => { setImmediate(resolve) })
+  const withoutRawStatus = controller.snapshotView().session as {
+    projectionUnavailable?: boolean; provider?: string; model?: string
+  }
+  assert.equal(withoutRawStatus.projectionUnavailable, true)
+  assert.equal(withoutRawStatus.provider, 'p')
+  assert.equal(withoutRawStatus.model, 'recorded',
+    'the effective-model authority does not depend on the raw status row')
+
+  h.setDirectoryFailure(undefined)
+  h.setEffectiveModel(undefined)
+  controller.refresh()
+  await new Promise<void>(resolve => { setImmediate(resolve) })
+  const cleared = controller.snapshotView()
+  const clearedFacts = cleared.session as { provider?: string; model?: string; effort?: string }
+  assert.equal(clearedFacts.provider, undefined)
+  assert.equal(clearedFacts.model, undefined)
+  assert.equal(clearedFacts.effort, undefined)
+  assert.ok((clearedFacts as { stats?: unknown }).stats !== undefined)
+  controller.dispose()
+})
 
 test('sessionless enter(): no reads, no scope request, the immediate No-active-session frame', () => {
   const h = harness(undefined)

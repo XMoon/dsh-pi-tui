@@ -469,11 +469,11 @@ test('an absent `model` projection fact is passed THROUGH, never rendered as a b
     status.indexOf('const updateWelcomeCard = ('),
     status.indexOf('const updateWelcomeCard = (') + 1600,
   )
-  // The Remote welcome branch: a present sessionStatus with an ABSENT model
-  // field passes NO model fact (the card then omits the line) — it must not
-  // synthesize a definitive business value.
-  assert.ok(branch.includes('...facts.model === undefined'),
-    'the absent model fact is spread away, not replaced')
+  // The Remote welcome branch: an unavailable EFFECTIVE model fact passes no
+  // model fact (the card then omits the line). A legally empty Session may use
+  // the current Host default, but unknown must never synthesize a value.
+  assert.ok(branch.includes('...selection === undefined ? {} : { model: modelLabelOf(selection) }'),
+    'the absent effective model fact is spread away, not replaced')
   assert.equal(branch.includes("'unconfigured'"),
     false, 'an unavailable projection must never become "unconfigured"')
   assert.equal(branch.includes('???'), false)

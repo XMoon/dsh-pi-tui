@@ -419,6 +419,43 @@ test('persists sessionless model defaults in Host receive order and reconciles a
     expect(requestHeader?.data?.header?.config?.model).toBe(TARGET_MODEL)
     expect(assistantSeq).toBeLessThan(turnEndSeq)
 
+    // A live Session keeps its recorded route while a sessionless peer follows
+    // the Host default change through the ordinary model-configuration path.
+    const clientE = await scene.startClient({
+      label: 'model-defaults-e',
+      ...clientDirectories(scene, 'model-defaults-e'),
+    })
+    uiClients.push(clientE)
+    await waitForFrame(clientE, frame => frame.includes(`${PROVIDER}/${TARGET_MODEL}`),
+      'model-defaults E sessionless cold model', 60_000)
+    const defaultSwitcher = await scene.startClient({
+      label: 'model-defaults-default-switcher',
+      ...clientDirectories(scene, 'model-defaults-default-switcher'),
+    })
+    uiClients.push(defaultSwitcher)
+    await assertHostDefaultRoute(defaultSwitcher, TARGET_MODEL, BASE_MODEL, 'model-defaults switcher baseline')
+    const eventsBeforeDefaultSwitch = scene.sessionEvents(sessionId) ?? []
+    await saveDefaultModel(defaultSwitcher, BASE_MODEL, 'model-defaults switcher changes Host default')
+    await waitForFrame(clientE, frame => frame.includes(`${PROVIDER}/${BASE_MODEL}`),
+      'model-defaults E follows the new Host default without a Session', 60_000)
+    await waitForFrame(clientC, frame => frame.includes(`${PROVIDER}/${TARGET_MODEL}`),
+      'model-defaults C keeps its recorded selection after the peer default change', 60_000)
+    const eventsAfterDefaultSwitch = scene.sessionEvents(sessionId) ?? []
+    expect(eventsAfterDefaultSwitch.filter(event => event.type === 'model/selection').length,
+      'a peer default change must not write a Session model selection').toBe(
+      eventsBeforeDefaultSwitch.filter(event => event.type === 'model/selection').length,
+    )
+    expect(eventsAfterDefaultSwitch.filter(event => event.type === 'request/header').length,
+      'a display refresh must not fabricate a model request').toBe(
+      eventsBeforeDefaultSwitch.filter(event => event.type === 'request/header').length,
+    )
+    expect((await clientC.waitForSurfaceStatus(
+      record => record.openSessionId === sessionId,
+      'model-defaults C keeps the same Session across the peer default change',
+    )).openSessionId).toBe(sessionId)
+
+    await exitClientNormally(defaultSwitcher, 'model-defaults-default-switcher')
+    await exitClientNormally(clientE, 'model-defaults-e')
     await exitClientNormally(clientC, 'model-defaults-c')
     await scene.stopHost(host2)
   } catch (error) {
