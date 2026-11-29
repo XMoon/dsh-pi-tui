@@ -571,11 +571,10 @@ test('compensates a failed finalization without leaking a live Client or witness
       .rejects.toThrow(/qualification Client|live or un-finished/u)
     await assertAuthenticatedCurrentHost(scene, host)
 
-    // The Host is still Ready, the drifted Client is connected, the witness is
-    // live and the mutation is registered: FINALIZE must refuse and hand the
-    // whole Scene to the joined compensation path.
+    // The Worker owns no ordinary Client here; the live qualification Client,
+    // witness and mutation must still make FINALIZE fail.
     finalizeRequested = true
-    const failure = await scene.request('FINALIZE', { clientsClosed: false }, 240_000)
+    const failure = await scene.request('FINALIZE', { clientsClosed: true }, 240_000)
       .then(() => undefined, error => asError(error))
     expect(failure, 'a finalization with live qualification state must fail').toBeDefined()
     const exit = await scene.waitSupervisorExit()
