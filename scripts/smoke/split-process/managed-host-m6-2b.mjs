@@ -342,6 +342,22 @@ function unitDefinitionAbsent(path) {
   }
 }
 
+/** Kill exact-home detached processes only while the canonical unit path is absent. */
+export function cleanupDetachedScopes(scopes, kill = killIsolatedProcesses) {
+  return scopes.map(({ unitPath, dshHome }) => {
+    try {
+      lstatSync(unitPath)
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        kill(dshHome)
+        return { killInvoked: true }
+      }
+      return { killInvoked: false, error: `the detached unit path could not be inspected; preserving it and refusing the process kill: ${unitPath}` }
+    }
+    return { killInvoked: false, error: `a detached service definition is present; preserving it and refusing the process kill: ${unitPath}` }
+  })
+}
+
 /** Refuse a pre-existing path (including a dangling link) or loaded same-name job. */
 function admitManagedUnit(installation, runtimeDir) {
   const facts = unitFactsFor(installation)
@@ -569,7 +585,14 @@ export async function runManagedHostConcurrentColdStart({ installation, trace, d
     await b.exitWithin(60_000)
     await a.dispose()
     await b.dispose()
-    killIsolatedProcesses(dshHome)
+    const cleanupErrors = cleanupDetachedScopes([{ unitPath, dshHome }])
+      .flatMap(outcome => outcome.error === undefined ? [] : [outcome.error])
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result
@@ -793,6 +816,8 @@ export async function runManagedHostFallback({ installation, trace, dshHome }) {
   const scopeDir = join(dshHome, 'run', 'dsh-pi-tui', scopeId)
   assert(unitDefinitionAbsent(unitPath), 'the basic-daemon case must begin with no installed unit')
   const screen = new PublicDshScreen(installation, 'daemon')
+  let result
+  let failure
   try {
     await waitForCounts(dshHome, counts => counts.host >= 1 && counts.client >= 1, 'one independent Host + one Client', 90_000)
     await screen.waitForAny(['type a message', '╭'], 'the independent Client', 120_000)
@@ -809,9 +834,20 @@ export async function runManagedHostFallback({ installation, trace, dshHome }) {
     await sleep(500)
     assert(hostPids(dshHome).length >= 1, 'the independent Host died when the Client exited')
     trace('managed-host-basic-daemon-process', { scopeId })
-    return { status: 'PASS', scope: 'REAL_BASIC_DAEMON_L6', usesDetachedSpawn: true, hostLogPrivate, hostSurvivesClientExit: true, noUnitCreated: true }
+    result = { status: 'PASS', scope: 'REAL_BASIC_DAEMON_L6', usesDetachedSpawn: true, hostLogPrivate, hostSurvivesClientExit: true, noUnitCreated: true }
+  } catch (error) {
+    failure = error
   } finally {
     await screen.dispose()
-    killIsolatedProcesses(dshHome)
+    const cleanupErrors = cleanupDetachedScopes([{ unitPath, dshHome }])
+      .flatMap(outcome => outcome.error === undefined ? [] : [outcome.error])
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
+    }
   }
+  if (failure !== undefined) throw failure
+  return result
 }

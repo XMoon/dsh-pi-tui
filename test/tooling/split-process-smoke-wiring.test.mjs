@@ -43,7 +43,7 @@ import {
 import { pinnedSdkVersion } from '../../scripts/lib/split-smoke-sdk.mjs'
 import { HOST_ONLY_PATCH } from '../../src/app/remote-process/local-host-entry.ts'
 import { encodeUnitValue } from '../../src/app/remote-process/local-host-manager.ts'
-import { cleanupOutcomeError, killVerifiedHost, managedHostGateReason, stopAndRemoveManagedUnit, unitBelongsToRun, unitFileSafetyError } from '../../scripts/smoke/split-process/managed-host-m6-2b.mjs'
+import { cleanupDetachedScopes, cleanupOutcomeError, killVerifiedHost, managedHostGateReason, stopAndRemoveManagedUnit, unitBelongsToRun, unitFileSafetyError } from '../../scripts/smoke/split-process/managed-host-m6-2b.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const SCRIPT = join(ROOT, 'scripts', 'split-process-smoke.mjs')
@@ -928,6 +928,36 @@ test('cleanup actually stops and removes this run\u2019s unit and refuses foreig
   assert.equal(reloadFail.result.reason, 'reload-failed')
   assert.equal(reloadFail.result.fileRemoved, true)
   assert.equal(existsSync(reloadFail.unitPath), false)
+})
+
+test('detached cleanup kills exact-home processes only while the canonical unit path is absent', t => {
+  const root = testLifecycle(t).tempDir('m62b-detached-cleanup-')
+  const absent = join(root, 'absent.service')
+  const present = join(root, 'present.service')
+  const dangling = join(root, 'dangling.service')
+  writeFileSync(present, '[Service]\n', { mode: 0o600 })
+  symlinkSync(join(root, 'missing-target'), dangling)
+  const killed = []
+  const kill = dshHome => killed.push(dshHome)
+
+  assert.deepEqual(cleanupDetachedScopes([{ unitPath: absent, dshHome: 'scope-a' }], kill), [{ killInvoked: true }])
+  assert.deepEqual(killed, ['scope-a'])
+
+  killed.length = 0
+  for (const unitPath of [present, dangling]) {
+    const [outcome] = cleanupDetachedScopes([{ unitPath, dshHome: 'scope-a' }], kill)
+    assert.equal(outcome.killInvoked, false)
+    assert.match(outcome.error, /service definition is present/u)
+  }
+  assert.deepEqual(killed, [], 'a present or dangling definition must prevent the detached kill')
+
+  const outcomes = cleanupDetachedScopes([
+    { unitPath: present, dshHome: 'scope-a' },
+    { unitPath: absent, dshHome: 'scope-b' },
+  ], kill)
+  assert.equal(outcomes[0].killInvoked, false)
+  assert.equal(outcomes[1].killInvoked, true)
+  assert.deepEqual(killed, ['scope-b'], 'one scope conflict must not skip the other scope cleanup')
 })
 
 test('the B13 crash kill is authorized only for the verified unit MainPID and Host identity', () => {

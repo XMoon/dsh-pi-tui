@@ -25,7 +25,7 @@ import { findIsolatedProcesses, killIsolatedProcesses } from '../../lib/split-sm
 import { createSplitSmokeProfile } from '../../lib/split-smoke-profile.mjs'
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
 import { hostAssistantHasText, hostSessionEvents, hostUserTexts } from '../../lib/split-smoke-sessions.mjs'
-import { cleanupOutcomeError, installedArtifactBuildId, managedHostGateReason, stopAndRemoveManagedUnit } from './managed-host-m6-2b.mjs'
+import { cleanupDetachedScopes, cleanupOutcomeError, installedArtifactBuildId, managedHostGateReason, stopAndRemoveManagedUnit } from './managed-host-m6-2b.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 
@@ -260,10 +260,6 @@ function cleanupCase(installation, trace) {
   const cleanup = stopAndRemoveManagedUnit(installation, trace)
   if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(installation.dshHome)
   return cleanupOutcomeError(cleanup)
-}
-
-function cleanupDetachedCase(installation) {
-  killIsolatedProcesses(installation.dshHome)
 }
 
 /** The stable NOT_VERIFIED result for an environment that cannot qualify. */
@@ -615,7 +611,14 @@ export async function runDaemonControlProcessFallback({ installation, trace, dsh
   } catch (error) {
     failure = error
   } finally {
-    cleanupDetachedCase(installation)
+    const cleanupErrors = cleanupDetachedScopes([{ unitPath, dshHome: installation.dshHome }])
+      .flatMap(outcome => outcome.error === undefined ? [] : [outcome.error])
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result
@@ -819,8 +822,16 @@ export async function runDaemonControlConcurrentControls({ installation, trace, 
     failure = error
   } finally {
     if (seat !== undefined) await new Promise(resolve => seat.close(resolve))
-    cleanupDetachedCase(installation)
-    cleanupDetachedCase(second)
+    const cleanupErrors = cleanupDetachedScopes([
+      { unitPath: unitPathA, dshHome: installation.dshHome },
+      { unitPath: unitPathB, dshHome: second.dshHome },
+    ]).flatMap(outcome => outcome.error === undefined ? [] : [outcome.error])
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result
