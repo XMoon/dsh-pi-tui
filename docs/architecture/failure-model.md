@@ -20,8 +20,8 @@ A real surface fatal attempts one private incident artifact at
 `$DSH_HOME/logs/pi-tui-client/startup-*.log` (disabled by `DSH_PI_TUI_LOG=off`
 or an empty value). POSIX uses directory `0700` / file `0600`; Windows creates
 its private directory with a protected owner-only DACL and verifies the file's
-inherited ACL before writing any payload. Existing objects must satisfy the
-[shared private-object policy](./host-client.md#split-process-local-host-transport).
+inherited ACL before writing any payload. Windows product-owned objects must
+satisfy the [shared private-object policy](./host-client.md#split-process-local-host-transport).
 The user's shared `logs` parent is never chmodded or ACL-rewritten; on Windows
 it may be a user-chosen junction/symlink resolving to an ordinary directory.
 The artifact contains bounded, redacted error details and cause chains, not a
@@ -42,7 +42,6 @@ FACTORY that is invoked SYNCHRONOUSLY before the helper returns:
   task-classified recoverable failure.
 - `runOwned(label, () => task, { isCancellation?, onResult, onCancel, onError })`
   — result-consuming work, with the distinct failure phases below.
-  The user-shell settlement rules remain in [surface-input.md](./surface-input.md).
 
 Why a synchronous factory: ownership actions (e.g. Ctrl+G's `stop()`) take
 effect immediately, and a synchronous throw is converted to a rejection and
