@@ -894,8 +894,15 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(recoveredRoster).toEqual(beforeFailure)
         expect(recoveredRoster.find(row => row.sessionId === sessionId)?.title).toBe('native sibling title')
 
-        let releaseResponse: (() => void) | undefined
         let responseArrived = false
+        let responseReleased = false
+        let releaseResponse!: () => void
+        const heldResponse = new Promise<void>(resolve => {
+          releaseResponse = () => {
+            responseReleased = true
+            resolve()
+          }
+        })
         let currentRosterCount = 0
         let pendingList: Promise<NativeResult<readonly NativeSessionSummary[]>> | undefined
         let heldListHit = false
@@ -908,17 +915,19 @@ test('qualifies the installed Native Client business and interaction paths', { t
               heldListHit = true
               const response = await originalFetch(input, init)
               responseArrived = true
-              const signal = init.signal ?? undefined
-              let onAbort: (() => void) | undefined
-              try {
-                await new Promise<void>((resolve, reject) => {
-                  releaseResponse = resolve
-                  onAbort = () => reject(signal?.reason)
-                  signal?.addEventListener('abort', onAbort, { once: true })
-                  if (signal?.aborted) onAbort()
-                })
-              } finally {
-                if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort)
+              if (!responseReleased) {
+                const signal = init.signal ?? undefined
+                let onAbort: (() => void) | undefined
+                try {
+                  await new Promise<void>((resolve, reject) => {
+                    onAbort = () => reject(signal?.reason)
+                    signal?.addEventListener('abort', onAbort, { once: true })
+                    if (signal?.aborted) onAbort()
+                    void heldResponse.then(resolve)
+                  })
+                } finally {
+                  if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort)
+                }
               }
               return response
             }
@@ -943,8 +952,15 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(oldSocket.readyState).not.toBe(1)
         } finally {
           globalThis.fetch = originalFetch
-          releaseResponse?.()
-          await pendingList?.catch(() => undefined)
+          releaseResponse()
+          try {
+            if (!responseArrived && client !== undefined) {
+              await client.close()
+              client = undefined
+            }
+          } finally {
+            await pendingList?.catch(() => undefined)
+          }
         }
         const postRollover = defined(await waitFor('Session observer recovery after list generation drop', () => views.at(-1),
           result => result?.kind === 'ok' && result.value.window.revision > initialRevision), 'Session observer recovery')
