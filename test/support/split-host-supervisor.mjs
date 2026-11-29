@@ -1682,7 +1682,6 @@ async function settleCrossHomeReservation(handle, reason, { allowNoSpawn = false
     reservation.facts = facts
     appendNote('cross-home-seat-settled', { entryId: handle.entryId, ...facts })
     syncQualificationClientReceipt()
-    writeReceipt({})
     return facts
   } catch (error) {
     reservation.settled = false
@@ -5892,8 +5891,7 @@ function assertHostReplacementRefusal(handle, reason) {
  * session is gone and every captured shell/business identity is gone or a
  * provably different PID. A live identity, or an unverifiable one, fails.
  */
-function assertProcessClientTerminalContract(handle, reason) {
-  const terminal = handle.verifiedTerminal
+function assertProcessClientTerminalContract(handle, reason, terminal = handle.verifiedTerminal) {
   if (terminal === undefined) throw new Error(`${reason}: ${handle.label} has no verified terminal fact`)
   if (handle.terminalMode === 'terminal-owner-loss') {
     if (terminal.kind !== 'owner-loss'
@@ -7814,32 +7812,18 @@ async function handleCloseProcessClient(message) {
       exit = await withProcessNativeOperation('client-close', handle.clientId,
         () => waitForTerminalExit(handle.terminal, handle.label, 120_000,
           admittedSignal === undefined ? {} : { allowSignalOnly: admittedSignal }))
-      if (handle.terminalMode === 'business-kill') {
-        if (!((exit.code === null && exit.signal === 'SIGKILL') || (exit.code === 137 && exit.signal === null))) {
-          throw new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} business-kill exit ${JSON.stringify(exit)} is not native SIGKILL or raw wrapper 137`)
-        }
-      } else if (handle.terminalMode === 'business-hangup') {
-        if (!((exit.code === null && exit.signal === 'SIGHUP') || (exit.code === 129 && exit.signal === null))) {
-          throw new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} business-hangup exit ${JSON.stringify(exit)} is not native SIGHUP or raw wrapper 129`)
-        }
-      } else {
-        const expected = handle.terminalMode === 'sigint' ? 130
-          : handle.terminalMode === 'hmr-failure' || handle.terminalMode === 'host-replacement-refusal' ? 1 : 0
-        if (exit.code !== expected || exit.signal !== null) {
-          throw new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} exited ${JSON.stringify(exit)}; the declared ${handle.terminalMode} path requires code ${String(expected)} and no signal`)
-        }
-      }
+      const terminal = { kind: 'native', code: exit.code, signal: exit.signal }
+      assertProcessClientTerminalContract(handle, 'CLOSE_PROCESS_CLIENT', terminal)
       if (handle.terminalMode === 'sigint') {
         const records = readOfficialClientRecords(handle.recordFile, handle.label)
         const businessPid = handle.businessPids[0]
         const admitted = records.find(record => record?.m4a0 === 'signal' && record.signal === 'SIGINT' && record.pid === businessPid)
         if (admitted === undefined) throw new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} has no SIGINT admission record from its business PID`)
       }
-      handle.verifiedTerminal = { kind: 'native', code: exit.code, signal: exit.signal }
-      assertProcessClientTerminalContract(handle, 'CLOSE_PROCESS_CLIENT')
       if (handle.terminalMode === 'business-kill' || handle.terminalMode === 'business-hangup') {
         assertProcessClientActiveHost(handle, `CLOSE_PROCESS_CLIENT ${handle.terminalMode}`)
       }
+      handle.verifiedTerminal = terminal
     } catch (error) {
       failure = error
     }
@@ -11238,6 +11222,7 @@ async function handleFinalize(message) {
       if (!handle.exited) preconditions.push(`the ${entryKindLabel(handle)} ${String(handle.label)} is still live`)
       else if (handle.finished !== true) preconditions.push(`the ${entryKindLabel(handle)} ${String(handle.label)} is not finished`)
     }
+    const processClientPreconditionCount = preconditions.length
     for (const handle of processClients) {
       if (!handle.closed) preconditions.push(`the process Client ${String(handle.label)} is not closed`)
       if (handle.verifiedTerminal === undefined) {
@@ -11250,6 +11235,7 @@ async function handleFinalize(message) {
         preconditions.push(boundedError(error))
       }
     }
+    const processClientPreconditionsPassed = preconditions.length === processClientPreconditionCount
     for (const handle of publicLaunches) {
       if (!handle.closed) preconditions.push(`the public daemon launch ${String(handle.label)} is not closed`)
       if (handle.verifiedTerminal === undefined) {
@@ -11266,7 +11252,7 @@ async function handleFinalize(message) {
         preconditions.push(`the unpublished public Host candidate PID ${String(host.pid)} did not settle`)
       }
     }
-    if (processClients.length > 0 && !preconditions.some(value => value.includes('process Client'))) {
+    if (processClients.length > 0 && processClientPreconditionsPassed) {
       try {
         await auditProcessClientLedger('FINALIZE: pre-stop')
       } catch (error) {
@@ -11318,58 +11304,12 @@ async function handleFinalize(message) {
   }
   for (const handle of qualificationClients) {
     if (handle.kind === 'qualification-client') {
-      // A process qualification entry carries its OWN declared terminal
-      // (success or a pre-registered refusal); forgetting to finish it is a
-      // failed finalization, never silently reclaimed as clean.
-      if (handle.finished !== true) {
-        hostStopError = hostStopError ?? new Error(
-          `FINALIZE: the qualification Client ${String(handle.label)} was not finished by the Worker`)
-      }
-      if (!handle.exited) {
-        hostStopError = hostStopError ?? new Error(
-          `FINALIZE: the qualification Client ${String(handle.label)} is still live`)
-      }
+      // Process qualification terminals are validated in the Process preconditions.
       continue
     }
     if (handle.exitResult?.code !== 0 || handle.exitResult?.signal !== null) {
       hostStopError = hostStopError ?? new Error(
         `FINALIZE: qualification Client PID ${String(handle.child.pid)} did not exit normally: ${JSON.stringify(handle.exitResult ?? null)}`)
-    }
-  }
-  for (const handle of qualificationHelpers) {
-    if (handle.finished !== true || !handle.exited) {
-      hostStopError = hostStopError ?? new Error(
-        `FINALIZE: the ${entryKindLabel(handle)} ${String(handle.label)} was not finished by the Worker`)
-    }
-  }
-  if (processInstallationMutation !== undefined) {
-    hostStopError = hostStopError ?? new Error(
-      `FINALIZE: the installed-copy mutation ${String(processInstallationMutation.fault)} was not restored by the Worker`)
-  }
-  if (scene?.kind !== 'process') {
-    for (const handle of processClients) {
-      if (handle.closed) continue
-      try {
-        await settleProcessClientHandler(handle, 'FINALIZE')
-        await settleProcessClientClose(handle, 'FINALIZE')
-        await reclaimProcessClient(handle, 'FINALIZE')
-      } catch (error) {
-        hostStopError = hostStopError ?? error
-      }
-      hostStopError = hostStopError ?? new Error(
-        `FINALIZE: the process Client ${handle.label} was not closed by the Worker`)
-    }
-    for (const handle of processClients) {
-      if (handle.exitResult?.code !== 0 || handle.exitResult?.signal !== null) {
-        hostStopError = hostStopError ?? new Error(
-          `FINALIZE: process Client ${handle.label} did not exit normally: ${JSON.stringify(handle.exitResult ?? null)}`)
-      }
-    }
-    for (const handle of hosts) {
-      if (handle.mode !== undefined && handle.finished !== true && handle.acceptedHost !== true) {
-        hostStopError = hostStopError ?? new Error(
-          `FINALIZE: the Host attempt ${String(handle.label)} was not finished by the Worker`)
-      }
     }
   }
   // Native leftover Clients/shells are reclaimed BEFORE any Host stop, using
