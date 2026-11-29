@@ -168,7 +168,13 @@ function modelHarness(): ModelHarness {
       return defaultModelResult as unknown as PiTuiDefaultModelSaveCall
     },
   }
-  const generation = createObservableGenerationHarness()
+  const generationCore = createObservableGenerationHarness()
+  // The official Session domain clears every projection store BEFORE notifying
+  // generation listeners; model this ordering in the adapter fixture.
+  const generation: GenerationHarness = {
+    source: generationCore.source,
+    set: (value) => { projection = undefined; generationCore.set(value) },
+  }
   const directoryListeners = new Map<RemoteModelDirectoryEvent, Set<() => void>>()
   const directoryEvents: RemoteModelDirectoryEvents & { emit(event: RemoteModelDirectoryEvent): void; listenerCount(): number } = {
     $on: (event, listener) => {
@@ -315,6 +321,19 @@ test('sessionSelection distinguishes an absent projection from a legal empty sel
     'a malformed next value is not masked by lastUsed or the default')
 })
 
+test('an invalid Host default is unknown while a valid recorded selection stays readable', async () => {
+  const harness = modelHarness()
+  harness.setCatalogResult({ ok: true, value: { ...DIRECTORY, default: { provider: '', model: '' } } })
+  await harness.catalog.loadDirectory()
+  harness.setProjection({ lastUsed: null, next: null })
+  assert.equal(harness.catalog.defaultSelection(), undefined)
+  assert.equal(harness.catalog.sessionSelection('session-a'), undefined,
+    'the legacy empty-string default sentinel is never an effective selection')
+  harness.setProjection({ lastUsed: null, next: { provider: 'p', model: 'recorded' } })
+  assert.deepEqual(harness.catalog.sessionSelection('session-a'), { provider: 'p', model: 'recorded' },
+    'an invalid directory default must not mask a valid recorded binding fact')
+})
+
 test('a retained binding reads without a runner while mounted display requires exact proof', () => {
   const harness = modelHarness()
   harness.setBinding('session-b', true)
@@ -360,10 +379,7 @@ test('a replaced generation hides the old face until official reset and arrival'
   assert.deepEqual(harness.catalog.sessionSelection('session-a'), { provider: 'p', model: 'recorded' })
   harness.generation.set({ id: 2 })
   assert.equal(harness.catalog.sessionSelection('session-a'), undefined,
-    'the pre-reset face may still contain the previous Host value')
-  harness.setProjection(undefined)
-  assert.equal(harness.catalog.sessionSelection('session-a'), undefined,
-    'official reset with no fresh baseline is unknown, never the default')
+    'the official ordered reset clears the old face before the new baseline arrives')
   harness.setProjection({ lastUsed: null, next: { provider: 'p', model: 'fresh' } })
   assert.deepEqual(harness.catalog.sessionSelection('session-a'), { provider: 'p', model: 'fresh' },
     'a fresh public face snapshot admits the retained binding again')
