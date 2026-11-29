@@ -9,8 +9,8 @@ agent, and definitions registered through an agent-scoped context are visible
 only to that agent (they can shadow same-name globals). The skill catalog is
 agent-scoped too (`agentPresets.serviceFor(agent, 'skills')`), and only
 human-invocable skills may reach a human entry. A cold start with no `--session`
-has no agent, so the first completion list must still see preset-scoped commands
-and human skills without creating an Agent, a session or a turn.
+has no agent, so global commands and the effective preset's human skills must
+be discoverable without creating an Agent, a Session or a Turn.
 
 ## Cold discovery: the standing scope
 
@@ -30,30 +30,14 @@ with one explicit selection notice, never a fabricated complete empty catalog.
 If an upstream capability disappears, the affected commands are merely absent;
 the TUI never fails to start.
 
-```text
---session start:
-  loader.await()
-    -> resolveInitialCatalog()          (prefetch the resumed agent's catalog)
-    -> startProcessTui()
-    -> registerTuiCommands(runner, snapshot)   (one synchronous commit)
-    -> first input sees the full effective catalog
-
-deferred start (no --session), Direct:
-  loader.await()
-    -> resolveInitialCatalog()          (cold HUMAN SKILL catalog through the
-    -> startProcessTui()                 effective preset's STANDING SCOPE/key)
-    -> registerTuiCommands(runner, skills)
-    -> first input: global commands + standing skill wrappers
-    -> the first real session's coordinator refresh swaps in the LIVE
-       surface BEFORE the submission is dispatched (ensureSession awaits it)
-
-deferred start (no --session), Remote:
-  mount (no Session)
-    -> Host Workspace preflight confirms the launch directory
-    -> CatalogRefreshCoordinator preset refresh (Host standing read)
-    -> Use directory / Add directory commits a new WorkspaceId
-    -> the coordinator refresh is re-issued for that NEW target
-```
+Direct prefetches the resumed Agent's effective catalog, or the sessionless
+standing human-skill catalog, before mounting; successful snapshots install
+synchronously before the first input. The resumed catalog path is read-only.
+Remote instead reads the resumed Session's live catalog during surface
+initialization, or refreshes the standing catalog after Host Workspace preflight
+confirms a WorkspaceId. A new Workspace target refreshes that standing catalog.
+The first real Session's live refresh is awaited before its first submission;
+a failed read keeps the truthful degradation/transition state.
 
 ## Refresh ownership
 
@@ -84,9 +68,10 @@ After mount, one `CatalogRefreshCoordinator` owns every refresh:
   its Host startup frame re-reads the CURRENT target (Live or Sessionless), so
   a Sessionless reconnect also refreshes.
 
-Each refresh is an explicit request naming its target; a new request aborts the
-active one and only the latest epoch may commit, so a stale standing result can
-never replace a live-Agent result. `skills/change` bursts are coalesced by
+Each refresh names its target; only the latest epoch with a current owner,
+lifecycle and captured transport identity may commit. A new request aborts the
+active one; cancellation is debug-only, and a stale standing result can never
+replace a live-Agent result. `skills/change` bursts are coalesced by
 `CoalescingRefreshGate` (at most two reads per burst; the follow-up read
 observes the current ownership).
 
@@ -314,50 +299,32 @@ or offer the Account flow as a generic provider credential.
 1. **Chat owner invariant** — only resume, `ensureSession()`, `/new`, `/fork`
    and session switches may write `liveHandle`/`liveAgent`. Catalog discovery
    NEVER does.
-2. **No discovery Agent or session** — cold paths only take the official
-   `agentPresets.acquireScope()` lease and read `snapshot()`/`list()`; nothing
-   calls `agents.create()` for a catalog. If those capabilities disappear,
-   degrade (missing commands), never probe.
-3. **No durable side effects from opening the TUI** — the deferred start
-   creates no agent and writes no session; the resumed path only READS.
-4. **Detached data only** — a snapshot carries command display fields and skill
+2. **Detached data only** — a snapshot carries command display fields and skill
    name/description, frozen. Never handlers, definitions, skill bodies,
    services, agents, providers, scope keys or locators. Execution always re-binds
    to the live agent (`commands.execute(realAgent, ...)`; `loadSkill` re-`get`s
    and re-checks `isUserInvocable`).
-5. **Standing-scope authority** — a cold preset catalog uses the exact
-   `ScopeKey` returned by the official `agentPresets.acquireScope()` lease,
-   released after the read, and the exact location identity the backend owns
-   (Direct: co-located directory; Remote: the confirmed Host WorkspaceId
-   resolved by the Host). The live surface uses the agent object. A real
-   Agent's view always replaces the cold snapshot.
-6. **Claims** — the completion list IS the advertised set. The dispatch
+3. **Claims** — the completion list IS the advertised set. The dispatch
    captures `wasAdvertised` BEFORE any session creation; an advertised command
    missing from the real session is consumed with an explicit error and never
    sent to the model as a plain message (`shouldConsumeAdvertisedMiss`); that
    determined non-execution returns the COMPLETE submitted line (staged
    attachments included) to the editor.
-7. **Transitions** — on a target change, scoped previews clear and old skill
+4. **Transitions** — on a target change, scoped previews clear and old skill
    wrappers become `[skill: revalidating]` transition commands whose handler
    re-fetches from the current agent. A submitted skill name can never fall
    through to a plain model message mid-switch; a failed read keeps the
    transitions.
-8. **Latest wins** — a stale live session or stale standing result can never
-   overwrite a newer catalog (epoch + lifecycle signal + target owner).
-   Cancellation is debug-only.
-9. **The first session installs the real catalog before its first submission**
-   — `ensureSession()` awaits the coordinator refresh from the REAL agent.
-10. **Failure totality** — no refresh escapes as an unhandled rejection;
+5. **Failure totality** — no refresh escapes as an unhandled rejection;
     `/preset`/`/reload` await their attempt and report outcomes; the
     `skills/change` handler routes through `runOwned`.
 
 ## Known limitations
 
-- Without `--session`, the first completion list adds preset-scoped commands and
-  skills from the STANDING scope only. Effective COMMAND discovery (including
-  `/plan` and `/compact`) stays out of scope, and a custom preset that replaces
-  the host `skills` service with a realm-private registry is not addressable
-  cold; the authoritative view arrives with the first real session.
+- Without a live Session, the standing catalog adds human skills, not effective
+  Agent-scoped commands (including `/plan` and `/compact`). A custom preset
+  replacing the Host `skills` service with a realm-private registry is not
+  addressable cold; the authoritative view arrives with the first real Session.
 - `commands.list(undefined)` (the global layer) is an in-process behavior
   isolated in `listGlobalCommands()`; never forward that cast to a remote RPC.
 
