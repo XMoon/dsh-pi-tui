@@ -88,6 +88,7 @@ function observeDirectory(catalog: RemoteModelCatalog, listener: () => void = ()
     dispose,
     pending: () => tasks.length,
     settle: async () => { const task = tasks.shift(); if (task !== undefined) await task },
+    settleLast: async () => { const task = tasks.pop(); if (task !== undefined) await task },
     flush: async () => {
       while (tasks.length > 0) await tasks.shift()!
     },
@@ -168,14 +169,22 @@ function modelHarness(): ModelHarness {
     },
   }
   const generation = createObservableGenerationHarness()
-  const directoryListeners = new Set<() => void>()
+  const directoryListeners = new Map<RemoteModelDirectoryEvent, Set<() => void>>()
   const directoryEvents: RemoteModelDirectoryEvents & { emit(event: RemoteModelDirectoryEvent): void; listenerCount(): number } = {
-    $on: (_event, listener) => {
-      directoryListeners.add(listener)
-      return () => { directoryListeners.delete(listener) }
+    $on: (event, listener) => {
+      let listeners = directoryListeners.get(event)
+      if (listeners === undefined) {
+        listeners = new Set()
+        directoryListeners.set(event, listeners)
+      }
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size === 0) directoryListeners.delete(event)
+      }
     },
-    emit: () => { for (const listener of [...directoryListeners]) listener() },
-    listenerCount: () => directoryListeners.size,
+    emit: (event) => { for (const listener of [...(directoryListeners.get(event) ?? [])]) listener() },
+    listenerCount: () => [...directoryListeners.values()].reduce((count, listeners) => count + listeners.size, 0),
   }
   const catalog = new RemoteModelCatalog(
     session,
@@ -185,7 +194,6 @@ function modelHarness(): ModelHarness {
     piTuiDefaultModel,
     directoryEvents,
   )
-  catalog.markSessionCurrent('session-a')
   return {
     catalog,
     generation,
@@ -307,14 +315,19 @@ test('sessionSelection distinguishes an absent projection from a legal empty sel
     'a malformed next value is not masked by lastUsed or the default')
 })
 
-test('a newly addressed binding is unknown until its official hydration is admitted', () => {
+test('a retained binding reads without a runner while mounted display requires exact proof', () => {
   const harness = modelHarness()
   harness.setBinding('session-b', true)
   harness.setProjection({ lastUsed: null, next: { provider: 'p', model: 'cached-b' } })
-  assert.equal(harness.catalog.sessionSelection('session-b'), undefined,
-    'a cached face on a newly addressed Session is not currentness proof')
+  assert.deepEqual(harness.catalog.sessionSelection('session-b'), { provider: 'p', model: 'cached-b' },
+    'an ordinary retained Session is not gated by UI-runner state')
+  assert.equal(harness.catalog.displaySessionSelection!('session-b'), undefined,
+    'the mounted display still waits for exact current binding proof')
   harness.catalog.markSessionCurrent('session-b')
-  assert.deepEqual(harness.catalog.sessionSelection('session-b'), { provider: 'p', model: 'cached-b' })
+  assert.deepEqual(harness.catalog.displaySessionSelection!('session-b'), { provider: 'p', model: 'cached-b' })
+  harness.replaceBinding('session-b')
+  assert.equal(harness.catalog.displaySessionSelection!('session-b'), undefined,
+    'a same-id replacement binding cannot reuse the old display proof')
 })
 
 test('a recorded selection remains readable when the directory is unavailable', async () => {
@@ -341,16 +354,19 @@ test('displayEffort uses an explicit effort or only the matching provider/model 
     'the business selection keeps an absent effort absent')
 })
 
-test('a replaced connection generation hides a binding until current hydration is proven', async () => {
+test('a replaced generation hides the old face until official reset and arrival', () => {
   const harness = modelHarness()
   harness.setProjection({ lastUsed: null, next: { provider: 'p', model: 'recorded' } })
   assert.deepEqual(harness.catalog.sessionSelection('session-a'), { provider: 'p', model: 'recorded' })
   harness.generation.set({ id: 2 })
   assert.equal(harness.catalog.sessionSelection('session-a'), undefined,
     'the pre-reset face may still contain the previous Host value')
-  harness.catalog.markSessionCurrent('session-a')
-  assert.deepEqual(harness.catalog.sessionSelection('session-a'), { provider: 'p', model: 'recorded' },
-    'official current-generation hydration admits the retained binding again')
+  harness.setProjection(undefined)
+  assert.equal(harness.catalog.sessionSelection('session-a'), undefined,
+    'official reset with no fresh baseline is unknown, never the default')
+  harness.setProjection({ lastUsed: null, next: { provider: 'p', model: 'fresh' } })
+  assert.deepEqual(harness.catalog.sessionSelection('session-a'), { provider: 'p', model: 'fresh' },
+    'a fresh public face snapshot admits the retained binding again')
 })
 
 test('two same-generation directory callers share one physical read', async () => {
@@ -377,6 +393,8 @@ test('a mounted directory observer coalesces a same-generation event burst into 
   })
   const observer = observeDirectory(harness.catalog)
   assert.equal(observer.pending(), 1)
+  assert.equal(harness.directoryEvents.listenerCount(), 5,
+    'each official event name owns an independent subscription')
   await Promise.resolve()
   assert.equal(harness.calls.catalog, 1)
   for (const event of [
@@ -399,26 +417,56 @@ test('a mounted directory observer coalesces a same-generation event burst into 
   assert.equal(harness.directoryEvents.listenerCount(), 0)
 })
 
-test('a cross-generation old directory response cannot publish over the fresh generation', async () => {
+test('a new generation reads independently while the old response remains held', async () => {
   const harness = modelHarness()
   const oldDirectory = { ...DIRECTORY, default: { provider: 'p', model: 'm-old' } }
   const newDirectory = { ...DIRECTORY, default: { provider: 'p', model: 'm-new' } }
   const gates: Array<() => void> = []
-  harness.setCatalogHook(() => new Promise<void>((resolve) => { gates.push(resolve) }))
+  let freshEntered!: () => void
+  const freshRead = new Promise<void>((resolve) => { freshEntered = resolve })
+  harness.setCatalogHook(() => new Promise<void>((resolve) => {
+    gates.push(resolve)
+    if (gates.length === 2) freshEntered()
+  }))
   harness.queueCatalogResults({ ok: true, value: oldDirectory }, { ok: true, value: newDirectory })
   const observer = observeDirectory(harness.catalog)
   await Promise.resolve()
   assert.equal(gates.length, 1)
   harness.generation.set({ id: 2 })
   assert.equal(harness.catalog.defaultSelection(), undefined)
-  gates[0]!()
-  // Observation window: settle the invalidated read before asserting that
-  // exactly one fresh generation read was scheduled.
-  await observer.settle() // observation window: one trailing read per generation invalidation
-  assert.equal(gates.length, 2)
+  await freshRead
   gates[1]!()
-  await observer.flush()
+  await observer.settleLast() // observation window: fresh generation settles while the old read remains held
   assert.deepEqual(harness.catalog.defaultSelection(), { provider: 'p', model: 'm-new' })
+  gates[0]!()
+  await observer.settle() // observation window: late old generation settles after the fresh cache is proven
+  assert.deepEqual(harness.catalog.defaultSelection(), { provider: 'p', model: 'm-new' },
+    'the late old response neither publishes nor clears the fresh generation')
+  observer.dispose()
+})
+
+test('an event during an explicit directory read schedules one trailing read', async () => {
+  const harness = modelHarness()
+  const observer = observeDirectory(harness.catalog)
+  await observer.flush()
+  assert.equal(harness.calls.catalog, 1)
+
+  let release!: () => void
+  let reads = 0
+  harness.setCatalogHook(() => {
+    reads += 1
+    return reads === 1 ? new Promise<void>((resolve) => { release = resolve }) : undefined
+  })
+  const explicit = harness.catalog.loadDirectory()
+  await Promise.resolve()
+  assert.equal(harness.calls.catalog, 2)
+  harness.directoryEvents.emit('llm/models-updated')
+  assert.equal(harness.calls.catalog, 2, 'the invalidation waits for the explicit physical read to settle')
+  release()
+  await assert.rejects(explicit, /superseded/iu)
+  await observer.flush()
+  assert.equal(harness.calls.catalog, 3, 'physical settlement consumes exactly one trailing read')
+  assert.deepEqual(harness.catalog.defaultSelection(), { provider: 'p', model: 'm-default' })
   observer.dispose()
 })
 
@@ -619,6 +667,7 @@ test('a replaced generation hides the session-selection projection loaded from t
   const harness = modelHarness()
   await harness.catalog.loadDirectory()
   harness.setProjection({ lastUsed: null, next: { provider: 'p', model: 'm2' } })
+  assert.deepEqual(harness.catalog.sessionSelection('session-a'), { provider: 'p', model: 'm2' })
   harness.generation.set({ id: 2 })
   assert.equal(harness.catalog.sessionSelection('session-a'), undefined)
 })

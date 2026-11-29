@@ -2525,6 +2525,7 @@ export function applyRunnerWithRuntime(
                 && ownership.currentSessionId() === sessionId
                 && ownership.generation() === refoldGeneration) {
                 sessionRuntime.markLiveHydrateReady(refoldOwner, refoldGeneration, outcome.proof.generation)
+                backend.catalog.models.markSessionCurrent?.(sessionId)
               }
               return
             }
@@ -3485,12 +3486,9 @@ export function applyRunnerWithRuntime(
         selection: () => model.selected.current,
         currentOf: (agent) => model.currentOf(agent),
         ...(remoteSources === undefined ? {} : {
-          effectiveSelection: (sessionId: string) => {
-            const selection = backend.catalog.models.sessionSelection(sessionId)
-            if (selection === undefined) return undefined
-            const effort = backend.catalog.models.displayEffort?.(selection)
-            return detachedModelSelection(effort === undefined ? selection : { ...selection, reasoningEffort: effort })
-          },
+          effectiveSelection: (sessionId: string) => detachedModelSelection(
+            backend.catalog.models.displaySessionSelection?.(sessionId),
+          ),
           displayEffort: (selection) => backend.catalog.models.displayEffort?.(selection),
         }),
         defaultSelection: () => model.currentDefault(),

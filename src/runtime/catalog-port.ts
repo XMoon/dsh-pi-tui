@@ -136,9 +136,12 @@ export interface ModelCatalog {
    *  advertised default. Never changes the business selection or write payload. */
   displayEffort?(selection: ModelSelectionDto): string | undefined
   /** Prove that the current Connection generation's official hydration/ingress
-   *  for this Session has completed. Remote projection faces can retain old
-   *  values while a replacement generation is still resetting. */
+   *  for this exact retained binding has completed. This gates mounted display
+   *  only; ordinary retained-Session reads use `sessionSelection` directly. */
   markSessionCurrent?(sessionId: string): void
+  /** Effective selection for a mounted display after exact binding/generation
+   *  proof. `undefined` is unknown or not-yet-ready, never a default fallback. */
+  displaySessionSelection?(sessionId: string): ModelSelectionDto | undefined
   /** Observe the Host-generation directory for one mounted surface. The
    *  adapter owns subscription/read coalescing; `schedule` owns detached-task
    *  failure handling. The returned disposer releases only this observer. */

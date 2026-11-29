@@ -463,20 +463,7 @@ test('the rewind settlement owner is phase-specific', () => {
 
 /* ── PR5 F2: an unavailable Remote model fact is never a business value ── */
 
-test('an absent `model` projection fact is passed THROUGH, never rendered as a business value', () => {
-  const status = code('app/surface/status-runtime.ts')
-  const branch = status.slice(
-    status.indexOf('const updateWelcomeCard = ('),
-    status.indexOf('const updateWelcomeCard = (') + 1600,
-  )
-  // The Remote welcome branch: an unavailable EFFECTIVE model fact passes no
-  // model fact (the card then omits the line). A legally empty Session may use
-  // the current Host default, but unknown must never synthesize a value.
-  assert.ok(branch.includes('...selection === undefined ? {} : { model: modelLabelOf(selection) }'),
-    'the absent effective model fact is spread away, not replaced')
-  assert.equal(branch.includes("'unconfigured'"),
-    false, 'an unavailable projection must never become "unconfigured"')
-  assert.equal(branch.includes('???'), false)
+test('an absent model fact is never rendered as a business value', () => {
   // The card renders the fact only when it is present — asserted through its
   // REAL render in both responsive layouts, not by matching its source text
   // (a projection refactor must not break this guard while behavior is kept).

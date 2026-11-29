@@ -306,24 +306,38 @@ export class RemoteModelCatalog implements ModelCatalog {
   /** Whether the cached directory is a current authoritative value (not a
    *  last-known chooser snapshot or an unreadable/unknown default). */
   private directoryCurrent = false
-  /** The ONE in-flight physical modelCatalog read for the current directory
-   *  generation. Explicit callers and the mounted observer share it. */
-  private directoryFlight:
-    | { readonly generation: unknown; readonly epoch: number; readonly promise: Promise<ModelDirectoryDto> }
-    | undefined
+  /** ONE in-flight physical modelCatalog read per Host generation. Explicit
+   *  callers and the mounted observer share the current generation's read. */
+  private readonly directoryFlights = new Map<unknown, {
+    readonly generation: unknown
+    readonly epoch: number
+    readonly promise: Promise<ModelDirectoryDto>
+  }>()
   /** Invalidating a read (event, local write or reconnect) ends its
    *  publication right; a burst during a read schedules ONE trailing read. */
   private directoryEpoch = 0
-  private refreshScheduled = false
-  private refreshTrailing = false
+  private refreshScheduled: { readonly generation: unknown } | undefined
+  private refreshTrailing: { readonly generation: unknown } | undefined
   private readonly directoryListeners = new Set<() => void>()
   private directoryScheduler: ModelDirectoryTaskScheduler | undefined
   private disposeDirectoryEvents: (() => void) | undefined
-  private disposeGenerationEvent: (() => void) | undefined
+  private readonly disposeGenerationSubscription: () => void
+  private projectionGeneration: unknown
   private disposed = false
-  /** The exact Session whose current-generation official hydration/ingress has
-   *  completed. Projection faces alone carry no generation watermark. */
-  private currentProjection: { readonly sessionId: string; readonly generation: unknown } | undefined
+  /** Public face snapshot identities are the shared port's reconnect fence:
+   *  the official store clears to undefined, then publishes a fresh snapshot.
+   *  No private sequence/store access and no per-Session business ledger. */
+  private readonly projectionObservations = new WeakMap<object, {
+    readonly generation: unknown
+    readonly snapshot: unknown
+  }>()
+  /** Exact mounted-display proof. Ordinary retained-Session readers do not
+   *  depend on this UI-runner-owned hydration/refold acknowledgement. */
+  private displayProof: {
+    readonly sessionId: string
+    readonly generation: unknown
+    readonly binding: object
+  } | undefined
   /** Owner token for overlapping same-generation selections (v2 §0.2.5).
    *  adapter-global is accepted ONLY under the current single-live-session TUI
    *  invariant; if one adapter later serves independently writable concurrent
@@ -344,6 +358,18 @@ export class RemoteModelCatalog implements ModelCatalog {
     this.llm = llm
     this.piTuiDefaultModel = piTuiDefaultModel
     this.events = events
+    this.projectionGeneration = generation.getSnapshot()
+    // The official Session domain is composed before this adapter, so its
+    // generation listener clears the projection store before this callback.
+    // This adapter-wide lifecycle proof serves ordinary retained-Session reads;
+    // only directory invalidation/read coordination depends on mounted observers.
+    this.disposeGenerationSubscription = generation.subscribe(() => {
+      const current = generation.getSnapshot()
+      if (Object.is(this.projectionGeneration, current)) return
+      this.projectionGeneration = current
+      this.displayProof = undefined
+      if (this.directoryListeners.size > 0) this.invalidateDirectory()
+    })
   }
 
   available(): boolean {
@@ -371,10 +397,11 @@ export class RemoteModelCatalog implements ModelCatalog {
 
   /** Start or join the ONE physical directory read for this generation. */
   private startDirectoryRead(captured: unknown): Promise<ModelDirectoryDto> {
-    const existing = this.directoryFlight
-    if (existing !== undefined
-      && Object.is(existing.generation, captured)
-      && existing.epoch === this.directoryEpoch) return existing.promise
+    const existing = this.directoryFlights.get(captured)
+    if (existing !== undefined && existing.epoch === this.directoryEpoch) return existing.promise
+    // A caller that starts after invalidation IS the trailing read; do not
+    // schedule a duplicate after it settles.
+    if (existing !== undefined && this.refreshTrailing?.generation === captured) this.refreshTrailing = undefined
     const epoch = ++this.directoryEpoch
     const cacheEpoch = this.directoryCache.beginRead()
     let flight!: { readonly generation: unknown; readonly epoch: number; readonly promise: Promise<ModelDirectoryDto> }
@@ -385,11 +412,11 @@ export class RemoteModelCatalog implements ModelCatalog {
           throw new SupersededReadError('remote connection changed while loading the model catalog')
         }
         const stale = (): boolean => this.disposed
-          || this.directoryFlight !== flight
+          || this.directoryFlights.get(captured) !== flight
           || flight.epoch !== this.directoryEpoch
         if (stale()) {
-          const newer = this.directoryFlight
-          if (newer !== undefined && newer !== flight && Object.is(newer.generation, captured)) return newer.promise
+          const newer = this.directoryFlights.get(captured)
+          if (newer !== undefined && newer !== flight) return newer.promise
           const settled = this.directoryCache.snapshot(this.generation.getSnapshot())
           if (settled !== undefined && this.directoryCurrent) return settled
           throw new SupersededReadError('the model catalog read was superseded by a newer request')
@@ -399,8 +426,8 @@ export class RemoteModelCatalog implements ModelCatalog {
           throw new Error(`session.modelCatalog failed: ${remoteFailureMessage(result.error)}`)
         }
         if (!this.directoryCache.publish(cacheEpoch, captured, result.value)) {
-          const newer = this.directoryFlight
-          if (newer !== undefined && newer !== flight && Object.is(newer.generation, captured)) return newer.promise
+          const newer = this.directoryFlights.get(captured)
+          if (newer !== undefined && newer !== flight) return newer.promise
           const settled = this.directoryCache.snapshot(this.generation.getSnapshot())
           if (settled !== undefined && this.directoryCurrent) return settled
           throw new SupersededReadError('the model catalog read was superseded by a newer request')
@@ -411,43 +438,69 @@ export class RemoteModelCatalog implements ModelCatalog {
         // new value and may invalidate it without the old caller overwriting
         // that newer decision afterwards.
         this.notifyDirectoryChanged()
-        if (this.directoryFlight === flight && this.directoryCurrent && !this.disposed) return directory
-        const newer = this.directoryFlight
-        if (newer !== undefined && newer !== flight && Object.is(newer.generation, captured)) return newer.promise
+        if (this.directoryFlights.get(captured) === flight && this.directoryCurrent && !this.disposed) return directory
+        const newer = this.directoryFlights.get(captured)
+        if (newer !== undefined && newer !== flight) return newer.promise
         throw new SupersededReadError('the model catalog read was superseded after publication')
       } finally {
-        if (this.directoryFlight === flight) this.directoryFlight = undefined
+        const ownsCurrentFlight = this.directoryFlights.get(captured) === flight
+        if (ownsCurrentFlight) this.directoryFlights.delete(captured)
+        // Physical settlement owns trailing-read convergence for EVERY starter
+        // (observer, /model, About). An old generation or replaced flight may
+        // neither clear nor consume the current generation's pending read.
+        if (ownsCurrentFlight
+          && !this.disposed
+          && Object.is(this.generation.getSnapshot(), captured)
+          && flight.epoch !== this.directoryEpoch
+          && this.directoryFlights.get(captured) === undefined) {
+          this.requestDirectoryRefresh()
+        }
       }
     })()
     flight = { generation: captured, epoch, promise }
-    this.directoryFlight = flight
+    this.directoryFlights.set(captured, flight)
     this.directoryCurrent = false
     this.notifyDirectoryChanged()
     return promise
   }
 
-  /** Revoke every retained projection face until official current-generation
-   *  hydration/ingress admits the Session again. */
-  private revokeProjectionCurrentness(): void {
-    this.currentProjection = undefined
-  }
-
-  private projectionCurrent(sessionId: string): boolean {
+  /** The official reset clears a face to undefined before fresh arrival. A
+   *  snapshot object retained unchanged across a generation replacement is
+   *  therefore stale; a fresh public snapshot is current without a runner. */
+  private projectionCurrent(binding: object, snapshot: unknown): boolean {
     const current = this.generation.getSnapshot()
-    if (current === undefined) {
-      this.revokeProjectionCurrentness()
-      return false
+    if (current === undefined || !Object.is(current, this.projectionGeneration)) return false
+    const previous = this.projectionObservations.get(binding)
+    if (previous === undefined) {
+      this.projectionObservations.set(binding, { generation: current, snapshot })
+      return true
     }
-    return this.currentProjection?.sessionId === sessionId
-      && Object.is(this.currentProjection.generation, current)
+    if (Object.is(previous.generation, current)) {
+      this.projectionObservations.set(binding, { generation: current, snapshot })
+      return true
+    }
+    if (Object.is(previous.snapshot, snapshot)) return false
+    this.projectionObservations.set(binding, { generation: current, snapshot })
+    return true
   }
 
-  /** The composition calls this only after the current binding's official
-   *  hydrate/ingress commit has been fenced by the same Connection generation. */
+  /** Exact mounted-display proof from the existing fenced hydrate/refold
+   *  settlement. It never restricts ordinary retained-Session port reads. */
   markSessionCurrent(sessionId: string): void {
     const current = this.generation.getSnapshot()
     if (current === undefined) return
-    this.currentProjection = { sessionId, generation: current }
+    const binding = this.sessions.binding(sessionId)
+    if (binding === undefined) return
+    this.displayProof = { sessionId, generation: current, binding }
+  }
+
+  displaySessionSelection(sessionId: string): ModelSelectionDto | undefined {
+    const proof = this.displayProof
+    if (proof === undefined
+      || proof.sessionId !== sessionId
+      || !Object.is(proof.generation, this.generation.getSnapshot())
+      || !Object.is(proof.binding, this.sessions.binding(sessionId))) return undefined
+    return this.sessionSelection(sessionId)
   }
 
   /** Narrow synchronous reads never clone the whole model directory. */
@@ -534,10 +587,12 @@ export class RemoteModelCatalog implements ModelCatalog {
   }
 
   sessionSelection(sessionId: string): ModelSelectionDto | undefined {
-    if (this.disposed || !this.projectionCurrent(sessionId)) return undefined
+    if (this.disposed) return undefined
     const binding = this.sessions.binding(sessionId)
     if (binding === undefined) return undefined
-    const projected = projectedSelection(binding.session.projections.faceOf('modelSelection').getSnapshot())
+    const snapshot = binding.session.projections.faceOf('modelSelection').getSnapshot()
+    if (!this.projectionCurrent(binding, snapshot)) return undefined
+    const projected = projectedSelection(snapshot)
     if (projected.kind === 'selected') return projected.selection
     // Only a legally empty current Session may follow the current Host default;
     // an absent/malformed face stays unknown.
@@ -619,32 +674,28 @@ export class RemoteModelCatalog implements ModelCatalog {
     for (const listener of [...this.directoryListeners]) listener()
   }
 
-  /** Schedule at most one background read; events during a physical read mark
-   *  ONE trailing read rather than spawning parallel Host requests. */
+  /** Schedule at most one background read for the CURRENT generation. Events
+   *  during a physical read mark ONE trailing read; physical settlement owns
+   *  convergence regardless of who started that read. */
   private requestDirectoryRefresh(): void {
-    if (this.disposed || this.directoryListeners.size === 0) return
-    if (this.directoryFlight !== undefined) {
-      this.refreshTrailing = true
+    const captured = this.generation.getSnapshot()
+    if (this.disposed || captured === undefined || this.directoryListeners.size === 0) return
+    if (this.directoryFlights.get(captured) !== undefined) {
+      this.refreshTrailing = { generation: captured }
       return
     }
-    if (this.refreshScheduled) return
+    if (this.refreshScheduled?.generation === captured) return
     const schedule = this.directoryScheduler
     if (schedule === undefined) return
-    this.refreshScheduled = true
+    this.refreshScheduled = { generation: captured }
     schedule('remote model directory refresh', async () => {
       // Keep the scheduled latch through one microtask so a synchronous event
       // burst coalesces before the physical read is dispatched.
       await Promise.resolve()
-      this.refreshScheduled = false
-      if (this.disposed || this.directoryListeners.size === 0) return
-      try {
-        await this.loadDirectory()
-      } finally {
-        if (this.refreshTrailing) {
-          this.refreshTrailing = false
-          this.requestDirectoryRefresh()
-        }
-      }
+      if (this.refreshScheduled?.generation !== captured) return
+      this.refreshScheduled = undefined
+      if (this.disposed || !Object.is(this.generation.getSnapshot(), captured) || this.directoryListeners.size === 0) return
+      await this.loadDirectory()
     })
   }
 
@@ -672,35 +723,20 @@ export class RemoteModelCatalog implements ModelCatalog {
     this.directoryScheduler ??= schedule
     if (first) {
       const invalidate = (): void => { this.invalidateDirectory() }
-      let observedGeneration = this.generation.getSnapshot()
-      this.disposeGenerationEvent = this.generation.subscribe(() => {
-        const current = this.generation.getSnapshot()
-        if (Object.is(observedGeneration, current)) return
-        observedGeneration = current
-        this.revokeProjectionCurrentness()
-        this.invalidateDirectory()
-      })
       // The official `$on` returns one disposer per event; compose them without
       // changing the shared GenerationCache or creating another event pump.
       const disposers = MODEL_DIRECTORY_EVENTS.map(event => this.events?.$on(event, invalidate))
       this.disposeDirectoryEvents = () => { for (const dispose of disposers) dispose?.() }
-      if (!Object.is(observedGeneration, this.generation.getSnapshot())) {
-        this.revokeProjectionCurrentness()
-        this.invalidateDirectory()
-      } else {
-        this.requestDirectoryRefresh()
-      }
+      this.requestDirectoryRefresh()
     }
     return () => {
       this.directoryListeners.delete(listener)
       if (this.directoryListeners.size > 0) return
-      this.disposeGenerationEvent?.()
       this.disposeDirectoryEvents?.()
-      this.disposeGenerationEvent = undefined
       this.disposeDirectoryEvents = undefined
       this.directoryScheduler = undefined
-      this.refreshScheduled = false
-      this.refreshTrailing = false
+      this.refreshScheduled = undefined
+      this.refreshTrailing = undefined
     }
   }
 
@@ -709,18 +745,18 @@ export class RemoteModelCatalog implements ModelCatalog {
   disposeCache(): void {
     if (this.disposed) return
     this.disposed = true
-    this.disposeGenerationEvent?.()
+    this.disposeGenerationSubscription()
     this.disposeDirectoryEvents?.()
-    this.disposeGenerationEvent = undefined
     this.disposeDirectoryEvents = undefined
     this.directoryListeners.clear()
     this.directoryScheduler = undefined
-    this.refreshScheduled = false
-    this.refreshTrailing = false
+    this.refreshScheduled = undefined
+    this.refreshTrailing = undefined
     this.directoryEpoch += 1
     this.directoryCurrent = false
     this.directoryCache.invalidate()
-    this.revokeProjectionCurrentness()
+    this.directoryFlights.clear()
+    this.displayProof = undefined
   }
 
   async discoverModels(request: ModelDiscoveryRequest): Promise<readonly ModelInfoSummary[]> {

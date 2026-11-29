@@ -5605,7 +5605,7 @@ test('normal public Remote launch activates once before first turn and joins an 
   assert.equal(officialCreateDispatches, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
 })
 
-test('normal public Remote activation exposes the real Host model before the first prompt without waiting for the directory', async (t) => {
+test('normal public Remote activation exposes the real Host model before the first prompt without waiting for the directory consumer read', async (t) => {
   const life = testLifecycle(t)
   const presetId = 'rbs-2-effective-model-preset'
   const host = await mountRemotePresentationHost(life, presetId)
@@ -5634,29 +5634,39 @@ test('normal public Remote activation exposes the real Host model before the fir
   life.defer(() => catalogRelease.open())
   await catalogEntered.promise
   let actualId: string | undefined
-  await waitFor('activation commits while the model directory is still held', () => {
+  await waitFor('activation retains an open Session while the model-directory consumer read is still held', () => {
     actualId = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
-    return actualId !== undefined && fixture.vt.getViewport().join('\n').includes('❯')
+    const binding = actualId === undefined ? undefined : fixture.aggregate.wire.client.sessions.binding(SessionId(actualId))
+    return binding?.session.getSnapshot().openState === 'open'
+      && fixture.vt.getViewport().join('\n').includes('❯')
   }, 20_000)
   assert.ok(actualId !== undefined)
   assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 1)
-
-  catalogRelease.open()
-  await waitFor('Footer/status expose the real Agent model before any prompt', () => {
-    const app = fixture.runnerApp() as unknown as {
-      statusStore: { snapshot(): { composition?: { model?: { provider?: string; id?: string } } } }
-      welcomeCard: { render(width: number): readonly string[] }
-    }
-    const model = app.statusStore.snapshot().composition?.model
-    return model?.provider === 'smoke' && model.id === 'smoke'
-      && app.welcomeCard.render(120).join('\n').includes('smoke/smoke')
-      && fixture.vt.getViewport().join('\n').includes('smoke/smoke')
-  }, 20_000)
-  const agent = host.ctx.agents.get(SessionId(actualId)) as unknown as {
+  const binding = fixture.aggregate.wire.client.sessions.binding(SessionId(actualId))
+  assert.ok(binding !== undefined, 'activation retains the exact ordinary Session binding')
+  assert.equal(binding.session.getSnapshot().openState, 'open', 'the retained subject is officially open')
+  assert.deepEqual(binding.session.projections.faceOf('modelSelection').getSnapshot(),
+    { lastUsed: null, next: null }, 'the activated blank has no recorded model selection')
+  const agentBeforeDirectory = host.ctx.agents.get(SessionId(actualId)) as unknown as {
     model: { current(): { provider: string; model: string } }
   }
-  assert.deepEqual(agent.model.current(), { provider: 'smoke', model: 'smoke' })
-  assert.equal(catalogDispatches, 1, 'one initial directory read; no activation barrier or retry loop')
+  assert.deepEqual(agentBeforeDirectory.model.current(), { provider: 'smoke', model: 'smoke' },
+    'the real Host Agent already resolves the default before the consumer read settles')
+
+  catalogRelease.open()
+  const app = fixture.runnerApp() as unknown as {
+    statusStore: { snapshot(): { composition?: { model?: { provider?: string; id?: string } } } }
+    welcomeCard: { render(width: number): readonly string[] }
+  }
+  await waitFor('structured status exposes the real Agent model before any prompt', () => {
+    const model = app.statusStore.snapshot().composition?.model
+    return model?.provider === 'smoke' && model.id === 'smoke'
+  }, 20_000)
+  assert.ok(app.welcomeCard.render(120).join('\n').includes('smoke/smoke'),
+    'the Welcome facts carry the same effective model')
+  assert.ok(fixture.vt.getViewport().filter(line => line.trim() !== '').slice(-3).join('\n').includes('smoke/smoke'),
+    `the bounded Footer region carries the same effective model:\n${fixture.vt.getViewport().join('\n')}`)
+  assert.equal(catalogDispatches, 1, 'one initial consumer read; no activation barrier or retry loop')
   for (const event of ['user/message', 'turn/start', 'request/header', 'model/selection'] as const) {
     assert.equal(hostEventTexts(host, actualId, event).length, 0,
       `${event} must not be invented by configuration observation`)
@@ -6189,6 +6199,13 @@ test('RBS-2 R3-F2: retained ingress recovers across a mid-activation Connection 
   seedTurns(appendOf(actualId), 1, 1, 'refold-recovered')
   await waitFor('retained ingress refold painted generation B baseline', () =>
     fixture.vt.getViewport().join('\n').includes('refold-recovered answer 1'), 20_000)
+  await waitFor('refold acknowledgement re-admits the exact current model display', () => {
+    const app = fixture.runnerApp() as unknown as {
+      statusStore: { snapshot(): { composition?: { model?: { provider?: string; id?: string } } } }
+    }
+    const model = app.statusStore.snapshot().composition?.model
+    return model?.provider === 'smoke' && model.id === 'smoke'
+  }, 20_000)
 
   // Now submit ONE fresh prompt: succeeds on the SAME actual owner via real
   // refold ack + B catalog (no /new, no /reload, no replay of the old prompt).
