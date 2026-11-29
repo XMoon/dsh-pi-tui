@@ -738,7 +738,7 @@ async function runSceneAcceptance(installation, trace) {
     } finally {
       // Soft-stop A is already exited; B.dispose kills the shared isolated set.
       if (b !== undefined) await b.dispose()
-      else { try { process.kill(-a.child.pid, 'SIGTERM') } catch { /* gone */ } killIsolatedProcesses(installation.dshHome) }
+      else await reap(a.child, installation)
     }
   }
 

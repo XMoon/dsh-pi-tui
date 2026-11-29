@@ -992,6 +992,21 @@ test('the selected runner does not override a retained scope cleanup refusal', (
   assert.equal(normal.preserveWorkDir, false)
 })
 
+test('public-entry A09 construction failure uses the guarded managed cleanup owner', () => {
+  const source = readFileSync(join(ROOT, 'scripts', 'smoke', 'split-process', 'public-daemon-entry-m6-2a.mjs'), 'utf8')
+  const a09 = source.slice(source.indexOf("out.a09HostReuse = 'PASS'"), source.indexOf('// A15 Custom Profile'))
+  assert.match(a09, /else await reap\(a\.child, installation\)/u)
+  assert.doesNotMatch(a09, /killIsolatedProcesses\(installation\.dshHome\)/u,
+    'A09 must not bypass managed ownership with a raw exact-home kill')
+
+  const reap = source.slice(source.indexOf('async function reap('), source.indexOf('/** Run ONE public daemon management command without a TTY. */'))
+  assert.ok(reap.indexOf('stopAndRemoveManagedUnit(installation)') < reap.indexOf('killIsolatedProcesses(installation.dshHome)'),
+    'managed stop/removal must precede the exact-home backstop')
+  assert.match(reap, /cleanup\.removed === true \|\| cleanup\.reason === 'absent'/u)
+  assert.match(reap, /cleanupScope: installation\.dshHome/u,
+    'a managed cleanup refusal must reach the full/selected retention owner')
+})
+
 test('the B13 crash kill is authorized only for the verified unit MainPID and Host identity', () => {
   const killed = []
   const kill = (pid, signal) => { killed.push([pid, signal]) }
