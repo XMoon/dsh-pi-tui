@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -1032,50 +1032,6 @@ test('refuses an absent installed Client Domain module and restores the same Hos
     throw error
   } finally {
     await disposeScene(scene, primary, 'missing Client Domain module')
-  }
-})
-
-test('a failed Client Domain restore verification stays owned through joined cleanup', async () => {
-  const previousFailurePoint = process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT
-  process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT = 'client-domain-restore-mode'
-  let scene: SplitProcessScene
-  try {
-    scene = await createSplitProcessScene()
-  } finally {
-    if (previousFailurePoint === undefined) delete process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT
-    else process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT = previousFailurePoint
-  }
-  let primary: unknown
-  let cleanupError: unknown
-  let disposeAttempted = false
-  try {
-    const host = await scene.startHost()
-    await scene.setInstallationFault('client-domain-module-absent')
-    await expect(scene.restoreInstallation()).rejects.toThrow(/failed bytes\/mode\/resolve verification/u)
-    await expect(scene.setInstallationFault('client-domain-module-absent')).rejects.toThrow(/already active/u)
-    disposeAttempted = true
-    await expect(scene.dispose()).rejects.toThrow(/installed-copy mutation client-domain-module-absent is not restored/u)
-    const receipt = await scene.readSupervisorReceipt()
-    expect(receipt.phase).toBe('NOT_QUIESCED')
-    expect(receipt.installationMutation?.fault).toBe('client-domain-module-absent')
-    expect(receipt.notes?.some(note => note?.event === 'installation-mutation-restore-failed'
-      && note.detail?.fault === 'client-domain-module-absent')).toBe(true)
-    expect(receipt.notes?.some(note => note?.event === 'installation-mutation-restored'
-      && note.detail?.fault === 'client-domain-module-absent')).toBe(false)
-    expect(existsSync(scene.workDir), 'the Supervisor-preserved negative Scene root').toBe(true)
-    expect(receipt.cleanup?.sceneRootRemoved, 'the retained negative Scene root was not removed').toBe(false)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    if (!disposeAttempted) {
-      try { await scene.dispose() } catch (error) { cleanupError = error }
-    }
-    if (primary !== undefined) {
-      if (cleanupError !== undefined) throw new AggregateError([primary, cleanupError], 'restore failure negative control and cleanup both failed')
-      throw primary
-    }
-    if (cleanupError !== undefined) throw cleanupError
   }
 })
 

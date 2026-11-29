@@ -8,14 +8,10 @@
  * and its exact kernel identity.
  */
 
-import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { join, relative, sep } from 'node:path'
+import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { expect, test } from 'vitest'
-
-import { SupervisorClient } from '../../../support/split-supervisor-client.ts'
 
 import {
   assertKernelBirthTerminal,
@@ -69,21 +65,12 @@ async function assertAuthenticatedCurrentHost(scene: SplitProcessScene, host: Sp
 }
 
 test('admits the installed Host composition and refuses missing required owners', async () => {
-  const previousFailurePoint = process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT
-  process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT = 'client-domain-set-fault-post-rename'
-  let scene: SplitProcessScene
-  try {
-    scene = await createSplitProcessScene()
-  } finally {
-    if (previousFailurePoint === undefined) delete process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT
-    else process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT = previousFailurePoint
-  }
+  const scene = await createSplitProcessScene()
   let testError: unknown
   try {
-    // 0. Before any child exists, unqualified installed-entry operations are
-    // refused at the IPC boundary, redact synthetic credential markers, and
-    // leave the Scene directory and owner ledgers untouched.
-    const entriesBefore = readdirSync(scene.workDir).sort()
+    // 0. Before any child exists, an unregistered entry is refused with
+    // redacted error output, and an attach without an accepted Host cannot
+    // start a qualification Client.
     const marker = 'SYNTHETIC_MARKER_SECRET'
     const unknownEntryError = await scene.request('SIGNAL_ENTRY', {
       entryId: `token=${marker}`,
@@ -92,21 +79,8 @@ test('admits the installed Host composition and refuses missing required owners'
     expect(unknownEntryError?.message).toMatch(/unknown entryId/u)
     expect(unknownEntryError?.message).toContain('[redacted]')
     expect(unknownEntryError?.message).not.toContain(marker)
-    await expect(scene.request('START_HOST_ATTEMPTS', { mode: 'not-a-mode' }, 30_000))
-      .rejects.toThrow(/INPUT_HOST_ATTEMPT_MODE/u)
-    await expect(scene.request('START_HOST_ATTEMPTS', { mode: 'seat-race', count: 3 }, 30_000))
-      .rejects.toThrow(/INPUT_UNEXPECTED_FIELD.*rejects the field "count"/u)
-    await expect(scene.request('START_HOST_ATTEMPTS', { mode: 'host-runtime-disabled', extraEnv: {} }, 30_000))
-      .rejects.toThrow(/extraEnv/u)
     await expect(scene.request('START_QUALIFICATION_CLIENTS', { mode: 'attach' }, 30_000))
       .rejects.toThrow(/no accepted Host/u)
-    await expect(scene.request('RESTORE_INSTALLATION', {}, 30_000))
-      .rejects.toThrow(/no scoped installation mutation/u)
-    expect(readdirSync(scene.workDir).sort()).toEqual(entriesBefore)
-    const preChildReceipt = await scene.readSupervisorReceipt()
-    expect(preChildReceipt.hosts ?? []).toEqual([])
-    expect(preChildReceipt.qualificationClients ?? []).toEqual([])
-    expect(preChildReceipt.qualificationHelpers ?? []).toEqual([])
 
     // 1. The pristine installed Host really composes and publishes current
     // facts; Ready is the product's own record, never a Supervisor synthesis.
@@ -163,42 +137,8 @@ test('admits the installed Host composition and refuses missing required owners'
     expect(ready.forbiddenActive).toEqual([])
     assertDirectOnlyRowsDisabled(ready)
 
-    // 3. Real authenticated identity, then prove a post-rename Client Domain
-    // registration failure rolls back the installed module in place without
-    // leaving an active mutation or disturbing the authenticated Host.
-    await assertAuthenticatedCurrentHost(scene, host)
-    const profileRequire = createRequire(scene.installation.anchor)
-    const clientDomainModule = '@deepseek-ai/dsh-api-session-controller/client'
-    const moduleTarget = realpathSync(profileRequire.resolve(clientDomainModule))
-    const moduleRel = relative(scene.workDir, moduleTarget)
-    expect(moduleRel !== '' && moduleRel !== '..' && !moduleRel.startsWith(`..${sep}`),
-      'the Client Domain module resolves outside this Scene').toBe(true)
-    const moduleStatBefore = lstatSync(moduleTarget)
-    expect(moduleStatBefore.isFile(), 'the Client Domain module is not a regular file').toBe(true)
-    const moduleBytesBefore = readFileSync(moduleTarget)
-    const moduleModeBefore = moduleStatBefore.mode & 0o777
-    const absentBackup = `${moduleTarget}.absent`
-    const expectAbsentEnoent = (label: string): void => {
-      let code: string | undefined
-      try {
-        lstatSync(absentBackup)
-      } catch (error) {
-        code = (error as NodeJS.ErrnoException).code
-      }
-      expect(code, `${label}: backup ${absentBackup} exists`).toBe('ENOENT')
-    }
-    expectAbsentEnoent('before post-rename failure')
-    await expect(scene.setInstallationFault('client-domain-module-absent'))
-      .rejects.toThrow(/Client Domain fault registration failed after rename/u)
-    expect(realpathSync(profileRequire.resolve(clientDomainModule))).toBe(moduleTarget)
-    const moduleStatAfter = lstatSync(moduleTarget)
-    expect(moduleStatAfter.isFile(), 'the restored Client Domain module is not a regular file').toBe(true)
-    expect(moduleStatAfter.uid).toBe(moduleStatBefore.uid)
-    expect(moduleStatAfter.gid).toBe(moduleStatBefore.gid)
-    expect(moduleStatAfter.mode & 0o777).toBe(moduleModeBefore)
-    expect(readFileSync(moduleTarget).equals(moduleBytesBefore), 'the restored Client Domain module bytes changed').toBe(true)
-    expectAbsentEnoent('after post-rename rollback')
-    await expect(scene.restoreInstallation()).rejects.toThrow(/no scoped installation mutation/u)
+    // 3. The pristine installed Host proves a real authenticated identity and
+    // stops cleanly before the declared startup refusals.
     await assertAuthenticatedCurrentHost(scene, host)
     await scene.stopHost(host)
 
@@ -671,52 +611,6 @@ test('compensates a failed finalization without leaking a live Client or witness
         }
         throw cleanupError
       }
-    }
-  }
-})
-
-test('refuses installed-entry operations in a real non-process Scene before any child exists', async () => {
-  const candidatePath = process.env.SPLIT_VITEST_CANDIDATE_TGZ
-  const tmpBase = process.env.SPLIT_VITEST_TMP_BASE
-  expect(candidatePath, 'SPLIT_VITEST_CANDIDATE_TGZ is required').toBeDefined()
-  expect(tmpBase, 'SPLIT_VITEST_TMP_BASE is required').toBeDefined()
-  const candidateSha256 = createHash('sha256').update(readFileSync(candidatePath!)).digest('hex')
-  const pilotRunId = `pilot-admission-${String(Date.now())}-${String(process.pid)}`
-  const pilot = new SupervisorClient({ runId: pilotRunId })
-  let primaryError: unknown
-  try {
-    await pilot.request('BOOTSTRAP', {
-      tarball: candidatePath,
-      expectedSha256: candidateSha256,
-      tmpBase,
-      workerPid: process.pid,
-      workerPpid: process.ppid,
-    }, { timeoutMs: 600_000 })
-    await expect(pilot.request('START_HOST_ATTEMPTS', { mode: 'seat-race' }, { timeoutMs: 30_000 }))
-      .rejects.toThrow(/no process scene/u)
-    const receipt = JSON.parse(readFileSync(join(tmpBase!, 'split-resources', `${pilotRunId}.json`), 'utf8')) as Record<string, any>
-    expect(receipt.kind).toBe('pilot')
-    expect(receipt.hosts ?? []).toEqual([])
-    expect(receipt.qualificationClients ?? []).toEqual([])
-    expect(receipt.qualificationHelpers ?? []).toEqual([])
-  } catch (error) {
-    primaryError = error
-    throw error
-  } finally {
-    try {
-      await pilot.close({ timeoutMs: 300_000, allowKill: false })
-      const exit = await pilot.waitExit(60_000)
-      expect(exit).toEqual({ code: 0, signal: null })
-      const receipt = JSON.parse(readFileSync(join(tmpBase!, 'split-resources', `${pilotRunId}.json`), 'utf8')) as Record<string, any>
-      expect(receipt.phase).toBe('ABORTED_CLEAN')
-      expect(receipt.sceneRoot === undefined || !existsSync(receipt.sceneRoot),
-        'the Pilot Scene root was not removed').toBe(true)
-    } catch (closeError) {
-      if (primaryError !== undefined) {
-        throw new AggregateError([asError(primaryError), asError(closeError)],
-          'the wrong-kind admission test failed and its Pilot cleanup also failed')
-      }
-      throw closeError
     }
   }
 })

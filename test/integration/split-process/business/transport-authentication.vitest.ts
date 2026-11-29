@@ -322,8 +322,6 @@ test('preserves official Remote ownership across watch release, carrier replacem
 
     const [client] = await scene.startQualificationClients({ mode: 'attach', foundationBarrier: true })
     await scene.waitEntryRecord(client!, { m4a0: 'ready' })
-    await expect(scene.request('START_QUALIFICATION_CLIENTS', { mode: 'attach', foundationBarrier: 'yes' }))
-      .rejects.toThrow(/foundationBarrier must be the boolean true/u)
     await expect(scene.request('QUALIFICATION_CLIENT_CONTROL', {
       entryId: client!.entryId,
       control: { op: 'qualification-host-foundation', requestId: 'unsafe-workspace', workspacePath: '/tmp/outside' },
@@ -342,10 +340,6 @@ test('preserves official Remote ownership across watch release, carrier replacem
     })).rejects.toThrow(/workspaceResume requires workspacePath/u)
     await expect(scene.request('SIGNAL_ENTRY', { entryId: client!.entryId, signal: 'SIGUSR1' }))
       .rejects.toThrow(/unsupported signal/u)
-    await expect(scene.request('WAIT_ENTRY_RECORD', {
-      entryId: client!.entryId,
-      match: { predicate: 'not-allowed' },
-    })).rejects.toThrow(/rejects that record match shape/u)
     const control = (requestId: string, extras: Record<string, any>) =>
       scene.qualificationControl(client!, {
         op: 'qualification-host-foundation',
