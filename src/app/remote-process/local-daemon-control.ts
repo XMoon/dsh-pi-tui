@@ -25,6 +25,7 @@
 import { spawn } from 'node:child_process'
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import {
   readKernelProcess,
   sameKernelProcess,
@@ -185,7 +186,7 @@ const MAX_LOG_LINE_LENGTH = 2_000
 /** The fixed journal executable. */
 const JOURNALCTL = 'journalctl'
 /** Stable truncation marker for bounded log reads. */
-export const LOG_TRUNCATION_MARKER = '[dsh-pi-tui daemon: earlier log output truncated]'
+export const LOG_TRUNCATION_MARKER = '[dsh-pi-tui daemon: log output truncated]'
 
 /** Host state printed by `status` (never inferred from manager state alone). */
 export type DaemonHostState = 'ready' | 'stopped' | 'starting' | 'unresponsive' | 'incompatible' | 'unknown'
@@ -485,7 +486,7 @@ function applyDarwinLaunchdMigration(
 }
 
 /**
- * Read-only snapshot; `status`, pre-flight checks and `logs` consume it.
+ * Read-only snapshot; `status` and mutating-command pre-flight checks consume it.
  *
  * The installed unit fact is the ONLY manager-IO admission: with no unit file
  * (or no user unit directory) no `systemctl` invocation is made at all, so a
@@ -1931,11 +1932,12 @@ function runJournalctl(unit: string, lines: number): Promise<{ code: number; std
     let settled = false
     let stdout = ''
     let stderr = ''
-    let overflow = false
+    const overflow = { stdout: false, stderr: false }
+    let timer: NodeJS.Timeout | undefined
     const settle = (result: { code: number; stdout: string; stderr: string }): void => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (timer !== undefined) clearTimeout(timer)
       resolve(result)
     }
     let child
@@ -1949,29 +1951,33 @@ function runJournalctl(unit: string, lines: number): Promise<{ code: number; std
       settle({ code: 1, stdout: '', stderr: 'journalctl could not be spawned' })
       return
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       child.kill('SIGKILL')
       settle({ code: 1, stdout: '', stderr: 'journalctl timed out' })
     }, JOURNALCTL_TIMEOUT_MS)
-    const collect = (current: string, chunk: Buffer): string => {
-      if (overflow) return current
+    const collect = (stream: 'stdout' | 'stderr', current: string, chunk: Buffer): string => {
+      if (overflow[stream]) return current
       const next = current + chunk.toString('utf8')
       if (Buffer.byteLength(next, 'utf8') > JOURNAL_MAX_OUTPUT_BYTES) {
-        overflow = true
+        overflow[stream] = true
         child.kill('SIGKILL')
         return current
       }
       return next
     }
-    child.stdout?.on('data', (chunk: Buffer) => { stdout = collect(stdout, chunk) })
-    child.stderr?.on('data', (chunk: Buffer) => { stderr = collect(stderr, chunk) })
+    child.stdout?.on('data', (chunk: Buffer) => { stdout = collect('stdout', stdout, chunk) })
+    child.stderr?.on('data', (chunk: Buffer) => { stderr = collect('stderr', stderr, chunk) })
     child.once('error', () => { settle({ code: 1, stdout: '', stderr: 'journalctl could not be spawned' }) })
     child.once('close', (code: number | null) => {
-      if (overflow) {
-        settle({ code: 0, stdout: `${stdout}\n${LOG_TRUNCATION_MARKER}\n`, stderr })
+      if (overflow.stderr || (code !== 0 && !overflow.stdout)) {
+        settle({ code: 1, stdout, stderr })
         return
       }
-      settle({ code: code ?? 1, stdout, stderr })
+      settle({
+        code: 0,
+        stdout: overflow.stdout ? `${stdout}\n${LOG_TRUNCATION_MARKER}\n` : stdout,
+        stderr,
+      })
     })
   })
 }
@@ -1996,19 +2002,19 @@ async function tailHostLog(path: string, lines: number): Promise<string | undefi
     }
   } else {
     try {
-      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      // A missing log, or an existing final symlink (never followed), means there
-      // is no readable source. Any other failure is a real read failure and is
-      // reported instead of being disguised as "no log".
-      if (code === 'ENOENT' || code === 'ELOOP') return undefined
+      if (code === 'ENOENT') return undefined
       throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be opened')
     }
   }
+  let readFailure: DaemonControlError | undefined
   try {
     const info = fstatSync(fd)
-    if (!info.isFile()) return undefined
+    if (!info.isFile()) {
+      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log is not a regular file')
+    }
     const length = Math.min(info.size, HOST_LOG_MAX_BYTES)
     const start = info.size - length
     const buffer = Buffer.alloc(length)
@@ -2023,17 +2029,29 @@ async function tailHostLog(path: string, lines: number): Promise<string | undefi
     if (all.length > 0 && all[all.length - 1] === '') all.pop()
     const tail = all.slice(Math.max(0, all.length - lines))
     return `${start > 0 ? `${LOG_TRUNCATION_MARKER}\n` : ''}${tail.join('\n')}${tail.length === 0 ? '' : '\n'}`
+  } catch (error) {
+    readFailure = error instanceof DaemonControlError
+      ? error
+      : new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be read')
+    throw readFailure
   } finally {
-    closeSync(fd)
+    try {
+      closeSync(fd)
+    } catch {
+      if (readFailure === undefined) {
+        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be closed')
+      }
+    }
   }
 }
 
 /** Remove terminal control sequences and best-effort secret material. */
 export function sanitizeLogText(text: string): string {
-  const ansi = /\u001b\[[0-?]*[ -/]*[@-~]/gu
-  return text
-    .replace(ansi, '')
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '')
+  return stripVTControlCharacters(text)
+    .replace(/\r\n/gu, '\n')
+    .replace(/\r/gu, ' ')
+    .replace(/\t/gu, ' ')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, '')
     .split('\n')
     .map(line => line
       // Header-style credentials carry a scheme and a token separated by a
@@ -2049,203 +2067,130 @@ export function sanitizeLogText(text: string): string {
 }
 
 /**
- * Darwin log source: a verified loaded LaunchAgent governs the profile, and the
- * stdout/stderr sinks THAT JOB DECLARES in `launchctl print` are read as two
- * separately bounded, separately labelled streams (never presented as one
- * time-merged log). A verified loaded job that declares no sink makes the
- * command return `LOG_SOURCE_UNAVAILABLE`; the product's default private file
- * names are never substituted for a user configuration. A job that is
- * installed but NOT loaded does not govern an independent Host, so that Host
- * keeps reading `host.log`. After the launchd job has stopped there is no live
- * authority proving whether the retained launchd streams or an earlier
- * `host.log` is the most recent Host; the source is unprovable and the command
- * fails closed instead of guessing a file.
- */
-async function runDarwinLogs(
-  scope: LocalScopeIdentity,
-  intent: DaemonControlIntent,
-  deps: DaemonControlDeps,
-  snapshot: Snapshot,
-): Promise<DaemonControlResult> {
-  if (snapshot.launchdInspectionFailure !== undefined) throw snapshot.launchdInspectionFailure
-  if (snapshot.launchdQueryFailure !== undefined) {
-    // A launchd job-identity refusal is the ownership refusal it already is;
-    // any other manager failure means no source can be attributed.
-    if (snapshot.launchdQueryFailure.code === 'IDENTITY_OR_OWNERSHIP_REFUSED') throw snapshot.launchdQueryFailure
-    throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', `the launchd job cannot be verified: ${snapshot.launchdQueryFailure.reason}`)
-  }
-  const lines = intent.lines ?? 100
-  const { launchdUnit, launchdFacts, launchdService, record, processAlive, authenticated } = snapshot
-  const liveHost = processAlive && record !== undefined
-  const loadedService = launchdService?.kind === 'loaded' ? launchdService.service : undefined
-  let launchdSource: LaunchdLoadedService | undefined
-  if (liveHost) {
-    if (authenticated === undefined) {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the authenticated Host is unavailable; refusing to guess a log source')
-    }
-    if (snapshot.status.manager === 'launchd') {
-      if (launchdUnit === undefined || launchdFacts === undefined || loadedService === undefined) {
-        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the launchd-managed Host facts are unavailable; refusing to guess a log source')
-      }
-      if (!launchdServiceMatches(launchdFacts, launchdUnit, loadedService)) {
-        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the launchd job does not match the profile plist; refusing to guess a log source')
-      }
-      if (loadedService.pid !== record?.hostPid) {
-        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the launchd job PID is not the authenticated Host; refusing to guess a log source')
-      }
-      launchdSource = loadedService
-    } else if (snapshot.status.manager === 'process') {
-      // The authenticated Host is independent. A loaded job that is actually
-      // running/scheduled beside it is a conflicting supervisor; a merely
-      // loaded, not-running job does not govern this Host, so host.log is the
-      // current source (plan L08).
-      if (launchdUnit !== undefined && launchdFacts === undefined) {
-        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the launchd job facts are unavailable; refusing to guess a log source')
-      }
-      if (launchdService?.kind === 'unknown') {
-        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the launchd job state is not recognizable; refusing to guess a log source')
-      }
-      if (launchdUnit !== undefined && launchdFacts !== undefined && loadedService !== undefined) {
-        if (!launchdServiceMatches(launchdFacts, launchdUnit, loadedService)) {
-          throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the launchd job does not match the profile plist; refusing to guess a log source')
-        }
-        if (loadedService.pid !== undefined || loadedService.state === 'running' || loadedService.state === 'spawn scheduled') {
-          throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the loaded launchd job does not supervise the authenticated Host; refusing to guess a log source')
-        }
-      }
-    } else {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', `the Host supervision is ${snapshot.status.manager}; refusing to guess a log source`)
-    }
-  } else if (launchdUnit !== undefined) {
-    if (launchdFacts === undefined) {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the launchd job facts are unavailable; refusing to guess a log source')
-    }
-    if (launchdService?.kind === 'unknown') {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the launchd job state is not recognizable; refusing to guess a log source')
-    }
-    if (loadedService !== undefined) {
-      if (!launchdServiceMatches(launchdFacts, launchdUnit, loadedService)) {
-        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the launchd job does not match the profile plist; refusing to guess a log source')
-      }
-      launchdSource = loadedService
-    } else if (launchdService?.kind === 'not-loaded') {
-      // A stopped job leaves two possible historical sources (the retained
-      // launchd streams and an earlier independent host.log) and no live
-      // authority that proves which one is the most recent Host. Never choose
-      // one by file existence; the caller can read the retained files directly.
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the last Host log source cannot be proven after the launchd job stopped; read the retained launchd logs or host.log directly')
-    }
-  }
-  if (launchdSource !== undefined) {
-    if (launchdSource.stdoutPath === undefined && launchdSource.stderrPath === undefined) {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the verified launchd job declares no log sink for this profile')
-    }
-    // The verified loaded job's OWN declared sinks are the only log source:
-    // never substitute the product's default paths for a user configuration.
-    const tail = deps.hostLogTail ?? tailHostLog
-    const stdout = launchdSource.stdoutPath === undefined ? undefined : await tail(launchdSource.stdoutPath, lines)
-    const stderr = launchdSource.stderrPath === undefined ? undefined : await tail(launchdSource.stderrPath, lines)
-    const sections: string[] = []
-    if (stdout !== undefined && stdout.trim() !== '') {
-      sections.push(`[dsh-pi-tui daemon: launchd stdout]\n${sanitizeLogText(stdout).replace(/\n*$/u, '\n')}`)
-    }
-    if (stderr !== undefined && stderr.trim() !== '') {
-      sections.push(`[dsh-pi-tui daemon: launchd stderr]\n${sanitizeLogText(stderr).replace(/\n*$/u, '\n')}`)
-    }
-    if (sections.length === 0) {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'no launchd Host log output is available for this profile')
-    }
-    return { code: 0, stdout: sections.join(''), stderr: LOG_SANITIZATION_NOTICE }
-  }
-  if (!liveHost && launchdUnit === undefined) {
-    const logs = launchdLogPaths(scope.dir)
-    if (existsSync(logs.stdout) || existsSync(logs.stderr)) {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the last Host log source cannot be proven after the launchd plist was removed; read the retained launchd logs or host.log directly')
-    }
-  }
-  // No live launchd-managed Host: the independent Host (or the last stopped
-  // independent Host) writes the scope host.log.
-  const path = join(scope.dir, 'host.log')
-  const tail = deps.hostLogTail ?? tailHostLog
-  const value = await tail(path, lines)
-  if (value === undefined || value.trim() === '') {
-    throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'no Host log is available for this profile')
-  }
-  return { code: 0, stdout: `${sanitizeLogText(value)}`, stderr: LOG_SANITIZATION_NOTICE }
-}
-
-/**
- * The `logs` handler. The source follows the SAME verified attribution as
- * `status`: an installed, manager-loaded unit that actually supervises the
- * current Host (or governs a stopped/starting profile) reads its
- * `journalctl --user-unit` journal; a genuinely independent Host, or a profile
- * with no loaded unit, reads the scope `host.log`. An unreadable manager or a
- * unit whose ownership is in flux is an explicit failure — the command never
- * guesses a source.
+ * Read independent diagnostic sources without asserting which Host instance
+ * produced them. Fixed files are always attempted; manager-derived sources are
+ * admitted only by the existing source-ownership readers. A source failure is a
+ * safe warning, never a reason to discard another source's real content.
  */
 async function runLogs(profile: DaemonControlProfile, intent: DaemonControlIntent, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const scope = inspectScope(profile, deps)
-  const snapshot = await readSnapshot(profile, deps, scope)
-  if (platformOf(deps) === 'darwin') return await runDarwinLogs(scope, intent, deps, snapshot)
-  if (platformOf(deps) === 'win32') {
-    const lines = intent.lines ?? 100
-    const path = join(scope.dir, 'host.log')
-    const tail = deps.hostLogTail ?? tailHostLog
-    const value = await tail(path, lines)
-    if (value === undefined || value.trim() === '') {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'no Host log is available for this profile')
-    }
-    return { code: 0, stdout: `${sanitizeLogText(value)}`, stderr: LOG_SANITIZATION_NOTICE }
-  }
-  if (snapshot.unitInspectionFailure !== undefined) throw snapshot.unitInspectionFailure
-  if (snapshot.unitQueryFailure !== undefined) {
-    // A manager channel failure is a log-source failure; a unit-identity refusal
-    // stays the ownership refusal it already is.
-    if (snapshot.unitQueryFailure.code === 'IDENTITY_OR_OWNERSHIP_REFUSED') throw snapshot.unitQueryFailure
-    throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', `the user manager cannot verify the profile unit: ${snapshot.unitQueryFailure.reason}`)
-  }
+  const platform = platformOf(deps)
   const lines = intent.lines ?? 100
-  const { unit, unitState, unitActiveState, unitMainPid, record, processAlive, authenticated } = snapshot
-  const liveHost = processAlive && record !== undefined
-  const loaded = unit !== undefined && unitState !== 'not-found'
-  const running = loaded && (unitActiveState === 'active' || unitActiveState === 'activating')
-  const ended = loaded && (unitActiveState === 'inactive' || unitActiveState === 'failed')
-  let source: 'journal' | 'host-log'
-  if (running) {
-    if (liveHost) {
-      // A live Host beside a running unit is attributable ONLY when the
-      // authenticated PID is that unit's MainPID. Anything else is unresolved.
-      if (authenticated === undefined || record === undefined || unitMainPid !== record.hostPid) {
-        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the unit MainPID is not the authenticated Host; refusing to guess a log source')
+  const sections: string[] = []
+  const warnings: string[] = []
+  const fileResults = new Map<string, 'missing' | 'empty' | 'content' | 'failed'>()
+  const tail = deps.hostLogTail ?? tailHostLog
+  const warn = (source: string, reason: string): void => {
+    warnings.push(`dsh-pi-tui daemon: warning: ${source} unavailable (${reason})\n`)
+  }
+  const append = (label: string, raw: string): boolean => {
+    const records = sanitizeLogText(raw).split('\n')
+    let truncated = false
+    if (records[0] === LOG_TRUNCATION_MARKER) {
+      truncated = true
+      records.shift()
+    }
+    if (records[records.length - 1] === LOG_TRUNCATION_MARKER) {
+      truncated = true
+      records.pop()
+    }
+    while (records.length > 0 && records[records.length - 1] === '') records.pop()
+    if (records.length > lines) {
+      records.splice(0, records.length - lines)
+      truncated = true
+    }
+    const body = records.join('\n')
+    if (body.trim() === '') return false
+    sections.push(`[dsh-pi-tui daemon: ${label}]\n${body}\n${truncated ? `${LOG_TRUNCATION_MARKER}\n` : ''}`)
+    return true
+  }
+  const readFile = async (label: string, source: string, path: string): Promise<'missing' | 'empty' | 'content' | 'failed'> => {
+    const prior = fileResults.get(path)
+    if (prior !== undefined) return prior
+    let value: string | undefined
+    try {
+      value = await tail(path, lines)
+    } catch (error) {
+      if (!(error instanceof DaemonControlError) || error.code !== 'LOG_SOURCE_UNAVAILABLE') throw error
+      fileResults.set(path, 'failed')
+      warn(source, 'file could not be read')
+      return 'failed'
+    }
+    const result = value === undefined ? 'missing' : append(label, value) ? 'content' : 'empty'
+    fileResults.set(path, result)
+    return result
+  }
+
+  await readFile('host.log; retained; instance unverified', 'host.log', join(scope.dir, 'host.log'))
+
+  if (platform === 'darwin') {
+    const fixed = launchdLogPaths(scope.dir)
+    await readFile('launchd stdout; retained; instance unverified', 'launchd stdout', fixed.stdout)
+    await readFile('launchd stderr; retained; instance unverified', 'launchd stderr', fixed.stderr)
+
+    let configured: LaunchdLoadedService | undefined
+    try {
+      const facts = launchdFactsOf(scope, profile)
+      const inspected = inspectOwnedLaunchdUnit(facts, launchdDepsOf(deps))
+      if (inspected.kind === 'owned') {
+        const service = await inspectLaunchdService(inspected.unit, launchdDepsOf(deps))
+        if (service.kind === 'loaded' && launchdServiceMatches(facts, inspected.unit, service.service)) {
+          configured = service.service
+        } else {
+          warn('launchd configured logs', service.kind === 'not-loaded' ? 'source is not loaded' : 'source could not be verified')
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof LocalScopeError)) throw error
+      warn('launchd configured logs', 'source could not be verified')
+    }
+    if (configured !== undefined) {
+      const stdout = configured.stdoutPath
+      const stderr = configured.stderrPath
+      if (stdout !== undefined && stderr !== undefined && stdout === stderr) {
+        const result = await readFile('launchd stdout/stderr; configured; instance unverified', 'launchd stdout/stderr', stdout)
+        if (result === 'missing') warn('launchd stdout/stderr', 'configured file is missing')
+      } else {
+        if (stdout !== undefined) {
+          const result = await readFile('launchd stdout; configured; instance unverified', 'launchd stdout', stdout)
+          if (result === 'missing') warn('launchd stdout', 'configured file is missing')
+        }
+        if (stderr !== undefined) {
+          const result = await readFile('launchd stderr; configured; instance unverified', 'launchd stderr', stderr)
+          if (result === 'missing') warn('launchd stderr', 'configured file is missing')
+        }
       }
     }
-    source = 'journal'
-  } else if (loaded && !ended) {
-    throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState}); refusing to guess a log source`)
-  } else {
-    // No loaded unit (no unit, or the file is not loaded): the Host, if any, is
-    // independent and writes the scope host.log. A loaded inactive/failed unit
-    // with no live Host still has its journal.
-    source = ended && !liveHost ? 'journal' : 'host-log'
-  }
-  let text: string
-  if (source === 'journal' && unit !== undefined) {
-    const journal = deps.journal ?? runJournalctl
-    const result = await journal(unit.unitName, lines)
-    if (result.code !== 0 || result.stdout.trim() === '') {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'no journal entries are available for the owned profile unit')
+  } else if (platform === 'linux') {
+    try {
+      const inspected = inspectOwnedProfileUnit(scope, profile.name, deps.unitDir)
+      if (inspected.kind === 'owned') {
+        const state = await queryOwnedProfileUnit(inspected, runtimeDirOf(deps), deps.systemctl ?? runSystemctl)
+        if (state.loadState === 'not-found') {
+          warn('systemd user-unit journal', 'source is not loaded')
+        } else {
+          try {
+            const journal = deps.journal ?? runJournalctl
+            const result = await journal(inspected.unitName, lines)
+            if (result.code !== 0) warn('systemd user-unit journal', 'journal could not be read')
+            else append('systemd user-unit journal; profile unit; instance unverified', result.stdout)
+          } catch (error) {
+            if (!(error instanceof DaemonControlError) || error.code !== 'LOG_SOURCE_UNAVAILABLE') throw error
+            warn('systemd user-unit journal', 'journal could not be read')
+          }
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof LocalScopeError)) throw error
+      warn('systemd user-unit journal', 'source could not be verified')
     }
-    text = result.stdout
-  } else {
-    const path = join(scope.dir, 'host.log')
-    const tail = deps.hostLogTail ?? tailHostLog
-    const value = await tail(path, lines)
-    if (value === undefined || value.trim() === '') {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'no Host log is available for this profile')
-    }
-    text = value
   }
-  return { code: 0, stdout: `${sanitizeLogText(text)}`, stderr: LOG_SANITIZATION_NOTICE }
+
+  if (sections.length === 0) {
+    const failure = new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'no admissible Host log content is available for this profile')
+    return { code: 4, stdout: '', stderr: `${warnings.join('')}${formatDaemonControlError(failure)}` }
+  }
+  return { code: 0, stdout: sections.join('\n'), stderr: `${warnings.join('')}${LOG_SANITIZATION_NOTICE}` }
 }
 
 /**

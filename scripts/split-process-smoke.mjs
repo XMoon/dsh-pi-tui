@@ -1195,8 +1195,8 @@ export function assertSelectedVerdict(caseId, result) {
       && result?.hostPidUnchanged === true && result?.tokenExchanged === true
       && result?.anonymousPostRefused === true && result?.crossSitePostRefused === true
       && (process.platform === 'linux'
-        ? result?.ds01DamagedPayload === 'PASS'
-        : result?.ds01DamagedPayload === 'NOT_RUN'),
+        ? result?.ds01DamagedPayload === 'PASS' && result?.ds02FaultLogs === 'PASS'
+        : result?.ds01DamagedPayload === 'NOT_RUN' && result?.ds02FaultLogs === 'NOT_RUN'),
     `selected ${caseId}: the headless CLI verdict ended as ${String(result?.headlessCli ?? 'missing')}/${String(result?.status ?? 'missing')}`)
     return
   }

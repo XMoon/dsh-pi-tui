@@ -90,6 +90,17 @@ local Named Pipe address. `install` and
 `uninstall` exit 3 before any scope or manager work because Windows has no
 service manager in this contract.
 
+`daemon logs` remains available when the Host is stopped, never became Ready,
+or its authentication material is unusable. It prints separate source-labelled
+sections; `retained` and `configured` describe the source, and every section is
+`instance unverified` rather than a claim about the latest Host. `--lines N`
+limits each source independently. A failed source adds a safe warning while
+other readable content still exits 0; if no source has real content, the command
+prints no log section and exits 4 with `LOG_SOURCE_UNAVAILABLE`. Output is
+bounded and best-effort sanitized, so review it before sharing. The
+[daemon architecture contract](../architecture/host-daemon.md#daemon-management-commands)
+owns source admission and file-safety boundaries.
+
 `daemon logs` selects Host-process output only. A Split Client surface that
 fails reports its own controlled line in the terminal and attempts a private
 incident file at `$DSH_HOME/logs/pi-tui-client/startup-*.log` (`DSH_HOME`

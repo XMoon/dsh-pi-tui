@@ -207,8 +207,8 @@ later requires a Host restart to be adopted.
 ## Host log emission contract
 
 The Host process owns the bytes written to its stdout/stderr sinks; `daemon
-logs` only selects and sanitizes one proven source (see the logs bullet below)
-and never filters, parses or rewrites record content.
+logs` only selects, bounds and sanitizes admitted diagnostic sources (see the
+logs bullet below) and never filters, parses or rewrites record content.
 
 - By default a Host writes a SMALL human-readable production stream: one
   `dsh-pi-tui host: ready (profile=<profile>, pid=<pid>)` line at Ready, one
@@ -470,42 +470,34 @@ stdout/stderr.
   observation never outranks a supervision/ownership failure, and an uninstall
   whose OS actions committed but whose confirmation failed reports the failure
   (no reinstall, no rollback).
-- **logs use one proven source.** A loaded profile unit that actually governs
-  the current Host (or governs a stopped/starting profile) reads
-  `journalctl --user-unit <verified-name> --no-pager -o cat` with a bounded
-  line count. An independent Host, or a profile with no loaded unit, reads the
-  scope `host.log` (new files 0600; an existing user mode is readable, the final
-  path is never followed as a symlink, and the tail is byte-capped). The source
-  follows the SAME verified attribution as `status`: a live Host beside a running
-  unit whose `MainPID` differs, a unit in flux, or an unreadable manager is an
-  explicit exit-4 log-source failure and never a guessed file. There is no
-  arbitrary path/command input and no business side effect; missing/unreadable
-  output is exit 4. On macOS a verified loaded LaunchAgent is the source:
-  `daemon logs` reads the stdout/stderr sinks THAT JOB DECLARES in
-  `launchctl print` as separately bounded, separately labelled streams and
-  never pretends they are time-merged. A verified loaded job that declares no
-  sink makes `logs` return `LOG_SOURCE_UNAVAILABLE`; the product's default
-  private file names are never substituted for a user configuration, and a
-  missing log never blocks `status`/`start`/`stop`/`restart`.
-  After the launchd job is unloaded, or
-  its plist was removed while retained launchd streams still exist, there is no
-  live authority proving whether those streams or an older `host.log` is the
-  most recent Host: `daemon logs` returns `LOG_SOURCE_UNAVAILABLE` and reads
-  neither. A live independent Host keeps the bounded/sanitized scope `host.log`
-  tail; with no plist, no live Host and no retained launchd stream, `host.log`
-  is the only remaining source. On Windows the only source is the scope
-  `host.log`; a newly created log inherits its parent directory's ACL and is
-  admitted by the shared private-file predicate, while an existing file is
-  admitted with the product's private boundary (current owner SID, present DACL
-  and no ordinary-account grant beyond the current SID/System/Administrators).
-  ACE count, protected bit and inherited/explicit form are not part of that
-  boundary; a foreign/public/final-reparse file is an explicit log-source failure
-  rather than a guessed tail. A stale log from another process is
-  never presented as the current record. Output is bounded and
-  best-effort
-  sanitized (ANSI/control sequences, token/cookie/Authorization and
-  connect/launch URL material); the user-facing notice states that the
-  sanitization cannot promise every secret shape in free-form user text.
+- **logs are source-labelled diagnostics, not current Host attribution.** The
+  command reads the canonical scope's fixed `host.log` independently of Host
+  readiness, authentication, registry, compatibility or manager availability.
+  Linux additionally reads the user-unit journal only after the existing unit
+  reader proves that the manager loads this Profile's canonical unit source.
+  macOS additionally reads the two fixed retained launchd streams and the
+  absolute stdout/stderr sinks of a verified loaded LaunchAgent; an unloaded or
+  removed job never authorizes historical custom paths. Windows reads only the
+  fixed `host.log`. No PID, active state or log timestamp selects a current
+  instance, and no source grants control permission.
+- Each non-empty source is bounded, sanitized and separately labelled
+  `retained` or `configured` with `instance unverified`; sources are not
+  time-merged. `--lines` applies per source. A source failure produces a fixed
+  safe warning without discarding other real content, and any real content
+  exits 0. Missing, empty, sanitized-empty or failed sources never produce a
+  header-only success: no content is `LOG_SOURCE_UNAVAILABLE` / exit 4. There is
+  no arbitrary path input, directory scan, source history or business side
+  effect. Output is best-effort sanitized (terminal controls, known credential
+  forms and connect/launch URL material), not a guarantee for every free-form
+  secret shape.
+- Fixed files retain their object boundary: POSIX opens no-follow and
+  non-blocking, admits only an opened regular file and never follows a final
+  symlink or reads a FIFO/device. On Windows a new log inherits its parent
+  directory's ACL; an existing log is admitted by the current owner SID, a
+  present DACL and no ordinary-account grant beyond the current
+  SID/System/Administrators. ACE count, protected bit and
+  inherited/explicit form are not part of that boundary; a foreign/public/final
+  reparse file is a source failure rather than a guessed tail.
 - **Mutating verbs serialize per Profile, not globally.** `start`, `stop`,
   `restart`, `install` and `uninstall` hold one short-lived profile-scoped admin
   seat. Linux holds the abstract socket name

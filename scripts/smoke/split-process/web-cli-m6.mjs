@@ -14,7 +14,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
@@ -487,6 +487,8 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       const healthyLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
       assertExit(healthyLogs, 0, 'healthy daemon logs')
       assert((healthyLogs.stdout ?? '').includes(readyLine), 'daemon logs did not read the real Host log source')
+      assert((healthyLogs.stdout ?? '').includes('[dsh-pi-tui daemon: host.log; retained; instance unverified]'),
+        'healthy daemon logs did not label the fixed source')
 
       // The original Client path still attaches to this exact running Host. Its
       // exit must leave the independent Host alive, as before the damage.
@@ -570,6 +572,36 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       assert(recordPaths(dshHome).length === 0, 'the stopped Host left a published instance record')
       assert(findIsolatedProcesses(dshHome).length === 0, 'the stopped Host left an isolated process alive')
 
+      // DS-02: diagnostics remain available after the real Host is terminal,
+      // its record is gone and the current package still has damaged payload.
+      const retainedHash = createHash('sha256').update(readFileSync(hostLogPath)).digest('hex')
+      const retainedLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
+      assertExit(retainedLogs, 0, 'daemon logs after damaged-payload Host stop')
+      assert((retainedLogs.stdout ?? '').includes('[dsh-pi-tui daemon: host.log; retained; instance unverified]'),
+        'retained logs did not identify the fixed source and unverified instance')
+      assert((retainedLogs.stdout ?? '').includes(readyLine), 'retained logs lost the real ready line')
+      assert(!`${retainedLogs.stdout}${retainedLogs.stderr}`.includes(token), 'the Web URL token leaked into retained logs')
+      assert(createHash('sha256').update(readFileSync(hostLogPath)).digest('hex') === retainedHash,
+        'reading retained logs changed the source file')
+      assert(recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
+        'reading retained logs created a Host or registry record')
+
+      const movedLog = `${hostLogPath}.ds02-unavailable`
+      assert(!existsSync(movedLog), 'the DS-02 temporary log path unexpectedly exists')
+      renameSync(hostLogPath, movedLog)
+      try {
+        const noSource = runCli(installation, ['daemon', 'logs', '--lines', '200'])
+        assertExit(noSource, 4, 'daemon logs with no retained source')
+        assert(noSource.stdout === '', 'a no-source log command must print no header or marker')
+        assert(/LOG_SOURCE_UNAVAILABLE/u.test(noSource.stderr ?? ''), 'a no-source log command omitted its stable error')
+        assert(!existsSync(hostLogPath) && recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
+          'a no-source log command created a log, Host or registry record')
+      } finally {
+        renameSync(movedLog, hostLogPath)
+      }
+      result.ds02FaultLogs = 'PASS'
+      trace('ds02-retained-logs', { hostTerminal: true, records: 0, damagedPayload: true, retainedRead: true, noSourceExit: 4 })
+
       const stoppedDamaged = runCli(installation, ['daemon', 'status'])
       assertExit(stoppedDamaged, 0, 'status after damaged-payload stop')
       const stoppedFields = statusFields(stoppedDamaged)
@@ -616,6 +648,7 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       assert(/^dsh-pi-tui web: HOST_NOT_RUNNING: /u.test(afterStop.stderr ?? ''),
         'web status after Host stop did not report HOST_NOT_RUNNING')
       result.ds01DamagedPayload = 'NOT_RUN'
+      result.ds02FaultLogs = 'NOT_RUN'
     }
   } catch (error) {
     result.status = 'FAILED'
