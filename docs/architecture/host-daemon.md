@@ -454,15 +454,15 @@ or load verification.
   another Profile's service, and it never kills an independent Host. A reload
   failure is reported as a failure, never as a completed uninstall. A cold
   `start` never spawns a second Host beside a manager-started one and never
-  silently rewrites a user-custom unit or plist. A mutating verb's exit 0 requires the
-  post-transition snapshot to contain NO blocking failure AND the expected
-  outcome: `start`/`restart` need an authenticated Ready Host (plus a new
-  `instanceId` for `restart`), `stop` needs `host=stopped`, and `uninstall` needs
-  the owned service definition confirmed gone (after the platform reload when
-  one exists). A Ready
-  observation never outranks a supervision/ownership failure, and an uninstall
-  whose OS actions committed but whose confirmation failed reports the failure
-  (no reinstall, no rollback).
+  silently rewrites a user-custom unit or plist. Cold `start`/`restart` exit 0
+  requires the post-transition snapshot to contain no blocking failure and the
+  expected outcome: an authenticated Ready Host, plus a new `instanceId` for
+  `restart`. `stop` needs `host=stopped`; `uninstall` needs the owned service
+  definition confirmed gone after the platform reload when one exists. Warm
+  `start` and `install` instead follow their narrow Host-only and native-adapter
+  contracts above. A Ready observation never outranks a supervision/ownership
+  failure, and an uninstall whose OS actions committed but whose confirmation
+  failed reports the failure (no reinstall, no rollback).
 - **logs are fixed historical diagnostics, not current Host attribution.** The
   command reads the canonical scope's `host.log` on every platform. Linux also
   reads the journal selected by the deterministic Profile user-unit name;

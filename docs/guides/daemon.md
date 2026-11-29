@@ -97,12 +97,13 @@ a post-install manager query. Cold `start` and `restart` retain the full status
 block; `restart` also prints `previous=` and the interruption notice. Run
 `daemon status` when you need full diagnostics.
 
-On Windows `daemon status`, `start`, `stop`, `restart` and `logs` operate on
-the independent process: an authenticated Host reports `manager=process`; no
-Host reports `manager=unmanaged`. `user-manager=not-checked`, `unit=none`, no
-`systemctl`/`launchctl`; an authenticated Host reports its real
+On Windows, `daemon status`, cold `start`, `stop` and `restart` use the full
+status block for the independent process: an authenticated Host reports
+`manager=process`; no Host reports `manager=unmanaged`. `user-manager=not-checked`,
+`unit=none`, no `systemctl`/`launchctl`; an authenticated Host reports its real
 `acp=enabled|disabled|unavailable` state, and an enabled listener prints its
-local Named Pipe address. `install` and
+local Named Pipe address. Warm `start` keeps the five-line Host-only output
+above. `install` and
 `uninstall` exit 3 before any scope or manager work because Windows has no
 service manager in this contract.
 

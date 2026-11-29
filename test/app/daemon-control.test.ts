@@ -754,7 +754,7 @@ test('status treats a unit file the manager has not loaded as an installed but u
   assert.equal(existsSync(unit.path), true)
 })
 
-test('status reports an authenticated Host under a deactivating unit as uncertain, never success', { skip: process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false }, async t => {
+test('status reports an authenticated Host under a deactivating unit as uncertain while warm start still reuses it', { skip: process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -768,18 +768,22 @@ test('status reports an authenticated Host under a deactivating unit as uncertai
   assertCode(status, 5, /TRANSITION_UNCERTAIN/u)
   assert.match(status.stdout, /^host=ready$/mu, 'the authenticated readiness stays truthful')
   assert.match(status.stdout, /^manager=unmanaged$/mu, 'a retiring unit cannot prove independent-process supervision')
-  // start must NOT reuse a Host the manager is retiring, and must not start one.
+  // Warm start asks only whether this authenticated Host can be reused. The
+  // retiring manager definition is status diagnostics, not start admission.
   let ensured = 0
+  const startSystemctl = unitSystemctl(unit.path, { activeState: 'deactivating', mainPid: record.hostPid })
   const start = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
-    systemctl: systemctl.run,
+    systemctl: startSystemctl.run,
     readRecord: () => record,
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    ensureHost: async () => { ensured += 1; throw new Error('must not start past an uncertain transition') },
+    ensureHost: async () => { ensured += 1; throw new Error('a warm start must not ensure another Host') },
   }))
-  assert(start.code !== 0, `start must refuse an uncertain unit transition, saw ${String(start.code)}`)
-  assert(/TRANSITION_UNCERTAIN/u.test(`${start.stdout}${start.stderr}`), 'start must carry the stable uncertain code')
+  assertCode(start, 0)
+  assert.equal(start.stdout, `profile=pi-tui\nhost=ready\ncompatibility=compatible\npid=${String(record.hostPid)}\ninstance=${record.instanceId.slice(0, 8)}\n`)
+  assert.equal(start.stderr, '')
   assert.equal(ensured, 0)
+  assert.deepEqual(startSystemctl.calls, [], 'warm start performs zero manager IO')
   assert.equal(existsSync(unit.path), true)
 })
 
@@ -2595,16 +2599,26 @@ test('a second concurrent management operation is DAEMON_CONTROL_BUSY', { skip: 
 
 // ── start / restart ─────────────────────────────────────────────────────────
 
-test('warm start prints only the five Host facts despite a foreign unit, broken unrelated payload and manager error', { skip: process.platform !== 'linux' }, async t => {
+test('warm start prints sanitized five-line Host facts beside the exact foreign unit, broken payload and manager error', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope)
-  const unit = writeOwnedUnit(fx)
-  writeFileSync(unit.path, unit.content.replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'), { mode: 0o600 })
+  const profile = { ...fx.profile, name: 'pi-tui\nignored' }
+  const unitName = buildUnitName(profile.name, fx.scope.scopeId)
+  const unitPath = join(fx.unitDir, unitName)
+  const content = renderUnitContent({
+    dshHome: fx.scope.dshHome,
+    profileRealpath: fx.scope.profileRealpath,
+    profile: profile.name,
+    scopeId: fx.scope.scopeId,
+    nodePath: process.execPath,
+    hostEntryPath: fx.stableEntry,
+    dshAnchor: profile.installAnchor,
+  })
+  writeFileSync(unitPath, content.replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'), { mode: 0o600 })
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const managerCalls: string[][] = []
   let recordReads = 0
   let ensured = 0
-  const profile = { ...fx.profile, name: 'pi-tui\nignored' }
   const result = await runDaemonControl({ verb: 'start' }, profile, depsOf(fx, {
     systemctl: async args => { managerCalls.push([...args]); return exited(1, '', 'manager unavailable') },
     readRecord: () => { recordReads += 1; return record },
@@ -2613,11 +2627,11 @@ test('warm start prints only the five Host facts despite a foreign unit, broken 
     ensureHost: async () => { ensured += 1; throw new Error('must not ensure') },
   }))
   assertCode(result, 0)
-  assert.equal(result.stdout, `profile=pi-tui\nhost=ready\ncompatibility=compatible\npid=${String(record.hostPid)}\ninstance=${record.instanceId.slice(0, 8)}\n`)
+  assert.equal(result.stdout, `profile=pi-tuiignored\nhost=ready\ncompatibility=compatible\npid=${String(record.hostPid)}\ninstance=${record.instanceId.slice(0, 8)}\n`)
   assert.equal(result.stderr, '')
   assert.equal(recordReads, 1, 'the host-only observation runs exactly once')
   assert.equal(ensured, 0)
-  assert.deepEqual(managerCalls, [], 'a warm start never reads the foreign definition or queries the manager')
+  assert.deepEqual(managerCalls, [], 'a warm start never reads the exact foreign definition or queries the manager')
 })
 
 test('start refuses an incompatible live Host without starting another one', { skip: process.platform !== 'linux' }, async t => {

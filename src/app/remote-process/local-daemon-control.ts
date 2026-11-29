@@ -435,12 +435,11 @@ function launchdUnitState(state: string): DaemonUnitState {
 async function readHostFacts(
   scope: LocalScopeIdentity,
   deps: DaemonControlDeps,
-  prior: { readonly failure?: DaemonControlError; readonly exitCode?: number } = {},
 ): Promise<HostFacts> {
   const readRecord = deps.readRecord ?? readLocalRecord
   const inspectProcess = deps.inspectProcess ?? inspectHostProcess
-  let failure = prior.failure
-  let exitCode = prior.exitCode ?? 0
+  let failure: DaemonControlError | undefined
+  let exitCode = 0
   let host: DaemonHostState = 'stopped'
   let authenticated: VerifiedLocalHost | undefined
   let hostAuthenticationFailed = false
@@ -604,12 +603,9 @@ async function readSnapshot(
     }
   }
   const managerFailure = unitInspectionFailure ?? unitQueryFailure ?? launchdInspectionFailure ?? launchdQueryFailure
-  const hostFacts = preadHostFacts ?? await readHostFacts(scope, deps, {
-    ...(managerFailure === undefined ? {} : { failure: managerFailure }),
-    exitCode: managerFailure?.exitCode ?? 0,
-  })
-  let failure = hostFacts.failure
-  let exitCode = hostFacts.exitCode
+  const hostFacts = preadHostFacts ?? await readHostFacts(scope, deps)
+  let failure = managerFailure ?? hostFacts.failure
+  let exitCode = managerFailure?.exitCode ?? hostFacts.exitCode
   let host = hostFacts.host
   const { record, processAlive, authenticated, hostAuthenticationFailed, hostCompatibilityFailed } = hostFacts
   let manager: DaemonManagerKind = 'unmanaged'

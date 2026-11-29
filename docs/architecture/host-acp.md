@@ -18,9 +18,9 @@ the daemon and Web management commands; its parent performs one read-only
 authenticated Host observation and then spawns ONE internal Node process,
 `dist/acp-stdio.mjs`, with inherited stdin/stdout/stderr.
 
-- **Target authority.** The parent asks the existing authenticated snapshot /
-  ACP status owner (`readSnapshot`, `observeAcpFacts`) whether THIS Profile has
-  a ready Host with an enabled listener, then passes only that public local
+- **Target authority.** The parent asks the existing authenticated Host and ACP
+  status observation whether THIS Profile has a ready Host with an enabled
+  listener, then passes only that public local
   endpoint address (Unix-socket path or Windows Named Pipe) in the private child
   environment. It never auto-starts a
   Host, enables the listener, reads `daemon status` text, trusts `instance.json`
