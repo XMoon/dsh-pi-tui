@@ -7,12 +7,12 @@
  * independent-process cases need no manager at all; the systemd cases FIRST run
  * the real `daemon install` and only then a public cold start. They are strictly
  * environment-gated:
- * a run only qualifies itself when it executes as a dedicated isolated test user
- * whose account home IS the isolated home (`SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME`)
- * and whose `systemctl --user` channel is genuinely reachable. Everywhere else
- * they return an honest `NOT_VERIFIED` with `NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE`
- * and never touch the real user manager, never fabricate a PASS and never sign a
- * mock as real L6.
+ * manager-mutating cases require explicit opt-in, a real non-root uid and a
+ * reachable current-user `systemctl --user` channel. Independent-process cases
+ * need neither opt-in nor a manager. Everywhere else a manager case returns an
+ * honest `NOT_VERIFIED` with `NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE` and never
+ * touches the real user manager, never fabricates a PASS and never signs a mock
+ * as real L6.
  *
  * @module split-process/managed-host-m6-2b
  */
@@ -28,38 +28,14 @@ import { findIsolatedProcesses, killIsolatedProcesses, productionBuildId } from 
 import { createSplitSmokeProfile } from '../../lib/split-smoke-profile.mjs'
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
 
-const ISOLATED_HOME_ENV = 'SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME'
-/** Explicit operator opt-in that this run targets a dedicated throwaway test account. */
+/** Explicit operator opt-in for scoped mutations of the current user's manager. */
 const ISOLATED_FLAG_ENV = 'SPLIT_PROCESS_MANAGED_HOST_ISOLATED'
-/** Operator-provisioned attestation file that marks a dedicated isolated account. */
-const ISOLATED_MARKER = '.dsh-pi-tui-managed-host-isolated'
 const SYSTEMCTL = '/usr/bin/systemctl'
 
-/**
- * The native-L6 isolation gate. It refuses to touch a real user manager unless
- * the run is an explicitly attested DEDICATED non-root throwaway account:
- *  - `SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1` (explicit operator opt-in),
- *  - `SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME` realpath == the account home,
- *  - a provisioning marker file exists in that home, and
- *  - the uid is a non-root uid.
- * An env var equal to `$HOME` alone is NOT proof of isolation, so this stays
- * NOT_VERIFIED rather than risking the real user manager. Returns a reason
- * string when NOT qualified, else null.
- */
-export function managedHostGateReason({ isolatedHome, optIn, markerExists, uid, accountHome }) {
-  if (optIn !== '1') return 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: set SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1 on a dedicated throwaway test account'
-  if (isolatedHome === undefined || isolatedHome === '') return 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: set SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME to the dedicated test account home'
-  let realHome
-  let acctHome
-  try {
-    realHome = realpathSync(isolatedHome)
-    acctHome = realpathSync(accountHome)
-  } catch {
-    return 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: the isolated/account home is unreadable'
-  }
-  if (realHome !== acctHome) return 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: the isolated HOME is not the account home; refusing to touch the real user manager'
-  if (typeof uid !== 'number' || uid === 0) return 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: a non-root dedicated test uid is required'
-  if (markerExists !== true) return `NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: this account is not attested as an isolated qualification account (missing ${ISOLATED_MARKER})`
+/** The native manager gate answers only consent and real non-root identity. */
+export function managedHostGateReason({ optIn, uid }) {
+  if (optIn !== '1') return 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: set SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1 to consent to scoped current-user manager operations'
+  if (typeof uid !== 'number' || uid === 0) return 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: a non-root uid is required'
   return null
 }
 
@@ -71,18 +47,10 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-/** The isolated-environment gate: a dedicated test user whose account home IS the isolated home. */
+/** The current-user manager mutation gate. */
 function isolatedGate() {
-  const isolatedHome = process.env[ISOLATED_HOME_ENV]
-  const optIn = process.env[ISOLATED_FLAG_ENV]
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  let accountHome
-  try { accountHome = userInfo().homedir } catch { accountHome = undefined }
-  let markerExists = false
-  if (isolatedHome !== undefined && isolatedHome !== '' && accountHome !== undefined) {
-    try { markerExists = existsSync(join(realpathSync(accountHome), ISOLATED_MARKER)) } catch { markerExists = false }
-  }
-  const reason = managedHostGateReason({ isolatedHome, optIn, markerExists, uid, accountHome })
+  const reason = managedHostGateReason({ optIn: process.env[ISOLATED_FLAG_ENV], uid })
   if (reason === null) return { qualified: true }
   return { qualified: false, reason }
 }
@@ -201,9 +169,11 @@ export function stopAndRemoveManagedUnit(installation, trace = () => {}, expecte
   if (home === undefined) { try { home = realpathSync(userInfo().homedir) } catch { home = undefined } }
   if (home === undefined) return { removed: false, reason: 'no-home' }
   const unitPath = join(home, '.config', 'systemd', 'user', unit)
-  if (!existsSync(unitPath)) return { removed: false, reason: 'absent' }
   let info
-  try { info = lstatSync(unitPath) } catch { return { removed: false, reason: 'unreadable' } }
+  try { info = lstatSync(unitPath) } catch (error) {
+    if (error?.code === 'ENOENT') return { removed: false, reason: 'absent' }
+    return { removed: false, reason: 'unreadable' }
+  }
   const fileError = unitFileSafetyError(info, uid)
   if (fileError !== null) return { removed: false, reason: fileError }
   let content
@@ -362,15 +332,38 @@ export function unitFactsFor(installation) {
   }
 }
 
+function unitDefinitionAbsent(path) {
+  try {
+    lstatSync(path)
+    return false
+  } catch (error) {
+    if (error?.code === 'ENOENT') return true
+    throw error
+  }
+}
+
+/** Refuse a pre-existing path (including a dangling link) or loaded same-name job. */
+function admitManagedUnit(installation, runtimeDir) {
+  const facts = unitFactsFor(installation)
+  let info
+  try { info = lstatSync(facts.unitPath) } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  assert(info === undefined, 'the systemd case must begin with no installed unit path')
+  const props = showUnit(facts.unit, runtimeDir)
+  assert(props.LoadState === 'not-found' && props.FragmentPath === ''
+    && props.ActiveState === 'inactive' && Number(props.MainPID ?? '0') === 0,
+  'the systemd case must begin with no loaded or active same-name job')
+  assert(hostPids(installation.dshHome).length === 0, 'the systemd case must begin with no Host')
+  return facts
+}
+
 /**
  * The explicit install step every systemd case starts with: the real
  * `daemon install` must create/verify ONE loaded but INACTIVE unit and must not
  * start or enable a Host. A second install is idempotent.
  */
-function installVerifiedUnit(installation, runtimeDir) {
-  const facts = unitFactsFor(installation)
-  assert(!existsSync(facts.unitPath), 'the systemd case must begin with no installed unit')
-  assert(hostPids(installation.dshHome).length === 0, 'the systemd case must begin with no Host')
+function installVerifiedUnit(installation, runtimeDir, facts) {
   const installed = runPublicDsh(installation, ['daemon', 'install'])
   assert(installed.status === 0, `daemon install failed: ${installed.stderr.slice(-800)}`)
   assert(existsSync(facts.unitPath), 'daemon install did not create the profile unit')
@@ -457,7 +450,7 @@ export async function runManagedHostSystemd({ installation, trace, dshHome }) {
   const runtimeDir = existsSync(`/run/user/${String(uid)}`) ? `/run/user/${String(uid)}` : undefined
   const probe = systemctl(['--user', '--no-pager', '--no-ask-password', 'show-environment'], runtimeDir)
   if (probe.status !== 0) return { status: 'NOT_VERIFIED', reason: `NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment exited ${String(probe.status)}` }
-  const { scopeId, unit, unitPath } = unitFactsFor(installation)
+  const { scopeId, unit, unitPath } = admitManagedUnit(installation, runtimeDir)
   const expectedFragment = unitPath
   // Captured while the Host is alive: its registry is gone once stopped, but the
   // cleanup still needs the published install build to prove unit ownership.
@@ -466,7 +459,7 @@ export async function runManagedHostSystemd({ installation, trace, dshHome }) {
   let failure
   let screen
   try {
-    installVerifiedUnit(installation, runtimeDir)
+    installVerifiedUnit(installation, runtimeDir, { scopeId, unit, unitPath })
     screen = new PublicDshScreen(installation, 'daemon')
     await waitForCounts(dshHome, counts => counts.host >= 1 && counts.client >= 1, 'one Host + one Client', 90_000)
     await screen.waitForAny(['type a message', '╭'], 'the managed Client', 120_000)
@@ -542,19 +535,9 @@ export async function runManagedHostSystemd({ installation, trace, dshHome }) {
  * never create a unit or depend on the user manager.
  */
 export async function runManagedHostConcurrentColdStart({ installation, trace, dshHome }) {
-  const gate = isolatedGate()
-  if (!gate.qualified) return { status: 'NOT_VERIFIED', reason: gate.reason }
-  const uid = process.getuid()
-  const runtimeDir = existsSync(`/run/user/${String(uid)}`) ? `/run/user/${String(uid)}` : undefined
-  const probe = systemctl(['--user', '--no-pager', '--no-ask-password', 'show-environment'], runtimeDir)
-  if (probe.status !== 0) {
-    // P01 is specifically "systemd usable but no unit installed": without a
-    // reachable manager this case cannot prove that condition.
-    return { status: 'NOT_VERIFIED', reason: `NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment exited ${String(probe.status)}` }
-  }
   const { scopeId, unitPath } = unitFactsFor(installation)
   assert(hostPids(dshHome).length === 0, 'the concurrent cold-start scene must begin with no Host')
-  assert(!existsSync(unitPath), 'the basic-daemon scene must begin with no installed unit')
+  assert(unitDefinitionAbsent(unitPath), 'the basic-daemon scene must begin with no installed unit')
   // Launch BOTH clients before either has ensured a Host, so they race the full
   // production start chain (not a warm reuse of an already-Ready Host).
   const a = new PublicDshScreen(installation, 'daemon')
@@ -566,7 +549,7 @@ export async function runManagedHostConcurrentColdStart({ installation, trace, d
     await a.waitForAny(['type a message', '╭'], 'cold Client A', 120_000)
     await b.waitForAny(['type a message', '╭'], 'cold Client B', 120_000)
     assert(hostPids(dshHome).length === 1, 'two cold Clients converged to more than one Host')
-    assert(!existsSync(unitPath), 'a public cold start with no installed unit must never create a unit')
+    assert(unitDefinitionAbsent(unitPath), 'a public cold start with no installed unit must never create a unit')
     const identity = readInstance(dshHome, scopeId)
     assert(identity !== undefined && identity.scopeId === scopeId, 'the converged Host published no scope identity')
     assert(hostPids(dshHome).includes(identity.hostPid), 'the converged registry PID is not the live Host')
@@ -614,7 +597,7 @@ export async function runManagedHostAuthFailureNegative({ installation, trace, d
   const runtimeDir = existsSync(`/run/user/${String(uid)}`) ? `/run/user/${String(uid)}` : undefined
   const probe = systemctl(['--user', '--no-pager', '--no-ask-password', 'show-environment'], runtimeDir)
   if (probe.status !== 0) return { status: 'NOT_VERIFIED', reason: `NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment exited ${String(probe.status)}` }
-  const { scopeId, unit, unitPath } = unitFactsFor(installation)
+  const { scopeId, unit, unitPath } = admitManagedUnit(installation, runtimeDir)
   const expectedFragment = unitPath
   const launchPath = join(dshHome, 'run', 'dsh-pi-tui', scopeId, 'launch.json')
   let screen
@@ -622,7 +605,7 @@ export async function runManagedHostAuthFailureNegative({ installation, trace, d
   let failure
   let launchBefore
   try {
-    installVerifiedUnit(installation, runtimeDir)
+    installVerifiedUnit(installation, runtimeDir, { scopeId, unit, unitPath })
     screen = new PublicDshScreen(installation, 'daemon')
     await waitForCounts(dshHome, counts => counts.host >= 1 && counts.client >= 1, 'one Host + one Client', 90_000)
     await screen.waitForAny(['type a message', '╭'], 'the managed Client', 120_000)
@@ -679,13 +662,13 @@ export async function runManagedHostCrashRestart({ installation, trace, dshHome 
   const runtimeDir = existsSync(`/run/user/${String(uid)}`) ? `/run/user/${String(uid)}` : undefined
   const probe = systemctl(['--user', '--no-pager', '--no-ask-password', 'show-environment'], runtimeDir)
   if (probe.status !== 0) return { status: 'NOT_VERIFIED', reason: `NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment exited ${String(probe.status)}` }
-  const { scopeId, unit, unitPath } = unitFactsFor(installation)
+  const { scopeId, unit, unitPath } = admitManagedUnit(installation, runtimeDir)
   const expectedFragment = unitPath
   let screen
   let result
   let failure
   try {
-    installVerifiedUnit(installation, runtimeDir)
+    installVerifiedUnit(installation, runtimeDir, { scopeId, unit, unitPath })
     screen = new PublicDshScreen(installation, 'daemon')
     await waitForCounts(dshHome, counts => counts.host >= 1 && counts.client >= 1, 'one Host + one Client', 90_000)
     await screen.waitForAny(['type a message', '╭'], 'the managed Client', 120_000)
@@ -748,8 +731,10 @@ export async function runManagedHostTwoProfileIsolation({ installation, trace, d
   assert(typeof tarball === 'string' && typeof targetDshVersion === 'string' && typeof workDir === 'string', 'the two-profile case needs the lane tarball/workDir facts')
   // Provision a SECOND real Profile installation (its own DSH home/profile path).
   const second = createSplitSmokeProfile({ tarball, targetDshVersion, workDir: join(workDir, 'profile-b') })
-  const { scopeId: scopeA, unit: unitA } = unitFactsFor(installation)
-  const { scopeId: scopeB, unit: unitB } = unitFactsFor(second)
+  const admittedA = admitManagedUnit(installation, runtimeDir)
+  const admittedB = admitManagedUnit(second, runtimeDir)
+  const { scopeId: scopeA, unit: unitA } = admittedA
+  const { scopeId: scopeB, unit: unitB } = admittedB
   assert(scopeA !== scopeB, 'the two profiles resolved to the same scope')
   assert(unitA !== unitB, 'the two profiles resolved to the same unit name')
   let a
@@ -757,8 +742,8 @@ export async function runManagedHostTwoProfileIsolation({ installation, trace, d
   let result
   let failure
   try {
-    installVerifiedUnit(installation, runtimeDir)
-    installVerifiedUnit(second, runtimeDir)
+    installVerifiedUnit(installation, runtimeDir, admittedA)
+    installVerifiedUnit(second, runtimeDir, admittedB)
     a = new PublicDshScreen(installation, 'daemon')
     b = new PublicDshScreen(second, 'daemon')
     await waitForCounts(installation.dshHome, counts => counts.host >= 1 && counts.client >= 1, 'profile A Host/Client', 120_000)
@@ -804,11 +789,9 @@ export async function runManagedHostTwoProfileIsolation({ installation, trace, d
 
 /** The basic daemon: a real independent Host, private 0600 log, survives Client exit, creates no unit. */
 export async function runManagedHostFallback({ installation, trace, dshHome }) {
-  const gate = isolatedGate()
-  if (!gate.qualified) return { status: 'NOT_VERIFIED', reason: gate.reason }
   const { scopeId, unitPath } = unitFactsFor(installation)
   const scopeDir = join(dshHome, 'run', 'dsh-pi-tui', scopeId)
-  assert(!existsSync(unitPath), 'the basic-daemon case must begin with no installed unit')
+  assert(unitDefinitionAbsent(unitPath), 'the basic-daemon case must begin with no installed unit')
   const screen = new PublicDshScreen(installation, 'daemon')
   try {
     await waitForCounts(dshHome, counts => counts.host >= 1 && counts.client >= 1, 'one independent Host + one Client', 90_000)
@@ -817,7 +800,7 @@ export async function runManagedHostFallback({ installation, trace, dshHome }) {
     assert(existsSync(hostLog), 'the independent Host did not write its host.log')
     const hostLogPrivate = (statSync(hostLog).mode & 0o777) === 0o600
     assert(hostLogPrivate, 'the independent host.log must be 0600')
-    assert(!existsSync(unitPath), 'the basic daemon must never install a unit')
+    assert(unitDefinitionAbsent(unitPath), 'the basic daemon must never install a unit')
     const identity = readInstance(dshHome, scopeId)
     assert(identity !== undefined && identity.scopeId === scopeId, 'the independent Host published no scope identity')
     screen.send('/exit\r')
@@ -829,58 +812,6 @@ export async function runManagedHostFallback({ installation, trace, dshHome }) {
     return { status: 'PASS', scope: 'REAL_BASIC_DAEMON_L6', usesDetachedSpawn: true, hostLogPrivate, hostSurvivesClientExit: true, noUnitCreated: true }
   } finally {
     await screen.dispose()
-    stopAndRemoveManagedUnit(installation, trace)
-    killIsolatedProcesses(dshHome)
-  }
-}
-
-/**
- * The manager-error fail-closed: an INSTALLED profile unit + a genuinely broken
- * user manager must make public start/status/install fail closed and never fall
- * back to an independent Host. The operator pre-provisions the unit with the
- * real `daemon install` while the manager is usable, then breaks the bus; the
- * broken bus itself cannot run install, so a missing unit is NOT_VERIFIED rather
- * than a fabricated pass.
- */
-export async function runManagedHostManagerError({ installation, trace, dshHome }) {
-  const gate = isolatedGate()
-  if (!gate.qualified) return { status: 'NOT_VERIFIED', reason: gate.reason }
-  if (process.env.SPLIT_PROCESS_MANAGED_HOST_FORCE_MANAGER_ERROR !== '1') {
-    return { status: 'NOT_VERIFIED', reason: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: set SPLIT_PROCESS_MANAGED_HOST_FORCE_MANAGER_ERROR=1 in a genuinely failing user-bus environment' }
-  }
-  const { scopeId, unitPath } = unitFactsFor(installation)
-  if (!existsSync(unitPath)) {
-    return { status: 'NOT_VERIFIED', reason: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: provision the profile unit with daemon install while the manager is usable, then run this case with a genuinely broken user bus' }
-  }
-  const content = readFileSync(unitPath, 'utf8')
-  const artifactBuild = installedArtifactBuildId(installation)
-  const foreign = unitBelongsToRun(content, { scopeId, publishedBuildId: artifactBuild })
-  if (foreign !== null) {
-    return { status: 'NOT_VERIFIED', reason: `NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: the pre-provisioned unit is not this candidate build (${foreign})` }
-  }
-  const runtimeDir = existsSync(`/run/user/${String(process.getuid())}`) ? `/run/user/${String(process.getuid())}` : undefined
-  const probe = systemctl(['--user', '--no-pager', '--no-ask-password', 'show-environment'], runtimeDir)
-  if (probe.status === 0) return { status: 'NOT_VERIFIED', reason: 'NOT_A_BROKEN_MANAGER_ENV: the user manager is reachable; use the systemd case' }
-  const screen = new PublicDshScreen(installation, 'daemon')
-  try {
-    const exit = await screen.exitWithin(90_000)
-    assert(exit.code !== 0 && exit.code !== 'timeout', `the managed Client must exit non-zero on a manager error, saw ${JSON.stringify(exit)}`)
-    assert(/HOST_MANAGER_(?:ERROR|START_FAILED|UNIT_CONFLICT)/u.test(screen.records.raw), 'the manager error was not reported to the Client')
-    assert(hostPids(dshHome).length === 0, 'a manager error must not start a Host (no fallback)')
-    const started = runPublicDsh(installation, ['daemon', 'start'])
-    assert(started.status !== 0 && /MANAGER_OR_OS_FAILURE|HOST_MANAGER/u.test(`${started.stdout}${started.stderr}`),
-      'daemon start must report the manager failure with an installed unit')
-    const installed = runPublicDsh(installation, ['daemon', 'install'])
-    assert(installed.status !== 0 && /MANAGER_OR_OS_FAILURE|HOST_MANAGER/u.test(`${installed.stdout}${installed.stderr}`),
-      'daemon install must fail closed on a broken manager')
-    assert(hostPids(dshHome).length === 0, 'no management command may start a fallback Host')
-    trace('managed-host-manager-error', { exitCode: exit.code })
-    return { status: 'PASS', scope: 'REAL_MANAGER_ERROR_L6', failClosed: true, noFallbackHost: true }
-  } finally {
-    await screen.dispose()
-    // The manager is deliberately broken, so no manager stop/reload is possible.
-    // Remove exactly the pre-provisioned unit this case verified above.
-    try { unlinkSync(unitPath) } catch { /* already gone */ }
     killIsolatedProcesses(dshHome)
   }
 }

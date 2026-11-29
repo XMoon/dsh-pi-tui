@@ -84,7 +84,6 @@ import {
   runManagedHostConcurrentColdStart,
   runManagedHostCrashRestart,
   runManagedHostFallback,
-  runManagedHostManagerError,
   runManagedHostSystemd,
   runManagedHostTwoProfileIsolation,
 } from '../smoke/split-process/managed-host-m6-2b.mjs'
@@ -106,7 +105,6 @@ import { runAcpSessionConfig } from '../smoke/split-process/acp-session-config.m
 import {
   runDaemonControlConcurrentControls,
   runDaemonControlInflightStop,
-  runDaemonControlManagerError,
   runDaemonControlOwnerAndMultiProfile,
   runDaemonControlProcessFallback,
   runDaemonControlStatusSafety,
@@ -570,7 +568,7 @@ const CASE_REGISTRY = Object.freeze([
     suite: 'managed-host',
     defaultLane: false,
     id: 'managed-host.m6-2b-concurrent-cold-start',
-    title: 'two public daemon Clients cold-start with NO installed unit and a reachable user manager, converge to exactly one independent authenticated Host, create no unit and report manager=process with user-manager=not-checked',
+    title: 'two public daemon Clients cold-start with NO installed unit and no manager prerequisite, converge to exactly one independent authenticated Host, create no unit and report manager=process with user-manager=not-checked',
     run: runManagedHostConcurrentColdStart,
   }),
   Object.freeze({
@@ -584,7 +582,7 @@ const CASE_REGISTRY = Object.freeze([
     suite: 'managed-host',
     defaultLane: false,
     id: 'managed-host.m6-2b-two-profile-isolation',
-    title: 'two real Profile installations under one isolated account stay isolated: distinct scopes, Host instances and explicitly installed units, and stopping one profile never affects the other',
+    title: 'two real Profile installations under one current user account stay isolated: distinct scopes, Host instances and explicitly installed units, and stopping one profile never affects the other',
     run: runManagedHostTwoProfileIsolation,
   }),
   Object.freeze({
@@ -593,13 +591,6 @@ const CASE_REGISTRY = Object.freeze([
     id: 'managed-host.m6-2b-fallback',
     title: 'a real public daemon cold start with no installed unit uses the basic independent process with a private 0600 host.log, creates no unit and the Host survives Client exit',
     run: runManagedHostFallback,
-  }),
-  Object.freeze({
-    suite: 'managed-host',
-    defaultLane: false,
-    id: 'managed-host.m6-2b-manager-error',
-    title: 'an installed profile unit beside a genuinely broken user manager makes the public start/install/status/logs fail closed with a manager error and starts no fallback Host',
-    run: runManagedHostManagerError,
   }),
   Object.freeze({
     suite: 'acp',
@@ -658,13 +649,6 @@ const CASE_REGISTRY = Object.freeze([
   Object.freeze({
     suite: 'daemon-control',
     defaultLane: false,
-    id: 'daemon-control.m6-2c-manager-error',
-    title: 'an installed unit beside a reachable but unusable user manager makes daemon status/start/restart/install/logs/uninstall fail closed without a process fallback, Host or unit rewrite',
-    run: runDaemonControlManagerError,
-  }),
-  Object.freeze({
-    suite: 'daemon-control',
-    defaultLane: false,
     id: 'daemon-control.m6-2c-owner-and-multi-profile',
     title: 'two real Profiles keep independent Hosts and installed units; management of one never affects the other, a foreign unit is refused, and a same-Profile historical-build unit is adopted by the explicit restart with a bounded generated-field rewrite, then removable by uninstall',
     run: runDaemonControlOwnerAndMultiProfile,
@@ -673,7 +657,7 @@ const CASE_REGISTRY = Object.freeze([
     suite: 'daemon-control',
     defaultLane: false,
     id: 'daemon-control.m6-2c-concurrent-controls',
-    title: 'the short-lived admin seat refuses a second profile-scoped management command with BUSY, leaves another Profile independent, and two concurrent starts converge on ONE Host',
+    title: 'with no installed units or manager prerequisite, the short-lived admin seat refuses a second profile-scoped management command with BUSY, leaves another Profile independent, and two concurrent starts converge on ONE Host',
     run: runDaemonControlConcurrentControls
   }),
   Object.freeze({

@@ -1172,9 +1172,10 @@ export function assertSelectedVerdict(caseId, result) {
     return
   }
   if (caseId.startsWith('managed-host.') || caseId.startsWith('daemon-control.')) {
-    // These native cases are environment-gated: a real PASS needs the isolated
-    // systemd/absent test environment, and an honest NOT_VERIFIED is a valid
-    // selected outcome. Anything else (FAIL/BLOCKED/unknown) is a rejected
+    // These native cases are environment-gated: manager cases need current-user
+    // opt-in and a reachable manager, while basic-daemon cases need neither. An
+    // honest NOT_VERIFIED is a valid selected outcome. Anything else
+    // (FAIL/BLOCKED/unknown) is a rejected
     // verdict. The selected runner must never turn NOT_VERIFIED into
     // SELECTED_PASS.
     assert(result?.status === 'PASS' || result?.status === 'NOT_VERIFIED',

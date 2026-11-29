@@ -350,8 +350,8 @@ T60 only from the actual successful case results. Environment-gated native real-
 cases (for example the `managed-host` systemd suite) carry `defaultLane: false`;
 the default lane never invokes them and reports
 `managed-host native cases NOT_RUN (selectable-only)`, so it stays safe and stable
-on hosts with no isolated test environment. Run those cases explicitly with
-`--case` / `--suite`:
+on hosts without native-manager opt-in or a usable current-user manager. Run
+those cases explicitly with `--case` / `--suite`:
 
 ```sh
 mise exec -- pnpm smoke:split-process -- <candidate.tgz>               # complete lane (Linux only)
@@ -588,8 +588,8 @@ pair is `INPUT_UNQUALIFIED`, not a product regression. The default project
 uses real file parallelism and starts no native manager. The native projects
 (`test:split:upgrade:systemd`, `test:split:upgrade:launchd`) are explicit
 opt-in entries and serialize work in their own manager conflict domains.
-Systemd needs an isolated Linux user manager; launchd needs a real macOS
-`gui/<uid>` LaunchAgent. A missing manager is nonzero `NOT_VERIFIED`, not a
+Systemd needs a usable current-user Linux manager; launchd needs a real macOS
+`gui/<uid>` LaunchAgent domain. A missing manager is nonzero `NOT_VERIFIED`, not a
 skipped pass. Empty discovery is nonzero (`NOT_READY`), never an Upgrade PASS.
 [Vitest configuration](../../vitest.split.config.ts) and
 [package scripts](../../package.json) own project discovery, worker defaults

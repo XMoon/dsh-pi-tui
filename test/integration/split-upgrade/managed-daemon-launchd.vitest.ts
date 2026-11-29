@@ -1,5 +1,5 @@
 /**
- * The ONE real macOS GUI launchd managed-service upgrade and rollback scene.
+ * The ONE real macOS launchd managed-service upgrade and rollback scene.
  *
  * The Split Supervisor owns the Profile installs, the durable Session facts,
  * the run-owned LaunchAgent reservation/receipt and every cleanup decision.
@@ -15,7 +15,7 @@
  *   Session/credential readback -> official NEW uninstall, OLD build reinstall
  *   and its own service definition -> H2 readback -> official stop/uninstall.
  *
- * A missing real GUI domain, isolated opt-in or marker is a controlled failure,
+ * A missing real `gui/<uid>` domain or native opt-in is a controlled failure,
  * never a skipped success. The three `native-kill-ready` notes are durable
  * receipt facts consumed by the external crash probe; this test only waits when
  * the exact test-only kill point is selected.
@@ -80,7 +80,7 @@ interface NativeContractModule {
 }
 
 interface LaunchdManagerModule {
-  preflightLaunchdTestEnvironment(): Promise<{ uid: number; accountHome: string; markerPath: string }>
+  preflightLaunchdTestEnvironment(): Promise<{ uid: number; accountHome: string }>
 }
 
 const TEST_DIR = fileURLToPath(new URL('.', import.meta.url))

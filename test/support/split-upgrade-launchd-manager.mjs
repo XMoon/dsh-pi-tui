@@ -60,7 +60,6 @@ const LAUNCHCTL = '/bin/launchctl'
 const PLUTIL = '/usr/bin/plutil'
 const OWNER_MARKER = 'local-host-launchd-v1'
 const ISOLATED_FLAG = 'SPLIT_VITEST_LAUNCHD_ISOLATED'
-const ISOLATED_MARKER = '.dsh-pi-tui-launchd-test-isolated'
 const PLIST_MODE = 0o600
 const PLUTIL_TIMEOUT_MS = 5_000
 const PLUTIL_MAX_OUTPUT_BYTES = 64 * 1024
@@ -627,30 +626,11 @@ export async function preflightLaunchdTestEnvironment(io = defaultIo) {
   }
   const uid = process.getuid()
   const accountHome = io.realpath(userInfo().homedir)
-  const markerPath = join(accountHome, ISOLATED_MARKER)
-  let consoleUser
-  try {
-    consoleUser = io.lstat('/dev/console')
-  } catch (error) {
-    fail('NATIVE_MACOS_GUI_ENV_UNAVAILABLE', 'the current console/GUI account is not readable')
-  }
-  if (consoleUser.uid !== uid) {
-    fail('NATIVE_MACOS_GUI_ENV_UNAVAILABLE', 'the current console GUI account is not this user')
-  }
-  let marker
-  try {
-    marker = io.lstat(markerPath)
-  } catch (error) {
-    fail('NATIVE_MACOS_GUI_ENV_UNAVAILABLE', `the isolated launchd test marker is absent: ${markerPath}`)
-  }
-  if (!marker.isFile() || marker.isSymbolicLink() || marker.uid !== uid) {
-    fail('NATIVE_MACOS_GUI_ENV_UNAVAILABLE', 'the isolated launchd test marker is not a regular user-owned file')
-  }
   const domain = await io.launchctl(['print', `gui/${String(uid)}`], { discardStdout: true })
   if (domain.kind !== 'exited' || domain.code !== 0) {
     fail('NATIVE_MACOS_GUI_ENV_UNAVAILABLE', 'the real gui/<uid> launchd domain is not queryable')
   }
-  return { uid, accountHome, markerPath }
+  return { uid, accountHome }
 }
 
 /** The fixed customization values this platform helper will ever admit. */
