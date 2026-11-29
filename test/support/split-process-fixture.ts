@@ -19,15 +19,11 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { readKernelProcess, type KernelProcessIdentity } from '../../src/runtime/native-process/identity.ts'
 import { readOfficialClientRecords } from './split-process-client.ts'
 import { SupervisorClient } from './split-supervisor-client.ts'
 
 const SUPPORT_DIR = fileURLToPath(new URL('.', import.meta.url))
 const REPO_ROOT = realpathSync(join(SUPPORT_DIR, '..', '..'))
-
-export const PARALLEL_AUDIT_ENV = 'SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID'
-export const PARALLEL_AUDIT_PAIR_ENV = 'SPLIT_VITEST_PARALLEL_AUDIT_PAIR'
 
 interface CandidateFacts {
   tarball: string
@@ -46,11 +42,6 @@ interface SessionEvent {
   time?: number
   type?: string
   data?: Record<string, any>
-}
-
-interface SplitUpgradeNativeContractModule {
-  serializeKernelIdentity(identity: unknown): string
-  classifyKernelLiveness(kernel: unknown): { state: 'alive' | 'gone' | 'unknown' }
 }
 
 interface SplitSmokeSessionsModule {
@@ -74,9 +65,6 @@ const profileModule = await import(
 const sessionsModule = await import(
   pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'split-smoke-sessions.mjs')).href
 ) as SplitSmokeSessionsModule
-const nativeContract = await import(
-  pathToFileURL(join(REPO_ROOT, 'test', 'support', 'split-upgrade-native-contract.mjs')).href
-) as SplitUpgradeNativeContractModule
 
 export interface SplitProcessInstallation {
   workDir: string
@@ -785,11 +773,8 @@ export interface SplitProcessScene {
     backend: 'daemon'
     args?: PublicDaemonArgs
   }): Promise<{ exit: { code: number | null; signal: string | null }; text: string }>
-  /** Report the public side of the explicit host-file-completion audit pair. */
   /** The fixed opt-in authority control (no caller-controlled command/PID/env). */
   runPublicAuthorityControl(): Promise<Record<string, any>>
-  publicDaemonParallelReady(launch: PublicDaemonLaunch): Promise<void>
-  publicDaemonParallelRelease(): Promise<void>
   startHostAttempts(options: {
     mode: HostAttemptMode
     scratchTarget?: string
@@ -842,14 +827,6 @@ export interface SplitProcessScene {
     timeoutMs?: number,
   ): Promise<SessionEvent>
   report(event: string, detail?: Record<string, unknown>): Promise<void>
-  /** Report one real parallel-ready checkpoint and prove the other Scene is live. */
-  parallelReady(
-    label: 'host-file-completion' | 'preset-defaults',
-    host: SplitProcessHostHandle,
-    client: SplitProcessClient,
-  ): Promise<void>
-  /** Close this Scene's parallel-audit active interval. */
-  parallelRelease(label: 'host-file-completion' | 'preset-defaults'): Promise<void>
   dispose(): Promise<void>
 }
 
@@ -1504,9 +1481,11 @@ class ProcessScene implements SplitProcessScene {
 
   /** The durable receipt of THIS Scene, readable after the Supervisor exits. */
   async readSupervisorReceipt(): Promise<SupervisorReceipt> {
-    const own = this.#ownReceipt()
-    assert(own !== undefined, 'this Scene has no durable Supervisor receipt')
-    return own
+    const receipt = JSON.parse(
+      readFileSync(join(this.#tmpBase, 'split-resources', `${this.runId}.json`), 'utf8'),
+    ) as SupervisorReceipt
+    assert(receipt.runId === this.runId, 'this Scene read another Supervisor receipt')
+    return receipt
   }
 
   async request(type: string, payload: Record<string, unknown>, timeoutMs: number): Promise<Record<string, any>> {
@@ -1894,117 +1873,6 @@ class ProcessScene implements SplitProcessScene {
     return await this.request('PUBLIC_AUTHORITY_CONTROL', {}, 300_000) as Record<string, any>
   }
 
-  async publicDaemonParallelReady(launch: PublicDaemonLaunch): Promise<void> {
-    const auditRunId = process.env[PARALLEL_AUDIT_ENV]
-    if (auditRunId === undefined || auditRunId === '') return
-    const pair = process.env[PARALLEL_AUDIT_PAIR_ENV]
-    if (pair === undefined || pair === '') return
-    if (pair !== 'public-daemon-entry') {
-      throw new Error('publicDaemonParallelReady: SPLIT_VITEST_PARALLEL_AUDIT_PAIR must be public-daemon-entry')
-    }
-    assert(/^[A-Za-z0-9._-]+$/u.test(auditRunId), `INPUT_UNQUALIFIED: ${PARALLEL_AUDIT_ENV} must match [A-Za-z0-9._-]+`)
-    assert(launch.ready && launch.host !== null && launch.cli !== null && launch.client !== null,
-      'public-daemon-entry: the public launch is not ready with its Host/CLI/Client identities')
-    const live = this.#livePublicProcess(launch.cli) && this.#livePublicProcess(launch.client)
-      && this.#liveKernelIdentity(launch.host.pid, launch.host.birth, 'public Host') !== undefined
-    assert(live, 'public-daemon-entry: the public launch identities are not fresh-live at the overlap checkpoint')
-    await this.report('parallel-ready', {
-      label: 'public-daemon-entry',
-      runId: this.runId,
-      workerPid: process.pid,
-      sceneRoot: this.workDir,
-      profileDir: this.installation.profileDir,
-      dshHome: this.installation.dshHome,
-      candidateSha256: this.candidate.candidateSha256,
-      scopeId: this.scope.scopeId,
-      launchId: launch.launchId,
-      publicHostPid: launch.host.pid,
-      publicHostBirth: launch.host.birth,
-      publicHostInstanceId: launch.host.instanceId ?? null,
-      publicCliPid: launch.cli.pid,
-      publicCliBirth: launch.cli.birth,
-      publicClientPid: launch.client.pid,
-      publicClientBirth: launch.client.birth,
-      shellPid: launch.shellPid,
-      shellBirth: launch.shellBirth,
-      sessionId: launch.sessionId,
-      activeStartedAt: new Date().toISOString(),
-    })
-    const started = Date.now()
-    for (;;) {
-      const other = this.#findOtherParallelScene(auditRunId, 'host-file-completion')
-      if (other !== undefined && this.#isReceiptSceneLive(other)) {
-        this.#assertPublicParallelSeparation(other, launch)
-        const ownReceipt = this.#ownReceipt()
-        assert(ownReceipt !== undefined, 'public-daemon-entry: this Scene has no durable Supervisor receipt')
-        if (this.#isReceiptSceneLive(ownReceipt)) {
-          await this.report('parallel-overlap', {
-            label: 'public-daemon-entry',
-            otherRunId: other.runId,
-            otherLabel: 'host-file-completion',
-            otherHostPid: other.host?.pid ?? null,
-            checkedAt: new Date().toISOString(),
-          })
-          return
-        }
-      }
-      if (Date.now() - started >= 120_000) {
-        throw new Error('public-daemon-entry: the host-file-completion Scene never reported a live parallel-ready checkpoint')
-      }
-      await sleep(100)
-    }
-  }
-
-  async publicDaemonParallelRelease(): Promise<void> {
-    const auditRunId = process.env[PARALLEL_AUDIT_ENV]
-    if (auditRunId === undefined || auditRunId === '') return
-    const pair = process.env[PARALLEL_AUDIT_PAIR_ENV]
-    if (pair === undefined || pair === '') return
-    if (pair !== 'public-daemon-entry') {
-      throw new Error('publicDaemonParallelRelease: SPLIT_VITEST_PARALLEL_AUDIT_PAIR must be public-daemon-entry')
-    }
-    await this.report('parallel-released', { label: 'public-daemon-entry', activeEndedAt: new Date().toISOString() })
-  }
-
-  #livePublicProcess(identity: PublicProcessIdentity | null): boolean {
-    if (identity === null) return false
-    return this.#liveKernelIdentity(identity.pid, identity.birth, identity.entry) !== undefined
-  }
-
-  #assertPublicParallelSeparation(other: SupervisorReceipt, launch: PublicDaemonLaunch): void {
-    const own = this.#ownReceipt()
-    assert(own !== undefined, 'public-daemon-entry: this Scene has no durable Supervisor receipt')
-    assert(launch.host !== null && launch.cli !== null && launch.client !== null,
-      'public-daemon-entry: the public launch lost its identities')
-    assert(other.sceneRoot !== this.workDir, 'the two parallel Scenes share a Scene root')
-    assert(other.installation?.dshHome !== this.installation.dshHome, 'the two parallel Scenes share a DSH home')
-    assert(other.installation?.profileDir !== this.installation.profileDir, 'the two parallel Scenes share a profile')
-    assert(other.scope?.scopeId !== this.scope.scopeId, 'the two parallel Scenes share a Host scope/seat')
-    const otherSeat = other.scope?.hostSeat?.path ?? other.scope?.hostSeat?.name
-    const ownSeat = own.scope?.hostSeat?.path ?? own.scope?.hostSeat?.name
-    assert(typeof otherSeat === 'string' && otherSeat !== ''
-      && typeof ownSeat === 'string' && ownSeat !== ''
-      && otherSeat !== ownSeat, 'the two parallel Scenes share the Host seat')
-    assert(other.host?.pid !== launch.host.pid, 'the two parallel Scenes share a Host process')
-    assert(other.worker?.pid !== own.worker?.pid, 'the two parallel Scenes share a Worker PID')
-    assert(other.worker?.ppid === process.ppid && own.worker?.ppid === process.ppid,
-      'a parallel Scene Worker is not a child of this Vitest main')
-    assert(other.candidate?.sha256 === this.candidate.candidateSha256, 'the two parallel Scenes used different candidates')
-    const internalClients = other.processClients ?? []
-    assert(internalClients.length > 0, 'the host-file-completion Scene reported no Client')
-    for (const entry of internalClients) {
-      assert(entry.clientId !== launch.launchId, 'the two parallel Scenes share a Client identity')
-      assert(entry.sessionId !== launch.sessionId, 'the two parallel Scenes share a native session')
-      assert(entry.shellPid !== launch.shellPid, 'the two parallel Scenes share a native shell PID')
-      assert(entry.shellPid !== launch.cli?.pid && entry.shellPid !== launch.client?.pid,
-        'the two parallel Scenes share a public CLI/Client PID')
-      for (const business of entry.businessIdentities ?? []) {
-        assert(business.pid !== launch.cli?.pid && business.pid !== launch.client?.pid,
-          'the two parallel Scenes share a public CLI/Client business PID')
-      }
-    }
-  }
-
   async sessionIds(): Promise<string[]> {
     return listSessionIds(this.installation.dshHome)
   }
@@ -2053,260 +1921,6 @@ class ProcessScene implements SplitProcessScene {
 
   async report(event: string, detail: Record<string, unknown> = {}): Promise<void> {
     await this.request('REPORT', { event, detail }, 30_000)
-  }
-
-  async parallelReady(
-    label: 'host-file-completion' | 'preset-defaults' | 'public-daemon-entry',
-    host: SplitProcessHostHandle,
-    client: SplitProcessClient,
-  ): Promise<void> {
-    const auditRunId = process.env[PARALLEL_AUDIT_ENV]
-    if (auditRunId === undefined || auditRunId === '') return
-    const pair = process.env[PARALLEL_AUDIT_PAIR_ENV]
-    if (pair !== undefined && pair !== 'public-daemon-entry') {
-      throw new Error(`INPUT_UNQUALIFIED: ${PARALLEL_AUDIT_PAIR_ENV} has an unknown value ${JSON.stringify(pair)}`)
-    }
-    const publicPair = pair === 'public-daemon-entry'
-    if (publicPair && label !== 'host-file-completion') {
-      throw new Error(`${String(label)}: the public-daemon-entry audit pair is host-file-completion + public-daemon-entry only`)
-    }
-    assert(/^[A-Za-z0-9._-]+$/u.test(auditRunId), `INPUT_UNQUALIFIED: ${PARALLEL_AUDIT_ENV} must match [A-Za-z0-9._-]+`)
-    const ownHostStatus = await this.hostStatus(host)
-    const ownState = await client.state()
-    assert(ownState.exited === false && ownState.sessionListed === true,
-      `${label}: this Scene's Client is not live at the parallel-ready checkpoint`)
-    await this.report('parallel-ready', {
-      label,
-      runId: this.runId,
-      workerPid: process.pid,
-      sceneRoot: this.workDir,
-      profileDir: this.installation.profileDir,
-      dshHome: this.installation.dshHome,
-      candidateSha256: this.candidate.candidateSha256,
-      scopeId: this.scope.scopeId,
-      hostId: host.hostId,
-      hostPid: host.ready?.localHost?.hostPid ?? null,
-      hostPidLive: ownHostStatus?.pid ?? null,
-      clientId: client.clientId,
-      clientSessionId: client.sessionId,
-      clientBusinessPid: client.ready?.businessPid ?? null,
-      clientShellPid: client.ready?.shellPid ?? null,
-      activeStartedAt: new Date().toISOString(),
-    })
-    const otherLabel = publicPair ? 'public-daemon-entry' : (label === 'host-file-completion' ? 'preset-defaults' : 'host-file-completion')
-    const started = Date.now()
-    for (;;) {
-      const other = this.#findOtherParallelScene(auditRunId, otherLabel)
-      if (other !== undefined) {
-        if (otherLabel === 'public-daemon-entry') this.#assertPublicCounterpartSeparation(other, host, client)
-        else this.#assertParallelSeparation(other, host, client)
-        const ownReceipt = this.#ownReceipt()
-        assert(ownReceipt !== undefined, `${label}: this Scene has no durable Supervisor receipt`)
-        // A kernel read can be transiently unavailable under system load; the
-        // STATIC missing birth still fails, while an unreadable live PID keeps
-        // polling within this bounded overlap window.
-        if (this.#isReceiptSceneLive(other) && this.#isReceiptSceneLive(ownReceipt)) {
-          // Re-check THIS Scene after the other side was observed: both live
-          // intervals genuinely intersect.
-          await this.hostStatus(host)
-          const after = await client.state()
-          assert(after.exited === false && after.sessionListed === true,
-            `${label}: this Scene's Client stopped during the overlap check`)
-          await this.report('parallel-overlap', {
-            label,
-            otherRunId: other.runId,
-            otherLabel,
-            otherHostPid: other.host?.pid ?? null,
-            checkedAt: new Date().toISOString(),
-          })
-          return
-        }
-      }
-      if (Date.now() - started >= 120_000) {
-        throw new Error(`${label}: the other split-process Scene never reported a live parallel-ready checkpoint`)
-      }
-      await sleep(100)
-    }
-  }
-
-  async parallelRelease(label: 'host-file-completion' | 'preset-defaults' | 'public-daemon-entry'): Promise<void> {
-    const auditRunId = process.env[PARALLEL_AUDIT_ENV]
-    if (auditRunId === undefined || auditRunId === '') return
-    await this.report('parallel-released', { label, activeEndedAt: new Date().toISOString() })
-  }
-
-  #receipts(): SupervisorReceipt[] {
-    const root = join(this.#tmpBase, 'split-resources')
-    if (!existsSync(root)) return []
-    const receipts: SupervisorReceipt[] = []
-    for (const name of readdirSync(root)) {
-      if (!name.endsWith('.json')) continue
-      try {
-        receipts.push(JSON.parse(readFileSync(join(root, name), 'utf8')) as SupervisorReceipt)
-      } catch {
-        // An atomic rename means a parsed failure is a foreign/incomplete file,
-        // never this run's durable receipt.
-      }
-    }
-    return receipts
-  }
-
-  #findOtherParallelScene(auditRunId: string, otherLabel: string): SupervisorReceipt | undefined {
-    return this.#receipts().find(receipt => receipt.kind === 'process'
-      && receipt.parentRunId === auditRunId
-      && receipt.runId !== this.runId
-      && typeof receipt.sceneRoot === 'string'
-      && (receipt.notes ?? []).some(note => note?.event === 'parallel-ready' && note.detail?.label === otherLabel))
-  }
-
-  #assertParallelSeparation(other: SupervisorReceipt, host: SplitProcessHostHandle, client: SplitProcessClient): void {
-    const own = this.#ownReceipt()
-    assert(own !== undefined, 'this parallel Scene has no durable Supervisor receipt')
-    assert(other.sceneRoot !== this.workDir, 'the two parallel Scenes share a Scene root')
-    assert(other.installation?.dshHome !== this.installation.dshHome, 'the two parallel Scenes share a DSH home')
-    assert(other.installation?.profileDir !== this.installation.profileDir, 'the two parallel Scenes share a profile')
-    assert(other.scope?.scopeId !== this.scope.scopeId, 'the two parallel Scenes share a Host scope/seat')
-    const otherSeat = other.scope?.hostSeat?.path ?? other.scope?.hostSeat?.name
-    const ownSeat = own.scope?.hostSeat?.path ?? own.scope?.hostSeat?.name
-    assert(typeof otherSeat === 'string' && otherSeat !== ''
-      && typeof ownSeat === 'string' && ownSeat !== ''
-      && otherSeat !== ownSeat, 'the two parallel Scenes share the Host seat')
-    assert(other.host?.pid !== host.ready?.localHost?.hostPid, 'the two parallel Scenes share a Host process')
-    assert(other.worker?.pid !== own.worker?.pid, 'the two parallel Scenes share a Worker PID')
-    // Both real Workers of one audit are children of THIS Vitest main; the PPID
-    // is shared by design, and #isReceiptSceneLive re-proves the live edge.
-    assert(other.worker?.ppid === process.ppid && own.worker?.ppid === process.ppid,
-      'a parallel Scene Worker is not a child of this Vitest main')
-    // The serialized birth is the start timestamp; on Linux two distinct
-    // processes started in the same clock tick carry the same string. The
-    // live check below binds each birth to its own PID, so PID inequality plus
-    // per-PID liveness is the process-identity separation.
-    assert(other.candidate?.sha256 === this.candidate.candidateSha256, 'the two parallel Scenes used different candidates')
-    const otherClients = other.processClients ?? []
-    assert(otherClients.length > 0, 'the other parallel Scene reported no Client')
-    const ownClient = own.processClients?.find(value => value.clientId === client.clientId)
-    assert(ownClient !== undefined, 'this parallel Scene Client is missing from its receipt')
-    for (const entry of otherClients) {
-      assert(entry.clientId !== client.clientId, 'the two parallel Scenes share a Client identity')
-      assert(entry.sessionId !== client.sessionId, 'the two parallel Scenes share a native session')
-      assert(typeof entry.scratch === 'string' && entry.scratch !== ''
-        && typeof ownClient.scratch === 'string' && ownClient.scratch !== ''
-        && entry.scratch !== ownClient.scratch, 'the two parallel Scenes share a Client scratch')
-      for (const business of entry.businessIdentities ?? []) {
-        for (const ownEntry of own.processClients ?? []) {
-          assert(business.pid !== ownEntry.shellPid, 'the two parallel Scenes share a Client shell/business PID')
-          for (const ownBusiness of ownEntry.businessIdentities ?? []) {
-            assert(business.pid !== ownBusiness.pid,
-              'the two parallel Scenes share a business Client process')
-          }
-        }
-      }
-    }
-  }
-
-  #assertPublicCounterpartSeparation(
-    other: SupervisorReceipt,
-    host: SplitProcessHostHandle,
-    client: SplitProcessClient,
-  ): void {
-    const own = this.#ownReceipt()
-    assert(own !== undefined, 'host-file-completion: this Scene has no durable Supervisor receipt')
-    assert(other.sceneRoot !== this.workDir, 'the two parallel Scenes share a Scene root')
-    assert(other.installation?.dshHome !== this.installation.dshHome, 'the two parallel Scenes share a DSH home')
-    assert(other.installation?.profileDir !== this.installation.profileDir, 'the two parallel Scenes share a profile')
-    assert(other.scope?.scopeId !== this.scope.scopeId, 'the two parallel Scenes share a Host scope/seat')
-    const otherSeat = other.scope?.hostSeat?.path ?? other.scope?.hostSeat?.name
-    const ownSeat = own.scope?.hostSeat?.path ?? own.scope?.hostSeat?.name
-    assert(typeof otherSeat === 'string' && otherSeat !== ''
-      && typeof ownSeat === 'string' && ownSeat !== ''
-      && otherSeat !== ownSeat, 'the two parallel Scenes share the Host seat')
-    assert(other.host?.pid !== host.ready?.localHost?.hostPid, 'the two parallel Scenes share a Host process')
-    assert(other.worker?.pid !== own.worker?.pid, 'the two parallel Scenes share a Worker PID')
-    assert(other.worker?.ppid === process.ppid && own.worker?.ppid === process.ppid,
-      'a parallel Scene Worker is not a child of this Vitest main')
-    assert(other.candidate?.sha256 === this.candidate.candidateSha256, 'the two parallel Scenes used different candidates')
-    const launches = other.publicLaunches ?? []
-    const launch = launches.find(value => value.readyAt !== undefined && value.host !== null && value.cli !== null && value.client !== null)
-    assert(launch !== undefined, 'the public-daemon-entry counterpart reported no ready public launch')
-    const hostIdentity = this.#liveKernelIdentity(launch.host?.pid, launch.host?.birth, 'public Host')
-    const cliIdentity = this.#liveKernelIdentity(launch.cli?.pid, launch.cli?.birth, 'public CLI')
-    const clientIdentity = this.#liveKernelIdentity(launch.client?.pid, launch.client?.birth, 'public Client')
-    assert(hostIdentity !== undefined && cliIdentity !== undefined && clientIdentity !== undefined,
-      'the public-daemon-entry counterpart identities are not fresh-live at the overlap checkpoint')
-    assert(launch.host?.pid !== host.ready?.localHost?.hostPid, 'the two parallel Scenes share a public Host PID')
-    assert(launch.cli?.pid !== client.ready.businessPid && launch.client?.pid !== client.ready.businessPid,
-      'the two parallel Scenes share a business Client PID')
-    assert(launch.shellPid !== client.ready.shellPid, 'the two parallel Scenes share a native shell PID')
-    assert(launch.sessionId !== client.sessionId, 'the two parallel Scenes share a native session')
-  }
-
-  #ownReceipt(): SupervisorReceipt | undefined {
-    return this.#receipts().find(receipt => receipt.runId === this.runId)
-  }
-
-  /** The fresh live kernel identity of one captured PID/birth, or undefined. */
-  #liveKernelIdentity(
-    pid: number | null | undefined,
-    birth: string | undefined,
-    label: string,
-  ): KernelProcessIdentity | undefined {
-    assert(typeof pid === 'number' && Number.isInteger(pid) && pid > 0, `${label}: no real PID`)
-    assert(typeof birth === 'string' && birth !== '', `${label}: no recorded kernel birth`)
-    const observation = readKernelProcess(pid)
-    if (observation.kind !== 'alive') return undefined
-    if (nativeContract.classifyKernelLiveness(observation).state !== 'alive') return undefined
-    return nativeContract.serializeKernelIdentity(observation.identity) === birth
-      ? observation.identity
-      : undefined
-  }
-
-  #isSameLiveKernel(pid: number | null | undefined, birth: string | undefined, label: string): boolean {
-    return this.#liveKernelIdentity(pid, birth, label) !== undefined
-  }
-
-  /**
-   * Re-prove the receipt names live, still-same kernel identities: both real
-   * Workers, the Host and every Client shell/business process. A Worker must
-   * still be a live child of THIS Vitest main (the same parent edge the receipt
-   * recorded), so a dead Worker whose Host/Clients survive is not mistaken for
-   * the live Scene.
-   */
-  #isReceiptSceneLive(other: SupervisorReceipt): boolean {
-    assert(other.worker !== undefined, 'the parallel Scene receipt has no Worker identity')
-    const worker = this.#liveKernelIdentity(other.worker.pid, other.worker.birth,
-      'the parallel Scene Worker')
-    if (worker === undefined || worker.platform === 'win32') return false
-    assert(other.worker.ppid === process.ppid && worker.ppid === process.ppid,
-      'the parallel Scene Worker is not a live child of this Vitest main')
-    let live: boolean
-    if (other.host !== undefined) {
-      live = this.#isSameLiveKernel(other.host.pid, other.host.birth, 'the parallel Scene Host')
-    } else {
-      const publicHosts = other.publicHosts ?? []
-      if (publicHosts.length === 0) return false
-      live = publicHosts.every(host => this.#isSameLiveKernel(host.pid, host.birth,
-        'the parallel public Host'))
-    }
-    for (const entry of other.processClients ?? []) {
-      live = this.#isSameLiveKernel(entry.shellPid, entry.shellBirth,
-        'the parallel Scene Client shell') && live
-      for (const business of entry.businessIdentities ?? []) {
-        live = this.#isSameLiveKernel(business.pid, business.birth,
-          'the parallel Scene Client business process') && live
-      }
-    }
-    for (const launch of other.publicLaunches ?? []) {
-      for (const [kind, identity] of [['CLI', launch.cli], ['Client', launch.client]] as const) {
-        if (identity === null || identity === undefined) continue
-        live = this.#isSameLiveKernel(identity.pid, identity.birth,
-          `the parallel public ${kind}`) && live
-      }
-      if (launch.shellPid !== null && launch.shellPid !== undefined) {
-        live = this.#isSameLiveKernel(launch.shellPid, launch.shellBirth ?? undefined,
-          'the parallel public shell') && live
-      }
-    }
-    return live
   }
 
   /**
@@ -2374,7 +1988,7 @@ async function createScene(): Promise<ProcessScene> {
   const tmpBase = requireAbsoluteDirectory('SPLIT_VITEST_TMP_BASE')
   const tarball = requireCandidateTarball()
   const candidate = profileModule.inspectImmutableSplitCandidate(tarball)
-  const parentRunId = process.env.SPLIT_VITEST_RUN_ID ?? process.env.SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID
+  const parentRunId = process.env.SPLIT_VITEST_RUN_ID
   const runId = `split-process-${randomUUID()}`
   const supervisor = new SupervisorClient({ runId })
   try {

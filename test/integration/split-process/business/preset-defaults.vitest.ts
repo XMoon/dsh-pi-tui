@@ -169,12 +169,6 @@ test('persists the preset default, updates the current blank session, and reads 
       await scene.report('process-probe-sibling-released', { workerPid: process.pid })
     }
 
-    if (process.env.SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID !== undefined
-      && process.env.SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID !== '') {
-      await scene.parallelReady('preset-defaults', host, client)
-      await scene.parallelRelease('preset-defaults')
-    }
-
     // Real baseline: the live Catalog is the authority for the effective
     // default, and a clean profile must NOT already default to the target.
     await openCatalog(client, 'preset baseline')

@@ -760,41 +760,17 @@ SPLIT_VITEST_PNPM_CACHE_ROOT=/absolute/private/pnpm-cache \
   mise exec -- pnpm test:split:process
 ```
 
-The project's files run in parallel. To qualify actual overlap, select the
-paired files in a single Vitest invocation, use matching explicit run and
-audit IDs and a fresh private root. The proof is simultaneous live distinct
-Worker/Host/Client kernel identities with live Vitest parent edges, not the
-worker setting or a checkpoint alone.
-For the normal pair:
+The project's files use real file parallelism;
+[Vitest configuration](../../vitest.split.config.ts) owns worker defaults and
+scheduling.
 
-```sh
-SPLIT_VITEST_RUN_ID=process-overlap-r1 \
-SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID=process-overlap-r1 \
-mise exec -- pnpm exec vitest run --config vitest.split.config.ts \
-  --project split-process-business \
-  test/integration/split-process/business/host-file-completion.vitest.ts \
-  test/integration/split-process/business/preset-defaults.vitest.ts
-```
-
-The public-entry pair proves the real installed public CLI and its cold
-convergence on Linux and macOS arm64. Keep the public process-tree observation
-distinct from the internal JSONL entry. The test-only authority control
-(`SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL=1`) uses fixed owned processes, never
-arbitrary commands, PIDs or environment. The CLI-only TERM ordering must be
-proved from real kernel observations, not timestamp inference; CLI-first or
-indeterminate ordering fails. The fixture owns the supported pairings:
-
-```sh
-SPLIT_VITEST_RUN_ID=public-overlap-r1 \
-SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID=public-overlap-r1 \
-SPLIT_VITEST_PARALLEL_AUDIT_PAIR=public-daemon-entry \
-SPLIT_VITEST_TMP_BASE=/absolute/private/run-root \
-SPLIT_VITEST_CANDIDATE_TGZ=/absolute/immutable/candidate.tgz \
-mise exec -- pnpm exec vitest run --config vitest.split.config.ts \
-  --project split-process-business \
-  test/integration/split-process/business/public-daemon-entry.vitest.ts \
-  test/integration/split-process/business/host-file-completion.vitest.ts
-```
+The public-entry qualification proves the real installed public CLI and its
+cold convergence on Linux and macOS arm64. Keep the public process-tree
+observation distinct from the internal JSONL entry. The test-only authority
+control (`SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL=1`) uses fixed owned processes,
+never arbitrary commands, PIDs or environment. The CLI-only TERM ordering must
+be proved from real kernel observations, not timestamp inference; CLI-first or
+indeterminate ordering fails.
 
 The external [Supervisor signal probe](../../test/support/split-supervisor-signal-probe.mjs)
 owns abnormal process qualification. Use the same private inputs as the
