@@ -2608,11 +2608,11 @@ test('warm start prints sanitized five-line Host facts beside the exact foreign 
   const content = renderUnitContent({
     dshHome: fx.scope.dshHome,
     profileRealpath: fx.scope.profileRealpath,
-    profile: profile.name,
+    profile: fx.profile.name,
     scopeId: fx.scope.scopeId,
     nodePath: process.execPath,
     hostEntryPath: fx.stableEntry,
-    dshAnchor: profile.installAnchor,
+    dshAnchor: fx.profile.installAnchor,
   })
   writeFileSync(unitPath, content.replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'), { mode: 0o600 })
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
