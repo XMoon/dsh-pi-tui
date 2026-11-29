@@ -22,7 +22,7 @@
  * @module app/remote-process/local-daemon-control
  */
 
-import { spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
@@ -57,6 +57,7 @@ import {
   type LocalScopeIdentity,
 } from './local-scope.ts'
 import {
+  buildUnitName,
   collectLaunchdProfileFacts,
   collectUnitFacts,
   inspectOwnedProfileUnit,
@@ -82,7 +83,6 @@ import {
   stopLaunchdService,
   uninstallLaunchdUnit,
   type LaunchdAdapterDeps,
-  type LaunchdLoadedService,
   type LaunchdProfileFacts,
   type LaunchdServiceObservation,
   type LaunchdUnitFacts,
@@ -97,7 +97,6 @@ import {
   openWin32Process,
   openWin32StopSignal,
   waitWin32Handle,
-  win32PrivateFileStatus,
   type Win32StopSignal,
 } from '../../runtime/native-process/win32.ts'
 
@@ -246,7 +245,7 @@ export interface DaemonControlDeps {
   readonly readCmdline?: (pid: number) => string | undefined
   /** Fresh kernel-identity reader; production uses the platform-native one. */
   readonly readKernel?: (pid: number) => KernelObservation
-  readonly journal?: (unit: string) => Promise<{ code: number; stdout: string; stderr: string }>
+  readonly journal?: (unit: string, lines: number) => Promise<{ readonly stdout: string } | undefined>
   readonly hostLogTail?: (path: string) => Promise<string | undefined>
   readonly sleep?: (ms: number) => Promise<void>
   readonly now?: () => number
@@ -1916,89 +1915,63 @@ async function runDarwinUninstall(profile: DaemonControlProfile, deps: DaemonCon
 }
 
 /**
- * Run one fixed `journalctl --user-unit <verified-name>` invocation.
- *
- * `--unit` filters the SYSTEM unit field (`_SYSTEMD_UNIT`), so with `--user` it
- * never matches a user unit's entries — it silently prints nothing. The user
- * unit field is selected by `--user-unit` (`_SYSTEMD_USER_UNIT`), which is the
- * only form that returns the managed unit's journal. Acquisition is bounded by
- * the helper's byte/time caps; display-line limiting follows sanitization.
+ * Run one fixed `journalctl --user-unit <name>` invocation. `--unit` filters the
+ * SYSTEM unit field, while `--user-unit` selects `_SYSTEMD_USER_UNIT`. The `-n`
+ * value selects recent journal records; display-line limiting happens only
+ * after the captured bytes are sanitized.
  */
-export function journalctlArgs(unit: string): string[] {
-  return ['--user-unit', unit, '--no-pager', '-o', 'cat']
+export function journalctlArgs(unit: string, lines: number): string[] {
+  return ['--user-unit', unit, '--no-pager', '-o', 'cat', '-n', String(lines)]
 }
 
-function runJournalctl(unit: string): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise(resolve => {
-    let settled = false
-    let stdout = ''
-    let stderr = ''
-    const overflow = { stdout: false, stderr: false }
-    let timer: NodeJS.Timeout | undefined
-    const settle = (result: { code: number; stdout: string; stderr: string }): void => {
-      if (settled) return
-      settled = true
-      if (timer !== undefined) clearTimeout(timer)
-      resolve(result)
-    }
-    let child
-    try {
-      child = spawn(JOURNALCTL, journalctlArgs(unit), {
-        shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: process.env,
-      })
-    } catch {
-      settle({ code: 1, stdout: '', stderr: 'journalctl could not be spawned' })
-      return
-    }
-    timer = setTimeout(() => {
-      child.kill('SIGKILL')
-      settle({ code: 1, stdout: '', stderr: 'journalctl timed out' })
-    }, JOURNALCTL_TIMEOUT_MS)
-    const collect = (stream: 'stdout' | 'stderr', current: string, chunk: Buffer): string => {
-      if (overflow[stream]) return current
-      const next = current + chunk.toString('utf8')
-      if (Buffer.byteLength(next, 'utf8') > JOURNAL_MAX_OUTPUT_BYTES) {
-        overflow[stream] = true
-        child.kill('SIGKILL')
-        return current
-      }
-      return next
-    }
-    child.stdout?.on('data', (chunk: Buffer) => { stdout = collect('stdout', stdout, chunk) })
-    child.stderr?.on('data', (chunk: Buffer) => { stderr = collect('stderr', stderr, chunk) })
-    child.once('error', () => { settle({ code: 1, stdout: '', stderr: 'journalctl could not be spawned' }) })
-    child.once('close', (code: number | null) => {
-      if (overflow.stderr || (code !== 0 && !overflow.stdout)) {
-        settle({ code: 1, stdout, stderr })
+function runJournalctl(unit: string, lines: number): Promise<{ readonly stdout: string } | undefined> {
+  return new Promise((resolve, reject) => {
+    execFile(JOURNALCTL, journalctlArgs(unit, lines), {
+      encoding: 'buffer',
+      timeout: JOURNALCTL_TIMEOUT_MS,
+      maxBuffer: JOURNAL_MAX_OUTPUT_BYTES,
+      killSignal: 'SIGKILL',
+    }, (error, stdout) => {
+      if (error === null) {
+        resolve({ stdout: stdout.toString('utf8') })
         return
       }
-      settle({
-        code: 0,
-        stdout: overflow.stdout ? `${stdout}\n${LOG_TRUNCATION_MARKER}\n` : stdout,
-        stderr,
-      })
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        resolve(undefined)
+        return
+      }
+      if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && error.message === 'stdout maxBuffer length exceeded') {
+        resolve({ stdout: `${stdout.toString('utf8')}\n${LOG_TRUNCATION_MARKER}\n` })
+        return
+      }
+      reject(new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host journal could not be read'))
     })
   })
 }
 
 /**
- * Read a bounded tail of the scope `host.log`. POSIX never follows a final
- * symlink and preserves the existing owner/mode read policy; Windows admits
- * only the product's private regular file. The bounded read itself is shared.
+ * Read a bounded tail of a fixed log. POSIX never follows a final symlink and
+ * opens non-blocking; Windows rejects an identifiable final symlink/non-file
+ * before an ordinary read. Both paths admit only the opened regular file.
  */
 async function tailHostLog(path: string): Promise<string | undefined> {
   let fd: number
   if (process.platform === 'win32') {
-    const status = win32PrivateFileStatus(path)
-    if (status === 'missing') return undefined
-    if (status !== 'private') {
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log is not a private regular file')
+    try {
+      const info = lstatSync(path)
+      if (info.isSymbolicLink() || !info.isFile()) {
+        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log is not a regular file')
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      if (error instanceof DaemonControlError) throw error
+      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be inspected')
     }
     try {
       fd = openSync(path, constants.O_RDONLY)
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
       throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be opened')
     }
   } else {
@@ -2065,10 +2038,9 @@ export function sanitizeLogText(text: string): string {
 }
 
 /**
- * Read independent diagnostic sources without asserting which Host instance
- * produced them. Fixed files are always attempted; manager-derived sources are
- * admitted only by the existing source-ownership readers. A source failure is a
- * safe warning, never a reason to discard another source's real content.
+ * Read the Profile's fixed historical diagnostic sources without asserting
+ * which Host instance produced them. A source failure is a safe warning, never
+ * a reason to discard another source's real content.
  */
 async function runLogs(profile: DaemonControlProfile, intent: DaemonControlIntent, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const scope = inspectScope(profile, deps)
@@ -2076,7 +2048,6 @@ async function runLogs(profile: DaemonControlProfile, intent: DaemonControlInten
   const lines = intent.lines ?? 100
   const sections: string[] = []
   const warnings: string[] = []
-  const fileResults = new Map<string, 'missing' | 'empty' | 'content' | 'failed'>()
   const tail = deps.hostLogTail ?? tailHostLog
   const warn = (source: string, reason: string): void => {
     warnings.push(`dsh-pi-tui daemon: warning: ${source} unavailable (${reason})\n`)
@@ -2104,94 +2075,40 @@ async function runLogs(profile: DaemonControlProfile, intent: DaemonControlInten
     sections.push(`[dsh-pi-tui daemon: ${label}]\n${body}\n${truncated ? `${LOG_TRUNCATION_MARKER}\n` : ''}`)
     return true
   }
-  const readFile = async (label: string, source: string, path: string): Promise<'missing' | 'empty' | 'content' | 'failed'> => {
-    const prior = fileResults.get(path)
-    if (prior !== undefined) return prior
+  const readFile = async (label: string, source: string, path: string): Promise<void> => {
     let value: string | undefined
     try {
       value = await tail(path)
     } catch (error) {
       if (!(error instanceof DaemonControlError) || error.code !== 'LOG_SOURCE_UNAVAILABLE') throw error
-      fileResults.set(path, 'failed')
       warn(source, 'file could not be read')
-      return 'failed'
+      return
     }
-    const result = value === undefined ? 'missing' : append(label, value) ? 'content' : 'empty'
-    fileResults.set(path, result)
-    return result
+    if (value !== undefined) append(label, value)
   }
 
-  await readFile('host.log; retained; instance unverified', 'host.log', join(scope.dir, 'host.log'))
+  await readFile('host.log', 'host.log', join(scope.dir, 'host.log'))
 
   if (platform === 'darwin') {
     const fixed = launchdLogPaths(scope.dir)
-    await readFile('launchd stdout; retained; instance unverified', 'launchd stdout', fixed.stdout)
-    await readFile('launchd stderr; retained; instance unverified', 'launchd stderr', fixed.stderr)
-
-    let configured: LaunchdLoadedService | undefined
-    try {
-      const facts = launchdFactsOf(scope, profile)
-      const inspected = inspectOwnedLaunchdUnit(facts, launchdDepsOf(deps))
-      if (inspected.kind === 'owned') {
-        const service = await inspectLaunchdService(inspected.unit, launchdDepsOf(deps))
-        if (service.kind === 'loaded' && launchdServiceMatches(facts, inspected.unit, service.service)) {
-          configured = service.service
-        } else {
-          warn('launchd configured logs', service.kind === 'not-loaded' ? 'source is not loaded' : 'source could not be verified')
-        }
-      }
-    } catch (error) {
-      if (!(error instanceof LocalScopeError)) throw error
-      warn('launchd configured logs', 'source could not be verified')
-    }
-    if (configured !== undefined) {
-      const stdout = configured.stdoutPath
-      const stderr = configured.stderrPath
-      if (stdout !== undefined && stderr !== undefined && stdout === stderr) {
-        const result = await readFile('launchd stdout/stderr; configured; instance unverified', 'launchd stdout/stderr', stdout)
-        if (result === 'missing') warn('launchd stdout/stderr', 'configured file is missing')
-      } else {
-        if (stdout !== undefined) {
-          const result = await readFile('launchd stdout; configured; instance unverified', 'launchd stdout', stdout)
-          if (result === 'missing') warn('launchd stdout', 'configured file is missing')
-        }
-        if (stderr !== undefined) {
-          const result = await readFile('launchd stderr; configured; instance unverified', 'launchd stderr', stderr)
-          if (result === 'missing') warn('launchd stderr', 'configured file is missing')
-        }
-      }
-    }
+    await readFile('launchd stdout', 'launchd stdout', fixed.stdout)
+    await readFile('launchd stderr', 'launchd stderr', fixed.stderr)
   } else if (platform === 'linux') {
     try {
-      const inspected = inspectOwnedProfileUnit(scope, profile.name, deps.unitDir)
-      if (inspected.kind === 'owned') {
-        const state = await queryOwnedProfileUnit(inspected, runtimeDirOf(deps), deps.systemctl ?? runSystemctl)
-        if (state.loadState === 'not-found') {
-          warn('systemd user-unit journal', 'source is not loaded')
-        } else {
-          try {
-            const journal = deps.journal ?? runJournalctl
-            const result = await journal(inspected.unitName)
-            if (result.code !== 0) {
-              warn('systemd user-unit journal', 'journal could not be read')
-            } else if (!append('systemd user-unit journal; profile unit; instance unverified', result.stdout)
-              && result.stdout.includes(LOG_TRUNCATION_MARKER)) {
-              warn('systemd user-unit journal', 'journal produced no readable content')
-            }
-          } catch (error) {
-            if (!(error instanceof DaemonControlError) || error.code !== 'LOG_SOURCE_UNAVAILABLE') throw error
-            warn('systemd user-unit journal', 'journal could not be read')
-          }
-        }
+      const journal = deps.journal ?? runJournalctl
+      const result = await journal(buildUnitName(profile.name, scope.scopeId), lines)
+      if (result !== undefined && !append('systemd user-unit journal', result.stdout)
+        && result.stdout.includes(LOG_TRUNCATION_MARKER)) {
+        warn('systemd user-unit journal', 'journal produced no readable content')
       }
     } catch (error) {
-      if (!(error instanceof LocalScopeError)) throw error
-      warn('systemd user-unit journal', 'source could not be verified')
+      if (!(error instanceof DaemonControlError) || error.code !== 'LOG_SOURCE_UNAVAILABLE') throw error
+      warn('systemd user-unit journal', 'journal could not be read')
     }
   }
 
   if (sections.length === 0) {
-    const failure = new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'no admissible Host log content is available for this profile')
+    const failure = new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'no Host log content is available for this profile')
     return { code: 4, stdout: '', stderr: `${warnings.join('')}${formatDaemonControlError(failure)}` }
   }
   return { code: 0, stdout: sections.join('\n'), stderr: `${warnings.join('')}${LOG_SANITIZATION_NOTICE}` }

@@ -1220,7 +1220,7 @@ test('the headless ACP CLI case is selectable-only, dual-platform and rejects in
     /selected acp\.headless-cli/u)
 })
 
-test('the headless Web CLI verdict requires damaged-payload and retained-log proof only on Linux', () => {
+test('the headless Web CLI verdict requires damaged-payload proof only on Linux', () => {
   const complete = {
     status: 'PASS',
     headlessCli: 'PASS',
@@ -1229,16 +1229,11 @@ test('the headless Web CLI verdict requires damaged-payload and retained-log pro
     anonymousPostRefused: true,
     crossSitePostRefused: true,
     ds01DamagedPayload: process.platform === 'linux' ? 'PASS' : 'NOT_RUN',
-    ds02FaultLogs: process.platform === 'linux' ? 'PASS' : 'NOT_RUN',
   }
   assert.equal(assertSelectedVerdict('web.headless-cli', complete), undefined)
   assert.throws(() => assertSelectedVerdict('web.headless-cli', {
     ...complete,
     ds01DamagedPayload: process.platform === 'linux' ? 'NOT_RUN' : 'PASS',
-  }), /selected web\.headless-cli/u)
-  assert.throws(() => assertSelectedVerdict('web.headless-cli', {
-    ...complete,
-    ds02FaultLogs: process.platform === 'linux' ? 'NOT_RUN' : 'PASS',
   }), /selected web\.headless-cli/u)
 })
 

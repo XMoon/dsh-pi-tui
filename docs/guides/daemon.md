@@ -91,13 +91,16 @@ local Named Pipe address. `install` and
 service manager in this contract.
 
 `daemon logs` remains available when the Host is stopped, never became Ready,
-or its authentication material is unusable. It prints separate source-labelled
-sections; `retained` and `configured` describe the source, and every section is
-`instance unverified` rather than a claim about the latest Host. `--lines N`
+or its authentication material is unusable. It reads the Profile's fixed
+`host.log` on every platform, the deterministic user-unit journal on Linux, and
+the two fixed private launchd streams on macOS. Sections identify the source
+location only; historical content is not proof of the latest Host. `--lines N`
 limits each source independently. A failed source adds a safe warning while
 other readable content still exits 0; if no source has real content, the command
 prints no log section and exits 4 with `LOG_SOURCE_UNAVAILABLE`. Output is
-bounded and best-effort sanitized, so review it before sharing. The
+bounded and best-effort sanitized, so review it before sharing. Custom macOS
+sinks are not discovered automatically: use the configured plist path directly
+with `tail`, or inspect it with `launchctl print`. The
 [daemon architecture contract](../architecture/host-daemon.md#daemon-management-commands)
 owns source admission and file-safety boundaries.
 

@@ -1400,30 +1400,29 @@ test('darwin status reports an authenticated Host as process-supervised with no 
   assert.match(result.stdout, /^instance=11111111$/mu)
 })
 
-test('darwin logs reads retained fixed files without a plist and never a unit journal', { skip: DARWIN_SKIP }, async t => {
+test('darwin logs reads actual fixed files and keeps content when another fixed source fails', { skip: DARWIN_SKIP }, async t => {
   const fx = fixture(t)
-  let journalReads = 0
   const fixed = launchdLogPaths(fx.scope.dir)
-  const reads: string[] = []
+  mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
+  writeFileSync(join(fx.scope.dir, 'host.log'), 'token=SECRET host line\n', { mode: 0o600 })
+  writeFileSync(fixed.stdout, 'launchd stdout line\n', { mode: 0o600 })
+  const sentinel = join(fx.profile.home, 'stderr-sentinel.log')
+  writeFileSync(sentinel, 'SYMLINK_TARGET_SECRET\n', { mode: 0o600 })
+  symlinkSync(sentinel, fixed.stderr)
   const result = await runDaemonControl({ verb: 'logs', lines: 20 }, fx.profile, darwinDepsOf(fx, {
     readRecord: () => { throw new Error('logs must not read a Host record') },
     inspectProcess: () => { throw new Error('logs must not inspect a Host process') },
     authenticate: async () => { throw new Error('logs must not authenticate a Host') },
-    launchctl: async () => { throw new Error('no installed plist means no launchctl query') },
-    journal: async () => { journalReads += 1; return { code: 0, stdout: 'unit journal\n', stderr: '' } },
-    hostLogTail: async (path) => {
-      reads.push(path)
-      if (path === join(fx.scope.dir, 'host.log')) return 'token=SECRET host line\n'
-      assert.ok(path === fixed.stdout || path === fixed.stderr)
-      return undefined
-    },
+    launchctl: async () => { throw new Error('logs must not query launchctl') },
+    journal: async () => { throw new Error('macOS has no systemd journal source') },
   }))
   assertCode(result, 0)
-  assert.equal(journalReads, 0, 'macOS has no systemd journal source')
-  assert.deepEqual(reads, [join(fx.scope.dir, 'host.log'), fixed.stdout, fixed.stderr])
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log; retained; instance unverified\]$/mu)
-  assert.doesNotMatch(result.stdout, /SECRET/u)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: launchd stdout\]$/mu)
+  assert.doesNotMatch(result.stdout, /launchd stderr|SECRET/u)
   assert.match(result.stdout, /host line/u)
+  assert.match(result.stdout, /launchd stdout line/u)
+  assert.match(result.stderr, /launchd stderr unavailable/u)
 })
 
 test('darwin install writes one owned LaunchAgent without starting, stopping or migrating an independent Host', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
@@ -2078,7 +2077,7 @@ test('darwin uninstall removes an old-build owned plist and keeps logs, sessions
   assert.equal(readFileSync(logs.stderr, 'utf8'), 'retained err\n')
 })
 
-test('darwin logs combines retained fixed files with verified loaded custom sinks', { skip: DARWIN_SKIP }, async t => {
+test('darwin logs never discovers configured custom sinks', { skip: DARWIN_SKIP }, async t => {
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const customOut = join(fx.profile.home, 'custom.out.log')
@@ -2086,67 +2085,21 @@ test('darwin logs combines retained fixed files with verified loaded custom sink
   const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', stdoutPath: customOut, stderrPath: customErr })
   const fixed = launchdLogPaths(fx.scope.dir)
   const reads: string[] = []
-  const result = await runDaemonControl({ verb: 'logs', lines: 20 }, fx.profile, darwinDepsOf(fx, {
+  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, darwinDepsOf(fx, {
     launchctl: launchctl.run,
-    readRecord: () => { throw new Error('logs must not read a Host record') },
-    authenticate: async () => { throw new Error('logs must not authenticate a Host') },
     hostLogTail: async (path) => {
       reads.push(path)
       if (path === join(fx.scope.dir, 'host.log')) return 'fixed host sentinel\n'
-      if (path === customOut) return 'custom stdout\n'
-      if (path === customErr) return 'custom stderr\n'
       assert.ok(path === fixed.stdout || path === fixed.stderr)
       return undefined
     },
   }))
   assertCode(result, 0)
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log; retained; instance unverified\]$/mu)
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: launchd stdout; configured; instance unverified\]$/mu)
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: launchd stderr; configured; instance unverified\]$/mu)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
   assert.match(result.stdout, /fixed host sentinel/u)
-  assert.match(result.stdout, /custom stdout/u)
-  assert.match(result.stdout, /custom stderr/u)
-  assert.deepEqual(reads, [join(fx.scope.dir, 'host.log'), fixed.stdout, fixed.stderr, customOut, customErr])
-})
-
-test('darwin logs reads one shared custom stdout/stderr path only once', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const shared = join(fx.profile.home, 'combined.log')
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', stdoutPath: shared, stderrPath: shared })
-  const reads: string[] = []
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    hostLogTail: async path => {
-      reads.push(path)
-      return path === shared ? 'combined stream\n' : undefined
-    },
-  }))
-  assertCode(result, 0)
-  assert.equal(reads.filter(path => path === shared).length, 1)
-  assert.equal((result.stdout.match(/launchd stdout\/stderr; configured; instance unverified/gu) ?? []).length, 1)
-  assert.match(result.stdout, /combined stream/u)
-})
-
-test('darwin logs keeps fixed content when a verified loaded job declares no custom sink', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running' })
-  const base = launchctl.run
-  const run: LaunchctlRunner = async args => {
-    const result = await base(args)
-    if (args[0] === 'print' && args[1]?.endsWith(buildLaunchdLabel(fx.scope.scopeId)) === true && result.kind === 'exited') {
-      return { ...result, stdout: result.stdout.replace(/\tstdout path = .*\n/u, '').replace(/\tstderr path = .*\n/u, '') }
-    }
-    return result
-  }
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: run,
-    hostLogTail: async path => path === join(fx.scope.dir, 'host.log') ? 'fixed host content\n' : undefined,
-  }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /fixed host content/u)
-  assert.doesNotMatch(result.stderr, /configured logs unavailable/u)
+  assert.doesNotMatch(result.stdout, /custom stdout|custom stderr/u)
+  assert.deepEqual(reads, [join(fx.scope.dir, 'host.log'), fixed.stdout, fixed.stderr])
+  assert.deepEqual(launchctl.calls, [], 'logs must not query launchctl or discover configured sinks')
 })
 
 test('darwin uninstall removes only the verified job and plist, keeps the logs and never signals', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
@@ -2185,148 +2138,6 @@ test('darwin uninstall with no plist is an idempotent no-op and never calls laun
   const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, darwinDepsOf(fx, { launchctl: run }))
   assertCode(result, 0)
   assert.match(result.stdout, /^unit=none$/mu)
-})
-
-test('darwin logs labels fixed streams once and keeps readable content when another stream fails', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const fixed = launchdLogPaths(fx.scope.dir)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running' })
-  const reads: string[] = []
-  const result = await runDaemonControl({ verb: 'logs', lines: 20 }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    hostLogTail: async path => {
-      reads.push(path)
-      if (path === join(fx.scope.dir, 'host.log')) return 'fixed host content\n'
-      if (path === fixed.stdout) return 'managed out token=SECRET\n'
-      if (path === fixed.stderr) throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'read failed')
-      assert.fail(`unexpected log path ${path}`)
-    },
-  }))
-  assertCode(result, 0)
-  assert.deepEqual(reads, [join(fx.scope.dir, 'host.log'), fixed.stdout, fixed.stderr])
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: launchd stdout; retained; instance unverified\]$/mu)
-  assert.doesNotMatch(result.stdout, /launchd stderr; retained/u)
-  assert.match(result.stdout, /managed out/u)
-  assert.doesNotMatch(result.stdout, /SECRET/u)
-  assert.match(result.stderr, /launchd stderr unavailable/u)
-})
-
-test('darwin logs reads retained files beside an installed but unloaded plist', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const fixed = launchdLogPaths(fx.scope.dir)
-  const launchctl = fakeLaunchd(fx, { loaded: false })
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    hostLogTail: async path => {
-      if (path === join(fx.scope.dir, 'host.log')) return 'retained host line\n'
-      if (path === fixed.stdout) return 'retained launchd stdout\n'
-      return undefined
-    },
-  }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /retained host line/u)
-  assert.match(result.stdout, /retained launchd stdout/u)
-  assert.match(result.stderr, /configured logs unavailable \(source is not loaded\)/u)
-})
-
-test('darwin logs admits declared sinks of a verified loaded idle job without Host authentication', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const customOut = join(fx.profile.home, 'idle.out.log')
-  const customErr = join(fx.profile.home, 'idle.err.log')
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running', stdoutPath: customOut, stderrPath: customErr })
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => { throw new Error('logs must not read a Host record') },
-    authenticate: async () => { throw new Error('logs must not authenticate a Host') },
-    hostLogTail: async path => {
-      if (path === customOut) return 'idle configured stdout\n'
-      if (path === customErr) return 'idle configured stderr\n'
-      return undefined
-    },
-  }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /idle configured stdout/u)
-  assert.match(result.stdout, /idle configured stderr/u)
-  assert.match(result.stdout, /launchd stdout; configured; instance unverified/u)
-})
-
-test('darwin logs rejects a foreign loaded source while keeping fixed retained content', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const foreignPath = join(fx.accountHome, 'foreign.plist')
-  const customOut = join(fx.profile.home, 'foreign.out.log')
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', path: foreignPath, stdoutPath: customOut })
-  const reads: string[] = []
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    hostLogTail: async path => {
-      reads.push(path)
-      if (path === join(fx.scope.dir, 'host.log')) return 'fixed retained host\n'
-      assert.notEqual(path, customOut, 'a foreign job sink must never be read')
-      return undefined
-    },
-  }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /fixed retained host/u)
-  assert.doesNotMatch(result.stdout, /foreign\.out/u)
-  assert.match(result.stderr, /configured logs unavailable \(source could not be verified\)/u)
-  assert.equal(reads.includes(customOut), false)
-})
-
-test('darwin logs reports an unavailable source without inventing one', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running' })
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    hostLogTail: async () => undefined,
-  }))
-  assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
-  assert.equal(result.stdout, '')
-})
-
-test('darwin logs reads actual retained files after the launchd job stops', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const fixed = launchdLogPaths(fx.scope.dir)
-  mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
-  writeFileSync(join(fx.scope.dir, 'host.log'), 'retained host sentinel\n', { mode: 0o600 })
-  writeFileSync(fixed.stdout, 'retained launchd stdout\n', { mode: 0o600 })
-  writeFileSync(fixed.stderr, 'retained launchd stderr\n', { mode: 0o600 })
-  const launchctl = fakeLaunchd(fx, { loaded: false })
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, darwinDepsOf(fx, { launchctl: launchctl.run }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log; retained; instance unverified\]$/mu)
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: launchd stdout; retained; instance unverified\]$/mu)
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: launchd stderr; retained; instance unverified\]$/mu)
-  assert.match(result.stdout, /retained host sentinel/u)
-  assert.match(result.stdout, /retained launchd stdout/u)
-  assert.match(result.stdout, /retained launchd stderr/u)
-  assert.doesNotMatch(result.stdout, /current instance/u)
-})
-
-test('darwin logs reads actual retained files after the launchd plist is removed', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const fixed = launchdLogPaths(fx.scope.dir)
-  mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
-  writeFileSync(join(fx.scope.dir, 'host.log'), 'retained host after uninstall\n', { mode: 0o600 })
-  writeFileSync(fixed.stdout, 'retained stdout after uninstall\n', { mode: 0o600 })
-  writeFileSync(fixed.stderr, 'retained stderr after uninstall\n', { mode: 0o600 })
-  unlinkSync(launchdPlistPathOf(fx))
-  let launchctlCalls = 0
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: async () => { launchctlCalls += 1; throw new Error('no plist means no launchctl query') },
-  }))
-  assertCode(result, 0)
-  assert.equal(launchctlCalls, 0)
-  assert.match(result.stdout, /retained host after uninstall/u)
-  assert.match(result.stdout, /retained stdout after uninstall/u)
-  assert.match(result.stdout, /retained stderr after uninstall/u)
-  assert.doesNotMatch(result.stdout, /current instance/u)
 })
 
 test('darwin stop signals the kernel-verified Host exactly once and waits for its identity to go', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
@@ -3098,25 +2909,28 @@ test('restart starts a fresh authenticated instance after the old Host stopped',
 
 // ── logs ────────────────────────────────────────────────────────────────────
 
-test('logs reads verified journal and fixed file independently with per-source line budgets', async t => {
+test('logs reads the deterministic user-unit journal and fixed file independently with per-source budgets', async t => {
   const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
+  mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
+  writeFileSync(join(fx.scope.dir, 'host.log'), 'fixed one\nfixed two\nfixed three\n', { mode: 0o600 })
   let journalUnit = ''
+  let journalLines = 0
   const result = await runDaemonControl({ verb: 'logs', lines: 2 }, fx.profile, depsOf(fx, {
-    systemctl: unitSystemctl(unit.path).run,
+    systemctl: async () => { throw new Error('logs must not query systemctl') },
     readRecord: () => { throw new Error('logs must not read a Host record') },
     inspectProcess: () => { throw new Error('logs must not inspect a Host process') },
     authenticate: async () => { throw new Error('logs must not authenticate a Host') },
-    journal: async (name) => {
+    journal: async (name, lines) => {
       journalUnit = name
-      return { code: 0, stdout: 'journal one\n\u001b[31mtoken=SECRET\u001b[0m journal two\njournal three\n', stderr: '' }
+      journalLines = lines
+      return { stdout: 'journal one\n\u001b[31mtoken=SECRET\u001b[0m journal two\njournal three\n' }
     },
-    hostLogTail: async () => 'fixed one\nfixed two\nfixed three\n',
   }))
   assertCode(result, 0)
-  assert.equal(journalUnit, unitName(fx))
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log; retained; instance unverified\]$/mu)
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal; profile unit; instance unverified\]$/mu)
+  assert.equal(journalUnit, buildUnitName(fx.profile.name, fx.scope.scopeId))
+  assert.equal(journalLines, 2)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal\]$/mu)
   assert.match(result.stdout, /fixed two\nfixed three/u)
   assert.doesNotMatch(result.stdout, /fixed one|journal one/u)
   assert.match(result.stdout, /journal two\njournal three/u)
@@ -3126,48 +2940,42 @@ test('logs reads verified journal and fixed file independently with per-source l
 
 test('logs sanitizes bounded raw samples before applying per-source display limits', { skip: process.platform === 'win32' ? 'POSIX fixed-file acquisition test' : false }, async t => {
   const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
   const raw = 'earlier-real-diagnostic\n\u001b]0;title\ninside\u0007\n'
   writeFileSync(join(fx.scope.dir, 'host.log'), raw, { mode: 0o600 })
   const result = await runDaemonControl({ verb: 'logs', lines: 2 }, fx.profile, depsOf(fx, {
-    systemctl: unitSystemctl(unit.path).run,
-    journal: async () => ({ code: 0, stdout: raw, stderr: '' }),
+    systemctl: async () => { throw new Error('logs must not query systemctl') },
+    journal: async () => ({ stdout: raw }),
   }))
   assertCode(result, 0)
   assert.equal((result.stdout.match(/earlier-real-diagnostic/gu) ?? []).length, 2,
     'both the fixed file and journal must retain readable content before their display-line cap')
-  assert.match(result.stdout, /host\.log; retained; instance unverified/u)
-  assert.match(result.stdout, /systemd user-unit journal; profile unit; instance unverified/u)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal\]$/mu)
   assert.doesNotMatch(result.stdout, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u)
 })
 
-test('logs keeps fixed content when the journal fails and exits 4 when no source remains', async t => {
+test('logs keeps fixed content on journal failure and treats an absent journal as ordinary absence', async t => {
   const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
-  const deps = depsOf(fx, {
-    systemctl: unitSystemctl(unit.path).run,
-    journal: async () => ({ code: 1, stdout: '', stderr: 'RAW_JOURNAL_SECRET' }),
-  })
-  const partial = await runDaemonControl({ verb: 'logs' }, fx.profile, {
-    ...deps,
+  const partial = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
+    journal: async () => { throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'RAW_JOURNAL_SECRET') },
     hostLogTail: async () => 'fixed survivor\n',
-  })
+  }))
   assertCode(partial, 0)
   assert.match(partial.stdout, /fixed survivor/u)
   assert.match(partial.stderr, /systemd user-unit journal unavailable \(journal could not be read\)/u)
   assert.doesNotMatch(`${partial.stdout}${partial.stderr}`, /RAW_JOURNAL_SECRET/u)
 
-  const empty = await runDaemonControl({ verb: 'logs' }, fx.profile, {
-    ...deps,
+  const empty = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
+    journal: async () => undefined,
     hostLogTail: async () => undefined,
-  })
+  }))
   assertCode(empty, 4, /LOG_SOURCE_UNAVAILABLE/u)
   assert.equal(empty.stdout, '')
-  assert.match(empty.stderr, /systemd user-unit journal unavailable/u)
+  assert.doesNotMatch(empty.stderr, /warning:/u)
 })
 
-test('logs reads scope host.log with a broken current build and no Host discovery IO', async t => {
+test('logs reads scope host.log with a broken current build and no Host or manager discovery', async t => {
   const fx = fixture(t)
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const result = await runDaemonControl({ verb: 'logs', lines: 5 }, fx.profile, depsOf(fx, {
@@ -3175,8 +2983,8 @@ test('logs reads scope host.log with a broken current build and no Host discover
     inspectProcess: () => { throw new Error('logs must not inspect a Host process') },
     authenticate: async () => { throw new Error('logs must not authenticate a Host') },
     ensureHost: async () => { throw new Error('logs must not start a Host') },
-    systemctl: async () => { throw new Error('no unit means no systemctl query') },
-    journal: async () => { throw new Error('no unit means no journal query') },
+    systemctl: async () => { throw new Error('logs must not query systemctl') },
+    journal: async () => undefined,
     hostLogTail: async (path) => {
       assert.equal(path, join(fx.scope.dir, 'host.log'))
       return 'independent line\n'
@@ -3187,103 +2995,11 @@ test('logs reads scope host.log with a broken current build and no Host discover
   assert.equal(existsSync(fx.scope.dir), false, 'logs must not create the scope')
 })
 
-test('logs keeps fixed content and skips the journal of an installed but unloaded unit', async t => {
-  const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
-  let journalReads = 0
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-    systemctl: unitSystemctl(unit.path, { loadState: 'not-found', activeState: 'inactive', mainPid: 0 }).run,
-    journal: async () => { journalReads += 1; return { code: 0, stdout: 'stale journal\n', stderr: '' } },
-    hostLogTail: async () => 'real host.log line\n',
-  }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /real host.log line/u)
-  assert.equal(journalReads, 0, 'an unloaded unit has no journal source')
-  assert.match(result.stderr, /systemd user-unit journal unavailable \(source is not loaded\)/u)
-})
-
-test('logs reads a loaded inactive unit journal and the fixed file independently', async t => {
-  const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-    systemctl: unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 }).run,
-    journal: async () => ({ code: 0, stdout: 'inactive unit log\n', stderr: '' }),
-    hostLogTail: async () => 'retained fixed log\n',
-  }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /inactive unit log/u)
-  assert.match(result.stdout, /retained fixed log/u)
-})
-
-test('logs refuses a foreign FragmentPath without losing fixed content', async t => {
-  const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
-  const other = join(fx.unitDir, 'other.service')
-  let journalReads = 0
-  const deps = depsOf(fx, {
-    systemctl: unitSystemctl(unit.path, { fragmentPath: other }).run,
-    journal: async () => { journalReads += 1; return { code: 0, stdout: 'foreign entries\n', stderr: '' } },
-  })
-  const partial = await runDaemonControl({ verb: 'logs' }, fx.profile, {
-    ...deps,
-    hostLogTail: async () => 'fixed retained content\n',
-  })
-  assertCode(partial, 0)
-  assert.match(partial.stdout, /fixed retained content/u)
-  assert.doesNotMatch(partial.stdout, /foreign entries/u)
-  assert.match(partial.stderr, /source could not be verified/u)
-  const empty = await runDaemonControl({ verb: 'logs' }, fx.profile, { ...deps, hostLogTail: async () => undefined })
-  assertCode(empty, 4, /LOG_SOURCE_UNAVAILABLE/u)
-  assert.equal(empty.stdout, '')
-  assert.equal(journalReads, 0, 'a journal from a different loaded unit must never be read')
-  assert.equal(existsSync(unit.path), true)
-})
-
-test('logs ignores MainPID and Host authentication after the unit source is verified', async t => {
-  const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
-  const record = recordOf(fx.scope)
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-    systemctl: unitSystemctl(unit.path, { activeState: 'active', mainPid: 9999 }).run,
-    readRecord: () => record,
-    inspectProcess: () => { throw new Error('logs must not inspect Host liveness') },
-    authenticate: async () => { throw new Error('logs must not authenticate the Host') },
-    journal: async () => ({ code: 0, stdout: 'verified journal despite PID mismatch\n', stderr: '' }),
-    hostLogTail: async () => 'fixed file despite PID mismatch\n',
-  }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /verified journal despite PID mismatch/u)
-  assert.match(result.stdout, /fixed file despite PID mismatch/u)
-  assert.match(result.stdout, /instance unverified/u)
-})
-
-test('logs keeps fixed content when the manager query fails and exits 4 when it is absent', async t => {
-  const fx = fixture(t)
-  writeOwnedUnit(fx)
-  let journalReads = 0
-  const deps = depsOf(fx, {
-    systemctl: async args => args.includes('show') ? exited(1, '', 'bus broke') : exited(0),
-    journal: async () => { journalReads += 1; return { code: 0, stdout: 'unverified journal\n', stderr: '' } },
-  })
-  const partial = await runDaemonControl({ verb: 'logs' }, fx.profile, {
-    ...deps,
-    hostLogTail: async () => 'fixed manager-error survivor\n',
-  })
-  assertCode(partial, 0)
-  assert.match(partial.stdout, /fixed manager-error survivor/u)
-  assert.match(partial.stderr, /source could not be verified/u)
-  assert.doesNotMatch(partial.stderr, /bus broke/u)
-  const empty = await runDaemonControl({ verb: 'logs' }, fx.profile, { ...deps, hostLogTail: async () => undefined })
-  assertCode(empty, 4, /LOG_SOURCE_UNAVAILABLE/u)
-  assert.equal(empty.stdout, '')
-  assert.equal(journalReads, 0)
-})
-
 test('logs reports no available source without creating scope or probing a manager', async t => {
   const fx = fixture(t)
   const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-    systemctl: async () => { throw new Error('no unit means no systemctl query') },
-    journal: async () => { throw new Error('no unit means no journal query') },
+    systemctl: async () => { throw new Error('logs must not query systemctl') },
+    journal: async () => undefined,
     hostLogTail: async () => undefined,
   }))
   assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
@@ -3295,6 +3011,7 @@ test('logs does not treat a truncation marker or control-only text as content', 
   const fx = fixture(t)
   for (const value of [`${LOG_TRUNCATION_MARKER}\n`, `\n${LOG_TRUNCATION_MARKER}\n`, '\u001b[31m\u0000\u0085\r\t']) {
     const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
+      journal: async () => undefined,
       hostLogTail: async () => value,
     }))
     assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
@@ -3316,13 +3033,9 @@ test('Windows logs reads only the fixed host.log and never probes a manager', as
     },
   })
   assertCode(result, 0)
-  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log; retained; instance unverified\]$/mu)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
   assert.match(result.stdout, /Windows fixed log/u)
 })
-
-function unitName(fx: Fixture): string {
-  return buildUnitName(fx.profile.name, fx.scope.scopeId)
-}
 
 function journalctlProbePath(fx: Fixture, source: string): string {
   const dir = join(fx.profile.home, 'journalctl-bin')
@@ -3331,19 +3044,23 @@ function journalctlProbePath(fx: Fixture, source: string): string {
   return `${dir}:${process.env.PATH ?? ''}`
 }
 
-test('journalctl spawn failure becomes a source warning without losing fixed content', async t => {
+test('a missing journal executable is ordinary absence and never discards fixed content', async t => {
   const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
   const originalPath = process.env.PATH
   process.env.PATH = fx.unitDir
   try {
-    const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-      systemctl: unitSystemctl(unit.path).run,
-      hostLogTail: async () => 'fixed spawn-error survivor\n',
+    const partial = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
+      hostLogTail: async () => 'fixed survivor\n',
     }))
-    assertCode(result, 0)
-    assert.match(result.stdout, /fixed spawn-error survivor/u)
-    assert.match(result.stderr, /journal could not be read/u)
+    assertCode(partial, 0)
+    assert.match(partial.stdout, /fixed survivor/u)
+    assert.doesNotMatch(partial.stderr, /warning:/u)
+    const empty = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
+      hostLogTail: async () => undefined,
+    }))
+    assertCode(empty, 4, /LOG_SOURCE_UNAVAILABLE/u)
+    assert.equal(empty.stdout, '')
+    assert.doesNotMatch(empty.stderr, /warning:/u)
   } finally {
     process.env.PATH = originalPath
   }
@@ -3351,16 +3068,14 @@ test('journalctl spawn failure becomes a source warning without losing fixed con
 
 test('journalctl stdout overflow keeps real content within a one-line budget and emits one metadata marker', async t => {
   const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
   const originalPath = process.env.PATH
   process.env.PATH = journalctlProbePath(fx, "process.stdout.write('x'.repeat(300_000))")
   try {
     const result = await runDaemonControl({ verb: 'logs', lines: 1 }, fx.profile, depsOf(fx, {
-      systemctl: unitSystemctl(unit.path).run,
       hostLogTail: async () => undefined,
     }))
     assertCode(result, 0)
-    assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal; profile unit; instance unverified\]\nx{2000}\n/u)
+    assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal\]\nx{2000}\n/u)
     assert.equal((result.stdout.match(/\[dsh-pi-tui daemon: log output truncated\]/gu) ?? []).length, 1)
     assert.doesNotMatch(result.stdout, /x{2001}/u)
   } finally {
@@ -3370,12 +3085,10 @@ test('journalctl stdout overflow keeps real content within a one-line budget and
 
 test('journalctl stdout overflow with sanitize-empty captured content exits 4 without a header or marker', async t => {
   const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
   const originalPath = process.env.PATH
   process.env.PATH = journalctlProbePath(fx, "process.stdout.write(' '.repeat(300_000))")
   try {
     const result = await runDaemonControl({ verb: 'logs', lines: 1 }, fx.profile, depsOf(fx, {
-      systemctl: unitSystemctl(unit.path).run,
       hostLogTail: async () => undefined,
     }))
     assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
@@ -3388,12 +3101,10 @@ test('journalctl stdout overflow with sanitize-empty captured content exits 4 wi
 
 test('journalctl stderr overflow fails that source instead of presenting stdout as success', async t => {
   const fx = fixture(t)
-  const unit = writeOwnedUnit(fx)
   const originalPath = process.env.PATH
   process.env.PATH = journalctlProbePath(fx, "process.stdout.write('must not appear\\n'); process.stderr.write('e'.repeat(300_000))")
   try {
     const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-      systemctl: unitSystemctl(unit.path).run,
       hostLogTail: async () => 'fixed stderr-overflow survivor\n',
     }))
     assertCode(result, 0)
@@ -3406,14 +3117,30 @@ test('journalctl stderr overflow fails that source instead of presenting stdout 
   }
 })
 
+test('journalctl nonzero exit never presents partial stdout as success', async t => {
+  const fx = fixture(t)
+  const originalPath = process.env.PATH
+  process.env.PATH = journalctlProbePath(fx, "process.stdout.write('must not appear\\n'); process.exit(2)")
+  try {
+    const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
+      hostLogTail: async () => 'fixed nonzero-survivor\n',
+    }))
+    assertCode(result, 0)
+    assert.doesNotMatch(result.stdout, /must not appear/u)
+    assert.match(result.stdout, /fixed nonzero-survivor/u)
+    assert.match(result.stderr, /journal could not be read/u)
+  } finally {
+    process.env.PATH = originalPath
+  }
+})
+
 test('journalctl selects the USER unit field, not the system unit field', () => {
   // `--user --unit X` filters `_SYSTEMD_UNIT` and therefore never matches a
   // user unit's entries: it exits 0 with empty output on a real host. The user
   // unit field is selected by `--user-unit` (`_SYSTEMD_USER_UNIT`).
-  const args = journalctlArgs('pi-tui-x.service')
-  assert.deepEqual(args, ['--user-unit', 'pi-tui-x.service', '--no-pager', '-o', 'cat'])
+  const args = journalctlArgs('pi-tui-x.service', 20)
+  assert.deepEqual(args, ['--user-unit', 'pi-tui-x.service', '--no-pager', '-o', 'cat', '-n', '20'])
   assert.equal(args.includes('--unit'), false, 'the system-unit selector must never be used for a user unit')
-  assert.equal(args.includes('-n'), false, 'display-line limiting must happen after sanitization, not during journal acquisition')
 })
 
 test('sanitizeLogText redacts credentials and removes residual terminal controls while preserving Unicode', () => {
@@ -3454,13 +3181,13 @@ test('logs reads a real bounded regular file without modifying it', { skip: proc
   const path = join(fx.scope.dir, 'host.log')
   const content = `${'old\n'.repeat(70_000)}${'L'.repeat(2_500)}\nkeep-1\nkeep-2\n`
   writeFileSync(path, content, { mode: 0o600 })
-  const short = await runDaemonControl({ verb: 'logs', lines: 2 }, fx.profile, depsOf(fx))
+  const short = await runDaemonControl({ verb: 'logs', lines: 2 }, fx.profile, depsOf(fx, { journal: async () => undefined }))
   assertCode(short, 0)
   assert.match(short.stdout, /keep-1\nkeep-2/u)
   assert.doesNotMatch(short.stdout, /L{10}/u)
   assert.match(short.stdout, /log output truncated/u)
 
-  const long = await runDaemonControl({ verb: 'logs', lines: 10 }, fx.profile, depsOf(fx))
+  const long = await runDaemonControl({ verb: 'logs', lines: 10 }, fx.profile, depsOf(fx, { journal: async () => undefined }))
   assertCode(long, 0)
   assert.match(long.stdout, /L{2000}/u)
   assert.doesNotMatch(long.stdout, /L{2001}/u)
@@ -3473,7 +3200,7 @@ test('logs refuses a real final symlink without reading its target', { skip: pro
   const target = join(fx.profile.home, 'private-sentinel.log')
   writeFileSync(target, 'SYMLINK_TARGET_SECRET\n', { mode: 0o600 })
   symlinkSync(target, join(fx.scope.dir, 'host.log'))
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx))
+  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, { journal: async () => undefined }))
   assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
   assert.equal(result.stdout, '')
   assert.match(result.stderr, /host\.log unavailable/u)
@@ -3490,7 +3217,7 @@ test('logs refuses a real writerless FIFO promptly in a bounded child process', 
   const script = [
     `import { runDaemonControl } from ${JSON.stringify(moduleUrl)}`,
     'const input = JSON.parse(process.env.DAEMON_LOG_PROBE)',
-    'const result = await runDaemonControl({ verb: "logs" }, input.profile, { platform: "linux", uid: input.uid, unitDir: input.unitDir })',
+    'const result = await runDaemonControl({ verb: "logs" }, input.profile, { platform: "linux", uid: input.uid, journal: async () => undefined })',
     'process.stdout.write(JSON.stringify(result))',
   ].join('\n')
   const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {

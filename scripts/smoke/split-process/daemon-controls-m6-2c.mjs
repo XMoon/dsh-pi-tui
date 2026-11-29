@@ -394,8 +394,9 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
       return probe.status === 0 && /dsh-pi-tui host: ready/u.test(probe.stdout) ? true : undefined
     }, 'the default Host ready journal line', 10_000)
     const logs = runDaemon(installation, ['logs', '--lines', '20'])
-    assert(logs.status === 0 && logs.stdout.trim() !== '', 'daemon logs must read the owned unit journal')
-    assert(/dsh-pi-tui host: ready/u.test(logs.stdout), 'the default systemd Host journal must carry the readable ready line')
+    assert(logs.status === 0 && logs.stdout.trim() !== '', 'daemon logs must read the deterministic user-unit journal')
+    const journalSection = logs.stdout.split('[dsh-pi-tui daemon: systemd user-unit journal]\n')[1] ?? ''
+    assert.match(journalSection, /dsh-pi-tui host: ready/u, 'the systemd journal section must carry the readable ready line')
     assert(!/"m4a0"|ownerEntries|profile-booted|services/u.test(logs.stdout), 'the default systemd Host journal must not carry qualification JSON')
     const stopped = runDaemon(installation, ['stop'])
     assertStatus(stopped, { host: 'stopped' }, 'daemon stop')
@@ -581,6 +582,7 @@ export async function runDaemonControlProcessFallback({ installation, trace, dsh
     const logHashBefore = createHash('sha256').update(readFileSync(hostLog)).digest('hex')
     const logs = runDaemon(installation, ['logs', '--lines', '20'])
     assert(logs.status === 0, `the fallback logs must read the private host.log: ${logs.stderr.slice(-300)}`)
+    assert.match(logs.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
     assertNoDirectOnlyPendingWarnings(logs, 'the basic logs')
     assert(/dsh-pi-tui host: ready/u.test(logs.stdout), 'the default fallback Host log must carry the readable ready line')
     assert(!/"m4a0"|ownerEntries|profile-booted|services/u.test(logs.stdout), 'the default fallback Host log must not carry qualification JSON')

@@ -2581,23 +2581,13 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
   assert(loadedNotStarted.status === 0 && loadedNotStartedFields.host === 'stopped'
     && loadedNotStartedFields['unit-state'] === 'not-running' && loadedNotStartedFields.manager === 'unmanaged',
   `L04-NEG2: a loaded not-running job must not be ready/launchd, saw ${String(loadedNotStarted.status)} ${JSON.stringify(loadedNotStartedFields)}`)
-  // This negative owns the isolated run's earlier diagnostic files. Remove
-  // them explicitly so "no source" cannot be satisfied by a stale fixed log.
-  for (const staleLog of [join(scopeDirPath, 'host.log'), join(scopeDirPath, 'launchd.stdout.log'), join(scopeDirPath, 'launchd.stderr.log'), customStdout, customStderr]) {
-    if (existsSync(staleLog)) unlinkSync(staleLog)
-  }
-  const loadedLogs = daemon(['logs', '--lines', '20'])
-  assert(loadedLogs.status === 4 && /LOG_SOURCE_UNAVAILABLE/u.test(loadedLogs.stderr)
-    && loadedLogs.stdout === '',
-    `L08-NEG: a loaded not-started job without launchd log output must be LOG_SOURCE_UNAVAILABLE/4, saw ${String(loadedLogs.status)}`)
   runLaunchctlCommand(['bootout', `gui/${String(uid)}/${label}`])
   // A manual bootstrap must not leave launchd-created log sinks behind that
   // would bypass the product's private 0600 pre-creation on the managed start.
   for (const staleLog of [join(scopeDirPath, 'launchd.stdout.log'), join(scopeDirPath, 'launchd.stderr.log')]) {
     if (existsSync(staleLog)) unlinkSync(staleLog)
   }
-  report.rows.push({ id: 'L04-NEG2', status: 'PASS', unitState: loadedNotStartedFields['unit-state'], host: loadedNotStartedFields.host, manager: loadedNotStartedFields.manager, logs: 'LOG_SOURCE_UNAVAILABLE/4' })
-  report.rows.push({ id: 'L08-NEG', status: 'PASS', exitCode: loadedLogs.status, code: 'LOG_SOURCE_UNAVAILABLE', loadedNotStartedJob: true })
+  report.rows.push({ id: 'L04-NEG2', status: 'PASS', unitState: loadedNotStartedFields['unit-state'], host: loadedNotStartedFields.host, manager: loadedNotStartedFields.manager })
 
   // ── L03 negative: a foreign loaded job is a hard start refusal ─────────
   const foreignBootstrap3 = runLaunchctlCommand(['bootstrap', `gui/${String(uid)}`, foreignPlist])
@@ -2645,7 +2635,7 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
   assert((stdoutStat.mode & 0o777) === 0o600 && (stderrStat.mode & 0o777) === 0o600,
     `L08: launchd log sinks must be private 0600, saw ${OCT(stdoutStat.mode)}/${OCT(stderrStat.mode)}`)
   const launchdLogs = daemonOk(['logs', '--lines', '200'], 'L08 logs')
-  assert(/\[dsh-pi-tui daemon: launchd (stdout|stderr); retained; instance unverified\]/u.test(launchdLogs.result.stdout)
+  assert(/\[dsh-pi-tui daemon: launchd (stdout|stderr)\]/u.test(launchdLogs.result.stdout)
     && !/token=\S|connectUrl=\S/iu.test(launchdLogs.result.stdout),
   'L08: managed logs must identify the launchd source and stay sanitized')
   assert(/dsh-pi-tui host: ready/u.test(launchdLogs.result.stdout), 'L08: the default launchd Host log must carry the readable ready line')
@@ -2705,15 +2695,12 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
   report.rows.push({ id: 'L05', status: 'PASS', hostPid: restartedHost.record.hostPid, kernelIdentityGone: true, jobRemoved: true })
 
   // A stopped launchd job no longer owns a current instance, but its fixed
-  // retained streams remain valid diagnostic sources with an explicit label.
-  const postStopReady = readFileSync(stdoutLog, 'utf8').split('\n').find(line => line.includes('dsh-pi-tui host: ready'))
-  assert(typeof postStopReady === 'string', 'L08-POSTSTOP: the retained stdout has no known ready line')
+  // streams remain valid historical diagnostics with a simple source label.
   const postStopLogs = daemon(['logs', '--lines', '20'])
-  assert(postStopLogs.status === 0
-    && /\[dsh-pi-tui daemon: launchd stdout; retained; instance unverified\]/u.test(postStopLogs.stdout)
-    && postStopLogs.stdout.includes(postStopReady),
-  `L08-POSTSTOP: retained launchd diagnostics must remain readable after stop, saw exit ${String(postStopLogs.status)}: ${postStopLogs.stderr.slice(-500)}`)
-  report.rows.push({ id: 'L08-POSTSTOP', status: 'PASS', exitCode: postStopLogs.status, retainedSource: true, instanceVerified: false })
+  const postStopSection = postStopLogs.stdout.split('[dsh-pi-tui daemon: launchd stdout]\n')[1]?.split('\n\n[')[0] ?? ''
+  assert(postStopLogs.status === 0 && /dsh-pi-tui host: stopped/u.test(postStopSection),
+  `L08-POSTSTOP: fixed launchd diagnostics must remain readable after stop, saw exit ${String(postStopLogs.status)}: ${postStopLogs.stderr.slice(-500)}`)
+  report.rows.push({ id: 'L08-POSTSTOP', status: 'PASS', exitCode: postStopLogs.status, fixedSource: true })
 
   // ── L09 (second profile install isolation, best-effort native) ──────────
   let secondProfileEvidence
@@ -2773,15 +2760,12 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
   report.rows.push({ id: 'L07', status: 'PASS', plistRemoved: true, jobRemoved: true, loadedJobStopped: true, hostPidGone: true, logsRetained: true, idempotent: true })
 
   // Uninstall removes the plist and loaded job, not the fixed private streams.
-  // They remain readable diagnostics, explicitly not a current Host instance.
-  const postUninstallReady = readFileSync(stdoutLog, 'utf8').split('\n').find(line => line.includes('dsh-pi-tui host: ready'))
-  assert(typeof postUninstallReady === 'string', 'L08-UNINSTALL: the retained stdout has no known ready line')
+  // They remain readable historical diagnostics, not a current Host proof.
   const postUninstallLogs = daemon(['logs', '--lines', '20'])
-  assert(postUninstallLogs.status === 0
-    && /\[dsh-pi-tui daemon: launchd stdout; retained; instance unverified\]/u.test(postUninstallLogs.stdout)
-    && postUninstallLogs.stdout.includes(postUninstallReady),
-  `L08-UNINSTALL: retained launchd diagnostics must remain readable after uninstall, saw exit ${String(postUninstallLogs.status)}: ${postUninstallLogs.stderr.slice(-500)}`)
-  report.rows.push({ id: 'L08-UNINSTALL', status: 'PASS', exitCode: postUninstallLogs.status, retainedSource: true, instanceVerified: false })
+  const postUninstallSection = postUninstallLogs.stdout.split('[dsh-pi-tui daemon: launchd stdout]\n')[1]?.split('\n\n[')[0] ?? ''
+  assert(postUninstallLogs.status === 0 && /dsh-pi-tui host: stopped/u.test(postUninstallSection),
+  `L08-UNINSTALL: fixed launchd diagnostics must remain readable after uninstall, saw exit ${String(postUninstallLogs.status)}: ${postUninstallLogs.stderr.slice(-500)}`)
+  report.rows.push({ id: 'L08-UNINSTALL', status: 'PASS', exitCode: postUninstallLogs.status, fixedSource: true })
 
   // ── L12: the independent daemon is still the default afterward ──────────
   const legacyStart = daemonOk(['start'], 'L12 legacy start')

@@ -207,8 +207,8 @@ later requires a Host restart to be adopted.
 ## Host log emission contract
 
 The Host process owns the bytes written to its stdout/stderr sinks; `daemon
-logs` only selects, bounds and sanitizes admitted diagnostic sources (see the
-logs bullet below) and never filters, parses or rewrites record content.
+logs` only reads, bounds and sanitizes fixed diagnostic sources (see the logs
+bullet below) and never filters, parses or rewrites record content.
 
 - By default a Host writes a SMALL human-readable production stream: one
   `dsh-pi-tui host: ready (profile=<profile>, pid=<pid>)` line at Ready, one
@@ -470,34 +470,25 @@ stdout/stderr.
   observation never outranks a supervision/ownership failure, and an uninstall
   whose OS actions committed but whose confirmation failed reports the failure
   (no reinstall, no rollback).
-- **logs are source-labelled diagnostics, not current Host attribution.** The
-  command reads the canonical scope's fixed `host.log` independently of Host
-  readiness, authentication, registry, compatibility or manager availability.
-  Linux additionally reads the user-unit journal only after the existing unit
-  reader proves that the manager loads this Profile's canonical unit source.
-  macOS additionally reads the two fixed retained launchd streams and the
-  absolute stdout/stderr sinks of a verified loaded LaunchAgent; an unloaded or
-  removed job never authorizes historical custom paths. Windows reads only the
-  fixed `host.log`. No PID, active state or log timestamp selects a current
-  instance, and no source grants control permission.
-- Each non-empty source is bounded, sanitized and separately labelled
-  `retained` or `configured` with `instance unverified`; sources are not
-  time-merged. `--lines` applies per source. A source failure produces a fixed
-  safe warning without discarding other real content, and any real content
-  exits 0. Missing, empty, sanitized-empty or failed sources never produce a
-  header-only success: no content is `LOG_SOURCE_UNAVAILABLE` / exit 4. There is
-  no arbitrary path input, directory scan, source history or business side
-  effect. Output is best-effort sanitized (terminal controls, known credential
-  forms and connect/launch URL material), not a guarantee for every free-form
-  secret shape.
+- **logs are fixed historical diagnostics, not current Host attribution.** The
+  command reads the canonical scope's `host.log` on every platform. Linux also
+  reads the journal selected by the deterministic Profile user-unit name;
+  macOS also reads the two fixed private launchd stdout/stderr files. It does
+  not discover custom launchd sinks, query a manager, inspect a registry,
+  authenticate a Host or materialize the current build. Source labels identify
+  only the location; no PID, active state or timestamp proves an instance, and
+  log access grants no control permission.
+- Each source is bounded and best-effort sanitized before the per-source
+  `--lines` display limit. A real source failure adds a short safe warning
+  without discarding other readable content; any real content exits 0. Missing
+  or empty output is skipped, and no real content is `LOG_SOURCE_UNAVAILABLE`
+  / exit 4 with no log section. There is no arbitrary path input, directory
+  scan, source history or business side effect.
 - Fixed files retain their object boundary: POSIX opens no-follow and
-  non-blocking, admits only an opened regular file and never follows a final
-  symlink or reads a FIFO/device. On Windows a new log inherits its parent
-  directory's ACL; an existing log is admitted by the current owner SID, a
-  present DACL and no ordinary-account grant beyond the current
-  SID/System/Administrators. ACE count, protected bit and
-  inherited/explicit form are not part of that boundary; a foreign/public/final
-  reparse file is a source failure rather than a guessed tail.
+  non-blocking and admits only an opened regular file. Windows relies on OS
+  read permission and rejects an identifiable final symlink or non-file before
+  an ordinary read. These diagnostic reads do not change private creation,
+  writing or credential boundaries.
 - **Mutating verbs serialize per Profile, not globally.** `start`, `stop`,
   `restart`, `install` and `uninstall` hold one short-lived profile-scoped admin
   seat. Linux holds the abstract socket name
