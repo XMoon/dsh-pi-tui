@@ -1385,7 +1385,7 @@ function locateGeneratedInstallBuild(content: string): { readonly start: number;
  * a restructured XML, a binary plist or any other unrecognized shape is
  * preserved byte-for-byte and reported `user-managed`: the plist is then
  * executed exactly as the user wrote it and the resulting Host is authenticated
- * (or truthfully reported `other-build`).
+ * (or its real authentication/compatibility failure is reported).
  */
 export function prepareOwnedLaunchdForCurrentInstall(
   facts: LaunchdUnitFacts,

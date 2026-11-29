@@ -988,9 +988,11 @@ test('completed start and restart requests report an unconfirmed expected result
   }
 })
 
-test('an inactive owned unit with no Host is stopped and stop stays an idempotent no-op', { skip: process.platform !== 'linux' }, async t => {
+test('an inactive owned unit with no Host is stopped without scanning a damaged install', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
+  writeFileSync(unit.path, unit.content.replace(`X-DshPiTuiInstallBuild=${fx.scope.buildId}`, `X-DshPiTuiInstallBuild=${'f'.repeat(64)}`), { mode: 0o600 })
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
   const status = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
   assertCode(status, 0)
@@ -998,6 +1000,7 @@ test('an inactive owned unit with no Host is stopped and stop stays an idempoten
   assert.match(status.stdout, /^manager=unmanaged$/mu)
   assert.match(status.stdout, /^unit-state=inactive$/mu)
   assert.match(status.stdout, /^compatibility=none$/mu)
+  assert.equal(status.stderr, '', 'service metadata is not a build-comparison target')
   const stop = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
     systemctl: systemctl.run,
     sleep: async () => {},
@@ -1008,7 +1011,7 @@ test('an inactive owned unit with no Host is stopped and stop stays an idempoten
   assert.equal(existsSync(unit.path), true, 'stop must never remove the unit file')
 })
 
-test('a live Host that fails the authenticated handshake is unresponsive and nonzero', async t => {
+test('a live Host that fails the authenticated handshake is unresponsive with unknown compatibility', async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
@@ -1018,17 +1021,8 @@ test('a live Host that fails the authenticated handshake is unresponsive and non
   }))
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
   assert.match(result.stdout, /^host=unresponsive$/mu)
-  assert.match(result.stdout, /^compatibility=compatible$/mu)
+  assert.match(result.stdout, /^compatibility=unknown$/mu)
   assert.doesNotMatch(result.stdout, /^host=stopped$/mu)
-  const otherBuild = recordOf(fx.scope, { buildId: 'f'.repeat(64) })
-  const otherResult = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
-    readRecord: () => otherBuild,
-    inspectProcess: () => 'alive',
-    authenticate: async () => { throw new LocalScopeError('HOST_AUTH_FAILED', 'no cookie') },
-  }))
-  assertCode(otherResult, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.match(otherResult.stdout, /^host=unresponsive$/mu)
-  assert.match(otherResult.stdout, /^compatibility=other-build$/mu)
 })
 
 test('stop acts on a verified unit when Host authentication fails, without a PID signal', { skip: process.platform !== 'linux' }, async t => {
@@ -1197,6 +1191,7 @@ test('an unreadable registry is nonzero with an unknown Host, never stopped', as
   }))
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
   assert.match(result.stdout, /^host=unknown$/mu)
+  assert.match(result.stdout, /^compatibility=unknown$/mu)
   assert.doesNotMatch(result.stdout, /^host=stopped$/mu)
 })
 
@@ -1230,6 +1225,7 @@ test('a user-manager query error is nonzero and never reported as stopped', asyn
   assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
   assert.match(result.stdout, /^user-manager=error$/mu)
   assert.match(result.stdout, /^host=unknown$/mu)
+  assert.match(result.stdout, /^compatibility=unknown$/mu)
 })
 
 test('a compatible live Host is attributed to the verified active unit and reports ready', async t => {
@@ -1265,22 +1261,9 @@ test('an active unit whose MainPID is not the authenticated Host is refused', as
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
 })
 
-test('a different installed build is reported as other-build while a compatible Host stays ready', async t => {
+test('a different Host build and damaged unused payload keep the authenticated Host compatible', async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope, { buildId: 'f'.repeat(64) })
-  const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
-  }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /^host=ready$/mu)
-  assert.match(result.stdout, /^compatibility=other-build$/mu)
-})
-
-test('a current-build fingerprint failure keeps an authenticated Host ready and reports unknown compatibility', async t => {
-  const fx = fixture(t)
-  const record = recordOf(fx.scope)
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
     readRecord: () => record,
@@ -1289,9 +1272,10 @@ test('a current-build fingerprint failure keeps an authenticated Host ready and 
   }))
   assertCode(result, 0)
   assert.match(result.stdout, /^host=ready$/mu)
-  assert.match(result.stdout, /^compatibility=unknown$/mu)
-  assert.match(result.stderr, /^dsh-pi-tui daemon: warning: installed build fingerprint unavailable; compatibility is unknown\n$/mu)
-  assert.doesNotMatch(result.stderr, /missing-payload|\/Users\/|packageRoot/u, 'the diagnostic must not leak a private path or raw payload error')
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
+  assert.match(result.stdout, /^pid=4242$/mu)
+  assert.match(result.stdout, /^instance=11111111$/mu)
+  assert.equal(result.stderr, '', 'compatibility does not scan or warn about installed bytes')
 })
 
 test('a foreign or unsafe unit file is refused and still reports an authenticated Host', async t => {
@@ -1872,30 +1856,6 @@ test('darwin restart stops the launchd job and starts a new instance through the
   assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
 })
 
-test('darwin status reports an old-build plist as other-build without failing or stopping anything', { skip: DARWIN_SKIP }, async t => {
-  const fx = fixture(t)
-  const facts = launchdFactsOf(fx)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const oldBuild = 'e'.repeat(64)
-  writeFileSync(launchdPlistPathOf(fx), renderLaunchdPlist({ ...facts, buildId: oldBuild }), { mode: 0o600 })
-  // The running Host is the old build the old plist launched.
-  const record = darwinRecordOf(fx.scope, { buildId: oldBuild })
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: record.hostPid })
-  const before = readFileSync(launchdPlistPathOf(fx), 'utf8')
-  const result = await runDaemonControl({ verb: 'status' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
-  }))
-  assertCode(result, 0)
-  assert.match(result.stdout, /^host=ready$/mu)
-  assert.match(result.stdout, /^manager=launchd$/mu)
-  assert.match(result.stdout, /^compatibility=other-build$/mu)
-  assert.equal(readFileSync(launchdPlistPathOf(fx), 'utf8'), before, 'status never rewrites the old-build plist')
-  assert.equal(launchctl.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart' || args[0] === 'bootout'), false)
-})
-
 test('darwin install reuses an old-build owned plist byte-for-byte and never stops a Host', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
@@ -1933,7 +1893,7 @@ test('darwin install succeeds for the owned plist without inheriting an unrelate
   assertCode(result, 0)
   assert.equal(result.stderr, '', 'the successful plist command must not print the tolerated Host failure')
   assert.match(result.stdout, /^host=unresponsive$/mu)
-  assert.match(result.stdout, /^compatibility=compatible$/mu)
+  assert.match(result.stdout, /^compatibility=unknown$/mu)
   assert.match(result.stdout, /^instance=11111111$/mu)
 })
 
@@ -2007,7 +1967,7 @@ test('darwin restart applies the bounded migration only after the old kernel ide
   assert.match(migrated, new RegExp(`<string>${fx.scope.buildId}</string>`, 'u'))
 })
 
-test('darwin restart reports an other-build running Host without claiming adoption', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin restart accepts a new authenticated compatible Host from a custom LaunchAgent', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const oldRecord = darwinRecordOf(fx.scope)
@@ -2036,8 +1996,11 @@ test('darwin restart reports an other-build running Host without claiming adopti
     now: () => 0,
   }))
   assertCode(result, 0)
-  assert.match(result.stdout, /^compatibility=other-build$/mu)
-  assert.match(result.stderr, /Host restarted, but the running build differs from the installed profile; inspect the custom LaunchAgent ProgramArguments/u)
+  assert.match(result.stdout, /^previous=11111111$/mu)
+  assert.match(result.stdout, /^instance=55555555$/mu)
+  assert.match(result.stdout, /^host=ready$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
+  assert.doesNotMatch(result.stderr, /running build differs|fingerprint unavailable/u)
 })
 
 test('darwin restart refuses before stop when the old job identity is unmatched, leaving the plist untouched', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
@@ -3358,7 +3321,7 @@ test('install succeeds for the verified unit without inheriting an unrelated Hos
   assertCode(result, 0)
   assert.equal(result.stderr, '', 'the successful service-definition command must not print the tolerated Host failure')
   assert.match(result.stdout, /^host=unresponsive$/mu)
-  assert.match(result.stdout, /^compatibility=compatible$/mu)
+  assert.match(result.stdout, /^compatibility=unknown$/mu)
   assert.match(result.stdout, /^instance=11111111$/mu)
 })
 

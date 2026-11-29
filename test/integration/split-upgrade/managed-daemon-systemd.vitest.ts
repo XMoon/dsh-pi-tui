@@ -838,7 +838,6 @@ test(TEST_TITLE, async () => {
       manager: 'systemd',
       unit: unitName,
       unitState: 'active',
-      compatibility: 'other-build',
     }, 'status with the old Host under the new install')
     assert.equal(statusAfterNewInstall.pid, oldHostPid, 'the official package install replaced the old Host instance')
     assert.equal(unitText(unitPath), unitTextBefore, 'the new Profile install rewrote the old managed unit')
@@ -984,7 +983,6 @@ test(TEST_TITLE, async () => {
       manager: 'unmanaged',
       unit: unitName,
       unitState: 'inactive',
-      ...(oldEntryIsStable ? { compatibility: 'none' } : { compatibility: 'other-build' }),
     }, 'status with the installed old build and the inactive unit')
     assert.equal(rollbackStatus.pid, undefined, 'the rollback status published a Host PID')
     assert.equal(sha256File(sessionPath), sessionShaAfterOldRead, 'the rollback Profile install changed the durable Session bytes')

@@ -201,8 +201,8 @@ export type DaemonUnitState =
   | 'running'
   | 'not-running'
   | 'spawn-scheduled'
-/** Compatibility of the live Host (or the installed unit without a Host). */
-export type DaemonCompatibility = 'compatible' | 'other-build' | 'incompatible' | 'unknown' | 'none'
+/** Required local wire/runtime compatibility of the observed Host. */
+export type DaemonCompatibility = 'compatible' | 'incompatible' | 'unknown' | 'none'
 
 /** One read-only status observation. Never readiness for `ActiveState=active`. */
 export interface DaemonControlStatus {
@@ -269,8 +269,6 @@ export interface DaemonControlDeps {
 /** One internal snapshot shared by the read-only status and the pre-flight checks. */
 interface Snapshot {
   readonly scope: LocalScopeIdentity
-  /** A strict current-build observation already made by this command, if any. */
-  readonly currentBuildId: string | undefined
   /** The installed-unit fact: the ONLY admission for manager IO. */
   readonly unit: OwnedProfileUnit | undefined
   /** `not-checked` when no unit exists, so no manager query was issued. */
@@ -499,7 +497,6 @@ async function readSnapshot(
   profile: DaemonControlProfile,
   deps: DaemonControlDeps,
   scope: LocalScopeIdentity,
-  currentBuildId?: string,
 ): Promise<Snapshot> {
   const platform = platformOf(deps)
   let unit: OwnedProfileUnit | undefined
@@ -597,7 +594,6 @@ async function readSnapshot(
   const inspectProcess = deps.inspectProcess ?? inspectHostProcess
   let host: DaemonHostState = 'stopped'
   let manager: DaemonManagerKind = 'unmanaged'
-  let compatibility: DaemonCompatibility = 'none'
   let authenticated: VerifiedLocalHost | undefined
   let hostAuthenticationFailed = false
   let hostCompatibilityFailed = false
@@ -625,11 +621,8 @@ async function readSnapshot(
     let compatibilityFailure: DaemonControlError | undefined
     try {
       assertClientHostCompatible(record, scope)
-      // The current-build comparison is a diagnostic projection, never a
-      // readiness gate. `readSnapshot` deliberately does not compute it.
     } catch (error) {
       host = 'incompatible'
-      compatibility = 'incompatible'
       hostCompatibilityFailed = true
       compatibilityFailure = toDaemonControlError(error)
       if (failure === undefined) {
@@ -770,10 +763,8 @@ async function readSnapshot(
     }
   }
   if (failure !== undefined && host === 'stopped') host = 'unknown'
-  if ((unitQueryFailure !== undefined || launchdQueryFailure !== undefined) && compatibility === 'none') compatibility = 'unknown'
   return {
     scope,
-    currentBuildId,
     unit,
     launchdUnit,
     launchdService,
@@ -800,7 +791,13 @@ async function readSnapshot(
         ? (launchdUnit === undefined ? 'none' : launchdUnit.label)
         : (unit === undefined ? 'none' : unit.unitName),
       unitState,
-      compatibility,
+      compatibility: host === 'ready'
+        ? 'compatible'
+        : host === 'incompatible'
+          ? 'incompatible'
+          : host === 'stopped' || host === 'starting'
+            ? 'none'
+            : 'unknown',
       ...(processAlive && record !== undefined ? { pid: record.hostPid } : {}),
       ...(processAlive && record !== undefined ? { instance: record.instanceId.slice(0, 8) } : {}),
     },
@@ -828,74 +825,19 @@ export function formatDaemonStatus(status: DaemonControlStatus): string {
   return `${lines.join('\n')}\n`
 }
 
-const BUILD_FINGERPRINT_WARNING =
-  'dsh-pi-tui daemon: warning: installed build fingerprint unavailable; compatibility is unknown\n'
-
-/**
- * Compute the current-build comparison only for a status projection that has a
- * real comparison target. A hash-only failure is a bounded diagnostic: it never
- * changes the core Host/manager verdict or exit code and never leaks its message.
- */
-function projectedStatus(
-  snapshot: Snapshot,
-  profile: DaemonControlProfile,
-  extras: Partial<DaemonControlStatus> = {},
-): { readonly status: DaemonControlStatus; readonly warning: string } {
-  const status: DaemonControlStatus = { ...snapshot.status, ...extras }
-  if (status.compatibility === 'incompatible') return { status, warning: '' }
-
-  // A live protocol-compatible candidate keeps its own build diagnostic even
-  // when authentication or manager observation fails. This comparison never
-  // grants readiness or control permission; it only preserves the original
-  // compatible/other-build output contract beside the real core failure.
-  if (snapshot.processAlive && snapshot.record !== undefined && !snapshot.hostCompatibilityFailed) {
-    try {
-      const current = snapshot.currentBuildId ?? materializeBuild(snapshot.scope, profile.packageRoot).buildId
-      return {
-        status: { ...status, compatibility: snapshot.record.buildId === current ? 'compatible' : 'other-build' },
-        warning: '',
-      }
-    } catch {
-      return { status: { ...status, compatibility: 'unknown' }, warning: BUILD_FINGERPRINT_WARNING }
-    }
-  }
-
-  // Service metadata is only a comparison target on the original no-core-failure
-  // path. A same-build service is `none`, not a claim that a Host is compatible.
-  if (snapshot.failure === undefined && status.compatibility !== 'unknown') {
-    const target = snapshot.unit !== undefined && snapshot.unitState !== 'not-found'
-      ? snapshot.unit.installBuild
-      : snapshot.launchdUnit?.installBuild
-    if (target !== undefined) {
-      try {
-        const current = snapshot.currentBuildId ?? materializeBuild(snapshot.scope, profile.packageRoot).buildId
-        return {
-          status: { ...status, compatibility: target === current ? 'none' : 'other-build' },
-          warning: '',
-        }
-      } catch {
-        return { status: { ...status, compatibility: 'unknown' }, warning: BUILD_FINGERPRINT_WARNING }
-      }
-    }
-  }
-  return { status, warning: '' }
-}
-
-/** Format one projected status result without making the diagnostic hash a gate. */
+/** Format one status result without changing the command's success semantics. */
 function statusResult(
   snapshot: Snapshot,
-  profile: DaemonControlProfile,
   extras: Partial<DaemonControlStatus> = {},
   options: { readonly commandSuccess?: boolean; readonly extraStderr?: string } = {},
 ): DaemonControlResult {
-  const { status, warning } = projectedStatus(snapshot, profile, extras)
   const failure = options.commandSuccess === true || snapshot.failure === undefined
     ? ''
     : formatDaemonControlError(snapshot.failure)
   return {
     code: options.commandSuccess === true ? 0 : snapshot.exitCode,
-    stdout: formatDaemonStatus(status),
-    stderr: `${failure}${warning}${options.extraStderr ?? ''}`,
+    stdout: formatDaemonStatus({ ...snapshot.status, ...extras }),
+    stderr: `${failure}${options.extraStderr ?? ''}`,
   }
 }
 
@@ -1443,7 +1385,7 @@ async function runStatus(profile: DaemonControlProfile, deps: DaemonControlDeps)
   const scope = inspectScope(profile, deps)
   const snapshot = await readSnapshot(profile, deps, scope)
   const acp = await observeAcpFacts(snapshot, deps)
-  return statusResult(snapshot, profile, acp)
+  return statusResult(snapshot, acp)
 }
 
 /** The `start` handler. */
@@ -1459,7 +1401,7 @@ async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps):
     // still refuses the start.
     if (pre.status.host === 'ready') {
       if (pre.failure !== undefined && pre.failure.code !== 'MANAGER_OR_OS_FAILURE') throw pre.failure
-      return statusResult(pre, profile, {}, { commandSuccess: true })
+      return statusResult(pre, {}, { commandSuccess: true })
     }
     if (pre.failure !== undefined) throw pre.failure
     if (pre.status.host !== 'stopped' && pre.status.host !== 'starting') throw refuseHostState(pre.status)
@@ -1536,10 +1478,10 @@ async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps):
     // A cold start's completion needs BOTH facts: no blocking failure and
     // authenticated readiness. The warm-start exemption does not apply here.
     try {
-      const post = await readSnapshot(profile, deps, scope, strictScope.buildId)
+      const post = await readSnapshot(profile, deps, scope)
       if (post.failure !== undefined) throw post.failure
       if (post.status.host !== 'ready') throw refuseHostState(post.status)
-      return statusResult(post, profile, {}, { commandSuccess: true })
+      return statusResult(post, {}, { commandSuccess: true })
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'Host start')
     }
@@ -1558,7 +1500,7 @@ async function runStop(profile: DaemonControlProfile, deps: DaemonControlDeps): 
       const post = await readSnapshot(profile, deps, inspected)
       if (post.failure !== undefined) throw post.failure
       if (post.status.host !== 'stopped') throw refuseHostState(post.status)
-      return statusResult(post, profile, {}, { commandSuccess: true, extraStderr: RUNNING_WORK_NOTICE })
+      return statusResult(post, {}, { commandSuccess: true, extraStderr: RUNNING_WORK_NOTICE })
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'Host stop')
     }
@@ -1654,7 +1596,7 @@ async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps
         profile: profile.name,
         hostStartPolicy: 'public',
       })
-      const post = await readSnapshot(profile, deps, scope, strictScope.buildId)
+      const post = await readSnapshot(profile, deps, scope)
       if (post.failure !== undefined) throw post.failure
       if (post.status.host !== 'ready') throw refuseHostState(post.status)
       // When a verified unit exists it was the ONLY possible public start path,
@@ -1669,18 +1611,10 @@ async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps
       if (oldInstance !== undefined && post.record?.instanceId === oldInstance) {
         throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the restart did not produce a new Host instance')
       }
-      // A user-authored LaunchAgent command may deliberately run another
-      // compatible build. The restart itself succeeded, but the output must
-      // never claim the installed code was adopted: report the truthful
-      // diagnostic on stderr.
-      const { status: postStatus, warning } = projectedStatus(post, profile)
-      const buildNotice = platformOf(deps) === 'darwin' && postStatus.compatibility === 'other-build'
-        ? 'dsh-pi-tui daemon: warning: Host restarted, but the running build differs from the installed profile; inspect the custom LaunchAgent ProgramArguments\n'
-        : ''
       return {
         code: 0,
-        stdout: `previous=${oldInstance === undefined ? 'none' : oldInstance.slice(0, 8)}\n${formatDaemonStatus(postStatus)}`,
-        stderr: `${RUNNING_WORK_NOTICE}${buildNotice}${warning}`,
+        stdout: `previous=${oldInstance === undefined ? 'none' : oldInstance.slice(0, 8)}\n${formatDaemonStatus(post.status)}`,
+        stderr: RUNNING_WORK_NOTICE,
       }
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'Host restart')
@@ -1700,7 +1634,6 @@ async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps
     if (pre.unitInspectionFailure !== undefined) throw pre.unitInspectionFailure
     if (pre.unitQueryFailure !== undefined) throw pre.unitQueryFailure
     assertNotAborted(deps.signal)
-    let installedBuildId: string | undefined
     try {
       await installProfileHostUnit(
         {
@@ -1710,11 +1643,7 @@ async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps
           profile: profile.name,
           // Evaluated only when installProfileHostUnit decides a fresh file is
           // needed; an owned historical unit is reused without any dist walk.
-          strictScope: () => {
-            const scope = materializeBuild(inspected, profile.packageRoot)
-            installedBuildId = scope.buildId
-            return scope
-          },
+          strictScope: () => materializeBuild(inspected, profile.packageRoot),
         },
         managerDepsOf(deps),
       )
@@ -1724,9 +1653,9 @@ async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps
     // Post-verification: the unit must be this Profile's verified unit AND loaded
     // by the manager from that same file, and a running independent Host must be
     // exactly the same instance afterward — install never migrates or restarts
-    // it. A historical install build is a diagnostic, not an install refusal.
+    // it. A historical install build is provenance, not an install refusal.
     try {
-      const post = await readSnapshot(profile, deps, inspected, installedBuildId)
+      const post = await readSnapshot(profile, deps, inspected)
       if (post.unitInspectionFailure !== undefined) throw post.unitInspectionFailure
       if (post.unitQueryFailure !== undefined) throw post.unitQueryFailure
       if (post.unit === undefined) {
@@ -1739,7 +1668,7 @@ async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps
         && (!post.processAlive || post.record === undefined || post.record.instanceId !== pre.record.instanceId)) {
         throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the running Host instance changed during the unit install')
       }
-      return statusResult(post, profile, {}, { commandSuccess: true })
+      return statusResult(post, {}, { commandSuccess: true })
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'profile unit install')
     }
@@ -1758,13 +1687,13 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
     // authentication health: it never needs to control the Host.
     if (pre.unitInspectionFailure !== undefined) throw pre.unitInspectionFailure
     if (pre.unit === undefined) {
-      return statusResult(pre, profile, {}, { commandSuccess: true })
+      return statusResult(pre, {}, { commandSuccess: true })
     }
     if (pre.failure !== undefined && !verifiedUnitManagementAdmitted(pre)) throw pre.failure
     if (pre.userManager !== 'available') {
       throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the user manager cannot verify the profile unit')
     }
-    // The historical install build is a diagnostic fact, not an uninstall
+    // The historical install build is a provenance fact, not an uninstall
     // refusal: ownership is the Profile metadata plus the loaded manager source.
     const loaded = pre.unitState !== 'not-found'
     const running = loaded && (pre.unitActiveState === 'active' || pre.unitActiveState === 'activating')
@@ -1804,7 +1733,7 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
       if (existsSync(pre.unit.filePath)) {
         throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the profile unit could not be confirmed removed')
       }
-      return statusResult(post, profile, {}, { commandSuccess: true, extraStderr: running ? RUNNING_WORK_NOTICE : '' })
+      return statusResult(post, {}, { commandSuccess: true, extraStderr: running ? RUNNING_WORK_NOTICE : '' })
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'profile unit removal')
     }
@@ -1822,19 +1751,17 @@ async function runDarwinInstall(profile: DaemonControlProfile, deps: DaemonContr
     if (pre.launchdInspectionFailure !== undefined) throw pre.launchdInspectionFailure
     if (pre.launchdQueryFailure !== undefined) throw pre.launchdQueryFailure
     assertNotAborted(deps.signal)
-    let installedBuildId: string | undefined
     try {
       const facts = pre.launchdFacts ?? launchdFactsOf(inspected, profile)
       await installLaunchdUnit(facts, launchdDepsOf(deps), () => {
         const scope = materializeBuild(inspected, profile.packageRoot)
-        installedBuildId = scope.buildId
         return strictLaunchdFactsOf(scope, profile)
       })
     } catch (error) {
       throw toDaemonControlError(error)
     }
     try {
-      const post = await readSnapshot(profile, deps, inspected, installedBuildId)
+      const post = await readSnapshot(profile, deps, inspected)
       if (post.launchdInspectionFailure !== undefined) throw post.launchdInspectionFailure
       if (post.launchdQueryFailure !== undefined) throw post.launchdQueryFailure
       if (post.launchdUnit === undefined) {
@@ -1844,7 +1771,7 @@ async function runDarwinInstall(profile: DaemonControlProfile, deps: DaemonContr
         && (!post.processAlive || post.record === undefined || post.record.instanceId !== pre.record.instanceId)) {
         throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the running Host instance changed during the plist install')
       }
-      return statusResult(post, profile, {}, { commandSuccess: true })
+      return statusResult(post, {}, { commandSuccess: true })
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'launchd plist install')
     }
@@ -1860,7 +1787,7 @@ async function runDarwinUninstall(profile: DaemonControlProfile, deps: DaemonCon
     // A named plist is the ONLY uninstall target. With no owned plist this is
     // an idempotent no-op and no launchctl call is made.
     if (pre.launchdUnit === undefined) {
-      return statusResult(pre, profile, {}, { commandSuccess: true })
+      return statusResult(pre, {}, { commandSuccess: true })
     }
     if (pre.launchdQueryFailure !== undefined) throw pre.launchdQueryFailure
     if (pre.launchdFacts === undefined) {
@@ -1907,7 +1834,7 @@ async function runDarwinUninstall(profile: DaemonControlProfile, deps: DaemonCon
       if (post.launchdUnit !== undefined) {
         throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the profile LaunchAgent could not be confirmed removed')
       }
-      return statusResult(post, profile, {}, { commandSuccess: true, extraStderr: running ? RUNNING_WORK_NOTICE : '' })
+      return statusResult(post, {}, { commandSuccess: true, extraStderr: running ? RUNNING_WORK_NOTICE : '' })
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'launchd plist removal')
     }

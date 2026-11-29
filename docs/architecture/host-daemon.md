@@ -41,8 +41,8 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   `systemctl`/`launchctl` invocation at all, so a missing, broken or absent
   user manager cannot affect the basic daemon. An installed Linux unit must be
   loaded by the real manager with this Profile's metadata and
-  canonical `FragmentPath`; a historical install build is an `other-build`
-  diagnostic, never a start refusal. It is then started through exactly one
+  canonical `FragmentPath`; a historical install build is provenance, never a
+  start refusal. It is then started through exactly one
   `systemctl --user start <verified-name>`. An installed macOS LaunchAgent must
   be loaded by the real `gui/<uid>` launchd domain with this Profile's metadata,
   the three official profile environment anchors and a printed source file that
@@ -66,8 +66,8 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   target must be a readable regular file; an existing legal unit and a
   user-created symlink to such a target are supported. `X-DshPiTuiInstallBuild`
   records the install build the FILE was generated from; on Linux it is
-  provenance and an `other-build` diagnostic, never an admission that must equal
-  the currently installed build. The user's installer layout is not judged: an
+  provenance, never an admission that must equal the currently installed build.
+  The user's installer layout is not judged: an
   existing unit/account directory may be 0755/0775, a
   legal directory symlink, a shared package store or a root-owned system install.
   Runtime directives — including `ExecStart`, `WorkingDirectory`, `Environment`,
@@ -328,12 +328,13 @@ stdout/stderr.
   never proves a Host is stopped.
   A missing Host with no unit conflict is `stopped` and exit 0; manager error,
   unsafe/foreign unit, incompatible protocol/DSH and unverifiable liveness are
-  nonzero and are never reported as `stopped`. `compatibility` is a diagnostic
-   projection, not an admission gate: it is computed only when a live Host or an
-   owned service definition provides a recorded build to compare. If the current
-   package fingerprint is unavailable, status reports `compatibility=unknown`
-   with one fixed warning and preserves the real Host/manager/exit verdict. Logs
-   and the headless Web/ACP controls do not materialize the current build.
+  nonzero and are never reported as `stopped`. `compatibility` reports the
+  required local wire/runtime compatibility proven by the final Host state:
+   `ready` is `compatible`, `incompatible` is `incompatible`, `stopped` and
+   `starting` are `none`, and `unresponsive`/`unknown` are `unknown`. It is not an
+   installed-bytes comparison or an admission gate, and it does not materialize
+   the current build. Logs and the headless Web/ACP controls do not materialize
+   the current build.
 - **start reuses before it creates.** `start` first authenticates and reuses a
   live compatible Host, so a warm start is idempotent on the same
   `instanceId` — including while the user manager is erroring: reuse needs no
@@ -343,8 +344,8 @@ stdout/stderr.
   0700 scope run directory (including the private launchd log sinks on macOS)
   and asks the existing `ensureLocalHost({hostStartPolicy:'public'})` to bring
   one up, then waits for authenticated readiness. A manager error never
-  degrades to the process fallback. On Linux a historical install build is an
-  `other-build` diagnostic, not a start refusal: the manager-defined unit is
+  degrades to the process fallback. On Linux a historical install build is a
+  provenance fact, not a start refusal: the manager-defined unit is
   started through systemd as-is. On macOS a same-Profile LaunchAgent recorded
   from an older installed build follows its explicit start/restart migration
   contract; the loaded job's canonical source and profile anchors remain the
@@ -440,10 +441,9 @@ stdout/stderr.
   job booted out, then may apply the ONE bounded generated-entry migration
   described above before bootstrapping the same plist and proving the new
   authenticated Host. When a user-authored launchd command deliberately runs
-  another compatible build, the restart still succeeds but the output
-  truthfully reports `compatibility=other-build` and states that the running
-  build differs from the installed profile; it never claims the installed code
-  was adopted. An `install` only writes and verifies
+  another compatible build, the restart still succeeds and reports the new
+  authenticated instance; it does not claim the installed bytes were adopted.
+   An `install` only writes and verifies
   this Profile's service definition; it never starts, stops, enables or migrates
   anything, so a running independent Host keeps its instance and stays
   `manager=process`. `uninstall` is idempotent when no service definition is

@@ -64,7 +64,6 @@ import {
 import {
   installedPackageRootFromEntry,
   inspectInstalledProfileScope,
-  materializeBuild,
   readInstalledDshVersion,
 } from './local-scope.ts'
 import {
@@ -2859,12 +2858,12 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     } catch {
       throw nativeError('NATIVE_CLIENT_PROFILE_NOT_INITIALIZED', 'the official profile is not initialized')
     }
-    const scope = materializeBuild(inspectInstalledProfileScope({
+    const scope = inspectInstalledProfileScope({
       dshHome,
       profileDir,
       packageRoot,
       dshVersion: readInstalledDshVersion(dshAnchor),
-    }), packageRoot)
+    })
     if (options.expectedScopeId !== undefined && scope.scopeId !== options.expectedScopeId) {
       throw nativeError('NATIVE_CLIENT_SCOPE_MISMATCH', 'the resolved profile scope does not match expectedScopeId')
     }
