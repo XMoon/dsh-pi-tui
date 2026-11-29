@@ -74,8 +74,8 @@ allowing a second composition over a partially disposed resolver.
 The public operations are:
 
 - `status`, `subscribeStatus`, `close`
-- `listSessions`, `readSession`, `createWorkspace`, `createSession`,
-  `openSession`
+- `listSessions`, `listWorkspaces`, `readSession`, `createWorkspace`,
+  `createSession`, `openSession`
 - `NativeSession.snapshot`, `history`, `subscribe`
 - `prompt`, `cancel`, `updateQueue`, `rename`
 - `configuration`, `selectModel`, `selectPreset`, `selectPermissionPreset`,
@@ -122,10 +122,15 @@ implementation materialized them eagerly or lazily.
 
 `listSessions()` returns one actual Host list sample in the Host's order. A
 failed or superseded read never turns an older cached roster into a successful
-result. A Job observer that loses its Connection generation reports stale and
-recovers from the official replacement roster; a non-carrier terminal failure
-remains a failure. Job recovery does not imply complete Session recovery across
-generations.
+result. `listWorkspaces()` likewise returns one Host Workspace-registry sample
+in Host order, including each Workspace's official Session membership. That
+membership is not a running, writable, or unarchived-Session list. Select a
+returned `workspaceId` and pass it to the existing `createSession()` when a new
+Session is needed. Loss or Client close never publishes an older Workspace
+roster as a fresh success. A Job observer that loses its Connection generation
+reports stale and recovers from the official replacement roster; a non-carrier
+terminal failure remains a failure. Job recovery does not imply complete
+Session recovery across generations.
 
 Question requests use the official `question/detail/header/options/multiSelect/
 intent` fields and answers use `selected` plus optional `custom`. Approval

@@ -71,6 +71,7 @@ import {
 } from './native-client-continued.ts'
 import { abortable } from './native-client-operations.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from './native-client-realm.ts'
+import { readNativeWorkspaceBaseline } from './native-client-workspace.ts'
 import { nativePromptWriteFailure, nativeWriteFailure } from './native-client-write-result.ts'
 import {
   nativeJsonValueOf,
@@ -561,6 +562,10 @@ export interface NativeWorkspace {
   readonly title: string
 }
 
+export interface NativeWorkspaceSummary extends NativeWorkspace {
+  readonly sessionIds: readonly string[]
+}
+
 export interface NativeWorkspaceCreateResult {
   readonly workspace: NativeWorkspace
   readonly created: boolean
@@ -650,6 +655,7 @@ export interface NativeClient {
   status(): NativeResult<NativeClientStatus>
   subscribeStatus(listener: (result: NativeResult<NativeClientStatus>) => void): () => void
   listSessions(): Promise<NativeResult<readonly NativeSessionSummary[]>>
+  listWorkspaces(): Promise<NativeResult<readonly NativeWorkspaceSummary[]>>
   readSession(sessionId: string, options?: NativeHistoryOptions): Promise<NativeResult<NativeHistoryPage>>
   createWorkspace(path: string): Promise<NativeResult<NativeWorkspaceCreateResult>>
   createSession(input?: {
@@ -3077,6 +3083,12 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         if (!Object.is(captured, currentGeneration(activeState))) return staleResult()
         return result
       })()),
+      listWorkspaces: () => trackClientOperation(activeState, readNativeWorkspaceBaseline({
+        follow: signal => activeState.remote.workspace.follow(signal),
+        generation: activeState.generation,
+        lifetime: activeState.lifetime.signal,
+        isClosed: () => activeState.closed,
+      }, error => readFailure(error, false))),
       readSession: (sessionId, options) => trackClientOperation(activeState, activeState.closed
         ? Promise.resolve(closedResult())
         : readHistory(activeState, sessionId, options, activeState.lifetime.signal)),

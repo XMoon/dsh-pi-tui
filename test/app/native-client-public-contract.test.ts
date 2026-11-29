@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import test from 'node:test'
+import test, { describe } from 'node:test'
 import ts from 'typescript'
 import type {
   NativeAttachOptions,
@@ -31,11 +31,13 @@ import type {
   NativeSessionEvent,
   NativeSessionSummary,
   NativeSkillDescriptor,
+  NativeWorkspaceSummary,
 } from '../../src/app/remote-process/native-client.ts'
 import { attachNativeClient, NATIVE_CLIENT_API_VERSION } from '../../src/app/remote-process/native-client.ts'
 import { createNativeContinuedQuestionReceiver } from '../../src/app/remote-process/native-client-continued.ts'
 import { abortable } from '../../src/app/remote-process/native-client-operations.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from '../../src/app/remote-process/native-client-realm.ts'
+import { readNativeWorkspaceBaseline } from '../../src/app/remote-process/native-client-workspace.ts'
 import { nativePromptWriteFailure, nativeWriteFailure } from '../../src/app/remote-process/native-client-write-result.ts'
 import { classifyRemoteWriteFailure } from '../../src/runtime/remote/write-failure.ts'
 
@@ -56,6 +58,7 @@ const _clientShape: AssertAssignable<NativeClient, {
   status(): NativeResult<NativeClientStatus>
   subscribeStatus(listener: (result: NativeResult<NativeClientStatus>) => void): () => void
   listSessions(): Promise<NativeResult<readonly NativeSessionSummary[]>>
+  listWorkspaces(): Promise<NativeResult<readonly NativeWorkspaceSummary[]>>
   readSession(sessionId: string): Promise<NativeResult<unknown>>
   createWorkspace(path: string): Promise<NativeResult<unknown>>
   createSession(input?: { readonly workspaceId?: string; readonly sessionId?: string; readonly agentPreset?: string }): Promise<NativeResult<{ readonly sessionId: string }>>
@@ -90,6 +93,12 @@ const _skillDescriptorShape: AssertAssignable<NativeSkillDescriptor, {
   readonly description: string
   readonly whenToUse?: string
   readonly modelInvocable: boolean
+}> = true
+const _workspaceSummaryShape: AssertAssignable<NativeWorkspaceSummary, {
+  readonly workspaceId: string
+  readonly path: string
+  readonly title: string
+  readonly sessionIds: readonly string[]
 }> = true
 const _resultKinds: AssertEqual<NativeResult<string>['kind'],
   'ok' | 'accepted' | 'committed' | 'not-dispatched' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
@@ -185,6 +194,7 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_clientShape)
   assert.ok(_sessionShape)
   assert.ok(_skillDescriptorShape)
+  assert.ok(_workspaceSummaryShape)
   assert.ok(_resultKinds)
   assert.ok(_questionShape)
   assert.ok(_questionHasNoPrompt)
@@ -196,6 +206,259 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_eventDataTyped)
   assert.ok(_identityKernel)
   assert.ok(_pendingImagePreviewOptional)
+})
+
+describe('one-shot Workspace baseline reader', () => {
+  const unavailable = (error: unknown): NativeResult<never> => ({
+    kind: 'unavailable', code: 'TEST_READ_FAILURE', message: String(error),
+  })
+
+  test('an empty official baseline is a successful empty roster', async () => {
+    const generation = { id: 1 }
+    const listeners = new Set<() => void>()
+    let disposed = 0
+    const result = await readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() { yield { type: 'baseline', value: { items: [] } } },
+        dispose: () => { disposed += 1 },
+      }),
+      generation: {
+        getSnapshot: () => generation,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    assert.deepEqual(result, { kind: 'ok', value: [] })
+    assert.equal(disposed, 1)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('preserves Host order and detached membership while ignoring unexposed fields', async () => {
+    const generation = { id: 1 }
+    const listeners = new Set<() => void>()
+    const membership = ['session-b', 'session-a']
+    const rows = [
+      { workspaceId: 'workspace-b', path: '/host/b', title: '', sessionIds: membership, archivedSessionIds: ['archived'], updatedAt: 1 },
+      { workspaceId: 'workspace-a', path: '/host/a', title: 'A', sessionIds: [], pinnedSessionIds: ['pinned'] },
+    ]
+    let disposed = 0
+    const result = await readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() { yield { type: 'baseline', value: { items: rows } } },
+        dispose: () => { disposed += 1 },
+      }),
+      generation: {
+        getSnapshot: () => generation,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    assert.deepEqual(result, {
+      kind: 'ok',
+      value: [
+        { workspaceId: 'workspace-b', path: '/host/b', title: '', sessionIds: ['session-b', 'session-a'] },
+        { workspaceId: 'workspace-a', path: '/host/a', title: 'A', sessionIds: [] },
+      ],
+    })
+    membership.push('late-host-mutation')
+    assert.deepEqual(result.kind === 'ok' ? result.value[0].sessionIds : undefined, ['session-b', 'session-a'])
+    assert.equal(disposed, 1)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('a non-baseline, missing baseline, or malformed consumed row never becomes success', async () => {
+    const generation = { id: 1 }
+    const cases: readonly unknown[] = [
+      { type: 'replace', value: { items: [] } },
+      { type: 'baseline' },
+      { type: 'baseline', value: { items: [null] } },
+      { type: 'baseline', value: { items: [{ workspaceId: '', path: '/host', title: 'x', sessionIds: [] }] } },
+      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '', title: 'x', sessionIds: [] }] } },
+      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '/host', title: 1, sessionIds: [] }] } },
+      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '/host', title: 'x', sessionIds: [''] }] } },
+    ]
+    for (const frame of cases) {
+      const result = await readNativeWorkspaceBaseline({
+        follow: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield frame as { readonly type: string; readonly value?: unknown }
+            yield { type: 'baseline', value: { items: [] } }
+          },
+          dispose: () => {},
+        }),
+        generation: { getSnapshot: () => generation, subscribe: () => () => {} },
+        lifetime: new AbortController().signal,
+        isClosed: () => false,
+      }, unavailable)
+      assert.equal(result.kind, 'unavailable')
+      assert.equal(result.kind === 'unavailable' ? result.code : undefined, 'NATIVE_INVALID_RESPONSE')
+    }
+    const ended = await readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {},
+        dispose: () => {},
+      }),
+      generation: { getSnapshot: () => generation, subscribe: () => () => {} },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    assert.equal(ended.kind, 'unavailable')
+    assert.equal(ended.kind === 'unavailable' ? ended.code : undefined, 'NATIVE_WORKSPACES_UNAVAILABLE')
+  })
+
+  test('closed or disconnected admission dispatches no Workspace follow', async () => {
+    let follows = 0
+    let current: object | undefined
+    let closed = false
+    const source = {
+      follow: () => {
+        follows += 1
+        return {
+          [Symbol.asyncIterator]() {
+            return { next: async () => ({ done: true as const, value: undefined }) }
+          },
+          dispose: () => {},
+        }
+      },
+      generation: { getSnapshot: () => current, subscribe: () => () => {} },
+      lifetime: new AbortController().signal,
+      isClosed: () => closed,
+    }
+    const disconnected = await readNativeWorkspaceBaseline(source, unavailable)
+    assert.equal(disconnected.kind, 'unavailable')
+    assert.equal(disconnected.kind === 'unavailable' ? disconnected.code : undefined, 'NATIVE_DISCONNECTED')
+    current = { id: 1 }
+    closed = true
+    const closedResult = await readNativeWorkspaceBaseline(source, unavailable)
+    assert.equal(closedResult.kind, 'closed')
+    assert.equal(follows, 0)
+  })
+
+  test('a generation change aborts the pending iterator and settles stale only after teardown', async () => {
+    let current: object | undefined = { id: 1 }
+    const listeners = new Set<() => void>()
+    let entered!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    let finalized = false
+    let disposed = false
+    let readSignal: AbortSignal | undefined
+    const pending = readNativeWorkspaceBaseline({
+      follow: signal => {
+        readSignal = signal
+        return {
+          async *[Symbol.asyncIterator]() {
+            try {
+              entered()
+              await new Promise<void>((_resolve, reject) => {
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+              })
+              yield { type: 'baseline', value: { items: [] } }
+            } finally {
+              finalized = true
+            }
+          },
+          dispose: () => { disposed = true },
+        }
+      },
+      generation: {
+        getSnapshot: () => current,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    await started
+    current = { id: 2 }
+    for (const listener of [...listeners]) listener()
+    const result = await pending
+    assert.equal(result.kind, 'stale')
+    assert.equal(readSignal?.aborted, true)
+    assert.equal(finalized, true)
+    assert.equal(disposed, true)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('close during asynchronous iterator teardown overrides a selected baseline', async () => {
+    const generation = { id: 1 }
+    const listeners = new Set<() => void>()
+    let closed = false
+    let teardownStarted!: () => void
+    const started = new Promise<void>(resolve => { teardownStarted = resolve })
+    let releaseTeardown!: () => void
+    const teardown = new Promise<void>(resolve => { releaseTeardown = resolve })
+    let disposed = false
+    const pending = readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {
+          try {
+            yield { type: 'baseline', value: { items: [] } }
+          } finally {
+            teardownStarted()
+            await teardown
+          }
+        },
+        dispose: () => { disposed = true },
+      }),
+      generation: {
+        getSnapshot: () => generation,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => closed,
+    }, unavailable)
+    try {
+      await started
+      closed = true
+    } finally {
+      releaseTeardown()
+    }
+    const result = await pending
+    assert.equal(result.kind, 'closed')
+    assert.equal(disposed, true)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('generation replacement during asynchronous iterator teardown overrides a selected baseline', async () => {
+    let current: object | undefined = { id: 1 }
+    const listeners = new Set<() => void>()
+    let teardownStarted!: () => void
+    const started = new Promise<void>(resolve => { teardownStarted = resolve })
+    let releaseTeardown!: () => void
+    const teardown = new Promise<void>(resolve => { releaseTeardown = resolve })
+    let disposed = false
+    const pending = readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {
+          try {
+            yield { type: 'baseline', value: { items: [] } }
+          } finally {
+            teardownStarted()
+            await teardown
+          }
+        },
+        dispose: () => { disposed = true },
+      }),
+      generation: {
+        getSnapshot: () => current,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    try {
+      await started
+      current = { id: 2 }
+      for (const listener of [...listeners]) listener()
+    } finally {
+      releaseTeardown()
+    }
+    const result = await pending
+    assert.equal(result.kind, 'stale')
+    assert.equal(disposed, true)
+    assert.equal(listeners.size, 0)
+  })
 })
 
 test('one Node realm rejects a concurrent composition and releases only its own reservation', () => {
