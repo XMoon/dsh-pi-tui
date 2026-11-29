@@ -106,11 +106,8 @@ export interface NativeManagerInspection {
     inode: string
     owner: string
     scopeId: string
-    profileIdentity: string
-    installBuild: string
     execStart: string | null
     programArguments: string[] | null
-    nonGeneratedSha256: string | null
   }
   reason: string | null
 }

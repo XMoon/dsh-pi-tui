@@ -10,8 +10,8 @@
  *   `daemon install/start` on the real gui/<uid> LaunchAgent -> old Client
  *   readback -> official new Profile install while H0 keeps running -> new-build
  *   Client authenticates the SAME old Host -> fixed user plist customization ->
- *   explicit `daemon restart` adopts the new installed build (no generated
- *   rewrite for an already-stable entry) and preserves every user byte ->
+ *   explicit `daemon restart` adopts the new installed build while preserving
+ *   every user byte ->
  *   Session/credential readback -> official NEW uninstall, OLD build reinstall
  *   and its own service definition -> H2 readback -> official stop/uninstall.
  *
@@ -34,7 +34,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'vitest'
 
 import { readKernelProcess, sameKernelProcess, type KernelProcessIdentity } from '../../../src/runtime/native-process/identity.ts'
-import { profileIdentityDigest } from '../../../src/app/remote-process/local-host-manager.ts'
 import {
   createNativeUpgradeScene,
   type ManagedServiceObservation,
@@ -252,9 +251,6 @@ function assertPlistIdentity(
   assert.equal(decoded.Label, reservation.unitName, 'the managed plist Label is not the reserved label')
   assert.equal(decoded['X-DshPiTuiOwner'], OWNER_MARKER, 'the managed plist carries no product owner marker')
   assert.equal(decoded['X-DshPiTuiScopeId'], reservation.scopeId, 'the managed plist belongs to another scope')
-  assert.equal(decoded['X-DshPiTuiProfileIdentity'], profileIdentityDigest(realpathSync(scene.installation.profileDir)),
-    'the managed plist profile identity is not this profile')
-  assert.match(decoded['X-DshPiTuiInstallBuild'], /^[0-9a-f]{64}$/u, 'the managed plist has no install build identity')
   assert.equal(decoded.RunAtLoad, false, 'the generated LaunchAgent must not run at login')
   assert.equal(decoded.KeepAlive, false, 'the generated LaunchAgent must not auto-restart the Host')
   assert.equal(decoded.Umask, 0o077, 'the generated LaunchAgent umask changed')
@@ -372,7 +368,7 @@ function readReceipt(scene: UpgradeScene): Record<string, any> {
 
 function assertNativeObservation(
   observation: ManagedServiceObservation,
-  expected: { pid: number; scopeId: string; installBuild?: string },
+  expected: { pid: number; scopeId: string },
   label: string,
 ): void {
   assert.equal(observation.state, 'managed-active', `${label}: the managed service is ${observation.state}`)
@@ -383,9 +379,7 @@ function assertNativeObservation(
   assert.equal(observation.mainPid, expected.pid, `${label}: the managed job runs another PID`)
   assert.equal(observation.managerState, 'active', `${label}: the managed job state is ${String(observation.managerState)}`)
   assert.equal(observation.fileFacts?.scopeId, expected.scopeId, `${label}: the plist scope changed`)
-  if (expected.installBuild !== undefined) {
-    assert.equal(observation.fileFacts?.installBuild, expected.installBuild, `${label}: the plist install build changed`)
-  }
+  assert.equal(observation.fileFacts?.owner, OWNER_MARKER, `${label}: the plist owner changed`)
   assert.equal(observation.fileFacts?.mode, 0o600, `${label}: the managed plist is not 0600`)
   assert.equal(typeof observation.sourcePath, 'string', `${label}: launchctl printed no source path`)
 }
@@ -433,6 +427,10 @@ test('LaunchAgent restart adopts the installed build without losing user customi
 
     // ── A. Old Profile, non-managed seed Host, durable Turn and credentials ──
     const oldProfile = scene.initialOldProfile
+    if (scene.pair.old.version !== '0.5.8') {
+      throw Object.assign(new TypeError('INPUT_UNQUALIFIED: the managed launchd scene requires the stable v0.5.8 old artifact'),
+        { code: 'INPUT_UNQUALIFIED' })
+    }
 
     const seedHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
     assert.equal(seedHost.generation, 1, 'the seed Host is not generation 1')
@@ -489,12 +487,13 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assertNoHost(scene, 'after the official install (install must not start a Host)')
     const installedSnapshot = plistSnapshot(plistPath)
     assertPlistIdentity(scene, installedSnapshot, reservation)
-    assert.equal(installedSnapshot.decoded['X-DshPiTuiInstallBuild'], oldProfile.buildId,
-      'the installed plist does not record the old build')
     const installed = await scene.verifyManagedService()
     assert.equal(installed.observation.state, 'installed-inactive', `the installed plist is ${installed.observation.state}`)
     assert.equal(installed.observation.file, 'owned', 'the installed plist is not owned')
-    assert.equal(installed.observation.fileFacts?.installBuild, oldProfile.buildId, 'the installed plist records another build')
+    assert.equal(installed.observation.fileFacts?.owner, OWNER_MARKER, 'the installed plist owner is not this run owner')
+    assert.equal(installed.observation.fileFacts?.scopeId, reservation.scopeId, 'the installed plist scope is not this run scope')
+    assert.equal(installed.observation.fileFacts?.sha256, sha256(installedSnapshot.content),
+      'the native file SHA does not match the installed plist')
     assert.equal(installed.observation.fileFacts?.mode, 0o600, 'the installed plist is not 0600')
     await reportKillPoint(scene, 'managed-install-complete')
 
@@ -531,7 +530,7 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     await closeClient(oldClient, 'the old Client')
     const oldSurvived = await scene.verifyManagedService()
     assertNativeObservation(oldSurvived.observation,
-      { pid: h0Pid!, scopeId: reservation.scopeId, installBuild: oldProfile.buildId },
+      { pid: h0Pid!, scopeId: reservation.scopeId },
       'the managed Host after the old Client exit')
     assertOneHost(scene, 'after the old Client exit')
 
@@ -542,7 +541,7 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assert.notEqual(newProfile.buildId, oldProfile.buildId, 'the two packed builds produced the same build identity')
     const newProfileObserved = await scene.verifyManagedService()
     assertNativeObservation(newProfileObserved.observation,
-      { pid: h0Pid!, scopeId: reservation.scopeId, installBuild: oldProfile.buildId },
+      { pid: h0Pid!, scopeId: reservation.scopeId },
       'the running old Host after the new Profile install')
     assert.equal(plistSnapshot(plistPath).content, plistBeforeNew.content, 'the new Profile install rewrote the managed plist')
     const crossStatus = assertDaemon(await scene.runProfileDaemon('status'), {
@@ -564,9 +563,6 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     await closeClient(updatedClient, 'the new-build Client')
     assertOneHost(scene, 'after the new-build Client exit')
 
-    const beforeCustomization = await scene.verifyManagedService()
-    const nonGeneratedBeforeCustomization = beforeCustomization.observation.fileFacts?.nonGeneratedSha256
-    assert.equal(typeof nonGeneratedBeforeCustomization, 'string', 'the managed plist has no non-generated digest')
     const beforeCustomizationSnapshot = plistSnapshot(plistPath)
     assert.equal(beforeCustomizationSnapshot.content, plistBeforeNew.content,
       'the managed plist changed before the user customization')
@@ -594,12 +590,9 @@ test('LaunchAgent restart adopts the installed build without losing user customi
       'the fixed human launch-agent comment was not installed')
     assert.deepEqual(customizedSnapshot.decoded.ProgramArguments, beforeCustomizationSnapshot.decoded.ProgramArguments,
       'the user customization changed the generated ProgramArguments')
-    assert.equal(customizedSnapshot.decoded['X-DshPiTuiInstallBuild'],
-      beforeCustomizationSnapshot.decoded['X-DshPiTuiInstallBuild'], 'the user customization changed the generated install build')
-    const nonGeneratedAfterCustomization = customization.observation.fileFacts?.nonGeneratedSha256
-    assert.equal(typeof nonGeneratedAfterCustomization, 'string', 'the customized plist has no non-generated digest')
-    assert.notEqual(nonGeneratedAfterCustomization, nonGeneratedBeforeCustomization,
-      'the user customization did not change the non-generated bytes')
+    const customizedSha256 = sha256(customizedSnapshot.content)
+    assert.equal(customization.observation.fileFacts?.sha256, customizedSha256,
+      'the native file SHA does not match the customized plist')
     const customizedReceipt = readReceipt(scene)
     assert.equal(customizedReceipt.phase, 'NATIVE_SERVICE_CUSTOMIZED', 'the customization receipt phase is not durable')
     assert.equal(customizedReceipt.native?.fileIdentity?.sha256, customization.observation.fileFacts?.sha256,
@@ -607,12 +600,10 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     await reportKillPoint(scene, 'managed-customization-committed')
     const h0AfterCustomization = await scene.verifyManagedService()
     assertNativeObservation(h0AfterCustomization.observation,
-      { pid: h0Pid!, scopeId: reservation.scopeId, installBuild: oldProfile.buildId },
+      { pid: h0Pid!, scopeId: reservation.scopeId },
       'the running old Host after the user customization')
     assert.equal(h0AfterCustomization.observation.fileFacts?.sha256, customization.observation.fileFacts?.sha256,
       'the customization observation and the durable receipt disagree')
-    assert.equal(h0AfterCustomization.observation.fileFacts?.nonGeneratedSha256, nonGeneratedAfterCustomization,
-      'the customized non-generated bytes changed before the restart')
     const statusAfterCustomization = assertDaemon(await scene.runProfileDaemon('status'), {
       host: 'ready',
       manager: 'launchd',
@@ -627,13 +618,14 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assert.equal(Array.isArray(oldEntry) && oldEntry.length === 2, true, 'the generated plist argv is not the two-string block')
     const stableEntry = join(realpathSync(scene.installation.profileDir),
       'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
-    const wasStableEntry = (() => {
-      try {
-        return realpathSync(oldEntry[1] as string) === realpathSync(stableEntry)
-      } catch {
-        return false
-      }
-    })()
+    let oldEntryStable = false
+    try {
+      oldEntryStable = realpathSync(oldEntry[1] as string) === realpathSync(stableEntry)
+    } catch { /* the fixed v0.5.8 entry is unqualified below */ }
+    if (!oldEntryStable) {
+      throw Object.assign(new TypeError('INPUT_UNQUALIFIED: the old v0.5.8 plist does not name the stable Profile entry'),
+        { code: 'INPUT_UNQUALIFIED' })
+    }
     const restart = await scene.runProfileDaemon('restart')
     const restartedStatus = assertDaemon(restart, {
       host: 'ready',
@@ -662,13 +654,12 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assert.equal(restartedSnapshot.decoded.ProgramArguments.length, 2, 'the restart restructured the generated argv')
     assert.equal(realpathSync(restartedSnapshot.decoded.ProgramArguments[1] as string), realpathSync(stableEntry),
       'the restarted plist does not carry the stable lexical Host entry')
-    if (wasStableEntry) {
-      assert.equal(restartedSnapshot.decoded['X-DshPiTuiInstallBuild'], oldProfile.buildId,
-        'an already-stable generated entry was unnecessarily rewritten')
-    } else {
-      assert.equal(restartedSnapshot.decoded['X-DshPiTuiInstallBuild'], newProfile.buildId,
-        'a migrated generated entry did not record the new build')
-    }
+    assert.equal(restartedSnapshot.content, customizedSnapshot.content,
+      'the explicit restart changed any byte of the customized plist')
+    assert.equal(restartedSnapshot.mode, customizedSnapshot.mode,
+      'the explicit restart changed the customized plist mode')
+    assert.equal(sha256(restartedSnapshot.content), customizedSha256,
+      'the native file SHA after restart does not match the customized plist')
     assertOneHost(scene, 'after the explicit restart')
 
     const restartedClient = await scene.startClient({ source: 'profile', label: RESTARTED_CLIENT, sessionId })
@@ -685,11 +676,10 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     await waitForPaintedText(restartedClient, SESSION_PROMPT, 'the restarted Client painted the durable prompt')
     const h1Observed = await scene.verifyManagedService()
     assertNativeObservation(h1Observed.observation,
-      { pid: h1Pid!, scopeId: reservation.scopeId,
-        installBuild: wasStableEntry ? oldProfile.buildId : newProfile.buildId },
+      { pid: h1Pid!, scopeId: reservation.scopeId },
       'the restarted managed Host')
-    assert.equal(h1Observed.observation.fileFacts?.nonGeneratedSha256, nonGeneratedAfterCustomization,
-      'the restart changed bytes outside the generated entry')
+    assert.equal(h1Observed.observation.fileFacts?.sha256, customizedSha256,
+      'the restarted native file SHA does not match the customized plist')
     await assertCredentialReadback(restartedClient, store, 'the restarted Client')
     await closeClient(restartedClient, 'the restarted Client')
     const eventsAfterRestart = hostSessionEvents(scene, sessionId) ?? []
@@ -726,8 +716,12 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assertNoHost(scene, 'after the OLD build service install')
     const rollbackPlist = plistSnapshot(plistPath)
     assertPlistIdentity(scene, rollbackPlist, reservation)
-    assert.equal(rollbackPlist.decoded['X-DshPiTuiInstallBuild'], oldProfile.buildId,
-      'the OLD build service definition records another install build')
+    const rollbackInstalled = await scene.verifyManagedService()
+    assert.equal(rollbackInstalled.observation.state, 'installed-inactive', 'the OLD build install did not create an inactive service')
+    assert.equal(rollbackInstalled.observation.file, 'owned', 'the OLD build install did not create the owned plist')
+    assert.equal(rollbackInstalled.observation.ownerVerified, true, 'the OLD build plist ownership was not verified')
+    assert.equal(rollbackInstalled.observation.fileFacts?.sha256, sha256(rollbackPlist.content),
+      'the OLD build native file SHA does not match the installed plist')
     assert.equal(rollbackPlist.decoded.EnvironmentVariables[USER_FLAG_KEY], undefined,
       'the explicitly uninstalled NEW service customization was not removed with that definition')
     const rollbackStart = await scene.runProfileDaemon('start')
@@ -760,7 +754,7 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     await waitForPaintedText(rollbackClient, SESSION_PROMPT, 'the rollback Client painted the durable prompt')
     const rollbackObserved = await scene.verifyManagedService()
     assertNativeObservation(rollbackObserved.observation,
-      { pid: h2Pid!, scopeId: reservation.scopeId, installBuild: oldProfile.buildId },
+      { pid: h2Pid!, scopeId: reservation.scopeId },
       'the rollback managed Host')
     await assertCredentialReadback(rollbackClient, store, 'the rollback Client')
     await closeClient(rollbackClient, 'the rollback Client')

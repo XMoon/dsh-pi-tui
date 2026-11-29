@@ -368,8 +368,6 @@ function normalizeFileFacts(raw) {
     inode: requireNonEmptyString(source.inode, 'inspection.fileFacts.inode', 'NATIVE_INSPECTION_INVALID'),
     owner: requireNonEmptyString(source.owner, 'inspection.fileFacts.owner', 'NATIVE_INSPECTION_INVALID'),
     scopeId: requireNonEmptyString(source.scopeId, 'inspection.fileFacts.scopeId', 'NATIVE_INSPECTION_INVALID'),
-    profileIdentity: requireNonEmptyString(source.profileIdentity, 'inspection.fileFacts.profileIdentity', 'NATIVE_INSPECTION_INVALID'),
-    installBuild: requireNonEmptyString(source.installBuild, 'inspection.fileFacts.installBuild', 'NATIVE_INSPECTION_INVALID'),
     execStart: requireNullableString(source.execStart, 'inspection.fileFacts.execStart'),
     programArguments: (() => {
       if (source.programArguments === null) return null
@@ -377,10 +375,6 @@ function normalizeFileFacts(raw) {
         fail('NATIVE_INSPECTION_INVALID', 'inspection.fileFacts.programArguments must be a string array or null')
       }
       return Object.freeze([...source.programArguments])
-    })(),
-    nonGeneratedSha256: (() => {
-      if (source.nonGeneratedSha256 === null) return null
-      return requireSha256(source.nonGeneratedSha256, 'inspection.fileFacts.nonGeneratedSha256', 'NATIVE_INSPECTION_INVALID')
     })(),
   })
 }

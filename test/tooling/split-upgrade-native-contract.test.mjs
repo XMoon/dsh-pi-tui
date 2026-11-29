@@ -158,11 +158,8 @@ function ownedFileFacts(overrides = {}) {
     inode: '1234567',
     owner: 'local-host-manager-v1',
     scopeId: SCOPED,
-    profileIdentity: 'f'.repeat(64),
-    installBuild: BUILD_A,
     execStart: '"/usr/bin/node" "/tmp/dsh-home/profiles/pi-tui/node_modules/@xmoon76/dsh-pi-tui/dist/local-host.mjs"',
     programArguments: null,
-    nonGeneratedSha256: null,
     ...overrides,
   }
 }

@@ -17,7 +17,6 @@ import test, { type TestContext } from 'node:test'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   bindDarwinKernelSeat,
-  computeBuildId,
   darwinHostProfileSeatDir,
   inspectInstalledProfileScope,
   LOCAL_PROTOCOL,
@@ -30,7 +29,6 @@ import {
   buildUnitName,
   collectUnitFacts,
   encodeUnitValue,
-  profileIdentityDigest,
   renderUnitContent,
   type SystemctlResult,
 } from '../../src/app/remote-process/local-host-manager.ts'
@@ -187,7 +185,6 @@ function writeOwnedUnit(fx: Fixture): { readonly path: string; readonly content:
     profileRealpath: fx.scope.profileRealpath,
     profile: fx.profile.name,
     scopeId: fx.scope.scopeId,
-    buildId: fx.scope.buildId,
     nodePath: process.execPath,
     hostEntryPath: fx.stableEntry,
     dshAnchor: fx.profile.installAnchor,
@@ -204,6 +201,7 @@ interface UnitState {
   unitFileState?: string
   fragmentPath?: string
   stopResult?: SystemctlResult
+  startResult?: SystemctlResult
   reloadResult?: SystemctlResult
   unitPathResult?: SystemctlResult
   /** The MainPID the real manager would assign when `start` is accepted. */
@@ -223,7 +221,10 @@ function unitSystemctl(path: string, initial: UnitState = {}) {
     if (args.includes('UnitPath')) {
       return initial.unitPathResult ?? exited(0, join(path, '..'))
     }
-    if (args.includes('daemon-reload')) return initial.reloadResult ?? exited(0)
+    if (args.includes('daemon-reload')) {
+      state.loadState = 'loaded'
+      return initial.reloadResult ?? exited(0)
+    }
     if (args.includes('stop')) {
       if (initial.stopResult !== undefined) return initial.stopResult
       state.activeState = 'inactive'
@@ -231,6 +232,7 @@ function unitSystemctl(path: string, initial: UnitState = {}) {
       return exited(0)
     }
     if (args.includes('start')) {
+      if (initial.startResult !== undefined) return initial.startResult
       // The real manager runs the unit: `ActiveState=active` and its MainPID is
       // the process it started. A test models the started Host via `startPid`.
       state.loadState = 'loaded'
@@ -279,15 +281,6 @@ function darwinDepsOf(fx: Fixture, overrides: Partial<DaemonControlDeps> = {}): 
 
 const UID = process.getuid?.() ?? 1000
 
-/** A still-readable historical product package whose computed build identity proves provenance. */
-function writeOldDarwinPackage(fx: Fixture): { readonly root: string; readonly buildId: string } {
-  const root = join(fx.profile.dir, 'node_modules', '.pnpm', '@xmoon76+dsh-pi-tui@0.5.6_probe', 'node_modules', '@xmoon76', 'dsh-pi-tui')
-  mkdirSync(join(root, 'dist'), { recursive: true, mode: 0o700 })
-  writeFileSync(join(root, 'package.json'), `${JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.6' })}\n`)
-  writeFileSync(join(root, 'dist', 'local-host.mjs'), 'process.exit(1)\n')
-  return { root, buildId: computeBuildId(root, DSH_VERSION) }
-}
-
 /** The same validated launchd facts the Darwin management path derives. */
 function launchdFactsOf(fx: Fixture): LaunchdUnitFacts {
   const base = collectUnitFacts({
@@ -299,7 +292,6 @@ function launchdFactsOf(fx: Fixture): LaunchdUnitFacts {
   return {
     ...base,
     scopeDir: fx.scope.dir,
-    profileIdentity: profileIdentityDigest(fx.scope.profileRealpath),
   }
 }
 
@@ -314,6 +306,25 @@ function writeOwnedLaunchd(fx: Fixture): { readonly path: string; readonly conte
   const content = renderLaunchdPlist(facts)
   writeFileSync(path, content, { mode: 0o600 })
   return { path, content, facts }
+}
+
+/** Retired metadata values that earlier readers treated as ownership/build proof. */
+function withRetiredUnitMetadata(content: string): string {
+  return content.replace('StartLimitIntervalSec=60s', [
+    'X-DshPiTuiProfileIdentity=not-a-digest',
+    'X-DshPiTuiInstallBuild=retired-and-meaningless',
+    'StartLimitIntervalSec=60s',
+  ].join('\n'))
+}
+
+function withRetiredPlistMetadata(content: string): string {
+  return content.replace('  <key>StandardOutPath</key>', [
+    '  <key>X-DshPiTuiProfileIdentity</key>',
+    '  <string>not-a-digest</string>',
+    '  <key>X-DshPiTuiInstallBuild</key>',
+    '  <string>retired-and-meaningless</string>',
+    '  <key>StandardOutPath</key>',
+  ].join('\n'))
 }
 
 function exitedLaunchctl(code: number, stdout = '', stderr = ''): LaunchctlResult {
@@ -646,6 +657,14 @@ test('readAcpStdioTarget maps missing Host, disabled listener and unavailable li
     inspectProcess: () => 'dead',
   }))
   assert.deepEqual(missingHost, { kind: 'host-unavailable' })
+  let acpCalls = 0
+  const foreignIdentity = await readAcpStdioTarget(fx.profile, undefined, depsOf(fx, {
+    ...base,
+    authenticate: async () => { throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'a different Host answered') },
+    observeAcpStatus: async () => { acpCalls += 1; return { state: 'enabled' } },
+  }))
+  assert.deepEqual(foreignIdentity, { kind: 'host-unavailable' })
+  assert.equal(acpCalls, 0, 'a foreign Host identity is refused before any ACP observation')
   for (const [observation, expected] of [
     [{ state: 'disabled' as const }, { kind: 'acp-disabled' }],
     [{ state: 'changing' as const }, { kind: 'acp-unavailable' }],
@@ -659,24 +678,44 @@ test('readAcpStdioTarget maps missing Host, disabled listener and unavailable li
   }
 })
 
-test('readAcpStdioTarget keeps a proven ready Host when the unrelated manager query fails', async t => {
+test('readAcpStdioTarget observes a ready Host once without reading a foreign definition or invoking the manager', async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   const unit = writeOwnedUnit(fx)
+  writeFileSync(unit.path, unit.content.replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'), { mode: 0o600 })
+  const managerCalls: string[][] = []
+  let recordReads = 0
+  let processReads = 0
+  let authentications = 0
+  let acpObservations = 0
   const target = await readAcpStdioTarget(fx.profile, undefined, depsOf(fx, {
-    systemctl: async () => { throw new Error('user manager unavailable at /private/systemd') },
-    unitDir: fx.unitDir,
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    observeAcpStatus: async () => ({ state: 'enabled' }),
+    systemctl: async args => {
+      managerCalls.push([...args])
+      return exited(1, '', 'user manager unavailable')
+    },
+    readRecord: () => { recordReads += 1; return record },
+    inspectProcess: () => { processReads += 1; return 'alive' },
+    authenticate: async () => {
+      authentications += 1
+      return { record, cookie: 'c', identity: record }
+    },
+    observeAcpStatus: async verified => {
+      acpObservations += 1
+      assert.equal(verified.cookie, 'c')
+      assert.equal(verified.identity.instanceId, record.instanceId)
+      return { state: 'enabled' }
+    },
   }))
   assert.deepEqual(target, {
     kind: 'ready',
     socketPath: join(fx.scope.dir, 'acp.sock'),
     instanceId: record.instanceId,
-  }, 'a manager status failure must not mask an independently authenticated ready Host')
-  assert.ok(unit.path.endsWith(fx.unitName))
+  })
+  assert.deepEqual({ recordReads, processReads, authentications, acpObservations },
+    { recordReads: 1, processReads: 1, authentications: 1, acpObservations: 1 })
+  assert.deepEqual(managerCalls, [], 'ACP stdio never queries the manager')
+  assert.match(readFileSync(unit.path, 'utf8'), /X-DshPiTuiOwner=someone-else/u,
+    'the foreign definition stays untouched and cannot block an authenticated Host')
 })
 
 test('readAcpStdioTarget rejects an already-aborted signal before any Host read', async t => {
@@ -991,7 +1030,7 @@ test('completed start and restart requests report an unconfirmed expected result
 test('an inactive owned unit with no Host is stopped without scanning a damaged install', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
-  writeFileSync(unit.path, unit.content.replace(`X-DshPiTuiInstallBuild=${fx.scope.buildId}`, `X-DshPiTuiInstallBuild=${'f'.repeat(64)}`), { mode: 0o600 })
+  writeFileSync(unit.path, withRetiredUnitMetadata(unit.content), { mode: 0o600 })
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
   const status = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
@@ -1409,22 +1448,19 @@ test('darwin logs reads actual fixed files and keeps content when another fixed 
   assert.match(result.stderr, /launchd stderr unavailable/u)
 })
 
-test('darwin install writes one owned LaunchAgent without starting, stopping or migrating an independent Host', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install writes one owned LaunchAgent without observing or controlling a Host', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
-  const record = darwinRecordOf(fx.scope)
   const launchctl = fakeLaunchd(fx, { loaded: false })
   const result = await runDaemonControl({ verb: 'install' }, fx.profile, darwinDepsOf(fx, {
     launchctl: launchctl.run,
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    readRecord: () => { throw new Error('install must never read a Host record') },
+    inspectProcess: () => { throw new Error('install must never inspect a Host process') },
+    authenticate: async () => { throw new Error('install must never authenticate a Host') },
+    ensureHost: async () => { throw new Error('install must never start a Host') },
   }))
   assertCode(result, 0)
-  assert.match(result.stdout, new RegExp(`^unit=${buildLaunchdLabel(fx.scope.scopeId)}$`, 'mu'))
-  assert.match(result.stdout, /^unit-state=not-found$/mu)
-  assert.match(result.stdout, /^manager=process$/mu)
-  assert.match(result.stdout, /^host=ready$/mu)
-  assert.match(result.stdout, /^pid=4242$/mu)
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${buildLaunchdLabel(fx.scope.scopeId)}\n`)
+  assert.equal(result.stderr, '')
   assert.equal(existsSync(launchdPlistPathOf(fx)), true, 'install must write the owned plist')
   assert.equal(statSync(launchdPlistPathOf(fx)).mode & 0o777, 0o600)
   assert.equal(existsSync(fx.scope.dir), false, 'install must not create the profile runtime scope')
@@ -1436,12 +1472,19 @@ test('darwin install writes one owned LaunchAgent without starting, stopping or 
 test('darwin install is idempotent and refuses a same-label job from another source', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
   const launchctl = fakeLaunchd(fx, { loaded: false })
-  const deps = darwinDepsOf(fx, { launchctl: launchctl.run })
+  const deps = darwinDepsOf(fx, {
+    launchctl: launchctl.run,
+    readRecord: () => { throw new Error('install must never read a Host record') },
+    inspectProcess: () => { throw new Error('install must never inspect a Host process') },
+    authenticate: async () => { throw new Error('install must never authenticate a Host') },
+  })
   const first = await runDaemonControl({ verb: 'install' }, fx.profile, deps)
   assertCode(first, 0)
+  assert.equal(first.stdout, `profile=pi-tui\nunit=${buildLaunchdLabel(fx.scope.scopeId)}\n`)
   const content = readFileSync(launchdPlistPathOf(fx), 'utf8')
   const second = await runDaemonControl({ verb: 'install' }, fx.profile, deps)
   assertCode(second, 0)
+  assert.equal(second.stdout, first.stdout)
   assert.equal(readFileSync(launchdPlistPathOf(fx), 'utf8'), content, 'a repeat install never rewrites the owned plist')
 
   const foreignFx = fixture(t)
@@ -1524,23 +1567,26 @@ test('darwin status fails closed when the loaded job does not match the installe
   assert.match(result.stdout, /^host=ready$/mu)
 })
 
-test('darwin start reuses an authenticated Host before any launchctl call', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin warm start reuses an authenticated Host beside a foreign definition with zero manager calls', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
-  writeOwnedLaunchd(fx)
+  const owned = writeOwnedLaunchd(fx)
+  writeFileSync(owned.path, owned.content.replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>'), { mode: 0o600 })
   const record = darwinRecordOf(fx.scope)
   const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: record.hostPid })
+  let hostReads = 0
   const result = await runDaemonControl({ verb: 'start' }, fx.profile, darwinDepsOf(fx, {
     launchctl: launchctl.run,
-    readRecord: () => record,
+    readRecord: () => { hostReads += 1; return record },
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
     ensureHost: async () => { throw new Error('a warm start must never create a Host') },
   }))
   assertCode(result, 0)
-  assert.match(result.stdout, /^host=ready$/mu)
-  assert.match(result.stdout, /^instance=11111111$/mu)
-  assert.equal(launchctl.calls.some(args => args[0] !== 'print'), false, 'a reused Host needs no launchctl mutation')
-  assert.equal(launchctl.calls.filter(args => args[0] === 'print').length, 1, 'the snapshot reads the current service once')
+  assert.equal(result.stdout, `profile=pi-tui\nhost=ready\ncompatibility=compatible\npid=${String(record.hostPid)}\ninstance=${record.instanceId.slice(0, 8)}\n`)
+  assert.equal(result.stderr, '')
+  assert.equal(hostReads, 1, 'the host-only observation runs once')
+  assert.deepEqual(launchctl.calls, [], 'a warm start never reads or mutates the manager')
+  assert.match(readFileSync(owned.path, 'utf8'), /<string>someone-else<\/string>/u, 'the foreign definition is untouched')
 })
 
 test('darwin stop boots out only the verified job and proves the old kernel identity gone', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
@@ -1818,9 +1864,11 @@ test('darwin uninstall removes a loaded not-running job with no authenticated Ho
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), true)
 })
 
-test('darwin restart stops the launchd job and starts a new instance through the public ensure', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin restart replaces an old-format owned job without rewriting its plist', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
-  writeOwnedLaunchd(fx)
+  const owned = writeOwnedLaunchd(fx)
+  const oldContent = withRetiredPlistMetadata(owned.content)
+  writeFileSync(owned.path, oldContent, { mode: 0o600 })
   const oldRecord = darwinRecordOf(fx.scope)
   const newRecord = darwinRecordOf(fx.scope, {
     instanceId: '44444444-4444-4444-8444-444444444444',
@@ -1842,6 +1890,9 @@ test('darwin restart stops the launchd job and starts a new instance through the
     ensureHost: async options => {
       ensured += 1
       assert.equal(options.hostStartPolicy, 'public')
+      await launchctl.run(['bootstrap', `gui/${String(UID)}`, owned.path])
+      await launchctl.run(['kickstart', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`])
+      launchctl.job.pid = newRecord.hostPid
       current = newRecord
       return { record: newRecord, cookie: 'c', identity: newRecord }
     },
@@ -1851,62 +1902,71 @@ test('darwin restart stops the launchd job and starts a new instance through the
   assertCode(result, 0)
   assert.equal(ensured, 1)
   assert.match(result.stdout, /^previous=11111111$/mu)
+  assert.match(result.stdout, /^manager=launchd$/mu)
+  assert.match(result.stdout, /^unit-state=running$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
   assert.match(result.stdout, /^instance=44444444$/mu)
-  assert.match(result.stdout, /^host=ready$/mu)
+  assert.match(result.stderr, /may interrupt a running Session/u)
+  assert.equal(readFileSync(owned.path, 'utf8'), oldContent, 'restart never rewrites retired metadata or user configuration')
   assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
+  assert.equal(launchctl.calls.filter(args => args[0] === 'bootstrap').length, 1)
 })
 
-test('darwin install reuses an old-build owned plist byte-for-byte and never stops a Host', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install reuses an old-format owned plist byte-for-byte without observing an unauthenticable Host', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const oldBuild = 'e'.repeat(64)
-  writeFileSync(launchdPlistPathOf(fx), renderLaunchdPlist({ ...facts, buildId: oldBuild }), { mode: 0o600 })
-  const before = readFileSync(launchdPlistPathOf(fx), 'utf8')
-  const record = darwinRecordOf(fx.scope)
+  const before = withRetiredPlistMetadata(renderLaunchdPlist(facts))
+  writeFileSync(launchdPlistPathOf(fx), before, { mode: 0o600 })
   const launchctl = fakeLaunchd(fx, { loaded: false })
+  let hostReads = 0
   const result = await runDaemonControl({ verb: 'install' }, fx.profile, darwinDepsOf(fx, {
     launchctl: launchctl.run,
-    readRecord: () => record,
+    readRecord: () => { hostReads += 1; return darwinRecordOf(fx.scope) },
     inspectProcess: () => 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    authenticate: async () => { throw new Error('Host authentication is irrelevant to install') },
   }))
   assertCode(result, 0)
-  assert.equal(readFileSync(launchdPlistPathOf(fx), 'utf8'), before, 'an existing old-build owned plist is never rewritten')
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${buildLaunchdLabel(fx.scope.scopeId)}\n`)
+  assert.equal(hostReads, 0, 'install never reads or authenticates a live Host')
+  assert.equal(readFileSync(launchdPlistPathOf(fx), 'utf8'), before, 'an existing old-format owned plist is never rewritten')
   assert.equal(launchctl.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart' || args[0] === 'bootout'), false,
     'install never starts or stops the job')
 })
 
-test('darwin install succeeds for the owned plist without inheriting an unrelated Host authentication failure', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install succeeds when an unrelated Host exits during native adapter work', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
   writeFileSync(launchdPlistPathOf(fx), renderLaunchdPlist(facts), { mode: 0o600 })
   const record = darwinRecordOf(fx.scope)
   const launchctl = fakeLaunchd(fx, { loaded: false })
+  let hostAlive = true
+  let hostReads = 0
+  const launchctlWithHostExit: LaunchctlRunner = async args => {
+    if (args[0] === 'print' && args[1] === `gui/${String(UID)}`) hostAlive = false
+    return await launchctl.run(args)
+  }
   const result = await runDaemonControl({ verb: 'install' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
-    authenticate: async () => { throw new Error('Host authentication failed') },
+    launchctl: launchctlWithHostExit,
+    readRecord: () => { hostReads += 1; return hostAlive ? record : undefined },
+    inspectProcess: () => (hostAlive ? 'alive' : 'dead'),
+    authenticate: async () => { throw new Error('install must never authenticate a Host') },
   }))
   assertCode(result, 0)
-  assert.equal(result.stderr, '', 'the successful plist command must not print the tolerated Host failure')
-  assert.match(result.stdout, /^host=unresponsive$/mu)
-  assert.match(result.stdout, /^compatibility=unknown$/mu)
-  assert.match(result.stdout, /^instance=11111111$/mu)
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${buildLaunchdLabel(fx.scope.scopeId)}\n`)
+  assert.equal(result.stderr, '')
+  assert.equal(hostAlive, false, 'the unrelated Host exited while the native adapter was working')
+  assert.equal(hostReads, 0, 'that exit is never observed and cannot fail the install')
 })
 
-test('darwin cold start migrates a loaded-but-idle old generated plist, then starts through launchd', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin cold start reloads a loaded-but-idle old-format plist without rewriting it', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
-  const facts = launchdFactsOf(fx)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const old = writeOldDarwinPackage(fx)
-  const oldBuild = old.buildId
-  const oldEntry = join(old.root, 'dist', 'local-host.mjs')
-  const oldPlist = renderLaunchdPlist({ ...facts, hostEntryPath: oldEntry, buildId: oldBuild })
-  writeFileSync(launchdPlistPathOf(fx), oldPlist, { mode: 0o600 })
+  const owned = writeOwnedLaunchd(fx)
+  const oldContent = withRetiredPlistMetadata(owned.content)
+  writeFileSync(owned.path, oldContent, { mode: 0o600 })
   const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running', pid: undefined })
+  const newRecord = darwinRecordOf(fx.scope)
   let current: LocalInstanceRecord | undefined
   let ensured = 0
   const result = await runDaemonControl({ verb: 'start' }, fx.profile, darwinDepsOf(fx, {
@@ -1914,46 +1974,13 @@ test('darwin cold start migrates a loaded-but-idle old generated plist, then sta
     readRecord: () => current,
     inspectProcess: () => (current === undefined ? 'dead' : 'alive'),
     authenticate: async record => ({ record, cookie: 'c', identity: record }),
-    ensureHost: async () => {
+    ensureHost: async options => {
       ensured += 1
-      current = darwinRecordOf(fx.scope)
-      return { record: current, cookie: 'c', identity: current }
-    },
-    sleep: async () => {},
-    now: () => 0,
-  }))
-  assertCode(result, 0)
-  assert.equal(ensured, 1, 'the cold start proceeds to the normal managed start after the migration')
-  const migrated = readFileSync(launchdPlistPathOf(fx), 'utf8')
-  assert.ok(migrated.includes(join(fx.profile.dir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')),
-    'the migrated plist must carry the stable named entry')
-  assert.match(migrated, new RegExp(`<string>${fx.scope.buildId}</string>`, 'u'))
-  assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1, 'the cached idle job is booted out before the patch')
-  assert.match(result.stdout, /^host=ready$/mu)
-})
-
-test('darwin restart applies the bounded migration only after the old kernel identity is proven gone', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  const fx = fixture(t)
-  const facts = launchdFactsOf(fx)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const old = writeOldDarwinPackage(fx)
-  const oldEntry = join(old.root, 'dist', 'local-host.mjs')
-  writeFileSync(launchdPlistPathOf(fx), renderLaunchdPlist({ ...facts, hostEntryPath: oldEntry, buildId: old.buildId }), { mode: 0o600 })
-  const oldRecord = darwinRecordOf(fx.scope)
-  const newRecord = darwinRecordOf(fx.scope, { instanceId: '44444444-4444-4444-8444-444444444444', hostPid: 6464 })
-  let alive = true
-  let current: LocalInstanceRecord | undefined = oldRecord
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: oldRecord.hostPid, onBootout: () => { alive = false } })
-  const result = await runDaemonControl({ verb: 'restart' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => current,
-    inspectProcess: record => (record.instanceId === oldRecord.instanceId ? (alive ? 'alive' : 'dead') : 'alive'),
-    authenticate: async record => ({ record, cookie: 'c', identity: record }),
-    readKernel: pid => {
-      if (pid === oldRecord.hostPid) return alive ? { kind: 'alive', identity: oldRecord.hostKernelIdentity } : { kind: 'gone' }
-      return { kind: 'alive', identity: newRecord.hostKernelIdentity }
-    },
-    ensureHost: async () => {
+      assert.equal(options.hostStartPolicy, 'public')
+      await launchctl.run(['bootout', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`])
+      await launchctl.run(['bootstrap', `gui/${String(UID)}`, owned.path])
+      await launchctl.run(['kickstart', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`])
+      launchctl.job.pid = newRecord.hostPid
       current = newRecord
       return { record: newRecord, cookie: 'c', identity: newRecord }
     },
@@ -1961,10 +1988,14 @@ test('darwin restart applies the bounded migration only after the old kernel ide
     now: () => 0,
   }))
   assertCode(result, 0)
-  assert.match(result.stdout, /^instance=44444444$/mu)
-  const migrated = readFileSync(launchdPlistPathOf(fx), 'utf8')
-  assert.match(migrated, /node_modules\/@xmoon76\/dsh-pi-tui\/dist\/local-host\.mjs/u)
-  assert.match(migrated, new RegExp(`<string>${fx.scope.buildId}</string>`, 'u'))
+  assert.equal(ensured, 1, 'the cold start executes the user-owned definition')
+  assert.equal(readFileSync(owned.path, 'utf8'), oldContent, 'a cold start never rewrites the plist')
+  assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1, 'the cached idle job is reloaded from current bytes')
+  assert.equal(launchctl.calls.filter(args => args[0] === 'bootstrap').length, 1)
+  assert.match(result.stdout, /^manager=launchd$/mu)
+  assert.match(result.stdout, /^unit-state=running$/mu)
+  assert.match(result.stdout, /^host=ready$/mu)
+  assert.match(result.stdout, /^instance=11111111$/mu)
 })
 
 test('darwin restart accepts a new authenticated compatible Host from a custom LaunchAgent', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
@@ -2008,7 +2039,7 @@ test('darwin restart refuses before stop when the old job identity is unmatched,
   const facts = launchdFactsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
   const oldEntry = join(fx.profile.dir, 'node_modules', '.pnpm', '@xmoon76+dsh-pi-tui@0.5.7_oldbuild', 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
-  writeFileSync(launchdPlistPathOf(fx), renderLaunchdPlist({ ...facts, hostEntryPath: oldEntry, buildId: 'e'.repeat(64) }), { mode: 0o600 })
+  writeFileSync(launchdPlistPathOf(fx), withRetiredPlistMetadata(renderLaunchdPlist({ ...facts, hostEntryPath: oldEntry })), { mode: 0o600 })
   const before = readFileSync(launchdPlistPathOf(fx), 'utf8')
   const record = darwinRecordOf(fx.scope)
   const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 5151 })
@@ -2023,11 +2054,11 @@ test('darwin restart refuses before stop when the old job identity is unmatched,
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout' || args[0] === 'bootstrap' || args[0] === 'kickstart'), false)
 })
 
-test('darwin uninstall removes an old-build owned plist and keeps logs, sessions and credentials', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin uninstall removes an old-format owned plist and keeps logs, sessions and credentials', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  writeFileSync(launchdPlistPathOf(fx), renderLaunchdPlist({ ...facts, buildId: 'e'.repeat(64) }), { mode: 0o600 })
+  writeFileSync(launchdPlistPathOf(fx), withRetiredPlistMetadata(renderLaunchdPlist(facts)), { mode: 0o600 })
   mkdirSync(facts.scopeDir, { recursive: true, mode: 0o700 })
   const logs = launchdLogPaths(facts.scopeDir)
   writeFileSync(logs.stdout, 'retained\n', { mode: 0o600 })
@@ -2035,7 +2066,7 @@ test('darwin uninstall removes an old-build owned plist and keeps logs, sessions
   const launchctl = fakeLaunchd(fx, { loaded: false })
   const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, darwinDepsOf(fx, { launchctl: launchctl.run }))
   assertCode(result, 0)
-  assert.equal(existsSync(launchdPlistPathOf(fx)), false, 'an old-build owned plist is explicitly uninstallable')
+  assert.equal(existsSync(launchdPlistPathOf(fx)), false, 'an old-format owned plist is explicitly uninstallable')
   assert.equal(readFileSync(logs.stdout, 'utf8'), 'retained\n')
   assert.equal(readFileSync(logs.stderr, 'utf8'), 'retained err\n')
 })
@@ -2192,16 +2223,23 @@ test('darwin start cold-starts through the shared public ensure and a warm start
   assert.match(result.stdout, /^host=ready$/mu)
   assert.match(result.stdout, /^manager=process$/mu)
   assert.match(result.stdout, /^unit=none$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
   assert.match(result.stdout, /^instance=11111111$/mu)
+  const record = darwinRecordOf(fx.scope)
+  const owned = writeOwnedLaunchd(fx)
+  writeFileSync(owned.path, owned.content.replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>'), { mode: 0o600 })
+  const managerCalls: string[][] = []
   const warm = await runDaemonControl({ verb: 'start' }, fx.profile, darwinDepsOf(fx, {
+    launchctl: async args => { managerCalls.push([...args]); return exitedLaunchctl(1, '', 'manager unavailable') },
     readRecord: () => current,
     inspectProcess: () => 'alive',
-    authenticate: async record => ({ record, cookie: 'c', identity: record }),
+    authenticate: async authRecord => ({ record: authRecord, cookie: 'c', identity: authRecord }),
     ensureHost: async () => { ensured += 1; throw new Error('a warm start must reuse the authenticated Host') },
   }))
   assertCode(warm, 0)
   assert.equal(ensured, 1, 'a warm start must not spawn a second Host')
-  assert.match(warm.stdout, /^instance=11111111$/mu)
+  assert.equal(warm.stdout, `profile=pi-tui\nhost=ready\ncompatibility=compatible\npid=${String(record.hostPid)}\ninstance=${record.instanceId.slice(0, 8)}\n`)
+  assert.deepEqual(managerCalls, [], 'a warm start never reads a foreign definition or queries launchd')
 })
 
 test('darwin restart proves the old kernel identity gone and returns a new instance', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
@@ -2557,19 +2595,29 @@ test('a second concurrent management operation is DAEMON_CONTROL_BUSY', { skip: 
 
 // ── start / restart ─────────────────────────────────────────────────────────
 
-test('start reuses an already authenticated Host without calling ensure', { skip: process.platform !== 'linux' }, async t => {
+test('warm start prints only the five Host facts despite a foreign unit, broken unrelated payload and manager error', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope)
+  const unit = writeOwnedUnit(fx)
+  writeFileSync(unit.path, unit.content.replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'), { mode: 0o600 })
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
+  const managerCalls: string[][] = []
+  let recordReads = 0
   let ensured = 0
-  const result = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
-    readRecord: () => record,
+  const profile = { ...fx.profile, name: 'pi-tui\nignored' }
+  const result = await runDaemonControl({ verb: 'start' }, profile, depsOf(fx, {
+    systemctl: async args => { managerCalls.push([...args]); return exited(1, '', 'manager unavailable') },
+    readRecord: () => { recordReads += 1; return record },
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
     ensureHost: async () => { ensured += 1; throw new Error('must not ensure') },
   }))
   assertCode(result, 0)
+  assert.equal(result.stdout, `profile=pi-tui\nhost=ready\ncompatibility=compatible\npid=${String(record.hostPid)}\ninstance=${record.instanceId.slice(0, 8)}\n`)
+  assert.equal(result.stderr, '')
+  assert.equal(recordReads, 1, 'the host-only observation runs exactly once')
   assert.equal(ensured, 0)
-  assert.match(result.stdout, /^instance=11111111$/mu)
+  assert.deepEqual(managerCalls, [], 'a warm start never reads the foreign definition or queries the manager')
 })
 
 test('start refuses an incompatible live Host without starting another one', { skip: process.platform !== 'linux' }, async t => {
@@ -2585,7 +2633,33 @@ test('start refuses an incompatible live Host without starting another one', { s
   assert.equal(ensured, 0)
 })
 
-test('start reuses an authenticated Host even when the user manager is erroring', { skip: process.platform !== 'linux' }, async t => {
+test('start refuses a live Host that fails authentication and never starts a replacement', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const record = recordOf(fx.scope)
+  let ensured = 0
+  const result = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => { throw new LocalScopeError('HOST_AUTH_FAILED', 'no cookie') },
+    ensureHost: async () => { ensured += 1; throw new Error('a live Host must never be replaced') },
+  }))
+  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assert.equal(ensured, 0)
+})
+
+test('start refuses an unreadable Host registry and never starts a replacement', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  let ensured = 0
+  const result = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
+    readRecord: () => { throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'registry is unsafe') },
+    inspectProcess: () => 'dead',
+    ensureHost: async () => { ensured += 1; throw new Error('an unreadable Host must never be replaced') },
+  }))
+  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assert.equal(ensured, 0)
+})
+
+test('warm start with an installed definition never invokes an erroring manager', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -2594,7 +2668,7 @@ test('start reuses an authenticated Host even when the user manager is erroring'
   const result = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
     systemctl: async args => {
       systemctlCalls.push([...args])
-      return args.includes('show') ? exited(1, '', 'bus broke') : exited(0)
+      return exited(1, '', 'bus broke')
     },
     readRecord: () => record,
     inspectProcess: () => 'alive',
@@ -2602,40 +2676,35 @@ test('start reuses an authenticated Host even when the user manager is erroring'
     ensureHost: async () => { ensured += 1; throw new Error('a live Host must be reused, not re-ensured') },
   }))
   assertCode(result, 0)
+  assert.equal(result.stdout, `profile=pi-tui\nhost=ready\ncompatibility=compatible\npid=${String(record.hostPid)}\ninstance=${record.instanceId.slice(0, 8)}\n`)
   assert.equal(ensured, 0, 'a live authenticated Host must be reused without any ensure call')
-  assert.equal(systemctlCalls.some(args => args.includes('start')), false, 'no systemctl start may be issued for a reused Host')
-  assert.match(result.stdout, /^host=ready$/mu)
-  assert.match(result.stdout, /^instance=11111111$/mu)
+  assert.deepEqual(systemctlCalls, [], 'the installed definition is neither read nor queried on a warm start')
 })
 
-test('status keeps host=ready under a unit query failure but never claims process supervision', { skip: process.platform !== 'linux' }, async t => {
+test('status combines manager failure with one authenticated ACP observation', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
-  const deps = {
+  let acpObservations = 0
+  const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
     systemctl: async (args: readonly string[]): Promise<SystemctlResult> => args.includes('show') ? exited(1, '', 'bus is broken') : exited(0),
     readRecord: () => record,
-    inspectProcess: () => 'alive' as const,
+    inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-  }
-  const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, deps))
+    observeAcpStatus: async verified => {
+      acpObservations += 1
+      assert.equal(verified.identity.instanceId, record.instanceId)
+      return { state: 'enabled' }
+    },
+  }))
   assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
   assert.match(result.stdout, /^host=ready$/mu, 'the authenticated readiness stays truthful')
   assert.match(result.stdout, /^user-manager=error$/mu)
   assert.match(result.stdout, /^manager=unmanaged$/mu, 'without the authoritative unit state, process supervision is unproven')
   assert.match(result.stdout, /^compatibility=compatible$/mu)
-  // A warm start may reuse the authenticated Host, but it must print the SAME
-  // unverified attribution instead of asserting an independent process.
-  let ensured = 0
-  const start = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
-    ...deps,
-    ensureHost: async () => { ensured += 1; throw new Error('a ready Host must be reused') },
-  }))
-  assertCode(start, 0)
-  assert.equal(ensured, 0)
-  assert.match(start.stdout, /^host=ready$/mu)
-  assert.match(start.stdout, /^manager=unmanaged$/mu)
-  assert.match(start.stdout, /^compatibility=compatible$/mu)
+  assert.match(result.stdout, /^acp=enabled$/mu)
+  assert.ok(result.stdout.split('\n').includes(`acp-socket=${join(fx.scope.dir, 'acp.sock')}`))
+  assert.equal(acpObservations, 1)
 })
 
 test('start reports a manager error for an installed unit without falling back to a process Host', { skip: process.platform !== 'linux' }, async t => {
@@ -2693,62 +2762,49 @@ test('restart refuses to start when the old Host exit is unconfirmed', { skip: p
   assert.equal(ensured, 0, 'a stop that did not settle must never be followed by a start')
 })
 
-test('restart migrates an inactive other-build unit and starts a new manager-supervised instance', { skip: process.platform !== 'linux' }, async t => {
+test('a failed native unit start has no detached restart fallback', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
-  const legacy = renderUnitContent({
-    dshHome: fx.scope.dshHome,
-    profileRealpath: fx.scope.profileRealpath,
-    profile: 'pi-tui',
-    scopeId: fx.scope.scopeId,
-    buildId: 'a'.repeat(64),
-    nodePath: process.execPath,
-    hostEntryPath: join(fx.unitDir, 'store', 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs'),
-    dshAnchor: fx.profile.installAnchor,
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, {
+    activeState: 'inactive',
+    mainPid: 0,
+    startResult: exited(1, '', 'unit start rejected'),
   })
-  const path = join(fx.unitDir, fx.unitName)
-  writeFileSync(path, legacy, { mode: 0o600 })
-  const newRecord = recordOf(fx.scope, { instanceId: '66666666-6666-4666-8666-666666666666', hostPid: 8686 })
-  const systemctl = unitSystemctl(path, { activeState: 'inactive', mainPid: 0, startPid: newRecord.hostPid })
-  let ensured = 0
+  let startAttempts = 0
   const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
     systemctl: systemctl.run,
-    readRecord: () => (ensured > 0 ? newRecord : undefined),
-    inspectProcess: recordValue => (recordValue?.instanceId === newRecord.instanceId ? 'alive' : 'dead'),
-    authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
     ensureHost: async () => {
-      ensured += 1
-      await systemctl.run(['--user', '--no-pager', 'start', fx.unitName])
-      return { record: newRecord, cookie: 'c', identity: newRecord }
+      startAttempts += 1
+      const started = await systemctl.run(['--user', '--no-pager', '--no-ask-password', 'start', fx.unitName])
+      if (started.kind === 'exited' && started.code !== 0) throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'native unit start failed')
+      throw new Error('the rejected manager start must decide the result')
     },
     sleep: async () => {},
     now: () => 0,
   }))
-  assertCode(result, 0)
-  assert.equal(ensured, 1)
-  assert.match(result.stdout, /^manager=systemd$/mu, 'the started Host must be supervised by the verified unit')
-  assert.match(result.stdout, /^instance=66666666$/mu)
-  const migrated = readFileSync(path, 'utf8')
-  assert.equal(migrated.includes(encodeUnitValue(fx.stableEntry, 'Host entry path', true)), true,
-    'the generated ExecStart adopts the stable Profile entry')
-  assert.equal(migrated.includes(`X-DshPiTuiInstallBuild=${fx.scope.buildId}`), true,
-    'the generated build metadata adopts the current build')
-  assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), true, 'the unit migration reloads the manager')
+  assert.notEqual(result.code, 0)
+  assert.equal(startAttempts, 1, 'only the verified native definition was attempted')
+  assert.equal(systemctl.calls.filter(args => args.includes('start')).length, 1)
+  assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false, 'a failed start rewrites nothing')
+  assert.equal(readFileSync(unit.path, 'utf8'), unit.content)
 })
 
-test('restart replaces an ACTIVE other-build Host without rewriting an already stable unit', { skip: process.platform !== 'linux' }, async t => {
+test('managed restart executes an old-format owned unit byte-for-byte without preflighting the current package', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
-  const content = renderUnitContent({
+  const content = withRetiredUnitMetadata(renderUnitContent({
     dshHome: fx.scope.dshHome,
     profileRealpath: fx.scope.profileRealpath,
     profile: 'pi-tui',
     scopeId: fx.scope.scopeId,
-    buildId: 'a'.repeat(64),
     nodePath: process.execPath,
     hostEntryPath: fx.stableEntry,
     dshAnchor: fx.profile.installAnchor,
-  })
+  }))
   const path = join(fx.unitDir, fx.unitName)
   writeFileSync(path, content, { mode: 0o600 })
+  // A detached restart would materialize this build and refuse before any
+  // signal; a managed restart must execute the user's native definition.
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const oldRecord = recordOf(fx.scope)
   const newRecord = recordOf(fx.scope, { instanceId: '77777777-7777-4777-8777-777777777777', hostPid: 9797 })
   const systemctl = unitSystemctl(path, { activeState: 'active', mainPid: oldRecord.hostPid, startPid: newRecord.hostPid })
@@ -2756,6 +2812,11 @@ test('restart replaces an ACTIVE other-build Host without rewriting an already s
   let ensured = 0
   const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
     systemctl: async args => {
+      if (args.includes('start')) {
+        assert.equal(existsSync(path), true, 'the native manager must select the owned definition')
+        assert.equal(readFileSync(path, 'utf8'), content, 'the native definition is never rewritten before execution')
+        assert.ok(args.includes(fx.unitName), 'the exact Profile unit is dispatched')
+      }
       const outcome = await systemctl.run(args)
       if (args.includes('stop')) stopped = true
       return outcome
@@ -2765,7 +2826,7 @@ test('restart replaces an ACTIVE other-build Host without rewriting an already s
     authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
     ensureHost: async () => {
       ensured += 1
-      await systemctl.run(['--user', '--no-pager', 'start', fx.unitName])
+      await systemctl.run(['--user', '--no-pager', '--no-ask-password', 'start', fx.unitName])
       return { record: newRecord, cookie: 'c', identity: newRecord }
     },
     sleep: async () => {},
@@ -2773,11 +2834,16 @@ test('restart replaces an ACTIVE other-build Host without rewriting an already s
   }))
   assertCode(result, 0)
   assert.equal(ensured, 1)
-  assert.equal(stopped, true, 'the live other-build Host is stopped as the verified unit process')
-  assert.equal(readFileSync(path, 'utf8'), content, 'an already stable entry is not rewritten merely for its install build')
-  assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false, 'no generated field needs migration')
+  assert.equal(stopped, true)
+  assert.equal(systemctl.calls.some(args => args.includes('stop')), true)
+  assert.equal(systemctl.calls.some(args => args.includes('start')), true)
+  assert.equal(readFileSync(path, 'utf8'), content, 'retired metadata values are ignored and the bytes stay unchanged')
+  assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false)
+  assert.match(result.stdout, /^previous=11111111$/mu)
   assert.match(result.stdout, /^manager=systemd$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
   assert.match(result.stdout, /^instance=77777777$/mu)
+  assert.match(result.stderr, /may interrupt a running Session/u)
 })
 
 test('restart recovers a verified unit when the old Host authentication fails', { skip: process.platform !== 'linux' }, async t => {
@@ -3210,32 +3276,31 @@ test('logs refuses a real writerless FIFO promptly in a bounded child process', 
 
 // ── install ─────────────────────────────────────────────────────────────────
 
-test('install writes this profile unit without starting, stopping or migrating an independent Host', { skip: process.platform !== 'linux' }, async t => {
+test('install writes this profile unit through the native adapter without observing or controlling a Host', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
-  const record = recordOf(fx.scope)
-  const calls: string[][] = []
-  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
-    calls.push([...args])
-    if (args.includes('UnitPath')) return exited(0, fx.unitDir)
-    if (args.includes('daemon-reload')) return exited(0)
-    if (args.includes('show')) {
-      return exited(0, [`LoadState=loaded`, 'ActiveState=inactive', `FragmentPath=${join(fx.unitDir, fx.unitName)}`, 'DropInPaths=', 'MainPID=0', 'UnitFileState=disabled', ''].join('\n'))
-    }
-    return exited(0)
-  }
+  const systemctl = unitSystemctl(join(fx.unitDir, fx.unitName), {
+    loadState: 'not-found',
+    activeState: 'inactive',
+    mainPid: 0,
+  })
   const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, {
-    systemctl,
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    systemctl: systemctl.run,
+    readRecord: () => { throw new Error('install must never read a Host record') },
+    inspectProcess: () => { throw new Error('install must never inspect a Host process') },
+    authenticate: async () => { throw new Error('install must never authenticate a Host') },
+    ensureHost: async () => { throw new Error('install must never start a Host') },
   }))
   assertCode(result, 0)
-  assert.equal(existsSync(join(fx.unitDir, fx.unitName)), true, 'the unit file must be installed')
-  assert.match(result.stdout, /^manager=process$/mu, 'the running independent Host is not migrated')
-  assert.match(result.stdout, /^instance=11111111$/mu, 'the running Host instance is unchanged')
-  assert.equal(calls.some(args => args.includes('start')), false, 'install must never start the unit')
-  assert.equal(calls.some(args => args.includes('stop')), false, 'install must never stop anything')
-  assert.equal(calls.some(args => args.includes('enable')), false, 'install must never enable the unit')
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${fx.unitName}\n`)
+  assert.equal(result.stderr, '')
+  const unitPath = join(fx.unitDir, fx.unitName)
+  assert.equal(existsSync(unitPath), true, 'the unit file must be installed')
+  const content = readFileSync(unitPath, 'utf8')
+  assert.ok(content.includes(encodeUnitValue(fx.stableEntry, 'Host entry path', true)), 'the fresh unit uses the stable lexical entry')
+  assert.ok(content.includes(fx.profile.installAnchor), 'the verified official DSH anchor is rendered')
+  assert.equal(systemctl.calls.some(args => args.includes('start')), false, 'install must never start the unit')
+  assert.equal(systemctl.calls.some(args => args.includes('stop')), false, 'install must never stop anything')
+  assert.equal(systemctl.calls.some(args => args.includes('enable')), false, 'install must never enable the unit')
   assert.equal(existsSync(fx.scope.dir), false, 'install must not create the runtime scope directory')
 })
 
@@ -3249,68 +3314,90 @@ test('a repeat install of the same unit is idempotent', { skip: process.platform
     }
     return exited(0)
   }
-  const first = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, { systemctl }))
+  const hostDeps = {
+    systemctl,
+    readRecord: () => { throw new Error('install must never read a Host record') },
+    inspectProcess: () => { throw new Error('install must never inspect a Host process') },
+    authenticate: async () => { throw new Error('install must never authenticate a Host') },
+  }
+  const first = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, hostDeps))
   assertCode(first, 0)
-  const second = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, { systemctl }))
+  assert.equal(first.stdout, `profile=pi-tui\nunit=${fx.unitName}\n`)
+  const second = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, hostDeps))
   assertCode(second, 0)
+  assert.equal(second.stdout, first.stdout)
   assert.equal(existsSync(join(fx.unitDir, fx.unitName)), true)
 })
 
-test('install refuses a broken current build before writing a fresh unit', { skip: process.platform !== 'linux' }, async t => {
+test('fresh install succeeds when only an unrelated payload is broken', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
-  const systemctl = unitSystemctl(join(fx.unitDir, fx.unitName))
-  const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
-  assert.notEqual(result.code, 0)
-  assert.equal(existsSync(join(fx.unitDir, fx.unitName)), false, 'strict materialization failure must not write a definition')
-  assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false, 'a failed fresh render commits no manager reload')
+  const path = join(fx.unitDir, fx.unitName)
+  const systemctl = unitSystemctl(path, { loadState: 'not-found', activeState: 'inactive', mainPid: 0 })
+  const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, {
+    systemctl: systemctl.run,
+    readRecord: () => { throw new Error('install must never read a Host record') },
+    authenticate: async () => { throw new Error('install must never authenticate a Host') },
+  }))
+  assertCode(result, 0)
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${fx.unitName}\n`)
+  const content = readFileSync(path, 'utf8')
+  assert.ok(content.includes(encodeUnitValue(fx.stableEntry, 'Host entry path', true)), 'the valid stable entry and anchor define the unit')
+  assert.ok(content.includes(fx.profile.installAnchor), 'the verified official DSH anchor is rendered')
+  assert.ok(!content.includes('/dist/broken.mjs'), 'the unrelated dangling payload is never scanned into the definition')
+  assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), true)
 })
 
-test('install reuses a verified other-build unit and leaves the unit and running Host unchanged', { skip: process.platform !== 'linux' }, async t => {
+test('install reuses a verified old-format unit without observing the running Host', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
-  const content = renderUnitContent({
+  const content = withRetiredUnitMetadata(renderUnitContent({
     dshHome: fx.scope.dshHome,
     profileRealpath: fx.scope.profileRealpath,
     profile: 'pi-tui',
     scopeId: fx.scope.scopeId,
-    buildId: 'c'.repeat(64),
     nodePath: process.execPath,
     hostEntryPath: fx.stableEntry,
     dshAnchor: fx.profile.installAnchor,
-  })
+  }))
   const path = join(fx.unitDir, fx.unitName)
   writeFileSync(path, content, { mode: 0o600 })
-  const record = recordOf(fx.scope)
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const systemctl = unitSystemctl(path, { activeState: 'inactive', mainPid: 0 })
+  let hostReads = 0
   const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, {
     systemctl: systemctl.run,
-    readRecord: () => record,
+    readRecord: () => { hostReads += 1; return recordOf(fx.scope) },
     inspectProcess: () => 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    authenticate: async () => { throw new Error('Host authentication is irrelevant to install') },
   }))
   assertCode(result, 0)
-  assert.equal(readFileSync(path, 'utf8'), content, 'a same-Profile other-build unit is byte-preserved by install')
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${fx.unitName}\n`)
+  assert.equal(hostReads, 0, 'install never reads or authenticates the running Host')
+  assert.equal(readFileSync(path, 'utf8'), content, 'retired metadata is ignored and the unit stays byte-preserved')
   assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false, 'an already loaded unit needs no reload')
-  assert.match(result.stdout, /^instance=11111111$/mu, 'the running independent Host instance is unchanged')
 })
 
-test('install succeeds for the verified unit without inheriting an unrelated Host authentication failure', { skip: process.platform !== 'linux' }, async t => {
+test('install succeeds when an unrelated Host exits during native adapter work', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
   const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
+  let hostAlive = true
+  let hostReads = 0
   const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, {
-    systemctl: systemctl.run,
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
-    authenticate: async () => { throw new Error('Host authentication failed') },
+    systemctl: async args => {
+      if (args.includes('UnitPath')) hostAlive = false
+      return await systemctl.run(args)
+    },
+    readRecord: () => { hostReads += 1; return hostAlive ? record : undefined },
+    inspectProcess: () => (hostAlive ? 'alive' : 'dead'),
+    authenticate: async () => { throw new Error('install must never authenticate a Host') },
   }))
   assertCode(result, 0)
-  assert.equal(result.stderr, '', 'the successful service-definition command must not print the tolerated Host failure')
-  assert.match(result.stdout, /^host=unresponsive$/mu)
-  assert.match(result.stdout, /^compatibility=unknown$/mu)
-  assert.match(result.stdout, /^instance=11111111$/mu)
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${fx.unitName}\n`)
+  assert.equal(result.stderr, '')
+  assert.equal(hostAlive, false, 'the unrelated Host exited while the native adapter was working')
+  assert.equal(hostReads, 0, 'that exit is never observed and cannot fail the install')
 })
 
 test('install refuses a foreign unit without overwriting it', { skip: process.platform !== 'linux' }, async t => {
@@ -3484,18 +3571,17 @@ test('uninstall refuses a live Host whose verified unit MainPID differs', { skip
   assert.equal(existsSync(unit.path), true, 'a mismatched unit path must remain')
 })
 
-test('uninstall removes an owner-verified unit from another installed build and keeps its source link', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall removes an owner-verified old-format unit and keeps its source link', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
-  const content = renderUnitContent({
+  const content = withRetiredUnitMetadata(renderUnitContent({
     dshHome: fx.scope.dshHome,
     profileRealpath: fx.scope.profileRealpath,
     profile: 'pi-tui',
     scopeId: fx.scope.scopeId,
-    buildId: 'a'.repeat(64),
     nodePath: process.execPath,
     hostEntryPath: join(fx.profile.packageRoot, 'dist', 'local-host.mjs'),
     dshAnchor: fx.profile.installAnchor,
-  })
+  }))
   // The main unit path is a user link to an external configuration source.
   const source = join(fx.unitDir, 'user-source.service')
   const path = join(fx.unitDir, fx.unitName)
@@ -3505,35 +3591,37 @@ test('uninstall removes an owner-verified unit from another installed build and 
     systemctl: unitSystemctl(source, { activeState: 'inactive', mainPid: 0 }).run,
   }))
   assertCode(result, 0)
-  assert.equal(existsSync(path), false, 'the verified old-build unit link is removed')
+  assert.equal(existsSync(path), false, 'the verified old-format unit link is removed')
   assert.equal(readFileSync(source, 'utf8'), content, 'the configuration source is never removed or rewritten')
 })
 
-test('start adopts the current install for a stopped legacy unit before the public start', { skip: process.platform !== 'linux' }, async t => {
+test('cold start executes a stopped old-format owned unit without rewriting it', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
-  const legacy = renderUnitContent({
+  const content = withRetiredUnitMetadata(renderUnitContent({
     dshHome: fx.scope.dshHome,
     profileRealpath: fx.scope.profileRealpath,
     profile: 'pi-tui',
     scopeId: fx.scope.scopeId,
-    buildId: 'a'.repeat(64),
     nodePath: process.execPath,
-    hostEntryPath: join(fx.unitDir, 'store', 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs'),
+    hostEntryPath: fx.stableEntry,
     dshAnchor: fx.profile.installAnchor,
-  })
+  }))
   const path = join(fx.unitDir, fx.unitName)
-  writeFileSync(path, legacy, { mode: 0o600 })
+  writeFileSync(path, content, { mode: 0o600 })
   const newRecord = recordOf(fx.scope, { instanceId: '88888888-8888-4888-8888-888888888888', hostPid: 1212 })
   const systemctl = unitSystemctl(path, { activeState: 'inactive', mainPid: 0, startPid: newRecord.hostPid })
   let ensured = 0
   const result = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
-    systemctl: systemctl.run,
+    systemctl: async args => {
+      if (args.includes('start')) assert.equal(readFileSync(path, 'utf8'), content, 'the native definition is executed as written')
+      return await systemctl.run(args)
+    },
     readRecord: () => (ensured > 0 ? newRecord : undefined),
     inspectProcess: recordValue => (recordValue?.instanceId === newRecord.instanceId ? 'alive' : 'dead'),
     authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
     ensureHost: async () => {
       ensured += 1
-      await systemctl.run(['--user', '--no-pager', 'start', fx.unitName])
+      await systemctl.run(['--user', '--no-pager', '--no-ask-password', 'start', fx.unitName])
       return { record: newRecord, cookie: 'c', identity: newRecord }
     },
     sleep: async () => {},
@@ -3542,10 +3630,13 @@ test('start adopts the current install for a stopped legacy unit before the publ
   assertCode(result, 0)
   assert.equal(ensured, 1)
   assert.match(result.stdout, /^host=ready$/mu)
-  const migrated = readFileSync(path, 'utf8')
-  assert.equal(migrated.includes(encodeUnitValue(fx.stableEntry, 'Host entry path', true)), true,
-    'a cold start adopts the stable Profile entry for a stopped legacy unit')
-  assert.equal(migrated.includes(`X-DshPiTuiInstallBuild=${fx.scope.buildId}`), true)
+  assert.match(result.stdout, /^manager=systemd$/mu)
+  assert.match(result.stdout, /^unit=dsh-pi-tui@pi-tui-/mu)
+  assert.match(result.stdout, /^unit-state=active$/mu)
+  assert.match(result.stdout, /^compatibility=compatible$/mu)
+  assert.match(result.stdout, /^instance=88888888$/mu)
+  assert.equal(readFileSync(path, 'utf8'), content, 'a cold start never rewrites retired metadata')
+  assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false)
 })
 
 test('start does not report success when the new Host fails the post-snapshot ownership check', { skip: process.platform !== 'linux' }, async t => {

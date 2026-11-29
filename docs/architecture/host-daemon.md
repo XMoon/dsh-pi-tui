@@ -40,15 +40,20 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   detached Host spawn with no user-manager probe and no
   `systemctl`/`launchctl` invocation at all, so a missing, broken or absent
   user manager cannot affect the basic daemon. An installed Linux unit must be
-  loaded by the real manager with this Profile's metadata and
-  canonical `FragmentPath`; a historical install build is provenance, never a
-  start refusal. It is then started through exactly one
-  `systemctl --user start <verified-name>`. An installed macOS LaunchAgent must
+  loaded by the real manager with this Profile's identity metadata and
+  canonical `FragmentPath`. Existing definitions are executed as written:
+  `install`, `start` and `restart` never rewrite their bytes or drop-ins and
+  never perform historical generated-entry/build migration. Linux user edits
+  require the user to run `systemctl --user daemon-reload`. The unit is then
+  started through exactly one `systemctl --user start <verified-name>`. An installed macOS LaunchAgent must
   be loaded by the real `gui/<uid>` launchd domain with this Profile's metadata,
   the three official profile environment anchors and a printed source file that
   is the canonical target of the exact plist path; it is started through
-  `bootstrap` (only when not loaded) and one `kickstart`. A manager error, an
-  unloaded service, a foreign source or a conflicting loaded definition is a
+  `bootstrap` (only when not loaded) and one `kickstart`. Managed start/restart
+  does not preflight the current CLI package root, Node or `dist` against the
+  user's command: the manager executes the real definition and the authenticated
+  Host proves the result. A manager error, an unloaded service, a foreign source
+  or a conflicting loaded definition is a
   hard `HOST_MANAGER_START_FAILED` /
   `HOST_MANAGER_UNIT_CONFLICT` and never degrades to a detached process.
 - **Public vs. internal start boundary.** Only the real public surface launch —
@@ -59,15 +64,17 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   definition.
 - **User-owned unit identity.** The systemd user unit belongs to the user. Its
   identity is the exact profile unit name
-  (`dsh-pi-tui@<slug>-<scope prefix>.service`), the
-  `X-DshPiTuiOwner`, `X-DshPiTuiScopeId`, `X-DshPiTuiProfileIdentity` and
-  `X-DshPiTuiInstallBuild` metadata, and the running manager's canonical
-  `FragmentPath` matching the canonical target of that profile unit path. The
-  target must be a readable regular file; an existing legal unit and a
-  user-created symlink to such a target are supported. `X-DshPiTuiInstallBuild`
-  records the install build the FILE was generated from; on Linux it is
-  provenance, never an admission that must equal the currently installed build.
-  The user's installer layout is not judged: an
+  (`dsh-pi-tui@<slug>-<scope prefix>.service`), `X-DshPiTuiOwner`, the FULL
+  `X-DshPiTuiScopeId`, and the running manager's canonical `FragmentPath`
+  matching the canonical target of that profile unit path. The target must be a
+  readable regular file; an existing legal unit and a user-created symlink to
+  such a target are supported. On both platforms fresh definitions write only
+  the Owner marker and full ScopeId (plus the macOS Label). Existing same-scope
+  definitions may retain retired `X-DshPiTuiProfileIdentity` and
+  `X-DshPiTuiInstallBuild`; their presence, absence and values are ignored, their
+  bytes are kept, and the current CLI manages them as-is. An older CLI may reject
+  definitions generated without those retired fields. The user's installer
+  layout is not judged: an
   existing unit/account directory may be 0755/0775, a
   legal directory symlink, a shared package store or a root-owned system install.
   Runtime directives — including `ExecStart`, `WorkingDirectory`, `Environment`,
@@ -85,16 +92,17 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   reload. Only a cached `FragmentPath` that is definitively missing (ENOENT —
   an obsolete cache of a removed file) may be reloaded away; an inaccessible or
   otherwise unresolvable loaded source stays refused. The initial definition is
-  created atomically as 0600 with
-  no-overwrite, uses validated installation facts and minimal official
-  environment anchors, carries no token, Cookie, secret, one-shot backend
-  selector or qualification injection, and is never enabled, started, stopped or
-  restarted. A fresh unit launches the stable LEXICAL Profile entry
+  created atomically as 0600 with no-overwrite, uses only the actual
+  Node/entry/official-anchor facts, stable-entry mapping and minimal official
+  environment anchors needed to render and launch it, and carries no token,
+  Cookie, secret, one-shot backend selector or qualification injection. Unrelated
+  `dist` payload and retired build metadata are not install admission. It is
+  never enabled, started, stopped or restarted. A fresh unit launches the stable
+  LEXICAL Profile entry
   (`<profile>/node_modules/@xmoon76/dsh-pi-tui/dist/local-host.mjs`) after
   proving that path resolves to the current official install, so the generated
   file does not freeze a physical package-store path. A same-identity unit is
-  reused without restoring runtime defaults and without being rewritten — for a
-  historical install build too. A FRESHLY created unit always gets exactly one
+  reused without restoring runtime defaults and without being rewritten. A FRESHLY created unit always gets exactly one
   `daemon-reload` BEFORE any cached `LoadState`/`FragmentPath` check (even when
   the manager still caches an older definition at the same path), so a later
   `start` cannot dispatch a stale `ExecStart`. Only the post-reload
@@ -112,12 +120,9 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
 - **User-owned macOS LaunchAgent identity.** The LaunchAgent belongs to the
   user. Its identity is the exact label `com.xmoon.dsh-pi-tui.<scope-prefix>`
   and the regular, non-symlink file
-  `<account-home>/Library/LaunchAgents/<label>.plist`; the file must carry the
-  `X-DshPiTuiOwner`, `X-DshPiTuiScopeId`, `X-DshPiTuiProfileIdentity` and
-  `X-DshPiTuiInstallBuild` metadata and the current file `(dev,ino,content)`.
-  The `X-DshPiTuiInstallBuild` value is a recorded provenance fact, not the
-  owner: a plist generated by an older installed build of the SAME Profile is
-  still this Profile's own LaunchAgent. The account home is the OS account
+  `<account-home>/Library/LaunchAgents/<label>.plist`; the file must carry
+  `X-DshPiTuiOwner`, the FULL `X-DshPiTuiScopeId` and the current file
+  `(dev,ino,content)`. The account home is the OS account
   home, never `$HOME`/`DSH_HOME`. A live job is attributed only when
   `launchctl print` reports a `LaunchAgent` whose `path` is the canonical
   target of that exact file, whose three official profile environment anchors
@@ -143,33 +148,18 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   which survives an official profile package upgrade; the resolver proves that
   named entry resolves to the very same physical Host entry the official
   profile facts name and that the nearest manifest above it is this installed
-  product package. An existing same-identity plist is reused byte-for-byte,
-  regardless of its recorded install build; a foreign identity, symlink, other
-  scope/profile or foreign loaded job is refused. `daemon start` proves the
-  captured file identity and the three profile launch anchors before any
-  `bootstrap`, then executes the user's launchd configuration as written: a
-  custom program that never becomes a real authenticated Host fails truthfully
-  with no detached fallback, and no user runtime directive is defaulted or
-  rewritten. A verified loaded-but-IDLE job (no PID) is unloaded and
-  re-bootstrapped from the CURRENT on-disk plist before it is started, so an
-  off-disk user edit is the definition launchd executes; a `spawn scheduled` or
-  otherwise unconfirmed transition is refused and a running PID is never
-  touched. An explicit cold `daemon start` or `restart` may apply ONE bounded
-  migration to a plist whose decoded `ProgramArguments` is exactly this
-  product's historical two-string generated block (node executable plus an
-  installed product `dist/local-host.mjs` of this Profile). Provenance is
-  proven only when the old package lives under THIS Profile's own
-  `node_modules` layout (hoisted or `node_modules/.pnpm/<pkg>@<ver>_<hash>`),
-  is still readable, and its computed build identity equals the plist's
-  recorded `X-DshPiTuiInstallBuild`. A pruned old package, an external
-  readable store and a pin to another Profile/build cannot prove provenance
-  and stay `user-managed`. When proven, only that decoded second entry becomes
-  the current stable named entry and, when the entry actually migrates, the
-  adjacent generated `X-DshPiTuiInstallBuild` value is updated; every other
-  byte, comment, extra key and user-customized argv is preserved. A
-  user-customized argv, a restructured XML, a binary plist or an unrecognized
-  shape is never rewritten. `daemon install` itself never
-  migrates or rewrites a plist. `daemon uninstall` removes only that verified
+  product package. An existing same-identity plist is reused byte-for-byte; a
+  foreign identity, symlink, other scope/profile or foreign loaded job is
+  refused. `daemon start` proves the captured file identity and the three
+  profile launch anchors before any `bootstrap`, then executes the user's
+  launchd configuration as written: a custom program that never becomes a real
+  authenticated Host fails truthfully with no detached fallback, and no user
+  runtime directive is defaulted or rewritten. A verified loaded-but-IDLE job
+  (no PID) is unloaded and re-bootstrapped from the CURRENT on-disk plist before
+  it is started, so an off-disk user edit is the definition launchd executes; a
+  `spawn scheduled` or otherwise unconfirmed transition is refused and a running
+  PID is never touched. `daemon install` never migrates or rewrites a plist.
+  `daemon uninstall` removes only that verified
   plist and, when the job is loaded from it, `bootout`s only that verified job
   whose process identity is proven by the authenticated Host record; a
   running/starting job without that proof is refused. It keeps the private
@@ -265,6 +255,19 @@ an unavailable log source, `5` busy/timeout/transition-uncertain. Errors print
 argv, absolute private paths, Cookies, tokens and Host URLs never reach
 stdout/stderr.
 
+Success output is verb-scoped. A warm `start` that reuses an authenticated
+compatible Host prints exactly five newline-terminated lines, in order:
+`profile=<sanitized name>`, `host=ready`, `compatibility=compatible`,
+`pid=<authenticated pid>` and `instance=<original 8-character prefix>`; it emits
+no other stdout. A successful `install` prints exactly `profile=<sanitized name>`
+and `unit=<verified unit/label>` and no other stdout. `status`, a cold `start`
+and `restart` retain the full status block; `restart` prefixes it with
+`previous=` and prints the interruption notice. Warm `start` and `install` omit
+fields they did not query; scripts requiring full diagnostics run `status`. An
+`install` reads or authenticates no Host and performs no post-install
+status/manager query; the native adapter owns the real install/reuse and source
+or load verification.
+
 - **Status is a pure read.** The management command performs no Host
   control-plane mutation: it does not create the profile run directory or a
   service definition, does not reload/start/stop the manager, starts no Host, Session, Agent
@@ -335,22 +338,24 @@ stdout/stderr.
    installed-bytes comparison or an admission gate, and it does not materialize
    the current build. Logs and the headless Web/ACP controls do not materialize
    the current build.
-- **start reuses before it creates.** `start` first authenticates and reuses a
-  live compatible Host, so a warm start is idempotent on the same
-  `instanceId` — including while the user manager is erroring: reuse needs no
-  manager, so a manager error never fails that path (`status` still reports
-  the same combination nonzero, because its question — "is everything
-  confirmed?" — includes the supervisor). Otherwise it creates only the needed
-  0700 scope run directory (including the private launchd log sinks on macOS)
-  and asks the existing `ensureLocalHost({hostStartPolicy:'public'})` to bring
-  one up, then waits for authenticated readiness. A manager error never
-  degrades to the process fallback. On Linux a historical install build is a
-  provenance fact, not a start refusal: the manager-defined unit is
-  started through systemd as-is. On macOS a same-Profile LaunchAgent recorded
-  from an older installed build follows its explicit start/restart migration
-  contract; the loaded job's canonical source and profile anchors remain the
-  ownership proof. A live unauthenticated/incompatible Host is never replaced
-  or killed.
+- **start reuses before it creates.** `start` first performs a Host-only
+  observation and reuses an authenticated compatible Host, so a warm start is
+  idempotent on the same `instanceId` — including while the user manager is
+  erroring: reuse needs no manager, so a manager error never fails that path
+  (`status` still reports the same combination nonzero, because its question —
+  "is everything confirmed?" — includes the supervisor). That path reads no
+  service definition, queries no manager, walks no build, and performs no
+  `ensure`, spawn or write. Otherwise it creates only the needed 0700 scope run
+  directory (including the private launchd log sinks on macOS) and asks the
+  existing `ensureLocalHost({hostStartPolicy:'public'})` to bring one up, then
+  waits for authenticated readiness. A cold `start` returns the full status
+  block. A manager error never degrades to the process fallback. An actual
+  detached start retains the strict actual-build preflight; an independent
+  restart completes that preflight before its first stop. An existing physical
+  entry is never repaired: if it still runs a Host, the real identity is
+  reported; if its package was removed, native start/authentication may fail
+  with no detached fallback. A live unauthenticated/incompatible Host is never
+  replaced or killed.
 - **stop needs proven supervision.** A loaded `active`/`activating` profile unit
   whose `MainPID` is the authenticated Host is stopped only through
   `systemctl --user stop <verified-name>`, followed by a bounded wait for the
@@ -419,30 +424,19 @@ stdout/stderr.
   for a replaced expected Client instance.
 - **restart and uninstall are ONE explicit transition.** `restart` stops, awaits
   a confirmed old-instance exit, and only then starts a new instance; a stop
-  that is unknown, failed or still running forbids the start. On Linux an owned
-  systemd unit from a HISTORICAL install build is this Profile's unit: the
-  explicit `start`/`restart` adopts the current install instead of refusing.
-  `restart` performs a read-only feasibility check of the bounded
-  generated-field migration BEFORE any stop, and only after the old kernel Host
-  is proven gone does it rewrite — in ONE atomically replaced main unit file —
-  exactly the recognized historical PiTui `ExecStart` target (to the stable
-  lexical Profile entry, preserving the original Node executable token) and,
-  only in that same confirmed migration, `X-DshPiTuiInstallBuild`; every other
-  main-unit byte, its mode and any drop-in stay untouched. The write is admitted
-  only for a current-user-owned regular main unit file (never a symlink),
-  followed by one `daemon-reload` and a re-inspection of the NEW file plus the
-  manager's `FragmentPath`. An unrecognizable/user-custom `ExecStart`, a unit
-  already pointing at the stable entry, a symlinked unit, or an
-  unwritable/foreign-owned unit is never rewritten: a custom command is used by
-  systemd as-is, while a necessary migration the current user cannot perform is
-  diagnosed BEFORE the Host is stopped. The macOS LaunchAgent is the
-  same-Profile user service: an explicit `daemon restart` stops the
-  authenticated old Host, proves its kernel identity gone, proves the loaded
-  job booted out, then may apply the ONE bounded generated-entry migration
-  described above before bootstrapping the same plist and proving the new
-  authenticated Host. When a user-authored launchd command deliberately runs
-  another compatible build, the restart still succeeds and reports the new
-  authenticated instance; it does not claim the installed bytes were adopted.
+  that is unknown, failed or still running forbids the start. Both platforms
+  execute the owned definition as written: `restart` never rewrites a unit,
+  plist or drop-in and attempts no generated-entry/build migration. A fresh
+  definition already uses the stable lexical entry, so a normal same-runtime
+  adoption needs only an explicit restart. A user-authored command may run
+  another compatible build; `compatibility=compatible` does not claim that the
+  installed bytes were adopted. On macOS an explicit `daemon restart` stops the
+  authenticated old Host, proves its kernel identity gone, proves the loaded job
+  booted out, then bootstraps the same unmodified plist and proves the new
+  authenticated Host. A managed restart can stop the old Host and then fail to
+  start a new one when the real command or target is broken; there is no
+  rollback, retry, fallback or dry-run parser for user-owned directives, and the
+  failure is reported through the existing committed/uncertain taxonomy.
    An `install` only writes and verifies
   this Profile's service definition; it never starts, stops, enables or migrates
   anything, so a running independent Host keeps its instance and stays
@@ -450,9 +444,8 @@ stdout/stderr.
   installed; it stops only a running verified systemd unit whose `MainPID` is
   the live Host (or a unit with no live Host) and only a verified loaded
   LaunchAgent, unlinks only this Profile's verified path, and reloads systemd.
-  The historical install build is never an uninstall refusal. A same-Profile
-  plist recorded from an older installed build is explicitly uninstallable
-  without reinstalling that build.
+  An existing same-scope definition is uninstallable without reinstalling the
+  build that originally generated it.
   An `inactive`/unloaded unit or unloaded plist is unlink-only and leaves an
   independent running Host untouched; that successful result claims no
   interrupted Session. For a symlink the unlink leaves its source target

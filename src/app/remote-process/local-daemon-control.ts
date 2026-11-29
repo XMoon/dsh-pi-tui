@@ -23,7 +23,7 @@
  */
 
 import { execFile } from 'node:child_process'
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
 import { join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import {
@@ -59,11 +59,9 @@ import {
 import {
   buildUnitName,
   collectLaunchdProfileFacts,
-  collectUnitFacts,
+  collectLaunchdUnitFacts,
   inspectOwnedProfileUnit,
   installProfileHostUnit,
-  prepareOwnedProfileUnitForCurrentInstall,
-  profileIdentityDigest,
   queryOwnedProfileUnit,
   runSystemctl,
   selectRuntimeDir,
@@ -78,14 +76,12 @@ import {
   installLaunchdUnit,
   launchdLogPaths,
   launchdServiceMatches,
-  prepareOwnedLaunchdForCurrentInstall,
   startLaunchdService,
   stopLaunchdService,
   uninstallLaunchdUnit,
   type LaunchdAdapterDeps,
   type LaunchdProfileFacts,
   type LaunchdServiceObservation,
-  type LaunchdUnitFacts,
   type LaunchctlRunner,
   type OwnedLaunchdUnit,
 } from './local-host-launchd.ts'
@@ -266,9 +262,23 @@ export interface DaemonControlDeps {
   readonly observeAcpStatus?: typeof observeAuthenticatedLocalAcpStatus
 }
 
-/** One internal snapshot shared by the read-only status and the pre-flight checks. */
-interface Snapshot {
+/** The shared authenticated Host observation used by status, ACP and start. */
+interface HostFacts {
   readonly scope: LocalScopeIdentity
+  readonly record: LocalInstanceRecord | undefined
+  readonly processAlive: boolean
+  readonly authenticated: VerifiedLocalHost | undefined
+  /** True only when the authenticated `/connect` handshake failed for a live Host. */
+  readonly hostAuthenticationFailed: boolean
+  /** True only when a live Host failed protocol/DSH compatibility before auth. */
+  readonly hostCompatibilityFailed: boolean
+  readonly host: DaemonHostState
+  readonly failure: DaemonControlError | undefined
+  readonly exitCode: number
+}
+
+/** One internal snapshot shared by the read-only status and the pre-flight checks. */
+interface Snapshot extends HostFacts {
   /** The installed-unit fact: the ONLY admission for manager IO. */
   readonly unit: OwnedProfileUnit | undefined
   /** `not-checked` when no unit exists, so no manager query was issued. */
@@ -287,16 +297,7 @@ interface Snapshot {
   readonly launchdFacts: LaunchdProfileFacts | undefined
   readonly launchdInspectionFailure: DaemonControlError | undefined
   readonly launchdQueryFailure: DaemonControlError | undefined
-  readonly record: LocalInstanceRecord | undefined
-  readonly processAlive: boolean
-  readonly authenticated: VerifiedLocalHost | undefined
-  /** True only when the authenticated `/connect` handshake failed for a live Host. */
-  readonly hostAuthenticationFailed: boolean
-  /** True only when a live Host failed protocol/DSH compatibility before auth. */
-  readonly hostCompatibilityFailed: boolean
   readonly status: DaemonControlStatus
-  readonly exitCode: number
-  readonly failure: DaemonControlError | undefined
 }
 
 /** Replace absolute paths and control characters in a human reason. */
@@ -417,21 +418,6 @@ function launchdFactsOf(scope: LocalScopeIdentity, profile: DaemonControlProfile
   return collectLaunchdProfileFacts(scope, profile.name, profile.installAnchor)
 }
 
-/** The strict facts needed only by fresh render/migration paths. */
-function strictLaunchdFactsOf(scope: LocalScope, profile: DaemonControlProfile): LaunchdUnitFacts {
-  const facts = collectUnitFacts({
-    scope,
-    hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
-    dshAnchor: profile.installAnchor,
-    profile: profile.name,
-  })
-  return {
-    ...facts,
-    scopeDir: scope.dir,
-    profileIdentity: profileIdentityDigest(scope.profileRealpath),
-  }
-}
-
 /** Map one actual launchd job state onto the stable status vocabulary. */
 function launchdUnitState(state: string): DaemonUnitState {
   switch (state) {
@@ -442,44 +428,73 @@ function launchdUnitState(state: string): DaemonUnitState {
   }
 }
 
-/** The read-only migration preflight for an explicit Darwin CLI start/restart. */
-function inspectDarwinLaunchdMigration(
-  snapshot: Snapshot,
-  deps: DaemonControlDeps,
-  facts: LaunchdUnitFacts,
-):
-  | { readonly kind: 'no-op'; readonly reason: 'user-managed' | 'current' }
-  | { readonly kind: 'migrate'; readonly namedEntry: string } {
-  const { launchdUnit } = snapshot
-  if (launchdUnit === undefined) {
-    throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd plist facts are unavailable; refusing an unverified migration')
-  }
-  try {
-    return prepareOwnedLaunchdForCurrentInstall(facts, launchdUnit, launchdDepsOf(deps), 'inspect').plan
-  } catch (error) {
-    throw toDaemonControlError(error)
-  }
-}
-
 /**
- * Apply the ONE bounded generated-field migration after the old Host kernel
- * identity and the loaded job have been proven gone. Only an explicit CLI
- * start/restart reaches here; an ordinary TUI cold start never does.
+ * Read the authenticated Host facts once. No manager query, service definition,
+ * current-package walk or Host mutation belongs to this observation.
  */
-function applyDarwinLaunchdMigration(
-  snapshot: Snapshot,
+async function readHostFacts(
+  scope: LocalScopeIdentity,
   deps: DaemonControlDeps,
-  facts: LaunchdUnitFacts,
-): OwnedLaunchdUnit | undefined {
-  const { launchdUnit } = snapshot
-  if (launchdUnit === undefined) {
-    throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd plist facts are unavailable; refusing an unverified migration')
-  }
+  prior: { readonly failure?: DaemonControlError; readonly exitCode?: number } = {},
+): Promise<HostFacts> {
+  const readRecord = deps.readRecord ?? readLocalRecord
+  const inspectProcess = deps.inspectProcess ?? inspectHostProcess
+  let failure = prior.failure
+  let exitCode = prior.exitCode ?? 0
+  let host: DaemonHostState = 'stopped'
+  let authenticated: VerifiedLocalHost | undefined
+  let hostAuthenticationFailed = false
+  let hostCompatibilityFailed = false
+  let record: LocalInstanceRecord | undefined
   try {
-    return prepareOwnedLaunchdForCurrentInstall(facts, launchdUnit, launchdDepsOf(deps), 'apply').unit
+    record = readRecord(scope)
   } catch (error) {
-    throw afterCommittedAction(toDaemonControlError(error), 'launchd plist migration')
+    if (failure === undefined) {
+      failure = toDaemonControlError(error)
+      exitCode = failure.exitCode
+    }
   }
+  let processAlive = false
+  if (record !== undefined) {
+    try {
+      processAlive = inspectProcess(record) === 'alive'
+    } catch (error) {
+      if (failure === undefined) {
+        failure = toDaemonControlError(error)
+        exitCode = failure.exitCode
+      }
+    }
+  }
+  if (processAlive && record !== undefined) {
+    let compatibilityFailure: DaemonControlError | undefined
+    try {
+      assertClientHostCompatible(record, scope)
+    } catch (error) {
+      host = 'incompatible'
+      hostCompatibilityFailed = true
+      compatibilityFailure = toDaemonControlError(error)
+      if (failure === undefined) {
+        failure = compatibilityFailure
+        exitCode = failure.exitCode
+      }
+    }
+    if (compatibilityFailure === undefined) {
+      try {
+        const authenticate = deps.authenticate ?? authenticateLocalHost
+        authenticated = await authenticate(record, scope)
+        host = 'ready'
+      } catch (error) {
+        const mapped = toDaemonControlError(error)
+        host = 'unresponsive'
+        hostAuthenticationFailed = true
+        if (failure === undefined) {
+          failure = mapped
+          exitCode = mapped.exitCode
+        }
+      }
+    }
+  }
+  return { scope, record, processAlive, authenticated, hostAuthenticationFailed, hostCompatibilityFailed, host, failure, exitCode }
 }
 
 /**
@@ -497,6 +512,7 @@ async function readSnapshot(
   profile: DaemonControlProfile,
   deps: DaemonControlDeps,
   scope: LocalScopeIdentity,
+  preadHostFacts?: HostFacts,
 ): Promise<Snapshot> {
   const platform = platformOf(deps)
   let unit: OwnedProfileUnit | undefined
@@ -587,65 +603,16 @@ async function readSnapshot(
       unitState = 'unknown'
     }
   }
-  let failure = unitInspectionFailure ?? unitQueryFailure ?? launchdInspectionFailure ?? launchdQueryFailure
-  let exitCode = failure?.exitCode ?? 0
-
-  const readRecord = deps.readRecord ?? readLocalRecord
-  const inspectProcess = deps.inspectProcess ?? inspectHostProcess
-  let host: DaemonHostState = 'stopped'
+  const managerFailure = unitInspectionFailure ?? unitQueryFailure ?? launchdInspectionFailure ?? launchdQueryFailure
+  const hostFacts = preadHostFacts ?? await readHostFacts(scope, deps, {
+    ...(managerFailure === undefined ? {} : { failure: managerFailure }),
+    exitCode: managerFailure?.exitCode ?? 0,
+  })
+  let failure = hostFacts.failure
+  let exitCode = hostFacts.exitCode
+  let host = hostFacts.host
+  const { record, processAlive, authenticated, hostAuthenticationFailed, hostCompatibilityFailed } = hostFacts
   let manager: DaemonManagerKind = 'unmanaged'
-  let authenticated: VerifiedLocalHost | undefined
-  let hostAuthenticationFailed = false
-  let hostCompatibilityFailed = false
-  let record: LocalInstanceRecord | undefined
-  try {
-    record = readRecord(scope)
-  } catch (error) {
-    if (failure === undefined) {
-      failure = toDaemonControlError(error)
-      exitCode = failure.exitCode
-    }
-  }
-  let processAlive = false
-  if (record !== undefined) {
-    try {
-      processAlive = inspectProcess(record) === 'alive'
-    } catch (error) {
-      if (failure === undefined) {
-        failure = toDaemonControlError(error)
-        exitCode = failure.exitCode
-      }
-    }
-  }
-  if (processAlive && record !== undefined) {
-    let compatibilityFailure: DaemonControlError | undefined
-    try {
-      assertClientHostCompatible(record, scope)
-    } catch (error) {
-      host = 'incompatible'
-      hostCompatibilityFailed = true
-      compatibilityFailure = toDaemonControlError(error)
-      if (failure === undefined) {
-        failure = compatibilityFailure
-        exitCode = failure.exitCode
-      }
-    }
-    if (compatibilityFailure === undefined) {
-      try {
-        const authenticate = deps.authenticate ?? authenticateLocalHost
-        authenticated = await authenticate(record, scope)
-        host = 'ready'
-      } catch (error) {
-        const mapped = toDaemonControlError(error)
-        host = 'unresponsive'
-        hostAuthenticationFailed = true
-        if (failure === undefined) {
-          failure = mapped
-          exitCode = mapped.exitCode
-        }
-      }
-    }
-  }
 
   if (authenticated !== undefined && record !== undefined) {
     if (platform === 'darwin') {
@@ -764,7 +731,6 @@ async function readSnapshot(
   }
   if (failure !== undefined && host === 'stopped') host = 'unknown'
   return {
-    scope,
     unit,
     launchdUnit,
     launchdService,
@@ -777,11 +743,8 @@ async function readSnapshot(
     unitState,
     unitActiveState,
     unitMainPid,
-    record,
-    processAlive,
-    authenticated,
-    hostAuthenticationFailed,
-    hostCompatibilityFailed,
+    ...hostFacts,
+    host,
     status: {
       profile: profile.name,
       manager,
@@ -805,7 +768,6 @@ async function readSnapshot(
     failure,
   }
 }
-
 /** The stable `key=value` status block (no secret or private path). */
 export function formatDaemonStatus(status: DaemonControlStatus): string {
   const profile = status.profile.replace(/[\u0000-\u001f\u007f]/gu, '')
@@ -898,7 +860,7 @@ function verifiedLaunchdManagementAdmitted(snapshot: Snapshot): boolean {
 }
 
 /** A stable local error for an unknown Host state. */
-function refuseHostState(status: DaemonControlStatus): DaemonControlError {
+function refuseHostState(status: { readonly host: DaemonHostState }): DaemonControlError {
   if (status.host === 'incompatible') {
     return new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the live Host uses an incompatible protocol or DSH runtime')
   }
@@ -1283,16 +1245,20 @@ function acpSocketPathOf(scope: LocalScopeIdentity, deps: DaemonControlDeps): st
  * outcome is `unavailable` and NEVER a guessed `disabled`. The ACP facts never
  * change the original exit code, stderr or manager/Host classification.
  */
-async function observeAcpFacts(snapshot: Snapshot, deps: DaemonControlDeps): Promise<ObservedAcpFacts> {
-  if (snapshot.authenticated === undefined || snapshot.status.host !== 'ready') {
+async function observeAcpFacts(
+  host: { readonly host: DaemonHostState; readonly authenticated: VerifiedLocalHost | undefined },
+  scope: LocalScopeIdentity,
+  deps: DaemonControlDeps,
+): Promise<ObservedAcpFacts> {
+  if (host.authenticated === undefined || host.host !== 'ready') {
     return { acp: 'unavailable' }
   }
   const observe = deps.observeAcpStatus ?? observeAuthenticatedLocalAcpStatus
-  const status = await observe(snapshot.authenticated)
+  const status = await observe(host.authenticated)
   if (status === undefined) return { acp: 'unavailable' }
   switch (status.state) {
     case 'enabled': {
-      const socket = acpSocketPathOf(snapshot.scope, deps)
+      const socket = acpSocketPathOf(scope, deps)
       return socket === undefined ? { acp: 'enabled' } : { acp: 'enabled', acpSocket: socket }
     }
     case 'disabled':
@@ -1305,8 +1271,9 @@ async function observeAcpFacts(snapshot: Snapshot, deps: DaemonControlDeps): Pro
 
 /**
  * The ONE read-only target seam for the trusted-profile ACP stdio bridge. It
- * runs the same scope inspection, authenticated snapshot and ACP listener
- * observation as `daemon status`, then returns either the public local endpoint
+ * runs the same scope inspection, authenticated Host observation and ACP
+ * listener observation as `daemon status` without querying the service manager,
+ * then returns either the public local endpoint
  * (POSIX UDS path or Windows Named Pipe) plus the exact authenticated Host
  * instance identity, or one fixed rejection category. It never starts a Host, changes listener state or
  * persists a target.
@@ -1320,23 +1287,23 @@ export async function readAcpStdioTarget(
   const effectiveDeps: DaemonControlDeps = signal === undefined ? deps : { ...deps, signal }
   const scope = inspectScope(profile, effectiveDeps)
   signal?.throwIfAborted()
-  const snapshot = await readSnapshot(profile, effectiveDeps, scope)
+  const host = await readHostFacts(scope, effectiveDeps)
   signal?.throwIfAborted()
-  if (snapshot.status.host !== 'ready' || snapshot.authenticated === undefined) {
+  if (host.host !== 'ready' || host.authenticated === undefined) {
     return { kind: 'host-unavailable' }
   }
-  const acp = await observeAcpFacts(snapshot, effectiveDeps)
+  const acp = await observeAcpFacts(host, scope, effectiveDeps)
   signal?.throwIfAborted()
   if (acp.acp === 'disabled') return { kind: 'acp-disabled' }
   if (acp.acp !== 'enabled' || acp.acpSocket === undefined) return { kind: 'acp-unavailable' }
-  return { kind: 'ready', socketPath: acp.acpSocket, instanceId: snapshot.authenticated.identity.instanceId }
+  return { kind: 'ready', socketPath: acp.acpSocket, instanceId: host.authenticated.identity.instanceId }
 }
 
 /** The `status` handler. */
 async function runStatus(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const scope = inspectScope(profile, deps)
   const snapshot = await readSnapshot(profile, deps, scope)
-  const acp = await observeAcpFacts(snapshot, deps)
+  const acp = await observeAcpFacts(snapshot, snapshot.scope, deps)
   return statusResult(snapshot, acp)
 }
 
@@ -1344,81 +1311,32 @@ async function runStatus(profile: DaemonControlProfile, deps: DaemonControlDeps)
 async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    const pre = await readSnapshot(profile, deps, inspected)
-    // The snapshot's failure set is the STATUS contract (a manager error is a
-    // nonzero diagnostic). `start` owns a different question — does THIS
-    // command still need the manager? An authenticated ready Host does not: it
-    // is reused exactly like ensureLocalHost reuses it (B02/C05), manager or
-    // not. Any other failure (unsafe unit, incompatible/unresponsive Host)
-    // still refuses the start.
-    if (pre.status.host === 'ready') {
-      if (pre.failure !== undefined && pre.failure.code !== 'MANAGER_OR_OS_FAILURE') throw pre.failure
-      return statusResult(pre, {}, { commandSuccess: true })
+    const hostFacts = await readHostFacts(inspected, deps)
+    if (hostFacts.host === 'ready' && hostFacts.authenticated !== undefined) {
+      if (hostFacts.failure !== undefined) throw hostFacts.failure
+      const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
+      return {
+        code: 0,
+        stdout: `profile=${profileName}\nhost=ready\ncompatibility=compatible\npid=${String(hostFacts.authenticated.record.hostPid)}\ninstance=${hostFacts.authenticated.identity.instanceId.slice(0, 8)}\n`,
+        stderr: '',
+      }
     }
+    if (hostFacts.failure !== undefined) throw hostFacts.failure
+    if (hostFacts.host !== 'stopped' && hostFacts.host !== 'starting') throw refuseHostState(hostFacts)
+    const pre = await readSnapshot(profile, deps, inspected, hostFacts)
     if (pre.failure !== undefined) throw pre.failure
-    if (pre.status.host !== 'stopped' && pre.status.host !== 'starting') throw refuseHostState(pre.status)
-    // A cold start strictly materializes the current build ONCE before any
-    // manager stop, plist patch, directory creation or Host spawn. This is the
-    // command-local build supplier; a warm reuse above never reaches it.
-    const strictScope = materializeBuild(inspected, profile.packageRoot)
-    const strictLaunchdFacts = platformOf(deps) === 'darwin'
-      ? strictLaunchdFactsOf(strictScope, profile)
-      : undefined
-    // Darwin explicit cold start: the ONLY place an old PRODUCT-GENERATED
-    // plist fragment may be migrated outside a restart. The preflight is
-    // read-only; a loaded running job with no authenticated Host is never
-    // booted out, and a genuinely idle loaded definition is removed with the
-    // proven `bootout` path BEFORE the file is patched. An ordinary TUI cold
-    // start never reaches this path.
-    if (platformOf(deps) === 'darwin' && pre.launchdUnit !== undefined && strictLaunchdFacts !== undefined) {
-      const plan = inspectDarwinLaunchdMigration(pre, deps, strictLaunchdFacts)
-      if (plan.kind === 'migrate') {
-        if (pre.launchdService?.kind === 'unknown') {
-          throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job state is not recognizable; refusing to migrate the profile plist')
-        }
-        if (pre.launchdService?.kind === 'loaded'
-          && (pre.launchdService.service.pid !== undefined || pre.launchdService.service.state !== 'not running')) {
-          throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job is not idle; refusing to migrate the profile plist during a cold start')
-        }
-        assertNotAborted(deps.signal)
-        if (pre.launchdService?.kind === 'loaded') {
-          // Prove the cached definition is gone before patching the file.
-          await stopLaunchdService(pre.launchdFacts as LaunchdProfileFacts, pre.launchdUnit, launchdDepsOf(deps))
-        }
-        applyDarwinLaunchdMigration(pre, deps, strictLaunchdFacts)
-      }
-    }
-    // The long read-only snapshot above may have taken seconds. Shutdown that
-    // arrived during it must be observed BEFORE creating the run directory or
-    // committing any Host start.
     assertNotAborted(deps.signal)
-    const scope = ensureInstalledProfileScopeDirectory(strictScope)
+    const managed = pre.unit !== undefined || pre.launchdUnit !== undefined
+    const startScope = managed
+      ? ensureInstalledProfileScopeDirectory(inspected)
+      : ensureInstalledProfileScopeDirectory(materializeBuild(inspected, profile.packageRoot))
     assertNotAborted(deps.signal)
-    const managerDeps = managerDepsOf(deps)
-    // An installed Profile unit is adopted for the CURRENT install only while it
-    // is genuinely stopped. A unit that is still activating (or in any other
-    // transitional state) is never rewritten; the normal start path reports it.
-    const unitStopped = pre.unitState === 'not-found'
-      || pre.unitActiveState === 'inactive'
-      || pre.unitActiveState === 'failed'
-    if (pre.unit !== undefined && unitStopped) {
-      try {
-        await prepareOwnedProfileUnitForCurrentInstall({
-          scope: strictScope,
-          profile: profile.name,
-          hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
-          mode: 'apply',
-        }, managerDeps)
-      } catch (error) {
-        throw toDaemonControlError(error)
-      }
-    }
     const ensureHost = deps.ensureHost ?? ensureLocalHost
     try {
       // One committed OS transition: once the request is issued its real result
       // is awaited as-is; a later abort does not invent a rollback.
       await ensureHost({
-        scope,
+        scope: startScope,
         hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
         dshAnchor: profile.installAnchor,
         profile: profile.name,
@@ -1430,7 +1348,7 @@ async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps):
     // A cold start's completion needs BOTH facts: no blocking failure and
     // authenticated readiness. The warm-start exemption does not apply here.
     try {
-      const post = await readSnapshot(profile, deps, scope)
+      const post = await readSnapshot(profile, deps, startScope)
       if (post.failure !== undefined) throw post.failure
       if (post.status.host !== 'ready') throw refuseHostState(post.status)
       return statusResult(post, {}, { commandSuccess: true })
@@ -1459,7 +1377,7 @@ async function runStop(profile: DaemonControlProfile, deps: DaemonControlDeps): 
   })
 }
 
-/** The `restart` handler: stop -> confirmed exit -> controlled unit refresh -> start. */
+/** The `restart` handler: stop -> confirmed exit -> start. */
 async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
@@ -1489,57 +1407,15 @@ async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps
     if (pre.status.host !== 'ready' && pre.status.host !== 'stopped'
       && !serviceFailureRecovery && !verifiedUnitRestart && !verifiedLaunchdRestart) throw refuseHostState(pre.status)
     const oldInstance = pre.record?.instanceId
-    const managerDeps = managerDepsOf(deps)
-    // Restart needs the CURRENT build strictly before its first destructive
-    // stop: every migration preflight below is derived from this one observation.
-    const strictScope = materializeBuild(inspected, profile.packageRoot)
-    const strictLaunchdFacts = platformOf(deps) === 'darwin'
-      ? strictLaunchdFactsOf(strictScope, profile)
-      : undefined
-    // Linux: read-only preflight BEFORE any stop: a recognized generated entry
-    // that cannot be safely rewritten fails here, with the old Host still
-    // running. A user-custom command is a no-op and never blocks the restart.
-    if (platformOf(deps) === 'linux' && pre.unit !== undefined) {
-      try {
-        await prepareOwnedProfileUnitForCurrentInstall({
-          scope: strictScope,
-          profile: profile.name,
-          hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
-          mode: 'inspect',
-        }, managerDeps)
-      } catch (error) {
-        throw toDaemonControlError(error)
-      }
-    }
-    // macOS: an explicit restart may migrate a PROVEN old generated plist
-    // fragment after the old Host and loaded job are proven gone. A loaded
-    // idle job is reloaded from the current on-disk user definition before
-    // the new start (see startLaunchdService).
-    const launchdMigration = platformOf(deps) === 'darwin' && pre.launchdUnit !== undefined && strictLaunchdFacts !== undefined
-      ? inspectDarwinLaunchdMigration(pre, deps, strictLaunchdFacts)
-      : undefined
+    const managed = pre.unit !== undefined || pre.launchdUnit !== undefined
+    const startScope = managed
+      ? inspected
+      : materializeBuild(inspected, profile.packageRoot)
     assertNotAborted(deps.signal)
     await stopFromSnapshot(pre, deps)
-    // The old Host kernel identity and the loaded job are proven gone here;
-    // only now may the bounded generated-field migration touch the plist.
-    if (launchdMigration?.kind === 'migrate' && strictLaunchdFacts !== undefined) {
-      assertNotAborted(deps.signal)
-      applyDarwinLaunchdMigration(pre, deps, strictLaunchdFacts)
-    }
     try {
       assertNotAborted(deps.signal)
-      const scope = ensureInstalledProfileScopeDirectory(strictScope)
-      assertNotAborted(deps.signal)
-      // Only after the old kernel Host is proven gone: rewrite the one
-      // recognized generated field pair and re-verify the manager source.
-      if (platformOf(deps) === 'linux' && pre.unit !== undefined) {
-        await prepareOwnedProfileUnitForCurrentInstall({
-          scope: strictScope,
-          profile: profile.name,
-          hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
-          mode: 'apply',
-        }, managerDeps)
-      }
+      const scope = ensureInstalledProfileScopeDirectory(startScope)
       const ensureHost = deps.ensureHost ?? ensureLocalHost
       await ensureHost({
         scope,
@@ -1579,51 +1455,18 @@ async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps
   if (platformOf(deps) === 'darwin') return await runDarwinInstall(profile, deps)
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    const pre = await readSnapshot(profile, deps, inspected)
-    // An install owns exactly one question: may this Profile write/verify its
-    // unit? A foreign unit or an unreadable manager blocks it; a Host that is
-    // merely unauthenticated/incompatible does not (install never touches it).
-    if (pre.unitInspectionFailure !== undefined) throw pre.unitInspectionFailure
-    if (pre.unitQueryFailure !== undefined) throw pre.unitQueryFailure
     assertNotAborted(deps.signal)
-    try {
-      await installProfileHostUnit(
-        {
-          scope: inspected,
-          hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
-          dshAnchor: profile.installAnchor,
-          profile: profile.name,
-          // Evaluated only when installProfileHostUnit decides a fresh file is
-          // needed; an owned historical unit is reused without any dist walk.
-          strictScope: () => materializeBuild(inspected, profile.packageRoot),
-        },
-        managerDepsOf(deps),
-      )
-    } catch (error) {
-      throw toDaemonControlError(error)
-    }
-    // Post-verification: the unit must be this Profile's verified unit AND loaded
-    // by the manager from that same file, and a running independent Host must be
-    // exactly the same instance afterward — install never migrates or restarts
-    // it. A historical install build is provenance, not an install refusal.
-    try {
-      const post = await readSnapshot(profile, deps, inspected)
-      if (post.unitInspectionFailure !== undefined) throw post.unitInspectionFailure
-      if (post.unitQueryFailure !== undefined) throw post.unitQueryFailure
-      if (post.unit === undefined) {
-        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the installed profile unit could not be confirmed')
-      }
-      if (post.unitState === 'not-found') {
-        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the installed profile unit is not loaded by the manager')
-      }
-      if (pre.processAlive && pre.record !== undefined
-        && (!post.processAlive || post.record === undefined || post.record.instanceId !== pre.record.instanceId)) {
-        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the running Host instance changed during the unit install')
-      }
-      return statusResult(post, {}, { commandSuccess: true })
-    } catch (error) {
-      throw afterCommittedAction(toDaemonControlError(error), 'profile unit install')
-    }
+    const installed = await installProfileHostUnit(
+      {
+        scope: inspected,
+        hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
+        dshAnchor: profile.installAnchor,
+        profile: profile.name,
+      },
+      managerDepsOf(deps),
+    )
+    const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
+    return { code: 0, stdout: `profile=${profileName}\nunit=${installed.unitName}\n`, stderr: '' }
   })
 }
 
@@ -1645,8 +1488,7 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
     if (pre.userManager !== 'available') {
       throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the user manager cannot verify the profile unit')
     }
-    // The historical install build is a provenance fact, not an uninstall
-    // refusal: ownership is the Profile metadata plus the loaded manager source.
+    // Ownership is the product marker, full Profile scope and manager source.
     const loaded = pre.unitState !== 'not-found'
     const running = loaded && (pre.unitActiveState === 'active' || pre.unitActiveState === 'activating')
     const ended = loaded && (pre.unitActiveState === 'inactive' || pre.unitActiveState === 'failed')
@@ -1673,7 +1515,7 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
     }
     const systemctl = deps.systemctl ?? runSystemctl
     assertNotAborted(deps.signal)
-    uninstallOwnedProfileUnit(pre.unit, pre.scope, profile.name)
+    uninstallOwnedProfileUnit(pre.unit)
     try {
       const reload = await systemctl(['--user', '--no-pager', '--no-ask-password', 'daemon-reload'], runtimeDirOf(deps))
       if (reload.kind !== 'exited' || reload.code !== 0) {
@@ -1682,8 +1524,8 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
       const post = await readSnapshot(profile, deps, inspected)
       if (post.unitInspectionFailure !== undefined) throw post.unitInspectionFailure
       if (post.unitQueryFailure !== undefined) throw post.unitQueryFailure
-      if (existsSync(pre.unit.filePath)) {
-        throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the profile unit could not be confirmed removed')
+      if (post.unit !== undefined) {
+        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the profile unit could not be confirmed removed')
       }
       return statusResult(post, {}, { commandSuccess: true, extraStderr: running ? RUNNING_WORK_NOTICE : '' })
     } catch (error) {
@@ -1696,37 +1538,19 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
 async function runDarwinInstall(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    const pre = await readSnapshot(profile, deps, inspected)
-    // An install owns exactly one question: may this Profile write/verify its
-    // plist? A foreign plist/job or an unreadable manager blocks it; a Host that
-    // is merely unauthenticated/incompatible does not (install never touches it).
-    if (pre.launchdInspectionFailure !== undefined) throw pre.launchdInspectionFailure
-    if (pre.launchdQueryFailure !== undefined) throw pre.launchdQueryFailure
     assertNotAborted(deps.signal)
-    try {
-      const facts = pre.launchdFacts ?? launchdFactsOf(inspected, profile)
-      await installLaunchdUnit(facts, launchdDepsOf(deps), () => {
-        const scope = materializeBuild(inspected, profile.packageRoot)
-        return strictLaunchdFactsOf(scope, profile)
-      })
-    } catch (error) {
-      throw toDaemonControlError(error)
-    }
-    try {
-      const post = await readSnapshot(profile, deps, inspected)
-      if (post.launchdInspectionFailure !== undefined) throw post.launchdInspectionFailure
-      if (post.launchdQueryFailure !== undefined) throw post.launchdQueryFailure
-      if (post.launchdUnit === undefined) {
-        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the installed launchd plist could not be confirmed')
-      }
-      if (pre.processAlive && pre.record !== undefined
-        && (!post.processAlive || post.record === undefined || post.record.instanceId !== pre.record.instanceId)) {
-        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the running Host instance changed during the plist install')
-      }
-      return statusResult(post, {}, { commandSuccess: true })
-    } catch (error) {
-      throw afterCommittedAction(toDaemonControlError(error), 'launchd plist install')
-    }
+    const installed = await installLaunchdUnit(
+      launchdFactsOf(inspected, profile),
+      launchdDepsOf(deps),
+      () => collectLaunchdUnitFacts({
+        scope: inspected,
+        hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
+        dshAnchor: profile.installAnchor,
+        profile: profile.name,
+      }),
+    )
+    const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
+    return { code: 0, stdout: `profile=${profileName}\nunit=${installed.label}\n`, stderr: '' }
   })
 }
 
@@ -1745,10 +1569,8 @@ async function runDarwinUninstall(profile: DaemonControlProfile, deps: DaemonCon
     if (pre.launchdFacts === undefined) {
       throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd plist facts are unavailable; refusing to uninstall')
     }
-    // A same-profile plist from an older installed build is still this
-    // Profile's own LaunchAgent: explicit uninstall must be able to remove it
-    // without installing the old package again. Ownership is already proven by
-    // the label/scope/profile identity above.
+    // A same-scope plist remains this Profile's LaunchAgent: ownership is
+    // already proven by its label, owner marker and full scope.
     const service = pre.launchdService
     if (service?.kind === 'unknown') {
       throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job state is not recognizable; refusing to uninstall')
