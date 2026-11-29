@@ -104,6 +104,29 @@ export type ProcessHostScenario =
   | 'shell-execution' | 'shell-sandbox' | 'shell-lifecycle'
   | 'client-file-upload' | 'host-command-attachments'
   | 'history-search' | 'history-queue'
+  | 'model-defaults' | 'session-policy' | 'session-policy-replay'
+
+export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read'
+
+export type QualificationTuiPreferencesControl =
+  | {
+      op: 'qualification-tui-preferences'
+      requestId: string
+    }
+  | {
+      op: 'qualification-tui-preferences'
+      requestId: string
+      tuiPreferencesField: 'theme'
+      tuiPreferencesValue: 'dark' | 'light'
+      tuiPreferencesRevision: number
+    }
+  | {
+      op: 'qualification-tui-preferences'
+      requestId: string
+      tuiPreferencesField: 'footer'
+      tuiPreferencesValue: 'compact' | 'custom'
+      tuiPreferencesRevision: number
+    }
 
 /** A bounded read-authority operation: the Supervisor owns the concrete wire values. */
 export type ProcessReadAuthorityRequest =
@@ -320,6 +343,7 @@ export interface SplitProcessClient {
   releaseHmrHold(): void
   readonly holdBarrierPath: string | null
   readonly serializeBarrierPath: string | null
+  readonly presetRosterFailMarkerPath: string | null
   readonly terminalKind: ProcessClientTerminalMode
   /** Send SIGKILL only to the exact live business PID of a business-kill Client. */
   killBusiness(): Promise<{ pid: number; birth: string; signal: 'SIGKILL' }>
@@ -556,6 +580,7 @@ export interface StartProcessClientOptions {
   rows?: number
   hmr?: 'replace' | 'mount-failure' | 'hold'
   dropPromptAck?: true
+  settingsFault?: ProcessClientSettingsFault
   terminal?: ProcessClientTerminalMode
   startupStop?: ProcessStartupStopStage
   expectedFailure?: ProcessClientExpectedFailure
@@ -609,6 +634,7 @@ export type QualificationClientMode =
   | 'cross-home-seat-refusal'
   | 'peer-stale-question'
   | 'peer-stale-approval'
+  | 'peer-preferences'
 
 export type DiscoveryRefusal =
   | 'registry-symlink'
@@ -781,13 +807,15 @@ export interface SplitProcessScene {
   entryStatus(handle: QualificationClientHandle): Promise<EntryRecord>
   qualificationControl(
     handle: QualificationClientHandle,
-    control: {
-      op: 'qualification-host-foundation' | 'qualification-drop-websocket'
-      requestId: string
-      workspacePath?: string
-      workspaceResume?: true
-      schedule?: true
-    },
+    control:
+      | {
+          op: 'qualification-host-foundation' | 'qualification-drop-websocket'
+          requestId: string
+          workspacePath?: string
+          workspaceResume?: true
+          schedule?: true
+        }
+      | QualificationTuiPreferencesControl,
   ): Promise<void>
   signalEntry(handle: EntryQualificationHandle | SplitProcessHostHandle, signal: EntrySignal | 'SIGHUP'): Promise<void>
   finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryTerminalFacts>
@@ -953,6 +981,7 @@ class ProcessClient implements SplitProcessClient {
   readonly ready: SplitProcessClientReady
   readonly holdBarrierPath: string | null
   readonly serializeBarrierPath: string | null
+  readonly presetRosterFailMarkerPath: string | null
   readonly terminalKind: ProcessClientTerminalMode
   readonly #scene: ProcessScene
   #closed = false
@@ -971,6 +1000,9 @@ class ProcessClient implements SplitProcessClient {
     this.serializeBarrierPath = payload.serializeBarrierPath === null || payload.serializeBarrierPath === undefined
       ? null
       : String(payload.serializeBarrierPath)
+    this.presetRosterFailMarkerPath = payload.presetRosterFailMarkerPath === null || payload.presetRosterFailMarkerPath === undefined
+      ? null
+      : String(payload.presetRosterFailMarkerPath)
     this.terminalKind = (payload.terminal ?? 'normal') as ProcessClient['terminalKind']
   }
 
@@ -1633,13 +1665,15 @@ class ProcessScene implements SplitProcessScene {
 
   async qualificationControl(
     handle: QualificationClientHandle,
-    control: {
-      op: 'qualification-host-foundation' | 'qualification-drop-websocket'
-      requestId: string
-      workspacePath?: string
-      workspaceResume?: true
-      schedule?: true
-    },
+    control:
+      | {
+          op: 'qualification-host-foundation' | 'qualification-drop-websocket'
+          requestId: string
+          workspacePath?: string
+          workspaceResume?: true
+          schedule?: true
+        }
+      | QualificationTuiPreferencesControl,
   ): Promise<void> {
     await this.request('QUALIFICATION_CLIENT_CONTROL', {
       entryId: handle.entryId,
@@ -1757,6 +1791,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.rows === undefined ? {} : { rows: options.rows }),
       ...(options.hmr === undefined ? {} : { hmr: options.hmr }),
       ...(options.dropPromptAck === undefined ? {} : { dropPromptAck: options.dropPromptAck }),
+      ...(options.settingsFault === undefined ? {} : { settingsFault: options.settingsFault }),
       ...(options.terminal === undefined ? {} : { terminal: options.terminal }),
       ...(options.startupStop === undefined ? {} : { startupStop: options.startupStop }),
       ...(options.expectedFailure === undefined ? {} : { expectedFailure: options.expectedFailure }),
