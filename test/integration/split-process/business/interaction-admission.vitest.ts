@@ -483,9 +483,11 @@ test('settles one ordinary shared Question and leaves the loser late key in its 
 
     await answerQuestion(scene, host, clientA, sessionX, callId as string, workIndex, eventIndex,
       'ordinary Question answer')
-    expect(workEvents(host).slice(workIndex).some(event =>
-      event.kind === 'question answered' && event.sessionId === sessionX),
-    'ordinary Question: no settled answer from the real workload').toBe(true)
+    await scene.waitForSessionEvent(sessionX, eventIndex,
+      event => event.type === 'assistant/message' && Array.isArray(event.data?.message?.content)
+        && event.data.message.content.some((part: Record<string, any>) =>
+          typeof part?.text === 'string' && part.text.includes('question answered')),
+      'ordinary Question: durable answer from the real workload')
     await waitFrame(clientA, 'question answered', 'ordinary Question: A reads the settled answer')
     await waitFrame(clientB, 'question answered', 'ordinary Question: B reads the settled answer')
     await waitFrameGone(clientB, '[1] Proceed', 'ordinary Question: loser modal withdrawn')
