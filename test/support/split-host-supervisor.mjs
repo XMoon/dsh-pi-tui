@@ -775,12 +775,12 @@ function hostLedger() {
   return hosts.map(publicHostFacts)
 }
 
-function syncHostReceipt() {
-  const update = { hosts: hostLedger() }
+function syncHostReceipt(update = {}) {
+  const snapshot = { ...update, hosts: hostLedger() }
   // The receipt's `host` row is the ONE accepted live Host, never the latest
   // contender: concurrent attempts are a ledger, not the Scene owner.
-  if (activeHost !== undefined) update.host = publicHostFacts(activeHost)
-  writeReceipt(update)
+  if (activeHost !== undefined) snapshot.host = publicHostFacts(activeHost)
+  writeReceipt(snapshot)
 }
 
 function publicQualificationClientFacts(handle) {
@@ -809,8 +809,8 @@ function publicQualificationClientFacts(handle) {
   }
 }
 
-function syncQualificationClientReceipt() {
-  writeReceipt({ qualificationClients: qualificationClients.map(publicQualificationClientFacts) })
+function syncQualificationClientReceipt(update = {}) {
+  writeReceipt({ ...update, qualificationClients: qualificationClients.map(publicQualificationClientFacts) })
 }
 
 /** Bounded TERM -> KILL reclaim of the ONE Supervisor-owned qualification Client. */
@@ -1899,8 +1899,9 @@ function publicProcessClientFacts(handle) {
   }
 }
 
-function syncProcessClientsReceipt() {
+function syncProcessClientsReceipt(update = {}) {
   writeReceipt({
+    ...update,
     processClients: processClients.map(publicProcessClientFacts),
     processNativeOperations: nativeOperationsInFlight(),
   })
@@ -5247,8 +5248,7 @@ async function handleStartHost(message) {
     workerPid: receipt.worker?.pid,
     workRoot,
   })
-  syncHostReceipt()
-  writeReceipt({ phase: 'HOST_SPAWNED' })
+  syncHostReceipt({ phase: 'HOST_SPAWNED' })
   progress(message.requestId, 'HOST_SPAWNED', { hostId, generation, pid: child.pid ?? null, workRoot })
   if (scene.kind === 'process') {
     // The durable checkpoint (host PID/birth/group and, once known, the seat)
@@ -5327,8 +5327,7 @@ async function handleStartHost(message) {
   }
   handle.ready = ready
   handle.businessPid = ready.pid ?? null
-  syncHostReceipt()
-  writeReceipt({ phase: 'HOST_READY' })
+  syncHostReceipt({ phase: 'HOST_READY' })
   return {
     hostId,
     generation,
@@ -5595,8 +5594,7 @@ async function handleUpgradeProbeSideNewClientHostFoundation(message) {
     hostBuildId: host.buildId,
     clientBuildId: sideNew.buildId,
   })
-  syncQualificationClientReceipt()
-  writeReceipt({ phase: 'QUALIFICATION_CLIENT_ACTIVE' })
+  syncQualificationClientReceipt({ phase: 'QUALIFICATION_CLIENT_ACTIVE' })
   if (process.env.SPLIT_VITEST_UPGRADE_KILL_POINT === 'qualification-client-active') {
     await waitForWorkerKillBarrier()
     throw new Error('UPGRADE_PROBE_SIDE_NEW_CLIENT_HOST_FOUNDATION: worker was killed at the qualification-client-active barrier')
@@ -6246,8 +6244,7 @@ function assertProcessClientActiveHost(handle, label) {
   }
   if (handle.readyHost !== undefined) {
     assertHostIdentityMatchesKernel(handle.readyHost, host.child.pid, `${label} ready Host`)
-    if (handle.readyHost.hostPid !== host.child.pid
-      || handle.readyHost.instanceId !== host.ready?.localHost?.instanceId) {
+    if (handle.readyHost.instanceId !== host.ready?.localHost?.instanceId) {
       throw new Error(`${label}: the authenticated Host identity changed`)
     }
   }
@@ -6292,8 +6289,7 @@ async function completeProcessClientNativeTerminal(handle, expected, label) {
   handle.closed = true
   handle.closedAt = now()
   handle.closeFailure = undefined
-  syncProcessClientsReceipt()
-  writeReceipt({ phase: 'PROCESS_CLIENT_CLOSED' })
+  syncProcessClientsReceipt({ phase: 'PROCESS_CLIENT_CLOSED' })
   return exit
 }
 
@@ -6707,8 +6703,7 @@ async function handleStartProcessClient(message) {
     expectedEntry: handle.expectedEntry,
     expectedBuildId: handle.expectedBuildId,
   })
-  syncProcessClientsReceipt()
-  writeReceipt({ phase: 'PROCESS_CLIENT_RESERVED' })
+  syncProcessClientsReceipt({ phase: 'PROCESS_CLIENT_RESERVED' })
   await processProbeHold('client-reserved-before-spawn', {
     clientId,
     label,
@@ -6823,8 +6818,7 @@ async function handleStartProcessClient(message) {
   if (handle.owner !== undefined) {
     handle.ptyOwnerFacts = assertProcessPtyOwnerMaster(handle, handle.shellPid, `${label} PTY Owner`)
   }
-  syncProcessClientsReceipt()
-  writeReceipt({ phase: 'PROCESS_CLIENT_OPENED' })
+  syncProcessClientsReceipt({ phase: 'PROCESS_CLIENT_OPENED' })
   if (lifecycleClosed || disconnected) {
     await reclaimProcessClient(handle, 'START_PROCESS_CLIENT after a closed lifecycle')
     throw new Error('START_PROCESS_CLIENT: the Supervisor lifecycle closed while the native run was in flight')
@@ -7030,8 +7024,7 @@ async function handleStartProcessClient(message) {
     businessPid: started.pid,
   }
   handle.readyAt = now()
-  syncProcessClientsReceipt()
-  writeReceipt({ phase: 'PROCESS_CLIENT_READY' })
+  syncProcessClientsReceipt({ phase: 'PROCESS_CLIENT_READY' })
   await processProbeHold('fallback-host-ready', {
     clientId,
     label,
@@ -7571,7 +7564,6 @@ async function handleSignalProcessClient(message) {
       hostPid: host.child.pid, hostInstanceId: host.ready.localHost.instanceId,
       signal,
     })
-    writeReceipt({})
     syncProcessClientsReceipt()
     return { clientId: handle.clientId, signal, pid: business.identity.pid, birth: business.birth }
   }
@@ -7595,18 +7587,14 @@ async function handleSignalProcessClient(message) {
     }
   }
   if (signal === 'SIGINT' || signal === 'SIGTERM') {
-    const record = await waitForProcessClientRecord(handle,
+    await waitForProcessClientRecord(handle,
       value => value?.m4a0 === 'signal' && value.signal === signal && value.pid === business.identity.pid,
       `${handle.label} ${signal} admission`, 30_000)
-    if (record.pid !== business.identity.pid) {
-      throw new Error(`SIGNAL_PROCESS_CLIENT: the ${signal} record came from another PID`)
-    }
   } else if (signal === 'SIGUSR1') {
-    const record = await waitForProcessClientRecord(handle,
+    await waitForProcessClientRecord(handle,
       value => value?.m4b2s === 'qualification' && value.op === 'drop-websocket'
         && value.pid === business.identity.pid,
       `${handle.label} SIGUSR1 mux drop`, 30_000)
-    if (record.pid !== business.identity.pid) throw new Error('SIGNAL_PROCESS_CLIENT: the mux-drop record came from another PID')
   }
   syncProcessClientsReceipt()
   return { clientId: handle.clientId, signal, pid: business.identity.pid, birth: business.birth }
@@ -7687,8 +7675,7 @@ async function handleProcessClientTerminalLoss(message) {
   handle.closed = true
   handle.closedAt = now()
   handle.closeFailure = undefined
-  syncProcessClientsReceipt()
-  writeReceipt({ phase: 'PROCESS_CLIENT_CLOSED' })
+  syncProcessClientsReceipt({ phase: 'PROCESS_CLIENT_CLOSED' })
   return {
     clientId: handle.clientId,
     kind: 'owner-loss',
@@ -7734,8 +7721,7 @@ async function handleCloseProcessClient(message) {
       handle.closed = true
       handle.closedAt = now()
       handle.closeFailure = undefined
-      syncProcessClientsReceipt()
-      writeReceipt({ phase: 'PROCESS_CLIENT_CLOSED' })
+      syncProcessClientsReceipt({ phase: 'PROCESS_CLIENT_CLOSED' })
       return {
         clientId: handle.clientId,
         kind: 'owner-loss',
@@ -7795,8 +7781,7 @@ async function handleCloseProcessClient(message) {
     handle.closed = true
     handle.closedAt = now()
     handle.closeFailure = undefined
-    syncProcessClientsReceipt()
-    writeReceipt({ phase: 'PROCESS_CLIENT_CLOSED' })
+    syncProcessClientsReceipt({ phase: 'PROCESS_CLIENT_CLOSED' })
     return {
       clientId: handle.clientId,
       kind: 'native',
@@ -8068,8 +8053,9 @@ function publicLaunchFacts(handle) {
   }
 }
 
-function syncPublicLaunchReceipt() {
+function syncPublicLaunchReceipt(update = {}) {
   writeReceipt({
+    ...update,
     publicLaunches: publicLaunches.map(publicLaunchFacts),
     publicHosts: publicHosts.map(publicDaemonHostFacts),
   })
@@ -8190,8 +8176,7 @@ function finishPublicRefusal(handle, outcome) {
   handle.exitResult = outcome.exit
   handle.exitText = outcome.text
   handle.verifiedTerminal = { kind: 'native', code: outcome.exit.code, signal: outcome.exit.signal }
-  syncPublicLaunchReceipt()
-  writeReceipt({ phase: 'PUBLIC_DAEMON_REFUSED' })
+  syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_REFUSED' })
   return { ...publicLaunchReturnFacts(handle), exit: outcome.exit, text: outcome.text }
 }
 
@@ -9298,8 +9283,7 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
     handle.shellPid = Number.isInteger(opened.shell_pid) ? opened.shell_pid : null
     handle.shellIdentity = captureShellIdentity(handle.shellPid, `${label} public shell`)
     handle.shellTty = capturePublicShellTty(handle.shellPid, `${label} public shell`)
-    syncPublicLaunchReceipt()
-    writeReceipt({ phase: 'PUBLIC_DAEMON_OPENED' })
+    syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_OPENED' })
     if (handle.backend === 'wire-local' || handle.backend === '') {
       const exit = await waitForTerminalExit(handle.terminal, `${label} illegal backend`, 60_000)
       return finishPublicRefusal(handle, {
@@ -9365,8 +9349,7 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
         ? await waitForPublicWorkspaceSurface(handle, `${label} direct workspace surface`)
         : await waitForPublicUsableSurface(handle, `${label} direct surface`)
       handle.readyAt = now()
-      syncPublicLaunchReceipt()
-      writeReceipt({ phase: 'PUBLIC_DAEMON_READY' })
+      syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_READY' })
       return publicLaunchReturnFacts(handle)
     }
     let clientOutcome
@@ -9378,8 +9361,7 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
           ? await waitForPublicWorkspaceSurface(handle, `${label} persisted-direct workspace surface`)
           : await waitForPublicUsableSurface(handle, `${label} persisted-direct surface`)
         handle.readyAt = now()
-        syncPublicLaunchReceipt()
-        writeReceipt({ phase: 'PUBLIC_DAEMON_READY' })
+        syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_READY' })
         return publicLaunchReturnFacts(handle)
       }
       clientOutcome = { kind: 'process', process: kind.client }
@@ -9439,8 +9421,7 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
     if (hostChild !== undefined) {
       const host = registerPublicHostCandidate(hostChild, handle, 'client-direct-child-before-registry')
       handle.host = host
-      syncPublicLaunchReceipt()
-      writeReceipt({ phase: 'PUBLIC_DAEMON_HOST_CAPTURED' })
+      syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_HOST_CAPTURED' })
     }
     const registryPath = join(processScope.dir, 'instance.json')
     handle.registryAbsentAfter = publicPathPresence(registryPath, `${label}: registry absence after capture`) === 'absent'
@@ -9493,8 +9474,7 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
       host.published = true
       host.winner = true
     }
-    syncPublicLaunchReceipt()
-    writeReceipt({ phase: 'PUBLIC_DAEMON_HOST_AUTHENTICATED' })
+    syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_HOST_AUTHENTICATED' })
     if (loaderDumpPath !== undefined) {
       handle.loaderRows = await waitForPublicLoaderRows(handle, loaderDumpPath, `${label} Loader dump`)
       syncPublicLaunchReceipt()
@@ -9503,8 +9483,7 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
       ? await waitForPublicWorkspaceSurface(handle, `${label} daemon workspace surface`)
       : await waitForPublicUsableSurface(handle, `${label} daemon surface`))
     handle.readyAt = now()
-    syncPublicLaunchReceipt()
-    writeReceipt({ phase: 'PUBLIC_DAEMON_READY' })
+    syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_READY' })
     if (pair !== undefined) {
       pair.loserSettled ??= settlePublicPairLosers(pair)
       await pair.loserSettled
@@ -9773,8 +9752,7 @@ async function handlePublicDaemonClose(message) {
   handle.terminalOutcome = verifiedExit ? 'native-exit' : 'unknown-abort'
   handle.closeSettlement.resolve()
   handle.closeSettledAt = now()
-  syncPublicLaunchReceipt()
-  writeReceipt({ phase: 'PUBLIC_DAEMON_CLOSED' })
+  syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_CLOSED' })
   return publicLaunchFacts(handle)
 }
 
@@ -10564,9 +10542,8 @@ async function handlePublicDaemonStop(message) {
   host.normalStop = true
   host.stoppedAt = now()
   handle.hostStopped = { at: host.stoppedAt, exit: helper.exitResult, fields: parseDaemonStatusFields(helper.outputText ?? '') }
-  syncPublicLaunchReceipt()
   appendNote('public-daemon-host-stopped', { launchId: handle.launchId, hostPid: host.pid, hostBirth: host.birth, instanceId: host.instanceId })
-  writeReceipt({})
+  syncPublicLaunchReceipt()
   return publicDaemonHostFacts(host)
 }
 
@@ -12018,8 +11995,7 @@ async function handleStartHostAttempts(message) {
       throw new Error(`START_HOST_ATTEMPTS: ${label} produced no readable kernel identity at spawn`)
     }
   }
-  syncHostReceipt()
-  writeReceipt({ phase: count > 1 ? 'HOST_CONTENDERS_SPAWNED' : 'HOST_ATTEMPT_SPAWNED' })
+  syncHostReceipt({ phase: count > 1 ? 'HOST_CONTENDERS_SPAWNED' : 'HOST_ATTEMPT_SPAWNED' })
   if (mode === 'seat-conflict') {
     await waitForEntryEnvironment(attempts[0], scratchTarget, 'START_HOST_ATTEMPTS')
     attempts[0].observedScratchEnv = scratchTarget
@@ -12452,8 +12428,7 @@ async function handleStartQualificationClients(message) {
       })
     }
   }
-  syncQualificationClientReceipt()
-  writeReceipt({ phase: 'QUALIFICATION_CLIENTS_SPAWNED' })
+  syncQualificationClientReceipt({ phase: 'QUALIFICATION_CLIENTS_SPAWNED' })
   await processProbeHold('qualification-client-spawned', {
     count,
     clients: clients.map(handle => ({
@@ -13032,8 +13007,7 @@ async function handleFinishEntry(message) {
       records: entryRecordsOf(handle).records,
       stderrMarkers: entryStderrMarkers(handle),
     }
-    syncHostReceipt()
-    writeReceipt({ phase: 'ENTRY_FINISHED' })
+    syncHostReceipt({ phase: 'ENTRY_FINISHED' })
     return handle.terminal
   }
   if (isHostEntry) exit = await finishHostAttempt(handle)
@@ -13067,9 +13041,8 @@ async function handleFinishEntry(message) {
     records: entryRecordsOf(handle).records,
     stderrMarkers: entryStderrMarkers(handle),
   }
-  if (handle.kind === 'qualification-client') syncQualificationClientReceipt()
-  else syncHostReceipt()
-  writeReceipt({ phase: 'ENTRY_FINISHED' })
+  if (handle.kind === 'qualification-client') syncQualificationClientReceipt({ phase: 'ENTRY_FINISHED' })
+  else syncHostReceipt({ phase: 'ENTRY_FINISHED' })
   return handle.terminal
 }
 
@@ -13116,8 +13089,7 @@ async function handleAcceptHostWinner(message) {
   handle.acceptedHost = true
   activeHost = handle
 
-  syncHostReceipt()
-  writeReceipt({ phase: 'HOST_READY' })
+  syncHostReceipt({ phase: 'HOST_READY' })
   return {
     hostId: handle.hostId,
     entryId: handle.entryId,
