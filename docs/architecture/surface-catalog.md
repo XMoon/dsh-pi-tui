@@ -8,14 +8,16 @@ The TUI command registry is layered: global definitions are visible to every
 agent, and definitions registered through an agent-scoped context are visible
 only to that agent (they can shadow same-name globals). The skill catalog is
 agent-scoped too (`agentPresets.serviceFor(agent, 'skills')`), and only
-human-invocable skills may reach a human entry. A cold start with no `--session`
-has no agent, so global commands and the effective preset's human skills must
-be discoverable without creating an Agent, a Session or a Turn.
+human-invocable skills may reach a human entry. When a surface has no live
+Session (Direct cold start, unselected Workspace, explicit CLI browse/lookup/continue,
+sessionless reexec, or refused activation), global commands and the effective
+preset's human skills must remain discoverable without creating an Agent, a
+Session or a Turn.
 
 ## Cold discovery: the standing scope
 
-Opening a sessionless TUI or reading a catalog creates no Agent or Session
-and writes no Session event. There is no catalog probe. A probe session would be created through
+Catalog discovery itself never creates an Agent or Session and writes no Session
+event. There is no catalog probe. A probe session would be created through
 `agents.create()` and the base permission preset writes three durable knob
 events on `session/created`, so a probe both fails the zero-event gate and
 leaves a durable artifact. The cold surface is read through the preset's standing scope. There is no probe
@@ -34,11 +36,17 @@ the TUI never fails to start.
 Direct prefetches the resumed Agent's effective catalog, or the sessionless
 standing human-skill catalog, before mounting; successful snapshots install
 synchronously before the first input. The resumed catalog path is read-only.
-Remote instead reads the resumed Session's live catalog during surface
-initialization, or refreshes the standing catalog after Host Workspace preflight
-confirms a WorkspaceId. A new Workspace target refreshes that standing catalog.
-The first real Session's live refresh is awaited before its first submission;
-a failed read keeps the truthful degradation/transition state.
+Remote reads the resumed Session's live catalog during surface initialization;
+for a normal public daemon launch with a confirmed Host Workspace (and no
+explicit CLI resume/browse/continue intent), Remote runs one first-owner
+actual-id activation and installs that owner's live catalog without a redundant
+standing refresh. True sessionless Remote paths (unselected Workspace, explicit
+CLI Browser/lookup/continue, sessionless reexec, or refused activation) keep
+the standing catalog path after Host Workspace confirmation and never create an
+Agent for catalog discovery. The first real Session's live refresh is awaited
+before its first submission; a failed or unconfirmed read keeps the committed
+owner degraded until a subsequent live refresh (`/reload` or live invalidation
+on the current transport generation) confirms readiness.
 
 ## Refresh ownership
 

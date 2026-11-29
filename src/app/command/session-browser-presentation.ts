@@ -206,6 +206,13 @@ export type SessionBrowserNewSessionSettlement =
   | { readonly kind: 'not-committed' }
   | { readonly kind: 'cancelled' }
 
+export interface SessionBrowserAddDirectoryOptions {
+  /** True only when invoked from the sessionless `Choose workspace` chooser's
+   *  explicit Verify gesture (equivalent to explicit Use); ordinary Browser
+   *  Add leaves this unset/false and never creates a Session. */
+  readonly activateOnSuccess?: boolean
+}
+
 export interface SessionBrowserPanelRequest {
   readonly subject: SessionBrowserSubject
   readonly initialDirectoryChooser?: boolean
@@ -215,7 +222,11 @@ export interface SessionBrowserPanelRequest {
   readonly onResumeIntent: (intent: SessionBrowserResumeIntent) => void
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onNewSession?: (workspaceId: string, settle?: (outcome: SessionBrowserNewSessionSettlement) => void) => void
-  readonly onAddDirectory?: (path: string, settle: (outcome: SessionBrowserDirectorySettlement) => void) => void
+  readonly onAddDirectory?: (
+    path: string,
+    settle: (outcome: SessionBrowserDirectorySettlement) => void,
+    options?: SessionBrowserAddDirectoryOptions,
+  ) => void
   /** Session Workspace PR3: the ONE read-only Host directory browse seam.
    *  Present ONLY when the composing renderer really supports the inline Host
    *  completion; an absent callback is not wrapped into a fake reader. The

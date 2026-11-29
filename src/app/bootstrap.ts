@@ -1348,6 +1348,11 @@ export function applyRunnerWithRuntime(
       // M6-1/F5-B: the AUTO launch-cwd candidate's live re-proof (absent for a
       // Direct/sessionless launch proposal, whose cwd IS this Host process's).
       ...(autoWorkspaceRevalidate === undefined ? {} : { autoWorkspaceRevalidate }),
+      ...(remoteSources === undefined ? {} : {
+        isConnectionGenerationCurrent: (connectionGeneration: unknown) =>
+          connectionGeneration !== undefined
+          && Object.is(remoteSources.commandSource.connectionGeneration(), connectionGeneration),
+      }),
       surface: {
         warnRetirement: (report) => {
           // The SEMANTIC outcome decides the wording; the backend's phase labels
@@ -1425,7 +1430,9 @@ export function applyRunnerWithRuntime(
               return Promise.resolve()
             }
             return command.refreshLiveCatalogById(sessionId).then(outcome => {
-              if (outcome !== undefined && outcome.kind !== 'applied') {
+              if (outcome === undefined) {
+                readiness?.notReady('catalog refresh unavailable')
+              } else if (outcome.kind !== 'applied') {
                 readiness?.notReady(`catalog refresh ${outcome.kind}`)
               }
             })
@@ -1527,6 +1534,7 @@ export function applyRunnerWithRuntime(
       },
       isScopeCurrent: (scope) => sessionScope.isCurrent(scope),
       captureScope: () => sessionScope.capture(),
+      captureLiveScope: () => sessionScope.captureLive(),
       diag,
     })
     // The fatal startup catch reaches the ONE memoized retirement through this
@@ -2490,7 +2498,9 @@ export function applyRunnerWithRuntime(
             remoteRefoldPending = false
             const handle = remoteIngressHandle
             const sessionId = ownership.currentSessionId()
-            if (cleanedUp || handle === undefined || sessionId === undefined) return
+            const refoldOwner = ownership.owner()
+            const refoldGeneration = ownership.generation()
+            if (cleanedUp || handle === undefined || sessionId === undefined || refoldOwner === undefined) return
             // The old window's working-fold proof is VOID: rehydrateFromWindow
             // re-seeds it from the NEW window's fold.
             invalidateWorkingFold()
@@ -2506,6 +2516,15 @@ export function applyRunnerWithRuntime(
             if (outcome === undefined) continue
             if (handle.acknowledgeWindowRefold(outcome.proof)) {
               surface.setTranscriptSearchCoverage(outcome.hasMore ? 'loaded-history-with-more' : 'loaded-history')
+              // R3-F2: a retained ingress recovers across a Connection rollover
+              // via window refold ack rather than destructive re-init; hand the
+              // exact acknowledged transport generation to first-owner readiness
+              // (a no-op once the owner is already ready).
+              if (ownership.owner() === refoldOwner
+                && ownership.currentSessionId() === sessionId
+                && ownership.generation() === refoldGeneration) {
+                sessionRuntime.markLiveHydrateReady(refoldOwner, refoldGeneration, outcome.proof.generation)
+              }
               return
             }
           }
@@ -2540,7 +2559,10 @@ export function applyRunnerWithRuntime(
       sessionId: string,
       readiness?: { notReady(reason: string): void },
     ): Promise<void> => {
-      if (remoteSources === undefined || cleanedUp) return
+      if (remoteSources === undefined || cleanedUp) {
+        readiness?.notReady(cleanedUp ? 'surface disposed before live hydration' : 'remote live surface sources are unavailable')
+        return
+      }
       const attempt = ++remoteInitAttempt
       disposeRemoteLiveSurface()
       // Re-bind the root scope with the CURRENT carrier (a reconnect may have
@@ -2553,11 +2575,20 @@ export function applyRunnerWithRuntime(
       // its ingress over the newer owner's surface.
       const initGeneration = ownership.generation()
       const hydrate = await presentation.initLiveRemoteSession(sessionId)
-      if (cleanedUp) return
+      if (cleanedUp) {
+        readiness?.notReady('surface disposed during live hydration')
+        return
+      }
       // A newer attempt (a same-id owner commit, another retry) superseded this
       // one while it hydrated: it must not install anything.
-      if (attempt !== remoteInitAttempt) return
-      if (ownership.currentSessionId() !== sessionId || ownership.generation() !== initGeneration) return
+      if (attempt !== remoteInitAttempt) {
+        readiness?.notReady('live hydration attempt was superseded')
+        return
+      }
+      if (ownership.currentSessionId() !== sessionId || ownership.generation() !== initGeneration) {
+        readiness?.notReady('live owner changed during hydration')
+        return
+      }
       // An uncommitted hydrate means either a superseded owner (fenced above)
       // or an unavailable transport. The latter must NOT complete as a healthy
       // init: without a transcript and without an ingress, only an unrelated
@@ -2683,6 +2714,15 @@ export function applyRunnerWithRuntime(
           requestRemoteWindowRefold(id, reason)
         },
       }, { revision: hydrate.revision, transportToken: hydrate.transportToken })
+      const hydratedOwner = ownership.owner()
+      const hydratedConnGen = remoteSources.commandSource.connectionGeneration()
+      if (hydratedOwner !== undefined
+        && ownership.currentSessionId() === sessionId
+        && ownership.generation() === initGeneration
+        && hydratedConnGen !== undefined
+        && remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, hydrate.transportToken)) {
+        sessionRuntime.markLiveHydrateReady(hydratedOwner, initGeneration, hydratedConnGen)
+      }
       // S3-R0: the Remote ingress now owns event delivery for this committed
       // owner (it is subscribed and its own hydrate→subscribe gap recovery is
       // armed), so the opening journal's pre-commit buffering window is OVER.
@@ -3119,6 +3159,16 @@ export function applyRunnerWithRuntime(
       session: {
         workspaceNextIntent,
         ensureSession: () => sessionRuntime.ensureSession(),
+        ...(remoteSources === undefined ? {} : {
+          activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
+          supersedeFirstActivation: (reason) => sessionRuntime.supersedeFirstActivation(reason),
+          onLiveCatalogApplied: (generation, connectionGeneration) => {
+            const owner = ownership.owner()
+            if (owner !== undefined && ownership.generation() === generation && connectionGeneration !== undefined) {
+              sessionRuntime.markLiveCatalogReady(owner, generation, connectionGeneration)
+            }
+          },
+        }),
         awaitWorkspacePreflight: () => sessionRuntime.awaitWorkspacePreflight(),
         // M6-1/F5-B (review P2): the create-side AUTO evidence check the `/new`
         // path consults at its own consumption boundary.
@@ -4097,6 +4147,12 @@ export function applyRunnerWithRuntime(
       },
       session: {
         ensureSession: () => sessionRuntime.ensureSession(),
+        ...(remoteSources === undefined ? {} : {
+          activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
+          capturePendingFirstActivation: (options) => sessionRuntime.capturePendingFirstActivation(options),
+          isFirstActivationPending: () => sessionRuntime.isFirstActivationPending(),
+          isFirstOwnerDegraded: () => sessionRuntime.isFirstOwnerDegraded(),
+        }),
         beginCommandSettlement: () => sessionRuntime.beginCommandSettlement(),
         abortCommandSettlement: () => sessionRuntime.abortCommandSettlement(),
         settleCommandSettlement: () => sessionRuntime.settleCommandSettlement(),
@@ -4159,6 +4215,11 @@ export function applyRunnerWithRuntime(
               initialDirectoryPath: workspaceNextIntent.snapshot().displayPath,
             })
           },
+         promptWorkspaceSelection: () => {
+           if (workspaceChooserPrompted) return
+           workspaceChooserPrompted = true
+           openRegisteredSessionBrowser?.()
+         },
        },
       ...(history === undefined ? {} : {
         history: {
@@ -5425,6 +5486,17 @@ export function applyRunnerWithRuntime(
           backend.sessionWriter.prompt(sessionId, message, 'queue', options),
       },
     })
+    // RBS-2: normal public daemon launch eligibility is derived solely from
+    // the Client root's launch provenance and the ORIGINAL CLI/config inputs
+    // (never from `startupResumeSessionId === undefined` after a failed/missed
+    // explicit launch or from `programResume` capability).
+    const normalRemoteActivationEligible = remoteSources !== undefined
+      && startupSettlement?.normalPublicLaunch === true
+      && configuredExactSessionId === undefined
+      && sessionLaunch === undefined
+    const shouldActivateRemoteOnLaunch = normalRemoteActivationEligible
+      && ownership.currentSessionId() === undefined
+      && workspaceNextIntent.snapshot().intent !== undefined
     // The startup surface: a resumed session initializes everything; the
     // deferred path shows the pre-session invitation until the first message.
     const startupAgent = agentNow()
@@ -5444,10 +5516,12 @@ export function applyRunnerWithRuntime(
         status.refresh()
         status.refreshTerminalTitle()
         status.refreshTerminalCwd()
-        runDetached('first workspace preflight', async () => {
-          await sessionRuntime.preflightWorkspace()
-          status.updateWelcomeCard()
-        }, { diag, sessionId: () => ownership.currentSessionId() })
+        if (!shouldActivateRemoteOnLaunch) {
+          runDetached('first workspace preflight', async () => {
+            await sessionRuntime.preflightWorkspace()
+            status.updateWelcomeCard()
+          }, { diag, sessionId: () => ownership.currentSessionId() })
+        }
       }
     } else if (startupAgent !== undefined) {
       // The initial owner's catalog was prefetched before mount: no
@@ -5474,7 +5548,10 @@ export function applyRunnerWithRuntime(
     // SAME coordinator refresh the Sessions directory actions use. Without a
     // confirmed Workspace the read stays a local incomplete projection (the
     // command surface never sends the Client cwd to the Host).
-    if (remoteSources !== undefined && ownership.currentSessionId() === undefined) {
+    // RBS-2: skip the standing refresh on normal launch activation — the
+    // activation transaction itself installs the live catalog for the actual
+    // committed owner.
+    if (remoteSources !== undefined && ownership.currentSessionId() === undefined && !shouldActivateRemoteOnLaunch) {
       runOwned('sessionless standing catalog refresh', async () => {
         await sessionRuntime.awaitWorkspacePreflight()
         // A Session committed while the preflight awaited owns the live
@@ -5715,6 +5792,55 @@ export function applyRunnerWithRuntime(
     // wiring is installed. The Question/Approval attach just below is NOT a
     // prerequisite — it owns modals, not the input projection. A no-op on the
     // PiTui branch.
+    // RBS-2: arm the ONE normal-launch Remote first-owner activation flight
+    // SYNCHRONOUSLY after command registration and event wiring and BEFORE
+    // `bindRendererInput()`, without awaiting Host IO in the startup path.
+    if (shouldActivateRemoteOnLaunch
+      && ownership.currentSessionId() === undefined
+      && !lifecycleController.signal.aborted
+      && !cleanedUp) {
+      const launchActivation = sessionRuntime.activateFirstSession('launch')
+      if (!(compatibleOtherBuild && startupSettlement?.authenticatedBuilds?.initialSurface === true)) {
+        surface.display.notify('Preparing session…', 'info')
+      }
+      runOwned('first session activation', () => launchActivation.promise, {
+        diag,
+        sessionId: () => ownership.currentSessionId(),
+        isCancellation: () => lifecycleController.signal.aborted,
+        onResult: (settled) => {
+          if (cleanedUp || lifecycleController.signal.aborted) return
+          status.updateWelcomeCard()
+          status.refresh()
+          if (settled.kind === 'ready' || settled.kind === 'superseded') return
+          // If normal launch activation refused/failed before creating a live
+          // owner while a confirmed Host Workspace exists, restore the standing
+          // catalog path once so true sessionless capability stays available.
+          if (ownership.currentSessionId() === undefined
+            && workspaceNextIntent.snapshot().intent?.kind === 'workspace-id') {
+            runOwned('refused activation standing catalog refresh', () => command.runner().refreshStandingCatalog(
+              command.runner().effectivePresetId,
+              'invalidation',
+            ), {
+              diag,
+              sessionId: () => ownership.currentSessionId(),
+              onResult: (outcome) => {
+                if (outcome !== undefined && outcome.kind === 'applied' && outcome.notice !== undefined) {
+                  surface.display.notify(outcome.notice, 'error')
+                }
+              },
+            })
+          }
+          if (settled.joinedByInput === true) return
+          surface.display.notify(settled.message, 'error')
+        },
+        onError: (error) => {
+          if (cleanedUp || lifecycleController.signal.aborted) return
+          status.updateWelcomeCard()
+          status.refresh()
+          surface.display.notify(safeErrorMessage(error), 'error')
+        },
+      })
+    }
     surface.bindRendererInput()
     // The approval/question presentation providers are A4-7 surface-owned
     // (`surface.attachInteraction`, plan §13.3/§16). The runner injects only

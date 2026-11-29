@@ -47,6 +47,7 @@ import type {
 /** The runner operations the session commands consume. */
 type SessionCommandRunner = Pick<
   TuiCommandRunner,
+  | 'activateFirstSession'
   | 'agents'
   | 'awaitPendingDefaultWrite'
   | 'backendKind'
@@ -74,6 +75,7 @@ type SessionCommandRunner = Pick<
   | 'sessionBrowserPresentation'
   | 'sessionWriter'
   | 'signal'
+  | 'supersedeFirstActivation'
   | 'switchSession'
   | 'switchSessionOutcome'
   | 'transitionTo'
@@ -346,8 +348,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           },
         }),
         ...(request.onAddDirectory === undefined ? {} : {
-          onAddDirectory: (path: string, settle: (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => {
-            if (!state.disposed) request.onAddDirectory?.(path, settle)
+          onAddDirectory: (
+            path: string,
+            settle: (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
+            addOptions?: import('../../app/command/session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
+          ) => {
+            if (!state.disposed) request.onAddDirectory?.(path, settle, addOptions)
           },
         }),
         // PR3: the optional Host browse read crosses only when this request
@@ -506,6 +512,28 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
          workspaceNextIntent.setResolvedWorkspace(workspaceId, canonicalPath)
          runner.updateWelcomeCard()
          if (runner.currentSessionId !== undefined) return
+         if (runner.backendKind === 'remote' && runner.activateFirstSession !== undefined) {
+           // Register the activation flight SYNCHRONOUSLY before chooser close/focus
+           // callbacks run, so any immediate input joins this same attempt.
+           const attempt = runner.activateFirstSession('use')
+           notify('Preparing session…', 'info')
+           runOwned('workspace use activation', () => attempt.promise, {
+             diag: runner.diag,
+             sessionId: () => runner.currentSessionId,
+             isCancellation: () => runner.signal.aborted,
+             onResult: (settled) => {
+               runner.updateWelcomeCard()
+               if (settled.kind === 'ready' || settled.kind === 'superseded') return
+               if (settled.joinedByInput === true) return
+               notify(sanitizeTerminalText(settled.message), 'error')
+             },
+             onError: (error) => {
+               runner.updateWelcomeCard()
+               notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
+             },
+           })
+           return
+         }
          runOwned(
            'workspace standing catalog refresh',
            () => runner.refreshStandingCatalog(runner.effectivePresetId, 'invalidation'),
@@ -519,7 +547,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
            },
          )
        },
-       onAddDirectory: (path, settle) => {
+       onAddDirectory: (path, settle, addOptions) => {
          const token = workspaceNextIntent.beginPathVerification(path)
          let settled = false
          const finish = (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement): void => {
@@ -535,6 +563,30 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
              if (!token.isCurrent()) return
              workspaceNextIntent.commitVerifiedPath(token, resolved.workspaceId, resolved.path)
              runner.updateWelcomeCard()
+             if (addOptions?.activateOnSuccess === true
+               && runner.backendKind === 'remote'
+               && runner.currentSessionId === undefined
+               && runner.activateFirstSession !== undefined) {
+               const attempt = runner.activateFirstSession('use')
+               finish({ kind: 'registered', workspaceId: resolved.workspaceId, path: resolved.path })
+               notify('Preparing session…', 'info')
+               runOwned('workspace verify activation', () => attempt.promise, {
+                 diag: runner.diag,
+                 sessionId: () => runner.currentSessionId,
+                 isCancellation: () => runner.signal.aborted,
+                 onResult: (result) => {
+                   runner.updateWelcomeCard()
+                   if (result.kind === 'ready' || result.kind === 'superseded') return
+                   if (result.joinedByInput === true) return
+                   notify(sanitizeTerminalText(result.message), 'error')
+                 },
+                 onError: (error) => {
+                   runner.updateWelcomeCard()
+                   notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
+                 },
+               })
+               return
+             }
              finish({ kind: 'registered', workspaceId: resolved.workspaceId, path: resolved.path })
              if (runner.currentSessionId !== undefined) return
              runOwned(
@@ -567,6 +619,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           settle({ kind: 'cancelled' })
           return
         }
+        runner.supersedeFirstActivation?.('navigation')
         const direct = intent.source === 'direct'
         const fail = (text: string): void => {
           // A closed/replaced INTERACTIVE panel must never paint its late
@@ -977,6 +1030,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           return done({ kind: 'error', text: 'a fresh session is already starting' })
         }
         freshSessionInFlight = true
+        // Explicit New outranks any unpublished automatic first-owner
+        // activation: revoke its takeover synchronously before capturing the
+        // navigation scope or awaiting preflight.
+        runner.supersedeFirstActivation?.('navigation')
         // The ORIGINAL session generation/navigation identity, captured
         // SYNCHRONOUSLY: a Direct (`stop-and-quiesce`) navigation stop must
         // address exactly the owner the user chose to leave, never a

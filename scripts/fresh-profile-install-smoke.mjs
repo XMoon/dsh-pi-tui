@@ -282,7 +282,7 @@ async function runPaintedSurface({ workDir, profileDir, harnessDir, env, label, 
     let sawFrame = false
     await waitFor(() => {
       frame = tmux.capturePane()
-      if (/[╭╮╰╯]/u.test(frame) && /type a message|New session|DeepSeek/u.test(frame)) { sawFrame = true; return true }
+      if (/[╭╮╰╯]/u.test(frame) && /type a message|New session|DeepSeek|dsh-pi-tui/u.test(frame)) { sawFrame = true; return true }
       return !tmux.hasSession()
     }, `${label} painted frame`, 180_000)
     assert(sawFrame, `${label}: no painted TUI frame; tail=${frame.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(-800)}`, 'SURFACE_BOOT_FAILURE')
@@ -731,7 +731,7 @@ async function runLiveEvidence({ profile, profileRoot, bundled, workDir, candida
             `the public acp stdio command must own exactly one live installed adapter, saw ${String(liveAdapterCount)}`,
             'A2_QUISCENCE_UNPROVEN')
           const paintedDuring = daemon.tmux.capturePane()
-          assert(/[╭╮╰╯]/u.test(paintedDuring) && /type a message|New session|DeepSeek/u.test(paintedDuring),
+          assert(/[╭╮╰╯]/u.test(paintedDuring) && /type a message|New session|DeepSeek|dsh-pi-tui/u.test(paintedDuring),
             'the TUI frame was no longer painted while the ACP client was attached', 'A2_COEXIST_FAILURE')
         } catch (error) {
           transportFailure = error

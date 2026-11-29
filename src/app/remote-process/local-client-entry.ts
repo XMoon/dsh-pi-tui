@@ -2390,6 +2390,9 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
             ...(reexecHandler === undefined
               ? {}
               : { requestClientReload: () => reexecHandler!.request('manual') }),
+            normalPublicLaunch: launchEnvelope !== undefined
+              && expectedHostInstanceId === undefined
+              && input.mountKind === 'initial',
           }, launchWorkspace)
         })
         await runnerFiber

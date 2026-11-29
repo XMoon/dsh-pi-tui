@@ -39,7 +39,13 @@ idle and never keeps a second Host-running cache.
 `running`, the Remote `SessionSnapshot.running === true`) or a live application
 admission that cannot be called idle (an in-flight submission holding the
 composer, a running user shell). A pending submission without a Session is
-`working`; a live owner without an observable status, a missing Remote
+`working`; background first-owner activation on a normal Remote launch does not
+create a Turn or mark the surface `working`, and immediate controls (`/exit`,
+`/quit`, `/reload-client`), explicit browse/new/resume navigation, and
+global/Client-local controls bypass activation waiting (including while
+post-publication readiness is settling), whereas session-dependent controls
+(`/model`, `/preset`, `/queue`, `/fork`, `/rewind`) bind to the activation
+settlement. A live owner without an observable status, a missing Remote
 `running` bit or a rolled Connection/binding generation is `unknown`. The
 `CommandSurface.sessionRunning ?? false` projection, the transcript `Working`
 row and any cached busy flag are never the authority.

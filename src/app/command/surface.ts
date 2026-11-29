@@ -349,6 +349,9 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     readonly workspaceNextIntent?: TuiCommandRunner['workspaceNextIntent']
     readonly cwd?: string
     ensureSession(): Promise<void>
+    activateFirstSession?: TuiCommandRunner['activateFirstSession']
+    supersedeFirstActivation?: TuiCommandRunner['supersedeFirstActivation']
+    onLiveCatalogApplied?(generation: number, connectionGeneration?: unknown): void
     awaitWorkspacePreflight?(): Promise<void>
     validateAutoWorkspace?(): Promise<boolean>
     withWriter: CommandSessionRuntime['withWriter']
@@ -1333,17 +1336,33 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         ...(deps.remoteCommandSource === undefined ? {} : {
           captureTargetIdentity: () => {
             const sessionId = deps.ownership.currentSessionId()
-            return sessionId === undefined ? undefined : deps.remoteCommandSource!.captureTransportToken(sessionId)
+            if (sessionId === undefined) return undefined
+            const connectionGeneration = deps.remoteCommandSource!.connectionGeneration()
+            if (connectionGeneration === undefined) return undefined
+            return {
+              transportToken: deps.remoteCommandSource!.captureTransportToken(sessionId),
+              connectionGeneration,
+            }
           },
           isTargetCurrent: (identity: unknown) => {
             const sessionId = deps.ownership.currentSessionId()
-            return sessionId !== undefined
-              && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, identity)
+            const captured = identity as { readonly transportToken?: unknown; readonly connectionGeneration?: unknown } | undefined
+            if (sessionId === undefined || captured?.connectionGeneration === undefined) return false
+            return Object.is(deps.remoteCommandSource!.connectionGeneration(), captured.connectionGeneration)
+              && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, captured.transportToken)
+          },
+          onCommitted: (target, identity) => {
+            if (target.kind !== 'agent') return
+            const captured = identity as { readonly connectionGeneration?: unknown } | undefined
+            if (captured?.connectionGeneration === undefined) return
+            deps.session.onLiveCatalogApplied?.(target.key, captured.connectionGeneration)
           },
         }),
         installSnapshot: (next) => installed.installSnapshot(next),
         enterCatalogTransition: () => installed.enterTransition(),
       }, deps.signal, deps.diag)
+      // Single authoritative exit for ALL catalog refreshes (startup, switch,
+      // /reload, reconnect, and passive skills/change invalidations).
       catalogRefreshRequest = (request) => catalogCoordinator!.refresh(request)
       subscribeSkillsChangeEvents()
       // M3-6 PR2 §13.3.3: the Remote-only Connection-generation
@@ -1554,6 +1573,8 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       setTerminalProgressMode: (mode) => deps.surface.setTerminalProgressMode(mode),
       workspaceNextIntent: deps.session.workspaceNextIntent,
       ensureSession: () => deps.session.ensureSession(),
+      ...(deps.session.activateFirstSession === undefined ? {} : { activateFirstSession: deps.session.activateFirstSession }),
+      ...(deps.session.supersedeFirstActivation === undefined ? {} : { supersedeFirstActivation: deps.session.supersedeFirstActivation }),
       awaitWorkspacePreflight: deps.session.awaitWorkspacePreflight === undefined
         ? undefined
         : () => deps.session.awaitWorkspacePreflight!(),

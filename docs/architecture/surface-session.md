@@ -171,10 +171,15 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Host resolve remains the final judge, and dispatches at most one Host
   resolution until it settles; a rejection keeps the text and the previously confirmed intent, while
   a success commits the next-create intent. That chooser returns to the Welcome
-  only after success; ordinary Browser Add returns to Browse, never creates a
-  Session, and its official Verify commits that existing Workspace as the
-  next-create intent — so a sessionless Add IS the standing-Workspace switch
-  (there is no separate Use directory gesture in the ordinary tree).
+  only after success: on a Remote surface with no Session owner, explicit
+  chooser Use (Folder `Enter` or label click) and chooser `Verify` success each
+  start one first-owner activation for the confirmed Workspace before closing
+  (never auto-resubmitting a previously restored draft). Ordinary Browser Add
+  returns to Browse, never creates a Session, and its official Verify commits
+  that existing Workspace as the next-create intent — so a sessionless Add IS
+  the standing-Workspace switch (there is no separate Use directory gesture in
+  the ordinary tree). When a Session is already live, Use/Add only updates the
+  next-create intent without switching or creating.
   `New session` on a Folder reuses the existing `/new` transaction with
   that `workspaceId`, keeps the old Session until the commit, reports a refusal,
   and retires the Browser only after a committed switch.
@@ -187,9 +192,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Folder (the existing Folder-New transaction owns that create). The sessionless
   first ordinary submit follows the same admission only after the submission
   owner restored the exact draft and its attachment references: it enters the
-  existing inline Host editor prefilled with the refused proposal, Verify only
-  commits the next-create Workspace, and the user must submit again for the
-  first Session to be created. `unavailable` (a disconnected or unreadable Host)
+  existing inline Host editor prefilled with the refused proposal; on Direct,
+  Verify only commits the next-create Workspace, while on Remote with no owner
+  chooser Verify activates a blank Session for that confirmed Workspace, and in
+  both cases the user must submit again to send the prompt (never
+  auto-resubmitted). `unavailable` (a disconnected or unreadable Host)
   and `superseded` (a newer generation or selection) never navigate, an unknown
   refusal code is never guessed into one, and no post-selection create failure,
   cancellation, teardown or dropped draft opens a chooser or replays the earlier
