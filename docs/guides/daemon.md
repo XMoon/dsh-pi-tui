@@ -91,19 +91,12 @@ local Named Pipe address. `install` and
 service manager in this contract.
 
 `daemon logs` selects Host-process output only. A Split Client surface that
-fails reports its own controlled line in the terminal and writes a private
+fails reports its own controlled line in the terminal and attempts a private
 incident file at `$DSH_HOME/logs/pi-tui-client/startup-*.log` (`DSH_HOME`
-defaults to `~/.dsh`; `DSH_PI_TUI_LOG=off` suppresses the file). On Windows the
-product-owned incident DIRECTORY receives a protected owner-only DACL when
-created; a newly created incident FILE inherits that directory's ACL and is
-admitted by the shared private-file predicate (the file itself need not carry the
-protected bit). An already existing product object is admitted by the current
-owner SID, a present non-null DACL and no other ordinary-account grant (LocalSystem
-and BUILTIN Administrators remain allowed). The shared `logs` parent may be a
-user-chosen junction/symlink to an
-ordinary directory and is never chmodded or ACL-rewritten. `daemon logs` is not a
-Client log entry. The incident file contains the real stack and private local
-details; review it before sharing.
+defaults to `~/.dsh`; `DSH_PI_TUI_LOG=off` or an empty value suppresses the file).
+See the [private diagnostic contract](../architecture/failure-model.md) for
+file admission, privacy and explicit write failures. The incident file contains
+the real stack and private local details; review it before sharing.
 
 ## Control the official Web frontend from the CLI
 

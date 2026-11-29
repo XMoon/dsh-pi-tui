@@ -16,13 +16,18 @@ ctx.logger is a log line that never exists here.
 
 The Daemon surface Client is a separate process and owns a SEPARATE fatal
 diagnostics contract (`src/app/remote-process/client-fatal-diagnostics.ts`).
-A real surface fatal writes one private incident artifact at
-`$DSH_HOME/logs/pi-tui-client/startup-*.log` (POSIX directory `0700` / file
-`0600`; Windows product-owned directory and file with a protected owner-only
-DACL, while the user's shared `logs` parent is never chmodded or ACL-rewritten)
-with the bounded, redacted error name/code/message/stack and its cause chain.
-The artifact is created only for a real fatal, never for a successful start;
-the terminal receives only one controlled Client line plus the file locator.
+A real surface fatal attempts one private incident artifact at
+`$DSH_HOME/logs/pi-tui-client/startup-*.log` (disabled by `DSH_PI_TUI_LOG=off`
+or an empty value). POSIX uses directory `0700` / file `0600`; Windows creates
+its private directory with a protected owner-only DACL and verifies the file's
+inherited ACL before writing any payload. Windows product-owned objects must
+satisfy the [shared private-object policy](./host-client.md#split-process-local-host-transport).
+The user's shared `logs` parent is never chmodded or ACL-rewritten; on Windows
+it may be a user-chosen junction/symlink resolving to an ordinary directory.
+The artifact contains bounded, redacted error details and cause chains, not a
+shareable report: arbitrary secrets cannot be guaranteed redacted. It is never
+created on successful start. The terminal receives one controlled Client line
+and a locator or explicit disabled/unavailable diagnostic.
 A diagnostic IO failure is best effort: it never replaces the primary error,
 changes its exit code or adds a second stop. The generic `pi-tui-<pid>.log`
 sink above remains the Direct/TUI runtime log and is not this incident file.
@@ -32,20 +37,19 @@ sink above remains the Direct/TUI runtime log and is not this incident file.
 Rule: **never a bare `void somePromise()`**. Two entries, both taking a TASK
 FACTORY that is invoked SYNCHRONOUSLY before the helper returns:
 
-- `runDetached(label, () => task, opts)` — detached work with NO result
-  consumer: settings writes, theme autodetect, skill refresh.
+- `runDetached(label, () => task, opts)` — work with no result consumer;
+  cancellation is DEBUG, other failure is WARN, with notification for a
+  task-classified recoverable failure.
 - `runOwned(label, () => task, { isCancellation?, onResult, onCancel, onError })`
-  — result-consuming main flows: submit/steer dispatch, command execution,
-  local commands, user-shell card settle, the `!` shell-context submit
-  (re-validate → followup; a refused write keeps the card, an unexpected
-  error notifies), session switch, question flows, model-picker selection
-  writes, external editor.
+  — result-consuming work, with the distinct failure phases below.
 
 Why a synchronous factory: ownership actions (e.g. Ctrl+G's `stop()`) take
 effect immediately, and a synchronous throw is converted to a rejection and
 classified like any other failure — nothing escapes classification.
 
 ## The failure phases are distinct (the core trap)
+
+For `runOwned`:
 
 1. **TASK phase** (factory throw / task rejection) — classifies
    cancellations using the error shape (`isCancellation`,
@@ -60,8 +64,8 @@ classified like any other failure — nothing escapes classification.
 3. **`onCancel` / `onError`** are TERMINAL side-effect handlers and the
    task-local classifier. Their own sync/async failures land exactly once in
    the `${label} handler failed` sink, are never re-classified or repeated,
-   and produce zero unhandled rejections. Thrown values are never mutated:
-   primitives, null and frozen errors are carried by an internal wrapper.
+   and produce zero unhandled rejections. Thrown values are never mutated,
+   including primitives, null and frozen errors.
 
 ## Error observation (`src/runtime/process/errors.ts`)
 
@@ -122,15 +126,11 @@ published identity rather than issuing a second attempt.
 
 ## The bare-`void` allowlist (and its static guard)
 
-The ONLY bare-`void` exceptions are the terminal sinks inside
-`src/runtime/process/tasks.ts` (exempt **by filename** in `rules.test.ts` — the helpers'
-own sinks need no marker) and the two lifecycle roots (startup in
-`index.ts`, exit in `app/bootstrap/exit.ts`), which carry an `allowlist` comment on the
-same line. `test/app/rules.test.ts` statically detects COMMON SINGLE-LINE
-`void call()` discards (recursive over `src/`, with matcher self-tests). It
-is deliberately NOT a substitute for review or a type-aware lint
-(`@typescript-eslint/no-floating-promises`) — new hand-written `void` chains
-in the detected forms fail the suite.
+The ONLY bare-`void` exceptions are the task helpers' own terminal sinks and
+explicitly allowed startup/exit lifecycle roots, which carry a same-line
+`allowlist` comment. The [static guard](../../test/app/rules.test.ts) detects
+common single-line discards; it is not a substitute for review or type-aware
+floating-promise detection.
 
 ## Operation identity: text equality is NOT operation identity
 
