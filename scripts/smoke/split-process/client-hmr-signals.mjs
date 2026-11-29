@@ -315,7 +315,7 @@ export async function runClientHmrSignals(context) {
         assert(client.records.filter(record => record.m4b2s === 'qualification' && record.op === operation).length === 1,
           `T59 expected exactly one ${operation} record on HMR failure`)
       }
-      const closed = client.records.find(record => record.m4b2s === 'client-closed')
+      const closed = await client.waitFor(record => record.m4b2s === 'client-closed', 'T59 final Client owner inventory', 60_000)
       assert(closed !== undefined, 'T59 HMR failure did not emit the final Client owner inventory')
       for (const owner of ['typert', 'connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
         assert(closed.owners?.[owner] === 0, `T59 HMR failure left ${owner} owner alive`)
@@ -461,6 +461,10 @@ export async function runClientHmrSignals(context) {
       await waitForC1WorkEvent(workRoot, event => event.kind === 'long-turn-held' && event.sessionId === sessionId, 'T63 held Turn')
       writeFileSync(releaseBarrier, 'release\n', { mode: 0o600 })
       await waitForHostSessionEvent(dshHome, sessionId, event => event.type === 'turn/end', 'T63 settled Turn')
+      // The Host event can arrive before the Client has painted the completed
+      // Turn and returned to its editor seat. Wait for the real answer so the
+      // following Ctrl+C is handled as the exit chord, not as an in-flight abort.
+      await ctrlC.waitForScreen('long-turn answer', 'T63 Client answer painted', 30_000)
       // The product's OWN armed-exit cue is painted in the footer; waiting for
       // it (and then for it to expire) is what makes this a double-press proof
       // instead of "the key exits":

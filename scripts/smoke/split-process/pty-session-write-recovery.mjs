@@ -46,6 +46,7 @@ import {
   readJson,
   seatFree,
 } from '../../lib/split-smoke-processes.mjs'
+import { waitForComposerMode } from './shell-tui-driving.mjs'
 
 function assert(condition, message) {
   if (!condition) throw new SplitSmokeAssertionError(message)
@@ -1193,10 +1194,11 @@ export async function runPtySessionWriteRecovery(context) {
       const releasedOccurrences = releasedDraft.split(staleToken).length - 1
       assert(releasedOccurrences === 1,
         `T61 the draft was restored ${String(releasedOccurrences)} times after the settlement, expected exactly once`)
-      // Over-send the burst (extra backspaces on an empty editor are harmless);
-      // clearComposerDraft still verifies the token left the real document.
-      parked.send('\x7f'.repeat(releasedDraft.length))
-      await parked.clearComposerDraft(staleToken)
+      // The connection banner can share the composer row with the restored
+      // token, so backspaces would remove the banner first. Clear the real
+      // editor line and require the authoritative empty prompt.
+      parked.send('\x15')
+      await waitForComposerMode(parked, 'prompt', 'T61 stale token cleared', 30_000)
       // Same Client process, CURRENT generation: a fresh prompt must commit.
       // Watermark: this Session already carries earlier turns from this lane, so a
       // bare `turn/end` wait could match HISTORY. Every fact below must be a NEW

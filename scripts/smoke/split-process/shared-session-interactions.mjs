@@ -38,6 +38,7 @@ import {
   waitForHostSessionHeader,
 } from '../../lib/split-smoke-sessions.mjs'
 import { createC1Scene } from './c1-scene.mjs'
+import { waitForComposerMode } from './shell-tui-driving.mjs'
 import { parseHistoryRecordLine } from '../../../src/client/history/store.ts'
 
 function assert(condition, message) {
@@ -187,6 +188,7 @@ export async function runSharedSessionInteractions(context) {
       clientB.send('\x1b[A')
       clientB.send('\x1b[F') // End: recalled draft may park the cursor at column 0.
       clientB.send('\x15')
+      await waitForComposerMode(clientB, 'prompt', 'M5B B empty composer before queue')
 
       // MB-02: B queues into the shared Host inbox while the Turn is held.
       // A never typed that text, so A's frame can only carry the Host
