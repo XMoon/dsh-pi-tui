@@ -317,7 +317,7 @@ interface NativeMuxHeldFrame {
 interface NativeMuxControl {
   arm(endpoint?: string): void
   releaseHeld(): void
-  terminate(): NativeMuxSocket | undefined
+  terminate(socket?: NativeMuxSocket): NativeMuxSocket | undefined
   opens(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }[]
   cancels(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }[]
   rows(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly value: Record<string, any> }[]
@@ -451,10 +451,10 @@ async function installNativeMuxControl(
       holdNextStream = false
       for (const item of held.splice(0)) item.deliver()
     },
-    terminate: () => {
-      const socket = [...targetSockets].find(candidate => candidate.readyState === 1)
-      socket?.terminate()
-      return socket
+    terminate: socket => {
+      const target = socket ?? [...targetSockets].find(candidate => candidate.readyState === 1)
+      target?.terminate()
+      return target
     },
     opens: () => opens,
     cancels: () => cancels,
@@ -843,10 +843,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
       let client: NativeClient | undefined
       let mux: NativeMuxControl | undefined
       try {
-        mux = await installNativeMuxControl(nativeEntry, origin, {
-          holdEndpoint: 'session/follow',
-          observeEndpoints: ['workspace/follow'],
-        })
+        mux = await installNativeMuxControl(nativeEntry, origin, { holdEndpoint: 'session/follow' })
         client = await attach(scene, host)
         ok(await client.listSessions(), 'initial raw Session roster')
         const { sessionId, session, workspaceId: observationWorkspaceId } = await createSession(scene, client, 'observation')
@@ -1122,12 +1119,18 @@ test('qualifies the installed Native Client business and interaction paths', { t
             && open.socket === heldWorkspace.socket && open.endpoint === heldWorkspace.endpoint), 'held Workspace stream identity')
           expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeHold + 1)
           expect(heldWorkspaceSettled, 'held read must not publish an early success').toBeUndefined()
-          const oldWorkspaceSocket = defined(workspaceMux.terminate(), 'exact Native mux socket for Workspace generation drop')
+          const oldWorkspaceSocket = defined(workspaceMux.terminate(heldWorkspace.socket), 'exact held Native mux socket for Workspace generation drop')
+          expect(oldWorkspaceSocket).toBe(heldWorkspace.socket)
+          await waitFor('old Workspace read settled after exact carrier loss', () => heldWorkspaceSettled,
+            result => result !== undefined, 20_000)
+          const lateBeforeRelease = defined(heldWorkspaceSettled, 'old Workspace read settlement before held delivery')
+          expect(lateBeforeRelease.kind, `old Workspace read must fail before held delivery: ${resultSummary(lateBeforeRelease)}`).not.toBe('ok')
+          expect(['stale', 'unavailable']).toContain(lateBeforeRelease.kind)
           await waitFor('replacement public generation after held Workspace baseline', () => workspaceClient.status(),
             result => result?.kind === 'ok' && result.value.transport === 'connected'
               && result.value.generationId !== beforeWorkspaceGeneration.generationId)
           workspaceMux.releaseHeld()
-          const lateWorkspaces = await pendingWorkspaces
+          const lateWorkspaces = await settleWithin(pendingWorkspaces, 'late Workspace read settlement', 30_000)
           expect(lateWorkspaces.kind, `late Workspace baseline must not be old success: ${resultSummary(lateWorkspaces)}`).not.toBe('ok')
           expect(['stale', 'unavailable']).toContain(lateWorkspaces.kind)
           expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeHold + 1)
@@ -1140,8 +1143,19 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const workspaceOpen = defined(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').at(-1), 'official workspace/follow stream open')
           expect(workspaceOpen.streamId).not.toBe(heldWorkspaceOpen.streamId)
           expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeHold + 2)
-          expect(workspaceMux.cancels().some(cancel => cancel.streamId === workspaceOpen.streamId)
-            || workspaceMux.rows().some(row => row.streamId === workspaceOpen.streamId)).toBe(true)
+          const workspaceCancelled = workspaceMux.cancels().some(cancel => cancel.socket === workspaceOpen.socket
+            && cancel.streamId === workspaceOpen.streamId && cancel.endpoint === workspaceOpen.endpoint)
+          expect(workspaceCancelled, 'fresh Workspace read must send cancel on the same socket and stream').toBe(true)
+          const hostAfterWorkspaceDrop = await scene.hostStatus(host)
+          expect(hostAfterWorkspaceDrop.localHost.instanceId).toBe(host.ready.localHost.instanceId)
+          expect(hostAfterWorkspaceDrop.localHost.hostPid).toBe(host.ready.localHost.hostPid)
+          if (process.platform === 'darwin') {
+            const initialBirth = defined(host.ready.localHost.hostKernelIdentity, 'initial Host kernel birth before Workspace loss')
+            const afterBirth = defined(hostAfterWorkspaceDrop.localHost.hostKernelIdentity, 'Host kernel birth after Workspace loss')
+            expect(afterBirth).toEqual(initialBirth)
+          } else {
+            expect(hostAfterWorkspaceDrop.localHost.hostStarttime).toBe(host.ready.localHost.hostStarttime)
+          }
 
           const workspaceOpensBeforeCloseHold = workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length
           workspaceMux.arm('workspace/follow')
@@ -1161,36 +1175,61 @@ test('qualifies the installed Native Client business and interaction paths', { t
             expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeCloseHold + 1)
             expect(closeWorkspaceSettled).toBeUndefined()
             const closing = workspaceClient.close()
-            closedRead = await pendingCloseRead
-            await closing
+            closedRead = await settleWithin(pendingCloseRead, 'pending Workspace read close settlement', 30_000)
+            await settleWithin(closing, 'Native Client close settlement', 30_000)
             client = undefined
-            expect(closedRead?.kind, `pending Workspace read must settle closed: ${resultSummary(closedRead!)}`).toBe('closed')
+            expect(closedRead.kind, `pending Workspace read must settle closed: ${resultSummary(closedRead)}`).toBe('closed')
             expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeCloseHold + 1)
           } finally {
-            workspaceMux.releaseHeld()
-            await pendingCloseRead.catch(() => undefined)
+            try {
+              if (client !== undefined) await settleWithin(client.close(), 'emergency Native Client close', 30_000)
+            } finally {
+              client = undefined
+              workspaceMux.releaseHeld()
+              await settleWithin(pendingCloseRead.catch(() => undefined), 'pending Workspace read drain', 30_000)
+            }
           }
           const hostAfterWorkspaceClose = await scene.hostStatus(host)
           expect(hostAfterWorkspaceClose.localHost.instanceId).toBe(host.ready.localHost.instanceId)
           expect(hostAfterWorkspaceClose.localHost.hostPid).toBe(host.ready.localHost.hostPid)
+          if (process.platform === 'darwin') {
+            const initialBirth = defined(host.ready.localHost.hostKernelIdentity, 'initial Host kernel birth before Workspace close')
+            const afterBirth = defined(hostAfterWorkspaceClose.localHost.hostKernelIdentity, 'Host kernel birth after Workspace close')
+            expect(afterBirth).toEqual(initialBirth)
+          } else {
+            expect(hostAfterWorkspaceClose.localHost.hostStarttime).toBe(host.ready.localHost.hostStarttime)
+          }
           off()
           pass('workspace-discovery-loss-and-close', {
             observedWorkspaceId: observationWorkspaceId,
             observedMemberCount: freshObserved.sessionIds.length,
             lateReadKind: lateWorkspaces.kind,
+            lateReadSettledBeforeHeldDelivery: true,
             replacementGenerationId,
             heldWorkspaceStreamId: heldWorkspaceOpen.streamId,
+            heldWorkspaceSocket: oldWorkspaceSocket === heldWorkspace.socket,
             workspaceOpenStreamId: workspaceOpen.streamId,
-            workspaceCancelled: workspaceMux.cancels().some(cancel => cancel.streamId === workspaceOpen.streamId),
-            closeReadKind: closedRead?.kind,
+            workspaceCancelled,
+            hostAfterLoss: {
+              instanceId: hostAfterWorkspaceDrop.localHost.instanceId,
+              hostPid: hostAfterWorkspaceDrop.localHost.hostPid,
+              sameHostBirth: true,
+            },
+            closeReadKind: closedRead.kind,
             hostAfterClose: {
               instanceId: hostAfterWorkspaceClose.localHost.instanceId,
               hostPid: hostAfterWorkspaceClose.localHost.hostPid,
+              sameHostBirth: true,
             },
           })
         } finally {
-          workspaceMux.releaseHeld()
-          await pendingWorkspaces.catch(() => undefined)
+          try {
+            if (client !== undefined) await settleWithin(client.close(), 'emergency Workspace discovery Client close', 30_000)
+          } finally {
+            client = undefined
+            workspaceMux.releaseHeld()
+            await settleWithin(pendingWorkspaces.catch(() => undefined), 'Workspace discovery drain', 30_000)
+          }
         }
         pass('state-only-and-list-currentness', {
           sessionId,
