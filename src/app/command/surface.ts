@@ -1336,27 +1336,34 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         ...(deps.remoteCommandSource === undefined ? {} : {
           captureTargetIdentity: () => {
             const sessionId = deps.ownership.currentSessionId()
-            return sessionId === undefined ? undefined : deps.remoteCommandSource!.captureTransportToken(sessionId)
+            if (sessionId === undefined) return undefined
+            const connectionGeneration = deps.remoteCommandSource!.connectionGeneration()
+            if (connectionGeneration === undefined) return undefined
+            return {
+              transportToken: deps.remoteCommandSource!.captureTransportToken(sessionId),
+              connectionGeneration,
+            }
           },
           isTargetCurrent: (identity: unknown) => {
             const sessionId = deps.ownership.currentSessionId()
-            return sessionId !== undefined
-              && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, identity)
+            const captured = identity as { readonly transportToken?: unknown; readonly connectionGeneration?: unknown } | undefined
+            if (sessionId === undefined || captured?.connectionGeneration === undefined) return false
+            return Object.is(deps.remoteCommandSource!.connectionGeneration(), captured.connectionGeneration)
+              && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, captured.transportToken)
+          },
+          onCommitted: (target, identity) => {
+            if (target.kind !== 'agent') return
+            const captured = identity as { readonly connectionGeneration?: unknown } | undefined
+            if (captured?.connectionGeneration === undefined) return
+            deps.session.onLiveCatalogApplied?.(target.key, captured.connectionGeneration)
           },
         }),
         installSnapshot: (next) => installed.installSnapshot(next),
         enterCatalogTransition: () => installed.enterTransition(),
       }, deps.signal, deps.diag)
       // Single authoritative exit for ALL catalog refreshes (startup, switch,
-      // /reload, reconnect, and passive skills/change invalidations) so no
-      // applied live-catalog proof can be missed by first-owner readiness.
-      catalogRefreshRequest = (request) => catalogCoordinator!.refresh(request).then(outcome => {
-        if (outcome.kind === 'applied' && request.target.kind === 'agent') {
-          const connGen = deps.remoteCommandSource?.connectionGeneration()
-          deps.session.onLiveCatalogApplied?.(request.target.key, connGen)
-        }
-        return outcome
-      })
+      // /reload, reconnect, and passive skills/change invalidations).
+      catalogRefreshRequest = (request) => catalogCoordinator!.refresh(request)
       subscribeSkillsChangeEvents()
       // M3-6 PR2 §13.3.3: the Remote-only Connection-generation
       // invalidation subscription, installed AFTER the coordinator and the

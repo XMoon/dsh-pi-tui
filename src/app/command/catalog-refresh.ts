@@ -95,6 +95,9 @@ export interface CatalogRefreshHooks {
   isTargetCurrent?(identity: unknown): boolean
   /** One synchronous commit: replace wrappers + merge completions + claims. */
   installSnapshot(snapshot: SurfaceCatalogSnapshot): void
+  /** Optional synchronous post-install notification running in the EXACT commit
+   *  seam right after `isTargetCurrent(targetIdentity)` and `installSnapshot`. */
+  onCommitted?(target: CatalogRefreshTarget, targetIdentity: unknown): void
   /** Target change: clear scoped previews, turn old skill wrappers into
    * revalidating transition commands, install the global-only completions. */
   enterCatalogTransition(): void
@@ -189,6 +192,7 @@ export class CatalogRefreshCoordinator {
       this.hooks.installSnapshot(merged)
       this.snapshot = merged
       this.appliedTarget = request.target
+      this.hooks.onCommitted?.(request.target, targetIdentity)
       this.diag.info('catalog applied', {
         epoch,
         source: request.source,

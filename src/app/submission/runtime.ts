@@ -1274,7 +1274,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
   let steerRejectionCode: string | undefined
   // Capture the session identity before the first awaited preparation or
   // deferred-start operation.
-  const capturedActivation = deps.capturePendingFirstActivation?.({ joinedByInput: true })
+  let capturedActivation = deps.capturePendingFirstActivation?.({ joinedByInput: true })
   const submittedAgent = capturedActivation !== undefined ? undefined : deps.currentAgent()
   const submittedGeneration = deps.currentGeneration()
   const submittedSubject = deps.captureOwnerToken()
@@ -1311,6 +1311,12 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
     reserve: (t) => {
       try {
         const releasePin = deps.pinDraftAttachments(t)
+        // RBS-2: bind/start the ONE Remote first-owner activation SYNCHRONOUSLY
+        // at reservation admission, before `await submitTurn.wait`, so a queued
+        // no-owner steer cannot later adopt a different Workspace or Connection.
+        if (capturedActivation === undefined && submittedAgent === undefined && deps.activateFirstSession !== undefined) {
+          capturedActivation = deps.activateFirstSession('input')
+        }
         return () => {
           try {
             releasePin()
@@ -1331,13 +1337,8 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
       // has no file writer, but its resolver still runs so session creation,
       // FIFO and owner-token ordering are identical.
       const resolveSession = async (): Promise<string | undefined> => {
-        if (capturedActivation !== undefined || (submittedAgent === undefined && deps.activateFirstSession !== undefined)) {
-          if (capturedActivation === undefined && !deps.isOwnerTokenCurrent(submittedSubject)) {
-            activationSuperseded = true
-            return undefined
-          }
-          const attempt = capturedActivation ?? deps.activateFirstSession!('input')
-          const settled = await attempt.promise
+        if (capturedActivation !== undefined) {
+          const settled = await capturedActivation.promise
           if (deps.isDisposed()) return undefined
           if (settled.kind === 'ready') {
             activatedScope = settled.scope

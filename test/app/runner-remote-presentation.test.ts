@@ -5989,3 +5989,121 @@ test('degraded live catalog during normal Remote activation rejects input with d
     'old rejected draft is never auto-replayed')
   assert.equal(hostSessions.list().length, 1, 'recovery creates no second Session')
 })
+
+test('RBS-2 F3: no-owner prompt and shell gestures bound to an earlier connection supersede on reconnect and never write to the next Session', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-f3-queued-no-owner-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  const resolveEntered = testGate()
+  const resolveRelease = testGate()
+  let heldOnce = false
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const lifecycle = aggregate.selected.backend.sessionLifecycle
+      const origResolve = lifecycle.resolveWorkspace
+      lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: Parameters<typeof origResolve>) {
+        if (!heldOnce) {
+          heldOnce = true
+          resolveEntered.open()
+          await resolveRelease.promise
+        }
+        return origResolve.apply(this, args)
+      }
+      life.defer(() => { lifecycle.resolveWorkspace = origResolve })
+    },
+  })
+  life.defer(() => resolveRelease.open())
+  await resolveEntered.promise
+  await waitFor('composer paints while activation resolve is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 15_000)
+
+  // Submit both an ordinary prompt and a non-ordinary shell gesture while no owner exists yet.
+  const editor = mountedEditor(fixture)
+  editor.setDraft('stale no-owner prompt')
+  editor.submitDraft()
+  editor.setDraft('!echo stale-no-owner-shell')
+  editor.submitDraft()
+
+  // Roll over the official Connection generation before the held resolve finishes.
+  const connection = fixture.aggregate.wire.client.connection as unknown as { reconnect(): void }
+  connection.reconnect()
+  resolveRelease.open()
+
+  await waitFor('superseded no-owner gestures restore draft and report change', () =>
+    /session\s+changed|try\s+again/i.test(fixture.vt.getViewport().join(' ')), 15_000)
+  assert.equal(hostSessions.list().length, 0, 'superseded pre-dispatch activation creates zero Sessions')
+
+  // A fresh explicit prompt on the new connection creates a live owner and succeeds.
+  editor.setDraft('fresh prompt on new connection')
+  editor.submitDraft()
+  let activeId: string | undefined
+  await waitFor('fresh prompt after reconnect lands on a live Session', () => {
+    for (const session of hostSessions.list()) {
+      const id = String(session.id)
+      if (hostEventTexts(host, id, 'user/message').some(m => m.includes('fresh prompt on new connection'))) {
+        activeId = id
+        return true
+      }
+    }
+    return false
+  }, 20_000)
+  assert.ok(activeId !== undefined)
+  assert.equal(hostEventTexts(host, activeId, 'user/message').some(m => m.includes('stale no-owner prompt')), false)
+})
+
+test('RBS-2 F4: normal AUTO launch whose create fails after workspace resolution recovers standing skill catalog without a second resolve', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-f4-standing-recovery-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  let resolveCalls = 0
+  let standingCalls = 0
+  const standingCalled = testGate()
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const lifecycle = aggregate.selected.backend.sessionLifecycle
+      const origResolve = lifecycle.resolveWorkspace
+      const origCreate = lifecycle.create
+      lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: Parameters<typeof origResolve>) {
+        resolveCalls += 1
+        return origResolve.apply(this, args)
+      }
+      lifecycle.create = async function patchedCreate() {
+        return {
+          ownership: 'current',
+          outcome: { kind: 'rejected', error: { code: 'session/refused', message: 'controlled create refusal after resolve' } },
+        }
+      }
+      const skills = aggregate.selected.backend.catalog.skills
+      const origStanding = skills.standing
+      skills.standing = async function patchedStanding(this: unknown, ...args: Parameters<typeof origStanding>) {
+        if (args[1]?.kind === 'host-workspace') {
+          standingCalls += 1
+          standingCalled.open()
+        }
+        return origStanding.apply(this, args)
+      }
+      life.defer(() => {
+        lifecycle.resolveWorkspace = origResolve
+        lifecycle.create = origCreate
+        skills.standing = origStanding
+      })
+    },
+  })
+  await standingCalled.promise
+  await waitFor('create refusal notice appears while standing catalog recovers', () =>
+    /controlled\s+create\s+refusal/i.test(fixture.vt.getViewport().join(' ')), 15_000)
+  assert.equal(hostSessions.list().length, 0, 'refused create leaves zero live Sessions')
+  assert.equal(resolveCalls, 1, 'standing recovery reuses the verified Workspace without a second resolve RPC')
+  assert.equal(standingCalls >= 1, true, 'standing skill catalog runs with the confirmed host-workspace id')
+})

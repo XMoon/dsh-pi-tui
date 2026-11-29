@@ -1160,7 +1160,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // RBS-2: if a Remote first-owner activation is already in flight (even if
     // commit C just published the owner and hydrate/catalog are still pending),
     // join THAT exact attempt synchronously and never take the live fast path.
-    const capturedActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
+    let capturedActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
     const submittedAgent = capturedActivation !== undefined ? undefined : deps.liveAgent()
     const submittedGeneration = deps.ownership.generation()
     const submittedSubject = deps.ownership.captureSubject()
@@ -1393,6 +1393,12 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             releasePin()
             throw error
           }
+          // RBS-2: bind/start the ONE Remote first-owner activation SYNCHRONOUSLY
+          // at reservation admission, before `await submitTurn.wait`, so a queued
+          // no-owner submit cannot later adopt a different Workspace or Connection.
+          if (capturedActivation === undefined && submittedAgent === undefined && deps.session.activateFirstSession !== undefined) {
+            capturedActivation = deps.session.activateFirstSession('input')
+          }
           return () => {
             try {
               releasePin()
@@ -1419,13 +1425,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // persists a row without a sessionId.
         const resolveSession = async (): Promise<string | undefined> => {
           if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) return undefined
-          if (capturedActivation !== undefined || (submittedAgent === undefined && deps.session.activateFirstSession !== undefined)) {
-            if (capturedActivation === undefined && !deps.captureMatches(submittedSubject)) {
-              activationSuperseded = true
-              return undefined
-            }
-            const attempt = capturedActivation ?? deps.session.activateFirstSession!('input')
-            const settled: FirstSessionActivationSettlement = await attempt.promise
+          if (capturedActivation !== undefined) {
+            const settled: FirstSessionActivationSettlement = await capturedActivation.promise
             if (deps.isCleanedUp()) return undefined
             if (settled.kind === 'ready') {
               activatedScope = settled.scope
@@ -2591,16 +2592,15 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // never move the card to the transcript tail.
       const shellPlacement = deps.shell.capturePlacement()
       const shellActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
-      const shellSubmittedAgent = shellActivation !== undefined ? undefined : deps.liveAgent()
+        ?? (deps.liveAgent() === undefined ? deps.session.activateFirstSession?.('input') : undefined)
       // An owned workflow: the session creation failure restores the draft
       // (failSubmission) — runOwned (AGENTS.md), never a bare void. The
       // history row is written AFTER the session exists (the
       // deferred-start gate), so a `!`/`!!` line that creates the session
       // carries its id.
       runOwned('user shell', async () => {
-        if (shellActivation !== undefined || (shellSubmittedAgent === undefined && deps.session.activateFirstSession !== undefined)) {
-          const attempt = shellActivation ?? deps.session.activateFirstSession!('input')
-          const settled = await attempt.promise
+        if (shellActivation !== undefined) {
+          const settled = await shellActivation.promise
           if (deps.isCleanedUp()) {
             endShellWrite()
             return
@@ -2895,19 +2895,26 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // gesture's admission — the async restores below run after
       // `ensureSession`, so they share the two-fact stale-restore policy.
       const contributionSubject = deps.ownership.captureSubject()
-      const contributionActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
+      let contributionActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
       runOwned('client command session', () => runReservedSubmit({
         // The submit-flow core's ordering contract. A contribution is only
         // ever invoked by its BARE token, so the line references no drafts
         // and this reservation pins nothing — it stays because the failure
         // path (restore the draft when the session cannot be created) is the
         // shared one. No await may precede it.
-        reserve: (draft) => pinDraftAttachments(draft, deps.drafts.images, deps.drafts.files),
+        reserve: (draft) => {
+          const releasePin = pinDraftAttachments(draft, deps.drafts.images, deps.drafts.files)
+          if (contributionActivation === undefined
+            && deps.session.activateFirstSession !== undefined
+            && (deps.liveAgent() === undefined || deps.session.isFirstOwnerDegraded?.() === true)) {
+            contributionActivation = deps.session.activateFirstSession('input')
+          }
+          return releasePin
+        },
         run: async () => {
           let resolvedSessionId: string | undefined
-          if (contributionActivation !== undefined || deps.session.activateFirstSession !== undefined) {
-            const attempt = contributionActivation ?? deps.session.activateFirstSession!('input')
-            const settled = await attempt.promise
+          if (contributionActivation !== undefined) {
+            const settled = await contributionActivation.promise
             if (deps.isCleanedUp()) return
             if (settled.kind === 'superseded') {
               if (settled.reason !== 'lifecycle-aborted' && lifetimeOwnsSurface()) {

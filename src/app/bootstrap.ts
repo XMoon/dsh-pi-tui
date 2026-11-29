@@ -1348,6 +1348,11 @@ export function applyRunnerWithRuntime(
       // M6-1/F5-B: the AUTO launch-cwd candidate's live re-proof (absent for a
       // Direct/sessionless launch proposal, whose cwd IS this Host process's).
       ...(autoWorkspaceRevalidate === undefined ? {} : { autoWorkspaceRevalidate }),
+      ...(remoteSources === undefined ? {} : {
+        isConnectionGenerationCurrent: (connectionGeneration: unknown) =>
+          connectionGeneration !== undefined
+          && Object.is(remoteSources.commandSource.connectionGeneration(), connectionGeneration),
+      }),
       surface: {
         warnRetirement: (report) => {
           // The SEMANTIC outcome decides the wording; the backend's phase labels
@@ -2704,7 +2709,7 @@ export function applyRunnerWithRuntime(
         && ownership.currentSessionId() === sessionId
         && ownership.generation() === initGeneration
         && hydratedConnGen !== undefined
-        && remoteSources.commandSource.isTransportTokenCurrent(sessionId, hydrate.transportToken)) {
+        && remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, hydrate.transportToken)) {
         sessionRuntime.markLiveHydrateReady(hydratedOwner, initGeneration, hydratedConnGen)
       }
       // S3-R0: the Remote ingress now owns event delivery for this committed

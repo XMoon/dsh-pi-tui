@@ -201,6 +201,9 @@ export interface SessionRuntimeDeps {
    *  the synchronous publication commit seam to pin the exact committed owner
    *  before any post-commit await). */
   captureLiveScope?(): LiveSessionScope | undefined
+  /** Whether a recorded Remote Connection generation token is still the
+   *  current transport generation. */
+  isConnectionGenerationCurrent?(connectionGeneration: unknown): boolean
   /** Diagnostics; the runtime logs per-owner retirement failures and disposes
    *  the sink at the end of the exit retirement (its last consumer). */
   readonly diag: Diag
@@ -817,6 +820,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
                 setCompletionOwner: deps.surface.setCompletionOwner,
               }, nextHandle)
               transitionCommitted = true
+              blockedFirstSessionSettlement = undefined
               core.bumpGeneration()
               committedScope = deps.captureLiveScope?.()
               steps.onPublished?.()
@@ -1980,7 +1984,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     readonly promise: Promise<void>
     readonly activation?: {
       readonly trigger: FirstSessionActivationTrigger
-      readonly targetRevision: number | undefined
+      targetRevision: number | undefined
       readonly controller: AbortController
       readonly settlement: Promise<FirstSessionActivationSettlement>
       supersededReason?: 'navigation' | 'workspace-changed' | 'owner-present' | 'connection-changed' | 'lifecycle-aborted'
@@ -2002,7 +2006,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     hydrateReady: boolean
     catalogReady: boolean
     degraded: boolean
-    otherFailure: string | undefined
     message: string
   } | undefined
   let blockedFirstSessionSettlement: {
@@ -2016,6 +2019,12 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     deps.retirement.navigationKind === 'detach-client'
     && deps.lifecycle.captureWorkspaceNewConversation !== undefined
 
+  const connectionGenerationCurrent = (connectionGeneration: unknown): boolean =>
+    connectionGeneration !== undefined
+    && (deps.isConnectionGenerationCurrent === undefined
+      ? true
+      : deps.isConnectionGenerationCurrent(connectionGeneration))
+
   const currentFirstOwnerReadiness = () => {
     if (firstOwnerReadiness === undefined) return undefined
     const owner = core.owner()
@@ -2026,10 +2035,15 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     return firstOwnerReadiness
   }
 
+  const readinessConfirmedCurrent = (record: NonNullable<typeof firstOwnerReadiness>): boolean =>
+    record.hydrateReady
+    && record.catalogReady
+    && connectionGenerationCurrent(record.connectionGeneration)
+
   const currentDegradedFirstOwner = () => {
     const record = currentFirstOwnerReadiness()
     if (record === undefined || !record.degraded) return undefined
-    if (record.otherFailure === undefined && record.hydrateReady && record.catalogReady) {
+    if (readinessConfirmedCurrent(record)) {
       firstOwnerReadiness = undefined
       return undefined
     }
@@ -2039,35 +2053,33 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   const isFirstOwnerDegraded = (): boolean => currentDegradedFirstOwner() !== undefined
 
   const markLiveHydrateReady = (owner: SessionOwnerRef, generation: number, connectionGeneration?: unknown): void => {
+    if (connectionGeneration === undefined) return
     const record = currentFirstOwnerReadiness()
     if (record === undefined || record.owner !== owner || record.generation !== generation) return
-    if (connectionGeneration !== undefined) {
-      if (record.connectionGeneration !== undefined && !Object.is(record.connectionGeneration, connectionGeneration)) {
-        // Transport generation changed: a hydrate proof from the new transport
-        // cannot be combined with a catalog proof from the old transport.
-        record.catalogReady = false
-      }
-      record.connectionGeneration = connectionGeneration
+    if (record.connectionGeneration !== undefined && !Object.is(record.connectionGeneration, connectionGeneration)) {
+      // Transport generation changed: a hydrate proof from the new transport
+      // cannot be combined with a catalog proof from the old transport.
+      record.catalogReady = false
     }
+    record.connectionGeneration = connectionGeneration
     record.hydrateReady = true
-    if (record.degraded && record.otherFailure === undefined && record.hydrateReady && record.catalogReady) {
+    if (record.degraded && readinessConfirmedCurrent(record)) {
       firstOwnerReadiness = undefined
     }
   }
 
   const markLiveCatalogReady = (owner: SessionOwnerRef, generation: number, connectionGeneration?: unknown): void => {
+    if (connectionGeneration === undefined) return
     const record = currentFirstOwnerReadiness()
     if (record === undefined || record.owner !== owner || record.generation !== generation) return
-    if (connectionGeneration !== undefined) {
-      if (record.connectionGeneration !== undefined && !Object.is(record.connectionGeneration, connectionGeneration)) {
-        // Transport generation changed: a catalog proof from the new transport
-        // cannot be combined with a hydrate proof from the old transport.
-        record.hydrateReady = false
-      }
-      record.connectionGeneration = connectionGeneration
+    if (record.connectionGeneration !== undefined && !Object.is(record.connectionGeneration, connectionGeneration)) {
+      // Transport generation changed: a catalog proof from the new transport
+      // cannot be combined with a hydrate proof from the old transport.
+      record.hydrateReady = false
     }
+    record.connectionGeneration = connectionGeneration
     record.catalogReady = true
-    if (record.degraded && record.otherFailure === undefined && record.hydrateReady && record.catalogReady) {
+    if (record.degraded && readinessConfirmedCurrent(record)) {
       firstOwnerReadiness = undefined
     }
   }
@@ -2123,7 +2135,12 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * session transition too, so it runs inside the single-writer gate and can
    * never interleave with an ordinary transition already in flight.
    */
-  let workspacePreflight: Promise<void> | undefined
+  interface WorkspacePreflightSlot {
+    readonly promise: Promise<void>
+    readonly fromRevision: number
+    committedRevision?: number
+  }
+  let workspacePreflight: WorkspacePreflightSlot | undefined
 
   /**
    * Resolve the sessionless next-create proposal ONCE through the official Host
@@ -2155,7 +2172,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   const preflightWorkspace = (): Promise<void> => {
     if (deps.workspaceNextIntent === undefined) return Promise.resolve()
     if (creating !== undefined || core.owner() !== undefined) return Promise.resolve()
-    if (workspacePreflight !== undefined) return workspacePreflight
+    if (workspacePreflight !== undefined) return workspacePreflight.promise
     const owner = intentOwner()
     const snapshot = owner.snapshot()
     // Unselected is a real state: ZERO Host call (no registry read, no
@@ -2163,6 +2180,10 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     // user decision.
     if (snapshot.status === 'unselected' || snapshot.intent === undefined) return Promise.resolve()
     if (snapshot.status === 'confirmed' || snapshot.intent.kind !== 'host-path') return Promise.resolve()
+    const slot: WorkspacePreflightSlot = {
+      promise: undefined as unknown as Promise<void>,
+      fromRevision: snapshot.revision,
+    }
     const preflight = (async (): Promise<void> => {
       try {
         // The automatic Client launch-cwd candidate is re-proved BEFORE the
@@ -2194,7 +2215,8 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
             return
           }
           if (!token.isCurrent() || deps.lifecycleSignal.aborted) return
-          owner.commitVerifiedPath(token, resolved.workspaceId, resolved.path)
+          const committed = owner.commitVerifiedPath(token, resolved.workspaceId, resolved.path)
+          if (committed !== undefined) slot.committedRevision = committed.revision
         } catch (error) {
           if (!token.isCurrent()) return
           const message = safeErrorMessage(error)
@@ -2204,19 +2226,22 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       } finally {
         // The single-flight slot is exclusively this operation's until it
         // settles: no later preflight can start while it is occupied.
-        workspacePreflight = undefined
+        if (workspacePreflight === slot) workspacePreflight = undefined
       }
     })()
-    workspacePreflight = preflight
+    ;(slot as { promise: Promise<void> }).promise = preflight
+    workspacePreflight = slot
     return preflight
   }
 
-  const awaitWorkspacePreflight = (): Promise<void> => workspacePreflight ?? Promise.resolve()
+  const awaitWorkspacePreflight = (): Promise<void> => workspacePreflight?.promise ?? Promise.resolve()
 
   const activateFirstSession = (trigger: FirstSessionActivationTrigger): FirstSessionActivationAttempt => {
     const initialSnapshot = deps.workspaceNextIntent?.snapshot()
     const currentRevision = initialSnapshot?.revision
-    const initialStatus = initialSnapshot?.status
+    const admittedPreflight = currentRevision !== undefined && workspacePreflight?.fromRevision === currentRevision
+      ? workspacePreflight
+      : undefined
     // Capture connection generation SYNCHRONOUSLY at admission so an attempt
     // queued behind the gate/preflight cannot silently inherit a later transport.
     const admittedCapture = deps.lifecycle.captureWorkspaceNewConversation?.()
@@ -2261,11 +2286,11 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         }
       }
     }
-    // 3. Explicit Use clears a previous indeterminate or published-with-error
-    //    lock so the user can re-confirm through the official roster/identity.
-    if (trigger === 'use') {
-      blockedFirstSessionSettlement = undefined
-    } else if (blockedFirstSessionSettlement !== undefined) {
+    // 3. Explicit Use is allowed to start ONE fresh explicit confirmation
+    //    without clearing the unresolved settlement lock up front: if Use fails
+    //    before committing a real owner, the prior unresolved Host settlement
+    //    still blocks implicit retries on ordinary submit.
+    if (trigger !== 'use' && blockedFirstSessionSettlement !== undefined) {
       const blocked = blockedFirstSessionSettlement
       if (blocked.kind === 'published-error' && blocked.sessionId !== undefined) {
         return {
@@ -2326,13 +2351,10 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           return { kind: 'superseded', reason: 'connection-changed' }
         }
         deps.surface.clearResumeFailure()
-        // Only wait for a mount preflight if the current intent actually depends on it
-        // (a manual Use with a confirmed workspace-id does not wait for an older AUTO preflight).
-        if (workspacePreflight !== undefined) {
-          const snap = deps.workspaceNextIntent?.snapshot()
-          if (snap === undefined || snap.status === 'proposed' || snap.status === 'verifying') {
-            await workspacePreflight
-          }
+        // Only await the EXACT preflight that was already in flight for THIS
+        // admitted revision; never adopt an unrelated later preflight or intent.
+        if (admittedPreflight !== undefined) {
+          await admittedPreflight.promise
         }
         const afterPreflightReason = supersededReasonOf()
         if (afterPreflightReason !== undefined) return { kind: 'superseded', reason: afterPreflightReason }
@@ -2340,7 +2362,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           return { kind: 'superseded', reason: 'connection-changed' }
         }
 
-        const workspaceIntent = intentOwner().capture()
+        let workspaceIntent = intentOwner().capture()
         if (workspaceIntent === undefined) {
           const message = 'Choose a Host workspace before starting a session'
           const error = new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
@@ -2353,24 +2375,21 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
             joinedByInput: activationRecord.joinedByInput,
           }
         }
-        // Admission currency applies to ALL triggers: if the intent was already
-        // confirmed at admission, ANY revision change supersedes this attempt.
-        // If it was proposed/verifying, only the same preflight may confirm it;
-        // a manual selection replacement supersedes it.
+        // Admission currency applies to ALL triggers: ONLY the exact admitted
+        // revision (or the exact revision committed by the admitted preflight)
+        // is legal. Any other revision replacement supersedes this attempt.
         if (currentRevision !== undefined) {
-          if (initialStatus === 'confirmed' && workspaceIntent.revision !== currentRevision) {
+          const legalConfirmedRevision = admittedPreflight?.committedRevision
+          if (workspaceIntent.revision !== currentRevision
+            && (legalConfirmedRevision === undefined || workspaceIntent.revision !== legalConfirmedRevision)) {
             return { kind: 'superseded', reason: 'workspace-changed' }
           }
-          if (initialStatus !== 'confirmed' && workspaceIntent.revision !== currentRevision
-            && workspaceIntent.provenance === 'manual' && initialSnapshot?.provenance !== 'manual') {
-            return { kind: 'superseded', reason: 'workspace-changed' }
-          }
-          if (trigger === 'use' && workspaceIntent.revision !== currentRevision) {
-            return { kind: 'superseded', reason: 'workspace-changed' }
-          }
+          activationRecord.targetRevision = workspaceIntent.revision
         }
 
-        const workspaceNewCapture = admittedCapture ?? deps.lifecycle.captureWorkspaceNewConversation?.()
+        // Never re-capture a later Connection when admission observed no live
+        // Connection: a disconnected attempt refuses with zero create.
+        const workspaceNewCapture = admittedCapture
         if (workspaceNewCapture === undefined) {
           const message = 'the remote connection is not connected'
           const error = new LifecycleError('rejected', 'current', message)
@@ -2471,6 +2490,19 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         if (beforeCreateReason !== undefined) return { kind: 'superseded', reason: beforeCreateReason }
         if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
         if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+        // R2-F4: normal AUTO launch skips the separate preflight and resolves
+        // directly here. Once both Host resolution and local AUTO evidence
+        // succeed while still current, commit that verified Workspace into the
+        // next-intent owner so a subsequent roster/create refusal preserves the
+        // confirmed Workspace for one standing-catalog recovery without another
+        // resolve RPC.
+        if (workspaceIntent.intent.kind === 'host-path') {
+          const verifyToken = intentOwner().beginPathVerification()
+          const confirmed = intentOwner().commitVerifiedPath(verifyToken, workspace.workspaceId, workspace.path)
+          if (confirmed === undefined) return { kind: 'superseded', reason: 'workspace-changed' }
+          workspaceIntent = confirmed
+          activationRecord.targetRevision = confirmed.revision
+        }
 
         let outcome: TransitionOutcome<SessionHandle>
         try {
@@ -2493,7 +2525,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
                   hydrateReady: false,
                   catalogReady: false,
                   degraded: false,
-                  otherFailure: undefined,
                   message: '',
                 }
               }
@@ -2517,9 +2548,10 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           const localSuperseded = (error instanceof LifecycleError && error.ownership === 'superseded')
             || supersededReasonOf() !== undefined
           // Preserve Host settlement facts BEFORE collapsing to local supersession:
-          // a known published Session or indeterminate dispatch must never be
-          // erased by local supersession into an implicit second create.
-          if (error instanceof LifecycleError && error.settlement === 'published-with-error' && error.publishedSessionId !== undefined) {
+          // ANY known publishedSessionId (both published-with-error and
+          // created-then-superseded) must preserve its actual id instead of
+          // degrading into generic unknown.
+          if (error instanceof LifecycleError && error.publishedSessionId !== undefined) {
             const message = `Session "${error.publishedSessionId}" was created on the Host, but could not be attached locally (${safeErrorMessage(error)}) — use /resume ${error.publishedSessionId} to open it`
             if (core.owner() === undefined) {
               blockedFirstSessionSettlement = {
@@ -2604,48 +2636,47 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
             joinedByInput: activationRecord.joinedByInput,
           }
         }
-        // Check post-C supersession (e.g. an explicit /new admitted while
+        // Single readiness authority (R2-F2): settle the still-current owner's
+        // readiness from the ONE commit-C record BEFORE checking post-C
+        // supersession. No OR/fallback with `outcome.readiness`: both hydrate
+        // and catalog must have landed on the same current transport generation.
+        // Settling before returning `superseded` ensures that if a competing
+        // navigation later fails and leaves this owner live, it is not
+        // misclassified as ready.
+        const liveReadiness = currentFirstOwnerReadiness()
+        const ownerStillMatches = liveReadiness !== undefined
+          && liveReadiness.owner === core.owner()
+          && liveReadiness.generation === core.generation()
+        let readinessMessage: string | undefined
+        if (ownerStillMatches) {
+          if (readinessConfirmedCurrent(liveReadiness)) {
+            firstOwnerReadiness = undefined
+          } else {
+            const details = outcome.readiness?.failures.join('; ')
+            readinessMessage = details !== undefined && details !== ''
+              ? `Session "${committedScope.sessionId}" is active, but not ready (${details}) — use /reload or /new`
+              : `Session "${committedScope.sessionId}" is active, but surface readiness could not be confirmed — use /reload or /new`
+            liveReadiness.degraded = true
+            liveReadiness.message = readinessMessage
+          }
+        }
+        // Post-C supersession (e.g. an explicit /new admitted while
         // hydrate/catalog were settling): never roll back the published owner,
         // but revoke this attempt's authority so old joined inputs cannot write.
         if (activationRecord.supersededReason !== undefined) {
           return { kind: 'superseded', reason: activationRecord.supersededReason }
         }
-        if (outcome.degraded === true) {
-          const liveReadiness = currentFirstOwnerReadiness()
-          const hydrateOk = (outcome.readiness?.hydrateReady ?? false) || (liveReadiness?.hydrateReady === true)
-          const catalogOk = (outcome.readiness?.catalogReady ?? false) || (liveReadiness?.catalogReady === true)
-          const nonReadinessFailure = (outcome.readiness?.hydrateReady !== false && outcome.readiness?.catalogReady !== false)
-            ? (outcome.readiness?.failures.join('; ') || 'post-commit failure')
-            : undefined
-          // If a newer epoch / passive invalidation already confirmed BOTH
-          // hydrate and catalog on the same transport generation and no other
-          // post-commit failure occurred, this owner is genuinely ready.
-          if (nonReadinessFailure === undefined && liveReadiness !== undefined && liveReadiness.hydrateReady && liveReadiness.catalogReady) {
-            firstOwnerReadiness = undefined
-            return {
-              kind: 'ready',
-              scope: committedScope,
-            }
-          }
-          const details = outcome.readiness?.failures.join('; ')
-          const message = details !== undefined && details !== ''
-            ? `Session "${committedScope.sessionId}" is active, but not ready (${details}) — use /reload or /new`
-            : `Session "${committedScope.sessionId}" is active, but surface readiness could not be confirmed — use /reload or /new`
-          if (liveReadiness !== undefined) {
-            liveReadiness.hydrateReady = hydrateOk
-            liveReadiness.catalogReady = catalogOk
-            liveReadiness.degraded = true
-            liveReadiness.otherFailure = nonReadinessFailure
-            liveReadiness.message = message
-          }
+        if (!ownerStillMatches) {
+          return { kind: 'superseded', reason: supersededReasonOf() ?? 'owner-present' }
+        }
+        if (readinessMessage !== undefined) {
           return {
             kind: 'committed-not-ready',
             scope: committedScope,
-            message,
+            message: readinessMessage,
             joinedByInput: activationRecord.joinedByInput,
           }
         }
-        firstOwnerReadiness = undefined
         return {
           kind: 'ready',
           scope: committedScope,
@@ -2719,7 +2750,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       // The Host Workspace pre-selection precedes every Session side-effect: a
       // refused/unavailable workspace leaves the surface sessionless without a
       // Session create, an opening journal entry or a consumed draft.
-      if (workspacePreflight !== undefined) await workspacePreflight
+      if (workspacePreflight !== undefined) await workspacePreflight.promise
       const workspaceIntent = intentOwner().capture()
       if (workspaceIntent === undefined) {
         // UNSELECTED: no legal Host target exists, so NOTHING is dispatched
