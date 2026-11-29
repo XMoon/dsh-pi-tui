@@ -828,13 +828,15 @@ export async function runDaemonControlConcurrentControls({ installation, trace, 
       spawnDaemon(installation, ['start']),
     ])
     assert(left.status === 0 || right.status === 0, 'at least one concurrent start must succeed')
-    assert(hostPids(dshHome).length === 1, `two management starts must converge on ONE Host, saw ${String(hostPids(dshHome).length)}`)
+    const convergedHostPids = hostPids(dshHome)
+    assert(convergedHostPids.length === 1, `two management starts must converge on ONE Host, saw ${String(convergedHostPids.length)}`)
     assert(unitDefinitionAbsent(unitPathA) && unitDefinitionAbsent(unitPathB),
       'the independent-process concurrency case must never create a unit')
     const ready = assertStatus(runDaemon(installation, ['status']), { host: 'ready' }, 'the converged concurrent Host')
     assert(typeof ready.instance === 'string', 'the converged Host must publish an instance identity')
-    assert(typeof ready.pid === 'number', 'the converged Host must publish a real PID')
-    recordProcessIdentity?.({ role: 'host', pid: ready.pid, instanceId: ready.instance })
+    const hostPid = convergedHostPids[0]
+    assert(Number.isSafeInteger(hostPid) && hostPid > 0, 'the converged Host must have a real exact-home PID')
+    recordProcessIdentity?.({ role: 'host', pid: hostPid, instanceId: ready.instance })
     assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'the converged concurrent Host stop')
     await waitFor(() => hostPids(dshHome).length === 0, 'the converged concurrent Host exit', 60_000)
     trace('daemon-control-concurrent-controls', { busy: busy.status, starts: [left.status, right.status] })
