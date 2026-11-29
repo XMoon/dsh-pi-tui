@@ -972,13 +972,14 @@ profile's independent `autoStart` preference enables it (see below).
     attached View that already holds the exact Session claim: the ONE flight, its
     committed/provisional output chain and its StopReason settlement are owned by
     the contract above. `session/close` and physical-dispatch release semantics
-    are owned by the scoped-cancellation contract below.
+    are owned by the scoped-cancellation contract above.
 - **Bounded per Host and per connection.** The Host start-time
   `DSH_PI_TUI_ACP_MAX_CONNECTIONS` integer (default 4, valid 1..16, an invalid
   value is a startup failure) caps live connections; an over-limit connection
-  gets one bounded error and is closed. The per-connection byte and request bounds above isolate capacity and
-  backpressure failures to the affected connection, never the Host/TUI or a
-  sibling connection.
+  gets one bounded error and is closed. The per-connection transport byte
+  bounds (not JavaScript character counts) and request bounds above isolate
+  capacity and backpressure failures to the affected connection, never the
+  Host/TUI or a sibling connection.
 - **Safe stale reclaim (POSIX).** After the abstract Host seat is held, an
   existing socket inode is reclaimed only when a short connect probe proves it refused
   (`ECONNREFUSED`) and its `(dev,ino,uid)` is unchanged; a live listener is
