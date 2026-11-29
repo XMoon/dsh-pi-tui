@@ -650,8 +650,8 @@ function tuiCommand(ctx: Context): Command {
   addControlVerb('start', 'start the profile Host and wait until it is authenticated')
   addControlVerb('stop', 'stop this profile Host through its verified supervision owner')
   addControlVerb('restart', 'stop the profile Host, confirm its exit, then start a new instance')
-  addControlVerb('logs', 'show the current Host log source (systemd journal, launchd logs or the scope host.log)', command => {
-    command.option('--lines <count>', 'number of log lines to show (1-1000, default 100)')
+  addControlVerb('logs', 'show available source-labelled Host logs without requiring a running Host', command => {
+    command.option('--lines <count>', 'number of log lines per source (1-1000, default 100)')
   })
   addControlVerb('install', 'install this profile service definition (systemd unit or launchd plist) without starting it')
   addControlVerb('uninstall', 'remove only this profile managed service definition')

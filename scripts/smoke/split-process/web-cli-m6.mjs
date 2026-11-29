@@ -487,6 +487,8 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       const healthyLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
       assertExit(healthyLogs, 0, 'healthy daemon logs')
       assert((healthyLogs.stdout ?? '').includes(readyLine), 'daemon logs did not read the real Host log source')
+      assert((healthyLogs.stdout ?? '').includes('[dsh-pi-tui daemon: host.log]'),
+        'healthy daemon logs did not label the fixed source')
 
       // The original Client path still attaches to this exact running Host. Its
       // exit must leave the independent Host alive, as before the damage.
@@ -569,6 +571,17 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       assert(readKernelProcess(hostPid).kind === 'gone', 'the original Host kernel identity is not terminal')
       assert(recordPaths(dshHome).length === 0, 'the stopped Host left a published instance record')
       assert(findIsolatedProcesses(dshHome).length === 0, 'the stopped Host left an isolated process alive')
+
+      // Diagnostics remain available after the real Host is terminal, its
+      // record is gone and the current package still has damaged payload.
+      const retainedLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
+      assertExit(retainedLogs, 0, 'daemon logs after damaged-payload Host stop')
+      assert((retainedLogs.stdout ?? '').includes('[dsh-pi-tui daemon: host.log]'),
+        'retained logs did not identify the fixed source')
+      assert((retainedLogs.stdout ?? '').includes(readyLine), 'retained logs lost the real ready line')
+      assert(!`${retainedLogs.stdout}${retainedLogs.stderr}`.includes(token), 'the Web URL token leaked into retained logs')
+      assert(recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
+        'reading retained logs created a Host or registry record')
 
       const stoppedDamaged = runCli(installation, ['daemon', 'status'])
       assertExit(stoppedDamaged, 0, 'status after damaged-payload stop')
