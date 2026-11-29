@@ -246,8 +246,8 @@ export interface DaemonControlDeps {
   readonly readCmdline?: (pid: number) => string | undefined
   /** Fresh kernel-identity reader; production uses the platform-native one. */
   readonly readKernel?: (pid: number) => KernelObservation
-  readonly journal?: (unit: string, lines: number) => Promise<{ code: number; stdout: string; stderr: string }>
-  readonly hostLogTail?: (path: string, lines: number) => Promise<string | undefined>
+  readonly journal?: (unit: string) => Promise<{ code: number; stdout: string; stderr: string }>
+  readonly hostLogTail?: (path: string) => Promise<string | undefined>
   readonly sleep?: (ms: number) => Promise<void>
   readonly now?: () => number
   readonly stopTimeoutMs?: number
@@ -1921,13 +1921,14 @@ async function runDarwinUninstall(profile: DaemonControlProfile, deps: DaemonCon
  * `--unit` filters the SYSTEM unit field (`_SYSTEMD_UNIT`), so with `--user` it
  * never matches a user unit's entries — it silently prints nothing. The user
  * unit field is selected by `--user-unit` (`_SYSTEMD_USER_UNIT`), which is the
- * only form that returns the managed unit's journal.
+ * only form that returns the managed unit's journal. Acquisition is bounded by
+ * the helper's byte/time caps; display-line limiting follows sanitization.
  */
-export function journalctlArgs(unit: string, lines: number): string[] {
-  return ['--user-unit', unit, '--no-pager', '-o', 'cat', '-n', String(lines)]
+export function journalctlArgs(unit: string): string[] {
+  return ['--user-unit', unit, '--no-pager', '-o', 'cat']
 }
 
-function runJournalctl(unit: string, lines: number): Promise<{ code: number; stdout: string; stderr: string }> {
+function runJournalctl(unit: string): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise(resolve => {
     let settled = false
     let stdout = ''
@@ -1942,7 +1943,7 @@ function runJournalctl(unit: string, lines: number): Promise<{ code: number; std
     }
     let child
     try {
-      child = spawn(JOURNALCTL, journalctlArgs(unit, lines), {
+      child = spawn(JOURNALCTL, journalctlArgs(unit), {
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: process.env,
@@ -1987,7 +1988,7 @@ function runJournalctl(unit: string, lines: number): Promise<{ code: number; std
  * symlink and preserves the existing owner/mode read policy; Windows admits
  * only the product's private regular file. The bounded read itself is shared.
  */
-async function tailHostLog(path: string, lines: number): Promise<string | undefined> {
+async function tailHostLog(path: string): Promise<string | undefined> {
   let fd: number
   if (process.platform === 'win32') {
     const status = win32PrivateFileStatus(path)
@@ -2025,10 +2026,7 @@ async function tailHostLog(path: string, lines: number): Promise<string | undefi
       offset += read
     }
     const text = buffer.toString('utf8', 0, offset)
-    const all = text.split('\n')
-    if (all.length > 0 && all[all.length - 1] === '') all.pop()
-    const tail = all.slice(Math.max(0, all.length - lines))
-    return `${start > 0 ? `${LOG_TRUNCATION_MARKER}\n` : ''}${tail.join('\n')}${tail.length === 0 ? '' : '\n'}`
+    return `${start > 0 ? `${LOG_TRUNCATION_MARKER}\n` : ''}${text}`
   } catch (error) {
     readFailure = error instanceof DaemonControlError
       ? error
@@ -2109,7 +2107,7 @@ async function runLogs(profile: DaemonControlProfile, intent: DaemonControlInten
     if (prior !== undefined) return prior
     let value: string | undefined
     try {
-      value = await tail(path, lines)
+      value = await tail(path)
     } catch (error) {
       if (!(error instanceof DaemonControlError) || error.code !== 'LOG_SOURCE_UNAVAILABLE') throw error
       fileResults.set(path, 'failed')
@@ -2171,7 +2169,7 @@ async function runLogs(profile: DaemonControlProfile, intent: DaemonControlInten
         } else {
           try {
             const journal = deps.journal ?? runJournalctl
-            const result = await journal(inspected.unitName, lines)
+            const result = await journal(inspected.unitName)
             if (result.code !== 0) warn('systemd user-unit journal', 'journal could not be read')
             else append('systemd user-unit journal; profile unit; instance unverified', result.stdout)
           } catch (error) {

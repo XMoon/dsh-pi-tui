@@ -1411,9 +1411,8 @@ test('darwin logs reads retained fixed files without a plist and never a unit jo
     authenticate: async () => { throw new Error('logs must not authenticate a Host') },
     launchctl: async () => { throw new Error('no installed plist means no launchctl query') },
     journal: async () => { journalReads += 1; return { code: 0, stdout: 'unit journal\n', stderr: '' } },
-    hostLogTail: async (path, lines) => {
+    hostLogTail: async (path) => {
       reads.push(path)
-      assert.equal(lines, 20)
       if (path === join(fx.scope.dir, 'host.log')) return 'token=SECRET host line\n'
       assert.ok(path === fixed.stdout || path === fixed.stderr)
       return undefined
@@ -2091,9 +2090,8 @@ test('darwin logs combines retained fixed files with verified loaded custom sink
     launchctl: launchctl.run,
     readRecord: () => { throw new Error('logs must not read a Host record') },
     authenticate: async () => { throw new Error('logs must not authenticate a Host') },
-    hostLogTail: async (path, lines) => {
+    hostLogTail: async (path) => {
       reads.push(path)
-      assert.equal(lines, 20)
       if (path === join(fx.scope.dir, 'host.log')) return 'fixed host sentinel\n'
       if (path === customOut) return 'custom stdout\n'
       if (path === customErr) return 'custom stderr\n'
@@ -3104,22 +3102,19 @@ test('logs reads verified journal and fixed file independently with per-source l
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   let journalUnit = ''
-  let journalLines = 0
   const result = await runDaemonControl({ verb: 'logs', lines: 2 }, fx.profile, depsOf(fx, {
     systemctl: unitSystemctl(unit.path).run,
     readRecord: () => { throw new Error('logs must not read a Host record') },
     inspectProcess: () => { throw new Error('logs must not inspect a Host process') },
     authenticate: async () => { throw new Error('logs must not authenticate a Host') },
-    journal: async (name, lines) => {
+    journal: async (name) => {
       journalUnit = name
-      journalLines = lines
       return { code: 0, stdout: 'journal one\n\u001b[31mtoken=SECRET\u001b[0m journal two\njournal three\n', stderr: '' }
     },
     hostLogTail: async () => 'fixed one\nfixed two\nfixed three\n',
   }))
   assertCode(result, 0)
   assert.equal(journalUnit, unitName(fx))
-  assert.equal(journalLines, 2)
   assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log; retained; instance unverified\]$/mu)
   assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal; profile unit; instance unverified\]$/mu)
   assert.match(result.stdout, /fixed two\nfixed three/u)
@@ -3127,6 +3122,24 @@ test('logs reads verified journal and fixed file independently with per-source l
   assert.match(result.stdout, /journal two\njournal three/u)
   assert.doesNotMatch(result.stdout, /\u001b|SECRET/u)
   assert.match(result.stderr, /best-effort sanitized/u)
+})
+
+test('logs sanitizes bounded raw samples before applying per-source display limits', { skip: process.platform === 'win32' ? 'POSIX fixed-file acquisition test' : false }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
+  const raw = 'earlier-real-diagnostic\n\u001b]0;title\ninside\u0007\n'
+  writeFileSync(join(fx.scope.dir, 'host.log'), raw, { mode: 0o600 })
+  const result = await runDaemonControl({ verb: 'logs', lines: 2 }, fx.profile, depsOf(fx, {
+    systemctl: unitSystemctl(unit.path).run,
+    journal: async () => ({ code: 0, stdout: raw, stderr: '' }),
+  }))
+  assertCode(result, 0)
+  assert.equal((result.stdout.match(/earlier-real-diagnostic/gu) ?? []).length, 2,
+    'both the fixed file and journal must retain readable content before their display-line cap')
+  assert.match(result.stdout, /host\.log; retained; instance unverified/u)
+  assert.match(result.stdout, /systemd user-unit journal; profile unit; instance unverified/u)
+  assert.doesNotMatch(result.stdout, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u)
 })
 
 test('logs keeps fixed content when the journal fails and exits 4 when no source remains', async t => {
@@ -3164,9 +3177,8 @@ test('logs reads scope host.log with a broken current build and no Host discover
     ensureHost: async () => { throw new Error('logs must not start a Host') },
     systemctl: async () => { throw new Error('no unit means no systemctl query') },
     journal: async () => { throw new Error('no unit means no journal query') },
-    hostLogTail: async (path, lines) => {
+    hostLogTail: async (path) => {
       assert.equal(path, join(fx.scope.dir, 'host.log'))
-      assert.equal(lines, 5)
       return 'independent line\n'
     },
   }))
@@ -3298,9 +3310,8 @@ test('Windows logs reads only the fixed host.log and never probes a manager', as
     authenticate: async () => { throw new Error('logs must not authenticate a Host') },
     systemctl: async () => { throw new Error('Windows has no systemd source') },
     journal: async () => { throw new Error('Windows has no journal source') },
-    hostLogTail: async (path, lines) => {
+    hostLogTail: async (path) => {
       assert.equal(path, join(fx.scope.dir, 'host.log'))
-      assert.equal(lines, 7)
       return 'Windows fixed log\n'
     },
   })
@@ -3381,9 +3392,10 @@ test('journalctl selects the USER unit field, not the system unit field', () => 
   // `--user --unit X` filters `_SYSTEMD_UNIT` and therefore never matches a
   // user unit's entries: it exits 0 with empty output on a real host. The user
   // unit field is selected by `--user-unit` (`_SYSTEMD_USER_UNIT`).
-  const args = journalctlArgs('pi-tui-x.service', 20)
-  assert.deepEqual(args, ['--user-unit', 'pi-tui-x.service', '--no-pager', '-o', 'cat', '-n', '20'])
+  const args = journalctlArgs('pi-tui-x.service')
+  assert.deepEqual(args, ['--user-unit', 'pi-tui-x.service', '--no-pager', '-o', 'cat'])
   assert.equal(args.includes('--unit'), false, 'the system-unit selector must never be used for a user unit')
+  assert.equal(args.includes('-n'), false, 'display-line limiting must happen after sanitization, not during journal acquisition')
 })
 
 test('sanitizeLogText redacts credentials and removes residual terminal controls while preserving Unicode', () => {
