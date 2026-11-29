@@ -358,14 +358,14 @@ stdout/stderr.
   definition, a unit reported `inactive`/`failed`, an installed but unloaded
   unit, or a plist whose job is not loaded — is stopped
   only by one SIGTERM to the verified original PID after re-authentication,
-  re-checking the kernel starttime and the product Host entry command identity;
-  this routing does not depend on whether the machine happens to have systemd.
+  re-checking the kernel starttime and the Host entry command shape; no current
+  disk entry or installed manifest proof is required, and this routing does not
+  depend on whether the machine happens to have systemd.
   On macOS the same independent-process branch proves the schema-2 Darwin kernel
-  identity instead: after the fresh authenticated handshake
-  `assertRecordedHostKernelIdentityCurrent()` must still prove the SAME kernel
-  process, the kernel read is repeated immediately before the signal, and a
-  `gone`/`different`/`unknown` observation or a replaced registry instance is
-  refused with ZERO signals. A loaded macOS LaunchAgent whose printed source and
+  identity instead: after the fresh authenticated handshake one
+  `assertRecordedHostKernelIdentityCurrent()` read must prove the SAME kernel
+  process, and a `gone`/`different`/`unknown` observation or a replaced registry
+  instance is refused with ZERO signals. A loaded macOS LaunchAgent whose printed source and
   profile anchors match and whose real PID is the authenticated Host is
   stopped only through `launchctl bootout` of that verified job, followed by the
   same bounded kernel-identity wait; a loaded job with no live Host is booted

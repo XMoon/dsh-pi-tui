@@ -23,8 +23,8 @@
  */
 
 import { execFile } from 'node:child_process'
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
+import { join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import {
   readKernelProcess,
@@ -953,7 +953,7 @@ async function waitForHostStopped(
   }
 }
 
-/** Verify a live independent Host process really is this product Host entry. */
+/** Reject an obviously non-Host command before signalling the authenticated PID. */
 function assertProcessHostOwnership(record: LocalInstanceRecord, deps: DaemonControlDeps): void {
   const readCmdline = deps.readCmdline ?? ((pid: number) => {
     try { return readFileString(`/proc/${String(pid)}/cmdline`) } catch { return undefined }
@@ -966,57 +966,6 @@ function assertProcessHostOwnership(record: LocalInstanceRecord, deps: DaemonCon
   const entry = argv[1]
   if (entry === undefined || !entry.endsWith('/dist/local-host.mjs')) {
     throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the live process is not the product Host entry')
-  }
-  let realEntry: string
-  try {
-    realEntry = realpathSync(entry)
-  } catch {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the live Host entry is not readable')
-  }
-  if (!lstatSync(realEntry).isFile()) {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the live Host entry is not a product file')
-  }
-  // The installed package root is the ORIGINAL entry's package tree: a legal
-  // shared-store `dist` symlink resolves outside its own package directory, but
-  // the package identity still lives beside the named entry.
-  let manifest: unknown
-  try {
-    manifest = JSON.parse(readFileSync(join(dirname(dirname(entry)), 'package.json'), 'utf8'))
-  } catch {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the live Host entry has no readable package identity')
-  }
-  if (manifest === null || typeof manifest !== 'object' || (manifest as { readonly name?: unknown }).name !== '@xmoon76/dsh-pi-tui') {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the live Host entry is not @xmoon76/dsh-pi-tui')
-  }
-}
-
-/**
- * Verify a live independent Darwin Host really is the recorded kernel process
- * before one SIGTERM. The registry schema, the authenticated instance and a
- * FRESH kernel read must all agree; the read is repeated immediately before the
- * signal so a pid that exited/was reused between the handshake and the signal
- * is refused with zero signal. `unknown` is never a kill permit.
- */
-function assertDarwinHostOwnership(
-  record: LocalInstanceRecord,
-  authenticated: VerifiedLocalHost,
-  deps: DaemonControlDeps,
-): void {
-  if (record.schema !== 2) {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Host registry is not a macOS kernel identity')
-  }
-  if (authenticated.record.instanceId !== record.instanceId
-    || authenticated.record.hostPid !== record.hostPid) {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the authenticated Host is not the recorded instance')
-  }
-  const readKernel = deps.readKernel ?? readKernelProcess
-  try {
-    assertRecordedHostKernelIdentityCurrent(record, readKernel)
-  } catch (error) {
-    throw toDaemonControlError(error)
-  }
-  if (sameKernelProcess(record.hostKernelIdentity, readKernel(record.hostPid)) !== 'same') {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Host kernel identity changed before the signal')
   }
 }
 
@@ -1053,14 +1002,17 @@ async function stopIndependentHost(
     throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Host registry disappeared before the stop')
   }
   const authenticate = deps.authenticate ?? authenticateLocalHost
-  let authenticated: VerifiedLocalHost
   try {
-    authenticated = await authenticate(record, snapshot.scope)
+    await authenticate(record, snapshot.scope)
   } catch (error) {
     throw toDaemonControlError(error)
   }
   if (platformOf(deps) === 'darwin') {
-    assertDarwinHostOwnership(record, authenticated, deps)
+    try {
+      assertRecordedHostKernelIdentityCurrent(record, deps.readKernel ?? readKernelProcess, 'darwin')
+    } catch (error) {
+      throw toDaemonControlError(error)
+    }
   } else {
     assertProcessHostOwnership(record, deps)
     const readStarttime = deps.readStarttime ?? ((pid: number) => {
@@ -1093,7 +1045,7 @@ async function stopIndependentHost(
  *   stopped through that unit and its exit is awaited;
  * - an independent authenticated Host (no unit, or a loaded unit that systemd
  *   reports as inactive/failed/not-found) is re-authenticated, its platform
- *   ownership proof (Linux procfs starttime + exact product Host entry, Darwin
+ *   ownership proof (Linux procfs starttime + Host entry command shape, Darwin
  *   schema-2 kernel identity) is re-checked, and exactly that PID receives one
  *   SIGTERM;
  * - a live Host beside an active unit with a different MainPID, a unit in flux,

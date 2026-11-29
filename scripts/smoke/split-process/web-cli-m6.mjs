@@ -14,7 +14,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
@@ -563,8 +563,23 @@ export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, 
       })
 
       // ── I. Stop the same instance, then prove cold start is still refused ──
-      const stopped = runCli(installation, ['daemon', 'stop'])
-      assertExit(stopped, 0, 'daemon stop with damaged payload')
+      // The running Host's argv still names this installed entry, but its disk
+      // file is allowed to disappear after an upgrade. Hold only this scene's
+      // fixed entry and restore it even when the stop assertion fails.
+      const installedEntry = join(installation.profilePackage, 'dist', 'local-host.mjs')
+      const heldEntry = join(installation.profilePackage, 'dist', '.ds04-held-entry')
+      const liveEntry = readFileSync(`/proc/${String(hostPid)}/cmdline`, 'utf8').split('\0')[1]
+      assert(liveEntry !== undefined && realpathSync(liveEntry) === realpathSync(installedEntry),
+        'the live Host does not run this scene\'s installed entry')
+      assert(!existsSync(heldEntry), 'the held entry path was already occupied')
+      renameSync(installedEntry, heldEntry)
+      assert(!existsSync(installedEntry), 'the live Host entry is still present on disk')
+      try {
+        const stopped = runCli(installation, ['daemon', 'stop'])
+        assertExit(stopped, 0, 'daemon stop with damaged payload and missing Host entry')
+      } finally {
+        renameSync(heldEntry, installedEntry)
+      }
       hostStarted = false
       assert(await waitGone(hostPid, 20_000), 'the original Host PID did not become terminal')
       assert(readKernelProcess(hostPid).kind === 'gone', 'the original Host kernel identity is not terminal')

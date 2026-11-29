@@ -2107,16 +2107,12 @@ test('darwin stop signals the kernel-verified Host exactly once and waits for it
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
   let alive = true
-  let kernelReads = 0
   const signals: Array<[number, NodeJS.Signals]> = []
   const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
     readRecord: () => (alive ? record : undefined),
     inspectProcess: () => (alive ? 'alive' : 'dead'),
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readKernel: () => {
-      kernelReads += 1
-      return alive ? { kind: 'alive', identity: record.hostKernelIdentity } : { kind: 'gone' }
-    },
+    readKernel: () => (alive ? { kind: 'alive', identity: record.hostKernelIdentity } : { kind: 'gone' }),
     kill: (pid, signal) => { signals.push([pid, signal]); alive = false },
     sleep: async () => {},
     now: () => 0,
@@ -2124,26 +2120,17 @@ test('darwin stop signals the kernel-verified Host exactly once and waits for it
   assertCode(result, 0)
   assert.deepEqual(signals, [[record.hostPid, 'SIGTERM']], 'exactly one SIGTERM to the verified Host')
   assert.match(result.stdout, /^host=stopped$/mu)
-  assert.ok(kernelReads >= 2, 'the kernel identity is re-read after the handshake AND immediately before the signal')
 })
 
 test('darwin stop refuses a kernel identity that changed before the signal with zero signal', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
-  let reads = 0
   let signals = 0
   const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
     readRecord: () => record,
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readKernel: (): KernelObservation => {
-      reads += 1
-      // First read satisfies the handshake; the immediate pre-signal read sees
-      // a reused PID.
-      return reads === 1
-        ? { kind: 'alive', identity: record.hostKernelIdentity }
-        : { kind: 'alive', identity: darwinIdentityOf(record.hostPid, { uniqueId: '9002' }) }
-    },
+    readKernel: (): KernelObservation => ({ kind: 'alive', identity: darwinIdentityOf(record.hostPid, { uniqueId: '9002' }) }),
     kill: () => { signals += 1 },
   }))
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
@@ -2342,9 +2329,10 @@ test('stop uses the unit of an activating supervisor that owns the Host', { skip
   assert.equal(signals, 0, 'a unit-supervised Host is never PID-signalled')
 })
 
-test('stop signals an authenticated independent Host without requiring a current build fingerprint', { skip: process.platform !== 'linux' }, async t => {
+test('stop signals an authenticated independent Host when its installed build entry is gone', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope)
+  unlinkSync(join(fx.profile.packageRoot, 'dist', 'local-host.mjs'))
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   let alive = true
   const signals: Array<[number, NodeJS.Signals]> = []
