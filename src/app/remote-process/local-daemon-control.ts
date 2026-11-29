@@ -2082,16 +2082,18 @@ async function runLogs(profile: DaemonControlProfile, intent: DaemonControlInten
     warnings.push(`dsh-pi-tui daemon: warning: ${source} unavailable (${reason})\n`)
   }
   const append = (label: string, raw: string): boolean => {
-    const records = sanitizeLogText(raw).split('\n')
+    const rawRecords = raw.split('\n')
+    while (rawRecords.length > 0 && rawRecords[rawRecords.length - 1] === '') rawRecords.pop()
     let truncated = false
-    if (records[0] === LOG_TRUNCATION_MARKER) {
+    if (rawRecords[0] === LOG_TRUNCATION_MARKER) {
       truncated = true
-      records.shift()
+      rawRecords.shift()
     }
-    if (records[records.length - 1] === LOG_TRUNCATION_MARKER) {
+    if (rawRecords[rawRecords.length - 1] === LOG_TRUNCATION_MARKER) {
       truncated = true
-      records.pop()
+      rawRecords.pop()
     }
+    const records = sanitizeLogText(rawRecords.join('\n')).split('\n')
     while (records.length > 0 && records[records.length - 1] === '') records.pop()
     if (records.length > lines) {
       records.splice(0, records.length - lines)
@@ -2170,8 +2172,12 @@ async function runLogs(profile: DaemonControlProfile, intent: DaemonControlInten
           try {
             const journal = deps.journal ?? runJournalctl
             const result = await journal(inspected.unitName)
-            if (result.code !== 0) warn('systemd user-unit journal', 'journal could not be read')
-            else append('systemd user-unit journal; profile unit; instance unverified', result.stdout)
+            if (result.code !== 0) {
+              warn('systemd user-unit journal', 'journal could not be read')
+            } else if (!append('systemd user-unit journal; profile unit; instance unverified', result.stdout)
+              && result.stdout.includes(LOG_TRUNCATION_MARKER)) {
+              warn('systemd user-unit journal', 'journal produced no readable content')
+            }
           } catch (error) {
             if (!(error instanceof DaemonControlError) || error.code !== 'LOG_SOURCE_UNAVAILABLE') throw error
             warn('systemd user-unit journal', 'journal could not be read')

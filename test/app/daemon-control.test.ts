@@ -3293,7 +3293,7 @@ test('logs reports no available source without creating scope or probing a manag
 
 test('logs does not treat a truncation marker or control-only text as content', async t => {
   const fx = fixture(t)
-  for (const value of [`${LOG_TRUNCATION_MARKER}\n`, '\u001b[31m\u0000\u0085\r\t']) {
+  for (const value of [`${LOG_TRUNCATION_MARKER}\n`, `\n${LOG_TRUNCATION_MARKER}\n`, '\u001b[31m\u0000\u0085\r\t']) {
     const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
       hostLogTail: async () => value,
     }))
@@ -3349,20 +3349,38 @@ test('journalctl spawn failure becomes a source warning without losing fixed con
   }
 })
 
-test('journalctl stdout overflow keeps bounded real content with a truncation marker', async t => {
+test('journalctl stdout overflow keeps real content within a one-line budget and emits one metadata marker', async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const originalPath = process.env.PATH
   process.env.PATH = journalctlProbePath(fx, "process.stdout.write('x'.repeat(300_000))")
   try {
-    const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
+    const result = await runDaemonControl({ verb: 'logs', lines: 1 }, fx.profile, depsOf(fx, {
       systemctl: unitSystemctl(unit.path).run,
       hostLogTail: async () => undefined,
     }))
     assertCode(result, 0)
-    assert.match(result.stdout, /systemd user-unit journal; profile unit; instance unverified/u)
-    assert.match(result.stdout, /x{2000}/u)
-    assert.match(result.stdout, /log output truncated/u)
+    assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal; profile unit; instance unverified\]\nx{2000}\n/u)
+    assert.equal((result.stdout.match(/\[dsh-pi-tui daemon: log output truncated\]/gu) ?? []).length, 1)
+    assert.doesNotMatch(result.stdout, /x{2001}/u)
+  } finally {
+    process.env.PATH = originalPath
+  }
+})
+
+test('journalctl stdout overflow with sanitize-empty captured content exits 4 without a header or marker', async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const originalPath = process.env.PATH
+  process.env.PATH = journalctlProbePath(fx, "process.stdout.write(' '.repeat(300_000))")
+  try {
+    const result = await runDaemonControl({ verb: 'logs', lines: 1 }, fx.profile, depsOf(fx, {
+      systemctl: unitSystemctl(unit.path).run,
+      hostLogTail: async () => undefined,
+    }))
+    assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
+    assert.equal(result.stdout, '')
+    assert.match(result.stderr, /journal produced no readable content/u)
   } finally {
     process.env.PATH = originalPath
   }
