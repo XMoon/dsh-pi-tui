@@ -246,67 +246,35 @@ The repository has ONE local release gate:
 mise run verify:release
 ```
 
-It runs the fork typecheck/tests, the benchmark typecheck, the tmux and
-tooling suites, the compatibility / pi-divergence / naming /
-session-event / boundary / architecture / production-reads / keybinding
-gates, the production dependency audit, and finally `pnpm pack:release`.
-The pi component compatibility contract runs inside the release product
-suite (`test/extension/pi-component-compat.test.ts`), so the release path
-skips that one gate in `check:gates` instead of executing the same test
-twice.
+The executable release pipeline is owned by [package.json](../../package.json).
+It runs the required checks, product tests, production audit and explicit
+`pack:release` orchestration. Packing alone (`pack:artifact`) never builds or
+qualifies the package. The release smokes and fresh-profile install must use
+the exact packed candidate; source tests alone are insufficient. The shared
+[quality-gate registry](../../scripts/run-quality-gates.mjs) owns the gate
+inventory and the release-only duplicate-test exclusion.
 
-`pack:release` is an explicit local ORCHESTRATOR, not a lifecycle hook:
-`clean` -> `clean:fork` -> `build` -> `typecheck:bundle` -> `test:product`
--> `pack:artifact` -> `smoke:release` -> `smoke:fresh-profile`.
-`pack:artifact` is the one physical pack entry and is strictly
-`pnpm pack --config.ignore-scripts=true`: it never builds, tests or runs
-smokes. `smoke:release` runs the eight packed-artifact smokes against that
-exact tarball, and `smoke:fresh-profile` then reuses the SAME tarball for the
-single-package fresh-install gate. Do not treat source tests alone as
-sufficient.
+For everyday pre-push work use [`mise run check`](./development.md#local-pre-push-checks).
+A green preflight does not replace release verification. There is no automatic
+local push hook: run `verify:release` before tagging.
 
-For everyday pre-push work, run `mise run check` instead. It builds the
-vendored fork, runs the typechecks and tooling suite, and executes the shared
-`pnpm check:gates` preflight; the single gate registry, with each gate
-classified `local-preflight` / `ci-only` / `on-demand`, lives in
-`scripts/run-quality-gates.mjs` and is also what CI Source checks and
-`verify:release` run. It is a preflight, not a release claim: a green `check`
-does not authorize skipping `verify:release`, the packed-artifact smokes, or
-the CI qualification before tagging.
-
-Git push has no automatic local hook. Run `verify:release` explicitly before
-tagging; the `nofork` shortcut no longer exists.
-
-The CI tag workflow also runs its own source checks, fork tests,
-exact-tarball checks, compatibility matrix, `pi2dsh` TTY smoke, and security
-audit. CI produces the tarball through an accelerated graph rather than
-through one `pnpm pack` invocation: one build, one bundle typecheck, N
-product-test shards joined by a coverage proof, and a lifecycle-free
-`pnpm pack:artifact` candidate whose bytes are qualified by the eight
-public-package smokes (`pnpm smoke:release`) plus the source-leak gate and
-the startup handshake. The `fresh-profile` job installs the same candidate
-ONCE into a brand-new isolated Profile across the qualified DSH/platform
-matrix owned by the workflow and runner; each row proves the single-package
-Direct and Daemon surfaces and re-proves the candidate SHA after the gate.
-There is no
-second pack route and no content-equivalence proof: the candidate's identity
-is its SHA-256, re-proved at every consumer. `scripts/ci-verdict.mjs` is the
-final gate: every required job must be exactly `success`, the mode-dependent
-jobs must show the status their mode requires (`fresh-profile` is `success`
-on every npm run and only legitimately `skipped` in Source Mode), and the
-split-process job must be exactly `success` on npm release-tag pushes, exactly
-`success` on an explicitly opted-in npm `workflow_dispatch` on any
-`refs/heads/...` branch, and exactly `skipped` on ordinary PR/branch runs and
-Source Mode. The Linux split-process smoke is
+The [CI workflow](../../.github/workflows/ci.yml) and
+[verdict](../../scripts/ci-verdict.mjs) own the live job graph and required
+statuses. CI qualifies the exact candidate bytes (SHA-256, never a rebuilt
+substitute); all required jobs must succeed and mode-dependent skips must match
+the declared mode. Fresh Profile is required for every npm-mode candidate,
+including ordinary PRs, and is skipped only in Source Mode. The `pi2dsh`
+ecosystem check is nonblocking, not a release-qualification substitute.
+The Linux split-process smoke is
 required for tag publication. To exercise that exact lane against a branch's
-current candidate before tagging, use GitHub Actions **Run workflow** on that
+current candidate before tagging, use GitHub Actions **Run workflow** on an
 npm-mode remote branch and enable `Run full Host/Client Split qualification on
-the selected npm-mode branch`. This manual input works on any npm-mode
-`refs/heads/...` branch; the verdict then requires the Split job to succeed.
-Leaving it disabled preserves the normal status (`skipped`), and a Source Mode
-or non-branch ref request fails explicitly. A manual run qualifies only the
-candidate SHA of that run; it does not replace any gate on the release-tag
-candidate or authorize publication. When the Split smoke writes its bounded
+the selected npm-mode branch`, leaving `split_process_case` empty. A non-empty
+case selector proves only the selected case, not the full lane. Ordinary PRs
+and Source Mode skip the Split lane; a manual request on a Source Mode or
+non-branch ref fails explicitly. See the [test guide](./testing.md#2-running-the-tests)
+for selected-case and full-lane procedures. A manual run qualifies only its
+actual candidate; it cannot replace a release-tag gate or authorize publication. When the Split smoke writes its bounded
 failure report, the job uploads `failure.json` as the `split-process-failure`
 artifact; it now includes the real error message/stack (Web credential values
 redacted). Download it before considering a rerun:
@@ -317,18 +285,12 @@ gh run download <RUN_ID> --name split-process-failure --dir <destination>
 
 Raw PTY logs and credentials are not included in that artifact.
 
-A failed run is recovered without re-testing the jobs that already passed:
-GitHub's "Re-run failed jobs" (`gh run rerun <RUN_ID> --failed`) keeps the
-successful jobs and their artifacts of the same run and re-executes only the
-failed jobs and their dependents. The shard aggregate accepts that legal mix of
-attempts when the run id, checked-out SHA, shard slots, file partition and
-applied parameters still match; a future attempt, a different run or SHA, or
-any failed, missing or unusable evidence still fails closed. Every artifact
-keeps a stable name and is uploaded with overwrite, so a re-executed producer
-replaces its own artifact while the jobs that were not re-run keep theirs. The
-qualification job is not skipped when an upstream phase fails: it runs the
-verdict first and fails, so a recovered partial re-run reaches the same strict
-gate instead of being excluded from it.
+To recover a failed phase on the same candidate, use GitHub's **Re-run failed
+jobs** (`gh run rerun <RUN_ID> --failed`). Successful jobs and their artifacts
+are reused within that run only. The aggregate validates the actual run,
+checkout SHA, shard coverage, attempts and parameters; failed, missing or
+incompatible evidence cannot qualify a candidate. Qualification still runs
+its verdict after upstream failure and must pass before publication.
 
 For CI-equivalent dependency resolution, especially after dependency changes,
 run the frozen install before the verification gate:
@@ -354,7 +316,8 @@ git status --short --branch
 Only after all metadata and verification checks pass:
 
 ```sh
-git add package.json pnpm-lock.yaml README.md README.en.md CHANGELOG.md CHANGELOG.en.md docs/guides/releasing.md docs/README.md
+git add package.json pnpm-lock.yaml README.md README.en.md CHANGELOG.md CHANGELOG.en.md
+# Stage any actually changed compatibility metadata and necessary owning docs separately.
 git diff --cached --check
 git commit -m "chore: release <channel>-<version>"
 ```
@@ -391,34 +354,13 @@ git push origin vX.Y.Z
 git push origin next-vX.Y.Z-alpha.N
 ```
 
-The push has no local hook; creating a release tag starts
-`.github/workflows/ci.yml`:
-
-1. the parser selects the npm dist-tag from the tag prefix and independently
-   derives the GitHub prerelease state from the SemVer;
-2. source checks, the shared build, the product-test shards, the compatibility
-   and ecosystem smoke jobs, the old runtime boundary, and the production
-   dependency audit run in parallel;
-3. the candidate tarball is packed from the verified build without the package
-   lifecycle, then qualified by the eight public-package smokes, the
-   source-leak gate and the startup handshake;
-4. the `fresh-profile` job installs the same candidate ONCE into a brand-new
-   isolated Profile across the qualified DSH/platform matrix, proving the
-   single-package Direct/Daemon surfaces and re-proving the SHA;
-5. `qualified` joins every required job — with the mode-dependent jobs checked
-   for their exact status (including `fresh-profile`), and the
-   release-tag-only split-process proof required to be `success` in npm mode —
-   re-proves the candidate's SHA-256 and uploads that same artifact as the
-   only publishable one;
-6. release metadata extracts the bilingual changelog body and checks parsed
-   tag version/date parity;
-7. `publish` downloads the exact tested tarball (the qualified artifact, never
-   the provisional one), verifies its embedded version against the parsed
-   release version, and runs `npm publish` with the selected npm dist-tag via
-   OIDC;
-8. `release` runs only after publish succeeds, then creates or updates the
-   GitHub Release with the correct prerelease state and uploads the tarball plus
-   its SHA-256 file.
+The push starts the [CI release workflow](../../.github/workflows/ci.yml).
+The tag prefix determines the npm channel and SemVer determines GitHub
+prerelease state. After the required qualification above and release-metadata
+validation, CI publishes only the exact qualified tarball (embedded version
+must match the tag) through npm Trusted Publishing / OIDC. The GitHub Release
+is created only after npm publication succeeds and includes that same tarball,
+its SHA-256 file and the validated bilingual release body.
 
 No `NPM_TOKEN` or local npm credential is used. If a tag workflow fails, fix
 the cause and rerun the workflow when appropriate; do not force-move a tag
