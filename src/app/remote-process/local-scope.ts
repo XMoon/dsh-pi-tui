@@ -802,8 +802,8 @@ export function inspectInstalledProfileScope(facts: InstalledProfileFacts): Loca
 
 /**
  * Strictly materialize the current installed build for one previously resolved
- * scope identity. Callers that publish a Host, start a process or render a new
- * service definition must call this explicitly; a failed walk cannot be hidden
+ * scope identity. Callers that publish a Host or start a detached process call
+ * this explicitly; a failed walk cannot be hidden
  * by a placeholder or replaced by a version/mtime.
  */
 export function materializeBuild(identity: LocalScopeIdentity, packageRoot: string): LocalScope {
@@ -811,17 +811,16 @@ export function materializeBuild(identity: LocalScopeIdentity, packageRoot: stri
 }
 
 /**
- * Create/prove the private run directory of an ALREADY materialized full scope.
- * A command that obtained a strict build once must be able to reuse that exact
- * observation instead of walking `dist` a second time.
+ * Create/prove the private run directory for one scope identity, preserving the
+ * caller's exact scope type. This directory step does not materialize a build.
  */
-export function ensureInstalledProfileScopeDirectory(scope: LocalScope): LocalScope {
+export function ensureInstalledProfileScopeDirectory<T extends LocalScopeIdentity>(scope: T): T {
   if (process.platform === 'win32') {
-    return Object.freeze({ ...scope, dir: ensureWin32ScopeDirectory(scope.dshHome, scope.scopeId) })
+    return Object.freeze({ ...scope, dir: ensureWin32ScopeDirectory(scope.dshHome, scope.scopeId) }) as T
   }
   const uid = assertSupportedPosixScopePlatform()
   const dir = ensureScopeDirectory(scope.dshHome, scope.scopeId, uid)
-  return Object.freeze({ ...scope, dir })
+  return Object.freeze({ ...scope, dir }) as T
 }
 
 /**

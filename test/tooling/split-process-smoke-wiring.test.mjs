@@ -42,7 +42,6 @@ import {
 } from '../../scripts/lib/split-smoke-selection.mjs'
 import { pinnedSdkVersion } from '../../scripts/lib/split-smoke-sdk.mjs'
 import { HOST_ONLY_PATCH } from '../../src/app/remote-process/local-host-entry.ts'
-import { encodeUnitValue } from '../../src/app/remote-process/local-host-manager.ts'
 import { cleanupDetachedScopes, cleanupOutcomeError, killVerifiedHost, managedHostGateReason, stopAndRemoveManagedUnit, unitBelongsToRun, unitFileSafetyError } from '../../scripts/smoke/split-process/managed-host-m6-2b.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -813,23 +812,19 @@ test('a daemon-control selected case may report an honest NOT_VERIFIED, never SE
     /selected daemon-control\.m6-2c-owner-and-multi-profile/u)
 })
 
-test('managed unit cleanup only matches this run\u2019s exact owner metadata and safe file', () => {
+test('managed unit cleanup only matches this run\u2019s canonical owner and full scope', () => {
   const scopeId = 'a'.repeat(64)
-  const buildId = 'b'.repeat(64)
-  const hostEntry = '/opt/inst/dist/local-host.mjs'
   const content = [
     'X-DshPiTuiOwner=local-host-manager-v1',
     `X-DshPiTuiScopeId=${scopeId}`,
-    `X-DshPiTuiInstallBuild=${buildId}`,
-    `ExecStart="/usr/bin/node" "${hostEntry}"`,
+    'X-DshPiTuiProfileIdentity=ignored',
+    'X-DshPiTuiInstallBuild=ignored',
+    'ExecStart="/usr/bin/node" "/opt/inst/dist/local-host.mjs"',
   ].join('\n')
-  const base = { scopeId, hostEntry, publishedBuildId: buildId }
+  const base = { scopeId }
   assert.equal(unitBelongsToRun(content, base), null)
   assert.equal(unitBelongsToRun(content, { ...base, scopeId: 'c'.repeat(64) }), 'foreign-scope')
   assert.equal(unitBelongsToRun(content.replace('ExecStart=', 'ExecStartPre='), base), null)
-  assert.equal(unitBelongsToRun(content, { ...base, publishedBuildId: 'd'.repeat(64) }), 'other-build')
-  assert.equal(unitBelongsToRun(content, { ...base, publishedBuildId: undefined }), 'no-published-build')
-  assert.equal(unitBelongsToRun(content, { ...base, publishedBuildId: '' }), 'no-published-build')
   assert.equal(unitBelongsToRun(content.replace('local-host-manager-v1', 'someone-else'), base), 'foreign-owner')
   // User links and 0644 files are valid; foreign owners and non-config files are not.
   const uid = 1000
@@ -839,25 +834,19 @@ test('managed unit cleanup only matches this run\u2019s exact owner metadata and
   assert.equal(unitFileSafetyError({ ...safe, uid: 2000 }, uid), 'unsafe-file')
   assert.equal(unitFileSafetyError({ ...safe, mode: 0o100644 }, uid), null)
   assert.equal(unitFileSafetyError({ ...safe, isFile: () => false }, uid), 'unsafe-file')
-
 })
 
 test('cleanup actually stops and removes this run\u2019s unit and refuses foreign, unsafe and failed-stop cases', t => {
   const uid = process.getuid?.()
-  const mkRun = ({ artifactBuild, contentBuild = artifactBuild, stopStatus = 0, symlink = false, dangling = false, reloadStatus = 0, instanceBuild = () => undefined }) => {
+  const mkRun = ({ stopStatus = 0, symlink = false, dangling = false, reloadStatus = 0, owner = 'local-host-manager-v1', scopeId, foreignFragment = false }) => {
     const root = testLifecycle(t).tempDir('m62b-cleanup-')
     const home = join(root, 'home'); mkdirSync(home, { mode: 0o700 })
     const unitDir = join(home, '.config', 'systemd', 'user'); mkdirSync(unitDir, { recursive: true, mode: 0o700 })
     const profileDir = join(root, 'profile'); mkdirSync(profileDir, { recursive: true, mode: 0o700 })
-    // A `%` in the install path proves the encoded-ExecStart match works.
-    const profilePackage = join(root, 'pkg%name'); mkdirSync(join(profilePackage, 'dist'), { recursive: true, mode: 0o700 })
-    writeFileSync(join(profilePackage, 'dist', 'local-host.mjs'), 'process.exit(0)\n')
-    const anchor = join(root, 'anchor.json'); writeFileSync(anchor, JSON.stringify({ version: '0.2.2-rc.3' }))
-    const scopeId = createHash('sha256').update(`dsh-pi-tui/local-scope/1\0${uid}\0${realpathSync(profileDir)}`).digest('hex')
-    const unit = `dsh-pi-tui@pi-tui-${scopeId.slice(0, 16)}.service`
+    const runScopeId = createHash('sha256').update(`dsh-pi-tui/local-scope/1\0${uid}\0${realpathSync(profileDir)}`).digest('hex')
+    const unit = `dsh-pi-tui@pi-tui-${runScopeId.slice(0, 16)}.service`
     const unitPath = join(unitDir, unit)
-    const hostEntry = realpathSync(join(profilePackage, 'dist', 'local-host.mjs'))
-    const content = ['[Unit]', 'X-DshPiTuiOwner=local-host-manager-v1', `X-DshPiTuiScopeId=${scopeId}`, `X-DshPiTuiInstallBuild=${contentBuild}`, '[Service]', `ExecStart="${process.execPath}" ${encodeUnitValue(hostEntry, 'fixture entry', true)}`].join('\n')
+    const content = ['[Unit]', `X-DshPiTuiOwner=${owner}`, `X-DshPiTuiScopeId=${scopeId ?? runScopeId}`, '[Service]', `ExecStart="${process.execPath}" "${join(profileDir, 'dist', 'local-host.mjs')}"`].join('\n')
     if (symlink || dangling) {
       const target = join(root, 'target')
       if (!dangling) writeFileSync(target, content, { mode: 0o600 })
@@ -866,53 +855,52 @@ test('cleanup actually stops and removes this run\u2019s unit and refuses foreig
       writeFileSync(unitPath, content, { mode: 0o600 })
     }
     const calls = []
+    let source = unitPath
+    if (foreignFragment) {
+      source = join(root, 'foreign.service')
+      writeFileSync(source, '[Unit]\nDescription=foreign\n', { mode: 0o600 })
+    }
     const fakeRun = args => {
       calls.push(args.join(' '))
-      if (args.includes('show')) return { status: 0, stdout: `LoadState=loaded\nActiveState=active\nFragmentPath=${unitPath}\nDropInPaths=\n`, stderr: '' }
+      if (args.includes('show')) return { status: 0, stdout: `LoadState=loaded\nActiveState=active\nFragmentPath=${source}\nDropInPaths=\n`, stderr: '' }
       if (args.includes('stop')) return { status: stopStatus, stdout: '', stderr: stopStatus === 0 ? '' : 'stop failed' }
       if (args.includes('daemon-reload')) return { status: reloadStatus, stdout: '', stderr: reloadStatus === 0 ? '' : 'reload failed' }
       return { status: 0, stdout: '', stderr: '' }
     }
-    const installation = { profileDir, profilePackage, dshHome: join(root, 'dsh-home'), anchor }
-    const result = stopAndRemoveManagedUnit(installation, () => {}, undefined, {
-      uid, homeDir: home, systemctl: fakeRun, instanceBuild, artifactBuild: () => artifactBuild,
-    })
+    const installation = { profileDir, dshHome: join(root, 'dsh-home') }
+    const result = stopAndRemoveManagedUnit(installation, () => {}, { uid, homeDir: home, systemctl: fakeRun })
     return { result, unitPath, calls }
   }
-  // Happy AND pre-publish (no Host identity): recognized from the install artifact.
-  const ok = mkRun({ artifactBuild: 'b'.repeat(64) })
+  const ok = mkRun({})
   assert.equal(ok.result.removed, true)
   assert.equal(existsSync(ok.unitPath), false)
   assert.ok(ok.calls.some(c => c.includes('stop')), 'cleanup must call systemctl stop')
   assert.ok(ok.calls.some(c => c.includes('daemon-reload')), 'cleanup must daemon-reload after unlink')
-  // A unit of a different build is left untouched.
-  const foreign = mkRun({ artifactBuild: 'b'.repeat(64), contentBuild: 'c'.repeat(64) })
-  assert.equal(foreign.result.removed, false)
-  assert.equal(existsSync(foreign.unitPath), true)
+  // A foreign scope or owner is left untouched.
+  const foreignScope = mkRun({ scopeId: 'c'.repeat(64) })
+  assert.equal(foreignScope.result.reason, 'foreign-scope')
+  assert.equal(existsSync(foreignScope.unitPath), true)
+  const foreignOwner = mkRun({ owner: 'someone-else' })
+  assert.equal(foreignOwner.result.reason, 'foreign-owner')
+  assert.equal(existsSync(foreignOwner.unitPath), true)
   // A user configuration link is removed, leaving its source untouched.
-  const sym = mkRun({ artifactBuild: 'b'.repeat(64), symlink: true })
+  const sym = mkRun({ symlink: true })
   assert.equal(sym.result.removed, true)
   assert.equal(existsSync(sym.unitPath), false)
   // A dangling link is present, not absent, and is never followed or removed.
-  const dangling = mkRun({ artifactBuild: 'b'.repeat(64), dangling: true })
+  const dangling = mkRun({ dangling: true })
   assert.equal(dangling.result.removed, false)
   assert.equal(dangling.result.reason, 'unreadable')
   assert.equal(lstatSync(dangling.unitPath).isSymbolicLink(), true)
-  // A failed stop never unlinks.
-  const failed = mkRun({ artifactBuild: 'b'.repeat(64), stopStatus: 1 })
+  // A failed stop or foreign loaded source never unlinks.
+  const failed = mkRun({ stopStatus: 1 })
   assert.equal(failed.result.removed, false)
   assert.equal(existsSync(failed.unitPath), true)
-  // No build known at all -> not ours, kept.
-  const nobuild = mkRun({ artifactBuild: undefined, contentBuild: 'b'.repeat(64) })
-  assert.equal(nobuild.result.removed, false)
-  assert.equal(existsSync(nobuild.unitPath), true)
-  // An OLD compatible Host's unit (build A) is NOT this candidate's (artifact B):
-  // the live identity must never grant ownership; it only cross-checks.
-  const stale = mkRun({ artifactBuild: 'b'.repeat(64), contentBuild: 'a'.repeat(64), instanceBuild: () => 'a'.repeat(64) })
-  assert.equal(stale.result.removed, false)
-  assert.equal(existsSync(stale.unitPath), true)
+  const mismatch = mkRun({ foreignFragment: true })
+  assert.equal(mismatch.result.reason, 'fragment-mismatch')
+  assert.equal(existsSync(mismatch.unitPath), true)
   // The file was unlinked but the manager reload failed: cleanup is NOT complete.
-  const reloadFail = mkRun({ artifactBuild: 'b'.repeat(64), reloadStatus: 1 })
+  const reloadFail = mkRun({ reloadStatus: 1 })
   assert.equal(reloadFail.result.removed, false)
   assert.equal(reloadFail.result.reason, 'reload-failed')
   assert.equal(reloadFail.result.fileRemoved, true)
@@ -1033,7 +1021,7 @@ test('the required daemon-control native cases are selectable-only and resolve t
 test('a cleanup that did not remove this run\u2019s unit fails the scenario verdict', () => {
   assert.equal(cleanupOutcomeError({ removed: true }), undefined)
   assert.equal(cleanupOutcomeError({ removed: false, reason: 'absent' }), undefined)
-  for (const reason of ['stop-failed', 'other-build', 'foreign-owner', 'no-artifact-build', 'not-this-install', 'unsafe-file', 'reload-failed']) {
+  for (const reason of ['stop-failed', 'foreign-owner', 'foreign-scope', 'fragment-mismatch', 'unsafe-file', 'reload-failed']) {
     assert.equal(typeof cleanupOutcomeError({ removed: false, reason }), 'string', `cleanup ${reason} must be a scenario failure`)
   }
   assert.equal(typeof cleanupOutcomeError(undefined), 'string')

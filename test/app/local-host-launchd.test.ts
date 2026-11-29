@@ -27,7 +27,6 @@ import {
   launchdPlistName,
   launchdServiceMatches,
   parseLaunchctlPrint,
-  prepareOwnedLaunchdForCurrentInstall,
   renderLaunchdPlist,
   resolveNamedLaunchdEntry,
   startLaunchdService,
@@ -40,15 +39,8 @@ import {
   type LaunchdUnitFacts,
   type OwnedLaunchdUnit,
 } from '../../src/app/remote-process/local-host-launchd.ts'
-import { collectUnitFacts, profileIdentityDigest, startManagedHostCandidate } from '../../src/app/remote-process/local-host-manager.ts'
-import {
-  computeBuildId,
-  inspectInstalledProfileScope,
-  LocalScopeError,
-  materializeBuild,
-  scopeFromInstalledProfile,
-  type LocalScope,
-} from '../../src/app/remote-process/local-scope.ts'
+import { collectLaunchdUnitFacts, startManagedHostCandidate } from '../../src/app/remote-process/local-host-manager.ts'
+import { inspectInstalledProfileScope, LocalScopeError, type LocalScopeIdentity } from '../../src/app/remote-process/local-scope.ts'
 
 const UID = process.getuid?.() ?? 501
 const DSH_VERSION = '0.2.2-rc.3'
@@ -65,7 +57,7 @@ interface Fixture {
   readonly profileDir: string
   readonly packageRoot: string
   readonly anchor: string
-  readonly scope: LocalScope
+  readonly scope: LocalScopeIdentity
   readonly facts: LaunchdUnitFacts
 }
 
@@ -92,34 +84,20 @@ function fixture(t: TestContext): Fixture {
   symlinkSync(packageRoot, join(profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui'))
   const anchor = join(anchorDir, 'package.json')
   writeFileSync(anchor, `${JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_VERSION })}\n`, { mode: 0o644 })
-  const scope = materializeBuild(inspectInstalledProfileScope({ dshHome, profileDir, packageRoot, dshVersion: DSH_VERSION }), packageRoot)
+  const scope = inspectInstalledProfileScope({ dshHome, profileDir, packageRoot, dshVersion: DSH_VERSION })
   mkdirSync(scope.dir, { recursive: true, mode: 0o700 })
-  const base = collectUnitFacts({
+  const facts = collectLaunchdUnitFacts({
     scope,
     hostEntryPath: join(packageRoot, 'dist', 'local-host.mjs'),
     dshAnchor: anchor,
     profile: 'pi-tui',
   })
-  const facts: LaunchdUnitFacts = {
-    ...base,
-    scopeDir: scope.dir,
-    profileIdentity: profileIdentityDigest(scope.profileRealpath),
-  }
   return { lifecycle, root, accountHome, dshHome, profileDir, packageRoot, anchor, scope, facts }
 }
 
 /** The stable named entry the official profile layout exposes. */
 function namedEntryOf(fx: Fixture): string {
   return join(fx.profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
-}
-
-/** A still-readable historical product package whose computed build identity proves provenance. */
-function writeOldProductPackage(fx: Fixture): { readonly root: string; readonly buildId: string } {
-  const root = join(fx.profileDir, 'node_modules', '.pnpm', '@xmoon76+dsh-pi-tui@0.5.6_probe', 'node_modules', '@xmoon76', 'dsh-pi-tui')
-  mkdirSync(join(root, 'dist'), { recursive: true, mode: 0o700 })
-  writeFileSync(join(root, 'package.json'), `${JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.6' })}\n`)
-  writeFileSync(join(root, 'dist', 'local-host.mjs'), 'process.exit(1)\n')
-  return { root, buildId: computeBuildId(root, DSH_VERSION) }
 }
 
 function depsOf(fx: Fixture, overrides: Partial<LaunchdAdapterDeps> = {}): LaunchdAdapterDeps {
@@ -282,9 +260,10 @@ test('the rendered plist fixes the no-login/no-keepalive contract and the exact 
   assert.match(env, /<key>SPLIT_PROCESS_DSH_ANCHOR<\/key>/u)
   assert.match(env, /<key>SPLIT_PROCESS_PROFILE<\/key>/u)
   assert.equal((env.match(/^    <key>/gmu) ?? []).length, 3, 'the LaunchAgent environment carries exactly the three official anchors')
+  assert.match(content, new RegExp(`<key>Label</key>\\s*<string>${escapeRegExp(buildLaunchdLabel(fx.facts.scopeId))}</string>`, 'u'))
   assert.match(content, /<key>X-DshPiTuiOwner<\/key>\s*<string>local-host-launchd-v1<\/string>/u)
   assert.match(content, new RegExp(`<key>X-DshPiTuiScopeId</key>\\s*<string>${fx.facts.scopeId}</string>`, 'u'))
-  assert.match(content, new RegExp(`<key>X-DshPiTuiInstallBuild</key>\\s*<string>${fx.facts.buildId}</string>`, 'u'))
+  assert.doesNotMatch(content, /X-DshPiTui(?:ProfileIdentity|InstallBuild)/u)
   assert.doesNotMatch(content, /daemonize|--daemon|\/bin\/sh|dsh-pi-tui daemon start/iu)
 })
 
@@ -300,60 +279,60 @@ test('plist values are XML-escaped and control characters are refused', t => {
 
 // ── bounded launchctl parsing ──────────────────────────────────────────────
 
-test('launchctl print parsing keeps only the fixed job facts from the real format', t => {
+test('launchctl print parsing keeps only the fixed source, state, anchors and PID', t => {
   const fx = fixture(t)
   const job = fakeJobOf(fx)
   const parsed = parseLaunchctlPrint(printOutput(job, buildLaunchdLabel(fx.facts.scopeId)))
-  assert.notEqual(parsed, undefined)
-  const service = parsed as LaunchdLoadedService
-  assert.equal(service.type, 'LaunchAgent')
-  assert.equal(service.path, job.path)
-  assert.equal(service.state, 'running')
-  assert.equal(service.pid, 4242)
-  assert.deepEqual(service.arguments, [...job.arguments])
-  assert.equal(service.environment.DSH_HOME, fx.facts.dshHome)
-  assert.equal(service.environment.SPLIT_PROCESS_PROFILE, 'pi-tui')
+  assert.deepEqual(parsed, {
+    type: 'LaunchAgent',
+    path: job.path,
+    state: 'running',
+    environment: {
+      DSH_HOME: fx.facts.dshHome,
+      SPLIT_PROCESS_DSH_ANCHOR: fx.facts.dshAnchor,
+      SPLIT_PROCESS_PROFILE: fx.facts.profile,
+    },
+    pid: 4242,
+  } satisfies LaunchdLoadedService)
 })
 
-test('launchctl print parsing fails closed when a required block is missing or ambiguous', t => {
+test('launchctl print parsing fails closed when a real source, state or environment fact is missing or ambiguous', t => {
   const fx = fixture(t)
   const label = buildLaunchdLabel(fx.facts.scopeId)
   const valid = printOutput(fakeJobOf(fx), label)
   assert.notEqual(parseLaunchctlPrint(valid), undefined)
-  const missingArguments = valid.replace(/\targuments = \{\n(\t\t.*\n)+\t\}\n/u, '')
-  assert.equal(parseLaunchctlPrint(missingArguments), undefined)
-  const duplicateEnvironment = valid.replace(/\t\tDSH_HOME => (.*)\n/u, '\t\tDSH_HOME => $1\n\t\tDSH_HOME => $1\n')
-  assert.equal(parseLaunchctlPrint(duplicateEnvironment), undefined)
-  const badPid = valid.replace(/\tpid = 4242/u, '\tpid = not-a-pid')
-  assert.equal(parseLaunchctlPrint(badPid), undefined)
-  const nonAgent = valid.replace(/\ttype = LaunchAgent/u, '\ttype = LaunchDaemon')
-  assert.equal(parseLaunchctlPrint(nonAgent), undefined)
+  for (const malformed of [
+    valid.replace(/\tpath = .*\n/u, ''),
+    valid.replace(/\tstate = .*\n/u, ''),
+    valid.replace(/\tenvironment = \{\n(?:\t\t.*\n)+\t\}\n/u, ''),
+    valid.replace(/\t\tDSH_HOME => (.*)\n/u, '\t\tDSH_HOME => $1\n\t\tDSH_HOME => $1\n'),
+    valid.replace(/\tpid = 4242/u, '\tpid = not-a-pid'),
+    valid.replace(/\ttype = LaunchAgent/u, '\ttype = LaunchDaemon'),
+    valid.replace(/\tpath = .*/u, '\tpath = relative.plist'),
+  ]) {
+    assert.equal(parseLaunchctlPrint(malformed), undefined)
+  }
 })
 
-test('launchctl print parsing accepts an absent user-owned cwd/log sink and extra environment', t => {
+test('launchctl print parsing accepts no program/arguments and arbitrary user cwd/log paths', t => {
   const fx = fixture(t)
   const label = buildLaunchdLabel(fx.facts.scopeId)
   const valid = printOutput(fakeJobOf(fx), label)
-  const withoutSinks = valid
-    .replace(/\tworking directory = .*\n\n/u, '')
-    .replace(/\tstdout path = .*\n/u, '')
-    .replace(/\tstderr path = .*\n/u, '')
-  const parsed = parseLaunchctlPrint(withoutSinks)
+  const withoutGeneratedBlocks = valid
+    .replace(/\tprogram = .*\n/u, '')
+    .replace(/\targuments = \{\n(?:\t\t.*\n)+\t\}\n\n/u, '')
+    .replace(/\tworking directory = .*/u, '\tworking directory = /Users/someone/elsewhere')
+    .replace(/\tstdout path = .*/u, '\tstdout path = relative.log')
+    .replace(/\tstderr path = .*/u, '\tstderr path = /Volumes/Logs/host.err')
+  const parsed = parseLaunchctlPrint(withoutGeneratedBlocks)
   assert.notEqual(parsed, undefined)
-  assert.equal(parsed?.workingDirectory, undefined)
-  assert.equal(parsed?.stdoutPath, undefined)
-  assert.equal(parsed?.stderrPath, undefined)
-  assert.equal(parsed?.arguments.length, 2)
+  assert.deepEqual(Object.keys(parsed as LaunchdLoadedService).sort(), ['environment', 'path', 'pid', 'state', 'type'])
+  assert.equal((parsed as LaunchdLoadedService).state, 'running')
 
   const extraEnvironment = valid.replace('\t\tSPLIT_PROCESS_PROFILE => pi-tui\n', '\t\tSPLIT_PROCESS_PROFILE => pi-tui\n\t\tMY_FLAG => 1\n')
   const withExtra = parseLaunchctlPrint(extraEnvironment)
   assert.notEqual(withExtra, undefined)
-  assert.equal(withExtra?.environment.MY_FLAG, '1')
-
-  const nonDefaultCwd = valid.replace(/\tworking directory = .*/u, '\tworking directory = /Users/someone/elsewhere')
-  assert.equal(parseLaunchctlPrint(nonDefaultCwd)?.workingDirectory, '/Users/someone/elsewhere')
-  // A relative reported sink is ambiguous and fails closed.
-  assert.equal(parseLaunchctlPrint(valid.replace(/\tstdout path = .*/u, '\tstdout path = relative.log')), undefined)
+  assert.equal((withExtra as LaunchdLoadedService).environment.MY_FLAG, '1')
 })
 
 test('service matching requires the same loaded source and core profile anchors, never the default template', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
@@ -365,17 +344,11 @@ test('service matching requires the same loaded source and core profile anchors,
   const unit = ownedUnitOf(fx, deps)
   const service = parseLaunchctlPrint(printOutput(fakeJobOf(fx), unit.label)) as LaunchdLoadedService
   assert.equal(launchdServiceMatches(fx.facts, unit, service), true)
-  // A legal user launchd configuration: custom argv/cwd/log sinks, extra ENV,
-  // RunAtLoad/KeepAlive are not identity.
+  // Extra launchd/user environment keys are not source or anchor identity.
   assert.equal(launchdServiceMatches(fx.facts, unit, {
     ...service,
-    program: '/opt/wrapper/bin/run-host',
-    arguments: ['/opt/wrapper/bin/run-host', '--custom', 'flag'],
-    workingDirectory: '/Users/someone/elsewhere',
-    stdoutPath: '/Users/someone/elsewhere/out.log',
-    stderrPath: '/Users/someone/elsewhere/err.log',
     environment: { ...service.environment, NODE_OPTIONS: '--max-old-space-size=4096', MY_FLAG: '1' },
-  }), true, 'user-owned launchd configuration must not be treated as a foreign job')
+  }), true, 'user-owned environment configuration must not be treated as a foreign job')
   assert.equal(launchdServiceMatches(fx.facts, unit, {
     ...service,
     environment: { ...service.environment, OSLogRateLimit: '64', XPC_SERVICE_NAME: unit.label, EXTRA: 'x' },
@@ -399,6 +372,23 @@ test('inspect with no LaunchAgents chain is a side-effect-free none', t => {
   const inspection = inspectOwnedLaunchdUnit(fx.facts, depsOf(fx))
   assert.equal(inspection.kind, 'none')
   assert.equal(existsSync(join(fx.accountHome, 'Library')), false, 'inspection must not create directories')
+})
+
+test('owned plist inspection refuses a wrong label, owner or full scope', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
+  const fx = fixture(t)
+  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
+  const canonical = renderLaunchdPlist(fx.facts)
+  for (const content of [
+    canonical.replace(buildLaunchdLabel(fx.facts.scopeId), 'com.xmoon.dsh-pi-tui.other'),
+    canonical.replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>'),
+    canonical.replace(`<string>${fx.facts.scopeId}</string>`, `<string>${'0'.repeat(64)}</string>`),
+  ]) {
+    writeFileSync(plistPathOf(fx), content, { mode: 0o600 })
+    assert.throws(
+      () => inspectOwnedLaunchdUnit(fx.facts, depsOf(fx)),
+      (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
+    )
+  }
 })
 
 test('install writes one 0600 plist with the stable named entry and no bootstrap, kickstart or bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
@@ -451,19 +441,22 @@ test('install refuses a foreign file and a symlink without overwriting', { skip:
   unlinkSync(path)
 })
 
-test('install reuses an owned older-build plist byte-for-byte without bootstrap or kickstart', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install reuses an owned old-format plist byte-for-byte without bootstrap or kickstart', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
   const fx = fixture(t)
   const dir = join(fx.accountHome, 'Library', 'LaunchAgents')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const path = plistPathOf(fx)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
-  writeFileSync(path, renderLaunchdPlist({ ...fx.facts, buildId: 'e'.repeat(64) }), { mode: 0o600 })
-  const otherBuild = readFileSync(path, 'utf8')
+  const oldFormat = renderLaunchdPlist(fx.facts).replace(
+    '</dict>\n</plist>',
+    '  <key>X-DshPiTuiProfileIdentity</key>\n  <string>retired-profile-value</string>\n  <key>X-DshPiTuiInstallBuild</key>\n  <string>not-a-build</string>\n</dict>\n</plist>',
+  )
+  writeFileSync(path, oldFormat, { mode: 0o600 })
   launchctl.calls.length = 0
   const result = await installLaunchdUnit(fx.facts, deps)
   assert.equal(result.created, false)
-  assert.equal(readFileSync(path, 'utf8'), otherBuild, 'an owned older-build plist is reused byte-for-byte')
+  assert.equal(readFileSync(path, 'utf8'), oldFormat, 'an owned old-format plist is reused byte-for-byte')
   assert.equal(launchctl.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart' || args[0] === 'bootout'), false,
     'a repeated install never starts or stops the job')
 })
@@ -633,7 +626,6 @@ test('start reloads a loaded idle job from the edited on-disk plist before kicks
     ['print', `gui/${String(UID)}/${unit.label}`],
     ['bootout', `gui/${String(UID)}/${unit.label}`],
     ['print', `gui/${String(UID)}/${unit.label}`],
-    ['print', `gui/${String(UID)}/${unit.label}`],
     ['bootstrap', `gui/${String(UID)}`, installed.filePath],
     ['print', `gui/${String(UID)}/${unit.label}`],
     ['kickstart', `gui/${String(UID)}/${unit.label}`],
@@ -702,11 +694,12 @@ test('start re-proves the plist identity after the async inspection and before b
   const changed = `${readFileSync(installed.filePath, 'utf8')}\n<!-- changed during start inspection -->\n`
   let changedNow = false
   const launchctl: LaunchctlRunner = async args => {
+    const result = await base.run(args)
     if (args[0] === 'print' && !changedNow) {
       changedNow = true
       writeFileSync(installed.filePath, changed, { mode: 0o600 })
     }
-    return await base.run(args)
+    return result
   }
   base.calls.length = 0
   await assert.rejects(
@@ -799,145 +792,15 @@ test('the profile-anchor reader keeps harmless edits and rejects only wrong iden
   assert.throws(
     () => assertLaunchdProfileAnchors(
       fx.facts,
-      canonical.replace('<key>SPLIT_PROCESS_PROFILE</key>\n    <string>pi-tui', '<key>SPLIT_PROCESS_PROFILE</key>\n    <string>other'),
+      canonical.replace('<key>SPLIT_PROCESS_DSH_ANCHOR</key>\n    <string>', '<key>SPLIT_PROCESS_DSH_ANCHOR</key>\n    <string>/other'),
     ),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.throws(
-    () => assertLaunchdProfileAnchors(fx.facts, canonical.replace(buildLaunchdLabel(fx.facts.scopeId), 'com.xmoon.dsh-pi-tui.other')),
-    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
-  )
-})
-
-test('migration patches only the proven generated ProgramArguments and build metadata', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
-  const fx = fixture(t)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const path = plistPathOf(fx)
-  const old = writeOldProductPackage(fx)
-  const oldBuild = old.buildId
-  const oldEntry = join(old.root, 'dist', 'local-host.mjs')
-  let oldPlist = renderLaunchdPlist({ ...fx.facts, hostEntryPath: oldEntry, buildId: oldBuild })
-  // Legal user-owned additions OUTSIDE the generated spans.
-  oldPlist = oldPlist
-    .replace('<key>RunAtLoad</key>\n  <false/>', '<key>RunAtLoad</key>\n  <true/>')
-    .replace('    <key>SPLIT_PROCESS_PROFILE</key>', '    <key>MY_FLAG</key>\n    <string>1</string>\n    <key>SPLIT_PROCESS_PROFILE</key>')
-    .replace('</dict>\n</plist>', '</dict>\n<!-- user comment -->\n</plist>')
-  writeFileSync(path, oldPlist, { mode: 0o600 })
-  const deps = depsOf(fx)
-  const unit = ownedUnitOf(fx, deps)
-  const inspected = prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'inspect')
-  assert.equal(inspected.plan.kind, 'migrate')
-  assert.equal(readFileSync(path, 'utf8'), oldPlist, 'inspect is strictly read-only')
-  const applied = prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'apply')
-  assert.equal(applied.plan.kind, 'migrate')
-  assert.notEqual(applied.unit, undefined)
-  const next = readFileSync(path, 'utf8')
-  const expected = oldPlist
-    .replace(`<string>${oldEntry}</string>`, `<string>${namedEntryOf(fx)}</string>`)
-    .replace(`<string>${oldBuild}</string>`, `<string>${fx.facts.buildId}</string>`)
-  assert.equal(next, expected, 'only the generated argv path and build metadata changed; user comments/env/RunAtLoad bytes are identical')
-  assert.equal(statSync(path).mode & 0o777, 0o600)
-  // A second apply is an idempotent no-op on the already-current entry.
-  const again = prepareOwnedLaunchdForCurrentInstall(fx.facts, applied.unit as OwnedLaunchdUnit, deps, 'apply')
-  assert.deepEqual(again, { plan: { kind: 'no-op', reason: 'current' } })
-  assert.equal(readFileSync(path, 'utf8'), next)
-})
-
-test('migration preserves a pruned old package path as user-managed (no provenance authority)', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
-  const fx = fixture(t)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const path = plistPathOf(fx)
-  // The old physical package was pruned by the official upgrade: the record
-  // cannot prove this argv was product-generated for THIS Profile, so it must
-  // stay byte-for-byte user-managed rather than be invented into a migration.
-  const prunedEntry = join(fx.profileDir, 'node_modules', '.pnpm', '@xmoon76+dsh-pi-tui@0.5.7_abc123', 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
-  writeFileSync(path, renderLaunchdPlist({ ...fx.facts, hostEntryPath: prunedEntry, buildId: 'e'.repeat(64) }), { mode: 0o600 })
-  const deps = depsOf(fx)
-  const inspected = prepareOwnedLaunchdForCurrentInstall(fx.facts, ownedUnitOf(fx, deps), deps, 'inspect')
-  assert.deepEqual(inspected, { plan: { kind: 'no-op', reason: 'user-managed' } })
-})
-
-test('migration preserves an exact-shaped argv pinned to another Profile', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
-  const fx = fixture(t)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const path = plistPathOf(fx)
-  const old = writeOldProductPackage(fx)
-  const otherProfileDir = join(fx.root, 'profiles', 'other', 'node_modules', '@xmoon76', 'dsh-pi-tui')
-  mkdirSync(join(fx.root, 'profiles', 'other', 'node_modules', '@xmoon76'), { recursive: true, mode: 0o700 })
-  symlinkSync(old.root, otherProfileDir)
-  const pinnedEntry = join(otherProfileDir, 'dist', 'local-host.mjs')
-  writeFileSync(path, renderLaunchdPlist({ ...fx.facts, hostEntryPath: pinnedEntry, buildId: old.buildId }), { mode: 0o600 })
-  const deps = depsOf(fx)
-  const unit = ownedUnitOf(fx, deps)
-  assert.deepEqual(prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'inspect'), { plan: { kind: 'no-op', reason: 'user-managed' } })
-  assert.equal(readFileSync(path, 'utf8').includes(pinnedEntry), true, 'a user pin to another Profile is preserved')
-})
-
-test('migration preserves a readable external same-build package outside the Profile', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
-  const fx = fixture(t)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const path = plistPathOf(fx)
-  const old = writeOldProductPackage(fx)
-  const externalRoot = join(fx.root, 'external', 'node_modules', '@xmoon76', 'dsh-pi-tui')
-  mkdirSync(dirname(externalRoot), { recursive: true, mode: 0o700 })
-  symlinkSync(old.root, externalRoot)
-  const externalEntry = join(externalRoot, 'dist', 'local-host.mjs')
-  writeFileSync(path, renderLaunchdPlist({ ...fx.facts, hostEntryPath: externalEntry, buildId: old.buildId }), { mode: 0o600 })
-  const deps = depsOf(fx)
-  const unit = ownedUnitOf(fx, deps)
-  assert.deepEqual(prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'inspect'), { plan: { kind: 'no-op', reason: 'user-managed' } },
-    'a readable external package with a matching build is still a user pin, not Profile provenance')
-  assert.equal(readFileSync(path, 'utf8').includes(externalEntry), true, 'the external pin is preserved')
-})
-
-test('migration preserves an exact-shaped argv whose recorded build identity does not match', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
-  const fx = fixture(t)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const path = plistPathOf(fx)
-  const old = writeOldProductPackage(fx)
-  const oldEntry = join(old.root, 'dist', 'local-host.mjs')
-  writeFileSync(path, renderLaunchdPlist({ ...fx.facts, hostEntryPath: oldEntry, buildId: 'f'.repeat(64) }), { mode: 0o600 })
-  const deps = depsOf(fx)
-  const unit = ownedUnitOf(fx, deps)
-  assert.deepEqual(prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'inspect'), { plan: { kind: 'no-op', reason: 'user-managed' } })
-})
-
-test('migration preserves a user-customized argv byte-for-byte and reports user-managed', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
-  const fx = fixture(t)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const path = plistPathOf(fx)
-  const oldEntry = join(fx.root, 'store', 'node_modules', '.pnpm', '@xmoon76+dsh-pi-tui@0.5.7_oldbuild', 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
-  const oldPlist = renderLaunchdPlist({ ...fx.facts, hostEntryPath: oldEntry, buildId: 'e'.repeat(64) })
-    .replace('<key>ProgramArguments</key>\n  <array>\n', '<key>ProgramArguments</key>\n  <array>\n    <string>--user-wrapper-flag</string>\n')
-  writeFileSync(path, oldPlist, { mode: 0o600 })
-  const deps = depsOf(fx)
-  const unit = ownedUnitOf(fx, deps)
-  assert.deepEqual(prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'inspect'), { plan: { kind: 'no-op', reason: 'user-managed' } })
-  assert.deepEqual(prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'apply'), { plan: { kind: 'no-op', reason: 'user-managed' } })
-  assert.equal(readFileSync(path, 'utf8'), oldPlist, 'a user-customized argv is never rewritten')
-})
-
-test('migration never patches a restructured generated block or a changed file', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
-  const fx = fixture(t)
-  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
-  const path = plistPathOf(fx)
-  const old = writeOldProductPackage(fx)
-  const oldEntry = join(old.root, 'dist', 'local-host.mjs')
-  const canonical = renderLaunchdPlist({ ...fx.facts, hostEntryPath: oldEntry, buildId: old.buildId })
-  // A comment inside the generated block breaks its exact lexical structure.
-  const restructured = canonical.replace('  <array>\n', '  <array>\n    <!-- user note -->\n')
-  writeFileSync(path, restructured, { mode: 0o600 })
-  const deps = depsOf(fx)
-  let unit = ownedUnitOf(fx, deps)
-  assert.deepEqual(prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'inspect'), { plan: { kind: 'no-op', reason: 'user-managed' } })
-  // A file changed between inspect and apply is refused, never blindly
-  // overwritten from the earlier snapshot.
-  writeFileSync(path, canonical, { mode: 0o600 })
-  unit = ownedUnitOf(fx, deps)
-  assert.equal(prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'inspect').plan.kind, 'migrate')
-  writeFileSync(path, `${readFileSync(path, 'utf8')}\n<!-- concurrent edit -->\n`, { mode: 0o600 })
-  assert.throws(
-    () => prepareOwnedLaunchdForCurrentInstall(fx.facts, unit, deps, 'apply'),
+    () => assertLaunchdProfileAnchors(
+      fx.facts,
+      canonical.replace('<key>SPLIT_PROCESS_PROFILE</key>\n    <string>pi-tui', '<key>SPLIT_PROCESS_PROFILE</key>\n    <string>other'),
+    ),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
 })
@@ -948,10 +811,10 @@ test('owner metadata in XML comments does not make a plist owned', { skip: NATIV
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
   const canonical = renderLaunchdPlist(fx.facts)
   let content = canonical
-  for (const key of ['X-DshPiTuiOwner', 'X-DshPiTuiScopeId', 'X-DshPiTuiProfileIdentity', 'X-DshPiTuiInstallBuild']) {
+  for (const key of ['X-DshPiTuiOwner', 'X-DshPiTuiScopeId']) {
     content = content.replace(new RegExp(`  <key>${key}</key>\n  <string>[^<]*</string>\n`, 'u'), '')
   }
-  content = content.replace('</dict>', '  <!-- <key>X-DshPiTuiOwner</key><string>local-host-launchd-v1</string> <key>X-DshPiTuiScopeId</key><string>claimed</string> <key>X-DshPiTuiProfileIdentity</key><string>claimed</string> <key>X-DshPiTuiInstallBuild</key><string>claimed</string> -->\n</dict>')
+  content = content.replace('</dict>', '  <!-- <key>X-DshPiTuiOwner</key><string>local-host-launchd-v1</string> <key>X-DshPiTuiScopeId</key><string>claimed</string> -->\n</dict>')
   writeFileSync(plistPathOf(fx), content, { mode: 0o600 })
   assert.throws(
     () => inspectOwnedLaunchdUnit(fx.facts, deps),
@@ -1018,6 +881,54 @@ test('stop refuses a loaded job whose real PID changed before bootout', { skip: 
   assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'a changed real PID is never booted out')
 })
 
+test('stop refuses an idle job that becomes running before inspection without an expected PID', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+  const fx = fixture(t)
+  const base = fakeLaunchctl(fx, { loaded: false })
+  const deps = depsOf(fx, { launchctl: base.run })
+  await installLaunchdUnit(fx.facts, deps)
+  base.job.loaded = true
+  base.job.state = 'not running'
+  delete base.job.pid
+  const unit = ownedUnitOf(fx, deps)
+  const launchctl: LaunchctlRunner = async args => {
+    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
+      base.job.state = 'running'
+      base.job.pid = 5151
+    }
+    return await base.run(args)
+  }
+  base.calls.length = 0
+  await assert.rejects(
+    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 })),
+    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
+  )
+  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'an idle-to-running job without an authenticated PID is never booted out')
+})
+
+test('stop refuses an idle job that becomes spawn scheduled before inspection without an expected PID', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+  const fx = fixture(t)
+  const base = fakeLaunchctl(fx, { loaded: false })
+  const deps = depsOf(fx, { launchctl: base.run })
+  await installLaunchdUnit(fx.facts, deps)
+  base.job.loaded = true
+  base.job.state = 'not running'
+  delete base.job.pid
+  const unit = ownedUnitOf(fx, deps)
+  const launchctl: LaunchctlRunner = async args => {
+    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
+      base.job.state = 'spawn scheduled'
+      delete base.job.pid
+    }
+    return await base.run(args)
+  }
+  base.calls.length = 0
+  await assert.rejects(
+    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 })),
+    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
+  )
+  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'an idle-to-starting job without an authenticated PID is never booted out')
+})
+
 test('stop re-proves the plist identity after the async inspection and before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
@@ -1030,11 +941,12 @@ test('stop re-proves the plist identity after the async inspection and before bo
   const changed = `${readFileSync(installed.filePath, 'utf8')}\n<!-- changed during stop inspection -->\n`
   let changedNow = false
   const launchctl: LaunchctlRunner = async args => {
+    const result = await base.run(args)
     if (args[0] === 'print' && !changedNow) {
       changedNow = true
       writeFileSync(installed.filePath, changed, { mode: 0o600 })
     }
-    return await base.run(args)
+    return result
   }
   base.calls.length = 0
   await assert.rejects(
@@ -1042,62 +954,6 @@ test('stop re-proves the plist identity after the async inspection and before bo
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a plist changed after inspection is never booted out')
-})
-
-test('stop refuses an idle job that becomes running at the final inspection without an expected PID', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
-  const fx = fixture(t)
-  const base = fakeLaunchctl(fx, { loaded: false })
-  const deps = depsOf(fx, { launchctl: base.run })
-  await installLaunchdUnit(fx.facts, deps)
-  base.job.loaded = true
-  base.job.state = 'not running'
-  delete base.job.pid
-  const unit = ownedUnitOf(fx, deps)
-  let labelPrints = 0
-  const launchctl: LaunchctlRunner = async args => {
-    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
-      labelPrints += 1
-      if (labelPrints === 1) {
-        base.job.state = 'running'
-        base.job.pid = 5151
-      }
-    }
-    return await base.run(args)
-  }
-  base.calls.length = 0
-  await assert.rejects(
-    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 })),
-    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
-  )
-  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'an idle-to-running race without an authenticated PID is never booted out')
-})
-
-test('stop refuses an idle job that becomes spawn scheduled at the final inspection without an expected PID', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
-  const fx = fixture(t)
-  const base = fakeLaunchctl(fx, { loaded: false })
-  const deps = depsOf(fx, { launchctl: base.run })
-  await installLaunchdUnit(fx.facts, deps)
-  base.job.loaded = true
-  base.job.state = 'not running'
-  delete base.job.pid
-  const unit = ownedUnitOf(fx, deps)
-  let labelPrints = 0
-  const launchctl: LaunchctlRunner = async args => {
-    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
-      labelPrints += 1
-      if (labelPrints === 1) {
-        base.job.state = 'spawn scheduled'
-        delete base.job.pid
-      }
-    }
-    return await base.run(args)
-  }
-  base.calls.length = 0
-  await assert.rejects(
-    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 })),
-    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
-  )
-  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'an idle-to-starting race without an authenticated PID is never booted out')
 })
 
 test('uninstall removes only the verified plist and leaves the private logs', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
@@ -1146,11 +1002,12 @@ test('uninstall re-proves the plist identity after inspection and before any boo
   const changed = `${readFileSync(installed.filePath, 'utf8')}\n<!-- changed during uninstall inspection -->\n`
   let changedNow = false
   const launchctl: LaunchctlRunner = async args => {
+    const result = await base.run(args)
     if (args[0] === 'print' && !changedNow) {
       changedNow = true
       writeFileSync(installed.filePath, changed, { mode: 0o600 })
     }
-    return await base.run(args)
+    return result
   }
   base.calls.length = 0
   await assert.rejects(
@@ -1162,7 +1019,7 @@ test('uninstall re-proves the plist identity after inspection and before any boo
   assert.equal(readFileSync(installed.filePath, 'utf8'), changed)
 })
 
-test('uninstall refuses a loaded job that becomes running with a different PID before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('uninstall refuses an idle job that becomes running with another PID before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -1171,16 +1028,10 @@ test('uninstall refuses a loaded job that becomes running with a different PID b
   base.job.state = 'not running'
   delete base.job.pid
   const unit = ownedUnitOf(fx, deps)
-  let labelPrints = 0
   const launchctl: LaunchctlRunner = async args => {
     if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
-      labelPrints += 1
-      // Uninstall's own inspection is print #1; the stop path's re-inspection
-      // is print #2. An external kickstart makes the job running only there.
-      if (labelPrints === 2) {
-        base.job.state = 'running'
-        base.job.pid = 5151
-      }
+      base.job.state = 'running'
+      base.job.pid = 5151
     }
     return await base.run(args)
   }
@@ -1193,7 +1044,7 @@ test('uninstall refuses a loaded job that becomes running with a different PID b
   assert.equal(existsSync(installed.filePath), true, 'a refused uninstall keeps the plist')
 })
 
-test('uninstall refuses a loaded job that enters spawn scheduled without a PID before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('uninstall refuses an idle job that enters spawn scheduled without a PID before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -1202,14 +1053,10 @@ test('uninstall refuses a loaded job that enters spawn scheduled without a PID b
   base.job.state = 'not running'
   delete base.job.pid
   const unit = ownedUnitOf(fx, deps)
-  let labelPrints = 0
   const launchctl: LaunchctlRunner = async args => {
     if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
-      labelPrints += 1
-      if (labelPrints === 2) {
-        base.job.state = 'spawn scheduled'
-        delete base.job.pid
-      }
+      base.job.state = 'spawn scheduled'
+      delete base.job.pid
     }
     return await base.run(args)
   }
@@ -1229,18 +1076,12 @@ test('a public managed start uses the installed LaunchAgent instead of the detac
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
   await installLaunchdUnit(fx.facts, deps)
-  const scope = scopeFromInstalledProfile({
-    dshHome: fx.dshHome,
-    profileDir: fx.profileDir,
-    packageRoot: fx.packageRoot,
-    dshVersion: DSH_VERSION,
-  })
   launchctl.calls.length = 0
-  // A public cold start must dispatch the verified plist through launchd; it
-  // must never fall back to spawning a detached Host beside the installed job.
+  // A public cold start must dispatch the verified plist through launchd; an
+  // identity-only scope is enough and it must never spawn a detached Host.
   const observation = await startManagedHostCandidate(
     {
-      scope,
+      scope: fx.scope,
       hostEntryPath: join(fx.packageRoot, 'dist', 'local-host.mjs'),
       dshAnchor: realpathSync(fx.anchor),
       profile: 'pi-tui',
@@ -1250,12 +1091,12 @@ test('a public managed start uses the installed LaunchAgent instead of the detac
   )
   assert.equal(observation(), undefined)
   assert.deepEqual(launchctl.calls, [
-    ['print', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
+    ['print', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
     ['bootstrap', `gui/${String(UID)}`, plistPathOf(fx)],
-    ['print', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
-    ['kickstart', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
+    ['print', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
+    ['kickstart', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
   ])
-  assert.equal(existsSync(join(scope.dir, 'host.log')), false, 'the managed public start must never spawn the detached Host fallback')
+  assert.equal(existsSync(join(fx.scope.dir, 'host.log')), false, 'the managed public start must never spawn the detached Host fallback')
 })
 
 test('the public managed start reloads an edited idle LaunchAgent before starting', { skip: process.platform !== 'darwin' ? 'the launchd public-start route requires macOS' : false }, async t => {
@@ -1263,12 +1104,6 @@ test('the public managed start reloads an edited idle LaunchAgent before startin
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
   const installed = await installLaunchdUnit(fx.facts, deps)
-  const scope = scopeFromInstalledProfile({
-    dshHome: fx.dshHome,
-    profileDir: fx.profileDir,
-    packageRoot: fx.packageRoot,
-    dshVersion: DSH_VERSION,
-  })
   // launchd still holds an older cached definition while the user edited the
   // on-disk plist; a public cold start must load the CURRENT user definition.
   launchctl.job.loaded = true
@@ -1280,7 +1115,7 @@ test('the public managed start reloads an edited idle LaunchAgent before startin
   launchctl.calls.length = 0
   const observation = await startManagedHostCandidate(
     {
-      scope,
+      scope: fx.scope,
       hostEntryPath: join(fx.packageRoot, 'dist', 'local-host.mjs'),
       dshAnchor: realpathSync(fx.anchor),
       profile: 'pi-tui',
@@ -1290,14 +1125,13 @@ test('the public managed start reloads an edited idle LaunchAgent before startin
   )
   assert.equal(observation(), undefined)
   assert.deepEqual(launchctl.calls, [
-    ['print', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
-    ['print', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
-    ['bootout', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
-    ['print', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
-    ['print', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
+    ['print', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
+    ['print', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
+    ['bootout', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
+    ['print', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
     ['bootstrap', `gui/${String(UID)}`, installed.filePath],
-    ['print', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
-    ['kickstart', `gui/${String(UID)}/${buildLaunchdLabel(scope.scopeId)}`],
+    ['print', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
+    ['kickstart', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
   ])
   assert.equal(readFileSync(installed.filePath, 'utf8'), edited, 'the public route never rewrites the user plist')
 })

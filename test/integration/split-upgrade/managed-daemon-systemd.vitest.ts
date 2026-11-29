@@ -311,7 +311,6 @@ function assertObservation(
 function assertUnitFile(
   observation: NativeManagerInspection,
   reservation: NativeReservationFacts,
-  expectedBuildId: string,
   label: string,
 ): void {
   assert.equal(observation.file, 'owned', `${label}: the Profile unit is not an owned file`)
@@ -325,19 +324,11 @@ function assertUnitFile(
   assert.equal(facts.mode, 0o600, `${label}: the generated unit is not 0600`)
   assert.equal(facts.owner, 'local-host-manager-v1', `${label}: the unit owner marker changed`)
   assert.equal(facts.scopeId, reservation.scopeId, `${label}: the unit scope changed`)
-  assert.match(facts.profileIdentity, /^[0-9a-f]{64}$/u, `${label}: the unit profile identity is invalid`)
-  assert.equal(facts.installBuild, expectedBuildId, `${label}: the unit install build is not the expected provenance`)
   assert.equal(facts.sha256, sha256File(reservation.unitPath), `${label}: the unit SHA does not match the file bytes`)
 }
 
 function unitText(path: string): string {
   return readFileSync(path, 'utf8')
-}
-
-function stripGeneratedUnitFields(text: string): string {
-  return text.split('\n')
-    .filter(line => !line.startsWith('ExecStart=') && !line.startsWith('X-DshPiTuiInstallBuild='))
-    .join('\n')
 }
 
 function readSessionLogPath(scene: UpgradeScene, sessionId: string): string {
@@ -533,6 +524,7 @@ test(TEST_TITLE, async () => {
     assert.equal(sha256File(scene.pair.new.path), scene.pair.new.sha256, 'the frozen new tarball changed before the Scene started')
 
     const oldProfile = scene.initialOldProfile
+    if (scene.pair.old.version !== '0.5.8') failInput('the managed systemd scene requires the stable v0.5.8 old artifact')
 
     // ── one real seed Host and durable Session ──────────────────────────────
     const seedHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
@@ -604,8 +596,6 @@ test(TEST_TITLE, async () => {
       'ExecStart=/bin/true',
       'X-DshPiTuiOwner=local-host-manager-v1',
       `X-DshPiTuiScopeId=${'f'.repeat(64)}`,
-      `X-DshPiTuiProfileIdentity=${'a'.repeat(64)}`,
-      `X-DshPiTuiInstallBuild=${'b'.repeat(64)}`,
       '',
     ].join('\n')
     writeFileSync(targetUnitPath, foreignUnitText, { mode: 0o600 })
@@ -703,11 +693,9 @@ test(TEST_TITLE, async () => {
       compatibility: 'none',
     }, 'cold status before the old unit install')
     assert.equal(cold.pid, undefined, 'a stopped Profile published a PID')
-    const installed = readDaemon(await scene.runProfileDaemon('install'), {
-      host: 'stopped',
-      manager: 'unmanaged',
-    }, 'the old unit install')
-    const unitName = installed.unit
+    const installResult = await scene.runProfileDaemon('install')
+    assert.equal(installResult.exitCode, 0, `the old unit install failed: ${installResult.stderr}`)
+    const unitName = reservation.unitName
     assert.match(unitName, UNIT_NAME_PATTERN, `the managed unit name is not the Profile unit: ${String(unitName)}`)
     const unitPath = join(environment.accountHome, '.config', 'systemd', 'user', unitName)
     assert.equal(unitPath, reservation.unitPath, 'the installed unit path differs from the reservation')
@@ -725,11 +713,12 @@ test(TEST_TITLE, async () => {
       loadState: 'loaded',
       authenticatedHostReady: false,
     }, 'the installed inactive unit')
-    assertUnitFile(installedSnapshot.observation, reservation, oldProfile.buildId, 'the installed old unit')
+    assertUnitFile(installedSnapshot.observation, reservation, 'the installed old unit')
     const installedRaw = await systemdManager.inspectManagedService(reservation)
     assert.equal(installedRaw.file, 'owned', 'the direct helper did not observe the installed unit')
     assert.equal(installedRaw.ownerVerified, true, 'the direct helper did not verify the installed unit owner')
-    assert.equal(installedRaw.fileFacts?.installBuild, oldProfile.buildId, 'the direct helper saw another install build')
+    assert.equal(installedRaw.fileFacts?.scopeId, reservation.scopeId, 'the direct helper saw another unit scope')
+    assert.equal(installedRaw.fileFacts?.owner, 'local-host-manager-v1', 'the direct helper saw another unit owner')
     assert.equal(installedRaw.mainPid, null, 'daemon install started a Host')
     const unitTextBefore = unitText(unitPath)
     const unitModeBefore = statSync(unitPath).mode & 0o7777
@@ -738,7 +727,9 @@ test(TEST_TITLE, async () => {
     assert.ok(oldUnitSha !== undefined, 'the installed unit carries no SHA')
     const stableProfileEntry = join(realpathSync(scene.installation.profileDir),
       'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
-    const oldEntryIsStable = typeof oldExecStart === 'string' && oldExecStart.includes(stableProfileEntry)
+    if (typeof oldExecStart !== 'string' || !oldExecStart.includes(stableProfileEntry)) {
+      failInput('the old v0.5.8 unit does not name the stable Profile entry')
+    }
 
     if (killPoint === KILL_INSTALL) {
       await scene.report('native-kill-ready', { point: KILL_INSTALL, worker: workerKillIdentity() })
@@ -767,7 +758,7 @@ test(TEST_TITLE, async () => {
       activeState: 'active',
       loadState: 'loaded',
     }, 'the old managed active unit')
-    assertUnitFile(activeOld.observation, reservation, oldProfile.buildId, 'the active old unit')
+    assertUnitFile(activeOld.observation, reservation, 'the active old unit')
     const activeOldRaw = await systemdManager.inspectManagedService(reservation)
     assert.equal(activeOldRaw.mainPid, oldHostPid, 'systemctl show MainPID is not the authenticated Host PID')
     assert.equal(activeOldRaw.fragmentPath, realpathSync(unitPath), 'systemctl show FragmentPath is not the profile unit')
@@ -873,21 +864,8 @@ test(TEST_TITLE, async () => {
     const unitTextAfterRestart = unitText(unitPath)
     const unitModeAfterRestart = statSync(unitPath).mode & 0o7777
     assert.equal(unitModeAfterRestart, unitModeBefore, 'the explicit restart changed the managed unit mode')
-    if (oldEntryIsStable) {
-      assert.equal(restartedRaw.fileFacts?.sha256, oldUnitSha, 'an already stable entry was rewritten by the restart')
-      assert.equal(restartedRaw.fileFacts?.installBuild, oldProfile.buildId,
-        'historical install-build provenance changed without a necessary entry migration')
-      assert.equal(unitTextAfterRestart, unitTextBefore, 'an already stable unit changed bytes on the restart')
-    } else {
-      assert.notEqual(restartedRaw.fileFacts?.sha256, oldUnitSha, 'the generated legacy entry was not migrated by the explicit restart')
-      assert.equal(restartedRaw.fileFacts?.installBuild, newProfile.buildId,
-        'the migrated unit install build is not the newly installed build')
-      assert.ok(typeof restartedRaw.fileFacts?.execStart === 'string'
-        && restartedRaw.fileFacts.execStart.includes(stableProfileEntry),
-      'the migrated ExecStart does not launch the stable Profile entry')
-      assert.equal(stripGeneratedUnitFields(unitTextAfterRestart), stripGeneratedUnitFields(unitTextBefore),
-        'the explicit restart changed user-owned unit content outside the generated fields')
-    }
+    assert.equal(restartedRaw.fileFacts?.sha256, oldUnitSha, 'the explicit restart rewrote the original unit bytes')
+    assert.equal(unitTextAfterRestart, unitTextBefore, 'the explicit restart changed the original unit content')
     assertCredentialStorePreserved(credentialsPath, credentialKeysAfterOldRead, 'the new managed restart')
     assert.equal(sha256File(sessionPath), sessionShaAfterOldRead, 'the new managed restart changed the durable Session bytes')
 

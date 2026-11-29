@@ -276,10 +276,9 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   Client cwd is not a scope input. Scope identity is independent of the installed
   build fingerprint: read-only discovery, Native Client attach and management
   decisions do not require a successful package `dist` walk. Host
-  self-publication, a new surface Client/reexec target, a fresh service definition
-  and a restart that must replace the Host still
-  materialize the strict build fingerprint and fail closed when its payload is
-  unreadable. A pruned current package therefore cannot invalidate an already
+  self-publication and a new surface Client/reexec target still materialize the
+  strict build fingerprint and fail closed when its payload is unreadable. A
+  pruned current package therefore cannot invalidate an already
   authenticated Host or be used to claim a new build is startable.
 - **Single Host seat, qualification-only Client seat.** The Host holds one
   platform kernel claim from before the profile Context exists until process

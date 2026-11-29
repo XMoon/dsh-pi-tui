@@ -2405,6 +2405,9 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
 
   // ── L02: explicit install beside a LIVE independent Host ─────────────────
   const l02 = daemonOk(['install'], 'L02 install')
+  const installLines = l02.result.stdout.split('\n').filter(line => line !== '')
+  assert(installLines.length === 2 && installLines[0] === 'profile=pi-tui' && installLines[1] === `unit=${label}`,
+    `L02: install must report only the profile and installed label: ${l02.result.stdout}`)
   const installedLabel = l02.fields.unit
   assert(installedLabel === label, `L02: install reported ${String(installedLabel)}, expected ${label}`)
   assert(existsSync(plistPath), 'L02: install must write the exact account-home LaunchAgent')
@@ -2452,14 +2455,6 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
   const reinstall = daemon(['install'])
   assert(reinstall.status === 0 && readFileSync(plistPath, 'utf8') === userEdited,
     'L02-NEG: a repeat install must succeed and preserve user runtime content')
-  const otherBuild = plistText.replace(/(<key>X-DshPiTuiInstallBuild<\/key>\n  <string>)[0-9a-f]{64}/u, `$1${'e'.repeat(64)}`)
-  assert(otherBuild !== plistText && otherBuild.includes('e'.repeat(64)), 'L02-NEG: could not build the other-build plist fixture')
-  writeFileSync(plistPath, otherBuild, { mode: 0o600 })
-  const otherBuildInstall = daemon(['install'])
-  assert(otherBuildInstall.status === 0,
-    `L02-NEG old build: a same-profile old-build plist must be reused, saw exit ${String(otherBuildInstall.status)}: ${otherBuildInstall.stderr.slice(-500)}`)
-  assert(readFileSync(plistPath, 'utf8') === otherBuild, 'L02-NEG: a same-profile old-build plist is preserved byte-for-byte')
-  assert(!otherBuildInstall.stdout.includes('error'), 'L02-NEG: the old-build reinstall must not claim a manager failure')
   const symlinkTarget = join(workRoot, 'd4l-symlink-target.plist')
   writeFileSync(symlinkTarget, plistText, { mode: 0o600 })
   unlinkSync(plistPath)
@@ -2484,7 +2479,7 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
     `L02-NEG foreign job: expected exit 3, saw ${String(foreignInstall.status)}: ${foreignInstall.stderr.slice(-500)}`)
   assert(readFileSync(plistPath, 'utf8') === plistText, 'L02-NEG foreign job: the owned plist must not be rewritten')
   runLaunchctlCommand(['bootout', `gui/${String(uid)}/${label}`])
-  report.rows.push({ id: 'L02-NEG', status: 'PASS', userEditPreserved: true, otherBuildRefused: true, symlinkRefused: true, foreignJobRefused: true })
+  report.rows.push({ id: 'L02-NEG', status: 'PASS', userEditPreserved: true, symlinkRefused: true, foreignJobRefused: true })
 
   // ── L07 (independent): uninstall removes only the plist ─────────────────
   const l07a = daemonOk(['uninstall'], 'L07 independent uninstall')
@@ -2780,7 +2775,7 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
     directDefault: 'A01/A02/P01-P09 on the same packed candidate', legacyDaemon: 'detached start/stop after uninstall' })
 
   report.rows.push({ id: 'L10', status: 'PASS', plutil: 'PASS', launchd: ['print', 'bootstrap', 'kickstart', 'bootout'],
-    negative: ['foreign-job', 'pid-mismatch', 'loaded-not-started', 'symlink', 'other-build', 'user-edit'],
+    negative: ['foreign-job', 'pid-mismatch', 'loaded-not-started', 'symlink', 'user-edit'],
     cleanup: 'the lane cleanup boots out only this profile label and removes only its own plist' })
   report.rows.push({ id: 'L11', status: 'NOT_VERIFIED', lane: 'linux',
     note: 'Linux systemd no-unit/installed-unit/manager-error and the selected M11 L6 cases cannot execute on this macOS lane; the Linux CI/Product lanes and the selected split-process smoke remain the authority for L11.' })

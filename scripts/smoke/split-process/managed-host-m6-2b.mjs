@@ -24,7 +24,7 @@ import { join } from 'node:path'
 import { userInfo } from 'node:os'
 
 import xterm from '@xterm/headless'
-import { findIsolatedProcesses, killIsolatedProcesses, productionBuildId } from '../../lib/split-smoke-processes.mjs'
+import { findIsolatedProcesses, killIsolatedProcesses } from '../../lib/split-smoke-processes.mjs'
 import { createSplitSmokeProfile } from '../../lib/split-smoke-profile.mjs'
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
 
@@ -94,35 +94,13 @@ function showUnit(unit, runtimeDir, run = systemctl) {
 }
 
 /**
- * The production build fingerprint of THIS installation's package, computed from
- * the verified install artifact (no Host identity required). Cached per package.
- * This lets cleanup recognize a unit the Host created before it published any
- * `instance.json` identity.
+ * Decide whether a unit file belongs to this isolated run's canonical Profile
+ * scope. Returns a stable reason string when it is NOT ours, else null.
  */
-const artifactBuildCache = new Map()
-export function installedArtifactBuildId(installation) {
-  try {
-    const root = realpathSync(installation.profilePackage)
-    if (artifactBuildCache.has(root)) return artifactBuildCache.get(root)
-    const dshVersion = JSON.parse(readFileSync(installation.anchor, 'utf8')).version
-    const value = productionBuildId(root, dshVersion)
-    artifactBuildCache.set(root, value)
-    return value
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Decide whether a unit file belongs to this isolated run's scope and build. Returns a stable reason string when it is NOT ours, else null.
- */
-export function unitBelongsToRun(content, { scopeId, publishedBuildId }) {
+export function unitBelongsToRun(content, { scopeId }) {
   const lines = content.split('\n')
   if (!lines.includes('X-DshPiTuiOwner=local-host-manager-v1')) return 'foreign-owner'
   if (!lines.includes(`X-DshPiTuiScopeId=${scopeId}`)) return 'foreign-scope'
-  // A missing/empty install build cannot bind the unit to this run: NOT ours.
-  if (typeof publishedBuildId !== 'string' || publishedBuildId === '') return 'no-published-build'
-  if (!lines.includes(`X-DshPiTuiInstallBuild=${publishedBuildId}`)) return 'other-build'
   return null
 }
 
@@ -136,18 +114,15 @@ export function unitFileSafetyError(info, uid) {
 
 /**
  * Stop and remove THIS run's managed unit, and only when it is provably ours:
- * a same-uid unit path, matching owner/scope/install build, and (if loaded) a
+ * the fixed same-uid unit path, matching owner/full scope, and (if loaded) a
  * canonical manager FragmentPath matching its configuration target. User
- * runtime directives and drop-ins are preserved. The install build comes from the live Host identity when
- * available, else from the verified installation artifact (pre-publish case), so
- * a unit created before the Host published identity is still cleaned up. A
- * failed stop never silently unlinks. `deps` is a test seam; production omits it.
+ * runtime directives and drop-ins are preserved. A failed stop never silently
+ * unlinks. `deps` is a test seam; production omits it.
  */
 /**
  * A cleanup result is a scenario FAILURE unless it removed this run's unit or
- * there was nothing to remove ('absent'); a foreign/other-build refusal or a
- * stop/unlink failure must be surfaced to the scenario verdict, never silently
- * dropped.
+ * there was nothing to remove ('absent'); a foreign refusal or stop/unlink
+ * failure must be surfaced to the scenario verdict, never silently dropped.
  */
 export function cleanupOutcomeError(cleanup) {
   if (cleanup === undefined || cleanup === null) return 'managed-host: cleanup produced no result'
@@ -156,7 +131,7 @@ export function cleanupOutcomeError(cleanup) {
   return `managed-host: this run's managed unit was not cleaned up (${cleanup.reason})`
 }
 
-export function stopAndRemoveManagedUnit(installation, trace = () => {}, expectedBuildId, deps = {}) {
+export function stopAndRemoveManagedUnit(installation, trace = () => {}, deps = {}) {
   const uid = typeof deps.uid === 'number'
     ? deps.uid
     : (typeof process.getuid === 'function' ? process.getuid() : undefined)
@@ -178,21 +153,7 @@ export function stopAndRemoveManagedUnit(installation, trace = () => {}, expecte
   if (fileError !== null) return { removed: false, reason: fileError }
   let content
   try { content = readFileSync(unitPath, 'utf8') } catch { return { removed: false, reason: 'unreadable' } }
-  const instanceBuild = deps.instanceBuild ?? (() => readInstance(installation.dshHome, scopeId)?.buildId)
-  const artifactBuild = deps.artifactBuild ?? (() => installedArtifactBuildId(installation))
-  // The CANDIDATE artifact fingerprint is the necessary ownership condition: a
-  // running Host's identity may belong to an OLDER compatible build that the
-  // public Client legitimately reused, so it can only CROSS-CHECK, never grant
-  // "this run's install" ownership. Without a candidate build we cannot bind the
-  // unit to this run and must not touch it.
-  const candidateBuild = artifactBuild()
-  if (typeof candidateBuild !== 'string' || candidateBuild === '') return { removed: false, reason: 'no-artifact-build' }
-  const observedBuild = (typeof expectedBuildId === 'string' && expectedBuildId !== '') ? expectedBuildId : instanceBuild()
-  if (typeof observedBuild === 'string' && observedBuild !== '' && observedBuild !== candidateBuild) {
-    return { removed: false, reason: 'not-this-install' }
-  }
-  const publishedBuildId = candidateBuild
-  const foreign = unitBelongsToRun(content, { scopeId, publishedBuildId })
+  const foreign = unitBelongsToRun(content, { scopeId })
   if (foreign !== null) return { removed: false, reason: foreign }
   const runtimeDir = deps.runtimeDir !== undefined
     ? deps.runtimeDir
@@ -468,9 +429,6 @@ export async function runManagedHostSystemd({ installation, trace, dshHome, reta
   if (probe.status !== 0) return { status: 'NOT_VERIFIED', reason: `NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment exited ${String(probe.status)}` }
   const { scopeId, unit, unitPath } = admitManagedUnit(installation, runtimeDir)
   const expectedFragment = unitPath
-  // Captured while the Host is alive: its registry is gone once stopped, but the
-  // cleanup still needs the published install build to prove unit ownership.
-  let unitBuildId
   let result
   let failure
   let screen
@@ -486,7 +444,6 @@ export async function runManagedHostSystemd({ installation, trace, dshHome, reta
     const identity = readInstance(dshHome, scopeId)
     assert(identity !== undefined && identity.scopeId === scopeId, 'the Host published no authenticated scope identity')
     assert(typeof identity.instanceId === 'string' && /^[0-9a-f-]{36}$/u.test(identity.instanceId), 'the Host identity has no instance id')
-    unitBuildId = identity.buildId
     trace('managed-host-systemd-unit', { unit, loadState: props.LoadState, activeState: props.ActiveState })
     // WARM REUSE (B02, NOT B10 cold-start): a second Client attaching while a
     // Host is already running/Ready reuses the SAME single Host and unit. The
@@ -533,7 +490,7 @@ export async function runManagedHostSystemd({ installation, trace, dshHome, reta
     // Stop through the manager + remove the owned unit BEFORE the kill backstop.
     // The cleanup result feeds the scenario verdict: a this-run unit that could
     // not be stopped/removed is a real failure, not a PASS.
-    const cleanup = stopAndRemoveManagedUnit(installation, trace, unitBuildId)
+    const cleanup = stopAndRemoveManagedUnit(installation, trace)
     const outcomeError = cleanupOutcomeError(cleanup)
     if (outcomeError !== undefined) {
       retainScope?.(dshHome, outcomeError)

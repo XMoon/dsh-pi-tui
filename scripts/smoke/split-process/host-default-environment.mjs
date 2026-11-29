@@ -55,7 +55,7 @@ import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
 import { waitForC1WorkEvent, writeC1WorkFixture } from '../../lib/split-smoke-fixtures.mjs'
 import { hostSessionEvents } from '../../lib/split-smoke-sessions.mjs'
 import { readKernelProcess, sameKernelProcess } from '../../../src/runtime/native-process/identity.ts'
-import { installedArtifactBuildId, managedHostGateReason, unitBelongsToRun } from './managed-host-m6-2b.mjs'
+import { managedHostGateReason, unitBelongsToRun } from './managed-host-m6-2b.mjs'
 import { waitForComposerMode, waitForComposerText } from './shell-tui-driving.mjs'
 
 const SYSTEMCTL = '/usr/bin/systemctl'
@@ -394,12 +394,9 @@ function assertRunOwnedFile(path, expected, label) {
 }
 
 /** Prove the freshly installed systemd definition is THIS run's unit. */
-function assertSystemdDefinitionOwned(installation, service) {
+function assertSystemdDefinitionOwned(service) {
   const content = readFileSync(service.unitPath, 'utf8')
-  const reason = unitBelongsToRun(content, {
-    scopeId: service.scopeId,
-    publishedBuildId: installedArtifactBuildId(installation),
-  })
+  const reason = unitBelongsToRun(content, { scopeId: service.scopeId })
   assert(reason === null, `${CASE_ID}: the installed unit is not this run's definition (${String(reason)}); preserving it`)
   const props = managerFacts(service)
   assert(props.LoadState === 'loaded' && props.FragmentPath !== undefined
@@ -480,9 +477,9 @@ export function finishOwnedDefinition(hostStopProven, ownership, actions) {
  * current file identity is re-proven before every write; the exact bytes this
  * run wrote are recorded for the terminal restore.
  */
-function writeServiceEnvironment(installation, service, ownership, environment) {
+function writeServiceEnvironment(service, ownership, environment) {
   if (service.kind === 'systemd') {
-    assertSystemdDefinitionOwned(installation, service)
+    assertSystemdDefinitionOwned(service)
     assertRunOwnedFile(service.unitPath, ownership.current, 'installed systemd unit')
     const content = renderSystemdDropIn(environment)
     if (ownership.dropIn === undefined) {
@@ -519,9 +516,9 @@ function writeServiceEnvironment(installation, service, ownership, environment) 
  * Restore ONLY this run's definition to its freshly installed bytes. A changed
  * file is preserved and reported, never overwritten.
  */
-function restoreOwnedDefinition(installation, service, ownership) {
+function restoreOwnedDefinition(service, ownership) {
   if (service.kind === 'systemd') {
-    assertSystemdDefinitionOwned(installation, service)
+    assertSystemdDefinitionOwned(service)
     if (ownership.dropIn !== undefined) {
       assertRunOwnedFile(service.dropInPath, ownership.dropIn, 'systemd test drop-in')
       unlinkSync(service.dropInPath)
@@ -1121,7 +1118,7 @@ export async function runHostDefaultEnvironment(context) {
     assert(afterInstall.unit === (service.kind === 'systemd' ? service.unit : service.label),
       `P3: the installed definition is not attributed (unit=${String(afterInstall.unit)})`)
     if (service.kind === 'systemd') {
-      assertSystemdDefinitionOwned(installation, service)
+      assertSystemdDefinitionOwned(service)
       const installedFacts = managerFacts(service)
       assert(installedFacts.ActiveState === 'inactive' && installedFacts.pid === 0,
         `P3: daemon install must leave the unit inactive (ActiveState=${String(installedFacts.ActiveState)}, MainPID=${String(installedFacts.pid)})`)
@@ -1142,7 +1139,7 @@ export async function runHostDefaultEnvironment(context) {
     }
     ownership.original = { ...saveFile(definitionPathOf(service)), ...fileIdentity(definitionPathOf(service)) }
     ownership.current = fileIdentity(definitionPathOf(service))
-    writeServiceEnvironment(installation, service, ownership, managedEnvironment)
+    writeServiceEnvironment(service, ownership, managedEnvironment)
     runRawShellPrecheck({ env: managedEnvironment, nonce, label: 'P3 before the managed Host' })
     startAttempted = true
     const managed = runDaemon(installation, ['start'], { HOME: clientHomeA, PATH: '/usr/bin:/bin' })
@@ -1237,7 +1234,7 @@ export async function runHostDefaultEnvironment(context) {
     // ── P6: inherit cold start leaves the explicit PATH exactly as given ────
     await stopRunOwnedHosts(context, installation, ownedHosts, 'P6 stop the managed Host')
     const inheritEnvironment = { ...managedEnvironment, DSH_PI_TUI_HOST_PATH_MODE: 'inherit' }
-    writeServiceEnvironment(installation, service, ownership, inheritEnvironment)
+    writeServiceEnvironment(service, ownership, inheritEnvironment)
     runRawShellPrecheck({ env: rawEnvironment, nonce, label: 'P6 before the inherit Host' })
     startAttempted = true
     const inherited = assertStatus(runDaemon(installation, ['start'], { HOME: clientHomeA, PATH: '/usr/bin:/bin' }), { host: 'ready', manager: service.kind === 'systemd' ? 'systemd' : 'launchd' }, 'P6 inherit cold start')
@@ -1330,7 +1327,7 @@ export async function runHostDefaultEnvironment(context) {
       try {
         const outcome = finishOwnedDefinition(hostStopProven, ownership, {
           assertCurrentIdentity: () => assertRunOwnedFile(definitionPathOf(service), ownership.current, 'owned service definition before uninstall'),
-          restore: () => restoreOwnedDefinition(installation, service, ownership),
+          restore: () => restoreOwnedDefinition(service, ownership),
           uninstall: () => {
             const uninstalled = runDaemon(installation, ['uninstall'])
             if (uninstalled.status !== 0) throw new Error(`daemon uninstall exited ${String(uninstalled.status)}: ${uninstalled.stderr.slice(-400)}`)

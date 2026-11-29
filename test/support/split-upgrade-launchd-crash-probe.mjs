@@ -56,10 +56,6 @@ const OUTPUT_LIMIT_BYTES = 256 * 1024
 const { readKernelProcess } = await import(
   pathToFileURL(join(REPO_ROOT, 'src', 'runtime', 'native-process', 'identity.ts')).href
 )
-const { profileIdentityDigest } = await import(
-  pathToFileURL(join(REPO_ROOT, 'src', 'app', 'remote-process', 'local-host-manager.ts')).href
-)
-
 function fail(message) {
   throw new Error(`launchd crash probe: ${message}`)
 }
@@ -323,7 +319,6 @@ function makeFakeIo({ decoded, launchctl, content, readKernelProcess: probeKerne
     },
     sleep: async () => {},
     now: () => 0,
-    profileIdentityDigest: value => profileIdentityDigest(value),
   }
   return { io, calls }
 }
@@ -351,8 +346,6 @@ async function negativeIoSeamAudit() {
     },
     'X-DshPiTuiOwner': 'local-host-launchd-v1',
     'X-DshPiTuiScopeId': scopeId,
-    'X-DshPiTuiProfileIdentity': profileIdentityDigest(reservation.profileRealpath),
-    'X-DshPiTuiInstallBuild': 'b'.repeat(64),
   }
   const content = 'launchd-negative-seam-plist'
   const notLoaded = { kind: 'exited', code: 113, stdout: '', stderr: '' }

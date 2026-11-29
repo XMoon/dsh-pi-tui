@@ -35,7 +35,6 @@ import {
   openSync,
   readFileSync,
   realpathSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -43,8 +42,8 @@ import {
 import { randomUUID } from 'node:crypto'
 import type { Stats } from 'node:fs'
 import { userInfo } from 'node:os'
-import { basename, dirname, join } from 'node:path'
-import { computeBuildId, LocalScopeError, readInstalledDshVersion } from './local-scope.ts'
+import { dirname, join } from 'node:path'
+import { LocalScopeError } from './local-scope.ts'
 
 /** The fixed manager label prefix; the scope id suffix names one profile. */
 const LAUNCHD_LABEL_PREFIX = 'com.xmoon.dsh-pi-tui'
@@ -74,14 +73,11 @@ export interface LaunchdProfileFacts {
   readonly profileRealpath: string
   readonly profile: string
   readonly scopeId: string
-  /** The canonical-profile identity digest shared with the systemd unit metadata. */
-  readonly profileIdentity: string
   readonly dshAnchor: string
 }
 
-/** The full validated installed facts one NEW LaunchAgent plist is rendered from. */
+/** The validated installed facts one NEW LaunchAgent plist is rendered from. */
 export interface LaunchdUnitFacts extends LaunchdProfileFacts {
-  readonly buildId: string
   readonly nodePath: string
   readonly hostEntryPath: string
 }
@@ -94,8 +90,6 @@ export interface OwnedLaunchdUnit {
   /** The canonical target of the named path. */
   readonly resolvedPath: string
   readonly content: string
-  /** The install build the plist metadata declares (may differ from the current build). */
-  readonly installBuild: string
   /** Canonical target identity captured for TOCTOU re-checks. */
   readonly device: number
   readonly inode: number
@@ -109,25 +103,11 @@ export type LaunchdUnitInspection =
   | { readonly kind: 'none' }
   | { readonly kind: 'owned'; readonly unit: OwnedLaunchdUnit }
 
-/** One parsed `launchctl print gui/<uid>/<label>` observation.
- *
- * The presentation/log fields (`workingDirectory`, `stdoutPath`, `stderrPath`)
- * are user-owned runtime directives and may legitimately be absent from a
- * job's printed facts; they are `undefined` then, which is NOT a foreign-source
- * signal. Identity-relevant facts (type, absolute path, state, program,
- * arguments, environment, pid) stay mandatory. */
+/** One parsed `launchctl print gui/<uid>/<label>` observation. */
 export interface LaunchdLoadedService {
   readonly type: string
   readonly path: string
   readonly state: string
-  readonly program: string
-  readonly arguments: readonly string[]
-  /** User-owned; absent when launchd reports none. */
-  readonly workingDirectory?: string
-  /** User-owned; absent when launchd reports none. */
-  readonly stdoutPath?: string
-  /** User-owned; absent when launchd reports none. */
-  readonly stderrPath?: string
   readonly environment: Readonly<Record<string, string>>
   /** The live job PID; absent when the job has no running process. */
   readonly pid?: number
@@ -263,10 +243,6 @@ export function renderLaunchdPlist(facts: LaunchdUnitFacts): string {
     `  <string>${encodePlistValue(LAUNCHD_OWNER_MARKER, 'owner marker')}</string>`,
     '  <key>X-DshPiTuiScopeId</key>',
     `  <string>${encodePlistValue(facts.scopeId, 'scope id')}</string>`,
-    '  <key>X-DshPiTuiProfileIdentity</key>',
-    `  <string>${encodePlistValue(facts.profileIdentity, 'profile identity')}</string>`,
-    '  <key>X-DshPiTuiInstallBuild</key>',
-    `  <string>${encodePlistValue(facts.buildId, 'install build')}</string>`,
     '</dict>',
     '</plist>',
     '',
@@ -311,10 +287,9 @@ function requirePlistString(root: Record<string, unknown>, key: string): string 
  *
  * The named path survives an official profile package upgrade (pnpm keeps the
  * lexical path while the physical payload changes), unlike a versioned store
- * path. The caller uses it ONLY when creating a FRESH plist or migrating a
- * proven old generated entry; every other command keeps validating the real
- * installed entry through `collectUnitFacts()`. The path must resolve to the
- * very same physical file the official facts named, and the nearest manifest
+ * path. The caller uses it ONLY when creating a FRESH plist; existing plists
+ * are never rewritten. The path must resolve to the very same physical file
+ * the official facts named, and the nearest manifest
  * above the named entry must be this installed product package — otherwise the
  * profile layout does not provide a stable entry and the operation fails closed.
  */
@@ -352,8 +327,8 @@ export function resolveNamedLaunchdEntry(facts: LaunchdUnitFacts): string {
  * The native plist decoder is the authority for the top-level semantics: XML
  * comments, character references, CDATA and tag whitespace all normalize to the
  * same keys/values. Only the facts that bind the job to THIS profile are
- * checked: the exact `Label` and the three official environment anchors
- * (`DSH_HOME`, `SPLIT_PROCESS_DSH_ANCHOR`, `SPLIT_PROCESS_PROFILE`). Every
+ * checked: the three official environment anchors (`DSH_HOME`,
+ * `SPLIT_PROCESS_DSH_ANCHOR`, `SPLIT_PROCESS_PROFILE`). Every
  * other runtime directive — `ProgramArguments`, `WorkingDirectory`, log
  * sinks, `RunAtLoad`, `KeepAlive`, triggers, extra environment keys and
  * comments — belongs to the user and launchd, and is executed as written; the
@@ -364,12 +339,6 @@ export function assertLaunchdProfileAnchors(facts: LaunchdProfileFacts, content:
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', `launchd: the profile plist has a changed profile launch anchor (${reason}); refusing to bootstrap it`)
   }
   const root = decodeLaunchdPlist(content)
-  const text = (key: string): string => {
-    const value = root[key]
-    if (typeof value !== 'string') return reject(key)
-    return value
-  }
-  if (text('Label') !== buildLaunchdLabel(facts.scopeId)) reject('Label')
   const environment = root.EnvironmentVariables
   if (environment === null || typeof environment !== 'object' || Array.isArray(environment)) reject('EnvironmentVariables')
   const env = environment as Record<string, unknown>
@@ -383,8 +352,8 @@ export function assertLaunchdProfileAnchors(facts: LaunchdProfileFacts, content:
   }
 }
 
-/** The installed plist metadata of one owned unit (native top-level values). */
-function inspectLaunchdIdentity(content: string, facts: LaunchdProfileFacts, label: string): string {
+/** Verify the native top-level identity of one owned LaunchAgent. */
+function inspectLaunchdIdentity(content: string, facts: LaunchdProfileFacts, label: string): void {
   const root = decodeLaunchdPlist(content)
   if (requirePlistString(root, 'Label') !== label) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the plist Label is not this profile scope')
@@ -395,14 +364,6 @@ function inspectLaunchdIdentity(content: string, facts: LaunchdProfileFacts, lab
   if (requirePlistString(root, 'X-DshPiTuiScopeId') !== facts.scopeId) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the plist belongs to another profile scope')
   }
-  if (requirePlistString(root, 'X-DshPiTuiProfileIdentity') !== facts.profileIdentity) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the plist belongs to another canonical profile')
-  }
-  const installBuild = requirePlistString(root, 'X-DshPiTuiInstallBuild')
-  if (!/^[0-9a-f]{64}$/u.test(installBuild)) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the plist has no valid install build identity')
-  }
-  return installBuild
 }
 
 /** Resolve and prove the OS account home without trusting `$HOME`/`DSH_HOME`. */
@@ -574,24 +535,22 @@ export function inspectOwnedLaunchdUnit(
   }
   if (!exists) return { kind: 'none' }
   const file = readLaunchdFileIdentity(filePath)
-  const installBuild = inspectLaunchdIdentity(file.content, facts, label)
+  inspectLaunchdIdentity(file.content, facts, label)
   return {
     kind: 'owned',
-    unit: { label, filePath, installBuild, ...file },
+    unit: { label, filePath, ...file },
   }
 }
 
 /** Re-prove one owned plist's captured file identity before a mutation. */
-function assertLaunchdFileIdentity(unit: OwnedLaunchdUnit, facts: LaunchdProfileFacts, deps: LaunchdAdapterDeps): void {
-  const inspected = inspectOwnedLaunchdUnit(facts, deps)
-  if (inspected.kind !== 'owned'
-    || inspected.unit.filePath !== unit.filePath
-    || inspected.unit.resolvedPath !== unit.resolvedPath
-    || inspected.unit.pathDevice !== unit.pathDevice
-    || inspected.unit.pathInode !== unit.pathInode
-    || inspected.unit.device !== unit.device
-    || inspected.unit.inode !== unit.inode
-    || inspected.unit.content !== unit.content) {
+function assertLaunchdFileIdentity(unit: OwnedLaunchdUnit): void {
+  const current = readLaunchdFileIdentity(unit.filePath)
+  if (current.resolvedPath !== unit.resolvedPath
+    || current.pathDevice !== unit.pathDevice
+    || current.pathInode !== unit.pathInode
+    || current.device !== unit.device
+    || current.inode !== unit.inode
+    || current.content !== unit.content) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the profile plist changed during the transition')
   }
 }
@@ -694,27 +653,10 @@ export function parseLaunchctlPrint(stdout: string): LaunchdLoadedService | unde
   const type = readLaunchctlScalar(lines, 'type')
   const path = readLaunchctlScalar(lines, 'path')
   const state = readLaunchctlScalar(lines, 'state')
-  const program = readLaunchctlScalar(lines, 'program')
-  const workingDirectory = readLaunchctlScalar(lines, 'working directory')
-  const stdoutPath = readLaunchctlScalar(lines, 'stdout path')
-  const stderrPath = readLaunchctlScalar(lines, 'stderr path')
-  const argumentLines = readLaunchctlBlock(lines, 'arguments')
   const environmentLines = readLaunchctlBlock(lines, 'environment')
-  if (type === undefined || path === undefined || state === undefined || program === undefined
-    || argumentLines === undefined || environmentLines === undefined) return undefined
-  if (type !== 'LaunchAgent' || !path.startsWith('/') || !program.startsWith('/')) return undefined
-  // The presentation/log fields are user-owned and OPTIONAL: an absent value is
-  // not a foreign-source signal. When launchd reports one it must still be an
-  // absolute path, or the print answer is ambiguous and fails closed.
-  for (const optional of [workingDirectory, stdoutPath, stderrPath]) {
-    if (optional !== undefined && !optional.startsWith('/')) return undefined
-  }
-  const argumentsList: string[] = []
-  for (const line of argumentLines) {
-    if (line === '') return undefined
-    argumentsList.push(line)
-  }
-  if (argumentsList.length === 0) return undefined
+  if (type === undefined || path === undefined || state === undefined || state === ''
+    || environmentLines === undefined) return undefined
+  if (type !== 'LaunchAgent' || !path.startsWith('/')) return undefined
   const environment: Record<string, string> = {}
   for (const line of environmentLines) {
     const separator = line.indexOf(' => ')
@@ -735,11 +677,6 @@ export function parseLaunchctlPrint(stdout: string): LaunchdLoadedService | unde
     type,
     path,
     state,
-    program,
-    arguments: argumentsList,
-    ...(workingDirectory === undefined ? {} : { workingDirectory }),
-    ...(stdoutPath === undefined ? {} : { stdoutPath }),
-    ...(stderrPath === undefined ? {} : { stderrPath }),
     environment,
     ...(pid === undefined ? {} : { pid }),
   }
@@ -1013,21 +950,18 @@ export async function installLaunchdUnit(
     }
   }
   if (existing.kind === 'owned') {
-    // An owned same-profile plist of an OLDER installed build is reused
-    // byte-for-byte: the install-build metadata is a recorded fact, never the
-    // plist owner (the label + owner markers + canonical profile identity
-    // above already proved ownership).
+    // An owned same-profile plist is reused byte-for-byte.
     return { label, filePath: existing.unit.filePath, created: false }
   }
   // A FRESH plist uses the STABLE named entry below the official profile
   // directory, so an official profile package upgrade does not orphan the
   // generated path. This is the only place the named entry is resolved for a
   // new file; existing owned plists are never rewritten here.
-  const full = 'buildId' in facts && 'nodePath' in facts && 'hostEntryPath' in facts
+  const full = 'nodePath' in facts && 'hostEntryPath' in facts
     ? facts as LaunchdUnitFacts
     : strictFacts?.()
   if (full === undefined) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: a fresh plist requires the current installed build facts')
+    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: a fresh plist requires the current Node and Host entry facts')
   }
   const content = renderLaunchdPlist({ ...full, hostEntryPath: resolveNamedLaunchdEntry(full) })
   const installed = installLaunchdFile({ dir, label, content })
@@ -1072,11 +1006,6 @@ export async function startLaunchdService(
   deps: LaunchdAdapterDeps = {},
 ): Promise<void> {
   const uid = effectiveUid(deps)
-  // The caller inspected the file before the read-only observation above; a
-  // user/launchctl actor can still replace it between that observation and this
-  // mutation. Re-prove the captured file identity at the adapter boundary and
-  // again immediately before each mutating request.
-  assertLaunchdFileIdentity(unit, facts, deps)
   // Prove only the profile launch anchors (Label + the three official env
   // values). Everything else in the plist is the user's launchd
   // configuration and is executed by launchd exactly as written.
@@ -1097,15 +1026,11 @@ export async function startLaunchdService(
       throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the loaded job is in an unconfirmed state; refusing to start')
     }
     await stopLaunchdService(facts, unit, deps)
-    const afterBootout = await inspectLaunchdService(unit, deps)
-    if (afterBootout.kind !== 'not-loaded') {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the idle job could not be confirmed unloaded before the reload')
-    }
   }
   // Not loaded: prepare the private sinks BEFORE launchd opens them, then
   // bootstrap exactly once from the verified plist path.
   ensureLaunchdLogFiles(facts)
-  assertLaunchdFileIdentity(unit, facts, deps)
+  assertLaunchdFileIdentity(unit)
   const launchctl = deps.launchctl ?? runLaunchctl
   const bootstrap = await launchctl(['bootstrap', `gui/${String(uid)}`, unit.filePath])
   if (bootstrap.kind !== 'exited' || bootstrap.code !== 0) {
@@ -1116,7 +1041,7 @@ export async function startLaunchdService(
       throw launchctlFailure(bootstrap, 'bootstrap')
     }
     if (raced.service.pid !== undefined) return
-    assertLaunchdFileIdentity(unit, facts, deps)
+    assertLaunchdFileIdentity(unit)
     await kickstartLaunchdJob(unit, deps)
     return
   }
@@ -1125,7 +1050,7 @@ export async function startLaunchdService(
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the bootstrapped job is not this profile plist')
   }
   if (observed.service.pid !== undefined) return
-  assertLaunchdFileIdentity(unit, facts, deps)
+  assertLaunchdFileIdentity(unit)
   await kickstartLaunchdJob(unit, deps)
 }
 
@@ -1158,7 +1083,6 @@ export async function stopLaunchdService(
    *  A loaded job that now runs a DIFFERENT real PID is never booted out. */
   expectedPid?: number,
 ): Promise<{ readonly stopped: boolean }> {
-  assertLaunchdFileIdentity(unit, facts, deps)
   const observed = await inspectLaunchdService(unit, deps)
   if (observed.kind === 'not-loaded') return { stopped: false }
   if (observed.kind === 'unknown') {
@@ -1188,7 +1112,7 @@ export async function stopLaunchdService(
     // is the safe way to remove the loaded definition.
   }
   const stopped = observed.service.pid !== undefined
-  assertLaunchdFileIdentity(unit, facts, deps)
+  assertLaunchdFileIdentity(unit)
   const uid = effectiveUid(deps)
   const launchctl = deps.launchctl ?? runLaunchctl
   const result = await launchctl(['bootout', `gui/${String(uid)}/${unit.label}`])
@@ -1211,20 +1135,8 @@ export async function uninstallLaunchdUnit(
   /** The authenticated live Host PID the caller verified, when one exists. */
   expectedPid?: number,
 ): Promise<void> {
-  // Prove the captured file identity BEFORE any bootout: a changed plist must
-  // never stop a job and only then discover the change.
-  assertLaunchdFileIdentity(unit, facts, deps)
-  const observed = await inspectLaunchdService(unit, deps)
-  if (observed.kind === 'unknown') {
-    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the loaded job state is not recognizable; refusing to uninstall')
-  }
-  if (observed.kind === 'loaded') {
-    if (!launchdServiceMatches(facts, unit, observed.service)) {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job does not match this profile plist; refusing to remove the job')
-    }
-    await stopLaunchdService(facts, unit, deps, expectedPid)
-  }
-  assertLaunchdFileIdentity(unit, facts, deps)
+  await stopLaunchdService(facts, unit, deps, expectedPid)
+  assertLaunchdFileIdentity(unit)
   try {
     unlinkSync(unit.filePath)
   } catch (error) {
@@ -1233,280 +1145,4 @@ export async function uninstallLaunchdUnit(
     }
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the profile plist could not be removed', error)
   }
-  const remaining = inspectOwnedLaunchdUnit(facts, deps)
-  if (remaining.kind !== 'none') {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the profile plist could not be confirmed removed')
-  }
-}
-
-// ── the ONE bounded generated-field migration (explicit CLI verbs only) ──────
-
-/** The exact `ProgramArguments` block this product's renderer has always written. */
-const GENERATED_PROGRAM_ARGUMENTS_SPAN = {
-  head: '  <key>ProgramArguments</key>\n  <array>\n    <string>',
-  tail: '</string>\n  </array>\n',
-} as const
-/** The exact `X-DshPiTuiInstallBuild` block this product's renderer writes. */
-const GENERATED_INSTALL_BUILD_SPAN = {
-  head: '  <key>X-DshPiTuiInstallBuild</key>\n  <string>',
-  tail: '</string>\n',
-} as const
-
-/** The read-only outcome of one `inspect`/`apply` migration decision. */
-export type LaunchdMigrationPlan =
-  | {
-    readonly kind: 'no-op'
-    /** `user-managed`: the argv is not the product's exact generated pair, so
-     *  the plist is executed as the user wrote it. `current`: the generated
-     *  entry already equals the current stable named entry. */
-    readonly reason: 'user-managed' | 'current'
-  }
-  | {
-    readonly kind: 'migrate'
-    /** The stable named entry the old generated `ProgramArguments[1]` must adopt. */
-    readonly namedEntry: string
-  }
-
-/** The result of one `prepareOwnedLaunchdForCurrentInstall` call. */
-export interface LaunchdMigrationResult {
-  readonly plan: LaunchdMigrationPlan
-  /** `apply` only: the re-read owned unit after the atomic replacement. */
-  readonly unit?: OwnedLaunchdUnit
-}
-
-/** The stable product entry suffix shared by every legal package layout. */
-const PRODUCT_ENTRY_SUFFIX = '/node_modules/@xmoon76/dsh-pi-tui/dist/local-host.mjs'
-
-/**
- * Prove one old `ProgramArguments[1]` was generated by THIS Profile's install.
- *
- * A matching package name or a pnpm directory spelling only proves a layout,
- * not generation provenance. Provenance requires the old package to live under
- * THIS Profile's own `node_modules` layout (the real DSH install layout), to be
- * readable, to be this product, and to have a computed build identity equal to
- * the plist's recorded `X-DshPiTuiInstallBuild`. A pruned old package or any
- * user pin outside this Profile (external store, another Profile, global
- * install) cannot prove provenance and is preserved as user-managed.
- */
-function proveGeneratedEntryForProfile(entryValue: string, facts: LaunchdUnitFacts, recordedBuild: string): boolean {
-  // The real DSH profile layout installs this package under the Profile's own
-  // `node_modules` (hoisted package or `node_modules/.pnpm/<pkg>@<ver>_<hash>/...`).
-  // Any readable package OUTSIDE this Profile's node_modules — a user-pinned
-  // external store, another Profile, a global install — is not this Profile's
-  // generated argv and must stay user-managed even when its content matches.
-  if (!entryValue.startsWith(`${facts.profileRealpath}/node_modules/`)) return false
-  let packageRoot: string
-  let manifest: unknown
-  try {
-    packageRoot = realpathSync(dirname(dirname(entryValue)))
-    manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'))
-  } catch {
-    return false
-  }
-  if (manifest === null || typeof manifest !== 'object' || (manifest as { readonly name?: unknown }).name !== '@xmoon76/dsh-pi-tui') return false
-  try {
-    return computeBuildId(packageRoot, readInstalledDshVersion(facts.dshAnchor)) === recordedBuild
-  } catch {
-    return false
-  }
-}
-
-/**
- * Locate the product's EXACT generated `ProgramArguments` block: precisely two
- * `<string>` children whose first value is the renderer's node executable form
- * and whose second value is an accepted product Host entry path. The lexical
- * span must equal the renderer's exact bytes; any reordering, binary plist,
- * wrapper, extra argument or another program is not our generated block and
- * returns `undefined`.
- */
-function locateGeneratedProgramArguments(content: string, facts: LaunchdUnitFacts): { readonly oldEntry: string; readonly recordedBuild: string; readonly start: number; readonly end: number } | undefined {
-  const decoded = decodeLaunchdPlist(content)
-  const argv = decoded.ProgramArguments
-  if (!Array.isArray(argv) || argv.length !== 2 || argv.some(value => typeof value !== 'string')) return undefined
-  const [nodeValue, entryValue] = argv as [string, string]
-  // The generated block always named the SAME node executable shape the
-  // renderer used. Compare against the decoded semantic values, not bytes, so
-  // legal XML entity encoding in the old file still matches.
-  if (nodeValue !== facts.nodePath) return undefined
-  if (!entryValue.endsWith(PRODUCT_ENTRY_SUFFIX)) return undefined
-  const recordedBuild = decoded['X-DshPiTuiInstallBuild']
-  if (typeof recordedBuild !== 'string' || !/^[0-9a-f]{64}$/u.test(recordedBuild)) return undefined
-  // The lexical span must be the renderer's EXACT structure so the patch below
-  // replaces only bytes this product wrote.
-  const entryStart = content.indexOf(GENERATED_PROGRAM_ARGUMENTS_SPAN.head)
-  if (entryStart < 0) return undefined
-  const valueStart = entryStart + GENERATED_PROGRAM_ARGUMENTS_SPAN.head.length
-  const midTail = '</string>\n    <string>'
-  const firstTail = content.indexOf(midTail, valueStart)
-  if (firstTail < 0) return undefined
-  const secondStart = firstTail + midTail.length
-  const tailStart = content.indexOf(GENERATED_PROGRAM_ARGUMENTS_SPAN.tail, secondStart)
-  if (tailStart < 0) return undefined
-  const end = tailStart + GENERATED_PROGRAM_ARGUMENTS_SPAN.tail.length
-  const head = content.slice(entryStart, end)
-  // Byte-exact structural proof: the span re-parsed by the native decoder must
-  // return exactly the same two values with no other keys.
-  if (head !== `  <key>ProgramArguments</key>\n  <array>\n    <string>${nodeValue}</string>\n    <string>${entryValue}</string>\n  </array>\n`) return undefined
-  // No second ProgramArguments key may exist anywhere else (comments aside, a
-  // duplicate would decode differently and was already refused above; the
-  // lexical single-occurrence check keeps the patch span unambiguous).
-  if (content.indexOf('  <key>ProgramArguments</key>', entryStart + 1) >= 0) return undefined
-  return { oldEntry: entryValue, recordedBuild, start: entryStart, end }
-}
-
-/** Locate the product's exact generated `X-DshPiTuiInstallBuild` block. */
-function locateGeneratedInstallBuild(content: string): { readonly start: number; readonly end: number } | undefined {
-  const start = content.indexOf(GENERATED_INSTALL_BUILD_SPAN.head)
-  if (start < 0) return undefined
-  const valueStart = start + GENERATED_INSTALL_BUILD_SPAN.head.length
-  const tailStart = content.indexOf(GENERATED_INSTALL_BUILD_SPAN.tail, valueStart)
-  if (tailStart < 0) return undefined
-  const end = tailStart + GENERATED_INSTALL_BUILD_SPAN.tail.length
-  const block = content.slice(start, end)
-  const value = block.slice(GENERATED_INSTALL_BUILD_SPAN.head.length, block.length - GENERATED_INSTALL_BUILD_SPAN.tail.length)
-  if (!/^[0-9a-f]{64}$/u.test(value)) return undefined
-  if (content.indexOf(GENERATED_INSTALL_BUILD_SPAN.head, start + 1) >= 0) return undefined
-  return { start, end }
-}
-
-/**
- * The ONE bounded migration of an old PRODUCT-GENERATED plist fragment to the
- * current install. `inspect` is read-only and may run before a stop; `apply`
- * performs the atomic in-place replacement and is legal ONLY after the old
- * Host kernel identity is proven gone and the loaded job is proven booted out.
- *
- * The ONLY bytes ever modified are a PROVEN generated `ProgramArguments[1]`
- * (old installed entry -> the current stable named entry) and, when the
- * arguments actually migrate, the adjacent generated `X-DshPiTuiInstallBuild`
- * value. Provenance requires the old package to live under THIS Profile's own
- * `node_modules` layout and the recorded install-build identity to equal its
- * computed build identity. A user-customized argv, an external pin to another
- * Profile/store/build, a pruned old package,
- * a restructured XML, a binary plist or any other unrecognized shape is
- * preserved byte-for-byte and reported `user-managed`: the plist is then
- * executed exactly as the user wrote it and the resulting Host is authenticated
- * (or its real authentication/compatibility failure is reported).
- */
-export function prepareOwnedLaunchdForCurrentInstall(
-  facts: LaunchdUnitFacts,
-  unit: OwnedLaunchdUnit,
-  deps: LaunchdAdapterDeps,
-  mode: 'inspect' | 'apply',
-): LaunchdMigrationResult {
-  // Both modes re-prove the captured identity first: apply must never patch a
-  // file that changed since the caller captured it, and inspect must never
-  // describe a stale snapshot as the current one.
-  assertLaunchdFileIdentity(unit, facts, deps)
-  // Prove the profile anchors (Label + three official env values). A plist of
-  // another profile/scope is an identity refusal, not a migration decision.
-  assertLaunchdProfileAnchors(facts, unit.content)
-  const generated = locateGeneratedProgramArguments(unit.content, facts)
-  if (generated === undefined) return { plan: { kind: 'no-op', reason: 'user-managed' } }
-  // Only a PROVEN generated block needs the stable target; a user-customized
-  // argv is never blocked by a profile layout that has no stable named entry.
-  const namedEntry = resolveNamedLaunchdEntry(facts)
-  if (generated.oldEntry === namedEntry) return { plan: { kind: 'no-op', reason: 'current' } }
-  // Readable old package + recorded build identity is the ONLY provenance
-  // authority; a pruned path or a user pin to another Profile/build stays
-  // byte-for-byte user-managed.
-  if (!proveGeneratedEntryForProfile(generated.oldEntry, facts, generated.recordedBuild)) {
-    return { plan: { kind: 'no-op', reason: 'user-managed' } }
-  }
-  const plan: LaunchdMigrationPlan = { kind: 'migrate', namedEntry }
-  if (mode === 'inspect') return { plan }
-  // apply: re-read the named plist and re-prove nothing changed under us.
-  const current = inspectOwnedLaunchdUnit(facts, deps)
-  if (current.kind !== 'owned'
-    || current.unit.filePath !== unit.filePath
-    || current.unit.content !== unit.content
-    || current.unit.device !== unit.device
-    || current.unit.inode !== unit.inode) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the profile plist changed before the migration was applied')
-  }
-  const reGenerated = locateGeneratedProgramArguments(current.unit.content, facts)
-  if (reGenerated === undefined || reGenerated.oldEntry !== generated.oldEntry) {
-    return { plan: { kind: 'no-op', reason: 'user-managed' } }
-  }
-  let next = spliceString(current.unit.content, generated.start, generated.end, [
-    '  <key>ProgramArguments</key>\n  <array>\n    <string>',
-    encodePlistValue(facts.nodePath, 'node path'),
-    '</string>\n    <string>',
-    encodePlistValue(namedEntry, 'Host entry path'),
-    '</string>\n  </array>\n',
-  ].join(''))
-  // The install-build metadata moves WITH the migrated entry; a build bump
-  // without the path migration is worthless and is never written alone.
-  const buildSpan = locateGeneratedInstallBuild(next)
-  if (buildSpan !== undefined) {
-    next = spliceString(next, buildSpan.start, buildSpan.end, [
-      '  <key>X-DshPiTuiInstallBuild</key>\n  <string>',
-      encodePlistValue(facts.buildId, 'install build'),
-      '</string>\n',
-    ].join(''))
-  }
-  // Native decode + `plutil -lint` double verification BEFORE any write: a
-  // patched document that no native decoder accepts is never published.
-  decodeLaunchdPlist(next)
-  const written = replacePlistAtomic(current.unit.filePath, next)
-  // Re-verify the file we just wrote and return the fresh unit so the caller's
-  // later identity checks use the new (dev,ino,content).
-  const verified = inspectOwnedLaunchdUnit(facts, deps)
-  if (verified.kind !== 'owned' || verified.unit.content !== written) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the migrated plist could not be confirmed after the replacement')
-  }
-  const decoded = decodeLaunchdPlist(verified.unit.content)
-  const argv = decoded.ProgramArguments
-  if (!Array.isArray(argv) || argv.length !== 2 || argv[1] !== namedEntry) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the migrated plist does not decode to the stable named entry')
-  }
-  return { plan, unit: verified.unit }
-}
-
-/** Replace an exact byte span of one string. */
-function spliceString(content: string, start: number, end: number, replacement: string): string {
-  return content.slice(0, start) + replacement + content.slice(end)
-}
-
-/**
- * Atomically replace one owned plist file in its own directory with the
- * original file mode, through a same-directory temp file, native `plutil`
- * validation, `fsync` and `rename`. The target must still be a regular
- * non-symlink file; a replaced or vanished target is a hard refusal (never a
- * blind overwrite).
- */
-function replacePlistAtomic(filePath: string, content: string): string {
-  let originalMode: number
-  try {
-    const info = lstatSync(filePath)
-    if (!info.isFile() || info.isSymbolicLink()) {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the profile plist is not a regular file for an in-place migration')
-    }
-    originalMode = info.mode & 0o777
-  } catch (error) {
-    if (error instanceof LocalScopeError) throw error
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the profile plist could not be re-read before the migration', error)
-  }
-  const tempPath = join(dirname(filePath), `.${basename(filePath)}.${String(process.pid)}.${randomUUID()}.tmp`)
-  let fd: number | undefined
-  try {
-    fd = openSync(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, originalMode)
-    fchmodSync(fd, originalMode)
-    const buffer = Buffer.from(content, 'utf8')
-    let offset = 0
-    while (offset < buffer.length) offset += writeSync(fd, buffer, offset, buffer.length - offset)
-    fsyncSync(fd)
-    closeSync(fd)
-    fd = undefined
-    const lint = spawnSync('/usr/bin/plutil', ['-lint', '-s', '--', tempPath], { timeout: 5_000 })
-    if (lint.error !== undefined || lint.status !== 0) {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the migrated plist failed the native lint before publication')
-    }
-    renameSync(tempPath, filePath)
-  } catch (error) {
-    if (fd !== undefined) closeSync(fd)
-    try { unlinkSync(tempPath) } catch { /* the temp file may not exist */ }
-    if (error instanceof LocalScopeError) throw error
-    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the migrated plist could not be installed atomically', error)
-  }
-  return content
 }

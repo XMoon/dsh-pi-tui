@@ -130,7 +130,7 @@ export interface VerifiedLocalHost {
 
 /** Options for one bounded local Host ensure. */
 export interface EnsureLocalHostOptions {
-  readonly scope: LocalScope
+  readonly scope: LocalScopeIdentity
   /** Installed `dist/local-host.mjs` of this same package. */
   readonly hostEntryPath: string
   /** Installed `@deepseek-ai/dsh/package.json` anchor. */

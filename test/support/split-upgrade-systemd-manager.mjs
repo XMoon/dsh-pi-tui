@@ -29,16 +29,6 @@ const MANAGER = 'systemd'
 const OWNER_MARKER = 'local-host-manager-v1'
 const UNIT_DIR = Object.freeze(['.config', 'systemd', 'user'])
 
-function profileIdentityDigest(profileRealpath) {
-  try {
-    return createHash('sha256')
-      .update(`dsh-pi-tui/profile-identity/1\0${realpathSync(profileRealpath)}`)
-      .digest('hex')
-  } catch {
-    return undefined
-  }
-}
-
 function readMetadata(lines, key) {
   const matches = lines.filter(line => line.startsWith(`${key}=`))
   if (matches.length !== 1) return undefined
@@ -183,17 +173,7 @@ function inspectUnitFile(reservation) {
   const lines = content.split('\n')
   const owner = readMetadata(lines, 'X-DshPiTuiOwner')
   const scopeId = readMetadata(lines, 'X-DshPiTuiScopeId')
-  const profileIdentity = readMetadata(lines, 'X-DshPiTuiProfileIdentity')
-  const installBuild = readMetadata(lines, 'X-DshPiTuiInstallBuild')
-  const expectedProfileIdentity = profileIdentityDigest(reservation.profileRealpath)
-  if (expectedProfileIdentity === undefined) {
-    return { kind: 'unverifiable', reason: 'PROFILE_IDENTITY_UNREADABLE', resolvedPath, fileFacts: null }
-  }
-  if (owner !== OWNER_MARKER
-    || scopeId !== reservation.scopeId
-    || profileIdentity !== expectedProfileIdentity
-    || typeof installBuild !== 'string'
-    || !/^[0-9a-f]{64}$/u.test(installBuild)) {
+  if (owner !== OWNER_MARKER || scopeId !== reservation.scopeId) {
     return { kind: 'foreign', reason: 'UNIT_OWNER_METADATA_MISMATCH', resolvedPath, fileFacts: null }
   }
   const execStart = readMetadata(lines, 'ExecStart')
@@ -208,11 +188,8 @@ function inspectUnitFile(reservation) {
       inode: String(targetInfo.ino),
       owner,
       scopeId,
-      profileIdentity,
-      installBuild,
       execStart: typeof execStart === 'string' ? execStart : null,
       programArguments: null,
-      nonGeneratedSha256: null,
     },
   }
 }

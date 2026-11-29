@@ -650,7 +650,7 @@ const CASE_REGISTRY = Object.freeze([
     suite: 'daemon-control',
     defaultLane: false,
     id: 'daemon-control.m6-2c-owner-and-multi-profile',
-    title: 'two real Profiles keep independent Hosts and installed units; management of one never affects the other, a foreign unit is refused, and a same-Profile historical-build unit is adopted by the explicit restart with a bounded generated-field rewrite, then removable by uninstall',
+    title: 'two real Profiles keep independent Hosts and installed units; management of one never affects the other, a foreign unit is refused, and a same-Profile old-format unit keeps its bytes through explicit restart and uninstall',
     run: runDaemonControlOwnerAndMultiProfile,
   }),
   Object.freeze({
