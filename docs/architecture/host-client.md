@@ -1398,8 +1398,9 @@ crosses the port.
 The split Client keeps ONE Cordis root and ONE official
 Typert/Connection/Gateway graph. The [Domain mount](../../src/app/remote/client-runtime.ts)
 installs generated `/remote` contributions, the ONE private contribution and
-Session/file-upload prerequisites before the Gateway's first generation, so
-its interaction owner is ready before delivery can begin. After that generation,
+Session/file-upload prerequisites (including the `agent` scope resolver) before
+the Gateway's first generation, so its interaction owner is ready before
+delivery can begin. After that generation,
 the same owner completes Jobs and awaits official initial readiness. The
 Domain mount never creates or disposes the Context, Connection or Gateway.
 Official Client bundles and generated `/remote` descriptors resolve from the
