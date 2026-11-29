@@ -227,11 +227,6 @@ test('completes Host workspace files before creating the first session in that w
       || process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'process-main-signal') {
       await holdForProbe(scene, primaryClient, process.env.SPLIT_VITEST_PROCESS_PROBE_POINT)
     }
-    if (process.env.SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID !== undefined
-      && process.env.SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID !== '') {
-      await scene.parallelReady('host-file-completion', host, primaryClient)
-      await scene.parallelRelease('host-file-completion')
-    }
 
     // No completion interaction may create a Host Session.
     expect(await scene.sessionIds()).toEqual([...sessionsBefore])

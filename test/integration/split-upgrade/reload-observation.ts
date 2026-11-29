@@ -8,8 +8,8 @@
  * @module test/integration/split-upgrade/reload-observation
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -485,103 +485,4 @@ export async function waitForClearedComposer(
     await sleep(50)
   }
   throw new Error(`${label}: the painted composer still contains ${JSON.stringify(needle)} after ${String(timeoutMs)}ms`)
-}
-
-export interface ParallelAudit {
-  readonly markerPath: string
-  complete(): void
-}
-
-/**
- * Optional qualification-only rendezvous. It never drives product behavior and
- * only activates when the dedicated parallel-audit environment is present.
- */
-export async function beginParallelAudit(
-  scene: UpgradeScene,
-  host: OpaqueHostHandle,
-  client: UpgradeClientHandle,
-  sessionId: string,
-  label: 'client-reload' | 'reload-target-source',
-): Promise<ParallelAudit | undefined> {
-  const runId = process.env.SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID
-  if (runId === undefined || runId === '') return undefined
-  assert(/^[A-Za-z0-9._-]+$/u.test(runId), 'SPLIT_VITEST_PARALLEL_AUDIT_RUN_ID must be a short path-safe id')
-  const tmpBase = process.env.SPLIT_VITEST_TMP_BASE
-  assert(typeof tmpBase === 'string' && tmpBase !== '' && isAbsolute(tmpBase),
-    'SPLIT_VITEST_TMP_BASE must be set for the parallel audit')
-  const auditDir = join(tmpBase, `upgrade-overlap-${runId}`)
-  mkdirSync(auditDir, { recursive: true, mode: 0o700 })
-  chmodSync(auditDir, 0o700)
-  const status = await scene.hostStatus(host)
-  const identity = status.localHost as Record<string, any>
-  const businessPids = client.businessPids()
-  assert(businessPids.length === 1, `parallel audit: ${label} must start one live business Client`)
-  const marker = {
-    schemaVersion: 1,
-    runId,
-    label,
-    workerPid: process.pid,
-    workerPpid: process.ppid,
-    sceneId: scene.sceneId,
-    sceneRoot: scene.workRoot,
-    profileDir: scene.installation.profileDir,
-    dshHome: scene.installation.dshHome,
-    oldSha256: scene.pair.old.sha256,
-    newSha256: scene.pair.new.sha256,
-    hostPid: identity.hostPid,
-    hostPgid: host.pgid ?? null,
-    hostStarttime: identity.hostStarttime
-      ?? (identity.hostKernelIdentity
-        ? `${String(identity.hostKernelIdentity.startSec)}.${String(identity.hostKernelIdentity.startUsec)}`
-        : null),
-    hostKernelIdentity: identity.hostKernelIdentity ?? null,
-    clientPid: businessPids[0],
-    sessionId,
-    activeStartedAt: new Date().toISOString(),
-    activeEndedAt: null,
-  }
-  const markerPath = join(auditDir, `${label}.json`)
-  writeFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
-  const otherLabel = label === 'client-reload' ? 'reload-target-source' : 'client-reload'
-  const otherPath = join(auditDir, `${otherLabel}.json`)
-  const started = Date.now()
-  let other
-  while (Date.now() - started < 360_000) {
-    if (existsSync(otherPath)) {
-      try {
-        other = JSON.parse(readFileSync(otherPath, 'utf8')) as Record<string, any>
-        break
-      } catch {
-        // The other worker is mid-write; retry without inventing a fact.
-      }
-    }
-    await sleep(100)
-  }
-  assert(other !== undefined, `parallel audit: ${label} did not find ${otherLabel} within 360000ms`)
-  assert(other.runId === runId, 'parallel audit: the two markers carry different run ids')
-  assert(other.oldSha256 === marker.oldSha256 && other.newSha256 === marker.newSha256,
-    'parallel audit: the two markers carry different artifact pairs')
-  assert(other.workerPid !== marker.workerPid, 'parallel audit: both files ran in the same worker PID')
-  assert(other.sceneId !== marker.sceneId && other.sceneRoot !== marker.sceneRoot,
-    'parallel audit: both files share one Scene root')
-  assert(other.profileDir !== marker.profileDir && other.dshHome !== marker.dshHome,
-    'parallel audit: both files share a profile or DSH_HOME')
-  assert(other.hostPid !== marker.hostPid && other.clientPid !== marker.clientPid,
-    'parallel audit: both files share a Host or Client PID')
-  assert(pidAlive(Number(other.hostPid)) && pidAlive(Number(other.clientPid)),
-    'parallel audit: the other Scene is not live at the rendezvous')
-  const ownStatus = await scene.hostStatus(host)
-  assert(Number(ownStatus.localHost?.hostPid) === Number(marker.hostPid),
-    'parallel audit: this Scene Host identity changed during the rendezvous')
-  assert(pidAlive(Number(marker.hostPid)) && pidAlive(Number(marker.clientPid)),
-    'parallel audit: this Scene is not live at the rendezvous')
-  const checkedMarker = { ...marker, checkedAt: new Date().toISOString() }
-  writeFileSync(markerPath, `${JSON.stringify(checkedMarker, null, 2)}\n`, { mode: 0o600 })
-  return {
-    markerPath,
-    complete: () => {
-      const completed = { ...checkedMarker, activeEndedAt: new Date().toISOString() }
-      writeFileSync(markerPath, `${JSON.stringify(completed, null, 2)}\n`, { mode: 0o600 })
-    },
-  }
 }
