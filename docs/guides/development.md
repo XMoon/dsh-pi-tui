@@ -468,21 +468,8 @@ memory/time bound (for example `systemd-run --user --scope -q
 
 ## Running the source-built DSH interactively
 
-Source Mode is a long-lived workflow. Use the explicit source tasks rather than
-the mise npm CLI:
-
-```bash
-mise run source:doctor
-mise run source:bootstrap
-mise run source:doctor    # must report READY
-mise run build
-mise run source:profile
-mise run source:dsh
-```
-
-- `source:profile` / `source:dsh` use the absolute source CLI at this worktree's
-  `node_modules/.bin/dsh` and the isolated `temp/source-dsh-home`; the npm mise
-  CLI is a different tool and must not be used for Source Mode.
+Follow the [Source Mode runbook](#source-mode) to materialize a READY worktree,
+build and launch its isolated profile. Do not substitute the mise npm CLI.
 - `source:profile` runs `dsh plugin --profile pi-tui -- add 'link:.'` from the
   worktree root, so the profile links the current checkout.
 - `source:dsh -- --cwd /path/to/workspace` starts the same source CLI and
