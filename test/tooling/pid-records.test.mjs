@@ -27,6 +27,28 @@ import { waitForPidRecords } from '../support/pid-records.ts'
 const repo = join(import.meta.dirname, '..', '..')
 const record = (kind, pid) => `${kind} ${pid} -\n`
 
+const DROPPED_EVENT_PROBE = `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { pathToFileURL } from 'node:url'
+
+const [helperPath, file] = process.argv.slice(2)
+fs.watch = () => ({ close() {} })
+syncBuiltinESMExports()
+
+const { waitForPidRecords } = await import(pathToFileURL(helperPath).href)
+try {
+  const waiting = waitForPidRecords(file, 1, 300)
+  // Land after the helper's early re-reads while no event can notify it.
+  setTimeout(() => fs.writeFileSync(file, 'daemon 501 -\\n'), 100)
+  const records = await waiting
+  process.stdout.write('resolved ' + records.length + '\\n')
+  process.exit(0)
+} catch (error) {
+  process.stderr.write('rejected ' + error.message + '\\n')
+  process.exit(3)
+}
+`
+
 function tempDir(t) {
   return testLifecycle(t).tempDir('pid-records-')
 }
@@ -61,6 +83,20 @@ test('a fixture that never reaches the count fails at its deadline with the obse
     waitForPidRecords(file, 2, 100),
     /the fixture wrote 1 PID record\(s\) within 100ms/u,
   )
+})
+
+test('a dropped file event still resolves when the records are ready at the deadline', async (t) => {
+  const dir = tempDir(t)
+  const probe = join(dir, 'dropped-event-probe.mjs')
+  writeFileSync(probe, DROPPED_EVENT_PROBE)
+  const helper = join(repo, 'test', 'support', 'pid-records.ts')
+  const result = spawnSync(process.execPath, [probe, helper, join(dir, 'pids.log')], {
+    encoding: 'utf8',
+    timeout: 5_000,
+  })
+  assert.equal(result.error, undefined, `the dropped-event probe must finish: ${result.error?.message ?? ''}`)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /^resolved 1$/mu)
 })
 
 test('a settled wait releases its deadline instead of waiting it out', async (t) => {

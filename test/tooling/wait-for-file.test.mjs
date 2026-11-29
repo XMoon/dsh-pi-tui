@@ -52,6 +52,28 @@ try {
 }
 `
 
+const DROPPED_EVENT_PROBE = `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { pathToFileURL } from 'node:url'
+
+const [helperPath, marker] = process.argv.slice(2)
+fs.watch = () => ({ close() {} })
+syncBuiltinESMExports()
+
+const { waitForFileLine } = await import(pathToFileURL(helperPath).href)
+try {
+  const waiting = waitForFileLine(marker, /^ready$/u, 300)
+  // Land after the helper's early re-reads while no event can notify it.
+  setTimeout(() => fs.writeFileSync(marker, 'ready\\n'), 100)
+  const line = await waiting
+  process.stdout.write('resolved ' + line + '\\n')
+  process.exit(0)
+} catch (error) {
+  process.stderr.write('rejected ' + error.message + '\\n')
+  process.exit(3)
+}
+`
+
 /** The frozen read-then-watch implementation this regression must reject. */
 const FROZEN_OLD_WAIT_FOR_FILE = [
   "import { existsSync, readFileSync, watch } from 'node:fs'",
@@ -141,6 +163,21 @@ test('a marker that never appears rejects with the observed file content', async
     waitForFileLine(marker, /^ready$/u, 100),
     /the log is:\nobserved line\n/u,
   )
+})
+
+test('a dropped file event still resolves when the content is ready at the deadline', async (t) => {
+  const life = testLifecycle(t)
+  const dir = life.tempDir('wait-file-dropped-event-')
+  const probe = join(dir, 'dropped-event-probe.mjs')
+  writeFileSync(probe, DROPPED_EVENT_PROBE)
+  const realHelper = fileURLToPath(new URL('../support/wait-for-file.ts', import.meta.url))
+  const result = spawnSync(process.execPath, [probe, realHelper, join(dir, 'marker.log')], {
+    encoding: 'utf8',
+    timeout: 5_000,
+  })
+  assert.equal(result.error, undefined, `the dropped-event probe must finish: ${result.error?.message ?? ''}`)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /^resolved ready$/mu)
 })
 
 test('the waiter closes the registration gap between its first read and the watcher', async (t) => {
