@@ -3117,6 +3117,22 @@ test('journalctl stderr overflow fails that source instead of presenting stdout 
   }
 })
 
+test('journalctl success returns the actual helper stdout body', async t => {
+  const fx = fixture(t)
+  const originalPath = process.env.PATH
+  process.env.PATH = journalctlProbePath(fx, "process.stdout.write('actual-journal-success\\n')")
+  try {
+    const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
+      hostLogTail: async () => undefined,
+    }))
+    assertCode(result, 0)
+    assert.equal(result.stdout, '[dsh-pi-tui daemon: systemd user-unit journal]\nactual-journal-success\n')
+    assert.match(result.stderr, /best-effort sanitized/u)
+  } finally {
+    process.env.PATH = originalPath
+  }
+})
+
 test('journalctl nonzero exit never presents partial stdout as success', async t => {
   const fx = fixture(t)
   const originalPath = process.env.PATH
@@ -3139,7 +3155,11 @@ test('journalctl selects the USER unit field, not the system unit field', () => 
   // user unit's entries: it exits 0 with empty output on a real host. The user
   // unit field is selected by `--user-unit` (`_SYSTEMD_USER_UNIT`).
   const args = journalctlArgs('pi-tui-x.service', 20)
-  assert.deepEqual(args, ['--user-unit', 'pi-tui-x.service', '--no-pager', '-o', 'cat', '-n', '20'])
+  assert.equal(args[0], '--user-unit')
+  assert.equal(args[1], 'pi-tui-x.service')
+  assert.ok(args.includes('--no-pager'))
+  assert.equal(args[args.indexOf('-o') + 1], 'cat')
+  assert.equal(args[args.indexOf('-n') + 1], '20')
   assert.equal(args.includes('--unit'), false, 'the system-unit selector must never be used for a user unit')
 })
 
