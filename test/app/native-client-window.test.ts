@@ -87,17 +87,21 @@ test('state-only publication reuses the lazy cut and emits an empty append at th
   const appended = event(3)
   const second = projectNativeSessionWindow(source([...initial, appended], 3, { kind: 'append', entries: [appended] }, () => { reads += 1 }), first, true)
   const stateOnly = projectNativeSessionWindow(second.source, second, true)
+  const stateOnlyAgain = projectNativeSessionWindow(second.source, stateOnly, true)
   assert.equal(stateOnly.reconcileRequired, false)
-  assert.deepEqual(stateOnly.window.change, { kind: 'append', entries: [] })
-  assert.equal(stateOnly.window.revision, 3)
+  assert.equal(stateOnlyAgain.reconcileRequired, false)
+  assert.deepEqual(stateOnlyAgain.window.change, { kind: 'append', entries: [] })
+  assert.equal(stateOnlyAgain.window.revision, 3)
   assert.equal(reads, 0)
 
-  const entries = stateOnly.window.entries
+  const entries = stateOnlyAgain.window.entries
   assert.equal(reads, 1)
+  assert.strictEqual(stateOnlyAgain.window.entries, entries)
   assert.strictEqual(stateOnly.window.entries, entries)
+  assert.strictEqual(second.window.entries, entries)
   assert.equal(reads, 1)
 
-  const later = projectNativeSessionWindow(source([...initial, appended, event(4)], 4, { kind: 'append', entries: [event(4)] }), stateOnly, true)
+  const later = projectNativeSessionWindow(source([...initial, appended, event(4)], 4, { kind: 'append', entries: [event(4)] }), stateOnlyAgain, true)
   assert.deepEqual(entries.map(entry => entry.type === 'event' ? entry.event.seq : entry.event.seq), [1, 2, 3])
   assert.equal(later.window.revision, 4)
 })

@@ -752,8 +752,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
       try {
         mux = await installNativeMuxControl(nativeEntry, origin, { holdEndpoint: 'session/follow' })
         client = await attach(scene, host)
-        const initialRoster = ok(await client.listSessions(), 'initial raw Session roster')
-        if (initialRoster.length === 0) assert.deepEqual(initialRoster, [])
+        ok(await client.listSessions(), 'initial raw Session roster')
         const { sessionId, session } = await createSession(scene, client, 'observation')
         accepted(await session.prompt({ content: [{ type: 'text', text: 'native observed held turn' }] }), 'observed held prompt')
         await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
@@ -896,9 +895,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(recoveredRoster.find(row => row.sessionId === sessionId)?.title).toBe('native sibling title')
 
         let releaseResponse: (() => void) | undefined
-        let responseSeen!: () => void
+        let responseArrived = false
         let currentRosterCount = 0
-        const seen = new Promise<void>(resolve => { responseSeen = resolve })
         let pendingList: Promise<NativeResult<readonly NativeSessionSummary[]>> | undefined
         let heldListHit = false
         globalThis.fetch = async (input, init) => {
@@ -909,7 +907,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
             if (method === 'session/list') {
               heldListHit = true
               const response = await originalFetch(input, init)
-              responseSeen()
+              responseArrived = true
               const signal = init.signal ?? undefined
               let onAbort: (() => void) | undefined
               try {
@@ -930,7 +928,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
         try {
           const beforeDrop = ok(client.status(), 'status before list generation drop')
           pendingList = client.listSessions()
-          await seen
+          await waitFor('held Session-list response reached the control barrier', () => responseArrived,
+            value => value, 20_000)
           const oldSocket = defined(mux.terminate(), 'exact Native mux socket for list generation drop')
           await waitFor('replacement public Connection generation', () => client?.status(),
             result => result?.kind === 'ok' && result.value.transport === 'connected'
@@ -978,6 +977,15 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const hostAfterDrop = await scene.hostStatus(host)
         expect(hostAfterDrop.localHost.instanceId).toBe(host.ready.localHost.instanceId)
         expect(hostAfterDrop.localHost.hostPid).toBe(host.ready.localHost.hostPid)
+        if (process.platform === 'darwin') {
+          const initialBirth = defined(host.ready.localHost.hostKernelIdentity, 'initial Host kernel birth')
+          const afterBirth = defined(hostAfterDrop.localHost.hostKernelIdentity, 'replacement-checked Host kernel birth')
+          expect(afterBirth).toEqual(initialBirth)
+        } else {
+          const initialBirth = defined(host.ready.localHost.hostStarttime, 'initial Host starttime')
+          const afterBirth = defined(hostAfterDrop.localHost.hostStarttime, 'replacement-checked Host starttime')
+          expect(afterBirth).toBe(initialBirth)
+        }
         off()
         pass('state-only-and-list-currentness', {
           sessionId,
@@ -993,13 +1001,19 @@ test('qualifies the installed Native Client business and interaction paths', { t
           heldListHit,
           recoveredRosterCount: recoveredRoster.length,
           currentRosterCount,
-          hostAfterDrop: { instanceId: hostAfterDrop.localHost.instanceId, hostPid: hostAfterDrop.localHost.hostPid },
+          hostAfterDrop: { instanceId: hostAfterDrop.localHost.instanceId, hostPid: hostAfterDrop.localHost.hostPid, sameHostBirth: true },
         })
       } finally {
-        mux?.releaseHeld()
-        mux?.dispose()
-        await client?.close()
-        await scene.stopHost(host)
+        try {
+          await client?.close()
+        } finally {
+          try {
+            mux?.releaseHeld()
+            mux?.dispose()
+          } finally {
+            await scene.stopHost(host)
+          }
+        }
       }
     }
 
@@ -1345,6 +1359,18 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(existsSync(join(host.jobWorkRoot!, 'job.release'))).toBe(false)
         expect(session.snapshot().kind).toBe('ok')
         expect(ok(client.status(), 'status after same-observer Job recovery').identity.instanceId).toBe(beforeLoss.identity.instanceId)
+        const hostAfterJobLoss = await scene.hostStatus(host)
+        expect(hostAfterJobLoss.localHost.instanceId).toBe(host.ready.localHost.instanceId)
+        expect(hostAfterJobLoss.localHost.hostPid).toBe(host.ready.localHost.hostPid)
+        if (process.platform === 'darwin') {
+          const initialBirth = defined(host.ready.localHost.hostKernelIdentity, 'initial Host kernel birth for Job loss')
+          const afterBirth = defined(hostAfterJobLoss.localHost.hostKernelIdentity, 'recovery-checked Host kernel birth')
+          expect(afterBirth).toEqual(initialBirth)
+        } else {
+          const initialBirth = defined(host.ready.localHost.hostStarttime, 'initial Host starttime for Job loss')
+          const afterBirth = defined(hostAfterJobLoss.localHost.hostStarttime, 'recovery-checked Host starttime')
+          expect(afterBirth).toBe(initialBirth)
+        }
         offSecond()
 
         await client.close()
@@ -1401,6 +1427,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           registered,
           sameObserverRecovery,
           replacementJobStreamId: recoveredFrame.streamId,
+          hostAfterJobLoss: { instanceId: hostAfterJobLoss.localHost.instanceId, hostPid: hostAfterJobLoss.localHost.hostPid, sameHostBirth: true },
           releasedObserverCalls: releasedCount,
           settled,
           durableRegistered,
@@ -1412,10 +1439,19 @@ test('qualifies the installed Native Client business and interaction paths', { t
           followupTerminal,
         })
       } finally {
-        mux?.dispose()
-        await client?.close()
-        await reconnect?.close()
-        await scene.stopHost(host)
+        try {
+          try {
+            await client?.close()
+          } finally {
+            await reconnect?.close()
+          }
+        } finally {
+          try {
+            mux?.dispose()
+          } finally {
+            await scene.stopHost(host)
+          }
+        }
       }
     }
 

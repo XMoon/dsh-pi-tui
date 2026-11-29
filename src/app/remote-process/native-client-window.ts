@@ -95,6 +95,7 @@ function sessionChangeOf(change: SessionEventChange): NativeSessionChange {
 
 export interface NativeSessionWindowProjection {
   readonly source: SessionEventWindow
+  readonly readEntries: () => readonly NativeSessionEventEntry[]
   readonly window: NativeSessionHistoryWindow
   readonly reconcileRequired: boolean
 }
@@ -106,11 +107,13 @@ export function projectNativeSessionWindow(
   sameGeneration: boolean,
 ): NativeSessionWindowProjection {
   if (sameGeneration && previous !== undefined && Object.is(source, previous.source)) {
+    const readEntries = previous.readEntries
     return {
       source,
+      readEntries,
       reconcileRequired: false,
       window: {
-        get entries() { return previous.window.entries },
+        get entries() { return readEntries() },
         hasMore: previous.window.hasMore,
         revision: previous.window.revision,
         change: { kind: 'append', entries: [] },
@@ -124,11 +127,13 @@ export function projectNativeSessionWindow(
   if (continuous) {
     const change = sessionChangeOf(source.change)
     let entries: readonly NativeSessionEventEntry[] | undefined
+    const readEntries = (): readonly NativeSessionEventEntry[] => entries ??= source.entries.map(sessionEventOf)
     return {
       source,
+      readEntries,
       reconcileRequired: false,
       window: {
-        get entries() { return entries ??= source.entries.map(sessionEventOf) },
+        get entries() { return readEntries() },
         hasMore: source.hasMore,
         revision: source.revision,
         change,
@@ -137,8 +142,10 @@ export function projectNativeSessionWindow(
   }
 
   const entries = source.entries.map(sessionEventOf)
+  const readEntries = (): readonly NativeSessionEventEntry[] => entries
   return {
     source,
+    readEntries,
     reconcileRequired: true,
     window: {
       entries,
