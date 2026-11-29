@@ -142,34 +142,18 @@ Runtime Loader row; `src/app/host/features/**` are its private business
 modules, not independent plugins. The row publishes readiness only after the
 shared private contribution and every required service binding are live.
 
-Three real OS processes compose this package. Exactly TWO of them are roots of
-the `app/bootstrap.ts` facade; the third enters through the official profile
-runner and does not compose through that facade:
-
-- **Direct (production default).** `src/index.ts -> app/bootstrap.ts` boots one
-  Direct runtime over the caller's Host Context. No Remote module participates.
-  This is one of the two `app/bootstrap.ts` roots.
-- **Split Client (internal, local split).** `local-client-entry.ts ->
-  app/bootstrap.ts` owns its OWN Client Context, the official B1 transport and
-  the one official Client Domain mount (`app/remote/client-runtime.ts`, mounted
-  in two stages so the interaction owner exists before the Gateway's first
-  generation). It then composes the ONE semantic assembly and owner registry
-  through `createRemoteApplicationRuntimeFromClient()`
-  (`app/remote/application-runtime.ts`) over the shared
-  `app/remote/application-stage.ts`, and adopts that pre-built core through the
-  selection seam instead of constructing a second graph. This is the second
-  `app/bootstrap.ts` root.
-- **Split Host (internal, local split).** `local-host-entry.ts` boots the official
-  profile through `runProfile()` with the Host-only overlay; it does NOT enter
-  `app/bootstrap.ts`. The overlay's single built-in
-  `@xmoon76/dsh-pi-tui/host-runtime` row owns the package's ONE private Typert
-  contribution and private business services. Base/profile-owned Host
-  services are reused, never remounted.
-- **Retired in-process carrier (test-only).** The former M3 in-process
-  composition lives in `test/support/m3-inprocess/**`. It is not a real process
-  composition at all: `src/**` must never import it, it must never enter the
-  published bundle, and it exists only so the historical L5/L6 suites can
-  exercise transport-neutral Remote semantics.
+Process roots and the sanctioned lazy edge are owned by
+[overview.md](./overview.md#composition-zone). Direct (the production default)
+uses the caller's Host Context without Remote modules. The Split Client uses
+its own Context, the official transport and one pre-built semantic assembly
+and owner registry, adopted by the runner by identity (see
+[Client composition](#client-composition-session-references-and-the-real-surface)).
+The Split Host enters through the official profile runner, not the application
+bootstrap facade, and reuses the base/profile-owned Host services (see
+[Host composition](#host-composition-and-the-built-in-pitui-runtime)).
+The retired in-process carrier under `test/support/m3-inprocess/**` is solely
+for L5/L6 Remote tests: production imports and published bundle inclusion are
+forbidden.
 
 Optional generated Remotes are mounted by their feature Client owner without
 duplicating core namespace or authority, and no composition may mount a second
@@ -375,12 +359,15 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   on the single A0 Client Context with a Cookie-bearing
   `fetch`/`createWebSocket` and `streamBaseUrl`. `ownsHost`, in-process
   RPC/openStream bridges, custom Bearer/Basic auth and any second business RPC
-  are prohibited. The private routes behind the official `/api` Owner admission
-  are read-only: the GET identity echo, the GET ACP status observation and the
-  POST workspace-object observation, which returns only the current Host
-  instance's own `(device, inode)` for one bounded absolute directory path. None
-  carries a Session, Workspace registration, file content, write, shutdown,
-  approval or version-switch operation.
+  are prohibited. The GET identity echo, GET ACP status and POST workspace-object
+  observations behind official `/api` Owner admission are read-only. The latter
+  returns only the current Host instance's own `(device, inode)` for one bounded
+  absolute directory path. These observations carry no Session, Workspace
+  registration, file content, write, shutdown, approval or version-switch
+  operation. Separate Owner-only Web and ACP management routes borrow their
+  existing runtime authorities (see [Web access](#official-web-frontend-availability-and-the-startup-preference)
+  and [ACP](./host-acp.md#host-owned-local-acp-v1-front-door-unix-socket)); they
+  do not grant Session write authority.
 - **One operator Peer per connection generation.** The Gateway admits the
   Client's signed Cookie as an API operator, and a forwarded
   `user-questions/request`/`approval/request` answer is accepted only from the
@@ -1409,16 +1396,14 @@ crosses the port.
 ### Client composition, Session references and the real surface
 
 The split Client keeps ONE Cordis root and ONE official
-Typert/Connection/Gateway graph. Its Domain plane is mounted in two stages by
-one owner: `mountRemoteClientDomainPrerequisites()` mounts the generated
-`/remote` contributions (including the official `workspace` descriptor), the
-package's ONE private contribution, the official
-fileUpload Client and the official Session Client (including its `agent` scope
-resolver) BEFORE the Gateway's first generation; `complete()` then mounts the
-Jobs Client and awaits the official initial readiness. The M3 in-process path
-keeps the one-call `mountRemoteClientDomains()` wrapper. These functions never
-create or dispose the Context, Connection or Gateway. The official Client bundles and generated `/remote`
-descriptors are resolved from the installed DSH anchor. The Client Shell also
+Typert/Connection/Gateway graph. The [Domain mount](../../src/app/remote/client-runtime.ts)
+installs generated `/remote` contributions, the ONE private contribution and
+Session/file-upload prerequisites before the Gateway's first generation, so
+its interaction owner is ready before delivery can begin. After that generation,
+the same owner completes Jobs and awaits official initial readiness. The
+Domain mount never creates or disposes the Context, Connection or Gateway.
+Official Client bundles and generated `/remote` descriptors resolve from the
+installed DSH anchor. The Client Shell also
 carries the official platform Store engine (`@deepseek-ai/dsh-client-store`
 with its Zustand/Immer runtime closure) as build-time code: the Node Client
 supplies that ONE module namespace through `CLIENT_PLATFORM_MODULES`, so the
