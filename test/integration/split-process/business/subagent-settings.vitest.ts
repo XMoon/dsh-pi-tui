@@ -281,17 +281,29 @@ test('commits writable subagent limits without overriding a higher-layer selecti
     expect(refusalRegion).toContain('is overridden by a home patch or command-line overlay')
 
     // ── 3. Stale Client A cannot overwrite B's committed Limits ─────────────
-    await waitForFrame(
+    const aStagedBefore = await waitForFrame(
       clientA,
-      frame => /Settings · Agent · Subagent settings[\s\S]*Unsaved/u.test(frame),
+      frame => /Settings · Agent · Subagent settings/u.test(frame)
+        && new RegExp(`Maximum depth\\s+${String(aDepth)}\\b`, 'u').test(frame)
+        && new RegExp(`(?:Current|Last confirmed):\\s+${String(baselineDepth)}\\s+·\\s+Unsaved`, 'u').test(frame),
       'subagent A staged frame before stale save',
     )
-    await clientA.type('s')
-    await waitForFrame(
-      clientA,
-      frame => /Last-known|Could not save|refresh to review/u.test(frame),
-      'subagent A stale-revision refusal',
-    )
+    let aAfterStale = aStagedBefore
+    if (aStagedBefore.includes('Save [S]')) {
+      await clientA.type('s')
+      aAfterStale = await waitForFrame(
+        clientA,
+        frame => /Last-known|Could not save|refresh to review/u.test(frame),
+        'subagent A stale-revision refusal',
+      )
+    } else {
+      expect(aAfterStale).toMatch(/Last-known|refresh to review/u)
+    }
+    // A must preserve its staged draft against the prior confirmed baseline,
+    // never silently rebasing to B's winner or claiming a saved write.
+    expect(aAfterStale).toMatch(new RegExp(`Maximum depth\\s+${String(aDepth)}\\b`, 'u'))
+    expect(aAfterStale).toMatch(new RegExp(`Last confirmed:\\s+${String(baselineDepth)}\\b|Could not save|refresh to review`, 'u'))
+    expect(aAfterStale).not.toMatch(/Limits:\s+Saved/u)
     expect(profileUserConfig(scene.installation.profileDir, LIMITS_NS)?.maxDepth).toBe(bDepth)
     expect(profileUserConfig(scene.installation.profileDir, SELECTION_NS)).toBeUndefined()
     expect(sha256File(homePatch)).toBe(homePatchHashBefore)
@@ -315,6 +327,15 @@ test('commits writable subagent limits without overriding a higher-layer selecti
       'subagent B fresh re-entry readback',
     )
     expect(freshBFrame).toContain('Model selection')
+    const siblingMatch = /Parallelism\s+(\d+)/u.exec(freshBFrame)
+    if (siblingMatch === null) {
+      throw new Error(`subagent-settings STOP: could not read sibling Parallelism from fresh re-entry frame`)
+    }
+    const siblingParallelismBefore = Number(siblingMatch[1])
+    const limitsBeforeReset = profileUserConfig(scene.installation.profileDir, LIMITS_NS) ?? {}
+    const siblingUserBefore = Object.fromEntries(
+      Object.entries(limitsBeforeReset).filter(([key]) => key !== 'maxDepth'),
+    )
 
     // Open Advanced disclosure on Maximum depth, read actual inherited value,
     // stage Reset, verify profile unchanged before Save, then Save once.
@@ -338,16 +359,21 @@ test('commits writable subagent limits without overriding a higher-layer selecti
     expect(profileUserConfig(scene.installation.profileDir, LIMITS_NS)?.maxDepth).toBe(bDepth)
 
     await clientB.type('s')
-    await waitForFrame(
+    const bAfterReset = await waitForFrame(
       clientB,
       frame => /Limits: Saved/u.test(frame)
         && new RegExp(`Maximum depth\\s+${String(inheritedDepth)}\\b`, 'u').test(frame),
       'subagent B Reset saved and read back inherited',
     )
+    expect(bAfterReset).toMatch(new RegExp(`Parallelism\\s+${String(siblingParallelismBefore)}\\b`, 'u'))
     const limitsAfterReset = profileUserConfig(scene.installation.profileDir, LIMITS_NS)
     expect(
       limitsAfterReset?.maxDepth === undefined || limitsAfterReset.maxDepth === inheritedDepth,
     ).toBe(true)
+    const siblingUserAfter = Object.fromEntries(
+      Object.entries(limitsAfterReset ?? {}).filter(([key]) => key !== 'maxDepth'),
+    )
+    expect(siblingUserAfter).toEqual(siblingUserBefore)
     expect(profileUserConfig(scene.installation.profileDir, SELECTION_NS)).toBeUndefined()
     expect(sha256File(homePatch)).toBe(homePatchHashBefore)
 

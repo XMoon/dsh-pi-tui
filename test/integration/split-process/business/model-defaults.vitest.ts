@@ -90,25 +90,32 @@ async function closeModelPanel(client: SplitProcessClient, label: string): Promi
   }
 }
 
+function userMessageText(event: { type?: string; data?: Record<string, any> }): string | undefined {
+  if (event.type !== 'user/message') return undefined
+  const data = event.data
+  if (data?.source?.kind !== 'user' || !Array.isArray(data.content)) return undefined
+  return data.content
+    .filter((part: Record<string, any>) => part?.type === 'text' && typeof part.text === 'string')
+    .map((part: Record<string, any>) => String(part.text))
+    .join('\n')
+}
+
 async function openModelPanel(client: SplitProcessClient, label: string): Promise<string> {
   await closeModelPanel(client, `${label} previous panel`)
   await waitForFrame(client, frame => frame.includes('❯'), `${label} composer seat`, 60_000)
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  let echoed = false
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     await client.press('Ctrl+U')
     await client.type('/model')
-    const echoed = await waitForFrame(client, frame => frame.includes('❯ /model'), `${label} composer echo`, 3_000)
+    echoed = await waitForFrame(client, frame => frame.includes('❯ /model'), `${label} /model echoed`, 2_000)
       .then(() => true)
       .catch(() => false)
-    if (!echoed) continue
-    await client.press('Enter')
-    const opened = await waitForFrame(
-      client,
-      frame => frame.includes('Models') && !frame.includes('Loading models'),
-      `${label} hydrated model directory`,
-      30_000,
-    ).catch(() => undefined)
-    if (opened !== undefined) return opened
+    if (echoed) break
   }
+  if (!echoed) {
+    throw new Error(`${label}: composer never echoed /model`)
+  }
+  await client.press('Enter')
   return await waitForFrame(
     client,
     frame => frame.includes('Models') && !frame.includes('Loading models'),
@@ -353,29 +360,64 @@ test('persists sessionless model defaults in Host receive order and reconciles a
     const addedSessions = (await scene.sessionIds()).filter(id => !idsBefore.has(id))
     expect(addedSessions).toEqual([sessionId])
 
-    await scene.waitForSessionEvent(
+    const userEvent = await scene.waitForSessionEvent(
       sessionId,
       0,
-      event => event.type === 'turn/end',
-      'model-defaults C first turn completed',
+      event => userMessageText(event)?.trim() === FIRST_REQUEST_MARKER,
+      'model-defaults C authored human user/message',
     )
+    const userSeq = userEvent.seq
+    expect(userSeq, 'authored user/message durable seq').toBeTypeOf('number')
+
+    const eventsAtUser = scene.sessionEvents(sessionId) ?? []
+    const turnStart = eventsAtUser
+      .filter(event => event.type === 'turn/start'
+        && typeof event.data?.turn === 'number'
+        && typeof event.seq === 'number'
+        && event.seq < userSeq!)
+      .at(-1)
+    expect(turnStart, 'enclosing open turn/start before authored user/message').toBeDefined()
+    const turnNumber = turnStart!.data!.turn as number
+    const endedBeforeUser = eventsAtUser.some(
+      event => event.type === 'turn/end'
+        && event.data?.turn === turnNumber
+        && typeof event.seq === 'number'
+        && event.seq <= userSeq!,
+    )
+    expect(endedBeforeUser, `turn ${String(turnNumber)} already ended before user/message`).toBe(false)
+
+    const assistantAnswer = await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'assistant/message'
+        && event.data?.turn === turnNumber
+        && typeof event.seq === 'number'
+        && event.seq > userSeq!,
+      `model-defaults C assistant/message in turn ${String(turnNumber)}`,
+    )
+    const assistantSeq = assistantAnswer.seq!
+
+    const turnEnd = await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'turn/end'
+        && event.data?.turn === turnNumber
+        && event.data?.reason?.kind === 'completed'
+        && typeof event.seq === 'number'
+        && event.seq > assistantSeq,
+      `model-defaults C completed turn/end for turn ${String(turnNumber)}`,
+    )
+    const turnEndSeq = turnEnd.seq!
+
     const events = scene.sessionEvents(sessionId) ?? []
-    const userIndex = events.findIndex(
-      event => event.type === 'user/message' && JSON.stringify(event.data ?? {}).includes(FIRST_REQUEST_MARKER),
+    const turnInterval = events.filter(
+      event => typeof event.seq === 'number' && event.seq > userSeq! && event.seq < turnEndSeq,
     )
-    expect(userIndex).toBeGreaterThanOrEqual(0)
-    const turnStartIndex = events.findIndex(
-      (event, idx) => idx <= userIndex && event.type === 'turn/start',
-    )
-    expect(turnStartIndex).toBeGreaterThanOrEqual(0)
-    const requestHeader = events.slice(userIndex + 1).find(event => event.type === 'request/header')
-    expect(requestHeader).toBeDefined()
+    const requestHeader = turnInterval.find(event => event.type === 'request/header')
+    expect(requestHeader, `first request/header inside turn ${String(turnNumber)}`).toBeDefined()
     expect(requestHeader?.data?.header?.config?.provider).toBe(PROVIDER)
     expect(requestHeader?.data?.header?.config?.model).toBe(TARGET_MODEL)
-    const assistantAnswer = events.slice(userIndex + 1).find(event => event.type === 'assistant/message')
-    expect(assistantAnswer).toBeDefined()
-    const turnEnd = events.slice(userIndex + 1).find(event => event.type === 'turn/end')
-    expect(turnEnd).toBeDefined()
+    expect(assistantSeq).toBeLessThan(turnEndSeq)
 
     await exitClientNormally(clientC, 'model-defaults-c')
     await scene.stopHost(host2)

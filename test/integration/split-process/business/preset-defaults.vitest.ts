@@ -322,6 +322,23 @@ test('persists the preset default, updates the current blank session, and reads 
   }
 })
 
+async function waitForFrameMatch(
+  client: SplitProcessClient,
+  predicate: (frame: string) => boolean,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<string> {
+  const started = Date.now()
+  for (;;) {
+    const frame = await frameText(client)
+    if (predicate(frame)) return frame
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: timed out waiting for matching frame; tail=${JSON.stringify(frame.slice(-2000))}`)
+    }
+    await sleep(50)
+  }
+}
+
 test('keeps a sessionless pending preset separate from the persisted default and recovers roster reads through Retry', async () => {
   const scene = await createSplitProcessScene()
   let testError: unknown
@@ -366,9 +383,11 @@ test('keeps a sessionless pending preset separate from the persisted default and
     await clientA.type('ptc')
     await waitForFrame(clientA, '(ptc)', 'sessionless Use next target filter')
     await clientA.press('Tab')
-    const useFocus = await waitForFrame(clientA, 'Use next [Enter]', 'sessionless Use next focus')
-      .catch(async () => await waitForFrame(clientA, 'Use [Enter]', 'sessionless compact Use focus'))
-    expect(useFocus.includes('Use next [Enter]') || useFocus.includes('Use [Enter]')).toBe(true)
+    await waitForFrameMatch(
+      clientA,
+      frame => frame.includes('Use next [Enter]') || frame.includes('Use [Enter]'),
+      'sessionless Use next focus',
+    )
     await clientA.press('Enter')
     await waitForFrameGone(clientA, 'Agent presets', 'sessionless Use next closed')
     const afterUseFlat = (await frameText(clientA)).replace(/\s+/gu, ' ')
@@ -391,32 +410,31 @@ test('keeps a sessionless pending preset separate from the persisted default and
     await clientA.type(TARGET_PRESET)
     await waitForFrame(clientA, TARGET_ROW, 'sessionless Set default filter')
     await clientA.press('Tab')
-    await waitForFrame(clientA, 'Use next [Enter]', 'sessionless Set default first Tab')
-      .catch(async () => await waitForFrame(clientA, 'Use [Enter]', 'sessionless Set default compact first Tab'))
+    await waitForFrameMatch(
+      clientA,
+      frame => frame.includes('Use next [Enter]') || frame.includes('Use [Enter]'),
+      'sessionless Set default first Tab',
+    )
     await clientA.press('Tab')
-    const defaultFocus = await waitForFrame(clientA, 'Set default [Enter]', 'sessionless Set default second Tab')
-      .catch(async () => await waitForFrame(clientA, 'Set [Enter]', 'sessionless Set default compact second Tab'))
-    expect(defaultFocus.includes('Set default [Enter]') || defaultFocus.includes('Set [Enter]')).toBe(true)
+    await waitForFrameMatch(
+      clientA,
+      frame => frame.includes('Set default [Enter]') || frame.includes('Set [Enter]'),
+      'sessionless Set default second Tab',
+    )
     await clientA.press('Enter')
     await waitForFrameGone(clientA, 'Agent presets', 'sessionless Set default closed')
     const afterDefaultFlat = (await frameText(clientA)).replace(/\s+/gu, ' ')
     expect(afterDefaultFlat).not.toMatch(/preset selection failed:|default preset save:|do not retry/iu)
 
     await openCatalog(clientA, 'sessionless dual-authority readback')
-    await clientA.type(TARGET_PRESET)
-    await waitForFrame(clientA, TARGET_ROW, 'dual-authority minimal filter')
-    const minimalRow = rowWith(await frameText(clientA), TARGET_ROW, 'dual-authority minimal row')
+    const dualFrame = await frameText(clientA)
+    const minimalRow = rowWith(dualFrame, TARGET_ROW, 'dual-authority minimal row')
     expect(minimalRow).toContain('[default]')
     expect(minimalRow).not.toContain('[next session]')
-    await closeCatalog(clientA, 'dual-authority minimal close')
-
-    await openCatalog(clientA, 'sessionless pending still intact')
-    await clientA.type('ptc')
-    await waitForFrame(clientA, '(ptc)', 'dual-authority ptc filter')
-    const ptcStillPending = rowWith(await frameText(clientA), '(ptc)', 'dual-authority ptc row')
+    const ptcStillPending = rowWith(dualFrame, '(ptc)', 'dual-authority ptc row')
     expect(ptcStillPending).toContain('[next session]')
     expect(ptcStillPending).not.toContain('[default]')
-    await closeCatalog(clientA, 'dual-authority ptc close')
+    await closeCatalog(clientA, 'dual-authority close')
     expect(await scene.sessionIds()).toEqual([...idsBefore])
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
 
@@ -446,8 +464,12 @@ test('keeps a sessionless pending preset separate from the persisted default and
       const errorFlat = (await frameText(clientC)).replace(/\s+/gu, ' ')
       expect(errorFlat).toMatch(/agentPresets\/list|roster read/iu)
 
-      // Normal Client A is unaffected by C's per-Client fault marker.
+      // Normal Client A is unaffected by C's per-Client fault marker and keeps
+      // both its persisted default and run-local pending chips intact.
       await openCatalog(clientA, 'normal A unaffected during C fault')
+      const aDuringFault = await frameText(clientA)
+      expect(rowWith(aDuringFault, TARGET_ROW, 'A minimal default during C fault')).toContain('[default]')
+      expect(rowWith(aDuringFault, '(ptc)', 'A ptc pending during C fault')).toContain('[next session]')
       await closeCatalog(clientA, 'normal A unaffected close')
     } finally {
       if (existsSync(failMarker)) unlinkSync(failMarker)
@@ -456,14 +478,23 @@ test('keeps a sessionless pending preset separate from the persisted default and
     // Recover through the SAME open error panel's explicit Retry action.
     await clientC.press('Tab')
     await waitForFrame(clientC, 'Retry [Enter]', 'fault C Retry focus')
-      .catch(async () => await waitForFrame(clientC, 'Retry', 'fault C Retry still visible'))
     await clientC.press('Enter')
     await waitForFrame(clientC, 'Standard mode (standard)', 'fault C Retry hydrated roster')
     await waitForFrameGone(clientC, 'Loading agent presets', 'fault C Retry finished loading')
     await waitForFrameGone(clientC, 'Preset catalog unavailable', 'fault C error cleared')
     await closeCatalog(clientC, 'fault C recovered catalog')
 
-    // C created no Session and A's pending/default stayed intact.
+    // After C's Retry recovery, A still holds both minimal [default] and ptc
+    // [next session], and no Session was created.
+    await openCatalog(clientA, 'normal A intact after C retry')
+    const aAfterRetry = await frameText(clientA)
+    const aMinimalAfter = rowWith(aAfterRetry, TARGET_ROW, 'A minimal default after C retry')
+    expect(aMinimalAfter).toContain('[default]')
+    expect(aMinimalAfter).not.toContain('[next session]')
+    const aPtcAfter = rowWith(aAfterRetry, '(ptc)', 'A ptc pending after C retry')
+    expect(aPtcAfter).toContain('[next session]')
+    expect(aPtcAfter).not.toContain('[default]')
+    await closeCatalog(clientA, 'normal A intact after C retry close')
     expect(await scene.sessionIds()).toEqual([...idsBefore])
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
 
@@ -494,11 +525,18 @@ test('keeps a sessionless pending preset separate from the persisted default and
     expect(clientB.ready.surfaceMounted).toBe(true)
     expect(clientB.ready.hostPid).toBe(host2.ready.localHost?.hostPid)
 
+    // Check the UNFILTERED hydrated catalog so both `minimal` and `ptc` rows
+    // are visibly audited together (filtering to `minimal` would hide `ptc`).
     await openCatalog(clientB, 'cold Host B readback')
-    await clientB.type(TARGET_PRESET)
-    await waitForFrame(clientB, TARGET_ROW, 'cold Host B minimal filter')
     const coldFrame = await frameText(clientB)
-    expect(rowWith(coldFrame, TARGET_ROW, 'cold Host B minimal default')).toContain('[default]')
+    const coldMinimalRow = rowWith(coldFrame, TARGET_ROW, 'cold Host B minimal row')
+    expect(coldMinimalRow).toContain('[default]')
+    expect(coldMinimalRow).not.toContain('[next session]')
+    expect(coldMinimalRow).not.toContain('[current]')
+    const coldPtcRow = rowWith(coldFrame, '(ptc)', 'cold Host B ptc row')
+    expect(coldPtcRow).not.toContain('[next session]')
+    expect(coldPtcRow).not.toContain('[default]')
+    expect(coldPtcRow).not.toContain('[current]')
     expect(coldFrame).not.toContain('[next session]')
     expect(coldFrame).not.toContain('[current]')
     await closeCatalog(clientB, 'cold Host B readback')
