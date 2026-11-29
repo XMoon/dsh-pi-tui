@@ -360,7 +360,10 @@ stdout/stderr.
   only by one SIGTERM to the verified original PID after re-authentication,
   re-checking the kernel starttime and the Host entry command shape; no current
   disk entry or installed manifest proof is required, and this routing does not
-  depend on whether the machine happens to have systemd.
+  depend on whether the machine happens to have systemd. The Linux post-signal
+  wait uses the discovery classifier for the original Host: `gone`, a different
+  birth, or a same-birth terminal `Z`/`X`/`x` state is stopped; `unknown` remains
+  uncertain. It does not wait for an external parent to reap a zombie.
   On macOS the same independent-process branch proves the schema-2 Darwin kernel
   identity instead: after the fresh authenticated handshake one
   `assertRecordedHostKernelIdentityCurrent()` read must prove the SAME kernel

@@ -908,10 +908,10 @@ function refuseHostState(status: DaemonControlStatus): DaemonControlError {
   return new DaemonControlError('TRANSITION_UNCERTAIN', `the Host is ${status.host}; refusing to change supervision`)
 }
 
-/** The bounded post-stop wait: the old process identity must actually
- *  disappear. Linux keeps its frozen `/proc` starttime proof; Darwin requires
- *  the recorded schema-2 kernel identity to become `gone`/`different`. An
- *  `unknown` kernel read is uncertainty and never proves a stop. */
+/** The bounded post-stop wait for the original Host's terminal state. Linux
+ * uses the discovery classifier's gone/different-birth/terminal-state verdict;
+ * Darwin requires the recorded schema-2 identity to become `gone`/`different`.
+ * An `unknown` kernel read is uncertainty and never proves a stop. */
 async function waitForHostStopped(
   record: LocalInstanceRecord | undefined,
   mainPid: number,
@@ -937,15 +937,14 @@ async function waitForHostStopped(
   const readStarttime = deps.readStarttime ?? ((pid: number) => {
     try { return readLinuxStarttime(pid) } catch { return undefined }
   })
+  const inspectProcess = deps.inspectProcess ?? inspectHostProcess
   for (;;) {
     // The stop request is already committed: await its real bounded settlement
     // instead of turning a shutdown signal into a premature "unknown".
-    const targetPid = record?.hostPid ?? mainPid
-    const observed = targetPid === 0 ? undefined : readStarttime(targetPid)
-    const starttimeGone = targetPid === 0 || observed === undefined
-      || (record !== undefined && (record.schema !== 1 || observed !== record.hostStarttime))
-    const recordGone = record === undefined || inspectHostProcess(record) === 'dead'
-    if (starttimeGone && recordGone) return
+    const stopped = record !== undefined
+      ? inspectProcess(record) === 'dead'
+      : mainPid === 0 || readStarttime(mainPid) === undefined
+    if (stopped) return
     if (now() >= deadline) {
       throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the old Host process did not exit within the bounded window')
     }
