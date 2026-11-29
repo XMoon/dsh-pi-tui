@@ -9,15 +9,13 @@ import type { JobListFrame } from '@deepseek-ai/dsh-api-job-controller/types'
 import type {
   ISessions,
   SessionBinding,
-  SessionEventChange,
-  SessionEventLikeEntry,
-  SessionEventWindow,
   SessionReference,
   SessionSnapshot,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
   SessionEventsPage,
   SessionEventEntry,
+  SessionSummary as SessionListRow,
   SessionPageRequest,
   SessionProjectionsValue,
   SkillEntry,
@@ -74,6 +72,12 @@ import {
 import { abortable } from './native-client-operations.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from './native-client-realm.ts'
 import { nativePromptWriteFailure, nativeWriteFailure } from './native-client-write-result.ts'
+import {
+  nativeJsonValueOf,
+  projectNativeSessionWindow,
+  sessionEventOf,
+  type NativeSessionWindowProjection,
+} from './native-client-window.ts'
 
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
@@ -82,6 +86,7 @@ export const NATIVE_CLIENT_API_VERSION = 1 as const
 
 const NATIVE_DSH_VERSION = '0.2.2-rc.5'
 const NATIVE_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
+const NATIVE_PROJECTION_KEYS = ['title', 'plan', 'tokenUsage', 'contextPressure', 'userQuestions', 'inbox'] as const
 
 export type NativeJsonValue =
   | null
@@ -696,6 +701,7 @@ interface NativeClientState {
   readonly transport: LocalClientTransport
   readonly uploader: RemoteFileReceiptUploader
   readonly generation: RemoteConnectionGenerationSource
+  initialGeneration: Generation
   carrierError?: new (message: string, options?: ErrorOptions) => Error
   readonly identity: NativeHostIdentity
   readonly diag: Diag
@@ -827,18 +833,6 @@ function recordOf(value: unknown, label: string): Record<string, unknown> {
     throw new TypeError(`${label}: expected an object`)
   }
   return value as Record<string, unknown>
-}
-
-function jsonValueOf(value: unknown, label = 'value'): NativeJsonValue {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (Array.isArray(value)) return value.map(item => jsonValueOf(item, label))
-  if (typeof value === 'object') {
-    const output: Record<string, NativeJsonValue> = {}
-    for (const [key, item] of Object.entries(value)) output[key] = jsonValueOf(item, `${label}.${key}`)
-    return output
-  }
-  throw new TypeError(`${label}: expected JSON data`)
 }
 
 function optionalString(record: Record<string, unknown>, key: string): string | undefined {
@@ -1173,75 +1167,6 @@ function questionItemsOf(value: readonly AskUserQuestionItem[]): readonly Native
   return value.map(questionItemOf)
 }
 
-function sessionEventOf(entry: SessionEventEntry | SessionEventLikeEntry): NativeSessionEventEntry {
-  if (entry.type === 'transient') {
-    return {
-      type: 'transient',
-      event: {
-        type: 'assistant/live-chunk',
-        seq: entry.event.seq,
-        time: entry.event.time,
-        data: {
-          attemptId: entry.event.data.attemptId,
-          turn: entry.event.data.turn,
-          step: entry.event.data.step,
-          chunk: jsonValueOf(entry.event.data.chunk, 'assistant chunk'),
-        },
-      },
-    }
-  }
-  const event = entry.event
-  const type = event.type
-  const seq = event.seq
-  const time = event.time
-  if (typeof type !== 'string' || typeof seq !== 'number' || typeof time !== 'number') {
-    throw new TypeError('session event: invalid envelope')
-  }
-  const rawSurfaceOp = 'surfaceOp' in event ? event.surfaceOp : undefined
-  const rawSourceEventSeqs = 'sourceEventSeqs' in event ? event.sourceEventSeqs : undefined
-  const surfaceOp: NativeSessionEvent['surfaceOp'] = rawSurfaceOp === undefined || rawSurfaceOp === 'append'
-    ? rawSurfaceOp
-    : typeof rawSurfaceOp === 'object' && rawSurfaceOp !== null && !Array.isArray(rawSurfaceOp)
-      && (rawSurfaceOp as Record<string, unknown>).op === 'replace'
-      && typeof (rawSurfaceOp as Record<string, unknown>).startSeq === 'number'
-      && typeof (rawSurfaceOp as Record<string, unknown>).endSeq === 'number'
-      ? {
-        op: 'replace',
-        startSeq: (rawSurfaceOp as Record<string, unknown>).startSeq as number,
-        endSeq: (rawSurfaceOp as Record<string, unknown>).endSeq as number,
-      }
-      : undefined
-  if (rawSurfaceOp !== undefined && surfaceOp === undefined) throw new TypeError('session event: invalid surfaceOp')
-  if (rawSourceEventSeqs !== undefined && (!Array.isArray(rawSourceEventSeqs)
-    || !rawSourceEventSeqs.every((value: unknown) => typeof value === 'number'))) {
-    throw new TypeError('session event: invalid sourceEventSeqs')
-  }
-  const sourceEventSeqs = rawSourceEventSeqs as readonly number[] | undefined
-  return {
-    type: 'event',
-    event: {
-      type,
-      seq,
-      time,
-      data: jsonValueOf(event.data, `session event ${type}`),
-      ...event.ignorable === true ? { ignorable: true as const } : {},
-      ...surfaceOp === undefined ? {} : { surfaceOp },
-      ...sourceEventSeqs === undefined ? {} : { sourceEventSeqs },
-    },
-  }
-}
-
-function sessionChangeOf(change: SessionEventChange, entries: readonly SessionEventLikeEntry[]): NativeSessionChange {
-  if (change.kind === 'settle-assistant') {
-    return {
-      kind: 'settle-assistant',
-      attemptId: change.attemptId,
-      ...change.entry === undefined ? {} : { entry: sessionEventOf(change.entry) },
-    }
-  }
-  return { kind: change.kind, entries: change.entries.map(sessionEventOf) }
-}
-
 function historyPageOf(page: SessionEventsPage): NativeHistoryPage {
   return {
     cursor: page.cursor,
@@ -1250,14 +1175,41 @@ function historyPageOf(page: SessionEventsPage): NativeHistoryPage {
   }
 }
 
-function historyWindowOf(window: SessionEventWindow): NativeSessionHistoryWindow {
-  const entries = window.entries.map(sessionEventOf)
+function sessionSummaryOf(row: SessionListRow): NativeSessionSummary {
+  const title = row.projections?.values.title
   return {
-    entries,
-    hasMore: window.hasMore,
-    revision: window.revision,
-    change: sessionChangeOf(window.change, window.entries),
+    sessionId: row.sessionId,
+    ...typeof title === 'string' && title !== '' ? { title } : {},
+    ...row.cwd === undefined ? {} : { cwd: row.cwd },
+    running: row.running,
+    blank: row.blank,
+    updatedAt: row.updatedAt,
+    ...row.parentSessionId === undefined ? {} : { parentSessionId: row.parentSessionId },
+    ...row.origin === undefined ? {} : { origin: row.origin },
+    ...row.formatStatus === undefined ? {} : { formatStatus: row.formatStatus },
   }
+}
+
+function sessionSnapshotFacts(snapshot: SessionSnapshot): readonly unknown[] {
+  return [
+    snapshot.pendingSubmissions,
+    snapshot.running,
+    snapshot.subagent?.address.parentSessionId,
+    snapshot.subagent?.address.childSessionId,
+    snapshot.subagent?.address.mode,
+    snapshot.removed,
+    snapshot.openState,
+    snapshot.openError,
+    snapshot.hasMore,
+    snapshot.historyWasPartial,
+    snapshot.loadingOlder,
+    snapshot.historyLoadStatus,
+    snapshot.promptError,
+    snapshot.blank,
+    snapshot.lastAgentError,
+    snapshot.promptAttempted,
+    snapshot.awaitingFirstTurn,
+  ]
 }
 
 function failureDtoOf(value: unknown): NativeFailure {
@@ -1354,8 +1306,8 @@ function inboxOf(value: unknown): NativeSessionSnapshot['projections']['inbox'] 
   const inbox = recordOf(value, 'inbox projection')
   if (!Array.isArray(inbox['next-turn']) || !Array.isArray(inbox['next-step'])) throw new TypeError('inbox projection: invalid arrays')
   return {
-    'next-turn': inbox['next-turn'].map(value => jsonValueOf(value, 'inbox message')),
-    'next-step': inbox['next-step'].map(value => jsonValueOf(value, 'inbox message')),
+    'next-turn': inbox['next-turn'].map(value => nativeJsonValueOf(value, 'inbox message')),
+    'next-step': inbox['next-step'].map(value => nativeJsonValueOf(value, 'inbox message')),
   }
 }
 
@@ -1710,19 +1662,37 @@ class OwnedNativeSession implements NativeSession {
     return this.binding.session.projections.faceOf(key).getSnapshot()
   }
 
+  private projectionFacts(): {
+    readonly state: NativeSessionSnapshot['projections']['state']
+    readonly error: unknown
+    readonly values: readonly unknown[]
+  } {
+    const projection = this.state.sessions.list.getSnapshot().projectionsBySession[this.sessionId as SessionId]
+    return {
+      state: projection?.state ?? 'idle',
+      error: projection?.error ?? null,
+      values: NATIVE_PROJECTION_KEYS.map(key => this.projection(key)),
+    }
+  }
+
   snapshot(): NativeReadResult<NativeSessionSnapshot> {
     const admission = this.admission()
     if ('kind' in admission) return admission
     try {
       const snapshot: SessionSnapshot = this.binding.session.getSnapshot()
-      const projectionState = this.state.sessions.list.getSnapshot().projectionsBySession[this.sessionId as SessionId]?.state ?? 'idle'
-      const values = projectionState === 'ready' ? {
-        ...this.projection('title') === undefined ? {} : { title: nullableStringOf(this.projection('title'), 'title projection') },
-        ...this.projection('plan') === undefined ? {} : { plan: planOf(this.projection('plan')) },
-        ...this.projection('tokenUsage') === undefined ? {} : { tokenUsage: tokenUsageOf(this.projection('tokenUsage')) },
-        ...this.projection('contextPressure') === undefined ? {} : { contextPressure: contextPressureOf(this.projection('contextPressure')) },
-        ...this.projection('userQuestions') === undefined ? {} : { userQuestions: userQuestionsOf(this.projection('userQuestions')) },
-        ...this.projection('inbox') === undefined ? {} : { inbox: inboxOf(this.projection('inbox')) },
+      const projection = this.projectionFacts()
+      const normalGeneration = this.state.initialGeneration !== undefined
+        && Object.is(currentGeneration(this.state), this.state.initialGeneration)
+      const includeValues = projection.state === 'ready'
+        || (normalGeneration && snapshot.openState === 'open' && projection.state === 'idle')
+      const [title, plan, tokenUsage, contextPressure, userQuestions, inbox] = projection.values
+      const values = includeValues ? {
+        ...title === undefined ? {} : { title: nullableStringOf(title, 'title projection') },
+        ...plan === undefined ? {} : { plan: planOf(plan) },
+        ...tokenUsage === undefined ? {} : { tokenUsage: tokenUsageOf(tokenUsage) },
+        ...contextPressure === undefined ? {} : { contextPressure: contextPressureOf(contextPressure) },
+        ...userQuestions === undefined ? {} : { userQuestions: userQuestionsOf(userQuestions) },
+        ...inbox === undefined ? {} : { inbox: inboxOf(inbox) },
       } : {}
       return {
         kind: 'ok',
@@ -1769,7 +1739,7 @@ class OwnedNativeSession implements NativeSession {
           lastAgentError: snapshot.lastAgentError,
           promptAttempted: snapshot.promptAttempted,
           awaitingFirstTurn: snapshot.awaitingFirstTurn,
-          projections: { state: projectionState, ...values },
+          projections: { state: projection.state, ...values },
         },
       }
     } catch {
@@ -1789,9 +1759,24 @@ class OwnedNativeSession implements NativeSession {
       return () => {}
     }
     let released = false
+    let initialized = false
+    let stalePublished = false
     let lastGeneration: Generation = currentGeneration(this.state)
-    let lastRevision = -1
-    const notify = (): void => {
+    let projection: NativeSessionWindowProjection | undefined
+    let deliveredSessionFacts: readonly unknown[] | undefined
+    let deliveredProjectionValues: readonly unknown[] | undefined
+    let deliveredProjectionState: string | undefined
+    let deliveredProjectionError: unknown
+    const release = (): void => {
+      if (released) return
+      released = true
+      for (const off of offs) {
+        this.subscriptions.delete(off)
+        off()
+      }
+      offs.length = 0
+    }
+    const notify = (stateSource: boolean): void => {
       if (released || this.closed || this.state.closed) return
       if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
         try { listener({ kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }) }
@@ -1801,15 +1786,37 @@ class OwnedNativeSession implements NativeSession {
       }
       const generation = currentGeneration(this.state)
       if (generation === undefined) {
-        try { listener(staleResult()) } catch (error) { this.state.diag.error('native-client: Session listener failed', { error: safeErrorMessage(error) }) }
+        projection = undefined
+        lastGeneration = undefined
+        deliveredSessionFacts = undefined
+        deliveredProjectionValues = undefined
+        deliveredProjectionState = undefined
+        deliveredProjectionError = undefined
+        if (stalePublished) return
+        stalePublished = true
+        try { listener(staleResult()) } catch (error) {
+          this.state.diag.error('native-client: Session listener failed', { error: safeErrorMessage(error) })
+          release()
+        }
         return
       }
+      const normalGeneration = this.state.initialGeneration !== undefined
+        && Object.is(generation, this.state.initialGeneration)
       let result: NativeResult<NativeSessionView>
       try {
-        const window = this.binding.eventSource.getSnapshot()
-        const entries = window.entries.map(sessionEventOf)
-        const continuous = Object.is(generation, lastGeneration) && window.revision === lastRevision + 1
-          && (window.change.kind === 'append' || window.change.kind === 'settle-assistant')
+        const source = this.binding.eventSource.getSnapshot()
+        const sessionFacts = sessionSnapshotFacts(this.binding.session.getSnapshot())
+        const facts = this.projectionFacts()
+        const sourceChanged = projection === undefined || !Object.is(source, projection.source)
+          || !Object.is(generation, lastGeneration)
+        const stateChanged = !initialized || sessionFacts.length !== deliveredSessionFacts?.length
+          || sessionFacts.some((value, index) => !Object.is(value, deliveredSessionFacts?.[index]))
+          || facts.state !== deliveredProjectionState
+          || !Object.is(facts.error, deliveredProjectionError)
+          || facts.values.length !== deliveredProjectionValues?.length
+          || facts.values.some((value, index) => !Object.is(value, deliveredProjectionValues?.[index]))
+        if (!sourceChanged && (!stateChanged || (stateSource && !normalGeneration))) return
+        const nextProjection = projectNativeSessionWindow(source, projection, Object.is(generation, lastGeneration))
         const snapshot = this.snapshot()
         if (snapshot.kind !== 'ok') throw nativeError(snapshot.code, snapshot.message)
         result = {
@@ -1817,17 +1824,18 @@ class OwnedNativeSession implements NativeSession {
           value: {
             sessionId: this.sessionId,
             snapshot: snapshot.value,
-            window: {
-              entries,
-              hasMore: window.hasMore,
-              revision: window.revision,
-              change: continuous ? sessionChangeOf(window.change, window.entries) : { kind: 'replace', entries },
-            },
-            reconcileRequired: !continuous,
+            window: nextProjection.window,
+            reconcileRequired: nextProjection.reconcileRequired,
           },
         }
+        projection = nextProjection
         lastGeneration = generation
-        lastRevision = window.revision
+        deliveredSessionFacts = sessionFacts
+        deliveredProjectionValues = facts.values
+        deliveredProjectionState = facts.state
+        deliveredProjectionError = facts.error
+        initialized = true
+        stalePublished = false
       } catch {
         result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session window is unusable.')
       }
@@ -1838,20 +1846,21 @@ class OwnedNativeSession implements NativeSession {
       }
       if (result.kind !== 'ok') release()
     }
-    const release = (): void => {
-      if (released) return
-      released = true
-      for (const off of this.subscriptions) {
-        if (off === eventOff || off === generationOff) off()
+    const offs: Array<() => void> = []
+    try {
+      offs.push(this.binding.session.subscribe(() => { notify(true) }))
+      for (const key of NATIVE_PROJECTION_KEYS) {
+        offs.push(this.binding.session.projections.faceOf(key).subscribe(() => { notify(true) }))
       }
-      this.subscriptions.delete(eventOff)
-      this.subscriptions.delete(generationOff)
+      offs.push(this.state.sessions.list.subscribe(() => { notify(true) }))
+      offs.push(this.binding.eventSource.subscribe(() => { notify(false) }))
+      offs.push(this.state.generation.subscribe(() => { notify(false) }))
+      for (const off of offs) this.subscriptions.add(off)
+    } catch (error) {
+      for (const off of offs.reverse()) off()
+      throw error
     }
-    const eventOff = this.binding.eventSource.subscribe(notify)
-    const generationOff = this.state.generation.subscribe(notify)
-    this.subscriptions.add(eventOff)
-    this.subscriptions.add(generationOff)
-    notify()
+    notify(false)
     return release
   }
 
@@ -2321,12 +2330,20 @@ class OwnedNativeSession implements NativeSession {
       listener(this.closed ? closedSessionResult() : closedResult())
       return () => {}
     }
+    if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
+      try { listener(staleResult()) } catch (error) {
+        this.state.diag.error('native-client: Job listener failed', { error: safeErrorMessage(error) })
+      }
+      return () => {}
+    }
     const carrierError = this.state.carrierError
     if (carrierError === undefined) {
       listener(unavailableResult('NATIVE_JOBS_UNAVAILABLE', 'The official Job stream authority is unavailable.'))
       return () => {}
     }
     let released = false
+    let bindingInvalidated = false
+    let observedGeneration: Generation = currentGeneration(this.state)
     let openedGeneration: Generation
     let release: () => void
     const publish = (result: NativeResult<readonly NativeJob[]>): void => {
@@ -2338,9 +2355,16 @@ class OwnedNativeSession implements NativeSession {
         release()
       }
     }
+    const invalidateBinding = (): void => {
+      if (bindingInvalidated) return
+      bindingInvalidated = true
+      publish(staleResult())
+      release()
+    }
     const stream = this.state.remote.$stream<JobListFrame>({
       name: 'native-client: Job roster observation',
       open: signal => {
+        if (released || this.closed || this.state.closed) throw new Error('native-client: the Job roster observer is closed')
         openedGeneration = currentGeneration(this.state)
         if (openedGeneration === undefined) {
           throw new carrierError('native-client: the Job roster open is waiting for an authenticated generation')
@@ -2356,6 +2380,14 @@ class OwnedNativeSession implements NativeSession {
       carrierFailed: () => { publish(staleResult()) },
     })
     const offGeneration = this.state.generation.subscribe(() => {
+      const generation = currentGeneration(this.state)
+      if (Object.is(generation, observedGeneration)) return
+      observedGeneration = generation
+      if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
+        invalidateBinding()
+        return
+      }
+      if (generation !== undefined) stream.restart()
       publish(staleResult())
     })
     release = (): void => {
@@ -2378,8 +2410,7 @@ class OwnedNativeSession implements NativeSession {
           if (released || this.closed || this.state.closed) return
           const current = currentGeneration(this.state)
           if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
-            publish(staleResult())
-            release()
+            invalidateBinding()
             return
           }
           if (current === undefined || item.signal.aborted) {
@@ -2388,7 +2419,6 @@ class OwnedNativeSession implements NativeSession {
           }
           if (!Object.is(openedGeneration, current)) {
             publish(staleResult())
-            stream.restart()
             continue
           }
           if (item.value.type !== 'rows') continue
@@ -2404,7 +2434,13 @@ class OwnedNativeSession implements NativeSession {
           publish({ kind: 'ok', value })
         }
       } catch (error) {
-        publish(unavailableResult(remoteFailureCode(error) ?? 'NATIVE_JOBS_UNAVAILABLE', 'The official Job roster stream is unavailable.'))
+        const cause = error instanceof Error ? error.cause : undefined
+        if (remoteFailureCode(error) === 'NATIVE_BINDING_STALE'
+          || remoteFailureCode(cause) === 'NATIVE_BINDING_STALE') {
+          invalidateBinding()
+        } else {
+          publish(unavailableResult(remoteFailureCode(error) ?? 'NATIVE_JOBS_UNAVAILABLE', 'The official Job roster stream is unavailable.'))
+        }
       } finally {
         release()
       }
@@ -2978,6 +3014,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       transport: nativeTransport,
       uploader: createRemoteFileReceiptUploader(nativeTransport.authenticatedFetch),
       generation: generationSource,
+      initialGeneration: undefined,
       identity,
       diag: nativeDiag,
       handles,
@@ -3008,6 +3045,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     prerequisites = undefined
     activeState.jobs = mountedDomains.jobs
     activeState.carrierError = mountedDomains.workspaceStream.carrierError
+    activeState.initialGeneration = mountedDomains.initialGeneration
     options.signal?.throwIfAborted()
     const client: NativeClient = {
       status,
@@ -3029,33 +3067,15 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         if (activeState.closed) return closedResult()
         const captured = currentGeneration(activeState)
         if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
-        try {
-          await abortable(activeState.sessions.refresh(), activeState.lifetime.signal)
-          if (!Object.is(captured, currentGeneration(activeState))) return staleResult()
-          const list = activeState.sessions.list.getSnapshot()
-          if (list.phase !== 'ready') return unavailableResult('NATIVE_SESSION_LIST_UNAVAILABLE', 'The official Session list is not ready.')
-          return {
-            kind: 'ok',
-            value: list.ids.map(id => {
-              const row = list.byId[id]
-              if (row === undefined) throw new TypeError('Session list row is missing')
-              return {
-                sessionId: row.id,
-                ...row.title === undefined ? {} : { title: row.title },
-                ...row.cwd === undefined ? {} : { cwd: row.cwd },
-                running: row.running,
-                blank: row.blank,
-                updatedAt: row.updatedAt,
-                ...row.parentId === undefined ? {} : { parentSessionId: row.parentId },
-                ...row.origin === undefined ? {} : { origin: row.origin },
-                ...row.formatStatus === undefined ? {} : { formatStatus: row.formatStatus },
-              }
-            }),
-          }
-        } catch (error) {
-          if (!Object.is(captured, currentGeneration(activeState))) return staleResult()
-          return readFailure(error, false)
-        }
+        const result = await settleRead(
+          () => abortable(activeState.remote.session.list({}, activeState.lifetime.signal), activeState.lifetime.signal),
+          captured,
+          activeState.generation,
+          value => value.items.map(sessionSummaryOf),
+        )
+        if (activeState.closed) return closedResult()
+        if (!Object.is(captured, currentGeneration(activeState))) return staleResult()
+        return result
       })()),
       readSession: (sessionId, options) => trackClientOperation(activeState, activeState.closed
         ? Promise.resolve(closedResult())
