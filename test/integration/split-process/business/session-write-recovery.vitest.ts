@@ -786,50 +786,6 @@ test('the mounted private Namespaces read the Session Workspace and official fil
   }
 })
 
-test('an invalid Host workspace proposal creates no Session and leaves the draft editable', async () => {
-  const scene = await createSplitProcessScene()
-  let host: SplitProcessHostHandle | undefined
-  let client: SplitProcessClient | undefined
-  let primary: unknown
-  try {
-    host = await scene.startHost()
-    const before = new Set(await scene.sessionIds())
-    const logsBefore = scene.hostSessionLogCount()
-    client = await scene.startClient({
-      label: 'invalid-workspace', ...clientDirectories(scene, 'invalid-workspace'), invalidWorkspacePath: true,
-    })
-    expect(client.ready.sessionOpen).toBe(false)
-    const token = 'invalid workspace draft'
-    await client.type(token)
-    await waitFrame(client, token, 'invalid Workspace: typed draft')
-    await client.submit()
-    const refusal = await waitFrame(client, 'could not start a session', 'invalid Workspace: real refusal')
-    expect(refusal).toContain('Host directory:')
-    expect(refusal).toContain('Cancel [Esc]')
-    await client.press('Escape')
-    const chooser = await waitFrame(client, 'Enter Add directory', 'invalid Workspace: returned to workspace chooser')
-    expect(chooser).toContain('Close [Esc]')
-    await client.press('Escape')
-    const returned = await waitFrame(client, 'type a message to start a session', 'invalid Workspace: cancelled picker')
-    expect(returned).toContain('❯')
-    await waitForComposerDraft(client, token, 'invalid Workspace: restored draft')
-    await waitForComposerSettled(client, 'invalid Workspace: settled refusal')
-    await proveDraftEditableAndClear(client, token, 'invalid Workspace')
-    expect((await scene.sessionIds()).sort()).toEqual([...before].sort())
-    expect(scene.hostSessionLogCount()).toBe(logsBefore)
-    expect((await scene.hostStatus(host)).localHost.instanceId).toBe(host.ready.localHost.instanceId)
-    await exitChat(client, 'invalid Workspace')
-    client = undefined
-    await scene.stopHost(host)
-    host = undefined
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    await disposeScene(scene, primary, 'invalid Host Workspace')
-  }
-})
-
 test('stops a surface in each declared pre-ready window', async () => {
   const scene = await createSplitProcessScene()
   let host: SplitProcessHostHandle | undefined

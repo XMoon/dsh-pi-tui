@@ -8,12 +8,6 @@
  * a guessed PID; the Supervisor receipt names the exact Worker/Host/Client
  * identities it owns.
  *
- * Modes (Pilot, unchanged):
- *   --mode main-signal --signal SIGINT|SIGTERM
- *   --mode foreground-group-sigint
- *   --mode worker-kill --at two-clients-ready|host-spawned-before-ack
- *   --mode bootstrap-main-sigterm
- *
  * Upgrade lifecycle probe modes:
  *   --mode upgrade-sequential-hosts
  *   --mode upgrade-live-profile-refusal
@@ -26,7 +20,7 @@
  *   --mode process-main-signal --signal SIGINT|SIGTERM
  *
  * Required env:
- *   Pilot: SPLIT_VITEST_TMP_BASE + SPLIT_VITEST_CANDIDATE_TGZ
+ *   Process: SPLIT_VITEST_TMP_BASE + SPLIT_VITEST_CANDIDATE_TGZ
  *   Upgrade: SPLIT_VITEST_TMP_BASE + SPLIT_VITEST_UPGRADE_OLD_TGZ + SPLIT_VITEST_UPGRADE_NEW_TGZ
  */
 
@@ -40,7 +34,6 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import { isBootstrapInstallInProgress, isSideNewInstallInProgress } from './split-upgrade-install-state.mjs'
 
-const PILOT_MODES = ['main-signal', 'foreground-group-sigint', 'worker-kill', 'bootstrap-main-sigterm']
 const UPGRADE_ATS = ['old-host-ready', 'between-host-generations', 'new-host-spawned-before-ack', 'side-build-install', 'bootstrap-install', 'reload-child-active', 'reload-child-started-before-report', 'qualification-client-active', 'qualification-pre-spawn']
 const UPGRADE_MODES = ['upgrade-sequential-hosts', 'upgrade-live-profile-refusal', 'upgrade-live-host-exit', 'upgrade-qualification-host-death', 'upgrade-worker-kill']
 const PROCESS_ATS = [
@@ -188,16 +181,6 @@ async function waitUntil(predicate, label, timeoutMs) {
   fail(`${label}: timed out after ${String(timeoutMs)}ms`)
 }
 
-function assertLiveReceipt(receipt) {
-  const problems = []
-  if (receipt.host === undefined || !pidAlive(receipt.host.pid)) problems.push('Host PID is not live before the probe trigger')
-  if ((receipt.clients ?? []).length < 2) problems.push('two Client receipts are missing before the probe trigger')
-  for (const client of receipt.clients ?? []) {
-    if (!pidAlive(client.shellPid)) problems.push(`Client shell PID is not live before the probe trigger: ${String(client.shellPid)}`)
-  }
-  if (problems.length > 0) fail(problems.join('; '))
-}
-
 function workerKillTarget(receipt, at, vitestPid) {
   const worker = receipt?.worker
   const workerPid = Number(worker?.pid)
@@ -265,10 +248,6 @@ function readReceipts(tmpBase) {
         return []
       }
     })
-}
-
-function receipts(tmpBase, runId) {
-  return readReceipts(tmpBase).filter(value => value.runId === runId)
 }
 
 function upgradeReceipts(tmpBase, parentRunId) {
@@ -352,40 +331,9 @@ function checkNoLingeringPaths(receipt) {
   }
 }
 
-function latestReceipt(tmpBase, runId) {
-  const all = receipts(tmpBase, runId)
-  return all.length === 0 ? undefined : all.sort((left, right) => String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? '')))[0]
-}
-
 function latestUpgradeReceipt(tmpBase, parentRunId) {
   const all = upgradeReceipts(tmpBase, parentRunId)
   return all.length === 0 ? undefined : all.sort((left, right) => String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? '')))[0]
-}
-
-function checkReceiptResources(receipt) {
-  const problems = []
-  if (receipt.sceneRoot !== undefined && existsSync(receipt.sceneRoot)) {
-    problems.push(`scene root still exists: ${receipt.sceneRoot}`)
-  }
-  if (receipt.install?.inProgress === true) {
-    problems.push('install is still marked in progress')
-  }
-  if (receipt.host !== undefined) {
-    for (const pid of [receipt.host.pid, receipt.host.businessPid]) {
-      if (pidAlive(pid)) problems.push(`Host PID still alive: ${String(pid)}`)
-    }
-  }
-  if (receipt.host?.pgid !== undefined && groupAlive(receipt.host.pgid)) {
-    problems.push(`Host process group still alive: ${String(receipt.host.pgid)}`)
-  }
-  for (const client of receipt.clients ?? []) {
-    if (pidAlive(client.shellPid)) problems.push(`Client shell PID still alive: ${String(client.shellPid)} (${String(client.label)})`)
-    for (const pid of client.businessPids ?? []) {
-      if (pidAlive(pid)) problems.push(`Client business PID still alive: ${String(pid)} (${String(client.label)})`)
-    }
-  }
-  if (pidAlive(receipt.supervisor?.pid)) problems.push(`Supervisor PID still alive: ${String(receipt.supervisor.pid)}`)
-  return problems
 }
 
 function checkUpgradeReceiptResources(receipt, options = {}) {
@@ -1257,7 +1205,7 @@ const mode = arg('--mode')
 const signal = arg('--signal') ?? 'SIGTERM'
 const at = arg('--at')
 const probeCase = arg('--case')
-if (!PILOT_MODES.includes(mode) && !UPGRADE_MODES.includes(mode) && !PROCESS_MODES.includes(mode)) {
+if (!UPGRADE_MODES.includes(mode) && !PROCESS_MODES.includes(mode)) {
   fail(`unknown --mode ${JSON.stringify(mode)}`)
 }
 if (probeCase !== undefined) {
@@ -1266,12 +1214,6 @@ if (probeCase !== undefined) {
   if (mode !== 'process-worker-kill' || at !== selected.at) {
     fail(`--case ${probeCase} requires --mode process-worker-kill --at ${selected.at}`)
   }
-}
-if (mode === 'main-signal' && signal !== 'SIGINT' && signal !== 'SIGTERM') {
-  fail('--mode main-signal requires --signal SIGINT or SIGTERM')
-}
-if (mode === 'worker-kill' && at !== 'two-clients-ready' && at !== 'host-spawned-before-ack') {
-  fail('--mode worker-kill requires --at two-clients-ready or host-spawned-before-ack')
 }
 if (mode === 'upgrade-worker-kill' && !UPGRADE_ATS.includes(at)) {
   fail(`--mode upgrade-worker-kill requires --at ${UPGRADE_ATS.join('|')}`)
@@ -1316,7 +1258,6 @@ if (processMode && at === 'public-daemon-ownership-refused') {
   if (existsSync(publicRefusalReleaseFile)) unlinkSync(publicRefusalReleaseFile)
   env.SPLIT_VITEST_PUBLIC_REFUSAL_RELEASE = publicRefusalReleaseFile
 }
-if (mode === 'worker-kill') env.SPLIT_VITEST_WORKER_KILL_POINT = at
 if (mode === 'upgrade-worker-kill' && (at === 'new-host-spawned-before-ack' || at === 'qualification-client-active'
   || at === 'qualification-pre-spawn')) {
   env.SPLIT_VITEST_UPGRADE_KILL_POINT = at
@@ -1384,7 +1325,7 @@ if (upgradeMode) {
     stdio: 'inherit',
   })
   vitestPid = process.pid
-} else if (processMode) {
+} else {
   if (mode === 'process-worker-kill' && at === 'clients-ready') {
     // The sibling is a SEPARATE real Vitest invocation, never a second worker of
     // the target invocation: it waits at its authenticated checkpoint until this
@@ -1426,24 +1367,6 @@ if (upgradeMode) {
     cwd: process.cwd(),
     env,
     stdio: 'inherit',
-  })
-  vitestPid = child.pid
-} else {
-  child = spawn(process.execPath, [
-    'node_modules/vitest/vitest.mjs',
-    'run',
-    '--config',
-    'vitest.split.config.ts',
-    '--project',
-    'split-process',
-    'test/integration/split-multi-client.vitest.ts',
-    '-t',
-    'first real Question',
-  ], {
-    cwd: process.cwd(),
-    env,
-    stdio: 'inherit',
-    detached: mode === 'foreground-group-sigint',
   })
   vitestPid = child.pid
 }
@@ -2341,134 +2264,84 @@ try {
     return
   }
 
-  if (processMode) {
-    // The process branch above already owns the trigger; never fall through to
-    // the Pilot/Upgrade waiters.
-  } else if (mode === 'bootstrap-main-sigterm') {
-    await waitUntil(() => {
-      const receipt = latestReceipt(tmpBase, runId)
-      return (receipt?.notes ?? []).some(note => note.event === 'bootstrap-root-created')
-        && receipt?.install?.inProgress === true ? receipt : undefined
-    }, 'BOOTSTRAP_ROOT_CREATED receipt', 60_000)
-    if (child.kill('SIGTERM') === false) fail('could not signal the Vitest main process')
-    deadline = Date.now() + 240_000
-  } else if (mode === 'worker-kill') {
-    const receipt = await waitUntil(() => {
-      const current = latestReceipt(tmpBase, runId)
-      if (at === 'host-spawned-before-ack') {
-        const barrierHit = (current?.notes ?? []).some(note => note.event === 'host-spawned-before-ack-barrier')
-        return barrierHit && pidAlive(current?.host?.pid) && groupAlive(current?.host?.pgid)
-          ? current : undefined
-      }
-      return (current?.notes ?? []).some(note => note.event === 'worker-kill-point'
-        && note.detail?.point === 'two-clients-ready') ? current : undefined
-    }, `${mode}/${at} receipt`, 180_000)
-    killedWorkerPid = workerKillTarget(receipt, at, vitestPid)
-    if (process.kill(killedWorkerPid, 'SIGKILL') === false) {
-      fail(`could not SIGKILL verified worker PID ${String(killedWorkerPid)}`)
-    }
-    deadline = Date.now() + 30_000
-  } else {
-    const readyReceipt = await waitUntil(() => {
-      const receipt = latestReceipt(tmpBase, runId)
-      return receipt?.phase === 'HOST_READY' && (receipt.clients?.length ?? 0) >= 2 ? receipt : undefined
-    }, 'HOST_READY with two Clients', 180_000)
-    assertLiveReceipt(readyReceipt)
-    if (mode === 'foreground-group-sigint') {
-      process.kill(-child.pid, 'SIGINT')
-    } else if (child.kill(signal) === false) {
-      fail('could not signal the Vitest main process')
-    }
-    deadline = Date.now() + 30_000
-  }
-
   const exit = await waitChildExit(child, Math.max(1, deadline - Date.now()))
   childExited = true
   if (exit.code === 0) fail(`Vitest unexpectedly exited 0 under ${mode}`)
   if (killedWorkerPid !== undefined) {
     await waitForPidGone(killedWorkerPid, Math.max(1, deadline - Date.now()))
   }
-  const receipt = processMode
-    ? await (at === 'finalize-compensation-started'
+  const receipt = await (at === 'finalize-compensation-started'
+    ? waitUntil(() => {
+      const current = latestProcessReceipt(tmpBase, runId)
+      return current?.phase === 'NOT_QUIESCED' && current?.compensation?.completed === true
+        ? current
+        : undefined
+    }, 'failed FINALIZE compensation terminal', Math.max(1, deadline - Date.now()))
+    : at === 'public-daemon-ownership-refused'
       ? waitUntil(() => {
         const current = latestProcessReceipt(tmpBase, runId)
-        return current?.phase === 'NOT_QUIESCED' && current?.compensation?.completed === true
+        return current?.phase === 'NOT_QUIESCED'
+          && current?.publicOwnershipRefused?.compensationCompleted === true
+          && current?.cleanup?.completedAt !== undefined
+          && current?.cleanup?.hostSeatFree === true
+          && current?.cleanup?.qualificationSeatFree === true
           ? current
           : undefined
-      }, 'failed FINALIZE compensation terminal', Math.max(1, deadline - Date.now()))
-      : at === 'public-daemon-ownership-refused'
-        ? waitUntil(() => {
-          const current = latestProcessReceipt(tmpBase, runId)
-          return current?.phase === 'NOT_QUIESCED'
-            && current?.publicOwnershipRefused?.compensationCompleted === true
-            && current?.cleanup?.completedAt !== undefined
-            && current?.cleanup?.hostSeatFree === true
-            && current?.cleanup?.qualificationSeatFree === true
-            ? current
-            : undefined
-        }, 'public ownership refusal compensation terminal', Math.max(1, deadline - Date.now()))
-        : waitProcessTerminal(tmpBase, runId, Math.max(1, deadline - Date.now())))
-    : await waitUntil(() => {
-      const current = latestReceipt(tmpBase, runId)
-      return current?.phase === 'ABORTED_CLEAN' ? current : undefined
-    }, 'Supervisor ABORTED_CLEAN', Math.max(1, deadline - Date.now()))
-  if (processMode) {
-    // The exact kernel Host seat this Scene published must be free again.
-    if (!(await hostSeatFree(receipt.scope?.hostSeat))) {
-      fail('the process Scene Host seat is still held after the terminal receipt')
+      }, 'public ownership refusal compensation terminal', Math.max(1, deadline - Date.now()))
+      : waitProcessTerminal(tmpBase, runId, Math.max(1, deadline - Date.now())))
+  // The exact kernel Host seat this Scene published must be free again.
+  if (!(await hostSeatFree(receipt.scope?.hostSeat))) {
+    fail('the process Scene Host seat is still held after the terminal receipt')
+  }
+  if (!(await hostSeatFree(receipt.scope?.qualificationSeat))) {
+    fail('the process Scene qualification Client seat is still held after the terminal receipt')
+  }
+  if (probeCase === CROSS_HOME_CASE) {
+    await assertCrossHomeProbeTerminal(receipt, kernel, crossHomeObservation)
+  }
+  if (probeCase === 'client-domain-absent') {
+    if (clientDomainMutation === undefined) fail('client-domain-absent: no pre-kill mutation reservation was captured')
+    const restored = (receipt.notes ?? []).find(note => note?.event === 'installation-mutation-restored'
+      && note.detail?.fault === 'client-domain-module-absent')
+    if (restored === undefined || restored.detail?.target !== clientDomainMutation.target
+      || restored.detail?.absentPath !== clientDomainMutation.absentPath
+      || restored.detail?.sha256 !== clientDomainMutation.sha256
+      || restored.detail?.mode !== clientDomainMutation.mode
+      || restored.detail?.payloadHash !== clientDomainMutation.payloadHash
+      || restored.detail?.buildId !== clientDomainMutation.buildId
+      || receipt.candidate?.sha256 !== clientDomainMutation.candidateSha256) {
+      fail('client-domain-absent: compensation did not prove exact module bytes/mode and pristine build restoration')
     }
-    if (!(await hostSeatFree(receipt.scope?.qualificationSeat))) {
-      fail('the process Scene qualification Client seat is still held after the terminal receipt')
+    if (receipt.installationMutation !== undefined) fail('client-domain-absent: the mutation ledger is still active')
+  }
+  if (mode === 'process-worker-kill' && at === 'clients-ready') {
+    if (siblingSnapshot === undefined) fail('the clients-ready sibling snapshot is missing')
+    assertProcessSiblingStillLive(kernel, siblingSnapshot, 'clients-ready sibling after target reclaim')
+    if (siblingChild === undefined) fail('the clients-ready sibling invocation is missing')
+    writeFileSync(processSiblingReleaseFile, 'release\n', { mode: 0o600 })
+    const siblingExit = await waitChildExit(siblingChild, 900_000)
+    if (siblingExit.code !== 0 || siblingExit.signal !== null) {
+      fail(`the sibling process Scene exit was not a normal completion: ${JSON.stringify(siblingExit)}`)
     }
-    if (probeCase === CROSS_HOME_CASE) {
-      await assertCrossHomeProbeTerminal(receipt, kernel, crossHomeObservation)
+    const siblingTerminal = await waitUntil(() => {
+      const current = latestProcessReceipt(tmpBase, siblingRunId)
+      return current?.phase === 'FINALIZED' ? current : undefined
+    }, 'sibling process Scene FINALIZED', 120_000)
+    const siblingProblems = checkProcessReceiptResources(siblingTerminal, kernel)
+    if (siblingProblems.length > 0) fail(`sibling Scene: ${siblingProblems.join('; ')}`)
+    const siblingNotes = (siblingTerminal.notes ?? []).map(note => note?.event)
+    if (!siblingNotes.includes('process-probe-sibling-ready')
+      || !siblingNotes.includes('process-probe-sibling-released')) {
+      fail('the sibling Scene did not complete its real business path after the release')
     }
-    if (probeCase === 'client-domain-absent') {
-      if (clientDomainMutation === undefined) fail('client-domain-absent: no pre-kill mutation reservation was captured')
-      const restored = (receipt.notes ?? []).find(note => note?.event === 'installation-mutation-restored'
-        && note.detail?.fault === 'client-domain-module-absent')
-      if (restored === undefined || restored.detail?.target !== clientDomainMutation.target
-        || restored.detail?.absentPath !== clientDomainMutation.absentPath
-        || restored.detail?.sha256 !== clientDomainMutation.sha256
-        || restored.detail?.mode !== clientDomainMutation.mode
-        || restored.detail?.payloadHash !== clientDomainMutation.payloadHash
-        || restored.detail?.buildId !== clientDomainMutation.buildId
-        || receipt.candidate?.sha256 !== clientDomainMutation.candidateSha256) {
-        fail('client-domain-absent: compensation did not prove exact module bytes/mode and pristine build restoration')
-      }
-      if (receipt.installationMutation !== undefined) fail('client-domain-absent: the mutation ledger is still active')
-    }
-    if (mode === 'process-worker-kill' && at === 'clients-ready') {
-      if (siblingSnapshot === undefined) fail('the clients-ready sibling snapshot is missing')
-      assertProcessSiblingStillLive(kernel, siblingSnapshot, 'clients-ready sibling after target reclaim')
-      if (siblingChild === undefined) fail('the clients-ready sibling invocation is missing')
-      writeFileSync(processSiblingReleaseFile, 'release\n', { mode: 0o600 })
-      const siblingExit = await waitChildExit(siblingChild, 900_000)
-      if (siblingExit.code !== 0 || siblingExit.signal !== null) {
-        fail(`the sibling process Scene exit was not a normal completion: ${JSON.stringify(siblingExit)}`)
-      }
-      const siblingTerminal = await waitUntil(() => {
-        const current = latestProcessReceipt(tmpBase, siblingRunId)
-        return current?.phase === 'FINALIZED' ? current : undefined
-      }, 'sibling process Scene FINALIZED', 120_000)
-      const siblingProblems = checkProcessReceiptResources(siblingTerminal, kernel)
-      if (siblingProblems.length > 0) fail(`sibling Scene: ${siblingProblems.join('; ')}`)
-      const siblingNotes = (siblingTerminal.notes ?? []).map(note => note?.event)
-      if (!siblingNotes.includes('process-probe-sibling-ready')
-        || !siblingNotes.includes('process-probe-sibling-released')) {
-        fail('the sibling Scene did not complete its real business path after the release')
-      }
-      if ((siblingTerminal.processClients ?? []).length !== 2) {
-        fail(`the sibling Scene did not run its two real Clients (got ${String((siblingTerminal.processClients ?? []).length)})`)
-      }
+    if ((siblingTerminal.processClients ?? []).length !== 2) {
+      fail(`the sibling Scene did not run its two real Clients (got ${String((siblingTerminal.processClients ?? []).length)})`)
     }
   }
   await sleep(Math.min(300, Math.max(1, deadline - Date.now())))
-  const problems = processMode
-    ? checkProcessReceiptResources(receipt, kernel, {
-      allowRemainingRoot: at === 'finalize-compensation-started' || at === 'public-daemon-ownership-refused',
-    })
-    : checkReceiptResources(receipt)
+  const problems = checkProcessReceiptResources(receipt, kernel, {
+    allowRemainingRoot: at === 'finalize-compensation-started' || at === 'public-daemon-ownership-refused',
+  })
   if (problems.length > 0) fail(problems.join('; '))
   if (at !== 'finalize-compensation-started' && at !== 'public-daemon-ownership-refused') {
     checkNoLingeringPaths(receipt)
@@ -2483,31 +2356,26 @@ try {
   console.log(`SPLIT_SUPERVISOR_SIGNAL_PROBE_FACTS ${JSON.stringify({
     mode,
     at,
-    signal: mode === 'main-signal' ? signal : undefined,
     runId,
     vitestPid: child.pid,
     workerPid: killedWorkerPid,
     vitestExit: exit,
     supervisorPid: receipt.supervisor?.pid,
     supervisorPhase: receipt.phase,
-    hostPid: processMode ? (receipt.hosts ?? [])[0]?.pid : (receipt.host?.businessPid ?? receipt.host?.pid),
-    clientPids: processMode
-      ? (receipt.processClients ?? []).map(client => client.shellPid)
-      : (receipt.clients ?? []).map(client => client.shellPid),
-    fallbackHostPids: processMode
-      ? (receipt.fallbackHosts ?? []).map(fallback => fallback.pid)
-      : undefined,
-    scopeId: processMode ? receipt.scope?.scopeId : undefined,
-    seat: processMode ? receipt.scope?.hostSeat : undefined,
-    workerBirth: processMode ? receipt.worker?.birth : undefined,
-    supervisorPpid: processMode ? receipt.supervisor?.ppid : undefined,
-    supervisorBirth: processMode ? receipt.supervisor?.birth : undefined,
-    install: processMode ? receipt.install : undefined,
-    sibling: processMode && siblingChild !== undefined ? { runId: siblingRunId, pid: siblingChild.pid } : undefined,
+    hostPid: (receipt.hosts ?? [])[0]?.pid,
+    clientPids: (receipt.processClients ?? []).map(client => client.shellPid),
+    fallbackHostPids: (receipt.fallbackHosts ?? []).map(fallback => fallback.pid),
+    scopeId: receipt.scope?.scopeId,
+    seat: receipt.scope?.hostSeat,
+    workerBirth: receipt.worker?.birth,
+    supervisorPpid: receipt.supervisor?.ppid,
+    supervisorBirth: receipt.supervisor?.birth,
+    install: receipt.install,
+    sibling: siblingChild !== undefined ? { runId: siblingRunId, pid: siblingChild.pid } : undefined,
     sceneRoot: receipt.sceneRoot,
     sentinelPid: sentinel.pid,
   })}`)
-  console.log(`SPLIT_SUPERVISOR_SIGNAL_PROBE_PASS mode=${mode}${at === undefined ? '' : ` at=${at}`}${mode === 'main-signal' ? ` signal=${signal}` : ''} vitest_exit=${JSON.stringify(exit)} supervisor_phase=${receipt.phase}`)
+  console.log(`SPLIT_SUPERVISOR_SIGNAL_PROBE_PASS mode=${mode}${at === undefined ? '' : ` at=${at}`} vitest_exit=${JSON.stringify(exit)} supervisor_phase=${receipt.phase}`)
 } finally {
   if (!childExited && child.exitCode === null && child.signalCode === null) {
     try { child.kill('SIGKILL') } catch { /* already gone */ }

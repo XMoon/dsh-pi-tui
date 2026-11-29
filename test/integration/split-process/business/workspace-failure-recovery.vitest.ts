@@ -5,10 +5,9 @@
  * Each test uses an independent `observer` Client (`readAuthorityProof: true`)
  * to read the official Workspace registry baseline and a separate `target`
  * Client (`invalidWorkspacePath: true`) whose initial Host proposal is refused
- * by the Host. The existing Cancel recovery case remains in
- * `session-write-recovery.vitest.ts`; these two cases cover `/new` -> full tree
- * -> explicit Folder New and first-submit -> inline Verify (no auto replay) ->
- * explicit second submit.
+ * by the Host. These two cases cover `/new` -> full tree -> explicit Folder New
+ * and first-submit -> cancel/edit/retry -> inline Verify (no auto replay) ->
+ * explicit final submit.
  */
 
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
@@ -495,7 +494,57 @@ test('a refused first submit restores its exact draft and Verify never replays i
       .filter(record => record?.m4b2s === 'surface-status')
       .some(record => record.sessionOpen === true)).toBe(false)
 
-    // 2. Clear refused path with Ctrl+U, enter Host destination, Tab, Enter Verify
+    // 2. Cancel to the chooser and back to Welcome; the exact authored draft
+    // remains editable without creating a Session or registering a Workspace.
+    await target.press('Escape')
+    const chooser = await waitForFrame(
+      target,
+      frame => frame.includes('Enter Add directory') && frame.includes('Close [Esc]'),
+      'submit target cancel returned to Workspace chooser',
+    )
+    await target.press('Escape')
+    const welcome = await waitForFrame(
+      target,
+      frame => frame.includes('type a message to start a session') && frame.includes('❯'),
+      'submit target cancel returned to Welcome',
+    )
+    expect(welcome).not.toContain('Sessions ·')
+    expect(welcome).not.toContain('Cancel [Esc]')
+    expect(welcome).not.toContain('Submitting…')
+    expect(welcome).not.toContain('Queued…')
+    await waitForComposerDraft(target, prompt, 'submit target exact draft restored after cancel')
+    await target.press('Ctrl+E')
+    await target.type('x')
+    await waitForComposerDraft(target, `${prompt}x`, 'submit target restored draft is editable')
+    await target.press('Backspace')
+    await waitForComposerDraft(target, prompt, 'submit target restored exact draft after edit')
+    expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+    expect(await readWorkspaceBaseline(observer, 'submit-recovery after cancel/edit')).toEqual(workspacesBefore)
+    expect(target.readRecords()
+      .filter(record => record?.m4b2s === 'surface-status')
+      .some(record => record.sessionOpen === true)).toBe(false)
+    const hostAfterCancel = await scene.hostStatus(host)
+    expect(hostAfterCancel.localHost?.hostPid).toBe(hostPid)
+    expect(hostAfterCancel.localHost?.instanceId).toBe(hostInstanceId)
+
+    // 3. Submit the restored draft again; the same nonexistent Host proposal is
+    // refused before the user chooses a legitimate destination.
+    await target.press('Enter')
+    const retriedEditor = await waitForFrame(
+      target,
+      frame => frame.includes('Host directory:') && frame.includes('invalid-workspace')
+        && frame.includes('Cancel [Esc]'),
+      'submit target retry reopened the same refused Host proposal',
+    )
+    expect(hostDirectoryEditorValue(retriedEditor)).toBe(refusedPath)
+    expect(existsSync(refusedPath!), 'the retried Host proposal must not exist').toBe(false)
+    expect(retriedEditor).not.toContain(clientTwinName)
+    expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+    expect(await readWorkspaceBaseline(observer, 'submit-recovery after retry refusal')).toEqual(workspacesBefore)
+
+    // 4. Clear refused path with Ctrl+U, enter Host destination, Tab, Enter Verify
     await target.press('Ctrl+U')
     await waitForFrame(
       target,
@@ -508,7 +557,7 @@ test('a refused first submit restores its exact draft and Verify never replays i
     await waitForFrame(target, frame => frame.includes(`${canonicalDest}/`), 'submit target accepted Host destination')
     await target.press('Enter')
 
-    // 3. Verify returns to Welcome with the exact draft intact and ZERO auto-replay
+    // 5. Verify returns to Welcome with the exact draft intact and ZERO auto-replay
     await waitForFrame(
       target,
       frame => !frame.includes('Sessions ·') && !frame.includes('Cancel [Esc]'),
@@ -524,15 +573,15 @@ test('a refused first submit restores its exact draft and Verify never replays i
       .filter(record => record?.m4b2s === 'surface-status')
       .some(record => record.sessionOpen === true)).toBe(false)
 
-    // 4. User explicitly presses Enter once -> exactly one durable Session & Turn
-    await waitForComposerDraft(target, prompt, 'submit target draft ready for explicit second submit')
+    // 6. Only an explicit final submit creates exactly one durable Session & Turn
+    await waitForComposerDraft(target, prompt, 'submit target draft ready for explicit final submit')
     const beforeSubmitSet = new Set(sessionsBefore)
     await target.press('Enter')
 
-    const newSessionId = await scene.waitForNewSessionId(beforeSubmitSet, 'submit-recovery explicit second submit Session')
+    const newSessionId = await scene.waitForNewSessionId(beforeSubmitSet, 'submit-recovery explicit final submit Session')
     const opened = await target.waitForSurfaceStatus(
       record => record.sessionOpen === true && record.openSessionId === newSessionId,
-      'submit-recovery target opened new Session',
+      'submit-recovery target opened final submitted Session',
     )
     expect(opened.openSessionId).toBe(newSessionId)
     const header = await scene.waitForHostSessionHeader(newSessionId, 'submit-recovery durable header')

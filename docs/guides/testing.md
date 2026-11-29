@@ -568,14 +568,6 @@ Linux CI lane. Its L0 input/opt-in guard is
 
 ### Split-process Vitest E2E
 
-`mise exec -- pnpm test:split:vitest` runs the opt-in split-process Pilot E2E files
-through the `split-process` Vitest project and the real tui-test terminal backend.
-It is deliberately not part of `mise run test`, `mise run check`, or the release
-gate. It requires `SPLIT_VITEST_TMP_BASE` (a private 0700 directory outside this
-checkout) and `SPLIT_VITEST_CANDIDATE_TGZ` (the exact built candidate tarball).
-The accompanying Supervisor probe is run separately with an explicit mode, for
-example `mise exec -- node test/support/split-supervisor-signal-probe.mjs --mode main-signal --signal SIGTERM`.
-
 `mise exec -- pnpm test:split:upgrade` selects only the `split-upgrade` project.
 It requires `SPLIT_VITEST_TMP_BASE` plus two absolute, single-hard-link `.tgz`
 artifacts from genuinely different builds: `SPLIT_VITEST_UPGRADE_OLD_TGZ` and
@@ -704,8 +696,8 @@ the checkout. `smoke:official-presets` reads the standalone override only in its
 npm distribution branch; its source-pack branch and every smoke not listed here
 keep their original environment and install path. The Upgrade projects use the
 same root for the initial old Profile, both side-by-side builds, later
-reload/rollback Profile installs and the explicit profile removal. Pilot, the
-Fresh profile lane, Source Mode and the other smokes do not enable this cache.
+reload/rollback Profile installs and the explicit profile removal. The Fresh
+profile lane, Source Mode and the other smokes do not enable this cache.
 
 Only pnpm's downloaded content and metadata are shared: every Scene or
 standalone run still creates its own HOME, DSH_HOME, profile, lockfile and

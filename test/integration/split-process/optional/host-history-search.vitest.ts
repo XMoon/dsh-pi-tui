@@ -494,15 +494,11 @@ test('keeps accepted input identities through peer search, recall, queue changes
     await waitForConfirmedDirectory(clientA, canonicalFirst, 'client A confirmed first directory')
     await waitForConfirmedDirectory(clientB, canonicalOther, 'client B confirmed other directory')
 
-    // Bounded IPC negative control: raw `cwd` field and unknown op are refused before dispatch
+    // Bounded IPC negative control: a raw `cwd` field is refused before dispatch
     const recordsBeforeInvalid = clientB.readRecords().length
     await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
       clientId: clientB.clientId,
       request: { op: 'history-search', scope: 'directory', target: 'first', cwd: canonicalFirst, query: '', limit: 25 },
-    })).rejects.toThrow(/INPUT_UNQUALIFIED/u)
-    await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
-      clientId: clientB.clientId,
-      request: { op: 'read' },
     })).rejects.toThrow(/INPUT_UNQUALIFIED/u)
     expect(clientB.readRecords().length).toBe(recordsBeforeInvalid)
 

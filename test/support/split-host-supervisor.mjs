@@ -12,9 +12,7 @@
  * `disconnect` event triggers the ONE bounded cleanup path (TERM -> KILL, then
  * the owned scene root removal).
  *
- * Three scene kinds share this ONE supervisor wire:
- *   - `pilot`: the existing BOOTSTRAP/START_HOST/STOP_HOST behaviour with its
- *     one-Host-per-scene restriction unchanged.
+ * Two scene kinds share this ONE supervisor wire:
  *   - `upgrade`: BOOTSTRAP_UPGRADE installs the old profile and owns sequential
  *     Host generations. At most ONE Host is active; a next generation may be
  *     created only after the previous generation's official stop and whole
@@ -155,7 +153,6 @@ let disconnected = false
 let lifecycleClosed = false
 let queue = Promise.resolve()
 let workerKillBarrierResolve
-let inspectSplitCandidate
 let inspectImmutableSplitCandidate
 let assertImmutableSplitCandidateUnchanged
 let createSplitSmokeProfile
@@ -234,7 +231,7 @@ const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval'
 let EXPECTED_PACKAGE_NAME
 let hostStatusSequence = 0
 let processReadAuthoritySequence = 0
-/** The ONE native managed-service bridge state, or undefined for default/pilot scenes. */
+/** The ONE native managed-service bridge state, or undefined for process scenes. */
 let nativeRuntime
 /** The one-shot native cleanup of this run (idempotent across FINALIZE/disconnect). */
 let nativeCleanupPromise
@@ -323,7 +320,6 @@ const modulesReady = Promise.all([
   import('./split-process-authentication.ts'),
   import('@microsoft/tui-test'),
 ]).then(([profile, installCache, fixtures, tempLifecycle, pair, upgradeSupport, smokeHarness, nativeIdentity, nativeDarwin, publicObservation, localScope, processClient, authentication, tuiTest]) => {
-  inspectSplitCandidate = profile.inspectSplitCandidate
   inspectImmutableSplitCandidate = profile.inspectImmutableSplitCandidate
   assertImmutableSplitCandidateUnchanged = profile.assertImmutableSplitCandidateUnchanged
   createSplitSmokeProfile = profile.createSplitSmokeProfile
@@ -2294,7 +2290,7 @@ async function reclaimFallbackHost(pid, origin, scratch, reason, processOwner) {
   }
   signalGroup('SIGTERM')
   if (strict === undefined) {
-    // Legacy Pilot/Upgrade policy is unchanged: numeric group liveness.
+    // Upgrade policy is unchanged: numeric group liveness.
     await waitForGroupGone(pid, TERM_GRACE_MS)
     if (processGroupAlive(pid)) {
       signalGroup('SIGKILL')
@@ -2407,9 +2403,9 @@ async function assertSceneHostSeatFree(reason) {
   const scopeId = latestHostScopeId() ?? processSeatScopeId
   if (scopeId === undefined) {
     // A Host killed before its ready record never published a scope identity
-    // (the Pilot host-spawned-before-ack barrier). Its own process group is
-    // already proven gone, so no seat can be named authoritatively; record the
-    // truthful skip instead of inventing a scope.
+    // (an owned Process/Upgrade spawn-before-ack barrier). Its own process group
+    // is already proven gone, so no seat can be named authoritatively; record
+    // the truthful skip instead of inventing a scope.
     appendNote('host-seat-audit-skipped', { reason, detail: 'no Host generation published a scope identity' })
     writeReceipt({})
     return
@@ -3888,76 +3884,6 @@ async function installProfilePackage(tarball) {
   }
 }
 
-async function handleBootstrap(message) {
-  await modulesReady
-  if (scene !== undefined) throw new Error('BOOTSTRAP: scene already exists')
-  if (!Number.isInteger(message.workerPid) || message.workerPid <= 0
-    || !Number.isInteger(message.workerPpid) || message.workerPpid <= 0) {
-    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP requires real workerPid and workerPpid')
-  }
-  installInProgress = true
-  const tmpBase = validateTmpBase(message.tmpBase)
-  initReceipt(tmpBase, { pid: message.workerPid, ppid: message.workerPpid }, { kind: 'pilot' })
-  let root
-  let candidate
-  let installation
-  let c1Work
-  try {
-    candidate = inspectSplitCandidate(message.tarball)
-    root = createTestTempDir('scene-', tmpBase)
-    // Register the root before install so a later disconnect still owns and
-    // retries removal even if installation fails half-way.
-    scene = { kind: 'pilot', workDir: root }
-    appendNote('bootstrap-root-created', { sceneRoot: root })
-    writeReceipt({ phase: 'BOOTSTRAP_ROOT_CREATED', sceneRoot: root, install: { inProgress: true, completed: false, startedAt: now(), completedAt: undefined } })
-    installation = createSplitSmokeProfile({
-      tarball: candidate.tarball,
-      targetDshVersion: candidate.targetDshVersion,
-      workDir: root,
-    })
-    c1Work = writeC1WorkFixture(installation.profileDir, root)
-    scene = { kind: 'pilot', workDir: root, installation, candidate, c1Work }
-  } catch (error) {
-    installInProgress = false
-    let cleanupError
-    if (root !== undefined) {
-      try {
-        rmSync(root, { recursive: true, force: true })
-        scene = undefined
-      } catch (removeError) {
-        cleanupError = boundedError(removeError)
-      }
-    }
-    writeReceipt({
-      phase: 'NOT_QUIESCED',
-      errorName: boundedError(error),
-      cleanupError,
-      install: { inProgress: false, completed: false, failedAt: now() },
-    })
-    throw error
-  }
-  installInProgress = false
-  writeReceipt({
-    phase: 'INSTALL_COMPLETE',
-    install: { inProgress: false, completed: true, startedAt: receipt.install?.startedAt, completedAt: now() },
-  })
-  if (disconnected || process.connected !== true) {
-    await cleanup('worker-disconnected-during-bootstrap')
-    return undefined
-  }
-  writeReceipt({
-    phase: 'SCENE_READY',
-    candidate: { tarball: candidate.tarball, sha256: candidate.candidateSha256, dshVersion: candidate.targetDshVersion },
-    install: { inProgress: false, completed: true, startedAt: receipt.install?.startedAt, completedAt: now() },
-  })
-  return {
-    workDir: root,
-    candidate: { tarball: candidate.tarball, candidateSha256: candidate.candidateSha256, targetDshVersion: candidate.targetDshVersion },
-    installation: publicInstallation(installation),
-    c1Work: { patchPath: c1Work.patchPath },
-  }
-}
-
 /**
  * Bootstrap the ONE immutable single-package process Scene.
  *
@@ -4751,7 +4677,6 @@ async function handleStartHost(message) {
     throw new Error('START_HOST: a native managed service owns this Scene; use runProfileDaemon')
   }
   if (activeHost !== undefined) throw new Error('START_HOST: one active Host per scene is supported')
-  if (scene.kind === 'pilot' && hosts.length > 0) throw new Error('START_HOST: one Host per scene is supported')
   if (scene.kind === 'process') assertNoBootstrapCliPatch('START_HOST')
   if (scene.kind !== 'process' && message.crashSignal !== undefined) {
     throw new Error('START_HOST: only a process Scene accepts a declared Host crash signal')
@@ -5104,7 +5029,7 @@ async function handleStartHost(message) {
         env.C1_CANCEL_AGENT = cancelAgentBarrierPath
       }
     }
-  } else if (scene.kind === 'upgrade') {
+  } else {
     source = message.source ?? 'profile'
     if (source !== 'profile' && source !== 'side-old') {
       throw new Error(`START_HOST: upgrade scenes only start profile or side-old Hosts, got ${String(source)}`)
@@ -5129,9 +5054,6 @@ async function handleStartHost(message) {
       buildId = productionBuildId(packageRoot, scene.pair.targetDshVersion)
     }
     entryRealpath = realpathSync(entry)
-  } else {
-    entry = scene.installation.entries.host
-    entryRealpath = realpathSync(entry)
   }
 
   if (env === undefined) {
@@ -5149,7 +5071,6 @@ async function handleStartHost(message) {
       SPLIT_PROCESS_DSH_ANCHOR: scene.installation.anchor,
       SPLIT_PROCESS_PROFILE: 'pi-tui',
       SPLIT_PROCESS_SCRATCH: join(scene.workDir, `host-scratch-${message.scenario}-${String(hosts.length + 1)}`),
-      ...(message.extraEnv ?? {}),
     }
     mkdirSync(env.SPLIT_PROCESS_SCRATCH, { recursive: true, mode: 0o700 })
   }
@@ -5265,8 +5186,7 @@ async function handleStartHost(message) {
       workerPpid: receipt.worker?.ppid,
     })
   }
-  if (process.env.SPLIT_VITEST_WORKER_KILL_POINT === 'host-spawned-before-ack'
-    || (process.env.SPLIT_VITEST_UPGRADE_KILL_POINT === 'new-host-spawned-before-ack' && generation === 2)) {
+  if (process.env.SPLIT_VITEST_UPGRADE_KILL_POINT === 'new-host-spawned-before-ack' && generation === 2) {
     appendNote('host-spawned-before-ack-barrier', {
       hostId,
       generation,
@@ -14128,11 +14048,6 @@ async function dispatch(message) {
   const requestId = typeof message.requestId === 'string' ? message.requestId : undefined
   try {
     switch (message.type) {
-      case 'BOOTSTRAP': {
-        const payload = await handleBootstrap(message)
-        if (payload !== undefined && requestId !== undefined) reply(requestId, payload)
-        break
-      }
       case 'BOOTSTRAP_UPGRADE': {
         const payload = await handleBootstrapUpgrade(message)
         if (payload !== undefined && requestId !== undefined) reply(requestId, payload)
