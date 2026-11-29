@@ -21,10 +21,11 @@
  *   P6 `inherit` cold start: explicit PATH only, no augmentation;
  *   P7 public stop/uninstall and scoped quiescence.
  *
- * The case is environment-gated. A Linux run needs the attested isolated
- * systemd test account; a macOS run needs the attested isolated launchd test
- * account. Without it the case returns `NOT_VERIFIED` with the concrete reason
- * and touches no manager. It never fabricates a PASS.
+ * The case is environment-gated. A Linux run needs explicit opt-in, a non-root
+ * uid and the current user's reachable systemd manager; a macOS run needs the
+ * same opt-in/identity and a queryable `gui/<uid>` launchd domain. Without it the
+ * case returns `NOT_VERIFIED` with the concrete reason and touches no manager.
+ * It never fabricates a PASS.
  *
  * @module split-process/host-default-environment
  */
@@ -61,10 +62,7 @@ const SYSTEMCTL = '/usr/bin/systemctl'
 const LAUNCHCTL = '/bin/launchctl'
 const PLUTIL = '/usr/bin/plutil'
 const ISOLATED_FLAG_ENV = 'SPLIT_PROCESS_MANAGED_HOST_ISOLATED'
-const ISOLATED_HOME_ENV = 'SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME'
-const ISOLATED_MARKER = '.dsh-pi-tui-managed-host-isolated'
 const LAUNCHD_FLAG_ENV = 'SPLIT_VITEST_LAUNCHD_ISOLATED'
-const LAUNCHD_MARKER = '.dsh-pi-tui-launchd-test-isolated'
 const LAUNCHD_LABEL_PREFIX = 'com.xmoon.dsh-pi-tui'
 const CASE_ID = 'daemon-control.host-default-environment'
 const TIMEOUTS = {
@@ -117,7 +115,7 @@ function notVerified(reason) {
 
 // ── native manager gate ─────────────────────────────────────────────────────
 
-/** The attested isolated macOS launchd environment, implemented at the JS boundary. */
+/** The current-user macOS launchd domain gate. */
 function launchdGate() {
   if (typeof process.getuid !== 'function' || process.getuid() === 0) {
     return { qualified: false, reason: 'NATIVE_MACOS_GUI_ENV_UNAVAILABLE: a non-root local user is required' }
@@ -126,63 +124,22 @@ function launchdGate() {
     return { qualified: false, reason: `NATIVE_MACOS_GUI_ENV_UNAVAILABLE: ${LAUNCHD_FLAG_ENV} is not set` }
   }
   const uid = process.getuid()
-  let accountHome
-  try {
-    accountHome = realpathSync(userInfo().homedir)
-  } catch {
-    return { qualified: false, reason: 'NATIVE_MACOS_GUI_ENV_UNAVAILABLE: the account home is not readable' }
-  }
-  let console
-  try {
-    console = lstatSync('/dev/console')
-  } catch {
-    return { qualified: false, reason: 'NATIVE_MACOS_GUI_ENV_UNAVAILABLE: the console/GUI account is not readable' }
-  }
-  if (console.uid !== uid) {
-    return { qualified: false, reason: 'NATIVE_MACOS_GUI_ENV_UNAVAILABLE: the console GUI account is not this user' }
-  }
-  const markerPath = join(accountHome, LAUNCHD_MARKER)
-  let marker
-  try {
-    marker = lstatSync(markerPath)
-  } catch {
-    return { qualified: false, reason: `NATIVE_MACOS_GUI_ENV_UNAVAILABLE: the isolated launchd test marker is absent: ${markerPath}` }
-  }
-  if (!marker.isFile() || marker.isSymbolicLink() || marker.uid !== uid) {
-    return { qualified: false, reason: 'NATIVE_MACOS_GUI_ENV_UNAVAILABLE: the isolated launchd test marker is not a regular user-owned file' }
-  }
   const domain = spawnSync(LAUNCHCTL, ['print', `gui/${String(uid)}`], { encoding: 'utf8', timeout: 15_000 })
   if (domain.error !== undefined || domain.status !== 0) {
     return { qualified: false, reason: 'NATIVE_MACOS_GUI_ENV_UNAVAILABLE: the real gui/<uid> launchd domain is not queryable' }
   }
-  return { qualified: true, uid, accountHome }
+  return { qualified: true }
 }
 
-/** The attested isolated Linux systemd-user environment. */
+/** The current-user Linux systemd gate. */
 function systemdGate() {
-  const isolatedHome = process.env[ISOLATED_HOME_ENV]
-  const optIn = process.env[ISOLATED_FLAG_ENV]
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  let accountHome
-  try {
-    accountHome = userInfo().homedir
-  } catch {
-    accountHome = undefined
-  }
-  let markerExists = false
-  if (isolatedHome !== undefined && isolatedHome !== '' && accountHome !== undefined) {
-    try {
-      markerExists = existsSync(join(realpathSync(accountHome), ISOLATED_MARKER))
-    } catch {
-      markerExists = false
-    }
-  }
-  const reason = managedHostGateReason({ isolatedHome, optIn, markerExists, uid, accountHome })
+  const reason = managedHostGateReason({ optIn: process.env[ISOLATED_FLAG_ENV], uid })
   if (reason !== null) return { qualified: false, reason }
   if (systemctl(['--user', '--no-pager', '--no-ask-password', 'show-environment']).status !== 0) {
     return { qualified: false, reason: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed' }
   }
-  return { qualified: true, uid, accountHome }
+  return { qualified: true }
 }
 
 function nativeManagerGate() {
@@ -242,7 +199,7 @@ function definitionPathOf(service) {
 }
 
 function definitionPresent(service) {
-  return existsSync(definitionPathOf(service))
+  return lstatOrUndefined(definitionPathOf(service)) !== undefined
 }
 
 /** The real manager attribution facts, never readiness. */
@@ -263,6 +220,20 @@ function managerFacts(service) {
   const pid = /^\tpid = (\d+)$/mu.exec(print.stdout)?.[1]
   const state = /^\tstate = (.+)$/mu.exec(print.stdout)?.[1]
   return { source, pid: pid === undefined ? 0 : Number(pid), state }
+}
+
+/** A fresh canonical scope must not collide with a loaded same-name foreign job. */
+function assertManagerJobAbsent(service) {
+  if (service.kind === 'systemd') {
+    const props = managerFacts(service)
+    assert(props.LoadState === 'not-found' && props.source === ''
+      && props.ActiveState === 'inactive' && props.pid === 0,
+    `${CASE_ID}: refusing a pre-existing loaded or active same-name systemd job`)
+    return
+  }
+  const print = runLaunchctl(['print', `gui/${String(service.uid)}/${service.label}`])
+  assert(print.status === 113,
+    `${CASE_ID}: refusing a pre-existing loaded same-name LaunchAgent (launchctl exit ${String(print.status)})`)
 }
 
 // ── public management commands ─────────────────────────────────────────────
@@ -939,7 +910,7 @@ async function directSubmit(tui, text, label) {
 /** Track one authenticated Host with the runner's identity-checked backstop. */
 function trackRunOwnedHost(context, record) {
   if (typeof context.trackDetachedPid !== 'function') return
-  context.trackDetachedPid(record.hostPid, record.schema === 2 ? record.hostKernelIdentity : record.hostStarttime)
+  context.trackDetachedPid(record.hostPid, record.schema === 2 ? record.hostKernelIdentity : record.hostStarttime, context.dshHome)
 }
 
 /**
@@ -1028,6 +999,16 @@ export async function runHostDefaultEnvironment(context) {
 
   const { installation, dshHome, workDir, trace } = context
   const service = serviceFacts(installation)
+  // Run-owned admission BEFORE any cleanup authority exists: a pre-existing
+  // definition (including a dangling link), loaded same-name job or any profile
+  // scope is never this invocation's resource.
+  assert(lstatOrUndefined(definitionPathOf(service)) === undefined,
+    `${CASE_ID}: refusing to run beside a pre-existing service definition (${definitionPathOf(service)})`)
+  assert(scopeDirectories(dshHome).length === 0,
+    `${CASE_ID}: refusing to run beside a pre-existing published Host scope`)
+  assertRunAdmissionFiles(service)
+  assertManagerJobAbsent(service)
+
   const nonce = randomUUID().slice(0, 10)
   const sentinel = `pr1-fake-api-key-${nonce}`
   const hostHome = join(workDir, 'pr1-host-home')
@@ -1042,15 +1023,6 @@ export async function runHostDefaultEnvironment(context) {
   }
   const probes = createProbeFixtures(workDir, hostHome, nonce)
   mountHostWorkFixture(installation, workDir)
-
-  // Run-owned admission BEFORE any cleanup authority exists: a pre-existing
-  // definition (including a dangling link) or any profile scope is never this
-  // invocation's resource.
-  assert(lstatOrUndefined(definitionPathOf(service)) === undefined,
-    `${CASE_ID}: refusing to run beside a pre-existing service definition (${definitionPathOf(service)})`)
-  assert(scopeDirectories(dshHome).length === 0,
-    `${CASE_ID}: refusing to run beside a pre-existing published Host scope`)
-  assertRunAdmissionFiles(service)
 
   const clients = []
   const rawEnvironment = { PATH: `${probes.explicitBin}:/usr/bin:/bin`, HOME: hostHome }
@@ -1372,6 +1344,7 @@ export async function runHostDefaultEnvironment(context) {
     }
     if (cleanupErrors.length > 0) {
       const message = `${CASE_ID}: NOT_QUIESCED: ${cleanupErrors.join('; ')}`
+      context.retainScope?.(dshHome, message)
       failure = failure instanceof Error
         ? new SplitSmokeAssertionError(`${failure.message}; ${message}`)
         : new SplitSmokeAssertionError(message)

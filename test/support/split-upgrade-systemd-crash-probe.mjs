@@ -12,9 +12,8 @@
  *   node test/support/split-upgrade-systemd-crash-probe.mjs \
  *     --at managed-install-complete|managed-host-client-attached
  *
- * Required input is the same isolated environment as the native business test:
- * SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1,
- * SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME, SPLIT_VITEST_TMP_BASE,
+ * Required input is the same native opt-in environment as the business test:
+ * SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1, SPLIT_VITEST_TMP_BASE,
  * SPLIT_VITEST_UPGRADE_OLD_TGZ, SPLIT_VITEST_UPGRADE_NEW_TGZ,
  * SPLIT_VITEST_RUN_ID and a real non-root user runtime directory.
  *
@@ -23,7 +22,6 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
-import { userInfo } from 'node:os'
 import { join, relative, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -66,12 +64,6 @@ function failEnvironment(message) {
   const error = new Error(`NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: ${message}`)
   Object.assign(error, { code: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE' })
   throw error
-}
-
-function requireEnvironment(name) {
-  const value = process.env[name]
-  if (typeof value !== 'string' || value === '') failEnvironment(`${name} is required`)
-  return value
 }
 
 function requireInput(name) {
@@ -299,23 +291,6 @@ async function main() {
   if (process.env.SPLIT_PROCESS_MANAGED_HOST_ISOLATED !== '1') {
     failEnvironment('SPLIT_PROCESS_MANAGED_HOST_ISOLATED must be 1')
   }
-  const isolatedHome = requireEnvironment('SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME')
-  let accountHome
-  try {
-    accountHome = realpathSync(userInfo().homedir)
-  } catch (error) {
-    failEnvironment(`the real account home cannot be resolved (${error?.code ?? 'UNKNOWN'})`)
-  }
-  let isolatedReal
-  try {
-    isolatedReal = realpathSync(isolatedHome)
-  } catch (error) {
-    failEnvironment(`the provisioned isolated home cannot be resolved (${error?.code ?? 'UNKNOWN'})`)
-  }
-  if (accountHome !== isolatedReal) failEnvironment('the real account home is not the provisioned isolated home')
-  if (!existsSync(join(accountHome, '.dsh-pi-tui-managed-host-isolated'))) {
-    failEnvironment('the isolated-home marker is missing')
-  }
   const tmpBase = requireAbsoluteDirectory(process.env.SPLIT_VITEST_TMP_BASE, 'SPLIT_VITEST_TMP_BASE')
   const runId = requireInput('SPLIT_VITEST_RUN_ID')
   const oldTgz = requireInput('SPLIT_VITEST_UPGRADE_OLD_TGZ')
@@ -347,10 +322,6 @@ async function main() {
   if (probe.error !== undefined || probe.status !== 0) {
     failEnvironment('systemctl --user show-environment did not succeed')
   }
-  const managerEnvironment = String(probe.stdout ?? '').split('\n')
-  if (!managerEnvironment.includes(`XDG_RUNTIME_DIR=${runtimeDir}`)) {
-    failEnvironment('the user manager does not expose the expected XDG_RUNTIME_DIR')
-  }
   const receiptDir = join(tmpBase, 'split-resources')
   try {
     mkdirSync(receiptDir, { recursive: true, mode: 0o700 })
@@ -367,7 +338,6 @@ async function main() {
     SPLIT_VITEST_UPGRADE_NEW_TGZ: newTgz,
     SPLIT_VITEST_RUN_ID: runId,
     SPLIT_PROCESS_MANAGED_HOST_ISOLATED: '1',
-    SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME: accountHome,
   }
   const child = spawn(process.execPath, [
     join(REPO_ROOT, 'node_modules', 'vitest', 'vitest.mjs'),

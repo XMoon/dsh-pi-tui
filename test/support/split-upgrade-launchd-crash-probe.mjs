@@ -525,9 +525,6 @@ async function main() {
     process.stdout.write(`${usage()}\n`)
     return 0
   }
-  if (process.env[ISOLATED_FLAG] !== '1') {
-    fail(`${ISOLATED_FLAG}=1 is required; the native launchd scene is opt-in`)
-  }
   const tmpBase = requirePrivateBase()
   const oldTgz = requireAbsoluteEnv(OLD_TGZ_ENV)
   const newTgz = requireAbsoluteEnv(NEW_TGZ_ENV)

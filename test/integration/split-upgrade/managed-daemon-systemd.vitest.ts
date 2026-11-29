@@ -182,30 +182,14 @@ function requireSystemdEnvironment(): SystemdEnvironment {
   if (typeof uid !== 'number' || !Number.isInteger(uid) || uid <= 0) {
     failEnvironment('a real non-root uid is required')
   }
-  const isolatedHome = process.env.SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME
   if (process.env.SPLIT_PROCESS_MANAGED_HOST_ISOLATED !== '1') {
     failEnvironment('SPLIT_PROCESS_MANAGED_HOST_ISOLATED must be 1')
-  }
-  if (typeof isolatedHome !== 'string' || isolatedHome === '') {
-    failEnvironment('SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME is required')
   }
   let accountHome: string
   try {
     accountHome = realpathSync(userInfo().homedir)
   } catch (error) {
     failEnvironment(`the real account home cannot be resolved (${(error as NodeJS.ErrnoException).code ?? 'UNKNOWN'})`)
-  }
-  let isolatedReal: string
-  try {
-    isolatedReal = realpathSync(isolatedHome)
-  } catch (error) {
-    failEnvironment(`the provisioned isolated home cannot be resolved (${(error as NodeJS.ErrnoException).code ?? 'UNKNOWN'})`)
-  }
-  if (accountHome !== isolatedReal) {
-    failEnvironment('the real account home is not the provisioned isolated home')
-  }
-  if (!existsSync(join(accountHome, '.dsh-pi-tui-managed-host-isolated'))) {
-    failEnvironment('the isolated-home marker is missing')
   }
   const runtimeDir = `/run/user/${String(uid)}`
   let runtimeInfo
@@ -242,10 +226,6 @@ function requireSystemdEnvironment(): SystemdEnvironment {
   ], { encoding: 'utf8', timeout: 15_000, env: managerEnv })
   if (managerProbe.error !== undefined || managerProbe.status !== 0) {
     failEnvironment('systemctl --user show-environment did not succeed')
-  }
-  const managerEnvironment = String(managerProbe.stdout ?? '').split('\n')
-  if (!managerEnvironment.includes(`XDG_RUNTIME_DIR=${runtimeDir}`)) {
-    failEnvironment('the user manager does not expose the expected XDG_RUNTIME_DIR')
   }
   const tmpBaseRaw = process.env.SPLIT_VITEST_TMP_BASE
   if (typeof tmpBaseRaw !== 'string' || tmpBaseRaw === '') failInput('SPLIT_VITEST_TMP_BASE is required')

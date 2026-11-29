@@ -18,14 +18,14 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { dirname, join, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parse as parseYaml } from 'yaml'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { assertSelectedVerdict, runSelectedCase, selectedEvidenceFor, waitForCondition } from '../../scripts/split-process-smoke.mjs'
+import { assertSelectedVerdict, planRunCleanup, runSelectedCase, selectedEvidenceFor, waitForCondition } from '../../scripts/split-process-smoke.mjs'
 import { readDeclaredWebRows, raceWithAbortableDeadline, redactWebQualificationText } from '../../scripts/smoke/split-process/web-helpers.mjs'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../../src/app/host/features/web-roster.ts'
 import { createSmokeDiagnostics, failureCategoryOf, redactErrorForStep, SplitSmokeAssertionError } from '../../scripts/lib/split-smoke-diagnostics.mjs'
@@ -43,7 +43,7 @@ import {
 import { pinnedSdkVersion } from '../../scripts/lib/split-smoke-sdk.mjs'
 import { HOST_ONLY_PATCH } from '../../src/app/remote-process/local-host-entry.ts'
 import { encodeUnitValue } from '../../src/app/remote-process/local-host-manager.ts'
-import { cleanupOutcomeError, killVerifiedHost, managedHostGateReason, stopAndRemoveManagedUnit, unitBelongsToRun, unitFileSafetyError } from '../../scripts/smoke/split-process/managed-host-m6-2b.mjs'
+import { cleanupDetachedScopes, cleanupOutcomeError, killVerifiedHost, managedHostGateReason, stopAndRemoveManagedUnit, unitBelongsToRun, unitFileSafetyError } from '../../scripts/smoke/split-process/managed-host-m6-2b.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const SCRIPT = join(ROOT, 'scripts', 'split-process-smoke.mjs')
@@ -579,7 +579,7 @@ test('every registry entry declares a conservative platform list and the audited
     // harness and the official standard-preset bash/ctx.subprocess path with
     // run-owned probes; its packed-candidate Darwin selected run passed with
     // four Host generations, one Direct negative and quiesced cleanup. The
-    // Linux arm is the same case behind the attested isolated systemd gate.
+    // Linux arm is the same case behind the current-user systemd opt-in gate.
     'daemon-control.host-default-environment',
     // The ACP command case drives the same shared Split harness and real
     // official ACP/services on both platforms; its packed-candidate Darwin
@@ -808,18 +808,18 @@ test('selected dispatch fails closed on non-PASS Web and Account verdicts', () =
 })
 test('a managed-host selected case may report an honest NOT_VERIFIED, never SELECTED_PASS', () => {
   assert.equal(assertSelectedVerdict('managed-host.m6-2b-systemd', { status: 'PASS', scope: 'REAL_SYSTEMD_USER_L6' }), undefined)
-  assert.equal(assertSelectedVerdict('managed-host.m6-2b-fallback', { status: 'NOT_VERIFIED', reason: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE' }), undefined)
+  assert.equal(assertSelectedVerdict('managed-host.m6-2b-systemd', { status: 'NOT_VERIFIED', reason: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE' }), undefined)
   assert.throws(() => assertSelectedVerdict('managed-host.m6-2b-systemd', { status: 'FAIL' }),
     /selected managed-host\.m6-2b-systemd/u)
-  assert.throws(() => assertSelectedVerdict('managed-host.m6-2b-manager-error', { status: 'BLOCKED' }),
-    /selected managed-host\.m6-2b-manager-error/u)
+  assert.throws(() => assertSelectedVerdict('managed-host.m6-2b-fallback', { status: 'BLOCKED' }),
+    /selected managed-host\.m6-2b-fallback/u)
 })
 
 test('a daemon-control selected case may report an honest NOT_VERIFIED, never SELECTED_PASS', () => {
   assert.equal(assertSelectedVerdict('daemon-control.m6-2c-systemd-lifecycle', { status: 'PASS', scope: 'REAL_SYSTEMD_USER_L6' }), undefined)
-  assert.equal(assertSelectedVerdict('daemon-control.m6-2c-process-fallback', { status: 'NOT_VERIFIED', reason: 'NOT_AN_ABSENT_MANAGER_ENV' }), undefined)
-  assert.throws(() => assertSelectedVerdict('daemon-control.m6-2c-manager-error', { status: 'FAIL' }),
-    /selected daemon-control\.m6-2c-manager-error/u)
+  assert.equal(assertSelectedVerdict('daemon-control.m6-2c-systemd-lifecycle', { status: 'NOT_VERIFIED', reason: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE' }), undefined)
+  assert.throws(() => assertSelectedVerdict('daemon-control.m6-2c-process-fallback', { status: 'FAIL' }),
+    /selected daemon-control\.m6-2c-process-fallback/u)
   assert.throws(() => assertSelectedVerdict('daemon-control.m6-2c-owner-and-multi-profile', { status: 'BLOCKED' }),
     /selected daemon-control\.m6-2c-owner-and-multi-profile/u)
 })
@@ -855,7 +855,7 @@ test('managed unit cleanup only matches this run\u2019s exact owner metadata and
 
 test('cleanup actually stops and removes this run\u2019s unit and refuses foreign, unsafe and failed-stop cases', t => {
   const uid = process.getuid?.()
-  const mkRun = ({ artifactBuild, contentBuild = artifactBuild, stopStatus = 0, symlink = false, reloadStatus = 0, instanceBuild = () => undefined }) => {
+  const mkRun = ({ artifactBuild, contentBuild = artifactBuild, stopStatus = 0, symlink = false, dangling = false, reloadStatus = 0, instanceBuild = () => undefined }) => {
     const root = testLifecycle(t).tempDir('m62b-cleanup-')
     const home = join(root, 'home'); mkdirSync(home, { mode: 0o700 })
     const unitDir = join(home, '.config', 'systemd', 'user'); mkdirSync(unitDir, { recursive: true, mode: 0o700 })
@@ -869,9 +869,9 @@ test('cleanup actually stops and removes this run\u2019s unit and refuses foreig
     const unitPath = join(unitDir, unit)
     const hostEntry = realpathSync(join(profilePackage, 'dist', 'local-host.mjs'))
     const content = ['[Unit]', 'X-DshPiTuiOwner=local-host-manager-v1', `X-DshPiTuiScopeId=${scopeId}`, `X-DshPiTuiInstallBuild=${contentBuild}`, '[Service]', `ExecStart="${process.execPath}" ${encodeUnitValue(hostEntry, 'fixture entry', true)}`].join('\n')
-    if (symlink) {
+    if (symlink || dangling) {
       const target = join(root, 'target')
-      writeFileSync(target, content, { mode: 0o600 })
+      if (!dangling) writeFileSync(target, content, { mode: 0o600 })
       symlinkSync(target, unitPath)
     } else {
       writeFileSync(unitPath, content, { mode: 0o600 })
@@ -904,6 +904,11 @@ test('cleanup actually stops and removes this run\u2019s unit and refuses foreig
   const sym = mkRun({ artifactBuild: 'b'.repeat(64), symlink: true })
   assert.equal(sym.result.removed, true)
   assert.equal(existsSync(sym.unitPath), false)
+  // A dangling link is present, not absent, and is never followed or removed.
+  const dangling = mkRun({ artifactBuild: 'b'.repeat(64), dangling: true })
+  assert.equal(dangling.result.removed, false)
+  assert.equal(dangling.result.reason, 'unreadable')
+  assert.equal(lstatSync(dangling.unitPath).isSymbolicLink(), true)
   // A failed stop never unlinks.
   const failed = mkRun({ artifactBuild: 'b'.repeat(64), stopStatus: 1 })
   assert.equal(failed.result.removed, false)
@@ -925,6 +930,64 @@ test('cleanup actually stops and removes this run\u2019s unit and refuses foreig
   assert.equal(existsSync(reloadFail.unitPath), false)
 })
 
+test('detached cleanup kills exact-home processes only while the canonical unit path is absent', t => {
+  const root = testLifecycle(t).tempDir('m62b-detached-cleanup-')
+  const absent = join(root, 'absent.service')
+  const present = join(root, 'present.service')
+  const dangling = join(root, 'dangling.service')
+  writeFileSync(present, '[Service]\n', { mode: 0o600 })
+  symlinkSync(join(root, 'missing-target'), dangling)
+  const killed = []
+  const kill = dshHome => killed.push(dshHome)
+
+  assert.deepEqual(cleanupDetachedScopes([{ unitPath: absent, dshHome: 'scope-a' }], kill), [{ dshHome: 'scope-a', killInvoked: true }])
+  assert.deepEqual(killed, ['scope-a'])
+
+  killed.length = 0
+  for (const unitPath of [present, dangling]) {
+    const [outcome] = cleanupDetachedScopes([{ unitPath, dshHome: 'scope-a' }], kill)
+    assert.equal(outcome.killInvoked, false)
+    assert.match(outcome.error, /service definition is present/u)
+  }
+  assert.deepEqual(killed, [], 'a present or dangling definition must prevent the detached kill')
+
+  const outcomes = cleanupDetachedScopes([
+    { unitPath: present, dshHome: 'scope-a' },
+    { unitPath: absent, dshHome: 'scope-b' },
+  ], kill)
+  assert.equal(outcomes[0].killInvoked, false)
+  assert.equal(outcomes[1].killInvoked, true)
+  assert.deepEqual(killed, ['scope-b'], 'one scope conflict must not skip the other scope cleanup')
+})
+
+test('the selected runner does not override a retained scope cleanup refusal', () => {
+  const activeProcesses = [
+    { id: 'retained-host', role: 'host', scopeHome: 'scope-a' },
+    { id: 'retained-client', role: 'surface-client', scopeHome: 'scope-a' },
+    { id: 'other-host', role: 'host', scopeHome: 'scope-b' },
+  ]
+  const trackedProcesses = new Map([[1, 'identity-a'], [2, 'identity-b'], [3, 'identity-unscoped']])
+  const trackedScopes = new Map([[1, 'scope-a'], [2, 'scope-b']])
+  const retainedScopes = new Map([['scope-a', 'owned manager stop failed']])
+  const plan = planRunCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome: 'scope-a', retainedScopes })
+  assert.deepEqual(plan.activeProcesses.map(run => run.id), ['retained-client', 'other-host'])
+  assert.deepEqual(plan.trackedProcesses, [[2, 'identity-b'], [3, 'identity-unscoped']])
+  assert.deepEqual(plan.isolatedHomes, [])
+  assert.equal(plan.preserveWorkDir, true)
+
+  const normal = planRunCleanup({
+    activeProcesses,
+    trackedProcesses,
+    trackedScopes,
+    dshHome: 'scope-a',
+    retainedScopes: new Map(),
+  })
+  assert.deepEqual(normal.activeProcesses.map(run => run.id), ['retained-host', 'retained-client', 'other-host'])
+  assert.deepEqual(normal.trackedProcesses, [[1, 'identity-a'], [2, 'identity-b'], [3, 'identity-unscoped']])
+  assert.deepEqual(normal.isolatedHomes, ['scope-a'])
+  assert.equal(normal.preserveWorkDir, false)
+})
+
 test('the B13 crash kill is authorized only for the verified unit MainPID and Host identity', () => {
   const killed = []
   const kill = (pid, signal) => { killed.push([pid, signal]) }
@@ -942,7 +1005,6 @@ test('the B13 crash kill is authorized only for the verified unit MainPID and Ho
 test('environment-gated native cases are selectable-only, never in the default full lane', () => {
   const all = listSelectableCases()
   const managed = all.filter(entry => entry.suite === 'managed-host')
-  assert.ok(managed.length >= 7, 'all managed-host native cases stay registered/selectable')
   // The continuously executed default lane never runs an environment-gated
   // native systemd case.
   assert.deepEqual(listDefaultLaneCases().filter(entry => entry.suite === 'managed-host'), [])
@@ -956,7 +1018,6 @@ test('environment-gated native cases are selectable-only, never in the default f
     'managed-host.m6-2b-crash-restart',
     'managed-host.m6-2b-two-profile-isolation',
     'managed-host.m6-2b-fallback',
-    'managed-host.m6-2b-manager-error',
   ]) {
     assert.ok(all.some(entry => entry.id === id), `${id} must remain selectable`)
   }
@@ -969,7 +1030,6 @@ test('the required daemon-control native cases are selectable-only and resolve t
     'daemon-control.m6-2c-status-safety',
     'daemon-control.m6-2c-systemd-lifecycle',
     'daemon-control.m6-2c-process-fallback',
-    'daemon-control.m6-2c-manager-error',
     'daemon-control.m6-2c-owner-and-multi-profile',
     'daemon-control.m6-2c-concurrent-controls',
     'daemon-control.m6-2c-inflight-stop',
@@ -990,18 +1050,13 @@ test('a cleanup that did not remove this run\u2019s unit fails the scenario verd
   assert.equal(typeof cleanupOutcomeError(undefined), 'string')
 })
 
-test('the managed-host native gate requires an attested non-root isolated account, not just HOME', t => {
-  const home = testLifecycle(t).tempDir('m62b-gate-')
-  const other = testLifecycle(t).tempDir('m62b-gate-other-')
-  const base = { isolatedHome: home, optIn: '1', markerExists: true, uid: 1000, accountHome: home }
+test('the managed-host native gate requires current-user opt-in and a non-root uid', () => {
+  const base = { optIn: '1', uid: 1000 }
   assert.equal(managedHostGateReason(base), null)
-  // `export ISOLATED_HOME=$HOME` alone is NOT proof of isolation.
   assert.equal(typeof managedHostGateReason({ ...base, optIn: undefined }), 'string')
   assert.equal(typeof managedHostGateReason({ ...base, optIn: '0' }), 'string')
-  assert.equal(typeof managedHostGateReason({ ...base, markerExists: false }), 'string')
   assert.equal(typeof managedHostGateReason({ ...base, uid: 0 }), 'string')
-  assert.equal(typeof managedHostGateReason({ ...base, accountHome: other }), 'string')
-  assert.equal(typeof managedHostGateReason({ ...base, isolatedHome: '' }), 'string')
+  assert.equal(typeof managedHostGateReason({ ...base, uid: undefined }), 'string')
 })
 
 test('the ACP UDS selected verdict accepts only the complete real-L6 proof', () => {

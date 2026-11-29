@@ -187,6 +187,7 @@ export function createSplitProcessScope() {
   class EntryProcess {
     constructor(role, entry, options) {
       this.role = role
+      this.scopeHome = options.env?.DSH_HOME
       this.records = []
       this.stderr = ''
       this.exited = false
@@ -328,6 +329,7 @@ export function createSplitProcessScope() {
   class SurfaceEntryProcess {
     constructor(entry, options) {
       this.role = 'surface-client'
+      this.scopeHome = options.env?.DSH_HOME
       this.records = []
       this.raw = ''
       this.stderr = ''
