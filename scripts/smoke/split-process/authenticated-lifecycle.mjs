@@ -25,6 +25,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -60,6 +61,7 @@ import {
   waitGone,
 } from '../../lib/split-smoke-processes.mjs'
 import { SplitSmokeAssertionError, SplitSmokeWaitError } from '../../lib/split-smoke-diagnostics.mjs'
+import { withInvalidSignature } from '../../lib/split-smoke-cookie.mjs'
 
 function assert(condition, message) {
   if (!condition) throw new SplitSmokeAssertionError(message)
@@ -474,7 +476,9 @@ export async function runAuthenticatedLifecycle(context) {
     assert((noToken.headers['set-cookie'] ?? []).length === 0, 'T03 no-token /connect minted a Cookie')
     const wrongToken = await rawGet(origin, '/connect?token=deadbeef&interactions=answer')
     assert(wrongToken.status === 401, `T04 wrong-token /connect returned ${String(wrongToken.status)}`)
-    const fakeCookie = await fetchStatus(`${origin}/api/pi-tui.local-host`, { headers: { cookie: 'dsh_session=deadbeef' } })
+    const validCookie = await connectCookie(origin, launch)
+    const forgedCookie = withInvalidSignature(validCookie)
+    const fakeCookie = await fetchStatus(`${origin}/api/pi-tui.local-host`, { headers: { cookie: forgedCookie } })
     assert(fakeCookie.status === 401, `T04 fake Cookie returned ${String(fakeCookie.status)}`)
     const wrongHost = await rawGet(origin, '/api/pi-tui.local-host', { host: 'evil.example' })
     assert(wrongHost.status === 403, `T04 wrong Host authority returned ${String(wrongHost.status)}`)
@@ -483,7 +487,6 @@ export async function runAuthenticatedLifecycle(context) {
     const unauthenticatedIdentity = await fetchStatus(`${origin}/api/pi-tui.local-host`)
     assert([401, 403].includes(unauthenticatedIdentity.status), `T06 unauthenticated identity returned ${String(unauthenticatedIdentity.status)}`)
     assert(!unauthenticatedIdentity.body.includes(hostReady.localHost.instanceId), 'T06 unauthenticated identity leaked the instance id')
-    const validCookie = await connectCookie(origin, launch)
     const identityResponse = await fetchStatus(`${origin}/api/pi-tui.local-host`, { headers: { cookie: validCookie } })
     assert(identityResponse.status === 200, `T02 authenticated identity returned ${String(identityResponse.status)}`)
     assert(/application\/json\b/iu.test(String(identityResponse.headers.get('content-type'))), 'T02 identity response is not JSON')
@@ -500,6 +503,50 @@ export async function runAuthenticatedLifecycle(context) {
       authenticatedIdentity: identityResponse.status,
       generationId: c1Ready.generationId,
     })
+
+    // DS-05: the exact read-only workspace-object route must share the official
+    // admission fence. A positive owner request must reach the real Host stat;
+    // anonymous/forged requests with the SAME legal body must carry no object
+    // facts. This is not the separate workspace/create RPC below.
+    const workspaceObjectRoute = `${origin}/api/pi-tui.workspace-object`
+    const workspaceObjectBody = JSON.stringify({
+      instanceId: hostReady.localHost.instanceId,
+      path: registry.profileRealpath,
+    })
+    const workspaceObjectInit = {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: workspaceObjectBody,
+    }
+    const anonymousObject = await fetchStatus(workspaceObjectRoute, workspaceObjectInit)
+    assert([401, 403].includes(anonymousObject.status),
+      `DS-05 anonymous workspace-object returned ${String(anonymousObject.status)}`)
+    assert(!/device|inode|instanceId|application\/json/u.test(anonymousObject.body),
+      'DS-05 anonymous workspace-object leaked an object fact')
+    const forgedObject = await fetchStatus(workspaceObjectRoute, {
+      ...workspaceObjectInit,
+      headers: { ...workspaceObjectInit.headers, cookie: forgedCookie },
+    })
+    assert([401, 403].includes(forgedObject.status),
+      `DS-05 forged-Cookie workspace-object returned ${String(forgedObject.status)}`)
+    assert(!/device|inode|instanceId|application\/json/u.test(forgedObject.body),
+      'DS-05 forged-Cookie workspace-object leaked an object fact')
+    const hostObjectStat = statSync(registry.profileRealpath, { bigint: true })
+    const authenticatedObject = await fetchStatus(workspaceObjectRoute, {
+      ...workspaceObjectInit,
+      headers: { ...workspaceObjectInit.headers, cookie: validCookie },
+    })
+    assert(authenticatedObject.status === 200,
+      `DS-05 authenticated workspace-object returned ${String(authenticatedObject.status)}`)
+    const objectFacts = JSON.parse(authenticatedObject.body)
+    assert(objectFacts.schema === 1, 'DS-05 workspace-object schema mismatch')
+    assert(objectFacts.instanceId === hostReady.localHost.instanceId,
+      'DS-05 workspace-object answered for another instance')
+    assert(objectFacts.device === String(hostObjectStat.dev), 'DS-05 workspace-object device mismatch')
+    assert(objectFacts.inode === String(hostObjectStat.ino), 'DS-05 workspace-object inode mismatch')
+    trace('ds05-workspace-object', { anonymous: anonymousObject.status, forged: forgedObject.status, authenticated: authenticatedObject.status })
 
     // T06/WS1-06: the SAME admission fence must cover the Workspace Remote
     // namespace, not just the identity route. Each refusal below is decided by
@@ -521,7 +568,7 @@ export async function runAuthenticatedLifecycle(context) {
     const unauthenticatedWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({}))
     assert([401, 403].includes(unauthenticatedWorkspace.status),
       `T06 unauthenticated workspace/create returned ${String(unauthenticatedWorkspace.status)}`)
-    const fakeCookieWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({ cookie: 'dsh_session=deadbeef' }))
+    const fakeCookieWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({ cookie: forgedCookie }))
     assert(fakeCookieWorkspace.status === 401, `T06 fake-Cookie workspace/create returned ${String(fakeCookieWorkspace.status)}`)
     const wrongOriginWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({ origin: 'http://evil.example' }))
     assert(wrongOriginWorkspace.status === 403, `T06 wrong-Origin workspace/create returned ${String(wrongOriginWorkspace.status)}`)

@@ -20,6 +20,7 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
+import { withInvalidSignature } from '../../lib/split-smoke-cookie.mjs'
 
 function assert(condition, message) {
   if (!condition) throw new SplitSmokeAssertionError(message)
@@ -336,11 +337,49 @@ export async function runWebCliM6({ installation, dshHome, trace }) {
     assert(/\bno-store\b/iu.test(exchange.headers.get('cache-control') ?? ''), 'the Web token exchange is not no-store')
     const browserCookie = setCookiePair(exchange)
     assert(browserCookie !== '', 'the official Web token exchange minted no Cookie')
+    const forgedBrowserCookie = withInvalidSignature(browserCookie)
+    const ownerStatusProbe = await requestFresh(`${record.origin}/api/pi-tui.web-control`, { headers: { cookie: browserCookie } })
+    assert(ownerStatusProbe.status === 200, `owner Web status probe returned HTTP ${ownerStatusProbe.status}`)
+    const ownerStatus = JSON.parse(await ownerStatusProbe.text())
+    assert(ownerStatus.schema === 1 && ownerStatus.instanceId === instanceId
+      && ownerStatus.state === 'enabled', 'owner Web status probe did not prove the enabled state')
     const index = await requestFresh(`${record.origin}/`, { headers: { cookie: browserCookie } })
     const indexBody = await index.text()
     assert(index.status === 200, `the authenticated Web shell returned HTTP ${index.status}`)
     assert(indexBody.includes('__ModuleLoader__'), 'the authenticated Web shell carries no official module bootstrap')
     trace('m6-web-cli-url', { exchange: exchange.status, index: index.status, tokenPresent: true, tokenPersisted: false })
+
+    // DS-05: with Web really enabled, a legal `url` operation must still be
+    // refused without Owner admission. HTTP status alone is not enough: no
+    // response may carry the URL or its token.
+    const urlBody = JSON.stringify({ schema: 1, instanceId, op: 'url' })
+    for (const [label, headers] of [
+      ['anonymous', { 'content-type': 'application/json' }],
+      ['forged', { 'content-type': 'application/json', cookie: forgedBrowserCookie }],
+    ]) {
+      const urlProbe = await requestFresh(`${record.origin}/api/pi-tui.web-control`, {
+        method: 'POST',
+        headers,
+        body: urlBody,
+      })
+      assert([401, 403].includes(urlProbe.status), `DS-05 ${label} url POST was not refused: HTTP ${urlProbe.status}`)
+      const body = await urlProbe.text()
+      assert(!body.includes(token) && !/\btoken=/iu.test(body), `DS-05 ${label} url POST leaked credential material`)
+      assert(!/^https?:\/\//iu.test(body.trim()), `DS-05 ${label} url POST leaked an authenticated URL`)
+      assert(!/"(?:url|instanceId)"/iu.test(body), `DS-05 ${label} url POST projected a success payload`)
+      assertExactLine(runCli(installation, ['web', 'status']), 'web=enabled',
+        `DS-05 Web status after ${label} url POST`)
+    }
+    for (const [label, headers] of [
+      ['anonymous', {}],
+      ['forged', { cookie: forgedBrowserCookie }],
+    ]) {
+      const enabledStatusProbe = await requestFresh(`${record.origin}/api/pi-tui.web-control`, { headers })
+      assert([401, 403].includes(enabledStatusProbe.status),
+        `DS-05 ${label} GET while Web enabled returned HTTP ${enabledStatusProbe.status}`)
+      const enabledStatusText = await enabledStatusProbe.text()
+      assert(!/\benabled\b|\btoken=/iu.test(enabledStatusText), `DS-05 ${label} GET projected enabled Web state`)
+    }
 
     // A cross-site request carrying a real browser Cookie must still be refused
     // by the official Origin/Sec-Fetch fence and must not toggle Web.
@@ -378,6 +417,36 @@ export async function runWebCliM6({ installation, dshHome, trace }) {
     const afterDisable = statusFields(runCli(installation, ['daemon', 'status']))
     assert(afterDisable.host === 'ready' && afterDisable.pid === String(hostPid) && afterDisable.instance === instanceId.slice(0, 8),
       `Web disable changed the Host identity: ${JSON.stringify(afterDisable)}`)
+
+    // The same recognized Cookie pair that proved owner access while enabled
+    // must remain valid after disable, so changing only its signature tests the
+    // signature boundary rather than an unrecognized Cookie name.
+    const disabledOwnerStatus = await requestFresh(`${record.origin}/api/pi-tui.web-control`, { headers: { cookie: browserCookie } })
+    assert(disabledOwnerStatus.status === 200, `owner Web status after disable returned HTTP ${disabledOwnerStatus.status}`)
+    const disabledOwnerPayload = JSON.parse(await disabledOwnerStatus.text())
+    assert(disabledOwnerPayload.schema === 1 && disabledOwnerPayload.instanceId === instanceId
+      && disabledOwnerPayload.state === 'disabled', 'owner Web status after disable did not prove the disabled state')
+
+    const disabledForgedGet = await requestFresh(`${record.origin}/api/pi-tui.web-control`, { headers: { cookie: forgedBrowserCookie } })
+    assert([401, 403].includes(disabledForgedGet.status),
+      `signature-invalid Web GET after disable was not refused: HTTP ${disabledForgedGet.status}`)
+    const disabledForgedGetText = await disabledForgedGet.text()
+    assert(!/\benabled\b|\bdisabled\b|\btoken=/iu.test(disabledForgedGetText),
+      'signature-invalid Web GET after disable projected Web state')
+    assertExactLine(runCli(installation, ['web', 'status']), 'web=disabled', 'web status after signature-invalid GET')
+
+    const disabledForgedEnable = await requestFresh(`${record.origin}/api/pi-tui.web-control`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: forgedBrowserCookie },
+      body: JSON.stringify({ schema: 1, instanceId, op: 'enable' }),
+    })
+    assert([401, 403].includes(disabledForgedEnable.status),
+      `signature-invalid Web enable was not refused: HTTP ${disabledForgedEnable.status}`)
+    const disabledForgedEnableText = await disabledForgedEnable.text()
+    assert(!/\benabled\b|\bdisabled\b|\btoken=/iu.test(disabledForgedEnableText),
+      'signature-invalid Web enable projected Web state')
+    assertExactLine(runCli(installation, ['web', 'status']), 'web=disabled', 'web status after signature-invalid enable')
+
     const afterDisableRoot = await requestFresh(`${record.origin}/`)
     assert(afterDisableRoot.status === 404, `the SPA root still answers after disable: HTTP ${afterDisableRoot.status}`)
     await afterDisableRoot.body?.cancel()
