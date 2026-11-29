@@ -2574,7 +2574,7 @@ class OwnedNativeSession implements NativeSession {
       if (released) return
       terminal(staleResult())
     }))
-    for (const off of offs) this.subscriptions.add(off)
+    this.subscriptions.add(release)
     read()
     return release
   }
