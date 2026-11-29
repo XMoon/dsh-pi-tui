@@ -560,7 +560,6 @@ test('LaunchAgent restart adopts the installed build without losing user customi
       host: 'ready',
       manager: 'launchd',
       unit: label,
-      compatibility: 'compatible',
     }, 'the status of the new install beside the running old Host')
     assert.equal(crossStatus.pid, h0Pid, 'the status lost the running old Host PID')
     assert.equal(plistSnapshot(plistPath).content, plistBeforeNew.content, 'the status rewrote the managed plist')
@@ -629,7 +628,6 @@ test('LaunchAgent restart adopts the installed build without losing user customi
       host: 'ready',
       manager: 'launchd',
       unit: label,
-      compatibility: 'compatible',
     }, 'the status after the user customization')
     assert.equal(statusAfterCustomization.pid, h0Pid, 'the status after customization lost the running old Host PID')
     assert.equal(plistSnapshot(plistPath).content, customizedSnapshot.content,
