@@ -73,6 +73,11 @@ export function waitForFileLine(file: string, pattern: RegExp, deadlineMs: numbe
     timer = setTimeout(() => {
       clearTimeout(deferredTimer)
       clearImmediate(deferredCheck)
+      // FSEvents may drop or delay the notification while the file already
+      // satisfies the wait. The deadline must re-read the authoritative content
+      // before rejecting, exactly like an event callback would.
+      check()
+      if (settled) return
       let content: string
       try {
         content = existsSync(file) ? readFileSync(file, 'utf8') : '(the file does not exist)'
