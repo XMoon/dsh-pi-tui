@@ -60,9 +60,6 @@ export const LAUNCHD_CUSTOMIZATION = Object.freeze({
   value: 'keep-me',
   comment: 'user-maintained-launch-agent-comment',
 })
-/** Fixed cleanup action order; the helper fallback is the LAST resort. */
-export const NATIVE_CLEANUP_ACTIONS = Object.freeze(['official-stop', 'official-uninstall', 'helper-reclaim'])
-
 const INSPECTION_FILE_STATES = Object.freeze(['absent', 'owned', 'foreign', 'unverifiable'])
 const MANAGER_STATES = Object.freeze(['not-loaded', 'inactive', 'active', 'unknown'])
 const KERNEL_STATES = Object.freeze(['alive', 'gone', 'different', 'unknown'])
@@ -811,26 +808,6 @@ export function nativeObservationCommitAllowed({ lifecycleClosed, cleanupOwned =
 }
 
 /**
- * The native-only cleanup plan. Official stop/uninstall are used only for an
- * owned, verified definition of THIS run; unknown/foreign state goes straight
- * to the helper, which still has to re-prove ownership before it acts.
- */
-export function planNativeCleanup({ reservation, observation } = {}) {
-  validateReservationFacts(reservation)
-  const observed = validateServiceObservation(observation)
-  if (observed.state === 'reserved-but-absent' || observed.state === 'removed') {
-    return Object.freeze({ actions: Object.freeze([]), reason: observed.state })
-  }
-  if (observed.state === 'unverifiable') {
-    return Object.freeze({ actions: Object.freeze(['helper-reclaim']), reason: 'NATIVE_SERVICE_UNVERIFIABLE' })
-  }
-  const actions = observed.state === 'managed-active'
-    ? ['official-stop', 'official-uninstall', 'helper-reclaim']
-    : ['official-uninstall', 'helper-reclaim']
-  return Object.freeze({ actions: Object.freeze(actions), reason: observed.state })
-}
-
-/**
  * The ONE single-CLI owner used by the Supervisor. The caller keeps the
  * persistent slot state; this function only enforces: one in-flight child,
  * no spawn after the lifecycle closed (unless this is the cleanup owner), no
@@ -963,19 +940,8 @@ export async function cleanupNativeService({
   } catch {
     return await failCleanup('NATIVE_MANAGER_OBSERVATION_FAILED')
   }
-  const plan = planNativeCleanup({ reservation: facts, observation })
-  const runVerb = async verb => {
-    try {
-      await runOfficialVerb(verb)
-      return { settled: true, unquiesced: null, detail: 'exited-0' }
-    } catch (error) {
-      const unquiesced = isNativeDaemonUnquiesced(error)
-      if (unquiesced !== null) {
-        return { settled: false, unquiesced, detail: `unquiesced:${String(unquiesced.pid ?? 'unknown')}` }
-      }
-      return { settled: true, unquiesced: null, detail: `failed:${String(error?.code ?? 'NATIVE_DAEMON_FAILED')}` }
-    }
-  }
+  const initiallyActive = observation.state === 'managed-active'
+  const initiallyInstalled = initiallyActive || observation.state === 'installed-inactive'
   // Every official mutation is admitted against the LATEST observation. A
   // manager/source/currentness drift after `stop` must never be followed by an
   // `uninstall` request; the helper preserve path owns that decision.
@@ -983,36 +949,42 @@ export async function cleanupNativeService({
     const decision = allowNativeMutation({ reservation: facts, observation, verb })
     if (!decision.allowed) {
       cleanup[field] = `not-admitted:${String(decision.reason)}`
-      return { settled: true, unquiesced: null, detail: cleanup[field] }
+      return null
     }
-    const result = await runVerb(verb)
-    cleanup[field] = result.detail
-    return result
+    try {
+      await runOfficialVerb(verb)
+      cleanup[field] = 'exited-0'
+      return null
+    } catch (error) {
+      const unquiesced = isNativeDaemonUnquiesced(error)
+      if (unquiesced !== null) {
+        cleanup[field] = `unquiesced:${String(unquiesced.pid ?? 'unknown')}`
+        return unquiesced
+      }
+      cleanup[field] = `failed:${String(error?.code ?? 'NATIVE_DAEMON_FAILED')}`
+      return null
+    }
   }
-  if (plan.actions.includes('official-stop')) {
-    const stopped = await runAdmittedVerb('stop', 'officialStop')
+  if (initiallyActive) {
+    const unquiesced = await runAdmittedVerb('stop', 'officialStop')
     // An unquiesced stop is a sticky exact-child obligation: no next official
     // verb, no helper reclaim, no clean verdict.
-    if (stopped.unquiesced !== null) return await failCleanup('NATIVE_CLI_NOT_QUIESCED')
-    if (stopped.settled) {
-      try {
-        observation = validateServiceObservation(await observe())
-        adopt(observation)
-      } catch {
-        return await failCleanup('NATIVE_MANAGER_OBSERVATION_FAILED')
-      }
+    if (unquiesced !== null) return await failCleanup('NATIVE_CLI_NOT_QUIESCED')
+    try {
+      observation = validateServiceObservation(await observe())
+      adopt(observation)
+    } catch {
+      return await failCleanup('NATIVE_MANAGER_OBSERVATION_FAILED')
     }
   }
-  if (plan.actions.includes('official-uninstall')) {
-    const uninstalled = await runAdmittedVerb('uninstall', 'officialUninstall')
-    if (uninstalled.unquiesced !== null) return await failCleanup('NATIVE_CLI_NOT_QUIESCED')
-    if (uninstalled.settled) {
-      try {
-        observation = validateServiceObservation(await observe())
-        adopt(observation)
-      } catch {
-        return await failCleanup('NATIVE_MANAGER_OBSERVATION_FAILED')
-      }
+  if (initiallyInstalled) {
+    const unquiesced = await runAdmittedVerb('uninstall', 'officialUninstall')
+    if (unquiesced !== null) return await failCleanup('NATIVE_CLI_NOT_QUIESCED')
+    try {
+      observation = validateServiceObservation(await observe())
+      adopt(observation)
+    } catch {
+      return await failCleanup('NATIVE_MANAGER_OBSERVATION_FAILED')
     }
   }
   if (observation.state !== 'removed' && observation.state !== 'reserved-but-absent') {
@@ -1022,7 +994,6 @@ export async function cleanupNativeService({
         ...facts,
         fileIdentity: current.fileIdentity ?? null,
         verifiedHostIdentities: current.hostIdentities ?? [],
-        generation: current.generation,
       })
     } catch {
       return await failCleanup('NATIVE_SERVICE_RECLAIM_FAILED')
@@ -1054,69 +1025,31 @@ export async function cleanupNativeService({
     cleanup,
   }
   await writeRecord(current)
-  const hostIdentities = Array.isArray(current.hostIdentities) ? current.hostIdentities : []
-  const hostsGone = []
-  for (const identity of hostIdentities) {
-    const factsOfHost = validateHostIdentity(identity)
-    hostsGone.push({
-      pid: factsOfHost.pid,
-      kernelIdentity: factsOfHost.kernelIdentity,
-      status: await probeHostKernel(factsOfHost),
-    })
-  }
-  const clientsGone = await probeClients()
-  const verdict = classifyNativeCleanup({
-    observation: current.observed,
-    hostIdentities,
-    hostsGone,
-    clientsGone,
-  })
-  current = {
-    ...current,
-    cleanup: { ...cleanup, ...(verdict.clean ? {} : { reason: verdict.reasons.join(',') }) },
-  }
-  await writeRecord(current)
-  return Object.freeze({ clean: verdict.clean, reason: verdict.clean ? null : verdict.reasons.join(','), record: current })
-}
-
-/**
- * The terminal cleanup verdict. A Scene root may be removed only when the
- * service is confirmed removed/absent and every recorded Host/Client identity
- * is proven gone or replaced by a different kernel process.
- */
-export function classifyNativeCleanup({ observation, hostIdentities = [], hostsGone = [], clientsGone = [] } = {}) {
-  const observed = validateServiceObservation(observation)
   const reasons = []
-  if (observed.state !== 'removed' && observed.state !== 'reserved-but-absent') {
+  if (observation.state !== 'removed' && observation.state !== 'reserved-but-absent') {
     reasons.push('NATIVE_SERVICE_NOT_REMOVED')
   }
-  if (!Array.isArray(hostsGone)) fail('NATIVE_CONTRACT_INVALID', 'hostsGone must be an array')
-  if (!Array.isArray(clientsGone)) fail('NATIVE_CONTRACT_INVALID', 'clientsGone must be an array')
-  const recorded = new Map()
+  const hostIdentities = Array.isArray(current.hostIdentities) ? current.hostIdentities : []
   for (const identity of hostIdentities) {
-    const facts = validateHostIdentity(identity)
-    recorded.set(`${facts.pid}:${facts.kernelIdentity}`, facts)
-  }
-  const covered = new Set()
-  for (const host of hostsGone) {
-    const source = requireObject(host, 'hostsGone entry', 'NATIVE_CONTRACT_INVALID')
-    const pid = requirePositiveInteger(source.pid, 'hostsGone.pid', 'NATIVE_CONTRACT_INVALID')
-    const kernelIdentity = requireNonEmptyString(source.kernelIdentity, 'hostsGone.kernelIdentity', 'NATIVE_CONTRACT_INVALID')
-    const status = requireOneOf(source.status, KERNEL_STATES, 'hostsGone.status', 'NATIVE_CONTRACT_INVALID')
-    const key = `${pid}:${kernelIdentity}`
-    if (!recorded.has(key)) continue
-    covered.add(key)
+    const factsOfHost = validateHostIdentity(identity)
+    const status = requireOneOf(await probeHostKernel(factsOfHost), KERNEL_STATES, 'host kernel.status', 'NATIVE_CONTRACT_INVALID')
     if (status !== 'gone' && status !== 'different') reasons.push('MANAGED_HOST_STILL_ALIVE')
   }
-  for (const key of recorded.keys()) {
-    if (!covered.has(key)) reasons.push('MANAGED_HOST_UNPROVEN')
-  }
+  const clientsGone = await probeClients()
+  if (!Array.isArray(clientsGone)) fail('NATIVE_CONTRACT_INVALID', 'clientsGone must be an array')
   for (const client of clientsGone) {
     const source = requireObject(client, 'clientsGone entry', 'NATIVE_CONTRACT_INVALID')
     requireNonEmptyString(source.label, 'clientsGone.label', 'NATIVE_CONTRACT_INVALID')
     if (source.gone !== true) reasons.push('NATIVE_CLIENT_STILL_ALIVE')
   }
-  return Object.freeze({ clean: reasons.length === 0, reasons: Object.freeze(reasons) })
+  const clean = reasons.length === 0
+  const reason = clean ? null : reasons.join(',')
+  current = {
+    ...current,
+    cleanup: { ...cleanup, ...(clean ? {} : { reason }) },
+  }
+  await writeRecord(current)
+  return Object.freeze({ clean, reason, record: current })
 }
 
 /**
