@@ -1020,11 +1020,12 @@ Manager lifecycle, while a Client-only surface revision never touches a Host
 fiber.
 
 The Host-only readiness audit requires every official Session-serving row and
-the built-in row to be ACTIVE, checks the official and private Typert
-`serviceKey`/`namespace` bindings, and requires both `piTuiHostReady` and
-`piTuiPerformanceReady` before it publishes the authenticated B1 identity. A
-missing row, artifact, binding or readiness gate fails Host startup before any
-identity is published.
+the built-in row to be ACTIVE and checks the official Typert
+`serviceKey`/`namespace` bindings. The built-in Host Runtime verifies its private
+bindings before publishing `piTuiHostReady`; the Host entry requires that marker,
+`piTuiPerformanceReady`, and the actual live required services. A missing row,
+artifact, binding or readiness gate fails Host startup before any authenticated
+B1 identity is published.
 
 ### Canonical TUI preferences and migration
 

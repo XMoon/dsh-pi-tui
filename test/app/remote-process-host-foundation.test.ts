@@ -23,12 +23,6 @@ import {
 } from '../../src/app/remote-process/host-bootstrap.ts'
 import { REMOTE_HOST_PREREQUISITE_SERVICES } from '../../src/app/remote/host-prerequisites.ts'
 import { PI_TUI_HOST_READY_SERVICE } from '../../src/app/host/pi-tui-host-runtime.ts'
-import { PI_TUI_FILE_REFERENCES_NAMESPACE } from '../../src/runtime/remote/pi-tui-file-reference-contract.ts'
-import { PI_TUI_TERMINAL_PROGRESS_NAMESPACE } from '../../src/runtime/remote/pi-tui-terminal-progress-contract.ts'
-import { PI_TUI_WEB_ACCESS_NAMESPACE } from '../../src/runtime/remote/pi-tui-web-access-contract.ts'
-import { PI_TUI_ACP_ACCESS_NAMESPACE } from '../../src/runtime/remote/pi-tui-acp-access-contract.ts'
-import { PI_TUI_SKILLS_NAMESPACE } from '../../src/runtime/remote/pi-tui-skills-contract.ts'
-import { PI_TUI_AUTHORIZATION_NAMESPACE } from '../../src/runtime/remote/pi-tui-authorization-contract.ts'
 import { PI_TUI_CREDENTIAL_RECORDS_NAMESPACE } from '../../src/runtime/remote/pi-tui-credential-records-contract.ts'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../../src/app/host/features/web-roster.ts'
 import { PI_TUI_SESSION_POLICY_NAMESPACE } from '../../src/runtime/remote/pi-tui-session-policy-contract.ts'
@@ -1093,27 +1087,15 @@ function hostContext(rows: FixtureRow[], overrides: Record<string, unknown> = {}
   // The Workspace Controller's own child Remote owner of the `directoryPicker`
   // namespace, published under the child service key.
   services.set('directoryPickerController', typertService('directoryPickerController', 'directoryPicker'))
-  services.set('piTuiFileReferences', typertService('piTuiFileReferences', PI_TUI_FILE_REFERENCES_NAMESPACE))
-  services.set('piTuiTerminalProgress', {
-    ...typertService('piTuiTerminalProgress', PI_TUI_TERMINAL_PROGRESS_NAMESPACE),
-    records: new Map(),
-  })
-  services.set('piTuiWebAccess', typertService('piTuiWebAccess', PI_TUI_WEB_ACCESS_NAMESPACE))
-  services.set('piTuiAcpAccess', typertService('piTuiAcpAccess', PI_TUI_ACP_ACCESS_NAMESPACE))
-  services.set('piTuiSkills', {
-    ...typertService('piTuiSkills', PI_TUI_SKILLS_NAMESPACE),
-    activeSubscriptions: 0,
-  })
-  services.set('piTuiAuthorization', {
-    ...typertService('piTuiAuthorization', PI_TUI_AUTHORIZATION_NAMESPACE),
-    activeAttempts: 0,
-  })
-  services.set(PI_TUI_CREDENTIAL_RECORDS_NAMESPACE,
-    typertService(PI_TUI_CREDENTIAL_RECORDS_NAMESPACE, PI_TUI_CREDENTIAL_RECORDS_NAMESPACE))
-  services.set(PI_TUI_SESSION_POLICY_NAMESPACE,
-    typertService(PI_TUI_SESSION_POLICY_NAMESPACE, PI_TUI_SESSION_POLICY_NAMESPACE))
-  services.set(PI_TUI_DEFAULT_MODEL_NAMESPACE,
-    typertService(PI_TUI_DEFAULT_MODEL_NAMESPACE, PI_TUI_DEFAULT_MODEL_NAMESPACE))
+  services.set('piTuiFileReferences', {})
+  services.set('piTuiTerminalProgress', { records: new Map() })
+  services.set('piTuiWebAccess', {})
+  services.set('piTuiAcpAccess', {})
+  services.set('piTuiSkills', { activeSubscriptions: 0 })
+  services.set('piTuiAuthorization', { activeAttempts: 0 })
+  services.set(PI_TUI_CREDENTIAL_RECORDS_NAMESPACE, {})
+  services.set(PI_TUI_SESSION_POLICY_NAMESPACE, {})
+  services.set(PI_TUI_DEFAULT_MODEL_NAMESPACE, {})
   services.set(PI_TUI_HOST_READY_SERVICE, {})
   services.set('piTuiPerformanceReady', {})
   for (const [name, value] of Object.entries(overrides)) services.set(name, value)
@@ -1383,7 +1365,6 @@ test('a duplicated or inactive protected row still fails even with fiber UIDs pr
 test('the Host status reports live terminal-progress subscribers, not a cached flag', () => {
   const watched = hostContext(baselineRows(), {
     piTuiTerminalProgress: {
-      ...typertService('piTuiTerminalProgress', PI_TUI_TERMINAL_PROGRESS_NAMESPACE),
       records: new Map([['watched-session', { subscribers: new Set([{}, {}]) }]]),
     },
   })
@@ -1419,6 +1400,12 @@ test('a missing foundation row, a missing binding or a duplicate row fails the a
   assert.throws(
     () => collectHostEntryStatus(missingReady, { profile: 'pi-tui' }),
     /piTuiHostReady/u,
+  )
+  const missingPrivateService = hostContext(baselineRows(), { piTuiFileReferences: undefined })
+  assert.throws(
+    () => collectHostEntryStatus(missingPrivateService, { profile: 'pi-tui' }),
+    /piTuiFileReferences/u,
+    'a missing live private service must fail even when the readiness marker exists',
   )
 })
 
