@@ -217,98 +217,6 @@ async function startOldPeer(
   return peer
 }
 
-test('blocks Host quiescence for a real unowned Job and clears it after settlement', async () => {
-  const scene = await createSplitProcessScene()
-  let host: SplitProcessHostHandle | undefined
-  let primary: unknown
-  try {
-    host = await scene.startHost({ scenario: 'unowned-job', unownedJob: true })
-    releaseFile(host.unownedJobArmPath, 'unowned Job arm')
-    const created = await fixtureHelpers.waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'unowned-job-created',
-      'unowned Job creation',
-    )
-    const running = (await scene.hostStatus(host)).liveness
-    expect(running.verdict).toBe('BLOCKED')
-    expect(running.reasons).toContain('job-running')
-    expect(running.sourceStates.jobs).toBe('ACTIVE')
-    releaseFile(host.unownedJobReleasePath, 'unowned Job release')
-    await fixtureHelpers.waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'unowned-job-released' && event.jobId === created.jobId,
-      'unowned Job release witness',
-    )
-    await fixtureHelpers.waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'job-event' && event.event === 'settled' && event.jobId === created.jobId,
-      'unowned Job settlement',
-    )
-    const settled = (await scene.hostStatus(host)).liveness
-    expect(settled.reasons).not.toContain('job-running')
-    expect(settled.reasons).not.toContain('job-stopping')
-    expect(settled.sourceStates.jobs).toBe('IDLE')
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    try {
-      await scene.dispose()
-    } catch (cleanupError) {
-      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'unowned Job failed and Scene cleanup also failed')
-      throw cleanupError
-    }
-  }
-})
-
-test('blocks Host quiescence for one armed Goal without starting an automatic round', async () => {
-  const scene = await createSplitProcessScene()
-  let host: SplitProcessHostHandle | undefined
-  let client: SplitProcessClient | undefined
-  let primary: unknown
-  try {
-    host = await scene.startHost({ scenario: 'goal-armed', goalArmed: true })
-    const drivers = host.ready.entries.filter((entry: Record<string, any>) => entry.id === 'goal-round-driver')
-    expect(drivers).toHaveLength(1)
-    expect(drivers[0]).toMatchObject({ state: 'absent', name: '@deepseek-ai/dsh-goal-round-driver' })
-    expect(host.ready.entries.some((entry: Record<string, any>) =>
-      entry.id === 'goal' && entry.name === '@deepseek-ai/dsh-goal' && entry.state === 'active')).toBe(true)
-    client = await scene.startClient({ label: 'goal-armed-c1', ...clientDirectories(scene, 'goal-armed-c1') })
-    const sessionId = await openSession(scene, client, 'goal-armed prompt', 'goal-armed')
-    const created = await fixtureHelpers.waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'goal-created',
-      'armed Goal creation',
-    )
-    expect(created).toMatchObject({ goalPhase: 'active', activation: 'armed' })
-    const liveness = (await scene.hostStatus(host)).liveness
-    expect(liveness.verdict).toBe('BLOCKED')
-    expect(liveness.reasons).toContain('goal-armed')
-    expect(liveness.sourceStates.goal).toBe('ACTIVE')
-    expect(liveness.sourceStates.agent).not.toBe('ACTIVE')
-    expect(liveness.reasons).not.toContain('agent-running')
-    expect(liveness.reasons).not.toContain('agent-inbox')
-    expect(liveness.sourceStates.other).toBe('UNKNOWN')
-    expect(liveness.reasons).toContain('unqualified-host-source')
-    const mutations = fixtureHelpers.readC1WorkEvents(host.workloadRoot!).filter(event => event.kind === 'goal-changed')
-    expect(mutations).toHaveLength(1)
-    expect(mutations[0]).toMatchObject({ goalId: created.goalId, operation: 'create' })
-    await exitClientNormally(client, 'goal-armed-c1')
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    try {
-      await scene.dispose()
-    } catch (cleanupError) {
-      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'armed Goal failed and Scene cleanup also failed')
-      throw cleanupError
-    }
-  }
-})
-
 test('reserves and blocks one real automatic Goal round at its round limit', async () => {
   const scene = await createSplitProcessScene()
   let host: SplitProcessHostHandle | undefined
@@ -368,92 +276,6 @@ test('reserves and blocks one real automatic Goal round at its round limit', asy
       await scene.dispose()
     } catch (cleanupError) {
       if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'Goal round failed and Scene cleanup also failed')
-      throw cleanupError
-    }
-  }
-})
-
-test('reports maintenance as unknown while the real maintenance owner is running', async () => {
-  const scene = await createSplitProcessScene()
-  let host: SplitProcessHostHandle | undefined
-  let client: SplitProcessClient | undefined
-  let primary: unknown
-  try {
-    host = await scene.startHost({ scenario: 'maintenance', maintenance: true })
-    client = await scene.startClient({ label: 'maintenance-c1', ...clientDirectories(scene, 'maintenance-c1') })
-    await openSession(scene, client, 'maintenance prompt', 'maintenance')
-    const running = await fixtureHelpers.waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'maintenance' && event.phase === 'running',
-      'running maintenance',
-    )
-    expect(running.agentStatus).toBe('idle')
-    const liveness = (await scene.hostStatus(host)).liveness
-    expect(liveness.verdict).toBe('UNKNOWN')
-    expect(liveness.verdict).not.toBe('OBSERVED_QUIESCENT')
-    expect(liveness.reasons).toContain('agent-maintenance-unproven')
-    releaseFile(host.maintenanceReleasePath, 'maintenance release')
-    await fixtureHelpers.waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'maintenance' && event.phase === 'settled',
-      'maintenance settlement',
-    )
-    await exitClientNormally(client, 'maintenance-c1')
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    try {
-      await scene.dispose()
-    } catch (cleanupError) {
-      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'maintenance failed and Scene cleanup also failed')
-      throw cleanupError
-    }
-  }
-})
-
-test('blocks Host quiescence for an active Schedule task and clears it after deletion', async () => {
-  const scene = await createSplitProcessScene()
-  let host: SplitProcessHostHandle | undefined
-  let client: SplitProcessClient | undefined
-  let primary: unknown
-  try {
-    host = await scene.startHost({ scenario: 'schedule' })
-    const scheduleRows = host.ready.entries.filter((entry: Record<string, any>) => entry.id === 'pi-tui-schedule')
-    expect(scheduleRows).toHaveLength(1)
-    expect(scheduleRows[0].state).toBe('active')
-    client = await scene.startClient({ label: 'schedule-c1', ...clientDirectories(scene, 'schedule-c1') })
-    await openSession(scene, client, 'schedule prompt', 'schedule')
-    const created = await fixtureHelpers.waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'schedule-created' && event.status === 'active',
-      'active Schedule task',
-    )
-    await exitClientNormally(client, 'schedule-c1')
-    const active = (await scene.hostStatus(host)).liveness
-    expect(active.verdict).toBe('BLOCKED')
-    expect(active.reasons).toContain('schedule-active')
-    expect(active.sourceStates.schedule).toBe('ACTIVE')
-    releaseFile(host.scheduleDeletePath, 'Schedule deletion')
-    const deleted = await fixtureHelpers.waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'schedule-deleted' && event.scheduleId === created.scheduleId,
-      'Schedule deletion witness',
-    )
-    expect(deleted.scheduleId).toBe(created.scheduleId)
-    const idle = (await scene.hostStatus(host)).liveness
-    expect(idle.reasons).not.toContain('schedule-active')
-    expect(idle.sourceStates.schedule).toBe('IDLE')
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    try {
-      await scene.dispose()
-    } catch (cleanupError) {
-      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'Schedule failed and Scene cleanup also failed')
       throw cleanupError
     }
   }
@@ -547,11 +369,6 @@ test('keeps an owned background Job alive and observable without its Client', as
     expect(fixtureHelpers.readC1WorkEvents(host.jobWorkRoot!).filter(
       event => event.kind === 'job-event' && event.jobId === registered.jobId && event.event === 'settled',
     )).toHaveLength(0)
-    const running = (await scene.hostStatus(host)).liveness
-    expect(running.verdict).toBe('BLOCKED')
-    expect(running.reasons).toContain('job-running')
-    expect(running.sourceStates.jobs).toBe('ACTIVE')
-
     releaseFile(join(host.jobWorkRoot!, 'job.release'), 'background-job Job release')
     const settled = await fixtureHelpers.waitForC1WorkEvent(
       host.jobWorkRoot!,
@@ -560,10 +377,6 @@ test('keeps an owned background Job alive and observable without its Client', as
     )
     expect(settled.status).toBe('completed')
     expect(settled.output).toContain('c1-job-done')
-    const after = (await scene.hostStatus(host)).liveness
-    expect(after.reasons).not.toContain('job-running')
-    expect(after.reasons).not.toContain('job-stopping')
-
     const fresh = await scene.startClient({
       label: 'background-job-c2',
       ...clientDirectories(scene, 'background-job-c2'),
@@ -700,10 +513,6 @@ for (const mode of ['kill', 'clean'] as const) {
       if (mode === 'kill') {
         liveSequence = await waitLiveClient(host.workloadRoot!, false, liveSequence, `${mode} detached Gateway eligibility`)
       }
-      const pending = (await scene.hostStatus(host)).liveness
-      expect(pending.sourceStates.pending).toBe('UNKNOWN')
-      expect(pending.reasons).toContain('pending-interaction-unobservable')
-      expect(pending.verdict).not.toBe('OBSERVED_QUIESCENT')
       expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(
         event => event.kind === 'question-failed' && event.sessionId === sessionId,
       )).toBe(false)

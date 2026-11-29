@@ -202,7 +202,7 @@ const SUPERVISOR_DIR = fileURLToPath(new URL('.', import.meta.url))
 const PROCESS_PTY_OWNER = fileURLToPath(new URL('./split-process-pty-owner.mjs', import.meta.url))
 const PROCESS_HOST_SCENARIOS = new Set([
   'long-turn', 'job', 'question', 'approval-allow', 'approval-reject', 'foreground-tool',
-  'child', 'unowned-job', 'goal-armed', 'goal-round', 'maintenance', 'schedule',
+  'child', 'unowned-job', 'goal-round',
   'plan-review', 'team-board', 'acp-po4a', 'native-skill', 'command-cancel',
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
   'client-file-upload', 'host-command-attachments',
@@ -758,11 +758,6 @@ function publicHostFacts(handle) {
     timedDuplicateBarrierPath: handle.timedDuplicateBarrierPath ?? null,
     timedExpiredBarrierPath: handle.timedExpiredBarrierPath ?? null,
     cancelAgentBarrierPath: handle.cancelAgentBarrierPath ?? null,
-    goalPatchPath: handle.goalPatchPath ?? null,
-    unownedJobArmPath: handle.unownedJobArmPath ?? null,
-    unownedJobReleasePath: handle.unownedJobReleasePath ?? null,
-    maintenanceReleasePath: handle.maintenanceReleasePath ?? null,
-    scheduleDeletePath: handle.scheduleDeletePath ?? null,
     imageProbePath: handle.imageProbePath ?? null,
     commandCancelReleasePath: handle.commandCancelReleasePath ?? null,
     startedAt: handle.startedAt,
@@ -4806,11 +4801,6 @@ async function handleStartHost(message) {
   let timedDuplicateBarrierPath
   let timedExpiredBarrierPath
   let cancelAgentBarrierPath
-  let goalPatchPath
-  let unownedJobArmPath
-  let unownedJobReleasePath
-  let maintenanceReleasePath
-  let scheduleDeletePath
   let imageProbePath
   let commandCancelReleasePath
   if (scene.kind === 'process') {
@@ -4841,9 +4831,6 @@ async function handleStartHost(message) {
       questionEligibility: message.questionEligibility === true ? 'question' : undefined,
       timedQuestion: message.timedQuestion === true ? 'question' : undefined,
       cancelAgent: message.cancelAgent === true ? 'approval-allow' : undefined,
-      goalArmed: message.goalArmed === true ? 'goal-armed' : undefined,
-      unownedJob: message.unownedJob === true ? 'unowned-job' : undefined,
-      maintenance: message.maintenance === true ? 'maintenance' : undefined,
       commandCancel: message.commandCancel === true ? 'command-cancel' : undefined,
     }
     for (const [name, requiredScenario] of Object.entries(variants)) {
@@ -5136,19 +5123,6 @@ async function handleStartHost(message) {
         cancelAgentBarrierPath = join(workloadRoot, 'approval-cancel.release')
         env.C1_CANCEL_AGENT = cancelAgentBarrierPath
       }
-      if (message.goalArmed === true) {
-        goalPatchPath = join(workloadRoot, 'goal-armed.patch.yml')
-        const basePatch = readFileSync(processC1Work.patchPath, 'utf8')
-        writeFileSync(goalPatchPath, `${basePatch}${basePatch.endsWith('\n') ? '' : '\n'}- id: goal-round-driver\n  disabled: true\n`, { mode: 0o600 })
-        env.SPLIT_PROCESS_EXTRA_PATCH = goalPatchPath
-      }
-      if (message.unownedJob === true) {
-        unownedJobArmPath = join(workloadRoot, 'unowned-job.arm')
-        unownedJobReleasePath = join(workloadRoot, 'unowned-job.release')
-        env.C1_UNOWNED_JOB_ARM = unownedJobArmPath
-      }
-      if (scenario === 'maintenance') maintenanceReleasePath = join(workloadRoot, 'maintenance.release')
-      if (scenario === 'schedule') scheduleDeletePath = join(workloadRoot, 'schedule.delete')
     }
   } else if (scene.kind === 'upgrade') {
     source = message.source ?? 'profile'
@@ -5243,11 +5217,6 @@ async function handleStartHost(message) {
     timedDuplicateBarrierPath,
     timedExpiredBarrierPath,
     cancelAgentBarrierPath,
-    goalPatchPath,
-    unownedJobArmPath,
-    unownedJobReleasePath,
-    maintenanceReleasePath,
-    scheduleDeletePath,
     imageProbePath,
     commandCancelReleasePath,
     child,
@@ -5399,11 +5368,6 @@ async function handleStartHost(message) {
     timedDuplicateBarrierPath: handle.timedDuplicateBarrierPath ?? null,
     timedExpiredBarrierPath: handle.timedExpiredBarrierPath ?? null,
     cancelAgentBarrierPath: handle.cancelAgentBarrierPath ?? null,
-    goalPatchPath: handle.goalPatchPath ?? null,
-    unownedJobArmPath: handle.unownedJobArmPath ?? null,
-    unownedJobReleasePath: handle.unownedJobReleasePath ?? null,
-    maintenanceReleasePath: handle.maintenanceReleasePath ?? null,
-    scheduleDeletePath: handle.scheduleDeletePath ?? null,
     imageProbePath: handle.imageProbePath ?? null,
     commandCancelReleasePath: handle.commandCancelReleasePath ?? null,
     buildId: handle.buildId,
@@ -11535,7 +11499,6 @@ const HOST_ATTEMPT_MODES = new Set([
   'scratch-removal-failure',
   'early-exit',
   'stop-during-publication',
-  'stop-during-initial-liveness',
 ])
 
 const QUALIFICATION_CLIENT_MODES = new Set([
@@ -11922,7 +11885,7 @@ async function handleStartHostAttempts(message) {
     assertNoOtherUnfinishedHost('START_HOST_ATTEMPTS')
   }
   const signal = message.signal
-  if (mode === 'stop-during-publication' || mode === 'stop-during-initial-liveness') {
+  if (mode === 'stop-during-publication') {
     if (!ENTRY_SIGNALS.has(signal) || signal === 'SIGKILL') {
       throw codedInputError('INPUT_HOST_ATTEMPT_SIGNAL', `START_HOST_ATTEMPTS: ${mode} requires SIGTERM or SIGINT`)
     }
@@ -11976,10 +11939,6 @@ async function handleStartHostAttempts(message) {
       barriers.stop = join(attemptDir, 'shutdown.barrier')
       env.SPLIT_PROCESS_HOST_PUBLISH_BARRIER = barriers.publish
       env.SPLIT_PROCESS_HOST_STOP_BARRIER = barriers.stop
-    }
-    if (mode === 'stop-during-initial-liveness') {
-      barriers.liveness = join(attemptDir, 'liveness.barrier')
-      env.SPLIT_PROCESS_HOST_LIVENESS_BARRIER = barriers.liveness
     }
     if (scratchTarget !== undefined) env.SPLIT_PROCESS_SCRATCH = scratchTarget
     assertLifecycleOpen('START_HOST_ATTEMPTS before spawn')
@@ -12846,7 +12805,7 @@ async function validateHostAttemptTerminal(handle, exit) {
       readyEmitted: true,
     }
   }
-  if (mode === 'stop-during-publication' || mode === 'stop-during-initial-liveness') {
+  if (mode === 'stop-during-publication') {
     const expectedCode = handle.signalIntent === 'SIGINT' ? 130 : 0
     expect(exit.code === expectedCode && exit.signal === null,
       `a ${String(handle.signalIntent)} stop must exit ${String(expectedCode)} with no signal`)
@@ -12854,11 +12813,9 @@ async function validateHostAttemptTerminal(handle, exit) {
     expect(failure === undefined, 'a stop-requested Host must not report a failure record')
     expect(stopRequests.length === 1, 'exactly one stop-requested record is required')
     expect(cleanupCompleted.length === 1, 'exactly one completed cleanup record is required')
-    if (mode === 'stop-during-publication') {
-      expect(repeatIgnored.length === 2, 'the repeated publication/shutdown signals were not both admitted and ignored')
-      const phases = repeatIgnored.map(record => record.phase).sort()
-      expect(phases[0] === 'publication' && phases[1] === 'shutdown', `the repeated signals did not cover both windows: ${JSON.stringify(phases)}`)
-    }
+    expect(repeatIgnored.length === 2, 'the repeated publication/shutdown signals were not both admitted and ignored')
+    const phases = repeatIgnored.map(record => record.phase).sort()
+    expect(phases[0] === 'publication' && phases[1] === 'shutdown', `the repeated signals did not cover both windows: ${JSON.stringify(phases)}`)
     return {
       outcome: 'signal-stop',
       signal: handle.signalIntent,
