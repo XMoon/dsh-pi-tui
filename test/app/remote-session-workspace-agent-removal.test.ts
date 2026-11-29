@@ -12,6 +12,14 @@ import { createRemoteApplicationHostFixture, testLifecycle } from '../support/re
 import { createExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
 import { RemoteSessionReader } from '../../src/runtime/remote/session-reader-remote.ts'
 import { RemoteSessionWorkspaceFacts } from '../../src/runtime/remote/session-workspace-facts-remote.ts'
+import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
+import type {
+  SessionBrowserPanelRequest,
+  SessionBrowserPresentation,
+  SessionBrowserReadSnapshot,
+} from '../../src/app/command/session-browser-presentation.ts'
+import type { SessionScope } from '../../src/app/session/scope.ts'
+import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 
 const SESSION = 'gate-a-live-removal'
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
@@ -21,6 +29,23 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_0
     if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`)
     await sleep(10)
   }
+}
+
+class ProbePresentation implements SessionBrowserPresentation {
+  readonly requests: SessionBrowserPanelRequest[] = []
+  readonly snapshots: SessionBrowserReadSnapshot[] = []
+  readonly latest = (): SessionBrowserReadSnapshot | undefined => this.snapshots.at(-1)
+
+  open(request: SessionBrowserPanelRequest): import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelHandle {
+    this.requests.push(request)
+    return {
+      isDisposed: () => false,
+      setSnapshot: snapshot => { this.snapshots.push(snapshot) },
+      close: () => { request.onClose() },
+    }
+  }
+
+  notify(): void {}
 }
 
 /** A real turn that STAYS running until the Agent aborts it. */
@@ -83,14 +108,27 @@ test('a live owned-Agent removal revokes the Client and observation Running trut
     workspaceStream: client.workspaceStream,
     initialGeneration: client.initialGeneration,
   })
-  const observation = facts.observeActivity(new AbortController().signal)
-  t.after(() => { observation.dispose() })
+  const presentation = new ProbePresentation()
+  const diag = createDiag({ stderrLevel: 'off' })
+  t.after(() => { diag.dispose() })
+  const owner = createSessionBrowserReadOwner({
+    reader,
+    presentation,
+    captureSubject: () => ({
+      subject: { currentSessionId: SESSION, currentCwd: host.anchorDir, isCurrent: () => true },
+      scope: { sessionId: SESSION } as unknown as SessionScope,
+    }),
+    diag,
+    sessionId: () => SESSION,
+    sessionWorkspaceFacts: facts,
+  })
+  t.after(() => { owner.dispose() })
 
   agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hold the turn' }], source: { kind: 'user' } }))
   await waitFor('the official list proves Running', () => client.sessions.list.getSnapshot().byId[SESSION]?.running === true, 30_000)
-  observation.setRoster(await reader.list(undefined) ?? [], 1, undefined)
-  await waitFor('the observation publishes Running', () =>
-    observation.getSnapshot().facts.some(fact => fact.sessionId === SESSION && fact.running === true), 20_000)
+  owner.open()
+  await waitFor('the real presenter publishes Running', () =>
+    presentation.latest()?.workspace?.activity?.some(fact => fact.sessionId === SESSION && fact.running === true) === true, 20_000)
   const statusBeforeDispose = statusEvents.length
   const removedBeforeDispose = removed.length
   await handle.dispose()
@@ -101,14 +139,12 @@ test('a live owned-Agent removal revokes the Client and observation Running trut
   // stops being true before the roster/observation are read.
   await waitFor('the official list no longer proves Running', () =>
     client.sessions.list.getSnapshot().byId[SESSION]?.running !== true, 20_000)
-  const rosterAfter = await reader.list(undefined) ?? []
-  observation.setRoster(rosterAfter, 2, undefined)
-  await waitFor('the observation has processed the removal', () => {
-    const fact = observation.getSnapshot().facts.find(entry => entry.sessionId === SESSION)
-    return fact === undefined || fact.running !== true
+  await waitFor('the real presenter revokes Running after owned-Agent removal', () => {
+    const fact = presentation.latest()?.workspace?.activity?.find(entry => entry.sessionId === SESSION)
+    return fact !== undefined && fact.running !== true
   }, 20_000)
   const listAfter = client.sessions.list.getSnapshot()
-  const factAfter = observation.getSnapshot().facts.find(entry => entry.sessionId === SESSION)
+  const factAfter = presentation.latest()?.workspace?.activity?.find(entry => entry.sessionId === SESSION)
   assert.notEqual(listAfter.byId[SESSION]?.running, true, 'the Client list no longer paints the removed Agent as Running')
-  assert.notEqual(factAfter?.running, true, 'the observation revokes the removed Agent Running fact')
+  assert.notEqual(factAfter?.running, true, 'the production Browser presenter revokes the removed Agent Running fact')
 })
