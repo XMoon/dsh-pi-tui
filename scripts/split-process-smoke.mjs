@@ -171,7 +171,7 @@ const trackedProcesses = new Map()
 const trackedScopes = new Map()
 
 /** Decide the outer selected-run backstop without overriding a case cleanup refusal. */
-export function planSelectedCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes }) {
+export function planRunCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes }) {
   return {
     activeProcesses: [...activeProcesses].filter(run => run.role !== 'host'
       || run.scopeHome === undefined || !retainedScopes.has(run.scopeHome)),
@@ -288,6 +288,8 @@ async function main(explicitPath) {
   // whatever root was already created, instead of escaping past the cleanup.
   let workDir
   let dshHome
+  /** Case-level cleanup refusals that the outer full-lane backstop must not override. */
+  const retainedScopes = new Map()
   // The setup itself is inside the same failure boundary: a `mkdtemp`, `mkdir`
   // or `writeFileSync` failure must still leave the safe report AND still remove
   // whatever root was already created, instead of escaping past the cleanup.
@@ -356,6 +358,7 @@ async function main(explicitPath) {
         trackedProcesses.delete(pid)
         trackedScopes.delete(pid)
       },
+      retainScope: (scopeHome, reason) => retainedScopes.set(scopeHome, reason),
       // The case id a boundary report names (the full lane sets it per scene).
       currentCaseId: undefined,
       /** @see emitBoundaryNotVerified */
@@ -483,17 +486,18 @@ async function main(explicitPath) {
     })
     throw error
   } finally {
+    const cleanupPlan = planRunCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes })
     // A failed assertion must not leave a live Host/Client probe behind; each
     // entry is its own process group leader (`detached: true`). A Darwin
     // surface has NO child process group: its pane is torn down by its own
     // `dispose`, so only Linux entries enter this kill channel.
-    for (const run of [...activeProcesses]) {
+    for (const run of cleanupPlan.activeProcesses) {
       if (run.platform === 'darwin') continue
       try { process.kill(-run.child.pid, 'SIGKILL') } catch { /* already gone */ }
     }
-    for (const [pid, starttime] of trackedProcesses) killTracked(pid, starttime, 'SIGKILL')
-    if (dshHome !== undefined) killIsolatedProcesses(dshHome)
-    if (FAILPOINT !== undefined && dshHome !== undefined) {
+    for (const [pid, starttime] of cleanupPlan.trackedProcesses) killTracked(pid, starttime, 'SIGKILL')
+    for (const scopeHome of cleanupPlan.isolatedHomes) killIsolatedProcesses(scopeHome)
+    if (FAILPOINT !== undefined && dshHome !== undefined && !retainedScopes.has(dshHome)) {
       // The failpoint proof reads this run's isolated scene: with no scene (a
       // setup failure before the root existed) there is nothing to prove.
       await proveFailpointCleanup(dshHome)
@@ -505,9 +509,16 @@ async function main(explicitPath) {
     await stopDarwinSurfaceServer()
     if (workDir === undefined) {
       // Nothing was created: setup failed before the work root existed.
-    } else if (!KEEP) rmSync(workDir, { recursive: true, force: true })
-    else console.error(`preserved split-process environment: ${workDir}`)
+    } else if (!KEEP && !cleanupPlan.preserveWorkDir) rmSync(workDir, { recursive: true, force: true })
+    else {
+      console.error(`preserved split-process environment: ${workDir}`)
+      for (const [scopeHome, reason] of retainedScopes) {
+        console.error(`retained split-process scope: ${scopeHome}: ${reason}`)
+      }
+    }
   }
+  assert(retainedScopes.size === 0,
+    `NOT_QUIESCED: case cleanup refused scope reclamation; preserved split-process environment: ${String(workDir)}`)
 }
 
 /**
@@ -1354,7 +1365,7 @@ async function runSelectedCases(selection) {
     })
     throw error
   } finally {
-    const cleanupPlan = planSelectedCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes })
+    const cleanupPlan = planRunCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes })
     for (const run of cleanupPlan.activeProcesses) {
       if (run.platform === 'darwin') continue
       try { process.kill(-run.child.pid, 'SIGKILL') } catch { /* already gone */ }

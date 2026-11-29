@@ -25,7 +25,7 @@ import { dirname, join, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parse as parseYaml } from 'yaml'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { assertSelectedVerdict, planSelectedCleanup, runSelectedCase, selectedEvidenceFor, waitForCondition } from '../../scripts/split-process-smoke.mjs'
+import { assertSelectedVerdict, planRunCleanup, runSelectedCase, selectedEvidenceFor, waitForCondition } from '../../scripts/split-process-smoke.mjs'
 import { readDeclaredWebRows, raceWithAbortableDeadline, redactWebQualificationText } from '../../scripts/smoke/split-process/web-helpers.mjs'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../../src/app/host/features/web-roster.ts'
 import { createSmokeDiagnostics, failureCategoryOf, redactErrorForStep, SplitSmokeAssertionError } from '../../scripts/lib/split-smoke-diagnostics.mjs'
@@ -205,6 +205,10 @@ test('the Split lifecycle log owns START/DONE/ERROR and the Recovery subscenes',
     'the selected verdict assertion must run INSIDE the case lifecycle scope')
   assert.equal((processSource.match(/runStep: \(name, operation\) => diagnostics\.runStep\(name, operation\)/gu) ?? []).length, 2,
     'both lane contexts expose the same collector to the scenarios')
+  assert.equal((processSource.match(/retainScope: \(scopeHome, reason\) => retainedScopes\.set\(scopeHome, reason\)/gu) ?? []).length, 2,
+    'both full and selected contexts propagate case cleanup refusals')
+  assert.equal((processSource.match(/const cleanupPlan = planRunCleanup\(/gu) ?? []).length, 2,
+    'both full and selected finalizers use the same retained-scope cleanup plan')
   // trace() must keep emitting the business-milestone checkpoint on default
   // stderr (long scenes otherwise lose their intermediate progress); the
   // START/DONE/ERROR lifecycle scopes stay owned by runStep.
@@ -969,13 +973,13 @@ test('the selected runner does not override a retained scope cleanup refusal', (
   const trackedProcesses = new Map([[1, 'identity-a'], [2, 'identity-b'], [3, 'identity-unscoped']])
   const trackedScopes = new Map([[1, 'scope-a'], [2, 'scope-b']])
   const retainedScopes = new Map([['scope-a', 'owned manager stop failed']])
-  const plan = planSelectedCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome: 'scope-a', retainedScopes })
+  const plan = planRunCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome: 'scope-a', retainedScopes })
   assert.deepEqual(plan.activeProcesses.map(run => run.id), ['retained-client', 'other-host'])
   assert.deepEqual(plan.trackedProcesses, [[2, 'identity-b'], [3, 'identity-unscoped']])
   assert.deepEqual(plan.isolatedHomes, [])
   assert.equal(plan.preserveWorkDir, true)
 
-  const normal = planSelectedCleanup({
+  const normal = planRunCleanup({
     activeProcesses,
     trackedProcesses,
     trackedScopes,
