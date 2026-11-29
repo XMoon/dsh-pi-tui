@@ -12,9 +12,11 @@
  * Usage: node --import tsx/esm test/support/split-upgrade-probe-worker.mjs --scenario <name>
  */
 
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { createUpgradeScene } from './split-upgrade-fixture.ts'
+import { installedPayloadHash } from '../../scripts/lib/split-upgrade-support.mjs'
 import {
   recordIndex,
   waitForAcceptedHandoff,
@@ -90,7 +92,7 @@ async function closeClientAndVerify(scene, client) {
 }
 
 async function runSequentialHosts(scene) {
-  const oldProfile = await scene.installOldProfile()
+  const oldProfile = scene.initialOldProfile
   const oldHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
   if (!Number.isInteger(oldHost.ready?.pid)) throw new Error('the old Host has no real ready PID')
   const oldClient = await scene.startClient({ source: 'profile', label: 'old-profile-client' })
@@ -126,17 +128,20 @@ async function runSequentialHosts(scene) {
 }
 
 async function runLiveProfileRefusal(scene) {
-  await scene.installOldProfile()
   const oldHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
-  const before = await scene.installOldProfile()
+  const profilePath = join(scene.installation.profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui')
+  const beforeHash = installedPayloadHash(realpathSync(profilePath))
+  if (beforeHash !== scene.initialOldProfile.payloadHash) {
+    throw new Error('the old Profile changed before the live-profile refusal')
+  }
   await scene.activateNewProfileAfterOldStopped().then(
     () => { throw new Error('activateNewProfileAfterOldStopped accepted a live old Profile Host') },
     error => {
       if (!String(error?.message ?? error).includes('still active')) throw error
     },
   )
-  const after = await scene.installOldProfile()
-  if (after.payloadHash !== before.payloadHash || after.version !== before.version) {
+  const afterHash = installedPayloadHash(realpathSync(profilePath))
+  if (afterHash !== beforeHash) {
     throw new Error('a refused live-profile activation changed the installed profile')
   }
   await scene.stopHost(oldHost)
@@ -157,7 +162,6 @@ async function runLiveProfileRefusal(scene) {
 
 async function runReloadChildActive(scene, point = 'reload-child-active') {
   const beforeReport = point === 'reload-child-started-before-report'
-  await scene.installOldProfile()
   await scene.installOldSideBySide()
   await scene.installNewSideBySide()
   const host = await scene.startHost({ source: 'side-old', scenario: 'long-turn' })
@@ -227,7 +231,6 @@ async function runReloadChildActive(scene, point = 'reload-child-active') {
  * must reclaim it together with the Host generation and the Scene root.
  */
 async function runQualificationClientActive(scene) {
-  await scene.installOldProfile()
   await scene.installNewSideBySide()
   const host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
   await scene.report('worker-kill-point', {
@@ -246,7 +249,6 @@ async function runSiblingLive(scene) {  const stopFile = process.env.SPLIT_UPGRA
   if (typeof stopFile !== 'string' || stopFile === '') {
     throw new Error('upgrade-sibling-live: SPLIT_UPGRADE_PROBE_SIBLING_STOP_FILE must be set')
   }
-  await scene.installOldProfile()
   const host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
   const client = await scene.startClient({ source: 'profile', label: 'sibling-live-client' })
   const holdPrompt = 'concurrent-sibling-held-turn'
@@ -305,7 +307,6 @@ async function main() {
         await runReloadChildActive(scene, 'reload-child-started-before-report')
         return
       case 'upgrade-worker-kill:qualification-pre-spawn': {
-        await scene.installOldProfile()
         await scene.installNewSideBySide()
         const host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
         await scene.report('worker-kill-point', {
@@ -324,14 +325,12 @@ async function main() {
         await runQualificationClientActive(scene)
         return
       case 'upgrade-worker-kill:old-host-ready': {
-        await scene.installOldProfile()
         await scene.startHost({ source: 'profile', scenario: 'long-turn' })
         await scene.report('worker-kill-point', { point: 'old-host-ready', workerPid: process.pid })
         await holdForExternalKill('old-host-ready')
         return
       }
       case 'upgrade-worker-kill:between-host-generations': {
-        await scene.installOldProfile()
         const host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
         await scene.stopHost(host)
         await scene.report('worker-kill-point', { point: 'between-host-generations', workerPid: process.pid })
@@ -339,7 +338,6 @@ async function main() {
         return
       }
       case 'upgrade-worker-kill:new-host-spawned-before-ack': {
-        await scene.installOldProfile()
         const host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
         await scene.stopHost(host)
         await scene.activateNewProfileAfterOldStopped()
@@ -347,7 +345,6 @@ async function main() {
         throw new Error('new-host-spawned-before-ack: the Supervisor unexpectedly acknowledged the second Host')
       }
       case 'upgrade-worker-kill:side-build-install': {
-        await scene.installOldProfile()
         // The external probe watches the Supervisor's CURRENT install.inProgress
         // state and SIGKILLs this worker while pnpm is still installing. A
         // completed install is a truthful probe failure: there is no post-hoc
@@ -361,7 +358,6 @@ async function main() {
         // real production discovery fallback then starts a detached Host; the
         // operation must refuse and the Supervisor must reclaim that Host
         // before any terminal quiescence claim.
-        await scene.installOldProfile()
         await scene.installNewSideBySide()
         const host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
         // The external probe must first observe this live Host holding the
@@ -392,7 +388,6 @@ async function main() {
         return
       }
       case 'upgrade-live-host-exit': {
-        await scene.installOldProfile()
         await scene.installOldSideBySide()
         await scene.installNewSideBySide()
         const host = await scene.startHost({ source: 'side-old', scenario: 'long-turn' })

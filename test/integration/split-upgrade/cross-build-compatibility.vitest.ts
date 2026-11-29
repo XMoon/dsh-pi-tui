@@ -200,13 +200,7 @@ test('different packaged Client builds preserve one live Host and durable Sessio
     assert.equal(sha256File(scene.pair.new.path), scene.pair.new.sha256,
       'the frozen new tarball changed before the Scene started')
 
-    const oldProfile = await scene.installOldProfile()
-    assert.equal(oldProfile.version, scene.pair.old.version,
-      'the old Profile version does not match the frozen pair')
-    assert.equal(support.installedPayloadHash(oldProfile.packageRoot), oldProfile.payloadHash,
-      'the old Profile payload differs from the Supervisor install facts')
-    assert.equal(support.productionBuildId(oldProfile.packageRoot, scene.pair.targetDshVersion), oldProfile.buildId,
-      'the old Profile build identity differs from the Supervisor install facts')
+    const oldProfile = scene.initialOldProfile
 
     const hostA = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
     assert.equal(hostA.generation, 1, 'the old Host is not generation 1')

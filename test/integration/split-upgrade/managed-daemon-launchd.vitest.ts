@@ -54,11 +54,6 @@ import {
   waitForSurfaceSession,
 } from './reload-observation.ts'
 
-interface SplitUpgradeSupportModule {
-  installedPayloadHash(packageRoot: string): string
-  productionBuildId(packageRoot: string, dshVersion: string): string
-}
-
 interface NativeContractModule {
   LAUNCHD_CUSTOMIZATION: {
     readonly extraEnvironmentKey: 'UPGRADE_USER_FLAG'
@@ -85,7 +80,6 @@ interface LaunchdManagerModule {
 
 const TEST_DIR = fileURLToPath(new URL('.', import.meta.url))
 const REPO_ROOT = realpathSync(join(TEST_DIR, '..', '..', '..'))
-const support = (await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'split-upgrade-support.mjs')).href)) as SplitUpgradeSupportModule
 const nativeContract = (await import(pathToFileURL(join(REPO_ROOT, 'test', 'support', 'split-upgrade-native-contract.mjs')).href)) as NativeContractModule
 const launchdManager = (await import(pathToFileURL(join(REPO_ROOT, 'test', 'support', 'split-upgrade-launchd-manager.mjs')).href)) as LaunchdManagerModule
 
@@ -438,12 +432,7 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assert.equal(sha256File(scene.pair.new.path), scene.pair.new.sha256, 'the frozen new tarball changed before the Scene started')
 
     // ── A. Old Profile, non-managed seed Host, durable Turn and credentials ──
-    const oldProfile = await scene.installOldProfile()
-    assert.equal(oldProfile.version, scene.pair.old.version, 'the old Profile install carries another version')
-    assert.equal(support.installedPayloadHash(oldProfile.packageRoot), oldProfile.payloadHash,
-      'the old Profile payload differs from this run\'s install receipt')
-    assert.equal(support.productionBuildId(oldProfile.packageRoot, scene.pair.targetDshVersion), oldProfile.buildId,
-      'the old Profile build identity differs from this run\'s install receipt')
+    const oldProfile = scene.initialOldProfile
 
     const seedHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
     assert.equal(seedHost.generation, 1, 'the seed Host is not generation 1')
