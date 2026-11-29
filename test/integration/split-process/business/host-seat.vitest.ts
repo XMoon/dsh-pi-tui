@@ -211,10 +211,6 @@ test('admits exactly one Host when the same installed profile is started concurr
     })).rejects.toThrow(/must be a contained Scene path/u)
     await expect(scene.request('SIGNAL_ENTRY', { entryId: winner.entryId, signal: 'SIGUSR1' }))
       .rejects.toThrow(/unsupported signal/u)
-    await expect(scene.request('WAIT_ENTRY_RECORD', {
-      entryId: winner.entryId,
-      match: { expected: true },
-    })).rejects.toThrow(/rejects that record match shape/u)
     await expect(scene.request('FINISH_ENTRY', { entryId: winner.entryId }))
       .rejects.toThrow(/seat winner must be accepted through ACCEPT_HOST_WINNER/u)
     const registry = readScopeFiles(scene.installation.dshHome, scene.scope.scopeId).registry

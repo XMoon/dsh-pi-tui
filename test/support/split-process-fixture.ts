@@ -797,9 +797,8 @@ export interface SplitProcessScene {
   }): Promise<HostAttemptHandle[]>
   startQualificationClients(options: {
     mode: QualificationClientMode
-    count?: number
     refusal?: DiscoveryRefusal
-    foundationBarrier?: boolean
+    foundationBarrier?: true
   }): Promise<QualificationClientHandle[]>
   entryRecordFacts(handle: EntryQualificationHandle): Promise<EntryRecordFacts>
   entryRecords(handle: EntryQualificationHandle): Promise<EntryRecord[]>
@@ -1603,13 +1602,11 @@ class ProcessScene implements SplitProcessScene {
 
   async startQualificationClients(options: {
     mode: QualificationClientMode
-    count?: number
     refusal?: DiscoveryRefusal
-    foundationBarrier?: boolean
+    foundationBarrier?: true
   }): Promise<QualificationClientHandle[]> {
     const payload = await this.request('START_QUALIFICATION_CLIENTS', {
       mode: options.mode,
-      ...(options.count === undefined ? {} : { count: options.count }),
       ...(options.refusal === undefined ? {} : { refusal: options.refusal }),
       ...(options.foundationBarrier === undefined ? {} : { foundationBarrier: options.foundationBarrier }),
     }, 240_000)

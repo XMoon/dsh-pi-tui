@@ -139,7 +139,6 @@ let processClientSequence = 0
  */
 const processNativeOperations = new Map()
 let processNativeOperationSequence = 0
-let processNativeOperation
 let qualificationClientSequence = 0
 /** The one in-flight bootstrap-CLI profile patch obligation, if any. */
 let processBootstrapCliPatch
@@ -1909,7 +1908,6 @@ function publicProcessClientFacts(handle) {
 function syncProcessClientsReceipt() {
   writeReceipt({
     processClients: processClients.map(publicProcessClientFacts),
-    processNativeOperation,
     processNativeOperations: nativeOperationsInFlight(),
   })
 }
@@ -1947,16 +1945,12 @@ async function withProcessNativeOperation(description, clientId, body) {
     startedAt: now(),
   }
   processNativeOperations.set(operation.id, operation)
-  processNativeOperation = operation
-  writeReceipt({ processNativeOperation: operation, processNativeOperations: nativeOperationsInFlight() })
+  writeReceipt({ processNativeOperations: nativeOperationsInFlight() })
   try {
     return await body()
   } finally {
     processNativeOperations.delete(operation.id)
-    if (processNativeOperation === operation) {
-      processNativeOperation = nativeOperationsInFlight().at(-1)
-    }
-    writeReceipt({ processNativeOperation: processNativeOperation ?? undefined, processNativeOperations: nativeOperationsInFlight() })
+    writeReceipt({ processNativeOperations: nativeOperationsInFlight() })
   }
 }
 
@@ -4008,7 +4002,6 @@ async function handleBootstrapProcess(message) {
     processClients: [],
     publicLaunches: [],
     publicHosts: [],
-    processNativeOperation: undefined,
     processNativeOperations: [],
     qualificationHelpers: [],
     installationMutation: undefined,
@@ -11827,39 +11820,9 @@ function entryStderrMarkers(handle) {
   }
 }
 
-function recordMatches(record, match) {
+function recordMatches(record, conditions) {
   if (record === null || typeof record !== 'object') return false
-  for (const key of ['m4a0', 'm4b2hf', 'requestId', 'phase', 'signal', 'op']) {
-    if (match[key] !== undefined && record[key] !== match[key]) return false
-  }
-  return true
-}
-
-/** Strict known-field admission for one new qualification IPC operation. */
-function requireKnownFields(message, allowed, label) {
-  for (const key of Object.keys(message)) {
-    if (key === 'type' || key === 'requestId') continue
-    if (!allowed.includes(key)) {
-      throw codedInputError('INPUT_UNEXPECTED_FIELD', `${label} rejects the field ${JSON.stringify(key)}`)
-    }
-  }
-}
-
-function requireEntryMatch(match, label) {
-  if (match === null || typeof match !== 'object' || Array.isArray(match)) {
-    throw new Error(`INPUT_UNQUALIFIED: ${label} requires a record match object`)
-  }
-  const allowed = new Set(['m4a0', 'm4b2hf', 'requestId', 'phase', 'signal', 'op'])
-  const keys = Object.keys(match)
-  if (keys.length === 0 || keys.some(key => !allowed.has(key))) {
-    throw new Error(`INPUT_UNQUALIFIED: ${label} rejects that record match shape`)
-  }
-  for (const [key, value] of Object.entries(match)) {
-    if (typeof value !== 'string' || value === '') {
-      throw new Error(`INPUT_UNQUALIFIED: ${label} requires non-empty string ${key}`)
-    }
-  }
-  return match
+  return conditions.every(([key, value]) => record[key] === value)
 }
 
 /**
@@ -11868,9 +11831,11 @@ function requireEntryMatch(match, label) {
  * negative is never decided by the wrong terminal.
  */
 async function waitForEntryRecord(handle, match, label, timeoutMs) {
+  const conditions = Object.entries(match)
+  if (conditions.length === 0) throw new Error(`INPUT_UNQUALIFIED: ${label} requires at least one record selector`)
   const started = Date.now()
   for (;;) {
-    const record = (handle.records ?? []).find(value => recordMatches(value, match))
+    const record = (handle.records ?? []).find(value => recordMatches(value, conditions))
     if (record !== undefined) {
       if (record.m4a0 === 'ready') {
         handle.readyRecord = record
@@ -11888,7 +11853,7 @@ async function waitForEntryRecord(handle, match, label, timeoutMs) {
       throw new Error(`${label}: the entry reported ${String(control.m4a0)} (code=${String(control.code ?? 'none')}, phase=${String(control.phase ?? 'none')})`)
     }
     const failure = (handle.records ?? []).find(value => value?.m4a0 === 'failure')
-    if (failure !== undefined && !recordMatches(failure, match)) {
+    if (failure !== undefined && !recordMatches(failure, conditions)) {
       throw new Error(`${label}: the entry failed before the awaited record (code=${String(failure.code ?? 'none')}, phase=${String(failure.phase ?? 'none')})`)
     }
     if (handle.spawnError !== undefined) throw new Error(`${label}: the entry spawn failed (${boundedError(handle.spawnError)})`)
@@ -12001,7 +11966,6 @@ function requirePristineInstalledFacts(label) {
 }
 
 async function handleStartHostAttempts(message) {
-  requireKnownFields(message, ['mode', 'scratchTarget', 'signal'], 'START_HOST_ATTEMPTS')
   requireProcessScene('START_HOST_ATTEMPTS')
   assertLifecycleOpen('START_HOST_ATTEMPTS')
   assertNoBootstrapCliPatch('START_HOST_ATTEMPTS')
@@ -12375,7 +12339,6 @@ function attachQualificationClientChild(handle, child, settleClose, stderr) {
 }
 
 async function handleStartQualificationClients(message) {
-  requireKnownFields(message, ['mode', 'count', 'refusal', 'foundationBarrier'], 'START_QUALIFICATION_CLIENTS')
   requireProcessScene('START_QUALIFICATION_CLIENTS')
   assertLifecycleOpen('START_QUALIFICATION_CLIENTS')
   assertNoBootstrapCliPatch('START_QUALIFICATION_CLIENTS')
@@ -12394,15 +12357,7 @@ async function handleStartQualificationClients(message) {
   } else if (message.refusal !== undefined) {
     throw codedInputError('INPUT_DISCOVERY_REFUSAL', `START_QUALIFICATION_CLIENTS: ${mode} does not accept a refusal class`)
   }
-  let count = 1
-  if (mode === 'seat-race') {
-    if (message.count !== undefined && message.count !== 2) {
-      throw codedInputError('INPUT_QUALIFICATION_CLIENT_COUNT', 'START_QUALIFICATION_CLIENTS: seat-race starts exactly two Clients')
-    }
-    count = 2
-  } else if (message.count !== undefined) {
-    throw codedInputError('INPUT_QUALIFICATION_CLIENT_COUNT', `START_QUALIFICATION_CLIENTS: ${mode} starts exactly one Client`)
-  }
+  const count = mode === 'seat-race' ? 2 : 1
   const discovered = mode === 'discover-after-host-death'
   const preProfile = mode === 'discover-with-pre-profile-failure'
   let expectedBuildId
@@ -12422,9 +12377,6 @@ async function handleStartQualificationClients(message) {
         `START_QUALIFICATION_CLIENTS: ${mode} is not allowed under a mutated installation`)
     }
     expectedBuildId = processScope.buildId
-  }
-  if (message.foundationBarrier !== undefined && message.foundationBarrier !== true) {
-    throw codedInputError('INPUT_FOUNDATION_BARRIER', 'START_QUALIFICATION_CLIENTS: foundationBarrier must be the boolean true')
   }
   if (mode === 'peer-preferences' && message.foundationBarrier !== undefined) {
     throw codedInputError('INPUT_FOUNDATION_BARRIER',
@@ -12637,7 +12589,6 @@ async function handleStartQualificationClients(message) {
 }
 
 async function handleQualificationClientControl(message) {
-  requireKnownFields(message, ['entryId', 'control'], 'QUALIFICATION_CLIENT_CONTROL')
   requireProcessScene('QUALIFICATION_CLIENT_CONTROL')
   const handle = findQualificationClientById(message.entryId, 'QUALIFICATION_CLIENT_CONTROL')
   if (handle.kind !== 'qualification-client') {
@@ -12673,14 +12624,6 @@ async function handleQualificationClientControl(message) {
       || ready.hostInstanceId !== host.ready?.localHost?.instanceId) {
       throw new Error('QUALIFICATION_CLIENT_CONTROL: the preferences Peer is not bound to the same stable ready Host')
     }
-    const allowedPrefs = new Set([
-      'op', 'requestId', 'tuiPreferencesField', 'tuiPreferencesValue', 'tuiPreferencesRevision',
-    ])
-    for (const key of Object.keys(control)) {
-      if (!allowedPrefs.has(key)) {
-        throw codedInputError('INPUT_QUALIFICATION_CONTROL', `QUALIFICATION_CLIENT_CONTROL rejects the field ${key}`)
-      }
-    }
     const body = { op, requestId }
     if (control.tuiPreferencesField === undefined) {
       if (control.tuiPreferencesValue !== undefined || control.tuiPreferencesRevision !== undefined) {
@@ -12711,12 +12654,6 @@ async function handleQualificationClientControl(message) {
   if (handle.mode === 'peer-preferences') {
     throw codedInputError('INPUT_QUALIFICATION_CONTROL',
       `QUALIFICATION_CLIENT_CONTROL: peer-preferences does not admit ${String(op)}`)
-  }
-  const allowed = new Set(['op', 'requestId', 'workspacePath', 'workspaceResume', 'schedule'])
-  for (const key of Object.keys(control)) {
-    if (!allowed.has(key)) {
-      throw codedInputError('INPUT_QUALIFICATION_CONTROL', `QUALIFICATION_CLIENT_CONTROL rejects the field ${key}`)
-    }
   }
   const body = { op, requestId }
   if (op === 'qualification-drop-websocket') {
@@ -12755,7 +12692,6 @@ async function handleQualificationClientControl(message) {
 }
 
 async function handleQualificationClientStatus(message) {
-  requireKnownFields(message, ['entryId'], 'QUALIFICATION_CLIENT_STATUS')
   requireProcessScene('QUALIFICATION_CLIENT_STATUS')
   const handle = findQualificationClientById(message.entryId, 'QUALIFICATION_CLIENT_STATUS')
   if (handle.kind !== 'qualification-client') {
@@ -12770,7 +12706,6 @@ async function handleQualificationClientStatus(message) {
 }
 
 async function handlePeerSendStaleResult(message) {
-  requireKnownFields(message, ['entryId', 'kind'], 'PEER_SEND_STALE_RESULT')
   requireProcessScene('PEER_SEND_STALE_RESULT')
   assertLifecycleOpen('PEER_SEND_STALE_RESULT')
   const handle = findQualificationClientById(message.entryId, 'PEER_SEND_STALE_RESULT')
@@ -12828,7 +12763,6 @@ async function handlePeerSendStaleResult(message) {
 }
 
 async function handleSignalEntry(message) {
-  requireKnownFields(message, ['entryId', 'signal'], 'SIGNAL_ENTRY')
   requireProcessScene('SIGNAL_ENTRY')
   assertLifecycleOpen('SIGNAL_ENTRY')
   const handle = findEntryById(message.entryId, 'SIGNAL_ENTRY')
@@ -13184,7 +13118,6 @@ async function finishQualificationClient(handle) {
 }
 
 async function handleFinishEntry(message) {
-  requireKnownFields(message, ['entryId'], 'FINISH_ENTRY')
   requireProcessScene('FINISH_ENTRY')
   assertLifecycleOpen('FINISH_ENTRY')
   const handle = findEntryById(message.entryId, 'FINISH_ENTRY')
@@ -13265,7 +13198,6 @@ async function handleFinishEntry(message) {
 }
 
 async function handleAcceptHostWinner(message) {
-  requireKnownFields(message, ['entryId'], 'ACCEPT_HOST_WINNER')
   requireProcessScene('ACCEPT_HOST_WINNER')
   assertLifecycleOpen('ACCEPT_HOST_WINNER')
   const handle = findHostAttemptById(message.entryId, 'ACCEPT_HOST_WINNER')
@@ -13325,7 +13257,6 @@ async function handleAcceptHostWinner(message) {
 }
 
 async function handleEntryRecords(message) {
-  requireKnownFields(message, ['entryId'], 'ENTRY_RECORDS')
   requireProcessScene('ENTRY_RECORDS')
   const handle = findEntryById(message.entryId, 'ENTRY_RECORDS')
   const facts = entryRecordsOf(handle)
@@ -13335,15 +13266,13 @@ async function handleEntryRecords(message) {
 }
 
 async function handleWaitEntryRecord(message) {
-  requireKnownFields(message, ['entryId', 'match', 'timeoutMs'], 'WAIT_ENTRY_RECORD')
   requireProcessScene('WAIT_ENTRY_RECORD')
   const handle = findEntryById(message.entryId, 'WAIT_ENTRY_RECORD')
-  const match = requireEntryMatch(message.match, 'WAIT_ENTRY_RECORD')
   const timeoutMs = message.timeoutMs ?? 180_000
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
     throw codedInputError('INPUT_WAIT_BOUND', 'WAIT_ENTRY_RECORD timeoutMs must be 1..600000')
   }
-  const record = await waitForEntryRecord(handle, match, `WAIT_ENTRY_RECORD ${handle.label ?? handle.entryId}`, timeoutMs)
+  const record = await waitForEntryRecord(handle, message.match, `WAIT_ENTRY_RECORD ${handle.label ?? handle.entryId}`, timeoutMs)
   syncHostReceipt()
   syncQualificationClientReceipt()
   return record
@@ -13488,7 +13417,6 @@ function assertNoBootstrapCliPatch(label) {
 }
 
 async function handleRunBootstrapCli(message) {
-  requireKnownFields(message, ['mode'], 'RUN_BOOTSTRAP_CLI')
   requireProcessScene('RUN_BOOTSTRAP_CLI')
   assertLifecycleOpen('RUN_BOOTSTRAP_CLI')
   const mode = message.mode
@@ -13593,7 +13521,6 @@ function atomicReplaceFile(path, bytes, mode, label) {
 }
 
 async function handleSetInstallationFault(message) {
-  requireKnownFields(message, ['fault'], 'SET_INSTALLATION_FAULT')
   requireProcessScene('SET_INSTALLATION_FAULT')
   assertLifecycleOpen('SET_INSTALLATION_FAULT')
   assertNoBootstrapCliPatch('SET_INSTALLATION_FAULT')
@@ -13810,13 +13737,9 @@ async function handleSetInstallationFault(message) {
         }
         const restoredStat = lstatSync(resolved)
         const restoredBytes = readFileSync(resolved)
-        // Fixed non-mutating negative: every restore call must re-run verification.
-        const observedMode = process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT === 'client-domain-restore-mode'
-          ? original.mode ^ 0o100
-          : restoredStat.mode & 0o777
         if (!restoredStat.isFile()
           || restoredStat.uid !== original.uid || restoredStat.gid !== original.gid
-          || observedMode !== original.mode
+          || (restoredStat.mode & 0o777) !== original.mode
           || !restoredBytes.equals(original.bytes)
           || realpathSync(profileRequire.resolve(moduleName)) !== resolved) {
           throw new Error('RESTORE_INSTALLATION: the restored Client Domain module failed bytes/mode/resolve verification')
@@ -13827,9 +13750,6 @@ async function handleSetInstallationFault(message) {
     try {
       renameSync(resolved, absent)
       mutation.renamed = true
-      if (process.env.SPLIT_VITEST_PROCESS_FAILURE_POINT === 'client-domain-set-fault-post-rename') {
-        throw new Error('SPLIT_VITEST_INTENTIONAL_FAILURE: Client Domain fault registration failed after rename')
-      }
       let resolutionError
       try {
         profileRequire.resolve(moduleName)
@@ -13982,7 +13902,6 @@ async function handleRestoreInstallation() {
 }
 
 async function handleStartIdentityWitness(message) {
-  requireKnownFields(message, ['kind'], 'START_IDENTITY_WITNESS')
   requireProcessScene('START_IDENTITY_WITNESS')
   assertLifecycleOpen('START_IDENTITY_WITNESS')
   const kind = message.kind
@@ -14147,7 +14066,6 @@ async function handleStartIdentityWitness(message) {
 }
 
 async function handleFinishIdentityWitness(message) {
-  requireKnownFields(message, ['entryId'], 'FINISH_IDENTITY_WITNESS')
   requireProcessScene('FINISH_IDENTITY_WITNESS')
   assertLifecycleOpen('FINISH_IDENTITY_WITNESS')
   const handle = findEntryById(message.entryId, 'FINISH_IDENTITY_WITNESS')
@@ -14278,7 +14196,6 @@ async function handleReclaimDiscoveredHost(message) {
     if (record === undefined) throw new Error('RECLAIM_DISCOVERED_HOST: this Client registered no recovered Host')
     return await stopRecoveredProcessHost(record, client)
   }
-  requireKnownFields(message, ['entryId'], 'RECLAIM_DISCOVERED_HOST')
   const client = findQualificationClientById(message.entryId, 'RECLAIM_DISCOVERED_HOST')
   if (client.kind !== 'qualification-client') throw new Error('RECLAIM_DISCOVERED_HOST: the entry is not a qualification Client')
   if (!client.exited) throw new Error('RECLAIM_DISCOVERED_HOST: the attached qualification Client is still live')
