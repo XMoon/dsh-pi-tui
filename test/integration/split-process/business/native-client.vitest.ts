@@ -12,6 +12,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
   type SessionEvent,
@@ -23,7 +24,12 @@ import type {
   NativeHostIdentity,
   NativeImageAttachmentRef,
   NativeJob,
+  NativeModelSelection,
+  NativePermissionSelection,
+  NativePlanProjection,
   NativePromptResult,
+  NativePromptResolution,
+  NativePromptResolutionResult,
   NativeResult,
   NativeSession,
   NativeSessionEvent,
@@ -103,6 +109,51 @@ function accepted(result: NativePromptResult, label: string): { readonly request
   assert(result.kind === 'accepted')
   assert(typeof result.requestId === 'string' && result.requestId !== '')
   return { requestId: result.requestId }
+}
+
+function resolved(result: NativePromptResolutionResult, label: string): NativePromptResolution {
+  expect(result.kind, `${label}: ${resultSummary(result)}`).toBe('accepted')
+  assert(result.kind === 'accepted')
+  return result.value
+}
+
+function methodOf(init: RequestInit | undefined): string | undefined {
+  if (typeof init?.body !== 'string') return undefined
+  try { return (JSON.parse(init.body) as { method?: unknown }).method as string | undefined } catch { return undefined }
+}
+
+function requestIdOfPayload(value: unknown): string | undefined {
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const requestId = requestIdOfPayload(entry)
+      if (requestId !== undefined) return requestId
+    }
+    return undefined
+  }
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.requestId === 'string' && record.requestId !== '') return record.requestId
+  for (const entry of Object.values(record)) {
+    const requestId = requestIdOfPayload(entry)
+    if (requestId !== undefined) return requestId
+  }
+  return undefined
+}
+
+async function rewriteRemoteResponse(response: Response, rewrite: (payload: any) => void): Promise<Response> {
+  const payload = await response.json()
+  rewrite(payload)
+  const headers = new Headers(response.headers)
+  headers.delete('content-length')
+  return new Response(JSON.stringify(payload), { status: response.status, headers })
+}
+
+function abortPromise(signal: AbortSignal | null | undefined): Promise<never> {
+  if (signal === undefined || signal === null) return new Promise<never>(() => {})
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise<never>((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+  })
 }
 
 function acceptedVoid(result: NativeResult<undefined>, label: string): void {
@@ -257,6 +308,21 @@ function watchSession(session: NativeSession): {
   }
 }
 
+function promptStepNumber(scene: SplitProcessScene, sessionId: string, requestId: string): number {
+  const events = scene.sessionEvents(sessionId) ?? []
+  const user = events.find(event => event.type === 'user/message' && event.data?.source?.rpcId === requestId)
+  const userSeq = user?.seq
+  assert(typeof userSeq === 'number')
+  const prior = events.filter(event => typeof event.seq === 'number' && event.seq < userSeq)
+  const turn = prior.findLast(event => event.type === 'turn/start')
+  const turnSeq = turn?.seq
+  assert(typeof turnSeq === 'number')
+  const step = prior.findLast(event => event.type === 'step/start' && typeof event.seq === 'number' && event.seq > turnSeq
+    && event.data?.turn === turn?.data?.turn)
+  assert(typeof step?.data?.step === 'number')
+  return step.data.step
+}
+
 async function createSession(
   scene: SplitProcessScene,
   client: NativeClient,
@@ -282,6 +348,15 @@ async function createSession(
     workspaceId: workspace.workspace.workspaceId,
     workspaceTitle: workspace.workspace.title,
   }
+}
+
+function clientDirectories(scene: SplitProcessScene, label: string): { home: string; cwd: string } {
+  const root = join(scene.workDir, 'clients', label)
+  const home = join(root, 'home')
+  const cwd = join(root, 'cwd')
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  mkdirSync(cwd, { recursive: true, mode: 0o700 })
+  return { home, cwd }
 }
 
 async function attach(
@@ -657,6 +732,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
           events => events.some(event => event.type === 'assistant/message' && eventText(event as unknown as SessionEvent).includes('foreground answer')))
         expect(watched.transientCount(), 'the real model stream reached the Native observer').toBeGreaterThan(0)
         expect(watched.failure()).toBeUndefined()
+        const presetBeforeLocked = ok(await sibling.configuration(), 'configuration before locked preset').agentPreset
+        expect(await sibling.selectPreset('minimal')).toMatchObject({ kind: 'rejected', code: 'agent-preset/locked' })
+        expect(ok(await sibling.configuration(), 'configuration after locked preset').agentPreset).toBe(presetBeforeLocked)
 
         const configured = await createSession(scene, first, 'config')
         const rosterBeforeDiscovery = ok(await first.listSessions(), 'Session roster before Workspace discovery')
@@ -707,26 +785,57 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const effortModel = catalog.models.groups.flatMap(group => group.models).find(model => model.id === 'c1')
         expect(effortModel?.reasoning?.defaultEffort).toBe('low')
         expect(effortModel?.reasoning?.efforts.map(effort => effort.id)).toContain('high')
-        const lowEffortSelection = committed(await configured.session.selectModel({
-          provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low',
-        }), 'selectModel with low effort')
+        const modelBeforeMissing = ok(await configured.session.configuration(), 'configuration before missing model').currentModel
+        expect(await configured.session.selectModel({ provider: 'c1-qualification', model: 'missing-model', reasoningEffort: 'low' }))
+          .toMatchObject({ kind: 'rejected', code: 'session/model-unavailable' })
+        expect(ok(await configured.session.configuration(), 'configuration after missing model').currentModel).toEqual(modelBeforeMissing)
+        const originalFetch = globalThis.fetch
+        let policyReads = 0
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'piTuiSessionPolicy/read') {
+            policyReads += 1
+            throw new Error('policy read must not gate an acknowledged Session mutation')
+          }
+          return await originalFetch(input, init)
+        }
+        let renamed: { readonly title: string; readonly seq: number }
+        let lowEffortSelection: NativeModelSelection
+        let effortSelection: NativeModelSelection
+        let readOnly: NativePermissionSelection
+        let workspaceWrite: NativePermissionSelection
+        let planOn: NativePlanProjection
+        let planOff: NativePlanProjection
+        try {
+          lowEffortSelection = committed(await configured.session.selectModel({
+            provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low',
+          }), 'selectModel with low effort')
+          effortSelection = committed(await configured.session.selectModel({
+            provider: 'c1-qualification', model: 'c1', reasoningEffort: 'high',
+          }), 'selectModel with effort')
+          renamed = committed(await configured.session.rename('native renamed session'), 'rename')
+          committed(await configured.session.selectPreset('standard'), 'selectPreset')
+          readOnly = committed(await configured.session.selectPermissionPreset('read-only'), 'selectPermissionPreset')
+          workspaceWrite = committed(await configured.session.selectPermissionPreset('workspace-write'), 'restore permission')
+          planOn = committed(await configured.session.selectPlanMode(true), 'selectPlanMode true')
+          planOff = committed(await configured.session.selectPlanMode(false), 'selectPlanMode false')
+        } finally {
+          globalThis.fetch = originalFetch
+        }
+        expect(policyReads, 'acknowledged mutations must not depend on the optional policy read').toBe(0)
         expect(lowEffortSelection.reasoningEffort).toBe('low')
-        const effortSelection = committed(await configured.session.selectModel({
-          provider: 'c1-qualification', model: 'c1', reasoningEffort: 'high',
-        }), 'selectModel with effort')
         expect(effortSelection.reasoningEffort).toBe('high')
-        const renamed = committed(await configured.session.rename('native renamed session'), 'rename')
         expect(renamed.title).toBe('native renamed session')
-        committed(await configured.session.selectPreset('standard'), 'selectPreset')
-        const readOnly = committed(await configured.session.selectPermissionPreset('read-only'), 'selectPermissionPreset')
         expect(readOnly.currentValue).toBe('read-only')
-        const workspaceWrite = committed(await configured.session.selectPermissionPreset('workspace-write'), 'restore permission')
         expect(workspaceWrite.currentValue).toBe('workspace-write')
-        const planOn = committed(await configured.session.selectPlanMode(true), 'selectPlanMode true')
         expect(planOn.active).toBe(true)
-        const planOff = committed(await configured.session.selectPlanMode(false), 'selectPlanMode false')
         expect(planOff.active).toBe(false)
+        const configuredAfter = ok(await configured.session.configuration(), 'configuration after acknowledged mutations')
+        expect(configuredAfter.currentModel).toEqual(effortSelection)
+        expect(configuredAfter.agentPreset).toBe('standard')
+        expect(configuredAfter.permissions?.currentValue).toBe('workspace-write')
+        expect(configuredAfter.plan?.active).toBe(false)
         await configured.session.close()
+        expect((await configured.session.resolvePrompt('closed-session-request')).kind).toBe('closed')
         const file = ok(await sibling.readFile({ path: 'host-marker.txt' }), 'readFile')
         expect(Buffer.from(file.data).toString('utf8')).toBe('native-host-basic\n')
 
@@ -819,6 +928,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           toolCallId: toolCall.data?.callId,
           toolResultSeq: seqOf(toolResult),
           catalog: { models: catalog.models.routableProviders, presets: catalog.presets.presets.map(preset => preset.id) },
+          genuineRefusals: { lockedPreset: 'agent-preset/locked', missingModel: 'session/model-unavailable' },
         })
         pass('workspace-discovery-and-selected-create', {
           initialWorkspaceCount: initialWorkspaces.length,
@@ -1186,6 +1296,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
             'old aggregate prompt must be stale').toBe('stale')
           expect((await session.cancel()).kind, 'old aggregate cancel must be stale').toBe('stale')
           expect((await session.history({ maxMessages: 20 })).kind, 'old aggregate history must be stale').toBe('stale')
+          expect((await session.resolvePrompt('stale-request')).kind, 'old aggregate prompt resolution must be stale').toBe('stale')
           expect((await session.configuration()).kind, 'old aggregate configuration must be stale').toBe('stale')
           const immediateViews: Array<NativeResult<NativeSessionView>> = []
           const offImmediateViews = session.subscribe(result => { immediateViews.push(result) })
@@ -1477,13 +1588,498 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
     }
 
+    // Canonical command identity and narrow readback failures keep truthful result categories.
+    {
+      const host = await scene.startHost({ scenario: 'foreground-tool' })
+      let client: NativeClient | undefined
+      const originalFetch = globalThis.fetch
+      const withFetch = async <T>(handler: typeof fetch, operation: () => Promise<T>): Promise<T> => {
+        globalThis.fetch = handler
+        try { return await operation() } finally { globalThis.fetch = originalFetch }
+      }
+      try {
+        client = await attach(scene, host)
+        const { sessionId, session } = await createSession(scene, client, 'config-negative')
+        const eventCut = (scene.sessionEvents(sessionId) ?? []).length
+
+        let executions = 0
+        await withFetch(async (input, init) => {
+          if (methodOf(init) === 'commands/execute') {
+            executions += 1
+            return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              payload.result.value.result = { kind: 'error', text: 'canonical permission refusal' }
+            })
+          }
+          return await originalFetch(input, init)
+        }, async () => {
+          expect(await session.selectPermissionPreset('read-only')).toMatchObject({ kind: 'unknown', code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN' })
+        })
+        expect(executions).toBe(1)
+        await scene.waitForSessionEvent(sessionId, eventCut,
+          event => event.type === 'permission/preset' && event.data?.preset === 'read-only',
+          'permission effect before error result')
+
+        executions = 0
+        await withFetch(async (input, init) => {
+          if (methodOf(init) === 'commands/list') {
+            return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              for (const command of payload.result.value as Array<Record<string, unknown>>) {
+                if (command.name === 'permission') command.definitionId = 'test/noncanonical-permission'
+              }
+            })
+          }
+          if (methodOf(init) === 'commands/execute') executions += 1
+          return await originalFetch(input, init)
+        }, async () => {
+          expect(await session.selectPermissionPreset('read-only')).toMatchObject({ kind: 'unsupported', code: 'NATIVE_PERMISSION_COMMAND_UNSUPPORTED' })
+        })
+        expect(executions, 'a noncanonical permission command must not dispatch').toBe(0)
+
+        executions = 0
+        await withFetch(async (input, init) => {
+          if (methodOf(init) === 'commands/execute') {
+            executions += 1
+            return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              payload.result.value.result = { kind: 'error', text: 'canonical plan refusal' }
+            })
+          }
+          return await originalFetch(input, init)
+        }, async () => {
+          expect(await session.selectPlanMode(true)).toMatchObject({ kind: 'unknown', code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN' })
+        })
+        expect(executions).toBe(1)
+        await scene.waitForSessionEvent(sessionId, eventCut,
+          event => event.type === 'plan/mode' && event.data?.active === true,
+          'Plan effect before error result')
+
+        executions = 0
+        await withFetch(async (input, init) => {
+          if (methodOf(init) === 'commands/list') {
+            return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              for (const command of payload.result.value as Array<Record<string, unknown>>) {
+                if (command.name === 'plan') command.definitionId = 'test/noncanonical-plan'
+              }
+            })
+          }
+          if (methodOf(init) === 'commands/execute') executions += 1
+          return await originalFetch(input, init)
+        }, async () => {
+          expect(await session.selectPlanMode(true)).toMatchObject({ kind: 'unsupported', code: 'NATIVE_PLAN_COMMAND_UNSUPPORTED' })
+        })
+        expect(executions, 'a noncanonical plan command must not dispatch').toBe(0)
+
+        executions = 0
+        let projectionReads = 0
+        await withFetch(async (input, init) => {
+          const method = methodOf(init)
+          if (method === 'commands/execute') {
+            executions += 1
+            return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              payload.result.ok = false
+              payload.result.error = { code: 'session/agent-busy', message: 'post-dispatch domain failure', details: { reason: 'competing writer' } }
+              delete payload.result.value
+            })
+          }
+          if (method === 'session/projections') projectionReads += 1
+          return await originalFetch(input, init)
+        }, async () => {
+          expect(await session.selectPermissionPreset('workspace-write')).toMatchObject({ kind: 'unknown', code: 'session/agent-busy' })
+        })
+        expect(executions, 'the post-dispatch wire error must not be replayed').toBe(1)
+        expect(projectionReads, 'a command error must not be laundered through readback').toBe(0)
+        await scene.waitForSessionEvent(sessionId, eventCut,
+          event => event.type === 'permission/preset' && event.data?.preset === 'workspace-write',
+          'effect before post-dispatch wire error')
+
+        const readbackCase = async (
+          rewrite: (payload: any) => void,
+          operation: () => Promise<NativeResult<unknown>>,
+          expected: Record<string, unknown>,
+        ): Promise<void> => {
+          let caseExecutions = 0
+          let rewritten = false
+          await withFetch(async (input, init) => {
+            if (methodOf(init) === 'commands/execute') caseExecutions += 1
+            if (!rewritten && methodOf(init) === 'session/projections') {
+              rewritten = true
+              return await rewriteRemoteResponse(await originalFetch(input, init), rewrite)
+            }
+            return await originalFetch(input, init)
+          }, async () => {
+            expect(await operation()).toMatchObject(expected)
+          })
+          expect(caseExecutions, 'a readback failure must not cause a second business write').toBe(1)
+          expect(rewritten).toBe(true)
+        }
+
+        await readbackCase(payload => { delete payload.result.value.values.permissions },
+          () => session.selectPermissionPreset('read-only'),
+          { kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISSING' })
+        await readbackCase(payload => { delete payload.result.value.values.plan },
+          () => session.selectPlanMode(false),
+          { kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISSING' })
+
+        let closedExecutions = 0
+        const projectionGate = Promise.withResolvers<void>()
+        const projectionSeen = Promise.withResolvers<void>()
+        await withFetch(async (input, init) => {
+          if (methodOf(init) === 'commands/execute') closedExecutions += 1
+          if (methodOf(init) === 'session/projections') {
+            const response = await originalFetch(input, init)
+            projectionSeen.resolve()
+            await Promise.race([projectionGate.promise, abortPromise(init?.signal)])
+            return response
+          }
+          return await originalFetch(input, init)
+        }, async () => {
+          const selecting = session.selectPlanMode(true)
+          await projectionSeen.promise
+          const closing = session.close()
+          projectionGate.resolve()
+          expect(await selecting).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
+          await closing
+        })
+        expect(closedExecutions).toBe(1)
+        pass('config-negative-readbacks', { canonicalPermissionError: true, permissionEffectObserved: true, noncanonicalPermissionBlocked: true, canonicalPlanError: true, planEffectObserved: true, noncanonicalPlanBlocked: true, postDispatchWireErrorUnknown: true, projectionsAfterCommandError: 0, missing: true, closed: true })
+      } finally {
+        globalThis.fetch = originalFetch
+        await client?.close()
+        await scene.stopHost(host)
+      }
+    }
+
+    // Historical ACKs survive generation replacement while current commands/readbacks do not.
+    {
+      const host = await scene.startHost({ scenario: 'foreground-tool', reasoningEffort: true })
+      let client: NativeClient | undefined
+      let mux: NativeMuxControl | undefined
+      const originalFetch = globalThis.fetch
+      const releases: Array<() => void> = []
+      let invalidated = false
+      let invalidatedProjections = 0
+      let invalidatedExecutions = 0
+      const holdMethods = (methods: readonly string[], expected: number): { readonly seen: Promise<void>; readonly release: () => void } => {
+        const gate = Promise.withResolvers<void>()
+        const seen = Promise.withResolvers<void>()
+        let held = 0
+        releases.push(gate.resolve)
+        globalThis.fetch = async (input, init) => {
+          const method = methodOf(init)
+          if (invalidated && method === 'session/projections') invalidatedProjections += 1
+          if (invalidated && method === 'commands/execute') invalidatedExecutions += 1
+          const response = await originalFetch(input, init)
+          if (method !== undefined && methods.includes(method)) {
+            held += 1
+            if (held === expected) seen.resolve()
+            await gate.promise
+          }
+          return response
+        }
+        return { seen: seen.promise, release: gate.resolve }
+      }
+      const replaceGeneration = async (label: string): Promise<void> => {
+        const socket = defined(await waitFor(`${label}: Native mux socket`, () => mux?.opens()[0]?.socket, value => value !== undefined), `${label}: Native mux socket`)
+        const before = ok(client!.status(), `${label}: status before replacement`)
+        mux!.terminate(socket)
+        await waitFor(`${label}: replacement generation`, () => {
+          const status = client!.status()
+          return status.kind === 'ok' && status.value.transport === 'connected' && status.value.generationId !== before.generationId
+        }, value => value)
+      }
+      try {
+        client = await attach(scene, host)
+        mux = await installNativeMuxControl(evidence.nativeEntry, host.ready.localHost.origin!)
+        const { sessionId, session } = await createSession(scene, client, 'ack-currentness')
+        await client.catalog()
+        const renameHold = holdMethods(['session/rename'], 1)
+        const renaming = session.rename('native historical title')
+        await settleWithin(renameHold.seen, 'rename ACK hold')
+        const modelHold = holdMethods(['session/selectModel'], 1)
+        const selectingModel = session.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low' })
+        await settleWithin(modelHold.seen, 'model ACK hold')
+        const presetHold = holdMethods(['agentPresets/select'], 1)
+        const selectingPreset = session.selectPreset('standard')
+        await settleWithin(presetHold.seen, 'preset ACK hold')
+        const permissionHold = holdMethods(['commands/execute'], 1)
+        const selectingPermission = session.selectPermissionPreset('read-only')
+        await settleWithin(permissionHold.seen, 'permission command hold')
+        const planHold = holdMethods(['commands/execute'], 1)
+        const selectingPlan = session.selectPlanMode(true)
+        await settleWithin(planHold.seen, 'Plan command hold')
+        const configurationHold = holdMethods(['piTuiSessionPolicy/read'], 1)
+        const readingConfiguration = session.configuration()
+        await settleWithin(configurationHold.seen, 'configuration policy hold')
+        await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'permission/preset' && event.data?.preset === 'read-only',
+          'permission effect before held command response')
+        await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'plan/mode' && event.data?.active === true,
+          'Plan effect before held command response')
+        await replaceGeneration('ACK/currentness')
+        invalidated = true
+        for (const release of releases) release()
+        const [renamed, model, preset, permission, plan, configuration] = await Promise.all([
+          renaming, selectingModel, selectingPreset, selectingPermission, selectingPlan, readingConfiguration,
+        ])
+        expect(renamed.kind, resultSummary(renamed)).toBe('committed')
+        expect(renamed).toMatchObject({ kind: 'committed', value: { title: 'native historical title' } })
+        expect(model.kind, resultSummary(model)).toBe('committed')
+        expect(model).toMatchObject({ kind: 'committed', value: { provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low' } })
+        expect(preset.kind, resultSummary(preset)).toBe('committed')
+        expect(preset).toMatchObject({ kind: 'committed', value: 'standard' })
+        expect(permission).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
+        expect(plan).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
+        expect(invalidatedExecutions, 'no command may be dispatched after generation replacement').toBe(0)
+        expect(invalidatedProjections, 'no projection read may be dispatched after generation replacement').toBe(0)
+        expect(configuration.kind).toBe('stale')
+
+        invalidated = false
+        invalidatedProjections = 0
+        invalidatedExecutions = 0
+        await client.close()
+        client = await attach(scene, host)
+        mux.dispose()
+        mux = await installNativeMuxControl(evidence.nativeEntry, host.ready.localHost.origin!)
+        const reopened = ok(await client.openSession(sessionId), 'reopen for projection currentness')
+        const projectionCut = (scene.sessionEvents(sessionId) ?? []).length
+        const permissionProjectionHold = holdMethods(['session/projections'], 1)
+        const restoringPermission = reopened.selectPermissionPreset('workspace-write')
+        await settleWithin(permissionProjectionHold.seen, 'permission projection hold')
+        const planProjectionHold = holdMethods(['session/projections'], 1)
+        const disablingPlan = reopened.selectPlanMode(false)
+        await settleWithin(planProjectionHold.seen, 'Plan projection hold')
+        await scene.waitForSessionEvent(sessionId, projectionCut,
+          event => event.type === 'permission/preset' && event.data?.preset === 'workspace-write',
+          'permission effect before held projection response')
+        await scene.waitForSessionEvent(sessionId, projectionCut,
+          event => event.type === 'plan/mode' && event.data?.active === false,
+          'Plan effect before held projection response')
+        await replaceGeneration('projection currentness')
+        permissionProjectionHold.release()
+        planProjectionHold.release()
+        const [permissionReadback, planReadback] = await Promise.all([restoringPermission, disablingPlan])
+        expect(permissionReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
+        expect(planReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
+        pass('ack-and-readback-currentness', {
+          historicalAcks: ['rename', 'selectModel', 'selectPreset'],
+          commandResults: [permission.kind, plan.kind],
+          configuration: configuration.kind,
+          projectionResults: [permissionReadback.kind, planReadback.kind],
+        })
+      } finally {
+        for (const release of releases) release()
+        globalThis.fetch = originalFetch
+        mux?.dispose()
+        await client?.close()
+        await scene.stopHost(host)
+      }
+    }
+
+    // A discovery hold invalidated before dispatch must not enter the command handler.
+    {
+      const host = await scene.startHost({ scenario: 'foreground-tool' })
+      let client: NativeClient | undefined
+      const originalFetch = globalThis.fetch
+      const gate = Promise.withResolvers<void>()
+      const releases: Array<() => void> = [gate.resolve]
+      let selecting: Promise<NativeResult<NativePermissionSelection>> | undefined
+      try {
+        client = await attach(scene, host)
+        const { session } = await createSession(scene, client, 'discovery-close')
+        const seen = Promise.withResolvers<void>()
+        let executions = 0
+        globalThis.fetch = async (input, init) => {
+          const method = methodOf(init)
+          if (method === 'commands/execute') executions += 1
+          const response = await originalFetch(input, init)
+          if (method === 'commands/list') {
+            seen.resolve()
+            await gate.promise
+          }
+          return response
+        }
+        selecting = session.selectPermissionPreset('read-only')
+        await settleWithin(seen.promise, 'held permission discovery')
+        await session.close()
+        gate.resolve()
+        expect(await selecting).toMatchObject({ kind: 'closed' })
+        expect(executions, 'an invalidated discovery must not dispatch a command').toBe(0)
+        pass('pre-execute-discovery-invalidation', { executions })
+      } finally {
+        for (const release of releases) release()
+        globalThis.fetch = originalFetch
+        if (selecting !== undefined) await Promise.allSettled([selecting])
+        try { await client?.close() } finally { await scene.stopHost(host) }
+      }
+    }
+
+    // Original O5 A/B supersession, dropped ACK and real competing targets.
+    {
+      const host = await scene.startHost({ scenario: 'foreground-tool', reasoningEffort: true })
+      let client: NativeClient | undefined
+      const originalFetch = globalThis.fetch
+      const releases: Array<() => void> = []
+      const operations: Array<Promise<unknown>> = []
+      let executions = 0
+      const holdOne = async <T>(method: string, operation: () => Promise<T>): Promise<{ readonly result: Promise<T>; readonly release: () => void }> => {
+        const gate = Promise.withResolvers<void>()
+        const seen = Promise.withResolvers<void>()
+        releases.push(gate.resolve)
+        let held = 0
+        globalThis.fetch = async (input, init) => {
+          const actual = methodOf(init)
+          if (actual === 'commands/execute') executions += 1
+          const response = await originalFetch(input, init)
+          if (actual === method && held === 0) {
+            held += 1
+            seen.resolve()
+            await gate.promise
+          }
+          return response
+        }
+        const result = operation()
+        operations.push(result)
+        await settleWithin(seen.promise, `held ${method}`)
+        return { result, release: gate.resolve }
+      }
+      try {
+        client = await attach(scene, host)
+        const { sessionId, session } = await createSession(scene, client, 'o5-root')
+        const sibling = ok(await client.openSession(sessionId), 'open O5 sibling')
+        await client.catalog()
+
+        const renameA = await holdOne('session/rename', () => session.rename('A title'))
+        committed(await sibling.rename('B title'), 'later rename B')
+        renameA.release()
+        expect(committed(await renameA.result, 'original rename A')).toMatchObject({ title: 'A title' })
+        expect(ok(await session.configuration(), 'configuration after rename B').title).toBe('B title')
+
+        const modelA = await holdOne('session/selectModel', () => session.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low' }))
+        committed(await sibling.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'high' }), 'later model B')
+        modelA.release()
+        expect(committed(await modelA.result, 'original model A')).toMatchObject({ reasoningEffort: 'low' })
+        expect(ok(await session.configuration(), 'configuration after model B').currentModel).toMatchObject({ reasoningEffort: 'high' })
+
+        const presetA = await holdOne('agentPresets/select', () => session.selectPreset('minimal'))
+        committed(await sibling.selectPreset('ptc'), 'later preset B')
+        presetA.release()
+        expect(committed(await presetA.result, 'original preset A')).toBe('minimal')
+        expect(ok(await session.configuration(), 'configuration after preset B').agentPreset).toBe('ptc')
+
+        executions = 0
+        let droppedDispatches = 0
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'session/rename') {
+            droppedDispatches += 1
+            await originalFetch(input, init)
+            throw new Error('lost mutation ACK')
+          }
+          return await originalFetch(input, init)
+        }
+        expect((await session.rename('dropped title')).kind).toBe('unknown')
+        expect(droppedDispatches, 'a dropped ACK must not be replayed').toBe(1)
+        expect(ok(await session.configuration(), 'configuration after dropped ACK').title).toBe('dropped title')
+
+        executions = 0
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'commands/execute') executions += 1
+          return await originalFetch(input, init)
+        }
+        expect(await session.selectPermissionPreset('not-a-preset')).toMatchObject({ kind: 'rejected', code: 'NATIVE_PERMISSION_PRESET_UNKNOWN' })
+        expect(executions, 'a missing catalog identity must not dispatch').toBe(0)
+
+        executions = 0
+        const permissionA = await holdOne('commands/execute', () => session.selectPermissionPreset('read-only'))
+        committed(await sibling.selectPermissionPreset('workspace-write'), 'later permission B')
+        permissionA.release()
+        expect(await permissionA.result).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISMATCH' })
+        expect(executions, 'competing permission targets must not be replayed').toBe(2)
+
+        executions = 0
+        const planA = await holdOne('commands/execute', () => session.selectPlanMode(true))
+        committed(await sibling.selectPlanMode(false), 'later Plan B')
+        planA.release()
+        expect(await planA.result).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISMATCH' })
+        expect(executions, 'competing Plan targets must not be replayed').toBe(2)
+
+        pass('o5-root-evidence', {
+          rename: { original: 'A title', current: 'B title' },
+          model: { original: 'low', current: 'high' },
+          preset: { original: 'minimal', current: 'ptc' },
+          droppedAck: { dispatches: droppedDispatches, effect: 'dropped title' },
+          missingCatalogDispatches: 0,
+          competingTargets: { permissionDispatches: 2, planDispatches: 2 },
+        })
+      } finally {
+        for (const release of releases) release()
+        globalThis.fetch = originalFetch
+        await Promise.allSettled(operations)
+        try { await client?.close() } finally { await scene.stopHost(host) }
+      }
+    }
+
+    // A pending official submission resolves from its accepted echo without dispatching history.
+    {
+      const host = await scene.startHost({ scenario: 'long-turn' })
+      let client: NativeClient | undefined
+      const promptGate = Promise.withResolvers<void>()
+      const originalFetch = globalThis.fetch
+      let pendingRequestId: string | undefined
+      let promptPayload: unknown
+      let pageCalls = 0
+      globalThis.fetch = async (input, init) => {
+        const method = methodOf(init)
+        if (method === 'session/page') pageCalls += 1
+        const response = await originalFetch(input, init)
+        if (pendingRequestId === undefined && method === 'session/prompt' && typeof init?.body === 'string') {
+          promptPayload = JSON.parse(init.body)
+          const requestId = requestIdOfPayload(promptPayload)
+          if (requestId !== undefined) {
+            pendingRequestId = requestId
+            await promptGate.promise
+          }
+        }
+        return response
+      }
+      try {
+        client = await attach(scene, host)
+        const { sessionId, session } = await createSession(scene, client, 'accepted-echo')
+        const prompting = session.prompt({ content: [{ type: 'text', text: 'native accepted echo' }] })
+        const requestId = defined(await waitFor('pending Native request id', () => pendingRequestId, value => value !== undefined, 15_000)
+          .catch(error => { throw new Error(`${error instanceof Error ? error.message : String(error)}; payload=${JSON.stringify(promptPayload)}`) }), 'pending Native request id')
+        await waitFor('accepted Native echo', () => {
+          const snapshot = session.snapshot()
+          return snapshot.kind === 'ok' && snapshot.value.pendingSubmissions.some(submission => submission.requestId === requestId)
+        }, value => value, 15_000)
+        const echo = resolved(await session.resolvePrompt(requestId), 'resolve accepted echo')
+        expect(echo).toEqual({ source: 'accepted-echo', requestId })
+        expect(pageCalls, 'accepted-echo resolution must not dispatch history').toBe(0)
+        promptGate.resolve()
+        const prompt = accepted(await prompting, 'accepted-echo prompt')
+        expect(prompt.requestId).toBe(requestId)
+        await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'long-turn-held' && event.sessionId === sessionId, 'accepted-echo held turn')
+        writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
+        const terminal = await waitForPromptTerminal(scene, sessionId, requestId, 'accepted-echo prompt')
+        pass('accepted-echo-resolution', { sessionId, requestId, pageCalls, terminal })
+      } finally {
+        promptGate.resolve()
+        globalThis.fetch = originalFetch
+        await client?.close()
+        await scene.stopHost(host)
+      }
+    }
+
     // 3. Held queue/steer and exact cancellation, each on its own real Host generation.
     {
       const host = await scene.startHost({ scenario: 'long-turn' })
       let client: NativeClient | undefined
+      const originalFetch = globalThis.fetch
+      const releases: Array<() => void> = []
+      const operations: Array<Promise<unknown>> = []
       try {
         client = await attach(scene, host)
-        const { sessionId, session } = await createSession(scene, client, 'queue')
+        const { sessionId, session: initialSession } = await createSession(scene, client, 'queue')
+        let session = initialSession
         const first = accepted(await session.prompt({ content: [{ type: 'text', text: 'native held turn' }] }), 'held prompt')
         await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'long-turn-held' && event.sessionId === sessionId, 'held Native turn')
         const queued = accepted(await session.prompt({ content: [{ type: 'text', text: 'native queued then steered' }] }), 'queued prompt')
@@ -1493,18 +2089,64 @@ test('qualifies the installed Native Client business and interaction paths', { t
           'queued occurrence')
         const item = (queuedEvent.data?.inserted ?? []).find((entry: Record<string, any>) => entry?.source?.rpcId === queued.requestId) as Record<string, any>
         expect(item.id).toBeTypeOf('string')
+        await session.close()
+        session = ok(await client.openSession(sessionId), 'reopen queued Session without pending echo')
+        const inboxResolution = resolved(await session.resolvePrompt(queued.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve inbox-only queued prompt')
+        expect(inboxResolution).toEqual({
+          source: 'inbox-insertion',
+          requestId: queued.requestId,
+          messageId: item.id,
+          target: 'next-turn',
+          seq: queuedEvent.seq,
+        })
         acceptedVoid(await session.updateQueue(String(item.id), { kind: 'steer' }), 'updateQueue steer')
         await scene.waitForSessionEvent(sessionId, eventIndex(durableEvents(scene, sessionId), queuedEvent) + 1,
           event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-step'
             && (event.data?.inserted ?? []).some((entry: Record<string, any>) => entry?.id === item.id),
           'steered occurrence')
+        const gate = Promise.withResolvers<void>()
+        const seen = Promise.withResolvers<void>()
+        releases.push(gate.resolve)
+        let held = 0
+        globalThis.fetch = async (input, init) => {
+          const method = methodOf(init)
+          const response = await originalFetch(input, init)
+          if (method === 'commands/execute' && held === 0) {
+            held += 1
+            seen.resolve()
+            await gate.promise
+          }
+          return response
+        }
+        const sibling = ok(await client.openSession(sessionId), 'open queued Plan sibling')
+        const oppositePendingA = session.selectPlanMode(false)
+        operations.push(oppositePendingA)
+        await settleWithin(seen.promise, 'held opposite pending Plan command')
+        const queuedPlan = committed(await sibling.selectPlanMode(true), 'queued opposite Plan target')
+        expect(queuedPlan).toEqual({ active: false, pending: true })
+        gate.resolve()
+        expect(await oppositePendingA).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISMATCH' })
+        const cancelledPlan = committed(await sibling.selectPlanMode(false), 'cancel opposite pending Plan target')
+        expect(cancelledPlan).toEqual({ active: false, pending: false })
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const firstTerminal = await waitForPromptTerminal(scene, sessionId, first.requestId, 'held prompt')
         const queuedTerminal = await waitForPromptTerminal(scene, sessionId, queued.requestId, 'steered prompt')
-        pass('queue-steer', { sessionId, itemId: item.id, firstTerminal, queuedTerminal })
+        const firstResolution = resolved(await session.resolvePrompt(first.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve held prompt')
+        const queuedResolution = resolved(await session.resolvePrompt(queued.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve steered prompt')
+        expect(firstResolution).toMatchObject({ source: 'user-message', requestId: first.requestId, messageId: firstTerminal.messageId, turn: firstTerminal.turn })
+        expect(queuedResolution).toMatchObject({ source: 'user-message', requestId: queued.requestId, messageId: queuedTerminal.messageId, turn: queuedTerminal.turn })
+        expect(firstResolution.source === 'user-message' ? firstResolution.step : undefined).toBe(promptStepNumber(scene, sessionId, first.requestId))
+        expect(queuedResolution.source === 'user-message' ? queuedResolution.step : undefined).toBe(promptStepNumber(scene, sessionId, queued.requestId))
+        const unresolved = await session.resolvePrompt('missing-request', { maxMessages: 1, pageLimit: 100 })
+        expect(unresolved).toMatchObject({ kind: 'unknown', requestId: 'missing-request', code: 'NATIVE_PROMPT_NOT_OBSERVED' })
+        const incomplete = await session.resolvePrompt(first.requestId, { maxMessages: 1, pageLimit: 1 })
+        expect(incomplete).toMatchObject({ kind: 'unknown', requestId: first.requestId, code: 'NATIVE_PROMPT_HISTORY_INCOMPLETE' })
+        pass('queue-steer', { sessionId, itemId: item.id, inboxResolution, firstTerminal, queuedTerminal, firstResolution, queuedResolution, queuedPlan, oppositePendingMismatch: true, cancelledPlan })
       } finally {
-        await client?.close()
-        await scene.stopHost(host)
+        for (const release of releases) release()
+        globalThis.fetch = originalFetch
+        await Promise.allSettled(operations)
+        try { await client?.close() } finally { await scene.stopHost(host) }
       }
     }
     {
@@ -1527,6 +2169,42 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const nextTerminal = await waitForPromptTerminal(scene, sessionId, next.requestId, 'post-cancel prompt')
         pass('cancel', { sessionId, heldRequestId: held.requestId, cancelledTurn: turn, turnEndSeq: seqOf(end), nextTerminal })
       } finally {
+        await client?.close()
+        await scene.stopHost(host)
+      }
+    }
+
+    // Real fork children exclude the inherited request copy and resolve only their own input.
+    {
+      const host = await scene.startHost({ scenario: 'foreground-tool' })
+      let client: NativeClient | undefined
+      let tui: SplitProcessClient | undefined
+      try {
+        client = await attach(scene, host)
+        const { sessionId, session } = await createSession(scene, client, 'fork-resolution')
+        const parentRequest = accepted(await session.prompt({ content: [{ type: 'text', text: 'native fork parent request' }] }), 'fork parent prompt')
+        await waitForPromptTerminal(scene, sessionId, parentRequest.requestId, 'fork parent prompt')
+        const beforeFork = new Set(await scene.sessionIds())
+        tui = await scene.startClient({ label: 'native-fork-resolution', ...clientDirectories(scene, 'native-fork-resolution'), sessionId })
+        await tui.type('/fork')
+        await tui.press('Enter')
+        const childId = await scene.waitForNewSessionId(beforeFork, 'Native request-resolution fork child')
+        await tui.waitForSurfaceStatus(record => record.sessionOpen === true && record.openSessionId === childId, 'request-resolution fork child mounted')
+        const child = ok(await client.openSession(childId), 'open request-resolution fork child')
+        expect(await child.resolvePrompt(parentRequest.requestId, { maxMessages: 1, pageLimit: 500 }))
+          .toMatchObject({ kind: 'unknown', requestId: parentRequest.requestId, code: 'NATIVE_PROMPT_NOT_OBSERVED' })
+        const childRequest = accepted(await child.prompt({ content: [{ type: 'text', text: 'native fork child request' }] }), 'fork child prompt')
+        const childTerminal = await waitForPromptTerminal(scene, childId, childRequest.requestId, 'fork child prompt')
+        const childResolution = resolved(await child.resolvePrompt(childRequest.requestId, { maxMessages: 1, pageLimit: 500 }), 'resolve fork child prompt')
+        expect(childResolution).toMatchObject({
+          source: 'user-message',
+          requestId: childRequest.requestId,
+          messageId: childTerminal.messageId,
+          turn: childTerminal.turn,
+        })
+        pass('fork-request-resolution', { sessionId, childId, parentRequest: parentRequest.requestId, childRequest: childRequest.requestId, childTerminal, childResolution })
+      } finally {
+        await tui?.exitGracefully()
         await client?.close()
         await scene.stopHost(host)
       }

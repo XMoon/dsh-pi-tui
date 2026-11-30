@@ -20,6 +20,8 @@ import type {
   NativeHostIdentity,
   NativeJsonValue,
   NativePromptInput,
+  NativePromptResolutionOptions,
+  NativePromptResolutionResult,
   NativePromptResult,
   NativePendingSubmission,
   NativeQuestionAnswer,
@@ -71,6 +73,7 @@ const _sessionShape: AssertAssignable<NativeSession, {
   history(): Promise<NativeResult<unknown>>
   subscribe(listener: (result: NativeResult<unknown>) => void): () => void
   prompt(input: NativePromptInput): Promise<NativePromptResult>
+  resolvePrompt(requestId: string, options?: NativePromptResolutionOptions): Promise<NativePromptResolutionResult>
   cancel(): Promise<NativeResult<undefined>>
   updateQueue(itemId: string, action: { readonly kind: 'remove' }): Promise<NativeResult<undefined>>
   rename(title: string): Promise<NativeResult<{ readonly title: string; readonly seq: number }>>
@@ -102,6 +105,14 @@ const _workspaceSummaryShape: AssertAssignable<NativeWorkspaceSummary, {
 }> = true
 const _resultKinds: AssertEqual<NativeResult<string>['kind'],
   'ok' | 'accepted' | 'committed' | 'not-dispatched' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
+const _promptResolutionOptionsShape: AssertAssignable<NativePromptResolutionOptions, {
+  readonly maxMessages?: number
+  readonly pageLimit?: number
+}> = true
+const _promptResolutionResultShape: AssertAssignable<NativePromptResolutionResult, {
+  readonly kind: 'accepted' | 'unknown' | 'not-dispatched' | 'rejected' | 'unsupported' | 'unavailable' | 'stale' | 'closed'
+  readonly requestId?: string
+}> = true
 const _questionShape: AssertAssignable<NativeQuestionItem, {
   readonly id: string
   readonly question: string
@@ -196,6 +207,8 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_skillDescriptorShape)
   assert.ok(_workspaceSummaryShape)
   assert.ok(_resultKinds)
+  assert.ok(_promptResolutionOptionsShape)
+  assert.ok(_promptResolutionResultShape)
   assert.ok(_questionShape)
   assert.ok(_questionHasNoPrompt)
   assert.ok(_questionAnswerShape)

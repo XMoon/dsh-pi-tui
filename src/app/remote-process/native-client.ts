@@ -49,7 +49,7 @@ import {
 import { RemoteTaskReader } from '../../runtime/remote/task-read-remote.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { observeSettled, runDetached, runOwned } from '../../runtime/process/tasks.ts'
-import { isRemoteBusinessRefusalCode } from '../../runtime/write-outcome.ts'
+import { GATEWAY_PRE_INVOCATION_CODES, isRemoteBusinessRefusalCode } from '../../runtime/write-outcome.ts'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import { createDiag, type Diag } from '../../runtime/process/diagnostics.ts'
 import {
@@ -70,6 +70,7 @@ import {
   type NativeContinuedQuestionReceiver,
 } from './native-client-continued.ts'
 import { abortable } from './native-client-operations.ts'
+import { promptResolutionOf } from './native-client-prompt.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from './native-client-realm.ts'
 import { readNativeWorkspaceBaseline } from './native-client-workspace.ts'
 import { nativePromptWriteFailure, nativeWriteFailure } from './native-client-write-result.ts'
@@ -134,6 +135,34 @@ export type NativePromptResult =
   | { readonly kind: 'accepted'; readonly requestId: string }
   | ({ readonly kind: 'unknown'; readonly requestId: string } & NativeFailure)
   | NativePromptFailure
+
+export interface NativePromptResolutionOptions {
+  readonly maxMessages?: number
+  readonly pageLimit?: number
+}
+
+export type NativePromptResolution =
+  | { readonly source: 'accepted-echo'; readonly requestId: string }
+  | {
+      readonly source: 'inbox-insertion'
+      readonly requestId: string
+      readonly messageId: string
+      readonly target: 'next-turn' | 'next-step'
+      readonly seq: number
+    }
+  | {
+      readonly source: 'user-message'
+      readonly requestId: string
+      readonly messageId: string
+      readonly seq: number
+      readonly turn?: number
+      readonly step?: number
+    }
+
+export type NativePromptResolutionResult =
+  | { readonly kind: 'accepted'; readonly requestId: string; readonly value: NativePromptResolution }
+  | ({ readonly kind: 'unknown'; readonly requestId: string } & NativeFailure)
+  | Exclude<NativePromptResult, { readonly kind: 'accepted' | 'unknown' }>
 
 export interface NativeDarwinKernelIdentity {
   readonly platform: 'darwin'
@@ -633,6 +662,7 @@ export interface NativeSession {
   history(options?: NativeHistoryOptions): Promise<NativeResult<NativeHistoryPage>>
   subscribe(listener: (result: NativeResult<NativeSessionView>) => void): () => void
   prompt(input: NativePromptInput): Promise<NativePromptResult>
+  resolvePrompt(requestId: string, options?: NativePromptResolutionOptions): Promise<NativePromptResolutionResult>
   cancel(): Promise<NativeResult<undefined>>
   updateQueue(itemId: string, action: NativeQueueAction): Promise<NativeResult<undefined>>
   rename(title: string): Promise<NativeResult<{ readonly title: string; readonly seq: number }>>
@@ -895,6 +925,10 @@ function asPromptFailure(result: NativeFailureResult): NativePromptResult {
   return result
 }
 
+function asPromptResolutionFailure(result: NativeFailureResult, requestId: string): NativePromptResolutionResult {
+  return result.kind === 'unknown' ? { ...result, requestId } : result
+}
+
 function readFailure(error: unknown, officialMessage: boolean): NativeFailureResult {
   const failure = failureOf(error, 'NATIVE_READ_UNAVAILABLE', 'The authoritative read is unavailable.', officialMessage)
   return isRemoteBusinessRefusalCode(remoteFailureCode(error))
@@ -959,6 +993,14 @@ async function settleWrite<T, U>(
   } catch {
     return unknownResult({ code: 'NATIVE_INVALID_RESPONSE', message: 'The official service returned an unusable response.' })
   }
+}
+
+function classifyConfigurationCommandFailure(error: unknown): RemoteWriteFailure {
+  const failure = classifyRemoteWriteFailure(error)
+  if (failure.kind !== 'rejected') return failure
+  return failure.error.code === 'gateway/bad-request' || GATEWAY_PRE_INVOCATION_CODES.has(failure.error.code)
+    ? failure
+    : { kind: 'indeterminate', error: failure.error }
 }
 
 function modelSelectionOf(value: unknown): NativeModelSelection {
@@ -2012,6 +2054,93 @@ class OwnedNativeSession implements NativeSession {
     })())
   }
 
+  async resolvePrompt(requestId: string, options?: NativePromptResolutionOptions): Promise<NativePromptResolutionResult> {
+    requireNonEmpty(requestId, 'requestId')
+    const maxMessages = options?.maxMessages ?? 200
+    const pageLimit = options?.pageLimit ?? 20
+    validateHistoryOptions({ maxMessages })
+    if (!Number.isSafeInteger(pageLimit) || pageLimit <= 0) {
+      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'pageLimit is invalid')
+    }
+    const admission = this.admission()
+    if ('kind' in admission) return asPromptResolutionFailure(admission, requestId)
+    const operation = (async (): Promise<NativePromptResolutionResult> => {
+      try {
+        const snapshot = this.binding.session.getSnapshot()
+        if (snapshot.subagent !== null) {
+          return asPromptResolutionFailure(unsupportedResult('NATIVE_PROMPT_RESOLUTION_SUBAGENT_UNSUPPORTED', 'Prompt resolution is supported only for an ordinary root Session.'), requestId)
+        }
+        if (snapshot.pendingSubmissions.some(submission => submission.requestId === requestId)) {
+          return { kind: 'accepted', requestId, value: { source: 'accepted-echo', requestId } }
+        }
+      } catch {
+        return asPromptResolutionFailure(unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session snapshot is unusable.'), requestId)
+      }
+      const pages: NativeSessionEvent[][] = []
+      let throughSeq: number | undefined
+      let beforeSeq: number | undefined
+      for (let pageNumber = 0; pageNumber < pageLimit; pageNumber += 1) {
+        const interrupted = this.recheck(admission.generation)
+        if (interrupted !== undefined) return asPromptResolutionFailure(interrupted, requestId)
+        const page = await readHistory(this.state, this.sessionId, {
+          maxMessages,
+          ...throughSeq === undefined ? {} : { throughSeq },
+          ...beforeSeq === undefined ? {} : { beforeSeq },
+        }, admission.signal)
+        if (page.kind !== 'ok') {
+          const failure = this.recheck(admission.generation) ?? page
+          return failure.kind === 'rejected'
+            ? { kind: 'unknown', requestId, code: failure.code, message: failure.message }
+            : asPromptResolutionFailure(failure, requestId)
+        }
+        const interruptedAfterRead = this.recheck(admission.generation)
+        if (interruptedAfterRead !== undefined) return asPromptResolutionFailure(interruptedAfterRead, requestId)
+        const pageEvents: NativeSessionEvent[] = []
+        for (const entry of page.value.records) {
+          if (entry.type === 'event') pageEvents.push(entry.event)
+        }
+        pages.push(pageEvents)
+        throughSeq ??= page.value.cursor
+        if (!page.value.hasMore) {
+          const events = pages.slice().reverse().flat()
+          let resolution: NativePromptResolution | undefined
+          try {
+            resolution = promptResolutionOf(events, requestId)
+          } catch {
+            return asPromptResolutionFailure(unavailableResult('NATIVE_INVALID_RESPONSE', 'The official prompt evidence is unusable.'), requestId)
+          }
+          if (resolution === undefined) {
+            return {
+              kind: 'unknown',
+              requestId,
+              code: 'NATIVE_PROMPT_NOT_OBSERVED',
+              message: 'The complete fixed Session cut contains no positive evidence for this request.',
+            }
+          }
+          const interruptedBeforePublish = this.recheck(admission.generation)
+          if (interruptedBeforePublish !== undefined) return asPromptResolutionFailure(interruptedBeforePublish, requestId)
+          return { kind: 'accepted', requestId, value: resolution }
+        }
+        const first = page.value.records[0]
+        if (first?.type !== 'event') {
+          return asPromptResolutionFailure(unavailableResult('NATIVE_PROMPT_HISTORY_STALLED', 'The official history did not advance while resolving the prompt.'), requestId)
+        }
+        const next = first.event.seq
+        if (next <= 0 || (beforeSeq !== undefined && next >= beforeSeq)) {
+          return asPromptResolutionFailure(unavailableResult('NATIVE_PROMPT_HISTORY_STALLED', 'The official history did not advance while resolving the prompt.'), requestId)
+        }
+        beforeSeq = next
+      }
+      return {
+        kind: 'unknown',
+        requestId,
+        code: 'NATIVE_PROMPT_HISTORY_INCOMPLETE',
+        message: 'The bounded history scan ended before the fixed Session cut was complete.',
+      }
+    })()
+    return await this.track(operation)
+  }
+
   async cancel(): Promise<NativeResult<undefined>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
@@ -2041,41 +2170,42 @@ class OwnedNativeSession implements NativeSession {
     requireNonEmpty(title, 'title')
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeResult<{ readonly title: string; readonly seq: number }>> => {
-      const result = await settleWrite(
-        () => abortable(this.binding.session.rename(title), admission.signal),
-        'committed',
-        value => ({ title: value.title, seq: value.seq }),
-      )
-      if (result.kind !== 'committed') return result
-      const current = this.projection('title')
-      if (current !== result.value.title) {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISMATCH', message: 'The official title readback did not match the accepted rename.' })
-      }
-      return result
-    })()
-    return await this.track(operation)
+    return await this.track(settleWrite(
+      () => abortable(this.binding.session.rename(title), admission.signal),
+      'committed',
+      value => ({ title: value.title, seq: value.seq }),
+    ))
+  }
+
+  private async readConfigurationValues(admission: {
+    readonly signal: AbortSignal
+    readonly generation: Generation
+  }): Promise<NativeReadResult<Readonly<Record<string, unknown>>>> {
+    const interrupted = this.recheck(admission.generation)
+    if (interrupted !== undefined) return interrupted
+    const projections = await settleRead(
+      () => this.state.remote.session.projections({ sessionId: this.sessionId as SessionId }, admission.signal),
+      admission.generation,
+      this.state.generation,
+      (value: SessionProjectionsValue) => {
+        if (value === null) throw new Error('projections unavailable')
+        if (value.kind === 'migration-required') throw new Error('projections migration required')
+        return value.values
+      },
+    )
+    return projections
   }
 
   async configuration(): Promise<NativeResult<NativeSessionConfiguration>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
     const operation = (async (): Promise<NativeResult<NativeSessionConfiguration>> => {
-      const projections = await settleRead(
-        () => this.state.remote.session.projections({ sessionId: this.sessionId as SessionId }, admission.signal),
-        admission.generation,
-        this.state.generation,
-        (value: SessionProjectionsValue) => {
-          if (value === null) throw new Error('projections unavailable')
-          if (value.kind === 'migration-required') throw new Error('projections migration required')
-          return value.values
-        },
-      )
+      const projections = await this.readConfigurationValues(admission)
+      const projectionsInterrupted = this.recheck(admission.generation)
+      if (projectionsInterrupted !== undefined) return projectionsInterrupted
       if (projections.kind !== 'ok') return projections
       const namespace = (this.state.remote as unknown as { readonly piTuiSessionPolicy?: PiTuiSessionPolicyNamespace }).piTuiSessionPolicy
       if (namespace === undefined) return { kind: 'ok', value: configurationOf(projections.value) }
-      const interrupted = this.recheck(admission.generation)
-      if (interrupted !== undefined) return interrupted
       try {
         const policy = await settleRead(
           () => namespace.read(this.sessionId, admission.signal),
@@ -2083,10 +2213,12 @@ class OwnedNativeSession implements NativeSession {
           this.state.generation,
           policyReadOf,
         )
+        const policyInterrupted = this.recheck(admission.generation)
+        if (policyInterrupted !== undefined) return policyInterrupted
         if (policy.kind !== 'ok') return policy
         return { kind: 'ok', value: configurationOf(projections.value, policy.value) }
       } catch {
-        return unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session configuration is unusable.')
+        return this.recheck(admission.generation) ?? unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session configuration is unusable.')
       }
     })()
     return await this.track(operation)
@@ -2098,69 +2230,48 @@ class OwnedNativeSession implements NativeSession {
     if (input.reasoningEffort !== undefined) requireNonEmpty(input.reasoningEffort, 'reasoningEffort')
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeResult<NativeModelSelection>> => {
-      const selected = await settleWrite(
-        () => abortable(this.state.remote.session.selectModel({
-          sessionId: this.sessionId as SessionId,
-          provider: input.provider,
-          model: input.model,
-          ...input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort },
-        }), admission.signal),
-        'committed',
-        value => modelSelectionOf(value.selected),
-        classifyRemoteModelFailure,
-      )
-      if (selected.kind !== 'committed') return selected
-      const configuration = await this.configuration()
-      if (configuration.kind !== 'ok') return unknownResult(
-        { code: 'NATIVE_CONFIG_READBACK_FAILED', message: 'The official model selection committed but its Session readback is unavailable.' },
-      )
-      if (configuration.value.currentModel === undefined
-        || configuration.value.currentModel.provider !== selected.value.provider
-        || configuration.value.currentModel.model !== selected.value.model
-        || configuration.value.currentModel.reasoningEffort !== selected.value.reasoningEffort) {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISMATCH', message: 'The official model readback did not match the accepted selection.' })
-      }
-      return selected
-    })()
-    return await this.track(operation)
+    return await this.track(settleWrite(
+      () => abortable(this.state.remote.session.selectModel({
+        sessionId: this.sessionId as SessionId,
+        provider: input.provider,
+        model: input.model,
+        ...input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort },
+      }), admission.signal),
+      'committed',
+      value => modelSelectionOf(value.selected),
+      classifyRemoteModelFailure,
+    ))
   }
 
   async selectPreset(presetId: string): Promise<NativeResult<string>> {
     requireNonEmpty(presetId, 'presetId')
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeResult<string>> => {
-      const selected = await settleWrite(
-        () => abortable(this.state.remote.agentPresets.select(this.sessionId as SessionId, presetId), admission.signal),
-        'committed',
-        value => {
-          if (typeof value !== 'string' || value === '') throw new TypeError('invalid preset result')
-          return value
-        },
-        classifyRemotePresetFailure,
-      )
-      if (selected.kind !== 'committed') return selected
-      const configuration = await this.configuration()
-      if (configuration.kind !== 'ok') return unknownResult(
-        { code: 'NATIVE_CONFIG_READBACK_FAILED', message: 'The official preset selection committed but its Session readback is unavailable.' },
-      )
-      if (configuration.value.agentPreset !== selected.value) {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISMATCH', message: 'The official preset readback did not match the accepted selection.' })
-      }
-      return selected
-    })()
-    return await this.track(operation)
+    return await this.track(settleWrite(
+      () => abortable(this.state.remote.agentPresets.select(this.sessionId as SessionId, presetId), admission.signal),
+      'committed',
+      value => {
+        if (typeof value !== 'string' || value === '') throw new TypeError('invalid preset result')
+        return value
+      },
+      classifyRemotePresetFailure,
+    ))
   }
 
-  private async execute(line: string, signal: AbortSignal): Promise<NativeResult<NativeCommandExecution | { readonly matched: false }>> {
+  private async execute(
+    line: string,
+    admission: { readonly signal: AbortSignal; readonly generation: Generation },
+    classify: (error: unknown) => RemoteWriteFailure = classifyRemoteWriteFailure,
+  ): Promise<NativeResult<NativeCommandExecution | { readonly matched: false }>> {
+    const interrupted = this.recheck(admission.generation)
+    if (interrupted !== undefined) return interrupted
     let result: RemoteResult<CommandExecution | undefined>
     try {
-      result = await this.state.remote.commands.execute(this.sessionId as SessionId, line, [], signal)
+      result = await this.state.remote.commands.execute(this.sessionId as SessionId, line, [], admission.signal)
     } catch (error) {
       return unknownResult(failureOf(error, 'NATIVE_COMMAND_OUTCOME_UNKNOWN', 'The command outcome could not be determined.', false))
     }
-    if (!result.ok) return nativeWriteFailure(classifyRemoteWriteFailure(result.error))
+    if (!result.ok) return nativeWriteFailure(classify(result.error))
     if (result.value === undefined) return { kind: 'committed', value: { matched: false } }
     try {
       return { kind: 'committed', value: commandExecutionOf(result.value) }
@@ -2174,7 +2285,19 @@ class OwnedNativeSession implements NativeSession {
     if (!line.startsWith('/')) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command line must start with a slash')
     const admission = this.admission()
     if ('kind' in admission) return admission
-    return await this.track(this.execute(line, admission.signal))
+    return await this.track(this.execute(line, admission))
+  }
+
+  private async commandDefinition(admission: {
+    readonly signal: AbortSignal
+    readonly generation: Generation
+  }, name: string): Promise<NativeReadResult<NativeCommandDescriptor | undefined>> {
+    return await settleRead(
+      () => abortable(this.state.remote.commands.list(this.sessionId as SessionId), admission.signal),
+      admission.generation,
+      this.state.generation,
+      value => value.map(commandDescriptorOf).find(command => command.name === name),
+    )
   }
 
   async commands(): Promise<NativeResult<readonly NativeCommandDescriptor[]>> {
@@ -2210,28 +2333,54 @@ class OwnedNativeSession implements NativeSession {
         this.state.generation,
         permissionCatalogOf,
       )
+      const catalogInterrupted = this.recheck(admission.generation)
+      if (catalogInterrupted !== undefined) return catalogInterrupted
       if (catalog.kind !== 'ok') return catalog
       if (!catalog.value.options.some(option => option.value === presetId)) {
         return rejectedResult({ code: 'NATIVE_PERMISSION_PRESET_UNKNOWN', message: 'The permission preset is not in the official catalog.' })
       }
-      const interrupted = this.recheck(admission.generation)
-      if (interrupted !== undefined) return interrupted
-      const execution = await this.execute(`/permission ${presetId}`, admission.signal)
+      const command = await this.commandDefinition(admission, 'permission')
+      const commandInterrupted = this.recheck(admission.generation)
+      if (commandInterrupted !== undefined) return commandInterrupted
+      if (command.kind !== 'ok') return command
+      if (command.value === undefined) {
+        return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNAVAILABLE', 'The official permission command is not registered.')
+      }
+      if (command.value.definitionId !== '@deepseek-ai/dsh-permission-presets') {
+        return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNSUPPORTED', 'The effective permission command is not the official canonical definition.')
+      }
+      const execution = await this.execute(`/permission ${presetId}`, admission, classifyConfigurationCommandFailure)
       if (execution.kind !== 'committed') return execution as NativeResult<NativePermissionSelection>
       if ('matched' in execution.value) {
         return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNAVAILABLE', 'The official permission command is not registered.')
       }
       if (execution.value.result.kind === 'error') {
-        return rejectedResult({ code: 'NATIVE_PERMISSION_COMMAND_REJECTED', message: execution.value.result.text })
+        return unknownResult({ code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text })
       }
-      const configuration = await this.configuration()
-      if (configuration.kind !== 'ok') return unknownResult(
-        { code: 'NATIVE_CONFIG_READBACK_FAILED', message: 'The permission command settled but its Session readback is unavailable.' },
-      )
-      if (configuration.value.permissions === undefined) {
+      const projections = await this.readConfigurationValues(admission)
+      const readbackInterrupted = this.recheck(admission.generation)
+      if (readbackInterrupted !== undefined) {
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_STALE', message: 'The permission command settled but its Session readback is no longer current.' })
+      }
+      if (projections.kind !== 'ok') {
+        return unknownResult({
+          code: 'NATIVE_CONFIG_READBACK_FAILED',
+          message: 'The permission command settled but its Session readback is unavailable.',
+        })
+      }
+      if (projections.value.permissions === undefined) {
         return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISSING', message: 'The official permission projection is absent after the command.' })
       }
-      return { kind: 'committed', value: configuration.value.permissions }
+      let selection: NativePermissionSelection
+      try {
+        selection = permissionSelectionOf(projections.value.permissions)
+      } catch {
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_INVALID', message: 'The official permission projection is unusable after the command.' })
+      }
+      if (selection.currentValue !== presetId) {
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISMATCH', message: 'The official permission readback did not match the accepted selection.' })
+      }
+      return { kind: 'committed', value: selection }
     })()
     return await this.track(operation)
   }
@@ -2240,22 +2389,49 @@ class OwnedNativeSession implements NativeSession {
     const admission = this.admission()
     if ('kind' in admission) return admission
     const operation = (async (): Promise<NativeResult<NativePlanProjection>> => {
-      const execution = await this.execute(active ? '/plan' : '/plan off', admission.signal)
+      const command = await this.commandDefinition(admission, 'plan')
+      const commandInterrupted = this.recheck(admission.generation)
+      if (commandInterrupted !== undefined) return commandInterrupted
+      if (command.kind !== 'ok') return command
+      if (command.value === undefined) {
+        return unsupportedResult('NATIVE_PLAN_COMMAND_UNAVAILABLE', 'The official plan command is not registered.')
+      }
+      if (command.value.definitionId !== '@deepseek-ai/dsh-plan-mode') {
+        return unsupportedResult('NATIVE_PLAN_COMMAND_UNSUPPORTED', 'The effective plan command is not the official canonical definition.')
+      }
+      const execution = await this.execute(active ? '/plan' : '/plan off', admission, classifyConfigurationCommandFailure)
       if (execution.kind !== 'committed') return execution as NativeResult<NativePlanProjection>
       if ('matched' in execution.value) {
         return unsupportedResult('NATIVE_PLAN_COMMAND_UNAVAILABLE', 'The official plan command is not registered.')
       }
       if (execution.value.result.kind === 'error') {
-        return rejectedResult({ code: 'NATIVE_PLAN_COMMAND_REJECTED', message: execution.value.result.text })
+        return unknownResult({ code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text })
       }
-      const configuration = await this.configuration()
-      if (configuration.kind !== 'ok') return unknownResult(
-        { code: 'NATIVE_CONFIG_READBACK_FAILED', message: 'The plan command settled but its Session readback is unavailable.' },
-      )
-      if (configuration.value.plan === undefined) {
+      const projections = await this.readConfigurationValues(admission)
+      const readbackInterrupted = this.recheck(admission.generation)
+      if (readbackInterrupted !== undefined) {
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_STALE', message: 'The plan command settled but its Session readback is no longer current.' })
+      }
+      if (projections.kind !== 'ok') {
+        return unknownResult({
+          code: 'NATIVE_CONFIG_READBACK_FAILED',
+          message: 'The plan command settled but its Session readback is unavailable.',
+        })
+      }
+      if (projections.value.plan === undefined) {
         return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISSING', message: 'The official plan projection is absent after the command.' })
       }
-      return { kind: 'committed', value: configuration.value.plan }
+      let plan: NativePlanProjection
+      try {
+        plan = planOf(projections.value.plan)
+      } catch {
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_INVALID', message: 'The official plan projection is unusable after the command.' })
+      }
+      const matches = plan.pending ? plan.active !== active : plan.active === active
+      if (!matches) {
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISMATCH', message: 'The official plan readback did not confirm the requested mode.' })
+      }
+      return { kind: 'committed', value: plan }
     })()
     return await this.track(operation)
   }

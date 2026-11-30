@@ -77,7 +77,7 @@ The public operations are:
 - `listSessions`, `listWorkspaces`, `readSession`, `createWorkspace`,
   `createSession`, `openSession`
 - `NativeSession.snapshot`, `history`, `subscribe`
-- `prompt`, `cancel`, `updateQueue`, `rename`
+- `prompt`, `resolvePrompt`, `cancel`, `updateQueue`, `rename`
 - `configuration`, `selectModel`, `selectPreset`, `selectPermissionPreset`,
   `selectPlanMode`
 - `commands`, `command`, `skills`, `readFile`, `readAttachment`
@@ -87,6 +87,15 @@ The public operations are:
 Host upload/receipt path inside the same authorized request; there is no public
 generic upload-receipt maker. Attachment reads accept only references from the
 current Host Session's native content.
+
+`resolvePrompt(requestId, { maxMessages?, pageLimit? })` is the read-only
+reconciliation path for an ordinary root Session. It returns `accepted` only
+when the current pending echo or a complete fixed history cut contains the
+exact official request evidence; fork-inherited copies are excluded. A bounded
+scan that cannot prove acceptance returns `unknown`, never `rejected`. It does
+not resend, queue, cancel or prove Turn completion. The defaults are 200
+messages per page and 20 pages including the first; `pageLimit` bounds the
+whole scan. Subagent Session handles are not supported by this method.
 
 `skills()` reads the official Session-addressed human-invocable catalog: each
 entry carries only its identifier, description, optional `whenToUse` and
@@ -106,6 +115,12 @@ Business calls return `NativeResult<T>`:
 - `unknown` when dispatch or readback cannot prove the outcome; prompt unknowns
   retain the known request id;
 - `unsupported`, `unavailable`, `stale` or `closed` for the exact real state.
+
+A committed `rename`, `selectModel` or `selectPreset` result is the historical
+Host commit acknowledged by that call; a later configuration change or failed
+independent read does not rewrite it. `selectPermissionPreset` and
+`selectPlanMode` return the real matching projection, including a legitimately
+queued Plan target, and remain `unknown` when that target cannot be confirmed.
 
 A successful prompt acceptance is not a Turn terminal. Durable history and live
 events carry the authoritative message/turn/seq join. Old generations, foreign
