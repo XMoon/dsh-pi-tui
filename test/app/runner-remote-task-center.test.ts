@@ -2,7 +2,7 @@
  * M3-5 PR2 L6 qualification (plan §11 reachability map, §14 L6, §5 Must 22):
  * the REAL Remote application composition driving the REAL Task Center →
  * child row → REAL Remote child viewer over the same rc.2 Host/Client graph
- * the M3-4 presentation L6 harness (`test/app/runner-remote-presentation.test.ts`,
+ * the M3-4 presentation L6 harness (`test/support/runner-remote-presentation-fixture.ts`,
  * imported here — never a second graph) already proves.
  *
  * PRODUCTION PREREQUISITES REPRODUCED
@@ -73,7 +73,7 @@ import { MessageId, ToolCallId, LlmAdapter, type GenerateOptions, type StreamChu
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { RemoteTransportLifetime } from '../../src/app/application-runtime.ts'
 import type { ImageAttachmentRefLike } from '../../src/domain/media/types.ts'
-import { mountRemotePresentationHost, mountRemoteRunner } from './runner-remote-presentation.test.ts'
+import { mountRemotePresentationHost, mountRemoteRunner } from '../support/runner-remote-presentation-fixture.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { findFocusHeaderRow, findLastFocusHeaderRow } from '../support/focus-header.ts'

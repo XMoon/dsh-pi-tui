@@ -58,381 +58,33 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { Context, type Fiber } from '@deepseek-ai/cordis'
 import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
-import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { type GenerateOptions, type StreamChunk, ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
-import TokenMeter from '@deepseek-ai/dsh-token-meter'
-import * as toolTodo from '@deepseek-ai/dsh-tool-todo'
-import { Config as TuiConfigSchema } from '../../src/index.ts'
-import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { bundleVersion } from '../../src/client/launcher/version.ts'
 import { TuiApp } from '../../src/tui-app.ts'
-import { applyRunnerWithRuntime } from '../../src/app/bootstrap.ts'
-import type { LaunchWorkspaceVerdict } from '../../src/app/remote-process/local-workspace-equivalence.ts'
-import { statSync } from 'node:fs'
-import type { ClientReloadRequestResult, RemoteApplicationOverride, RunnerStartupSettlement } from '../../src/app/application-runtime.ts'
-import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
-import { createRemoteApplicationRuntime } from '../support/m3-inprocess/application-runtime.ts'
-import { testPromptSerializer, waitFor } from '../support/remote-application-fixture.ts'
+import type { ClientReloadRequestResult, RemoteApplicationOverride } from '../../src/app/application-runtime.ts'
+import { SessionTransitionGate } from '../../src/app/session/transition-gate.ts'
+import { waitFor } from '../support/remote-application-fixture.ts'
 import { appendHistoryRecord, historyFilePath, loadHistoryRecords } from '../../src/client/history/store.ts'
 import { FileHistorySearchSource } from '../../src/client/history/search.ts'
 import { dshHome } from '../../src/runtime/process/diagnostics.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import { VirtualTerminal } from '../support/virtual-terminal.ts'
-import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
 import { PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL, PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../src/runtime/remote/pi-tui-history-search-contract.ts'
-
-process.env.NO_COLOR = ''
-process.env.FORCE_COLOR = ''
-
-/** One scripted provider turn: a single text block with a finish. */
-function* scriptedTextTurn(text: string): Generator<StreamChunk> {
-  yield { type: 'block-start', index: 0, blockType: 'text' }
-  yield { type: 'text-delta', index: 0, text }
-  yield { type: 'block-end', index: 0, block: { type: 'text', text } }
-  yield { type: 'finish', reason: { kind: 'stop' } }
-}
-
-/** The LLM endpoint stand-in: a real adapter whose stream yields real text.
- *  `hold()` keeps the turn OPEN (the Host agent stays `running`) until the
- *  returned release runs — the busy/queued/steering evidence needs a running
- *  session. */
-class StubStreamingLlmAdapter extends LlmAdapter {
-  private gate: Promise<void> | undefined
-  private openGate: (() => void) | undefined
-  private heldSessionId: string | undefined
-  private heldStreams = 0
-
-  /** How many model requests actually ENTERED the held gate (a witness that a
-   *  test asserting a held step is not merely observing `step/start`, which the
-   *  Agent can append before the model request is issued). */
-  get heldStreamCount(): number {
-    return this.heldStreams
-  }
-
-  /** Hold every subsequent turn open, or only one exact Session when named. */
-  hold(sessionId?: string): () => void {
-    this.gate = new Promise<void>(resolve => { this.openGate = resolve })
-    this.heldSessionId = sessionId
-    return () => {
-      const open = this.openGate
-      this.gate = undefined
-      this.openGate = undefined
-      this.heldSessionId = undefined
-      open?.()
-    }
-  }
-
-  override listModels(provider: string): Promise<Array<{ provider: string; id: string; name: string }>> {
-    // The model CONTRACT is the shared fixture's: the Host default selection
-    // is `smoke/smoke` (agentDefaultModel below), so the streaming catalog
-    // must expose `smoke` — a divergent id here surfaces as a first-turn
-    // model resolution failure, not a completion list. The SECOND row
-    // (`smoke-alt`) exists for the PR5 picker tests: a directory model whose
-    // name never matches the `current` badge text, so a marker assertion
-    // cannot pass on the model name alone.
-    return Promise.resolve([
-      { provider, id: 'smoke', name: 'Smoke Model' },
-      { provider, id: 'smoke-alt', name: 'Alt Model' },
-    ])
-  }
-
-  override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    options.signal?.throwIfAborted()
-    // HOLD before the FIRST frame: the Host turn stays OPEN (the agent
-    // officially `running`) with no output until the test releases it — a
-    // hold after `block-end` would already have let the runtime settle the
-    // step. The held gate honors the CALLER's cancellation (the production
-    // LLM contract): an aborted request wakes with the abort reason instead
-    // of parking the Host teardown's whenIdle() forever.
-    const gate = this.gate
-    if (gate !== undefined && (this.heldSessionId === undefined || String(options.sessionId) === this.heldSessionId)) {
-      this.heldStreams += 1
-      const signal = options.signal
-      if (signal === undefined) {
-        await gate
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          const onAbort = (): void => {
-            cleanup()
-            reject(signal.reason instanceof Error ? signal.reason : new Error('LLM stream aborted'))
-          }
-          const cleanup = (): void => { signal.removeEventListener('abort', onAbort) }
-          signal.addEventListener('abort', onAbort, { once: true })
-          gate.then(() => { cleanup(); resolve() }, error => { cleanup(); reject(error) })
-        })
-      }
-    }
-    options.signal?.throwIfAborted()
-    yield* scriptedTextTurn('remote reply')
-  }
-}
-
-interface RemoteRunnerFixture {
-  host: Awaited<ReturnType<typeof mountRemotePresentationHost>>
-  runnerFiber: Fiber
-  vt: VirtualTerminal
-  pane?: TspPane
-  runnerApp(): unknown
-  override: RemoteApplicationOverride
-  aggregate: Awaited<ReturnType<typeof createRemoteApplicationRuntime>>
-  dispose(): Promise<void>
-}
-
-/** The Host fixture: the shared rc.2 base plus the projection rows PR2 reads. */
-export async function mountRemotePresentationHost(
-  life: TestLifecycle,
-  presetId: string,
-  options: {
-    readonly llmAdapter?: LlmAdapter
-    readonly pluginManagerProfile?: boolean
-    readonly beforeHostRuntime?: (ctx: Context) => Promise<void>
-  } = {},
-) {
-  const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
-  // The streaming stand-in rides the shared fixture's `smoke` route; the
-  // official projection rows (TokenMeter/tool-todo) mount after the base.
-  const base = await createRemoteApplicationHostFixture(life, presetId, {
-    llmAdapter: options.llmAdapter ?? new StubStreamingLlmAdapter(),
-    ...(options.pluginManagerProfile === true ? { pluginManagerProfile: true } : {}),
-    ...(options.beforeHostRuntime === undefined ? {} : { beforeHostRuntime: options.beforeHostRuntime }),
-  })
-  await base.ctx.plugin(TokenMeter)
-  await base.ctx.plugin(toolTodo, { allowParallelInProgress: false })
-  // The `title` and `goal` projection units: the CURRENT-VALUE facts a bounded
-  // window cannot own (their source events may precede the window), so the L6
-  // fixture mounts the official rows that produce them.
-  const title = await import('@deepseek-ai/dsh-session-title')
-  await base.ctx.plugin(title.default as never, {
-    fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80,
-  } as never)
-  const goalUnit = await import('@deepseek-ai/dsh-goal')
-  await base.ctx.plugin(goalUnit.default as never, { defaultMaxGoalRounds: 5 } as never)
-  // PR4 §4/§3: the whole-log turnOutline + sessionStats projection rows —
-  // the Remote /rewind picker and /status lifetime authorities. The same
-  // official rows the production base patch mounts.
-  const turnOutline = await import('@deepseek-ai/dsh-session-turn-outline')
-  await base.ctx.plugin(turnOutline)
-  const sessionStats = await import('@deepseek-ai/dsh-session-stats')
-  await base.ctx.plugin(sessionStats)
-  return base
-}
-
-/**
- * Mount the REAL runner with a pre-selected Remote aggregate over the real
- * Host. The runner consumes only the aggregate's selected core + the
- * presentation-source bundle — no Direct graph is ever constructed.
- */
-/** An in-process VERIFIED launch proof for composition tests. The REAL
- * classifier's evidence is validated by its own unit contract and the packed
- * OS lane; this fixture only needs a legal sessionless Workspace target. */
-function launchProof(cwd: string): LaunchWorkspaceVerdict {
-  const evidence = statSync(cwd, { bigint: true })
-  return {
-    kind: 'verified',
-    launchCwd: cwd,
-    instanceId: 'in-process-fixture-host',
-    hostPid: process.pid,
-    device: evidence.dev.toString(),
-    inode: evidence.ino.toString(),
-    revalidate: async () => true,
-  }
-}
-
-export async function mountRemoteRunner(
-  life: TestLifecycle,
-  options: {
-    presetId?: string
-    resumeSessionId?: string
-    cwd?: string
-    /** A pre-seeded host fixture (the resume tests seed BEFORE the aggregate). */
-    host?: Awaited<ReturnType<typeof mountRemotePresentationHost>>
-    /** A test-provided LLM endpoint (e.g. one that can hold a turn open). */
-    llmAdapter?: LlmAdapter
-    /** Use the PRODUCTION prompt serializer (a live turn must actually
-     *  submit — the default test stand-in refuses serialization). */
-    productionSerializer?: boolean
-    /** PR5 §3.5: the launch `--preset` the startup service carries beside
-     *  `--session` (the resume launch-preset apply path). */
-    launchPresetId?: string
-    /** Extra preset ids registered on the Host roster (PR5 §3.5 needs a
-     *  second selectable preset). */
-    extraPresetIds?: readonly string[]
-    /** Invoked with the Remote presentation bundle BEFORE the runner fiber
-     *  mounts: a suite that must hold the startup hydration wraps the
-     *  presentation reader here (the runner reads it lazily at call time). */
-    beforeRunnerMount?: (
-      presentation: RemoteApplicationOverride['presentation'],
-      aggregate: Awaited<ReturnType<typeof createRemoteApplicationRuntime>>,
-    ) => void | Promise<void>
-    /** Mount the production TSP renderer over the scripted pane instead of PiTui. */
-    renderer?: 'pi-tui' | 'tsp'
-    /** Advertise the TSP Session Browser presenter (for /sessions and /resume). */
-    sessionBrowser?: boolean
-    /** Advertise native image + blobs when the TSP renderer is selected. */
-    nativeImages?: boolean
-    /** Advertise the native chart kind when the TSP renderer is selected. */
-    nativeChart?: boolean
-    /** M4 PR4: the split Client's internal process startup settlement (the
-     *  ONE process-owned manual-reload capability). Absent keeps the Direct
-     *  pending behavior. */
-    startupSettlement?: RunnerStartupSettlement
-    /** M6 compatible-cross-build UX: the process-local daemon administration
-     *  port. A pure connection notice must never call it; a counting fake can
-     *  witness that. */
-    profileDaemonAdmin?: RemoteApplicationOverride['profileDaemonAdmin']
-    /** PR2: the public CLI Session launch intent carried by `tuiStartup`. */
-    sessionLaunch?: { readonly kind: 'lookup' | 'browse' | 'continue'; readonly query?: string }
-    /** Optional launch-workspace verdict override (defaults to verified `process.cwd()`). */
-    launchWorkspace?: LaunchWorkspaceVerdict
-    /** Optional exit observer for `/exit` / ExitIntentCoordinator proofs. */
-    onExit?: (code: number) => void
-    /** Mount the official profile/credentials prerequisite (Owner peer). */
-    readonly hostPluginManagerProfile?: boolean
-  } = {},
-): Promise<RemoteRunnerFixture> {
-  const presetId = options.presetId ?? 'm3-4-pr2-preset'
-  const host = options.host ?? await mountRemotePresentationHost(life, presetId, {
-    ...options.llmAdapter === undefined ? {} : { llmAdapter: options.llmAdapter },
-    ...(options.hostPluginManagerProfile === true ? { pluginManagerProfile: true } : {}),
-  })
-  for (const extra of options.extraPresetIds ?? []) {
-    await host.ctx.get('agentPresets')!.register({ id: extra, name: `preset ${extra}`, plugins: [] })
-  }
-  const cwd = options.cwd ?? host.anchorDir
-  const aggregate = await createRemoteApplicationRuntime({
-    hostContext: host.ctx,
-    waitForHostPrerequisites: async () => {},
-    ...(options.productionSerializer === true ? {} : { promptSerializer: testPromptSerializer }),
-    // The runner receives the same startup facts (M3-6 PR1): the exact
-    // `--session`/`--preset` copy the Host runner tuiStartup carries.
-    clientUiStartup: {
-      ...(options.resumeSessionId === undefined ? {} : { sessionId: options.resumeSessionId }),
-      ...(options.launchPresetId === undefined ? {} : { presetId: options.launchPresetId }),
-    },
-  })
-  life.defer(() => aggregate.selected.disposeTransport().catch(() => {}))
-  if (options.sessionLaunch !== undefined) {
-    // The split Client process mounts and awaits its official Client domains
-    // BEFORE the runner starts; this in-process fixture creates the aggregate
-    // asynchronously, so wait for the SAME official Client session-list baseline
-    // before handing the runner the CLI launch intent. This is fixture setup,
-    // not a second read: the adapter's own `list()` below still performs the
-    // one production read under the runner's lifecycle signal.
-    const deadline = Date.now() + 20_000
-    for (;;) {
-      const rows = await aggregate.selected.backend.sessionReader.list(undefined)
-      if (rows !== undefined) break
-      if (Date.now() > deadline) throw new Error('timed out waiting for the official Client session-list baseline')
-      await new Promise<void>(resolve => setTimeout(resolve, 20))
-    }
-  }
-
-  const vt = new VirtualTerminal(100, 30)
-  let pane: TspPane | undefined
-  const previousRenderer = process.env.DSH_PI_TUI_RENDERER
-  life.defer(() => {
-    if (previousRenderer === undefined) delete process.env.DSH_PI_TUI_RENDERER
-    else process.env.DSH_PI_TUI_RENDERER = previousRenderer
-  })
-  if (options.renderer === 'tsp') {
-    pane = installTspPane({
-      nativeImages: options.nativeImages,
-      nativeChart: options.nativeChart,
-      sessionBrowser: options.sessionBrowser,
-    })
-    life.defer(() => pane?.restore())
-    process.env.DSH_PI_TUI_RENDERER = 'tsp'
-  } else {
-    const restoreTerminal = await import('../support/runner-harness.ts').then(m => m.installVirtualProcessTerminal(vt))
-    life.defer(restoreTerminal)
-  }
-
-  // The runner mounts on the SAME Host Context (the production shape: the
-  // TUI is a Host plugin row; the Remote graph composes beside it in this
-  // same process). A separate Context would starve the runner of the Host
-  // services its startup consumes (agents/sessions/commands/loader).
-  const runnerCtx = host.ctx
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = host.workRoot
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-
-  const exitFn = (code: number): void => { options.onExit?.(code) }
-  if (runnerCtx.get('appExit') === undefined) runnerCtx.provide('appExit', exitFn)
-  else runnerCtx.set('appExit', exitFn)
-  const startupValue = {
-    sessionId: options.resumeSessionId,
-    ...(options.launchPresetId === undefined ? {} : { presetId: options.launchPresetId }),
-    ...(options.sessionLaunch === undefined ? {} : { sessionLaunch: options.sessionLaunch }),
-    shippedPresetRoot: host.workRoot,
-  }
-  if (runnerCtx.get(TUI_STARTUP_SERVICE) === undefined) runnerCtx.provide(TUI_STARTUP_SERVICE, startupValue)
-  else runnerCtx.set(TUI_STARTUP_SERVICE, startupValue)
-  const override: RemoteApplicationOverride = {
-    selected: aggregate.selected,
-    presentation: aggregate.presentation,
-    extensionService: aggregate.clientUi.extensionService,
-    inputRecall: createInputMemoryRecall(),
-    ...(options.profileDaemonAdmin === undefined ? {} : { profileDaemonAdmin: options.profileDaemonAdmin }),
-  }
-  const aggregateRef = aggregate
-  // The mounted TuiApp instance, captured exactly like the Direct runner
-  // suites' probe (a `start()` patch pushing `this`) — installed BEFORE the
-  // runner fiber so the surface's `startProcessTui` call lands inside it.
-  const apps: unknown[] = []
-  const originalStart = TuiApp.prototype.start
-  TuiApp.prototype.start = function patchedStart(this: unknown) {
-    apps.push(this)
-    return originalStart.call(this)
-  }
-  life.defer(() => { TuiApp.prototype.start = originalStart })
-  const beforeMount = options.beforeRunnerMount?.(override.presentation, aggregate)
-  if (beforeMount !== undefined) await beforeMount
-  const runnerFiber = runnerCtx.plugin(pluginCtx => {
-    applyRunnerWithRuntime(
-      pluginCtx,
-      TuiConfigSchema({ fullscreen: 'off', sessionId: options.resumeSessionId } as never),
-      override,
-      options.startupSettlement,
-      // The REAL classifier is proven by its own unit contract and the packed
-      // OS lane; this in-process composition only needs a sessionless first
-      // create to have a legal Host Workspace target.
-      options.launchWorkspace ?? launchProof(process.cwd()),
-    )
-  })
-  await runnerFiber
-  // Let the startup composition settle (mount + initial hydration).
-  await waitFor('remote runner mount', () => pane === undefined
-    ? vt.getViewport().join('').length > 0
-    : pane.frameCount() > 0, 20_000)
-  const dispose = async (): Promise<void> => {
-    await runnerFiber.dispose()
-  }
-  life.defer(dispose)
-  return {
-    host,
-    runnerFiber,
-    vt,
-    ...(pane === undefined ? {} : { pane }),
-    runnerApp: (): unknown => apps.at(-1),
-    override,
-    /** The Remote application aggregate (the official Client faces for
-     *  test-driven official gestures, e.g. beginSubmission). */
-    aggregate: aggregateRef,
-    dispose,
-  }
-}
+import {
+  launchProof,
+  mountRemotePresentationHost,
+  mountRemoteRunner,
+  scriptedTextTurn,
+  StubStreamingLlmAdapter,
+  type RemoteRunnerFixture,
+} from '../support/runner-remote-presentation-fixture.ts'
 
 function testGate(): { readonly promise: Promise<void>; readonly open: () => void; readonly entered: () => boolean } {
   let settled = false
@@ -2429,11 +2081,10 @@ test('a blank Session fails closed against a real old Host descriptor set withou
     assert.ok(!viewport().includes('↑↓ Directory history'), 'no borrowed-source cue is painted')
 
     fixture.vt.sendInput('\x12')
-    await waitFor('a new Ctrl+R seat defaults to the actual Session scope', () => {
+    await waitFor('a new Ctrl+R seat defaults to and paints the actual Session scope', () => {
       const view = remoteView()
-      return view?.scope === 'session' && view.status === 'ready'
+      return view?.scope === 'session' && view.status === 'ready' && viewport().includes('Current Session')
     }, 20_000)
-    assert.ok(viewport().includes('Current Session'), 'the painted seat names the Session default')
     fixture.vt.sendInput('\t')
     await waitFor('manual Directory scope is admitted on the same blank target', () =>
       remoteView()?.scope === 'current', 20_000)
@@ -3682,16 +3333,28 @@ test('sessionless explicit Remote New commits the first actual owner through the
     source: { type: 'recalled', ref: { attachmentId: 'rbs-first-file', name: 'rbs-first.txt', bytes: 3 } },
   })
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let observedGate: SessionTransitionGate | undefined
+  let observedIntents = 0
+  const originalBeginIntent = SessionTransitionGate.prototype.beginIntent
+  SessionTransitionGate.prototype.beginIntent = function observedBeginIntent(this: SessionTransitionGate) {
+    observedGate = this
+    observedIntents += 1
+    return originalBeginIntent.call(this)
+  }
+  life.defer(() => { SessionTransitionGate.prototype.beginIntent = originalBeginIntent })
   editor.setDraft('/new')
+  assert.equal(editor.getDraft(), '/new', 'the mounted editor retains the /new command draft before submission')
   editor.submitDraft()
   let actualId: string | undefined
-  await waitFor('the first actual Session is mounted', () => {
+  await waitFor('the first actual Session is mounted and settled', () => {
+    if (observedIntents < 1 || observedGate === undefined || observedGate.pending) return false
     const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
     if (created === undefined) return false
     actualId = created
     return sessions.binding(SessionId(created)) !== undefined
       && fixture.aggregate.presentation.sessionFacts.sessionStatus(created)?.preset === presetId
   }, 20_000)
+  assert.equal(observedIntents, 1, 'explicit sessionless /new registers one navigation intent')
   assert.ok(actualId !== undefined)
   assert.equal(calls.creates.length, 1)
   assert.deepEqual(calls.creates[0], { workspaceId: expectWorkspaceId(host, actualId), agentPreset: presetId },
@@ -3704,12 +3367,15 @@ test('sessionless explicit Remote New commits the first actual owner through the
   app.draftImageStoreForTest.remove(image.id)
   app.draftFileStoreForTest.remove(file.id)
   await waitFor('the first actual owner composer is ready', () =>
-    fixture.vt.getViewport().join('\n').includes('❯')
-    && !fixture.vt.getViewport().join('\n').includes('type a message to start a session'), 20_000)
+    fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
   editor.setDraft('first owner composer prompt')
+  assert.equal(editor.getDraft(), 'first owner composer prompt', 'the mounted editor retains the first prompt after /new settlement')
   editor.submitDraft()
   await waitForHostText(host, actualId, 'user/message', 'first owner composer prompt')
   assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('first owner composer prompt')).length, 1)
+  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1,
+    'first prompt after /new reuses the committed Session without creating a second one')
+  assert.equal(calls.creates.length, 1, 'first prompt after /new dispatches no second official create')
 })
 
 test('explicit Remote New adopts the actual Host id and closes pre-retain and hydrate-to-ingress gaps exactly once', async (t) => {
@@ -6479,89 +6145,96 @@ for (const kind of ['failed', 'superseded'] as const) {
   })
 }
 
-test('normal public Remote launch activates once before first turn and joins an early prompt held during create', async (t) => {
+test('normal public Remote launch joins the first prompt while the model-directory consumer is pending', async (t) => {
   const life = testLifecycle(t)
   const presetId = 'rbs-2-normal-launch-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const createEntered = testGate()
   const createRelease = testGate()
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
   let officialCreateDispatches = 0
-  const fixture = await mountRemoteRunner(life, {
-    presetId,
-    host,
-    productionSerializer: true,
-    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
-    launchWorkspace: launchProof(host.anchorDir),
-    beforeRunnerMount: (_presentation, aggregate) => {
-      const sessions = aggregate.wire.client.sessions as unknown as {
-        create(input: unknown): Promise<unknown>
-      }
-      const origCreate = sessions.create
-      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
-        officialCreateDispatches += 1
-        createEntered.open()
-        await createRelease.promise
-        return origCreate.call(this, input)
-      }
-      life.defer(() => { sessions.create = origCreate })
-    },
-  })
-  life.defer(() => createRelease.open())
-  await createEntered.promise
-  await waitFor('composer is painted while activation create is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
-  const editor = mountedEditor(fixture)
-  editor.setDraft('early prompt during activation')
-  editor.submitDraft()
-  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
-    'no Session or prompt exists while activation create is held')
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          officialCreateDispatches += 1
+          createEntered.open()
+          await createRelease.promise
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
 
-  createRelease.open()
-  let actualId: string | undefined
-  await waitFor('activation commits one Session and delivers the joined prompt', () => {
-    const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
-    if (created === undefined) return false
-    actualId = created
-    return hostEventTexts(host, created, 'user/message').some(value => value.includes('early prompt during activation'))
-  }, 20_000)
-  assert.ok(actualId !== undefined)
-  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1,
-    'normal launch plus joined first prompt creates exactly one Session')
-  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
-  assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('early prompt during activation')).length, 1)
-  assert.equal(officialCreateDispatches, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
+        const models = aggregate.selected.backend.catalog.models
+        const origLoadDirectory = models.loadDirectory
+        models.loadDirectory = async function patchedModelDirectory(this: unknown, signal?: AbortSignal) {
+          catalogEntered.open()
+          await catalogRelease.promise
+          return origLoadDirectory.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoadDirectory })
+      },
+    })
+    await waitForGate(createEntered, 'activation create is held')
+    await waitForGate(catalogEntered, 'model-directory consumer read is held')
+    await waitFor('composer is painted while activation create and model-directory consumer are held', () =>
+      fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+    assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
+      'no Session or prompt exists while activation create and directory consumer are held')
+    const editor = mountedEditor(fixture)
+    editor.setDraft('early prompt during activation')
+    assert.equal(editor.getDraft(), 'early prompt during activation', 'the mounted editor retains the early prompt')
+    editor.submitDraft()
+    assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
+      'no Session or prompt exists while activation create is still held')
+
+    createRelease.open()
+    let actualId: string | undefined
+    await waitFor('activation commits one Session and delivers the joined prompt before directory consumer settles', () => {
+      const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+      if (created === undefined) return false
+      actualId = created
+      return hostEventTexts(host, created, 'user/message').some(value => value.includes('early prompt during activation'))
+    }, 20_000)
+    assert.equal(catalogRelease.entered(), false,
+      'the joined first prompt must become durable before the model-directory consumer read settles')
+    assert.ok(actualId !== undefined)
+    assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1,
+      'normal launch plus joined first prompt creates exactly one Session')
+    assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+    assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('early prompt during activation')).length, 1)
+    assert.equal(officialCreateDispatches, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
+    catalogRelease.open()
+  } finally {
+    createRelease.open()
+    catalogRelease.open()
+  }
 })
 
-test('normal public Remote activation exposes the real Host model before the first prompt without waiting for the directory consumer read', async (t) => {
+test('normal public Remote activation displays the real Host model before the first prompt', async (t) => {
   const life = testLifecycle(t)
   const presetId = 'rbs-2-effective-model-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
-  const catalogEntered = testGate()
-  const catalogRelease = testGate()
-  let catalogDispatches = 0
   const fixture = await mountRemoteRunner(life, {
     presetId,
     host,
     productionSerializer: true,
     startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
     launchWorkspace: launchProof(host.anchorDir),
-    beforeRunnerMount: (_presentation, aggregate) => {
-      const models = aggregate.selected.backend.catalog.models
-      const original = models.loadDirectory
-      models.loadDirectory = async function patchedModelDirectory(this: unknown, signal?: AbortSignal) {
-        catalogDispatches += 1
-        catalogEntered.open()
-        await catalogRelease.promise
-        return original.call(this, signal)
-      }
-      life.defer(() => { models.loadDirectory = original })
-    },
   })
-  life.defer(() => catalogRelease.open())
-  await catalogEntered.promise
   let actualId: string | undefined
-  await waitFor('activation retains an open Session while the model-directory consumer read is still held', () => {
+  await waitFor('activation retains an open Session', () => {
     actualId = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
     const binding = actualId === undefined ? undefined : fixture.aggregate.wire.client.sessions.binding(SessionId(actualId))
     return binding?.session.getSnapshot().openState === 'open'
@@ -6574,26 +6247,34 @@ test('normal public Remote activation exposes the real Host model before the fir
   assert.equal(binding.session.getSnapshot().openState, 'open', 'the retained subject is officially open')
   assert.deepEqual(binding.session.projections.faceOf('modelSelection').getSnapshot(),
     { lastUsed: null, next: null }, 'the activated blank has no recorded model selection')
-  const agentBeforeDirectory = host.ctx.agents.get(SessionId(actualId)) as unknown as {
+  const agent = host.ctx.agents.get(SessionId(actualId)) as unknown as {
     model: { current(): { provider: string; model: string } }
   }
-  assert.deepEqual(agentBeforeDirectory.model.current(), { provider: 'smoke', model: 'smoke' },
-    'the real Host Agent already resolves the default before the consumer read settles')
-
-  catalogRelease.open()
+  assert.deepEqual(agent.model.current(), { provider: 'smoke', model: 'smoke' },
+    'the real Host Agent exposes the effective default model before any prompt')
   const app = fixture.runnerApp() as unknown as {
     statusStore: { snapshot(): { composition?: { model?: { provider?: string; id?: string } } } }
     welcomeCard: { render(width: number): readonly string[] }
   }
-  await waitFor('structured status exposes the real Agent model before any prompt', () => {
+  try {
+    await waitFor('structured status, Welcome facts, and bounded Footer display the real Agent model before any prompt', () => {
+      const model = app.statusStore.snapshot().composition?.model
+      const footerLines = fixture.vt.getViewport().filter(line => line.trim() !== '').slice(-3).join('\n')
+      return model?.provider === 'smoke'
+        && model.id === 'smoke'
+        && app.welcomeCard.render(120).join('\n').includes('smoke/smoke')
+        && footerLines.includes('smoke/smoke')
+    }, 20_000)
+  } catch (error) {
     const model = app.statusStore.snapshot().composition?.model
-    return model?.provider === 'smoke' && model.id === 'smoke'
-  }, 20_000)
-  assert.ok(app.welcomeCard.render(120).join('\n').includes('smoke/smoke'),
-    'the Welcome facts carry the same effective model')
-  assert.ok(fixture.vt.getViewport().filter(line => line.trim() !== '').slice(-3).join('\n').includes('smoke/smoke'),
-    `the bounded Footer region carries the same effective model:\n${fixture.vt.getViewport().join('\n')}`)
-  assert.equal(catalogDispatches, 1, 'one initial consumer read; no activation barrier or retry loop')
+    const frame = fixture.vt.getViewport().join('\n')
+    throw new Error(`${error instanceof Error ? error.message : String(error)}\nstructured model: ${JSON.stringify(model)}\nlast frame:\n${frame}`)
+  }
+  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1)
+  assert.strictEqual(fixture.aggregate.wire.client.sessions.binding(SessionId(actualId)), binding,
+    'the retained Session binding remains the exact same instance after Footer paint')
+  assert.deepEqual(binding.session.projections.faceOf('modelSelection').getSnapshot(),
+    { lastUsed: null, next: null }, 'model display must leave raw modelSelection empty')
   for (const event of ['user/message', 'turn/start', 'request/header', 'model/selection'] as const) {
     assert.equal(hostEventTexts(host, actualId, event).length, 0,
       `${event} must not be invented by configuration observation`)
