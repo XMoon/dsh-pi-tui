@@ -906,6 +906,10 @@ function currentGeneration(state: NativeClientState): Generation {
   return state.transport.connection.generation.getSnapshot()
 }
 
+function isInitialGenerationCurrent(state: NativeClientState): boolean {
+  return state.initialGeneration !== undefined && Object.is(currentGeneration(state), state.initialGeneration)
+}
+
 function trackClientOperation<T>(state: NativeClientState, operation: Promise<T>): Promise<T> {
   state.operations.add(operation)
   observeSettled(operation, () => { state.operations.delete(operation) })
@@ -1616,6 +1620,7 @@ class OwnedNativeSession implements NativeSession {
   isCurrentBinding(): boolean { return this.state.sessions.binding(this.sessionId as SessionId) === this.binding }
   lifetimeSignal(): AbortSignal { return this.lifetime.signal }
   continuedCalls(): readonly { readonly callId: string; readonly questions: unknown; readonly state: 'open' | 'continued' }[] {
+    if (this.closed || this.state.closed || !isInitialGenerationCurrent(this.state) || !this.isCurrentBinding()) return []
     return userQuestionsOf(this.projection('userQuestions')).active
   }
 
@@ -1628,7 +1633,7 @@ class OwnedNativeSession implements NativeSession {
   }
 
   continuedEligible(callId: string): boolean {
-    if (this.closed || this.state.closed || currentGeneration(this.state) === undefined
+    if (this.closed || this.state.closed || !isInitialGenerationCurrent(this.state)
       || !this.isCurrentBinding()) return false
     try {
       const questions = userQuestionsOf(this.projection('userQuestions'))
@@ -1653,15 +1658,23 @@ class OwnedNativeSession implements NativeSession {
     return signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
   }
 
-  private admission(signal?: AbortSignal): { readonly signal: AbortSignal; readonly generation: Generation } | NativeFailureResult {
+  private recheck(generation: Generation): NativeFailureResult | undefined {
     if (this.closed || this.state.closed) return this.closed ? closedSessionResult() : closedResult()
-    if (signal?.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.')
+    if (!Object.is(generation, currentGeneration(this.state)) || !isInitialGenerationCurrent(this.state)) return staleResult()
     if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
       return { kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }
     }
-    const generation = currentGeneration(this.state)
-    if (generation === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
-    return { signal: this.signal(signal), generation }
+    return undefined
+  }
+
+  private admission(signal?: AbortSignal): { readonly signal: AbortSignal; readonly generation: Generation } | NativeFailureResult {
+    if (this.closed || this.state.closed) return this.closed ? closedSessionResult() : closedResult()
+    if (signal?.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.')
+    if (!isInitialGenerationCurrent(this.state)) return staleResult()
+    if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
+      return { kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }
+    }
+    return { signal: this.signal(signal), generation: currentGeneration(this.state) }
   }
 
   private projection(key: string): unknown {
@@ -1687,10 +1700,8 @@ class OwnedNativeSession implements NativeSession {
     try {
       const snapshot: SessionSnapshot = this.binding.session.getSnapshot()
       const projection = this.projectionFacts()
-      const normalGeneration = this.state.initialGeneration !== undefined
-        && Object.is(currentGeneration(this.state), this.state.initialGeneration)
       const includeValues = projection.state === 'ready'
-        || (normalGeneration && snapshot.openState === 'open' && projection.state === 'idle')
+        || (snapshot.openState === 'open' && projection.state === 'idle')
       const [title, plan, tokenUsage, contextPressure, userQuestions, inbox] = projection.values
       const values = includeValues ? {
         ...title === undefined ? {} : { title: nullableStringOf(title, 'title projection') },
@@ -1766,13 +1777,12 @@ class OwnedNativeSession implements NativeSession {
     }
     let released = false
     let initialized = false
-    let stalePublished = false
-    let lastGeneration: Generation = currentGeneration(this.state)
     let projection: NativeSessionWindowProjection | undefined
     let deliveredSessionFacts: readonly unknown[] | undefined
     let deliveredProjectionValues: readonly unknown[] | undefined
     let deliveredProjectionState: string | undefined
     let deliveredProjectionError: unknown
+    const offs: Array<() => void> = []
     const release = (): void => {
       if (released) return
       released = true
@@ -1782,47 +1792,42 @@ class OwnedNativeSession implements NativeSession {
       }
       offs.length = 0
     }
-    const notify = (stateSource: boolean): void => {
+    const terminal = (result: NativeFailureResult): void => {
+      if (released) return
+      release()
+      try { listener(result) } catch (error) {
+        this.state.diag.error('native-client: Session listener failed', { error: safeErrorMessage(error) })
+      }
+    }
+    if (!isInitialGenerationCurrent(this.state)) {
+      terminal(staleResult())
+      return () => {}
+    }
+    if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
+      terminal({ kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' })
+      return () => {}
+    }
+    const notify = (): void => {
       if (released || this.closed || this.state.closed) return
-      if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
-        try { listener({ kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }) }
-        catch (error) { this.state.diag.error('native-client: Session listener failed', { error: safeErrorMessage(error) }) }
-        release()
+      const failure = this.recheck(this.state.initialGeneration)
+      if (failure !== undefined) {
+        terminal(failure)
         return
       }
-      const generation = currentGeneration(this.state)
-      if (generation === undefined) {
-        projection = undefined
-        lastGeneration = undefined
-        deliveredSessionFacts = undefined
-        deliveredProjectionValues = undefined
-        deliveredProjectionState = undefined
-        deliveredProjectionError = undefined
-        if (stalePublished) return
-        stalePublished = true
-        try { listener(staleResult()) } catch (error) {
-          this.state.diag.error('native-client: Session listener failed', { error: safeErrorMessage(error) })
-          release()
-        }
-        return
-      }
-      const normalGeneration = this.state.initialGeneration !== undefined
-        && Object.is(generation, this.state.initialGeneration)
       let result: NativeResult<NativeSessionView>
       try {
         const source = this.binding.eventSource.getSnapshot()
         const sessionFacts = sessionSnapshotFacts(this.binding.session.getSnapshot())
         const facts = this.projectionFacts()
         const sourceChanged = projection === undefined || !Object.is(source, projection.source)
-          || !Object.is(generation, lastGeneration)
         const stateChanged = !initialized || sessionFacts.length !== deliveredSessionFacts?.length
           || sessionFacts.some((value, index) => !Object.is(value, deliveredSessionFacts?.[index]))
           || facts.state !== deliveredProjectionState
           || !Object.is(facts.error, deliveredProjectionError)
           || facts.values.length !== deliveredProjectionValues?.length
           || facts.values.some((value, index) => !Object.is(value, deliveredProjectionValues?.[index]))
-        if (!sourceChanged && (!stateChanged || (stateSource && !normalGeneration))) return
-        const nextProjection = projectNativeSessionWindow(source, projection, Object.is(generation, lastGeneration))
+        if (!sourceChanged && !stateChanged) return
+        const nextProjection = projectNativeSessionWindow(source, projection, true)
         const snapshot = this.snapshot()
         if (snapshot.kind !== 'ok') throw nativeError(snapshot.code, snapshot.message)
         result = {
@@ -1835,13 +1840,11 @@ class OwnedNativeSession implements NativeSession {
           },
         }
         projection = nextProjection
-        lastGeneration = generation
         deliveredSessionFacts = sessionFacts
         deliveredProjectionValues = facts.values
         deliveredProjectionState = facts.state
         deliveredProjectionError = facts.error
         initialized = true
-        stalePublished = false
       } catch {
         result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session window is unusable.')
       }
@@ -1852,21 +1855,20 @@ class OwnedNativeSession implements NativeSession {
       }
       if (result.kind !== 'ok') release()
     }
-    const offs: Array<() => void> = []
     try {
-      offs.push(this.binding.session.subscribe(() => { notify(true) }))
+      offs.push(this.binding.session.subscribe(() => { notify() }))
       for (const key of NATIVE_PROJECTION_KEYS) {
-        offs.push(this.binding.session.projections.faceOf(key).subscribe(() => { notify(true) }))
+        offs.push(this.binding.session.projections.faceOf(key).subscribe(() => { notify() }))
       }
-      offs.push(this.state.sessions.list.subscribe(() => { notify(true) }))
-      offs.push(this.binding.eventSource.subscribe(() => { notify(false) }))
-      offs.push(this.state.generation.subscribe(() => { notify(false) }))
+      offs.push(this.state.sessions.list.subscribe(() => { notify() }))
+      offs.push(this.binding.eventSource.subscribe(() => { notify() }))
+      offs.push(this.state.generation.subscribe(() => { notify() }))
       for (const off of offs) this.subscriptions.add(off)
     } catch (error) {
       for (const off of offs.reverse()) off()
       throw error
     }
-    notify(false)
+    notify()
     return release
   }
 
@@ -1943,6 +1945,8 @@ class OwnedNativeSession implements NativeSession {
               echoAttachments.push({ type: 'image', value: { previewUrl: '', ...part.name === undefined ? {} : { name: part.name } } })
               break
             case 'file': {
+              const interrupted = this.recheck(admission.generation)
+              if (interrupted !== undefined) return asPromptFailure(interrupted)
               const uploaded = await this.state.uploader.upload(this.sessionId, {
                 name: part.name,
                 byteLength: part.bytes.byteLength,
@@ -1972,11 +1976,9 @@ class OwnedNativeSession implements NativeSession {
           'The prompt was not dispatched; attachment staging did not return a usable receipt.',
         ))
       }
-      if (this.closed || this.state.closed) return asPromptFailure(this.closed ? closedSessionResult() : closedResult())
-      if (!Object.is(admission.generation, currentGeneration(this.state))
-        || this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
-        return asPromptFailure(staleResult())
-      }
+      if (signal.aborted) return asPromptFailure(notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.'))
+      const interrupted = this.recheck(admission.generation)
+      if (interrupted !== undefined) return asPromptFailure(interrupted)
       let accepted = false
       const submission = this.binding.session.beginSubmission({
         mode,
@@ -2071,8 +2073,10 @@ class OwnedNativeSession implements NativeSession {
       )
       if (projections.kind !== 'ok') return projections
       const namespace = (this.state.remote as unknown as { readonly piTuiSessionPolicy?: PiTuiSessionPolicyNamespace }).piTuiSessionPolicy
+      if (namespace === undefined) return { kind: 'ok', value: configurationOf(projections.value) }
+      const interrupted = this.recheck(admission.generation)
+      if (interrupted !== undefined) return interrupted
       try {
-        if (namespace === undefined) return { kind: 'ok', value: configurationOf(projections.value) }
         const policy = await settleRead(
           () => namespace.read(this.sessionId, admission.signal),
           admission.generation,
@@ -2210,7 +2214,8 @@ class OwnedNativeSession implements NativeSession {
       if (!catalog.value.options.some(option => option.value === presetId)) {
         return rejectedResult({ code: 'NATIVE_PERMISSION_PRESET_UNKNOWN', message: 'The permission preset is not in the official catalog.' })
       }
-      if (!Object.is(admission.generation, currentGeneration(this.state))) return notDispatchedResult('NATIVE_GENERATION_CHANGED', 'The Connection generation changed before command dispatch.')
+      const interrupted = this.recheck(admission.generation)
+      if (interrupted !== undefined) return interrupted
       const execution = await this.execute(`/permission ${presetId}`, admission.signal)
       if (execution.kind !== 'committed') return execution as NativeResult<NativePermissionSelection>
       if ('matched' in execution.value) {
@@ -2305,6 +2310,8 @@ class OwnedNativeSession implements NativeSession {
     const operation = (async (): Promise<NativeResult<NativeStoredImage>> => {
       let beforeSeq: number | undefined
       while (true) {
+        const interrupted = this.recheck(admission.generation)
+        if (interrupted !== undefined) return interrupted
         const page = await readHistory(this.state, this.sessionId, { maxMessages: 50, ...beforeSeq === undefined ? {} : { beforeSeq } }, admission.signal)
         if (page.kind !== 'ok') return page
         if (page.value.records.some(entry => eventHasImage(entry, attachment))) break
@@ -2316,6 +2323,8 @@ class OwnedNativeSession implements NativeSession {
         if (next === beforeSeq) return rejectedResult({ code: 'NATIVE_ATTACHMENT_HISTORY_STALLED', message: 'The canonical history did not advance.' })
         beforeSeq = next
       }
+      const interrupted = this.recheck(admission.generation)
+      if (interrupted !== undefined) return interrupted
       const result = await settleRead(
         () => abortable(this.binding.session.readAttachment(officialAttachment), admission.signal),
         admission.generation,
@@ -2462,6 +2471,13 @@ class OwnedNativeSession implements NativeSession {
       listener(this.closed ? closedSessionResult() : closedResult())
       return () => {}
     }
+    const initialFailure = this.recheck(this.state.initialGeneration)
+    if (initialFailure !== undefined) {
+      try { listener(initialFailure) } catch (error) {
+        this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(error) })
+      }
+      return () => {}
+    }
     const jobs = this.state.jobs
     if (jobs === undefined) {
       listener(unsupportedResult('NATIVE_SUBAGENTS_UNAVAILABLE', 'The official Jobs service required by subagent observation is unavailable.'))
@@ -2471,19 +2487,32 @@ class OwnedNativeSession implements NativeSession {
     let released = false
     let reading = false
     let again = false
+    const offs: Array<() => void> = []
     const release = (): void => {
       if (released) return
       released = true
-      offList()
-      offJobs()
-      offGeneration()
+      for (const off of offs) off()
       reader.dispose()
-      this.subscriptions.delete(offList)
-      this.subscriptions.delete(offJobs)
-      this.subscriptions.delete(offGeneration)
       this.subscriptions.delete(release)
     }
+    const terminal = (result: NativeFailureResult): void => {
+      if (released || this.closed || this.state.closed) {
+        release()
+        return
+      }
+      release()
+      if (this.closed || this.state.closed) return
+      try { listener(result) } catch (error) {
+        this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(error) })
+      }
+    }
     const read = (): void => {
+      if (released || this.closed || this.state.closed) return
+      const interrupted = this.recheck(this.state.initialGeneration)
+      if (interrupted !== undefined) {
+        terminal(interrupted)
+        return
+      }
       if (released || this.closed || this.state.closed) return
       if (reading) {
         again = true
@@ -2494,15 +2523,17 @@ class OwnedNativeSession implements NativeSession {
         value => {
           reading = false
           if (released || this.closed || this.state.closed) return
+          const interruptedAfterRead = this.recheck(this.state.initialGeneration)
+          if (interruptedAfterRead !== undefined) {
+            terminal(interruptedAfterRead)
+            return
+          }
+          if (value === undefined) return
           let result: NativeResult<NativeSubagentSnapshot>
-          if (value === undefined) {
-            result = staleResult()
-          } else {
-            try {
-              result = { kind: 'ok', value: subagentSnapshotOf(value) }
-            } catch {
-              result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official subagent snapshot is unusable.')
-            }
+          try {
+            result = { kind: 'ok', value: subagentSnapshotOf(value) }
+          } catch {
+            result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official subagent snapshot is unusable.')
           }
           try { listener(result) } catch (error) {
             this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(error) })
@@ -2516,6 +2547,12 @@ class OwnedNativeSession implements NativeSession {
         },
         error => {
           reading = false
+          if (released || this.closed || this.state.closed) return
+          const interruptedAfterRead = this.recheck(this.state.initialGeneration)
+          if (interruptedAfterRead !== undefined) {
+            terminal(interruptedAfterRead)
+            return
+          }
           if (!released && !this.closed && !this.state.closed) {
             try {
               listener(unavailableResult(remoteFailureCode(error) ?? 'NATIVE_SUBAGENTS_UNAVAILABLE', 'The official subagent catalog is unavailable.'))
@@ -2534,9 +2571,12 @@ class OwnedNativeSession implements NativeSession {
       this.operations.add(operation)
       observeSettled(operation, () => { this.operations.delete(operation) })
     }
-    const offList = this.state.sessions.list.subscribe(read)
-    const offJobs = jobs.state.subscribe(read)
-    const offGeneration = this.state.generation.subscribe(read)
+    offs.push(this.state.sessions.list.subscribe(read))
+    offs.push(jobs.state.subscribe(read))
+    offs.push(this.state.generation.subscribe(() => {
+      if (released || this.closed || this.state.closed) return
+      terminal(staleResult())
+    }))
     this.subscriptions.add(release)
     read()
     return release
@@ -3053,6 +3093,9 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     activeState.carrierError = mountedDomains.workspaceStream.carrierError
     activeState.initialGeneration = mountedDomains.initialGeneration
     options.signal?.throwIfAborted()
+    if (!isInitialGenerationCurrent(activeState)) {
+      throw nativeError('NATIVE_GENERATION_STALE', 'the first authenticated Connection generation was replaced before the Native Client was published')
+    }
     const client: NativeClient = {
       status,
       subscribeStatus: listener => {
@@ -3170,6 +3213,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       openSession: sessionId => trackClientOperation(activeState, (async () => {
         requireNonEmpty(sessionId, 'sessionId')
         if (activeState.closed) return closedResult()
+        if (!isInitialGenerationCurrent(activeState)) return staleResult()
         const captured = currentGeneration(activeState)
         if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
         const reference = activeState.sessions.retain(sessionId as SessionId, {
@@ -3180,11 +3224,17 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           await abortable(reference.ready, activeState.lifetime.signal)
           const binding = reference.binding
           const snapshot = binding.session.getSnapshot()
-          if (!Object.is(captured, currentGeneration(activeState))) {
+          if (activeState.closed) {
             reference.release()
-            return currentGeneration(activeState) === undefined
-              ? unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current after Session open.')
-              : staleResult()
+            return closedResult()
+          }
+          if (!Object.is(captured, currentGeneration(activeState)) || !isInitialGenerationCurrent(activeState)) {
+            reference.release()
+            return staleResult()
+          }
+          if (activeState.sessions.binding(sessionId as SessionId) !== binding) {
+            reference.release()
+            return { kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }
           }
           if (snapshot.openState !== 'open') {
             reference.release()
@@ -3196,9 +3246,18 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           siblings.add(handle)
           activeState.handlesBySession.set(sessionId, siblings)
           activeState.notifyHandles()
+          if (activeState.closed || handle.isClosed
+            || !Object.is(captured, currentGeneration(activeState))
+            || !isInitialGenerationCurrent(activeState)
+            || activeState.sessions.binding(sessionId as SessionId) !== binding) {
+            await handle.close()
+            return activeState.closed ? closedResult() : staleResult()
+          }
           return { kind: 'ok', value: handle }
         } catch (error) {
           reference.release()
+          if (activeState.closed) return closedResult()
+          if (!isInitialGenerationCurrent(activeState)) return staleResult()
           return unknownResult(
             failureOf(error, 'NATIVE_SESSION_OPEN_UNKNOWN', 'The Session open outcome could not be determined.', false),
             { requestedSessionId: sessionId },

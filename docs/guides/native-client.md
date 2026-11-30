@@ -112,6 +112,24 @@ events carry the authoritative message/turn/seq join. Old generations, foreign
 bindings and late answers are dropped; a missing history/live cut requires
 reconciliation rather than a fabricated event. Calls never auto-retry.
 
+A Native Session aggregate is current only during its Client root's first
+continuous authenticated Connection generation. Loss or replacement of that
+generation terminally stales the existing Session subscribers and stateful
+Session methods; opening the same Session again on that stale root also returns
+`stale`. Previously returned DTOs may be retained as last-known data, but they
+are not current. To recover, keep the original `expectedScopeId`,
+`expectedInstanceId` and `sessionId`, await `client.close()`, attach to the same
+Host identity and open the Session again. `connected` describes the carrier,
+not aggregate freshness. The Client never restarts the Host or replays a
+mutation.
+
+Independent root reads and creates (`listSessions`, `listWorkspaces`,
+`readSession`, `createWorkspace`, `createSession`) and actual Job observation
+keep their own official generation/stream contracts. A live forwarded
+Question/Approval is likewise governed by its actual invocation identity and
+signal. Continued Questions from a stale aggregate are not offered, and a late
+old answer is revoked.
+
 For a normally opened Session on its first continuous Connection generation,
 Session or projection state can change without a new journal revision. The
 subscriber reports that change as an empty append at the same revision, not as a
@@ -129,8 +147,8 @@ returned `workspaceId` and pass it to the existing `createSession()` when a new
 Session is needed. Loss or Client close never publishes an older Workspace
 roster as a fresh success. A Job observer that loses its Connection generation
 reports stale and recovers from the official replacement roster; a non-carrier
-terminal failure remains a failure. Job recovery does not imply complete
-Session recovery across generations.
+terminal failure remains a failure. Job recovery does not revive a stale
+Session aggregate.
 
 Question requests use the official `question/detail/header/options/multiSelect/
 intent` fields and answers use `selected` plus optional `custom`. Approval
