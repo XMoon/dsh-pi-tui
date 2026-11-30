@@ -12,6 +12,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
   type SessionEvent,
@@ -23,7 +24,12 @@ import type {
   NativeHostIdentity,
   NativeImageAttachmentRef,
   NativeJob,
+  NativeModelSelection,
+  NativePermissionSelection,
+  NativePlanProjection,
   NativePromptResult,
+  NativePromptResolution,
+  NativePromptResolutionResult,
   NativeResult,
   NativeSession,
   NativeSessionEvent,
@@ -103,6 +109,17 @@ function accepted(result: NativePromptResult, label: string): { readonly request
   assert(result.kind === 'accepted')
   assert(typeof result.requestId === 'string' && result.requestId !== '')
   return { requestId: result.requestId }
+}
+
+function resolved(result: NativePromptResolutionResult, label: string): NativePromptResolution {
+  expect(result.kind, `${label}: ${resultSummary(result)}`).toBe('accepted')
+  assert(result.kind === 'accepted')
+  return result.value
+}
+
+function methodOf(init: RequestInit | undefined): string | undefined {
+  if (typeof init?.body !== 'string') return undefined
+  try { return (JSON.parse(init.body) as { method?: unknown }).method as string | undefined } catch { return undefined }
 }
 
 function acceptedVoid(result: NativeResult<undefined>, label: string): void {
@@ -257,6 +274,21 @@ function watchSession(session: NativeSession): {
   }
 }
 
+function promptStepNumber(scene: SplitProcessScene, sessionId: string, requestId: string): number {
+  const events = scene.sessionEvents(sessionId) ?? []
+  const user = events.find(event => event.type === 'user/message' && event.data?.source?.rpcId === requestId)
+  const userSeq = user?.seq
+  assert(typeof userSeq === 'number')
+  const prior = events.filter(event => typeof event.seq === 'number' && event.seq < userSeq)
+  const turn = prior.findLast(event => event.type === 'turn/start')
+  const turnSeq = turn?.seq
+  assert(typeof turnSeq === 'number')
+  const step = prior.findLast(event => event.type === 'step/start' && typeof event.seq === 'number' && event.seq > turnSeq
+    && event.data?.turn === turn?.data?.turn)
+  assert(typeof step?.data?.step === 'number')
+  return step.data.step
+}
+
 async function createSession(
   scene: SplitProcessScene,
   client: NativeClient,
@@ -282,6 +314,15 @@ async function createSession(
     workspaceId: workspace.workspace.workspaceId,
     workspaceTitle: workspace.workspace.title,
   }
+}
+
+function clientDirectories(scene: SplitProcessScene, label: string): { home: string; cwd: string } {
+  const root = join(scene.workDir, 'clients', label)
+  const home = join(root, 'home')
+  const cwd = join(root, 'cwd')
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  mkdirSync(cwd, { recursive: true, mode: 0o700 })
+  return { home, cwd }
 }
 
 async function attach(
@@ -707,26 +748,53 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const effortModel = catalog.models.groups.flatMap(group => group.models).find(model => model.id === 'c1')
         expect(effortModel?.reasoning?.defaultEffort).toBe('low')
         expect(effortModel?.reasoning?.efforts.map(effort => effort.id)).toContain('high')
-        const lowEffortSelection = committed(await configured.session.selectModel({
-          provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low',
-        }), 'selectModel with low effort')
+        const originalFetch = globalThis.fetch
+        let policyReads = 0
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'piTuiSessionPolicy/read') {
+            policyReads += 1
+            throw new Error('policy read must not gate an acknowledged Session mutation')
+          }
+          return await originalFetch(input, init)
+        }
+        let renamed: { readonly title: string; readonly seq: number }
+        let lowEffortSelection: NativeModelSelection
+        let effortSelection: NativeModelSelection
+        let readOnly: NativePermissionSelection
+        let workspaceWrite: NativePermissionSelection
+        let planOn: NativePlanProjection
+        let planOff: NativePlanProjection
+        try {
+          lowEffortSelection = committed(await configured.session.selectModel({
+            provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low',
+          }), 'selectModel with low effort')
+          effortSelection = committed(await configured.session.selectModel({
+            provider: 'c1-qualification', model: 'c1', reasoningEffort: 'high',
+          }), 'selectModel with effort')
+          renamed = committed(await configured.session.rename('native renamed session'), 'rename')
+          committed(await configured.session.selectPreset('standard'), 'selectPreset')
+          readOnly = committed(await configured.session.selectPermissionPreset('read-only'), 'selectPermissionPreset')
+          workspaceWrite = committed(await configured.session.selectPermissionPreset('workspace-write'), 'restore permission')
+          planOn = committed(await configured.session.selectPlanMode(true), 'selectPlanMode true')
+          planOff = committed(await configured.session.selectPlanMode(false), 'selectPlanMode false')
+        } finally {
+          globalThis.fetch = originalFetch
+        }
+        expect(policyReads, 'acknowledged mutations must not depend on the optional policy read').toBe(0)
         expect(lowEffortSelection.reasoningEffort).toBe('low')
-        const effortSelection = committed(await configured.session.selectModel({
-          provider: 'c1-qualification', model: 'c1', reasoningEffort: 'high',
-        }), 'selectModel with effort')
         expect(effortSelection.reasoningEffort).toBe('high')
-        const renamed = committed(await configured.session.rename('native renamed session'), 'rename')
         expect(renamed.title).toBe('native renamed session')
-        committed(await configured.session.selectPreset('standard'), 'selectPreset')
-        const readOnly = committed(await configured.session.selectPermissionPreset('read-only'), 'selectPermissionPreset')
         expect(readOnly.currentValue).toBe('read-only')
-        const workspaceWrite = committed(await configured.session.selectPermissionPreset('workspace-write'), 'restore permission')
         expect(workspaceWrite.currentValue).toBe('workspace-write')
-        const planOn = committed(await configured.session.selectPlanMode(true), 'selectPlanMode true')
         expect(planOn.active).toBe(true)
-        const planOff = committed(await configured.session.selectPlanMode(false), 'selectPlanMode false')
         expect(planOff.active).toBe(false)
+        const configuredAfter = ok(await configured.session.configuration(), 'configuration after acknowledged mutations')
+        expect(configuredAfter.currentModel).toEqual(effortSelection)
+        expect(configuredAfter.agentPreset).toBe('standard')
+        expect(configuredAfter.permissions?.currentValue).toBe('workspace-write')
+        expect(configuredAfter.plan?.active).toBe(false)
         await configured.session.close()
+        expect((await configured.session.resolvePrompt('closed-session-request')).kind).toBe('closed')
         const file = ok(await sibling.readFile({ path: 'host-marker.txt' }), 'readFile')
         expect(Buffer.from(file.data).toString('utf8')).toBe('native-host-basic\n')
 
@@ -1186,6 +1254,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
             'old aggregate prompt must be stale').toBe('stale')
           expect((await session.cancel()).kind, 'old aggregate cancel must be stale').toBe('stale')
           expect((await session.history({ maxMessages: 20 })).kind, 'old aggregate history must be stale').toBe('stale')
+          expect((await session.resolvePrompt('stale-request')).kind, 'old aggregate prompt resolution must be stale').toBe('stale')
           expect((await session.configuration()).kind, 'old aggregate configuration must be stale').toBe('stale')
           const immediateViews: Array<NativeResult<NativeSessionView>> = []
           const offImmediateViews = session.subscribe(result => { immediateViews.push(result) })
@@ -1498,10 +1567,22 @@ test('qualifies the installed Native Client business and interaction paths', { t
           event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-step'
             && (event.data?.inserted ?? []).some((entry: Record<string, any>) => entry?.id === item.id),
           'steered occurrence')
+        const queuedPlan = committed(await session.selectPlanMode(true), 'queued Plan target')
+        expect(queuedPlan).toEqual({ active: false, pending: true })
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const firstTerminal = await waitForPromptTerminal(scene, sessionId, first.requestId, 'held prompt')
         const queuedTerminal = await waitForPromptTerminal(scene, sessionId, queued.requestId, 'steered prompt')
-        pass('queue-steer', { sessionId, itemId: item.id, firstTerminal, queuedTerminal })
+        const firstResolution = resolved(await session.resolvePrompt(first.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve held prompt')
+        const queuedResolution = resolved(await session.resolvePrompt(queued.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve steered prompt')
+        expect(firstResolution).toMatchObject({ source: 'user-message', requestId: first.requestId, messageId: firstTerminal.messageId, turn: firstTerminal.turn })
+        expect(queuedResolution).toMatchObject({ source: 'user-message', requestId: queued.requestId, messageId: queuedTerminal.messageId, turn: queuedTerminal.turn })
+        expect(firstResolution.source === 'user-message' ? firstResolution.step : undefined).toBe(promptStepNumber(scene, sessionId, first.requestId))
+        expect(queuedResolution.source === 'user-message' ? queuedResolution.step : undefined).toBe(promptStepNumber(scene, sessionId, queued.requestId))
+        const unresolved = await session.resolvePrompt('missing-request', { maxMessages: 1, pageLimit: 100 })
+        expect(unresolved).toMatchObject({ kind: 'unknown', requestId: 'missing-request', code: 'NATIVE_PROMPT_NOT_OBSERVED' })
+        const incomplete = await session.resolvePrompt(first.requestId, { maxMessages: 1, pageLimit: 1 })
+        expect(incomplete).toMatchObject({ kind: 'unknown', requestId: first.requestId, code: 'NATIVE_PROMPT_HISTORY_INCOMPLETE' })
+        pass('queue-steer', { sessionId, itemId: item.id, firstTerminal, queuedTerminal, firstResolution, queuedResolution })
       } finally {
         await client?.close()
         await scene.stopHost(host)
@@ -1527,6 +1608,42 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const nextTerminal = await waitForPromptTerminal(scene, sessionId, next.requestId, 'post-cancel prompt')
         pass('cancel', { sessionId, heldRequestId: held.requestId, cancelledTurn: turn, turnEndSeq: seqOf(end), nextTerminal })
       } finally {
+        await client?.close()
+        await scene.stopHost(host)
+      }
+    }
+
+    // Real fork children exclude the inherited request copy and resolve only their own input.
+    {
+      const host = await scene.startHost({ scenario: 'foreground-tool' })
+      let client: NativeClient | undefined
+      let tui: SplitProcessClient | undefined
+      try {
+        client = await attach(scene, host)
+        const { sessionId, session } = await createSession(scene, client, 'fork-resolution')
+        const parentRequest = accepted(await session.prompt({ content: [{ type: 'text', text: 'native fork parent request' }] }), 'fork parent prompt')
+        await waitForPromptTerminal(scene, sessionId, parentRequest.requestId, 'fork parent prompt')
+        const beforeFork = new Set(await scene.sessionIds())
+        tui = await scene.startClient({ label: 'native-fork-resolution', ...clientDirectories(scene, 'native-fork-resolution'), sessionId })
+        await tui.type('/fork')
+        await tui.press('Enter')
+        const childId = await scene.waitForNewSessionId(beforeFork, 'Native request-resolution fork child')
+        await tui.waitForSurfaceStatus(record => record.sessionOpen === true && record.openSessionId === childId, 'request-resolution fork child mounted')
+        const child = ok(await client.openSession(childId), 'open request-resolution fork child')
+        expect(await child.resolvePrompt(parentRequest.requestId, { maxMessages: 1, pageLimit: 500 }))
+          .toMatchObject({ kind: 'unknown', requestId: parentRequest.requestId, code: 'NATIVE_PROMPT_NOT_OBSERVED' })
+        const childRequest = accepted(await child.prompt({ content: [{ type: 'text', text: 'native fork child request' }] }), 'fork child prompt')
+        const childTerminal = await waitForPromptTerminal(scene, childId, childRequest.requestId, 'fork child prompt')
+        const childResolution = resolved(await child.resolvePrompt(childRequest.requestId, { maxMessages: 1, pageLimit: 500 }), 'resolve fork child prompt')
+        expect(childResolution).toMatchObject({
+          source: 'user-message',
+          requestId: childRequest.requestId,
+          messageId: childTerminal.messageId,
+          turn: childTerminal.turn,
+        })
+        pass('fork-request-resolution', { sessionId, childId, parentRequest: parentRequest.requestId, childRequest: childRequest.requestId, childTerminal, childResolution })
+      } finally {
+        await tui?.exitGracefully()
         await client?.close()
         await scene.stopHost(host)
       }
