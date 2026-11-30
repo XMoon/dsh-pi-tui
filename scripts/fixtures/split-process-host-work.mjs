@@ -2294,6 +2294,10 @@ class C1Model extends LlmAdapter {
       // Qualification-only seed: make a Session nonblank without consuming its
       // one scripted Question, so a later explicit New cannot reuse it.
       if (authoredText.includes('c1-nonblank-seed')) {
+        if (process.env.C1_HOLD_AFTER_TIMED !== undefined && process.env.C1_HOLD_AFTER_TIMED !== '') {
+          this.record('after-timed-held', { sessionId })
+          await waitForBarrier(process.env.C1_HOLD_AFTER_TIMED, options.signal)
+        }
         yield { type: 'block-start', index: 0, blockType: 'text' }
         yield { type: 'text-delta', index: 0, text: 'nonblank seed answer' }
         yield { type: 'block-end', index: 0, block: { type: 'text', text: 'nonblank seed answer' } }
@@ -2313,7 +2317,11 @@ class C1Model extends LlmAdapter {
           index: 0,
           block: {
             type: 'tool-call',
-            id: `c1-question-${sessionId}`,
+            // Real tool-call ids are unique across turns and Host restarts. The
+            // fixture must not reuse the original id when a resumed Session asks
+            // its next scripted Question, or withdrawal proofs become ambiguous.
+            id: `c1-question-${sessionId}-${createHash('sha256')
+              .update(`${sessionId}:${process.pid}:${Date.now()}`).digest('hex').slice(0, 8)}`,
             name: 'ask_user_question',
             arguments: JSON.stringify({
               questions: [{

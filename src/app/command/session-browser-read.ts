@@ -311,19 +311,34 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     if (!isActive(panel)) return
     panel.publicationDepth += 1
     try {
+      const previousActivity = activityProvenanceOf(panel)
+      const previousEligibility = panel.answerEligibility
       // Eligibility and Activity are independent official subscriptions. Their
       // callbacks can arrive in either order, so the shared boundary reads both
       // LIVE snapshots instead of relabelling either callback's cached cut.
       const readEligibility = options.forwardedAnswerEligibility
       panel.answerEligibility = readEligibility === undefined ? undefined : [...readEligibility()]
       panel.activitySnapshot = panel.activityHandle?.getSnapshot()
+      const currentActivity = activityProvenanceOf(panel)
+      const activityChanged = previousActivity.activityRevision !== currentActivity.activityRevision
+        || previousActivity.activityRosterRevision !== currentActivity.activityRosterRevision
+        || previousActivity.activityError !== currentActivity.activityError
+      const eligibilityChanged = previousEligibility === undefined || panel.answerEligibility === undefined
+        ? previousEligibility !== panel.answerEligibility
+        : previousEligibility.length !== panel.answerEligibility.length
+          || previousEligibility.some((entry, index) => {
+            const current = panel.answerEligibility?.[index]
+            return current === undefined || entry.sessionId !== current.sessionId
+              || entry.kind !== current.kind || entry.subtype !== current.subtype || entry.live !== current.live
+          })
       // The ONE publication boundary: an accepted roster/search state can never
       // carry an Inspector cut for a target it no longer admits. Reconcile BEFORE
       // snapshot construction so the first publication of the new state is clean.
       reconcileInspectorSelection(panel)
-      const snapshotOptions = initialQuery === undefined && !inspectorOnly ? undefined : {
+      const effectiveInspectorOnly = inspectorOnly && !activityChanged && !eligibilityChanged
+      const snapshotOptions = initialQuery === undefined && !effectiveInspectorOnly ? undefined : {
         ...(initialQuery === undefined ? {} : { initialQuery }),
-        ...(inspectorOnly ? { inspectorOnly: true } : {}),
+        ...(effectiveInspectorOnly ? { inspectorOnly: true } : {}),
       }
       panel.handle?.setSnapshot(snapshotOf(panel), snapshotOptions)
     } finally {

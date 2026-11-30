@@ -845,23 +845,36 @@ test('reads an unanswered continued Question after a clean Host restart without 
     await cold.press('Escape')
     await waitFrameGone(cold, 'Sessions ·', 'cold Browser closes after the positive control')
 
+    // Hold a plain follow-up turn so the original late answer is visibly queued
+    // in next-step inbox before the Agent can claim it. No second scripted
+    // Question is introduced, so withdrawal of THIS call is unambiguous.
+    await submitKnown(cold, 'c1-nonblank-seed', 'cold reader holds the queued-reply turn')
+    await waitWork(coldHost,
+      event => event.kind === 'after-timed-held' && event.sessionId === sessionX,
+      'the cold follow-up reaches its hold barrier')
     const answerBoundary = eventCount(scene, sessionX)
     const answerDispatched = await cold.readAuthority({ op: 'answer-continued', sessionId: sessionX, callId })
     const answer = await waitProbePhases(cold, answerDispatched.nonce,
       ['continued-answer', 'failed'], 'cold Browser original late answer')
     expect(answer.phase, 'the cold Browser late answer failed').toBe('continued-answer')
     expect(answer.outcome, 'the cold Browser late answer was not queued').toBe('queued')
-    await submitKnown(cold, 'continue the cold persisted Session', 'cold reader starts the queued reply turn')
-    await waitWork(coldHost,
-      event => event.kind === 'after-timed-held' && event.sessionId === sessionX,
-      'the cold follow-up reaches its timed barrier')
+    const withdrawn = await readFactsUntil(cold, record => {
+      const withdrawnFact = (record.facts ?? []).find((entry: ProbeRecord) => entry.sessionId === sessionX)
+      return withdrawnFact !== undefined
+        && !(Array.isArray(withdrawnFact.continuedQuestionCallIds)
+          && withdrawnFact.continuedQuestionCallIds.includes(callId))
+        && withdrawnFact.attention !== 'question'
+        && withdrawnFact.attention !== 'plan-review'
+    }, 'the queued cold reply withdraws the original continued candidate', 120_000)
+    expect(factOf(withdrawn, sessionX, 'withdrawn cold continued fact').attention,
+      'the withdrawn cold candidate still claims answerability').not.toBe('question')
+    await releaseOnce(coldHost.timedAfterBarrierPath, 'cold follow-up release')
     const reply = await scene.waitForSessionEvent(sessionX, answerBoundary,
       event => event.type === 'user/message'
         && event.data?.source?.kind === 'user-question-reply'
         && String(event.data?.source?.callId) === callId,
       'the original cold late reply becomes durable exactly once')
     expect(messageText(reply.data), 'the cold durable reply lost the original answer').toContain('Proceed')
-    await releaseOnce(coldHost.timedAfterBarrierPath, 'cold follow-up release')
     await scene.waitForSessionEvent(sessionX, answerBoundary, event => event.type === 'turn/end', 'cold follow-up Turn end')
     const replies = (scene.sessionEvents(sessionX) ?? []).filter(event => event.type === 'user/message'
       && event.data?.source?.kind === 'user-question-reply'

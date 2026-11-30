@@ -1626,6 +1626,57 @@ test('the first shared publication after one source invalidation reads both live
   assert.equal(first.workspace?.activity?.[0]?.attention, 'unknown', 'the first frame cannot reuse the cached Need fact')
 })
 
+test('an Inspector-first publication upgrades to a full frame when live Activity or eligibility changed', async () => {
+  let live = true
+  const eligible: readonly SessionBrowserAnswerEligibility[] = [{ sessionId: CURRENT, kind: 'question', live: true }]
+  const snapshots: SessionBrowserReadSnapshot[] = []
+  const inspectorOnly: Array<boolean | undefined> = []
+  let reportSelection: ((selection: { sessionId: string; origin: 'browse' | 'search' } | undefined) => void) | undefined
+  const presentation: SessionBrowserPresentation = {
+    open: request => {
+      reportSelection = request.onInspectorSelection
+      return {
+        isDisposed: () => false,
+        setSnapshot: (snapshot, options) => { snapshots.push(snapshot); inspectorOnly.push(options?.inspectorOnly) },
+        close: () => { request.onClose() },
+      }
+    },
+    notify: () => {},
+  }
+  const h = harness({
+    currentSessionId: CURRENT,
+    inspector: true,
+    nativePresentation: presentation,
+    initialFacts: [activityFact(CURRENT, {
+      running: true,
+      pendingKinds: ['question'],
+      continuedQuestionCallIds: [],
+      attention: 'question',
+      attentionSourceState: 'known',
+    })],
+    eligibility: () => live ? eligible : [],
+  })
+  await h.runSessions('')
+  await waitUntil(() => snapshots.at(-1)?.workspace?.activity?.[0]?.running === true, 'the positive frame lands')
+  reportSelection?.({ sessionId: CURRENT, origin: 'browse' })
+  await waitUntil(() => h.facts.inspectorSources[0]?.reads === 1, 'the real Inspector source read starts')
+
+  live = false
+  h.facts.observations[0]!.replaceFactsSilently([activityFact(CURRENT)])
+  const before = snapshots.length
+  h.facts.inspectorSources[0]!.resolveNext(inspectorCut(CURRENT, 1))
+  await waitUntil(() => snapshots.length > before, 'the Inspector result publishes')
+  assert.notEqual(inspectorOnly[before], true, 'a semantic change cannot be mislabeled inspector-only')
+  assert.deepEqual(snapshots[before]?.workspace?.answerEligibility, [])
+  assert.equal(snapshots[before]?.workspace?.activity?.[0]?.running, undefined)
+  assert.equal(snapshots[before]?.workspace?.activity?.[0]?.attention, 'unknown')
+
+  const beforeClear = snapshots.length
+  reportSelection?.(undefined)
+  await waitUntil(() => snapshots.length > beforeClear, 'a genuine Inspector-only clear publishes')
+  assert.equal(inspectorOnly.at(-1), true, 'the existing Inspector-only optimization survives unchanged semantics')
+})
+
 test('closing the workspace disposes the ONE Activity observation and publishes nothing', async () => {
   const h = harness({ currentSessionId: CURRENT })
   await h.runSessions('')
