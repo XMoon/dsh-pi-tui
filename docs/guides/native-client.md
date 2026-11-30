@@ -97,6 +97,15 @@ not resend, queue, cancel or prove Turn completion. The defaults are 200
 messages per page and 20 pages including the first; `pageLimit` bounds the
 whole scan. Subagent Session handles are not supported by this method.
 
+`readSession()` and `NativeSession.history()` also read a currently discovered
+native child through its official direct-parent address. These reads are
+passive and do not activate the child; arbitrary ids, external executions and
+stale generations are not guaranteed to resolve. `observeSubagents()` reports
+`unavailable` for a known child whose activity cannot be proven from the current
+Session roster or an official passive state sample; it does not turn missing
+activity evidence into `inactive`. A superseded Session aggregate stays stale
+and a fresh attach must rediscover the child.
+
 `skills()` reads the official Session-addressed human-invocable catalog: each
 entry carries only its identifier, description, optional `whenToUse` and
 `modelInvocable` flag. It is independent of `commands()`, never returns skill
