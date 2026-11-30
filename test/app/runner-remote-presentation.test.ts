@@ -2084,6 +2084,111 @@ test('a terminal unavailable blank-seed Inspector skips Directory recall and rel
   }
 })
 
+test('a measured refold retires an installed borrow and a stale answer cannot restore it', async (t) => {
+  const life = testLifecycle(t)
+  const seedId = 'rbs-h1-refold-seed'
+  const mainId = 'rbs-h1-refold-main'
+  const presetId = 'rbs-h1-refold-preset'
+  const seedPrompt = 'directory seed restored after refold'
+  const stalePrompt = 'stale directory answer from the cancelled flight'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(seedId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  let releaseStale!: () => void
+  const staleGate = new Promise<void>(resolve => { releaseStale = resolve })
+  life.defer(() => releaseStale())
+  let blankReads = 0
+  let staleHeld = false
+  let staleReturned = false
+  let refoldSink: ((sessionId: string, reason?: 'recovery') => void) | undefined
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async presentation => {
+      await host.ctx.sessionController.prompt({
+        requestId: 'rbs-h1-refold-seed-request' as never,
+        sessionId: SessionId(seedId),
+        mode: 'queue',
+        content: [{ type: 'text', text: seedPrompt }] as never,
+      }, new AbortController().signal)
+      await waitFor('the refold directory seed was accepted durably', () =>
+        hostEventTexts(host, seedId, 'agent/inbox/spliced').some(value => value.includes(seedPrompt)), 20_000)
+      await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      for (const sessionId of [seedId, mainId]) {
+        const session = host.ctx.sessions.get(SessionId(sessionId))
+        assert.ok(session)
+        assert.equal(await host.ctx.sessions.flush(session), true)
+      }
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readBlankDirectoryRecall(request: { readonly sessionId: string; readonly cwd: string }, signal: AbortSignal): Promise<unknown>
+      }
+      const realBlankRead = port.readBlankDirectoryRecall
+      if (realBlankRead === undefined) throw new Error('the real optional blank-directory read is unavailable')
+      port.readBlankDirectoryRecall = async function trackedBlankRead(this: unknown, request, signal) {
+        const answer = await realBlankRead.call(this, request, signal)
+        if (request.sessionId !== mainId) return answer
+        blankReads += 1
+        if (blankReads === 2 && answer && typeof answer === 'object') {
+          staleHeld = true
+          await staleGate
+          staleReturned = true
+          const record = answer as { readonly items?: readonly { readonly text?: unknown }[] }
+          return {
+            ...record,
+            items: record.items?.map(item => ({ ...item, text: stalePrompt })),
+          }
+        }
+        return answer
+      }
+      const ingress = presentation.liveIngress
+      const realSubscribe = ingress.subscribe
+      ingress.subscribe = function observedIngress(sessionId, sinks, hydrate) {
+        if (sessionId === mainId) refoldSink = sinks.onWindowRefoldRequired
+        return realSubscribe.call(this, sessionId, sinks, hydrate)
+      }
+      life.defer(() => {
+        port.readBlankDirectoryRecall = realBlankRead
+        ingress.subscribe = realSubscribe
+      })
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  try {
+    await waitFor('the real borrow is installed before the refold', () =>
+      recall.directoryPreference()?.sessionId === mainId
+      && editor.getInputHistory().length === 1
+      && editor.getInputHistory()[0] === seedPrompt, 20_000)
+    assert.equal(blankReads, 1)
+    const requestRefold = refoldSink
+    if (requestRefold === undefined) throw new Error('the live ingress refold sink was not subscribed')
+    requestRefold(mainId, 'recovery')
+    await waitFor('the measured refold retires the installed borrow and starts reproof', () =>
+      recall.directoryPreference() === undefined && staleHeld, 20_000)
+    const connection = fixture.aggregate.wire.client.connection as unknown as { reconnect(): void }
+    connection.reconnect()
+    releaseStale()
+    await waitFor('the stale cancelled answer was returned', () => staleReturned, 10_000)
+    await waitFor('current reproof restores exactly the real borrow', () =>
+      blankReads >= 3
+      && recall.directoryPreference()?.sessionId === mainId
+      && recall.source() === 'directory'
+      && editor.getInputHistory().length === 1
+      && editor.getInputHistory()[0] === seedPrompt, 20_000)
+    assert.ok(!recall.snapshot().includes(stalePrompt), 'the stale ready cannot restore cancelled rows')
+    assert.ok(!fixture.vt.getViewport().join('\n').includes(stalePrompt), 'the stale row never reached the real frame')
+  } finally {
+    releaseStale()
+    await fixture.dispose()
+  }
+})
+
 test('the Remote branch performs zero Direct graph construction', async (t) => {
   const life = testLifecycle(t)
   const fixture = await mountRemoteRunner(life, {})
