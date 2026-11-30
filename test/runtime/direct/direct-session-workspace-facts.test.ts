@@ -78,6 +78,33 @@ function directHarness(options: {
   }
 }
 
+test('Direct root accepts only the exact registered Agent identity', () => {
+  const listeners = new Map<string, Array<(payload: unknown) => unknown>>()
+  const exact = { id: 's1', status: 'running', session: { header: {} } }
+  const stale = { id: 's1', status: 'running', session: { header: {} } }
+  const agents = new Map([[String(exact.id), exact]])
+  const ctx = {
+    get: () => undefined,
+    on: (name: string, listener: (payload: unknown) => unknown) => {
+      const registered = listeners.get(name) ?? []
+      registered.push(listener)
+      listeners.set(name, registered)
+      return () => { listeners.set(name, registered.filter(entry => entry !== listener)) }
+    },
+  } as unknown as DirectFactsContextLike
+  const view = createDirectSessionBrowserStatus(ctx, id => agents.get(id))
+  const emit = (name: string, agent: unknown): void => {
+    for (const listener of listeners.get(name) ?? []) listener({ agent })
+  }
+  emit('agent/created', stale)
+  assert.equal(view.getSnapshot().rows.has('s1'), false, 'a stale Agent object cannot authorize a row')
+  emit('agent/created', exact)
+  assert.equal(view.getSnapshot().rows.get('s1')?.running, true)
+  emit('agent/status', stale)
+  assert.equal(view.getSnapshot().rows.get('s1')?.running, true, 'a stale status cannot change live proof')
+  view.dispose()
+})
+
 test('Direct classifies main Sessions by official origin, not merely by lineage', () => {
   const listeners = new Map<string, Array<(payload: unknown) => unknown>>()
   const ctx = {

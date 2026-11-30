@@ -233,7 +233,10 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
   const liveResolvers = host.resolvers
   // Root-lifetime observation starts with the actual Direct runtime, before any
   // Browser open. Its only currentness binding is lent by the runner below.
-  const sessionBrowserStatus = createDirectSessionBrowserStatus(deps.ctx)
+  const sessionBrowserStatus = createDirectSessionBrowserStatus(
+    deps.ctx,
+    sessionId => liveResolvers.agentOf(sessionId as never),
+  )
 
   // The Direct owner pool is built and owned HERE (plan A2 §3.3): it keeps the
   // parked AgentHandle map and reads the ONE release ledger through the core's

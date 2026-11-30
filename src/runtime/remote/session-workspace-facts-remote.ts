@@ -756,7 +756,10 @@ class RemoteActivityObservation implements ActivityObservation {
     if (statusView === undefined) return undefined
     const listed = this.sessions.list.getSnapshot()
     const projection = listed.projectionsBySession[sessionId]
-    if (projection?.state !== 'ready') return undefined
+    // The official Client list snapshot stores real catalog values with
+    // state='idle'; 'ready' is only the explicit refresh load phase. Both carry
+    // authoritative projection values, so neither may hide a durable relation.
+    if (projection?.state !== 'idle' && projection?.state !== 'ready') return undefined
     const values = projection.values as { readonly subagentCatalog?: unknown }
     if (!Object.prototype.hasOwnProperty.call(values, 'subagentCatalog')) return undefined
     const childIds = provenDirectChildIds(values.subagentCatalog)

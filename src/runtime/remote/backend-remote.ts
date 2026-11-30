@@ -89,6 +89,15 @@ export interface RemoteBackendParts {
   readonly teamMode: TeamModePort
   /** The official `agentTeam` projection READ-ONLY board adapter (FR2). */
   readonly teamBoard: TeamBoardReadPort
+  /** Split-Client only: the root forwarded-answer capability read/observation,
+   *  forwarded unchanged so Late answer stays a capability-gated fact. */
+  readonly forwardedAnswerEligibility?: () => readonly {
+    readonly sessionId: string
+    readonly kind: 'question' | 'approval'
+    readonly subtype?: 'plan-review'
+    readonly live: true
+  }[]
+  readonly subscribeForwardedAnswerEligibility?: (listener: () => void) => () => void
   /** The official generated `mcpManager` roster/probe/restart adapter (FR3). */
   readonly mcpServers: McpServerPort
   /** The official generated `cuaAccess` permission/application adapter

@@ -199,6 +199,10 @@ export async function createRemoteBackendRuntime(
       backend: createRemoteBackend({
         ...semantics,
         config,
+        ...(options.delivery === undefined ? {} : {
+          forwardedAnswerEligibility: () => options.delivery!.currentEligibleRequests(),
+          subscribeForwardedAnswerEligibility: (listener: () => void) => options.delivery!.subscribeEligibility(listener),
+        }),
         sessionArchive,
         sessionMarkdown,
         hostUserShell: new RemoteHostUserShellPort(

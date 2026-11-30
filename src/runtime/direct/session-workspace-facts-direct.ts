@@ -144,19 +144,28 @@ function directIdentityOf(agent: DirectStatusAgentLike): SessionBrowserStatusIde
 /** The ONE root-lifetime Direct status projection. Direct has no carrier
  *  generation: the live Agent object lifecycle is the epoch. `agent/created`
  *  may establish an initial live fact, but only `agent/status` owns an edge. */
-export function createDirectSessionBrowserStatus(ctx: DirectFactsContextLike): SessionBrowserStatusView {
+export function createDirectSessionBrowserStatus(
+  ctx: DirectFactsContextLike,
+  liveAgentFor?: (sessionId: string) => unknown,
+): SessionBrowserStatusView {
+  const isExactAgent = (sessionId: string, agent: unknown): boolean =>
+    liveAgentFor === undefined || liveAgentFor(sessionId) === agent
   const view = new SessionBrowserStatusView({
     events: {
       onStatus: listener => ctx.on('agent/status', (event) => {
         const running = directRunningOf(event.agent.status)
-        if (running !== undefined) listener(String(event.agent.id), running, directIdentityOf(event.agent))
+        if (running === undefined || !isExactAgent(String(event.agent.id), event.agent)) return undefined
+        listener(String(event.agent.id), running, directIdentityOf(event.agent))
         return undefined
       }, { global: true }),
       onAdded: listener => ctx.on('agent/created', (event) => {
+        if (!isExactAgent(String(event.agent.id), event.agent)) return undefined
         listener(directIdentityOf(event.agent), directRunningOf(event.agent.status))
         return undefined
       }, { global: true }),
       onRevoked: listener => ctx.on('agent/disposed', (event) => {
+        const live = liveAgentFor?.(String(event.agent.id))
+        if (live !== undefined && live !== event.agent) return undefined
         listener(String(event.agent.id))
         return undefined
       }, { global: true }),

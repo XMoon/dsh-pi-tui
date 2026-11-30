@@ -149,6 +149,8 @@ export class SessionBrowserStatusView {
   private currentSessionId: string | undefined
   private currentLease: symbol | undefined
   private currentRead: (() => string | undefined) | undefined
+  private pendingCurrentRead: (() => string | undefined) | undefined
+  private currentBindingEver = false
   private disposed = false
 
   constructor(source: SessionBrowserStatusSource) {
@@ -176,22 +178,50 @@ export class SessionBrowserStatusView {
     this.onListChanged()
   }
 
+  /** Direct has no authoritative list stream. A real Browser roster read may
+   *  prune a Client-local unread whose Session is no longer officially listed.
+   *  Remote keeps its explicit `api-session/removed` authority and ignores this. */
+  acceptRoster(rows: readonly { readonly id: string }[]): void {
+    if (this.disposed || this.source.generation !== undefined || !this.generationActive()) return
+    const ids = new Set(rows.map(row => row.id))
+    let changed = false
+    for (const id of [...this.rows.keys()]) {
+      if (ids.has(id)) continue
+      this.rows.delete(id)
+      changed = true
+    }
+    if (changed) this.changed()
+  }
+
   /** Borrow the one committed-Session owner's live getter and invalidation. */
   bindCurrent(binding: SessionBrowserStatusCurrentBinding): SessionBrowserStatusCurrentLease {
     const token = Symbol('session-browser-status-current')
-    const replacing = this.currentLease !== undefined
-    const off = binding.subscribe(() => { if (this.currentLease === token) this.onCurrentChanged() })
-    this.currentRead = binding.getSessionId
+    const firstBinding = !this.currentBindingEver
+    this.currentBindingEver = true
+    const off = binding.subscribe(() => {
+      if (this.currentLease !== token) return
+      if (this.pendingCurrentRead !== undefined) {
+        this.currentRead = this.pendingCurrentRead
+        this.pendingCurrentRead = undefined
+      }
+      this.onCurrentChanged()
+    })
     this.currentLease = token
     this.offs.push(off)
     // A process-first binding may adopt an already committed Session. During an
-    // HMR replacement the new runner is initially tentative: keep the last
-    // committed id until its real commit/sessionless invalidation arrives.
-    if (!replacing && this.currentLease === token) this.onCurrentChanged()
+    // HMR replacement the new runner is tentative: keep the last committed id
+    // until its real commit/sessionless invalidation arrives.
+    if (firstBinding) {
+      this.currentRead = binding.getSessionId
+      this.onCurrentChanged()
+    } else {
+      this.pendingCurrentRead = binding.getSessionId
+    }
     return {
       detach: (): void => {
         if (this.currentLease !== token) return
         this.currentLease = undefined
+        this.pendingCurrentRead = undefined
         this.currentRead = () => this.currentSessionId
         const index = this.offs.indexOf(off)
         if (index >= 0) this.offs.splice(index, 1)
@@ -245,6 +275,7 @@ export class SessionBrowserStatusView {
     this.rows.clear()
     this.listeners.clear()
     this.currentRead = undefined
+    this.pendingCurrentRead = undefined
     this.currentLease = undefined
   }
 
@@ -262,6 +293,10 @@ export class SessionBrowserStatusView {
     if (this.disposed) return
     this.synchronizeGeneration()
     this.synchronizeCurrent()
+  }
+
+  private generationActive(): boolean {
+    return this.source.generation === undefined || this.capturedGeneration !== undefined
   }
 
   private synchronizeGeneration(): void {
@@ -308,6 +343,7 @@ export class SessionBrowserStatusView {
   private onListChanged(): void {
     if (this.disposed) return
     this.synchronizeGeneration()
+    if (!this.generationActive()) return
     const list = this.source.list
     if (list === undefined) return
     const snapshot = list.getSnapshot()
@@ -354,6 +390,7 @@ export class SessionBrowserStatusView {
   private onAdded(identity: SessionBrowserStatusIdentity, running?: boolean): void {
     if (this.disposed) return
     this.synchronizeGeneration()
+    if (!this.generationActive()) return
     const row = this.rows.get(identity.sessionId)
     if (row === undefined) {
       this.rows.set(identity.sessionId, {
@@ -367,9 +404,11 @@ export class SessionBrowserStatusView {
     }
     const authorized = row.authorized
     row.authorized = true
-    if (row.main !== identity.main || (running !== undefined && row.running !== running) || !authorized) {
+    const unreadCleared = running === true && row.completionUnread
+    if (row.main !== identity.main || (running !== undefined && row.running !== running) || !authorized || unreadCleared) {
       row.main = identity.main
       if (running !== undefined) row.running = running
+      if (running === true) row.completionUnread = false
       this.changed()
     }
   }
@@ -377,6 +416,7 @@ export class SessionBrowserStatusView {
   private onRemoved(sessionId: string): void {
     if (this.disposed) return
     this.synchronizeGeneration()
+    if (!this.generationActive()) return
     const row = this.rows.get(sessionId)
     if (row === undefined) return
     this.rows.delete(sessionId)
@@ -386,6 +426,7 @@ export class SessionBrowserStatusView {
   private onRevoked(sessionId: string): void {
     if (this.disposed) return
     this.synchronizeGeneration()
+    if (!this.generationActive()) return
     const changed = this.synchronizeCurrent(false)
     const row = this.rows.get(sessionId)
     if (row === undefined) {
@@ -412,6 +453,7 @@ export class SessionBrowserStatusView {
   private onStatus(sessionId: string, running: boolean, identity?: SessionBrowserStatusIdentity): void {
     if (this.disposed) return
     this.synchronizeGeneration()
+    if (!this.generationActive()) return
     let changed = this.synchronizeCurrent(false)
     let row = this.rows.get(sessionId)
     if (row === undefined) {

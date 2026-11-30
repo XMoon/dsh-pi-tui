@@ -31,7 +31,7 @@ interface Harness {
   readonly off: () => void
 }
 
-function harness(initialGeneration: unknown = { id: 'g1' }, omitInitialGeneration = false): Harness {
+function harness(initialGeneration: unknown = { id: 'g1' }, omitInitialGeneration = false, omitGeneration = false): Harness {
   let statusListener: ((id: string, running: boolean, identity?: SessionBrowserStatusIdentity) => void) | undefined
   let addedListener: ((identity: SessionBrowserStatusIdentity, running?: boolean) => void) | undefined
   let removedListener: ((id: string) => void) | undefined
@@ -47,7 +47,7 @@ function harness(initialGeneration: unknown = { id: 'g1' }, omitInitialGeneratio
     runningOf: () => undefined,
   }
   const source: SessionBrowserStatusSource = {
-    generation: {
+    generation: omitGeneration ? undefined : {
       getSnapshot: () => generation,
       subscribe: listener => { generationListener = listener; return () => { generationListener = undefined } },
     },
@@ -160,7 +160,8 @@ test('authoritative removal clears unread and teardown clears the root', () => {
   h.emitStatus('s2', false, main('s2'))
   assert.equal(h.view.getSnapshot().rows.get('s2')?.completionUnread, true)
   h.view.dispose()
-  assert.equal(h.view.getSnapshot().revision > 0, true)
+  h.emitStatus('s3', true, main('s3'))
+  assert.equal(h.view.getSnapshot().rows.size, 0, 'a disposed root cannot re-admit a later official event')
 })
 
 test('live Agent disposal revokes running proof without clearing proved unread', () => {
@@ -205,6 +206,39 @@ test('an unchanged status still publishes a silent committed-current unread clea
   lease.detach()
 })
 
+test('a disconnected Remote generation cannot re-authorize list, added or status facts', () => {
+  const h = harness()
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  h.replaceGeneration(undefined)
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  h.setList({ ready: true, ids: ['s2'], isMain: () => true, runningOf: () => true })
+  h.emitAdded(main('s3'), true)
+  h.emitStatus('s4', true, main('s4'))
+  const snapshot = h.view.getSnapshot()
+  assert.equal(snapshot.rows.has('s2'), false)
+  assert.equal(snapshot.rows.has('s3'), false)
+  assert.equal(snapshot.rows.has('s4'), false)
+  assert.equal(snapshot.rows.get('s1')?.completionUnread, true, 'disconnection preserves proved unread')
+})
+
+test('an added live Session clears its retained unread even when status is unchanged', () => {
+  const h = harness()
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  h.emitAdded(main('s1'), true)
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
+})
+
+test('an accepted Direct roster prunes unread for an officially removed Session', () => {
+  const h = harness(undefined, false, true)
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  h.view.acceptRoster([])
+  assert.equal(h.view.getSnapshot().rows.has('s1'), false)
+})
+
 test('an HMR rebind preserves the committed current through the tentative startup gap', () => {
   const h = harness()
   let current: string | undefined
@@ -218,14 +252,15 @@ test('an HMR rebind preserves the committed current through the tentative startu
   // The old lease detaches BEFORE the replacement runner has committed; the
   // replacement getter is still tentative/undefined.
   first.detach()
-  const second = h.bindCurrent({ getSessionId: () => current, subscribe: () => () => {} })
+  let replacementCurrent: string | undefined
+  const second = h.bindCurrent({ getSessionId: () => replacementCurrent, subscribe: () => () => {} })
   assert.equal(h.view.getSnapshot().currentSessionId, 'old', 'the last committed id survives the gap')
   assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true, 'no tentative undefined commit clears unread')
   first.detach()
   assert.equal(h.view.getSnapshot().currentSessionId, 'old', 'a stale detach cannot revoke the newer lease')
 
   // The real commit then clears the unread exactly once.
-  current = 's1'
+  replacementCurrent = 's1'
   h.notifyCurrent()
   assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
   second.detach()

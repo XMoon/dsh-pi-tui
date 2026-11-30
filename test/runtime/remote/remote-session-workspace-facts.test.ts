@@ -738,7 +738,7 @@ test('the root status source reads the official api-session/added summary DTO', 
   view.dispose()
 })
 
-test('a live parent catalog plus root child status proves Working without making the child a row', async () => {
+test('a live parent catalog in the normal idle store plus root child status proves Working without making the child a row', async () => {
   const parent = activityRow('parent', 10)
   const child: SessionSummary = { ...activityRow('child', 9), origin: 'subagent' }
   const statusView = {
@@ -750,7 +750,7 @@ test('a live parent catalog plus root child status proves Working without making
     listedRunning: { parent: false, child: false },
     projectionsBySession: {
       parent: {
-        state: 'ready',
+        state: 'idle',
         values: { subagentCatalog: [{ id: 'child', mode: 'continuable' }, { id: 'external', mode: 'external' }] },
       },
     },
