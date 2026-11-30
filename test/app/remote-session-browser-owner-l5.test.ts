@@ -79,7 +79,6 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
     workspaceStream: client.workspaceStream,
     initialGeneration: client.initialGeneration,
   })
-  t.after(() => { facts.dispose() })
 
   const presentation = new ProbePresentation()
   const diag = createDiag({ stderrLevel: 'off' })
@@ -143,4 +142,71 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
   // revoked in between, and the baseline revision advanced after it.
   assert.equal(Array.isArray(recovered?.facts), true,
     'the recovered workspace snapshot is a real baseline, never an undefined carry-over')
+})
+
+test('L5 borrowed binding release and same-id rebind drive exact Activity reads through the installed Client', async (t) => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'l5-browser-binding')
+  host.ctx.sessions.create(SessionId(CURRENT), { meta: { cwd: host.anchorDir } })
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  t.after(async () => {
+    await client.dispose()
+    await hostRuntime.dispose()
+    await host.dispose()
+  })
+  await waitFor('the official Session list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
+  await waitFor('the target Session is listed', () => client.sessions.list.getSnapshot().ids.includes(SessionId(CURRENT)))
+
+  const generation = client.connection.generation
+  const forwarded = client.remote.$on.bind(client.remote)
+  const facts = new RemoteSessionWorkspaceFacts({
+    sessions: client.sessions,
+    remote: { session: client.remote.session, workspace: client.remote.workspace },
+    connection: { generation },
+    events: { onSessionStatus: listener => forwarded('api-session/status', listener) },
+    workspaceStream: client.workspaceStream,
+    initialGeneration: client.initialGeneration,
+  })
+  const target = client.remote.session as unknown as { projections: (...args: unknown[]) => unknown }
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'projections')
+  const original = target.projections
+  const calls: string[] = []
+  Object.defineProperty(target, 'projections', {
+    configurable: true,
+    enumerable: true,
+    value: async (...args: unknown[]): Promise<unknown> => {
+      const request = args[0] as { readonly sessionId?: unknown } | undefined
+      if (typeof request?.sessionId === 'string') calls.push(request.sessionId)
+      return await Reflect.apply(original, target, args)
+    },
+  })
+  t.after(() => {
+    if (descriptor !== undefined) Object.defineProperty(target, 'projections', descriptor)
+  })
+
+  const observation = facts.observeActivity(new AbortController().signal)
+  t.after(() => { observation.dispose() })
+  observation.setRoster([{ id: CURRENT, updatedAt: 1, live: false }], 1, undefined)
+  assert.equal(client.sessions.binding(SessionId(CURRENT)), undefined)
+  assert.deepEqual(calls, [], 'an unbound cold row performs no exact Activity read')
+
+  const first = client.sessions.retain(SessionId(CURRENT), { source: 'controllerOperation' })
+  t.after(() => { first.release() })
+  const firstBinding = await first.ready
+  await waitFor('the first borrowed binding drives one exact read', () => calls.filter(id => id === CURRENT).length === 1)
+  assert.equal(client.sessions.binding(SessionId(CURRENT)), firstBinding)
+  assert.equal(client.sessions.retainInfo(SessionId(CURRENT)).getSnapshot().referenceCount, 1)
+
+  first.release()
+  await waitFor('last release removes the borrowed binding', () => client.sessions.binding(SessionId(CURRENT)) === undefined)
+  assert.equal(client.sessions.retainInfo(SessionId(CURRENT)).getSnapshot().referenceCount, 0)
+
+  const second = client.sessions.retain(SessionId(CURRENT), { source: 'controllerOperation' })
+  t.after(() => { second.release() })
+  const secondBinding = await second.ready
+  assert.notEqual(secondBinding, firstBinding, 'same-id rebind is a new official binding identity')
+  await waitFor('the rebound binding drives its own exact read', () => calls.filter(id => id === CURRENT).length === 2)
+  assert.equal(client.sessions.binding(SessionId(CURRENT)), secondBinding)
+  assert.equal(client.sessions.retainInfo(SessionId(CURRENT)).getSnapshot().referenceCount, 1)
 })

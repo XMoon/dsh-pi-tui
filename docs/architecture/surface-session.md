@@ -274,19 +274,16 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   without replacing the confirmed target.
 - **Activity is observed incrementally, never inferred.** Each open owns ONE
   per-open `SessionWorkspaceFactsPort.observeActivity` handle over the read
-  owner's roster: it publishes the official running projection with the roster
-  and commits each measured row as it lands, so a slow or cold row never blocks
-  the first Working/Needs paint and the Session list never waits for a
-  whole-roster sample. Activity revision and eligibility updates are separate
-  from the Workspace membership revision AND from the roster revision, and a
-  fact measured on a superseded roster is inert. `running`, `pending` and
-  `attentionSourceState` retain provenance. Unknown, unavailable and denied
-  facts remain complete Activity facts; compact rows hide them rather than
-  printing them once per Session. A Working row paints `Working`, while only
-  confirmed answerability paints `Needs attention`. A row that was already
-  measured keeps its truthful unknown state instead of a transient placeholder
-  row: the list keeps its existing rows and physical height. A real
-  `Activity unavailable: ...` failure remains a status line.
+  owner's roster. The official list/status owns running; a continued Question
+  is considered only while an already-retained official binding is borrowed and
+  its current exact projection proves no same-call queued reply. Unbound cold
+  history causes no Activity unary, retain, open, receipt or timer. Activity
+  revision and eligibility updates remain separate from Workspace membership
+  and roster revisions, and a fact measured on a superseded roster is inert.
+  Unknown, unavailable and denied facts remain truthful; compact rows hide
+  unknown pending spam. A Working row paints `Working`, while only confirmed
+  answerability paints `Needs attention`. Activity updates never fabricate a
+  transient row or move the typed selection/focus.
 - **Answerability is a gate, not a classification.** Only a pending candidate
   this Client can really answer may enter `Needs attention`: a live forwarded
   Question/Approval invocation held by the Client-root delivery owner

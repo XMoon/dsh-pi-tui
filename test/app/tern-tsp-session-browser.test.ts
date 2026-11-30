@@ -49,7 +49,6 @@ function fixedActivityObservation(
       revision += 1
       for (const listener of [...listeners]) listener()
     },
-    setPriorityIds() {},
     getSnapshot: () => ({ rosterRevision, revision, facts }),
     subscribe: (listener) => {
       listeners.add(listener)
@@ -70,7 +69,6 @@ function failingActivityObservation(message: string): ActivityObservation {
       error = message
       for (const listener of [...listeners]) listener()
     },
-    setPriorityIds() {},
     getSnapshot: () => ({ rosterRevision, revision: 1, facts: [], ...(error === undefined ? {} : { error }) }),
     subscribe: (listener) => {
       listeners.add(listener)

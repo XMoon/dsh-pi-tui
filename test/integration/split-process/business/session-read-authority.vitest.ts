@@ -37,6 +37,20 @@ function clientDirectories(scene: SplitProcessScene, label: string): { home: str
   return { home, cwd }
 }
 
+function shortSessionId(id: string): string {
+  return id.replace(/^session[-_]/i, '').slice(0, 8)
+}
+
+async function focusSearchResult(client: SplitProcessClient, sessionId: string, label: string): Promise<void> {
+  await client.press('/')
+  await waitFrame(client, 'Search all workspaces', `${label}: search entered`, 30_000)
+  await client.press('Ctrl+U')
+  await waitFrameGone(client, sessionId, `${label}: previous search query cleared`, 30_000)
+  await client.type(sessionId)
+  await client.press('Enter')
+  await waitFrame(client, `> ${shortSessionId(sessionId)}`, `${label}: result row focused`, 60_000)
+}
+
 function messageText(message: Record<string, any> | undefined): string {
   const content = message?.content
   if (typeof content === 'string') return content
@@ -310,6 +324,23 @@ async function triggerQuestion(
   return { sessionId, callId: callId as string }
 }
 
+/** Explicit Remote New reuses an eligible quiet blank. Complete one authored
+ * turn on the first Session so a later `/new` proves a distinct Workspace
+ * member rather than same-id blank adoption. */
+async function makeSessionNonblank(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+  sessionId: string,
+  label: string,
+): Promise<void> {
+  const cut = eventCount(scene, sessionId)
+  await submitKnown(client, `${label}-c1-nonblank-seed`, label)
+  await scene.waitForSessionEvent(sessionId, cut,
+    event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('nonblank seed answer'),
+    `${label}: seed answer`)
+  await scene.waitForSessionEvent(sessionId, cut, event => event.type === 'turn/end', `${label}: seed Turn end`)
+}
+
 test('reads another Session without retaining it or admitting its Question', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
@@ -380,17 +411,20 @@ test('reads another Session without retaining it or admitting its Question', asy
     const activity = await waitProbe(clientA, activityDispatched.nonce, 'activity-result',
       'incremental Activity result')
     const counters = activity.counters ?? {}
-    expect(counters.state, 'the observation never sampled the current Session').toBeGreaterThanOrEqual(1)
-    expect(counters.projections, 'the observation never discovered an ordinary row').toBeGreaterThanOrEqual(1)
+    expect(counters.state, 'the initial generation must not run state recovery').toBe(0)
+    expect(counters.projections, 'the observation never exact-read an already-bound row').toBeGreaterThanOrEqual(1)
     expect(counters.peak, 'the unary request capacity was exceeded').toBeLessThanOrEqual(4)
     const snapshots: ProbeRecord[] = activity.snapshots ?? []
     expect(snapshots.length, 'no incremental snapshot was published').toBeGreaterThanOrEqual(1)
     const latest = snapshots.at(-1)!
     expect((latest.facts ?? []).length, 'not one fact per authorized row').toBeGreaterThanOrEqual(2)
-    expect(snapshots.map(snapshot => (snapshot.facts ?? []).find((fact: ProbeRecord) => fact.sessionId === sessionX))
+    const observedX = snapshots.map(snapshot => (snapshot.facts ?? []).find((fact: ProbeRecord) => fact.sessionId === sessionX))
       .filter(fact => fact !== undefined)
-      .some(fact => fact.attention === 'question' && fact.attentionSourceState === 'known' && fact.running === true),
-    'the incremental observation never discovered the real Question').toBe(true)
+    expect(observedX.every(fact => fact.pendingKinds === undefined
+      && !(Array.isArray(fact.continuedQuestionCallIds) && fact.continuedQuestionCallIds.length > 0)
+      && fact.attention === 'unknown'),
+    `the incremental probe fabricated a continued fact without the root token: ${JSON.stringify(observedX)}`).toBe(true)
+    expect(observedX.at(-1)?.running, 'the official list still owns X running truth').toBe(true)
     expect(latest.rosterRevision, 'no separate roster revision').toBeTypeOf('number')
     expect(latest.revision, 'no separate Activity revision').toBeTypeOf('number')
     expectNoNewHostEvents(scene, sessionX, writeBoundary, 'incremental Activity observation')
@@ -503,9 +537,19 @@ test('reads another Session\'s Approval without retaining it and settles only af
     expect(await sessionInventory(scene), 'Approval read created a Session').toEqual(approvalInventory)
 
     const navigateBoundary = eventCount(scene, sessionX)
-    await submitKnown(clientA, `/resume ${sessionX}`, 'A navigates to the Approval Session')
-    await clientA.waitForSurfaceStatus(record => record.sessionOpen === true
-      && record.openSessionId === sessionX, 'A committed the Approval navigation')
+    await submitKnown(clientA, '/sessions', 'A opens the Browser before Approval navigation')
+    await waitFrame(clientA, 'Sessions ·', 'A Session Browser opened')
+    await focusSearchResult(clientA, sessionX, 'A selects the Approval Session')
+    await waitFrame(clientA, 'Needs attention', 'the shared Browser classifies the Approval row')
+    const browserRead = await readFacts(clientA, 'A reads while the Approval row is selected')
+    expect(browserRead.openSessionId, 'opening the Browser moved A off Y').toBe(sessionY)
+    expectNotRetained(browserRead, sessionX, 'Browser selection did not retain the Approval Session')
+    expect((await clientA.text()).includes('[y] Allow once'), 'Browser selection admitted the Approval modal').toBe(false)
+    expectNoNewHostEvents(scene, sessionX, navigateBoundary, 'Browser classification and selection')
+    expect(await sessionInventory(scene), 'Browser selection created a Session').toEqual(approvalInventory)
+    await clientA.press('Enter')
+    await clientA.waitForSurfaceStatus(record => record.sessionOpen === true && record.openSessionId === sessionX,
+      'A committed the Approval navigation from the Browser')
     expect(scene.sessionEvents(sessionX)!.slice(navigateBoundary).some(event => event.type === 'approval/decided'
       || event.type === 'tool/result'), 'navigation decided the Host Approval').toBe(false)
     await waitFrame(clientA, '[y] Allow once', 'A paints the live Approval')
@@ -695,7 +739,7 @@ test('reads an unanswered continued Question after a clean Host restart without 
     expect(originalEvents.filter(event => event.type === 'turn/end'
       && event.data?.turn === originalTurn), 'original Question Turn end count').toHaveLength(1)
 
-    const coldHost = await scene.startHost({ scenario: 'question' })
+    const coldHost = await scene.startHost({ scenario: 'question', timedQuestion: true })
     expect(coldHost.ready.hostPid ?? coldHost.ready.localHost?.hostPid,
       'the clean restart reused the old Host PID').not.toBe(oldHostPid)
     expect(coldHost.ready.localHost?.instanceId, 'the clean restart reused the old Host instance').not.toBe(oldInstanceId)
@@ -734,12 +778,21 @@ test('reads an unanswered continued Question after a clean Host restart without 
     const activityDispatched = await cold.readAuthority({ op: 'activity', window: 'cold' })
     expect(activityDispatched.op, 'wrong cold activity dispatch').toBe('activity')
     const activity = await waitProbe(cold, activityDispatched.nonce, 'activity-result', 'cold Activity result')
-    const snapshot = (activity.snapshots ?? []).find((entry: ProbeRecord) =>
-      (entry.facts ?? []).some((item: ProbeRecord) => item.sessionId === sessionX
-        && Array.isArray(item.continuedQuestionCallIds) && item.continuedQuestionCallIds.includes(callId)))
-    expect(snapshot, 'cold Activity never published the continued fact').toBeDefined()
-    expect(snapshot.rosterRevision, 'cold Activity carries no roster revision').toBeTypeOf('number')
-    expect(snapshot.revision, 'cold Activity carries no Activity revision').toBeTypeOf('number')
+    const snapshots = (activity.snapshots ?? []) as ProbeRecord[]
+    const observedFacts = snapshots.flatMap((entry: ProbeRecord) =>
+      ((entry.facts ?? []) as ProbeRecord[]).filter((item: ProbeRecord) => item.sessionId === sessionX))
+    expect(observedFacts.length, 'cold Activity published no row during the complete observation window').toBeGreaterThan(0)
+    expect(activity.counters?.state, 'cold Activity dispatched state').toBe(0)
+    expect(activity.counters?.projections, 'cold Activity dispatched projections').toBe(0)
+    for (const observed of observedFacts) {
+      expect(Array.isArray(observed.continuedQuestionCallIds) && observed.continuedQuestionCallIds.length > 0,
+        'cold Activity fabricated a continued candidate').toBe(false)
+      expect(observed.attention, 'cold Activity fabricated Needs').not.toBe('question')
+    }
+    for (const snapshot of snapshots) {
+      expect(snapshot.rosterRevision, 'cold Activity carries no roster revision').toBeTypeOf('number')
+      expect(snapshot.revision, 'cold Activity carries no Activity revision').toBeTypeOf('number')
+    }
     expectNoNewHostEvents(scene, sessionX, coldReadBoundary, 'cold read and Activity observation')
     expect(await sessionInventory(scene), 'cold read or Activity created a Session').toEqual(originalInventory)
     const coldEvents = scene.sessionEvents(sessionX) ?? []
@@ -750,6 +803,73 @@ test('reads an unanswered continued Question after a clean Host restart without 
       && String(event.data?.message?.toolCallId) === callId), 'the cold Question result was rewritten').toHaveLength(1)
     expect(coldEvents.filter(event => event.type === 'turn/end'
       && event.data?.turn === originalTurn), 'the cold Question Turn terminal was rewritten').toHaveLength(1)
+
+    // Explicit Browser Open is the positive control: selecting the persisted row
+    // classifies Needs without retaining it; Enter creates the real current
+    // binding, and the same original call becomes an exact continued candidate.
+    await submitKnown(cold, '/sessions', 'cold reader opens the Browser')
+    await waitFrame(cold, 'Sessions ·', 'cold Browser opened')
+    await focusSearchResult(cold, sessionX, 'cold reader selects the persisted Session')
+    expect((await cold.text()).includes('Needs attention'), 'cold unbound selection fabricated Needs').toBe(false)
+    const selected = await readFacts(cold, 'cold reader reads the selected persisted row')
+    expect(selected.openSessionId ?? undefined, 'cold Browser selection opened the Session').toBeUndefined()
+    expectNotRetained(selected, sessionX, 'cold Browser selection stayed read-only')
+    const navigationBoundary = eventCount(scene, sessionX)
+    await cold.press('Enter')
+    await cold.waitForSurfaceStatus(record => record.sessionOpen === true && record.openSessionId === sessionX,
+      'cold Browser committed the persisted Session')
+    await scene.waitForSessionEvent(sessionX, navigationBoundary,
+      event => event.type === 'session/end-seed', 'cold Open finishes official Session initialization')
+    const openBoundary = eventCount(scene, sessionX)
+    const bound = await readFactsUntil(cold, record => {
+      const boundFact = (record.facts ?? []).find((entry: ProbeRecord) => entry.sessionId === sessionX)
+      return boundFact !== undefined && Array.isArray(boundFact.continuedQuestionCallIds)
+        && boundFact.continuedQuestionCallIds.includes(callId)
+    }, 'the actual Open binding exposes the original continued candidate', 120_000)
+    expect(retentionCount(rowOf(bound, sessionX, 'cold opened Session row'), 'cold opened Session row'),
+      'the committed current Session has no main-view binding').toBeGreaterThanOrEqual(1)
+    expectNoNewHostEvents(scene, sessionX, openBoundary, 'explicit Open and exact candidate publication')
+    await submitKnown(cold, '/sessions', 'cold reader reopens the Browser after binding')
+    await waitFrame(cold, 'Needs attention', 'the bound original continued row is visible in the Browser')
+    expect((await cold.text()).includes('[1] Proceed'), 'the continued row opened a foreground answer modal').toBe(false)
+    await cold.press('Escape')
+    await waitFrameGone(cold, 'Sessions ·', 'cold Browser closes after the positive control')
+
+    // Hold a plain follow-up turn so the original late answer is visibly queued
+    // in next-step inbox before the Agent can claim it. No second scripted
+    // Question is introduced, so withdrawal of THIS call is unambiguous.
+    await submitKnown(cold, 'c1-nonblank-seed', 'cold reader holds the queued-reply turn')
+    await waitWork(coldHost,
+      event => event.kind === 'after-timed-held' && event.sessionId === sessionX,
+      'the cold follow-up reaches its hold barrier')
+    const answerBoundary = eventCount(scene, sessionX)
+    const answerDispatched = await cold.readAuthority({ op: 'answer-continued', sessionId: sessionX, callId })
+    const answer = await waitProbePhases(cold, answerDispatched.nonce,
+      ['continued-answer', 'failed'], 'cold Browser original late answer')
+    expect(answer.phase, 'the cold Browser late answer failed').toBe('continued-answer')
+    expect(answer.outcome, 'the cold Browser late answer was not queued').toBe('queued')
+    const withdrawn = await readFactsUntil(cold, record => {
+      const withdrawnFact = (record.facts ?? []).find((entry: ProbeRecord) => entry.sessionId === sessionX)
+      return withdrawnFact !== undefined
+        && !(Array.isArray(withdrawnFact.continuedQuestionCallIds)
+          && withdrawnFact.continuedQuestionCallIds.includes(callId))
+        && withdrawnFact.attention !== 'question'
+        && withdrawnFact.attention !== 'plan-review'
+    }, 'the queued cold reply withdraws the original continued candidate', 120_000)
+    expect(factOf(withdrawn, sessionX, 'withdrawn cold continued fact').attention,
+      'the withdrawn cold candidate still claims answerability').not.toBe('question')
+    await releaseOnce(coldHost.timedAfterBarrierPath, 'cold follow-up release')
+    const reply = await scene.waitForSessionEvent(sessionX, answerBoundary,
+      event => event.type === 'user/message'
+        && event.data?.source?.kind === 'user-question-reply'
+        && String(event.data?.source?.callId) === callId,
+      'the original cold late reply becomes durable exactly once')
+    expect(messageText(reply.data), 'the cold durable reply lost the original answer').toContain('Proceed')
+    await scene.waitForSessionEvent(sessionX, answerBoundary, event => event.type === 'turn/end', 'cold follow-up Turn end')
+    const replies = (scene.sessionEvents(sessionX) ?? []).filter(event => event.type === 'user/message'
+      && event.data?.source?.kind === 'user-question-reply'
+      && String(event.data?.source?.callId) === callId)
+    expect(replies, 'the original cold late reply was not claimed exactly once').toHaveLength(1)
 
     await exitByDeclaredSignal(cold, 'cold reader')
     await scene.stopHost(coldHost)
@@ -770,6 +890,7 @@ test('follows Host Workspace membership across a replaced carrier without adopti
       label: 'workspace-stream-a', ...clientDirectories(scene, 'workspace-stream-a'), readAuthorityProof: true,
     })
     const sessionY = await openEmptySession(scene, clientA, 'A opens a Host Workspace Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'A seed')
     const peer = clientDirectories(scene, 'workspace-peer-b')
     const clientB = await scene.startClient({
       label: 'workspace-peer-b', ...peer, readAuthorityProof: true,

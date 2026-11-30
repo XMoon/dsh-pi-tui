@@ -1764,7 +1764,11 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
       // surface mode borrows the root delivery owner; the qualification-only
       // answering Peer registers its own held-answer listeners.
       if (options.mode === 'surface') {
-        interactionDelivery = createSplitClientInteractionDelivery({ remote, sessions: domainPrerequisites.sessions })
+        interactionDelivery = createSplitClientInteractionDelivery({
+          remote,
+          sessions: domainPrerequisites.sessions,
+          generation: installedTransport.connection.generation,
+        })
       } else {
         peerSeat = createPeerInteractionSeat(remote, domainPrerequisites.sessions, emit)
       }

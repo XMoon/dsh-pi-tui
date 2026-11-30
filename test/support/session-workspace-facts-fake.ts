@@ -63,7 +63,6 @@ export function inertActivityObservation(): ActivityObservation {
       revision += 1
       for (const listener of [...listeners]) listener()
     },
-    setPriorityIds() {},
     getSnapshot: () => ({ rosterRevision, revision, facts }),
     subscribe: (listener) => {
       listeners.add(listener)

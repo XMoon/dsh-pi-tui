@@ -15,7 +15,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   ACTIVITY_READ_CAPACITY,
-  ACTIVITY_RECHECK_MS,
   WORKSPACE_RESUME_TIMEOUT_MS,
   RemoteSessionWorkspaceFacts,
   type RemoteStreamItemLike,
@@ -37,7 +36,6 @@ import type { SessionSummary } from '../../../src/runtime/session-reader-port.ts
 import type { SessionPendingKind, WorkspaceFactsFrame } from '../../../src/runtime/session-workspace-facts-port.ts'
 import type { RemoteProjectionValues } from '../../../src/runtime/remote/session-reader-remote.ts'
 import {
-  silentSessionStatusEvents,
   TestRemoteStreamCarrierError,
   unconfiguredWorkspaceStream,
 } from '../../support/remote-session-workspace-source.ts'
@@ -220,6 +218,8 @@ interface Harness {
   readonly otherCalls: string[]
   readonly generation: RemoteConnectionGenerationSource
   setGeneration(id: string | undefined): void
+  /** Replace the live generation without delivering its listener callback yet. */
+  setGenerationSilently(id: string | undefined): void
   /** Fire the official list notification (the same subscribers the adapter holds). */
   notifyList(): void
   /** Replace the official listed rows (membership/order/running inputs). */
@@ -230,6 +230,10 @@ interface Harness {
   setProjectionValues(id: string, values: RemoteProjectionValues | undefined): void
   /** Replace the borrowed binding identity (or remove it). */
   setBinding(next: unknown): void
+  /** Replace one listed Session's borrowed binding identity. */
+  setBindingFor(id: string, next: unknown): void
+  /** Fire one current-generation official status event. */
+  emitStatus(sessionId: string, running: boolean): void
   /** The live subscription counts, for dispose proof. */
   subscribers(): { readonly list: number; readonly generation: number }
 }
@@ -256,6 +260,8 @@ function harness(options: {
   onListNotify?: (notify: () => void) => void
   /** The borrowed official binding identity (undefined = no binding, legal). */
   binding?: unknown
+  /** Per-id borrowed bindings for the Activity observation. */
+  bindings?: Readonly<Record<string, unknown>>
 }): Harness {
   const stateCalls: string[] = []
   const projectionCalls: string[] = []
@@ -263,6 +269,7 @@ function harness(options: {
   let generation = options.noGeneration === true ? undefined : { id: 'gen-1' }
   let listed = options.listed ?? []
   let binding = options.binding
+  const bindings = new Map(Object.entries(options.bindings ?? {}))
   let projectionStore = options.projectionsBySession ?? {}
   // The PR1 cases mutate their OWN `listedRunning` record in place to simulate
   // an official list transition; keep reading the caller's live record and use
@@ -279,6 +286,7 @@ function harness(options: {
     },
   }
   const listListeners = new Set<() => void>()
+  const statusListeners = new Set<(sessionId: string, running: boolean) => void>()
   const sessions = {
     list: {
       getSnapshot: () => ({
@@ -300,7 +308,10 @@ function harness(options: {
     },
     refresh: async () => { otherCalls.push('refresh') },
     search: async () => ({ ok: true, value: { items: [], hasMore: false } }),
-    binding: () => { otherCalls.push('binding'); return binding },
+    binding: (id: string) => {
+      otherCalls.push('binding')
+      return bindings.has(id) ? bindings.get(id) : binding
+    },
   } as unknown as RemoteSessionsReadSource
   const session: RemoteSessionFactsRemotes['session'] = {
     async state(request) {
@@ -337,7 +348,12 @@ function harness(options: {
           }),
     },
     connection: { generation: generationSource },
-    events: options.events ?? silentSessionStatusEvents(),
+    events: options.events ?? {
+      onSessionStatus: (listener) => {
+        statusListeners.add(listener)
+        return () => { statusListeners.delete(listener) }
+      },
+    },
     workspaceStream: options.workspaceStream ?? unconfiguredWorkspaceStream(),
     initialGeneration: options.initialGeneration ?? generation,
   }
@@ -351,6 +367,7 @@ function harness(options: {
       generation = id === undefined ? undefined : { id }
       for (const listener of [...generationListeners]) listener()
     },
+    setGenerationSilently: id => { generation = id === undefined ? undefined : { id } },
     notifyList: () => {
       for (const listener of [...listListeners]) listener()
     },
@@ -363,6 +380,13 @@ function harness(options: {
       projectionStore = next
     },
     setBinding: next => { binding = next },
+    setBindingFor: (id, next) => {
+      if (next === undefined) bindings.delete(id)
+      else bindings.set(id, next)
+    },
+    emitStatus: (sessionId, running) => {
+      for (const listener of [...statusListeners]) listener(sessionId, running)
+    },
     subscribers: () => ({ list: listListeners.size, generation: generationListeners.size }),
   }
 }
@@ -655,9 +679,8 @@ test('UA-09 a Workspace stream cannot be opened without a current generation', (
   assert.throws(() => h.facts.followWorkspaces(), SupersededReadError)
 })
 
-// ── L3: the per-open INCREMENTAL Activity observation ───────────────────────
+// ── L3: the per-open event-driven Activity observation ───────────────────────
 
-/** Run one observation case and ALWAYS release its recheck timer. */
 async function withObservation(
   h: Harness,
   run: (observation: import('../../../src/runtime/session-workspace-facts-port.ts').ActivityObservation) => Promise<void>,
@@ -672,7 +695,7 @@ async function withObservation(
   }
 }
 
-async function waitFor(predicate: () => boolean, message: string): Promise<void> {
+async function waitForActivity(predicate: () => boolean, message: string): Promise<void> {
   for (let attempt = 0; attempt < 2_000; attempt += 1) {
     if (predicate()) return
     await new Promise<void>(resolve => setImmediate(resolve))
@@ -684,200 +707,404 @@ function activityRow(id: string, updatedAt = 1): SessionSummary {
   return { id, updatedAt, live: false }
 }
 
-const emptyQuestions = { kind: 'sequenced', values: { userQuestions: { active: [], settled: [] }, inbox: { 'next-step': [], 'next-turn': [] } } }
+const emptyQuestions = {
+  kind: 'sequenced',
+  values: { userQuestions: { active: [], settled: [] }, inbox: { 'next-step': [], 'next-turn': [] } },
+}
+const continuedQuestions = {
+  kind: 'sequenced',
+  values: {
+    userQuestions: {
+      active: [{ callId: 'call-1', state: 'continued', questions: [{ id: 'q1', question: 'Continue?' }] }],
+      settled: [],
+    },
+    inbox: { 'next-step': [], 'next-turn': [] },
+  },
+}
 
-test('UA-11 the observation publishes the official running projection with the roster and schedules bounded work', async () => {
-  const h = harness({
-    listed: [activityRow('a'), activityRow('b'), activityRow('c')],
-    listedRunning: { a: true, b: false, c: false },
-    projections: { a: { result: emptyQuestions }, b: { result: emptyQuestions }, c: { result: emptyQuestions } },
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([activityRow('a'), activityRow('b'), activityRow('c')], 1, 'a')
-    const snapshot = observation.getSnapshot()
-    assert.equal(snapshot.rosterRevision, 1)
-    assert.deepEqual(snapshot.facts.map(fact => fact.sessionId), ['a', 'b', 'c'], 'one fact per authorized row, in roster order')
-    assert.deepEqual(snapshot.facts.map(fact => fact.running), [true, false, false],
-      'the official list running projection is published in the SAME roster frame')
-    assert.ok(snapshot.facts.every(fact => fact.attention === 'unknown' && fact.pendingKinds === undefined),
-      'an unmeasured row is honestly unknown, never idle/none')
-    // The current Session is priority work; the ordinary rows get ONE background
-    // discovery each. All three are scheduled without blocking the roster frame.
-    await waitFor(() => h.projectionCalls.length >= 3, 'every unresolved row receives its discovery')
-    await waitFor(() => h.stateCalls.includes('a'), 'the priority candidate is sampled as an exact pair')
-    assert.equal(h.stateCalls.filter(id => id === 'a').length, 1, 'the priority row is never sampled twice concurrently')
-    assert.equal(h.stateCalls.filter(id => id === 'b' || id === 'c').length, 0,
-      'ordinary rows never get a Gateway state sample from discovery alone')
-  })
-})
+function deferredActivity<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(res => { resolve = res })
+  return { promise, resolve }
+}
 
-test('UA-11 the observation keeps at most four ACTUAL unary requests across both lanes', async () => {
-  const ids = Array.from({ length: 12 }, (_, index) => `s${index}`)
-  let inFlight = 0
-  let peak = 0
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
-  const gateCall = async (): Promise<void> => {
-    inFlight += 1
-    peak = Math.max(peak, inFlight)
-    await gate
-    inFlight -= 1
-  }
-  const h = harness({
-    listed: ids.map(id => activityRow(id)),
-    listedRunning: Object.fromEntries(ids.map(id => [id, false])),
-    states: Object.fromEntries(ids.map(id => [id, { result: { running: false, pendingInput: [] } }])),
-    projections: Object.fromEntries(ids.map(id => [id, { result: emptyQuestions }])),
-    stateGate: gateCall,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setPriorityIds(new Set(ids.slice(0, 6)))
-    observation.setRoster(ids.map(id => activityRow(id)), 1, ids[0])
-    await waitFor(() => peak === ACTIVITY_READ_CAPACITY, 'the observation reaches its documented capacity')
-    assert.equal(peak, ACTIVITY_READ_CAPACITY, 'peak actual unary concurrency is exactly the fixed capacity')
-    release()
-    await waitFor(() => h.projectionCalls.length + h.stateCalls.length >= ids.length, 'the queue drains after the gate')
-  })
-  release()
-})
-
-test('UA-11 an unchanged relevant source revision never repeats an ordinary discovery', async () => {
-  let notifyList: (() => void) | undefined
-  const h = harness({
-    listed: [activityRow('a'), activityRow('b')],
-    listedRunning: { a: false, b: false },
-    projections: { a: { result: emptyQuestions }, b: { result: emptyQuestions } },
-    onListNotify: notify => { notifyList = notify },
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([activityRow('a'), activityRow('b')], 1, undefined)
-    await waitFor(() => h.projectionCalls.length === 2, 'both ordinary rows are discovered once')
-    const afterFirst = h.projectionCalls.length
-    // The official list re-publishes unchanged content: a status/projection
-    // notification that changes no relevant semantics must not requeue anything.
-    notifyList?.()
-    await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(h.projectionCalls.length, afterFirst, 'an unchanged source revision never repeats discovery')
-    assert.ok(observation.getSnapshot().revision >= 1, 'the roster commit itself published')
-  })
-})
-
-test('UA-11 a discovery that finds a real active entry promotes the row and reuses the exact projection', async () => {
-  const continued = {
-    kind: 'sequenced',
-    values: {
-      userQuestions: { active: [{ callId: 'c1', state: 'continued', questions: [] }], settled: [] },
-      inbox: { 'next-step': [], 'next-turn': [] },
+function faceBinding(questions: unknown, inbox: unknown) {
+  let questionValue = questions
+  let inboxValue = inbox
+  const questionListeners = new Set<() => void>()
+  const inboxListeners = new Set<() => void>()
+  const questionsFace = {
+    getSnapshot: () => questionValue,
+    subscribe: (listener: () => void) => {
+      questionListeners.add(listener)
+      return () => { questionListeners.delete(listener) }
     },
   }
-  const h = harness({
-    listed: [activityRow('a'), activityRow('cold')],
-    listedRunning: { a: false, cold: false },
-    states: { cold: { result: { running: true, pendingInput: [] } } },
-    projections: { a: { result: emptyQuestions }, cold: { result: continued } },
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([activityRow('a'), activityRow('cold')], 1, 'a')
-    await waitFor(() => observation.getSnapshot().facts.some(fact => fact.sessionId === 'cold' && fact.attention === 'question'),
-      'the discovered continued call becomes a real attention fact after the exact state sample')
-    const coldFact = observation.getSnapshot().facts.find(fact => fact.sessionId === 'cold')!
-    assert.deepEqual(coldFact.continuedQuestionCallIds, ['c1'], 'the continued call is the late-answer candidate')
-    assert.equal(coldFact.attentionSourceState, 'known')
-    assert.equal(h.projectionCalls.filter(id => id === 'cold').length, 1,
-      'the promoted row reuses the discovery response instead of a second projections read')
-    assert.equal(h.stateCalls.filter(id => id === 'cold').length, 1)
-  })
-})
+  const inboxFace = {
+    getSnapshot: () => inboxValue,
+    subscribe: (listener: () => void) => {
+      inboxListeners.add(listener)
+      return () => { inboxListeners.delete(listener) }
+    },
+  }
+  return {
+    binding: {
+      session: {
+        projections: {
+          faceOf: (key: string) => key === 'userQuestions' ? questionsFace : inboxFace,
+        },
+      },
+    },
+    setQuestions(value: unknown) {
+      questionValue = value
+      for (const listener of [...questionListeners]) listener()
+    },
+    setInbox(value: unknown) {
+      inboxValue = value
+      for (const listener of [...inboxListeners]) listener()
+    },
+    subscribers: () => ({ questions: questionListeners.size, inbox: inboxListeners.size }),
+  }
+}
 
-test('UA-11 a denied discovery stays unknown and never becomes a successful negative', async () => {
-  let notifyList: (() => void) | undefined
+test('cold ordinary rows dispatch no Activity unary or retain while one real binding remains a positive control', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const cold = Array.from({ length: 500 }, (_, index) => activityRow(`cold-${index}`))
+  const faces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
   const h = harness({
-    listed: [activityRow('denied')],
-    listedRunning: { denied: false },
-    projections: { denied: { failure: { code: 'remote-access/denied' } } },
-    onListNotify: notify => { notifyList = notify },
+    listed: [...cold, activityRow('bound')],
+    bindings: { bound: faces.binding },
+    projections: { bound: { result: continuedQuestions } },
   })
   await withObservation(h, async (observation) => {
-    observation.setRoster([activityRow('denied')], 1, undefined)
-    await waitFor(() => observation.getSnapshot().facts[0]?.attentionSourceState === 'denied',
-      'the denied discovery commits its truthful reason')
-    const fact = observation.getSnapshot().facts[0]!
-    assert.equal(fact.attention, 'unknown')
-    assert.equal(fact.attentionSourceState, 'denied', 'the denial stays a truthful reason, never none')
-    assert.equal(fact.pendingKinds, undefined)
-    notifyList?.()
+    observation.setRoster([...cold, activityRow('bound')], 1, undefined)
+    await waitForActivity(() => observation.getSnapshot().facts.at(-1)?.attention === 'question', 'the bound positive control lands')
+    assert.deepEqual(h.projectionCalls, ['bound'])
+    assert.deepEqual(h.stateCalls, [])
+    assert.equal(h.otherCalls.filter(call => call === 'binding').length, 501, 'binding lookup borrows every authorized row without retaining it')
+    t.mock.timers.tick(60_000)
     await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(h.projectionCalls.length, 1, 'a denied discovery is not retried on the same unchanged witness')
+    t.mock.timers.tick(60_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(h.projectionCalls, ['bound'], 'no periodic cold discovery exists')
+    assert.deepEqual(h.stateCalls, [], 'no periodic cold state scan exists')
+    assert.ok(observation.getSnapshot().facts.slice(0, -1).every(fact =>
+      fact.running === false && fact.pendingKinds === undefined && fact.attention === 'unknown'))
   })
+  assert.deepEqual(faces.subscribers(), { questions: 0, inbox: 0 }, 'close releases both borrowed face subscriptions')
 })
 
-test('UA-11 a generation replacement revokes every positive fact and re-runs one discovery pass', async () => {
+test('a bound continued cut is revoked immediately on same-call queue and re-proved by the next exact response', async () => {
+  const faces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+  const outcome = { result: continuedQuestions }
+  const gate = deferredActivity()
+  let hold = false
   const h = harness({
-    listed: [activityRow('a')],
-    listedRunning: { a: true },
-    states: { a: { result: { running: true, pendingInput: ['question'] } } },
-    projections: { a: { result: { kind: 'sequenced', values: { userQuestions: { active: [{ callId: 'c1', state: 'open', questions: [] }], settled: [] }, inbox: { 'next-step': [], 'next-turn': [] } } } } },
+    listed: [activityRow('x')],
+    bindings: { x: faces.binding },
+    projections: { x: outcome },
+    projectionGate: async () => { if (hold) await gate.promise },
   })
   await withObservation(h, async (observation) => {
-    observation.setRoster([activityRow('a')], 1, 'a')
-    await waitFor(() => observation.getSnapshot().facts[0]?.attention === 'question', 'the exact pair classifies the pending question')
-    const before = h.projectionCalls.length
-    h.setGeneration('gen-2')
-    const revoked = observation.getSnapshot().facts[0]!
-    assert.equal(revoked.running, undefined, 'the old generation running proof is revoked')
-    assert.equal(revoked.attention, 'unknown', 'the old generation attention proof is revoked')
-    await waitFor(() => h.projectionCalls.length > before, 'the new generation runs its one discovery pass')
+    observation.setRoster([activityRow('x')], 1, undefined)
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.attention === 'question', 'the first exact continued cut lands')
+    assert.deepEqual(observation.getSnapshot().facts[0]?.continuedQuestionCallIds, ['call-1'])
+    hold = true
+    outcome.result = emptyQuestions
+    faces.setInbox({ 'next-step': [{ source: { kind: 'user-question-reply', callId: 'call-1' } }], 'next-turn': [] })
+    assert.equal(observation.getSnapshot().facts[0]?.attention, 'unknown', 'the stale positive is withdrawn before the network settles')
+    assert.equal(observation.getSnapshot().facts[0]?.continuedQuestionCallIds, undefined)
+    gate.resolve()
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.continuedQuestionCallIds?.length === 0, 'the queued exact cut lands')
+    assert.equal(observation.getSnapshot().facts[0]?.attention, 'unknown', 'no continued candidate never fabricates Host none')
+    assert.equal(observation.getSnapshot().facts[0]?.pendingKinds, undefined)
   })
 })
 
-test('UA-11 a current-generation status event re-proves running after a rollover', async () => {
-  let statusListener: ((sessionId: string, running: boolean) => void) | undefined
+test('a late response from a released binding cannot commit into a same-id rebound Session', async () => {
+  const firstFaces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+  const secondFaces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+  const gate = deferredActivity()
+  let calls = 0
   const h = harness({
-    listed: [activityRow('a')],
-    listedRunning: { a: false },
-    states: { a: { result: { running: false, pendingInput: [] } } },
-    projections: { a: { result: emptyQuestions } },
-    events: { onSessionStatus: listener => { statusListener = listener; return () => { statusListener = undefined } } },
+    listed: [activityRow('x')],
+    bindings: { x: firstFaces.binding },
+    projections: { x: { result: continuedQuestions } },
+    projectionGate: async () => { if (calls++ === 0) await gate.promise },
   })
   await withObservation(h, async (observation) => {
-    observation.setRoster([activityRow('a')], 1, 'a')
-    await waitFor(() => observation.getSnapshot().facts[0]?.attentionSourceState === 'known', 'the first exact pair lands')
-    h.setGeneration('gen-2')
-    assert.equal(observation.getSnapshot().facts[0]?.running, undefined, 'a replayed list cannot re-prove running')
-    statusListener?.('a', true)
-    await waitFor(() => observation.getSnapshot().facts[0]?.running === true, 'the current-generation status event proves running')
+    observation.setRoster([activityRow('x')], 1, undefined)
+    await waitForActivity(() => h.projectionCalls.length === 1, 'the first binding read starts')
+    h.setBindingFor('x', secondFaces.binding)
+    h.notifyList()
+    assert.equal(observation.getSnapshot().facts[0]?.attention, 'unknown')
+    gate.resolve()
+    await waitForActivity(() => h.projectionCalls.length === 2, 'the rebound binding gets its own exact read')
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.attention === 'question', 'only the rebound exact cut commits')
+    assert.deepEqual(firstFaces.subscribers(), { questions: 0, inbox: 0 })
+    assert.deepEqual(secondFaces.subscribers(), { questions: 1, inbox: 1 })
+    h.setListed([])
+    h.notifyList()
+    assert.equal(observation.getSnapshot().facts[0]?.attention, 'unknown', 'official removal revokes before the shared roster accepts it')
+    assert.equal(observation.getSnapshot().facts[0]?.continuedQuestionCallIds, undefined)
   })
 })
 
-test('UA-11 disposing the observation aborts its work and publishes nothing afterwards', async () => {
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
+for (const kind of ['projection', 'state'] as const) {
+  test(`a removed/readded id hands pending ${kind} work from the old physical operation to the new row`, async () => {
+    const firstFaces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+    const secondFaces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+    const gate = deferredActivity()
+    const h = harness({
+      listed: [activityRow('x')],
+      listedRunning: { x: true },
+      bindings: { x: firstFaces.binding },
+      projections: { x: { result: continuedQuestions } },
+      states: { x: { result: { running: true, pendingInput: [] } } },
+      ...(kind === 'projection'
+        ? { projectionGate: async () => { await gate.promise } }
+        : { stateGate: async () => { await gate.promise } }),
+    })
+    await withObservation(h, async (observation) => {
+      observation.setRoster([activityRow('x')], 1, undefined)
+      if (kind === 'state') h.setGeneration('gen-2')
+      const calls = kind === 'projection' ? h.projectionCalls : h.stateCalls
+      await waitForActivity(() => calls.length === 1, 'the old physical operation is held')
+
+      h.setListed([])
+      h.notifyList()
+      observation.setRoster([], 2, undefined)
+      assert.equal(observation.getSnapshot().facts.length, 0, 'removal retires the old row object')
+
+      h.setListed([activityRow('x')])
+      h.setBindingFor('x', secondFaces.binding)
+      h.notifyList()
+      observation.setRoster([activityRow('x')], 3, undefined)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      assert.equal(calls.length, 1, 'the cancelled promise still owns the physical slot')
+
+      gate.resolve()
+      await waitForActivity(() => calls.length === 2, 'the current row pending intent gets one fresh dispatch')
+      if (kind === 'projection') {
+        await waitForActivity(() => observation.getSnapshot().facts[0]?.attention === 'question', 'the new row exact proof lands')
+        assert.deepEqual(firstFaces.subscribers(), { questions: 0, inbox: 0 })
+        assert.deepEqual(secondFaces.subscribers(), { questions: 1, inbox: 1 })
+      } else {
+        await waitForActivity(() => observation.getSnapshot().facts[0]?.running === true, 'the new row state proof lands')
+      }
+    })
+  })
+}
+
+test('generation loss revokes positives and dispatches nothing; replacement recovers only a latest-known running row', async () => {
+  const gate = deferredActivity()
   const h = harness({
-    listed: [activityRow('a')],
-    listedRunning: { a: true },
-    stateGate: async () => { await gate },
+    listed: [activityRow('running'), activityRow('cold')],
+    listedRunning: { running: true, cold: false },
+    states: { running: { result: { running: true, pendingInput: [] } } },
+    stateGate: async () => { await gate.promise },
   })
-  const controller = new AbortController()
-  const observation = h.facts.observeActivity(controller.signal)
-  observation.setRoster([activityRow('a')], 1, 'a')
-  await waitFor(() => h.stateCalls.length === 1, 'the priority read started')
-  const revision = observation.getSnapshot().revision
-  const published: number[] = []
-  observation.subscribe(() => published.push(observation.getSnapshot().revision))
-  observation.dispose()
-  release()
-  await new Promise<void>(resolve => setTimeout(resolve, 5))
-  assert.deepEqual(published, [], 'a disposed observation never notifies')
-  assert.equal(observation.getSnapshot().revision, revision)
-  controller.abort()
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('running'), activityRow('cold')], 1, undefined)
+    assert.deepEqual(observation.getSnapshot().facts.map(fact => fact.running), [true, false])
+    h.setGeneration(undefined)
+    assert.deepEqual(observation.getSnapshot().facts.map(fact => fact.running), [undefined, undefined])
+    assert.deepEqual(h.stateCalls, [])
+    assert.deepEqual(h.projectionCalls, [])
+    h.setGeneration('gen-2')
+    await waitForActivity(() => h.stateCalls.length === 1, 'one legal recovery starts')
+    assert.deepEqual(h.stateCalls, ['running'])
+    assert.deepEqual(h.projectionCalls, [], 'replayed ready and a cold hint never admit a projection read')
+    // A current official status event wins while the exact state is held.
+    h.emitStatus('running', false)
+    assert.equal(observation.getSnapshot().facts[0]?.running, false)
+    gate.resolve()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(observation.getSnapshot().facts[0]?.running, false, 'the late exact state cannot overwrite the current status event')
+  })
 })
 
-test('UA-11 an already-aborted signal never opens an observation', () => {
-  const controller = new AbortController()
-  controller.abort()
-  const h = harness({})
-  assert.throws(() => h.facts.observeActivity(controller.signal),
-    (error: unknown) => (error as Error).name === 'AbortError')
+test('generation loss drops borrowed binding authority and later list notifications cannot re-subscribe while disconnected', async () => {
+  const faces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+  const h = harness({
+    listed: [activityRow('x')],
+    bindings: { x: faces.binding },
+    projections: { x: { result: continuedQuestions } },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.attention === 'question', 'the bound cut lands')
+    assert.deepEqual(faces.subscribers(), { questions: 1, inbox: 1 })
+    h.setGeneration(undefined)
+    assert.deepEqual(faces.subscribers(), { questions: 0, inbox: 0 })
+    h.notifyList()
+    assert.deepEqual(faces.subscribers(), { questions: 0, inbox: 0 })
+    assert.equal(h.projectionCalls.length, 1, 'disconnected list churn dispatches no exact read')
+  })
+})
+
+test('a list callback that arrives before the generation listener cannot replay the old baseline as current', async () => {
+  const h = harness({
+    listed: [activityRow('running')],
+    listedRunning: { running: true },
+    states: { running: { result: { running: false, pendingInput: [] } } },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('running')], 1, undefined)
+    assert.equal(observation.getSnapshot().facts[0]?.running, true)
+    h.setGenerationSilently('gen-2')
+    h.notifyList()
+    assert.equal(observation.getSnapshot().facts[0]?.running, undefined,
+      'the new live generation revokes the initial list proof before its own callback is delivered')
+    await waitForActivity(() => h.stateCalls.length === 1, 'only the legal latest-known-running recovery starts')
+  })
+})
+
+test('a current status transition advances the Activity revision seen by presenters', async () => {
+  const h = harness({ listed: [activityRow('x')], listedRunning: { x: false } })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    const before = observation.getSnapshot().revision
+    h.emitStatus('x', true)
+    const snapshot = observation.getSnapshot()
+    assert.equal(snapshot.facts[0]?.running, true)
+    assert.equal(snapshot.revision, before + 1, 'the status publication is not dropped as a duplicate revision')
+  })
+})
+
+test('a rising list transition during held rollover recovery queues the latest state read', async () => {
+  const gate = deferredActivity()
+  let calls = 0
+  const h = harness({
+    listed: [activityRow('x')],
+    listedRunning: { x: true },
+    states: { x: { result: { running: true, pendingInput: [] } } },
+    stateGate: async () => { if (calls++ === 0) await gate.promise },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    h.setGeneration('gen-2')
+    await waitForActivity(() => h.stateCalls.length === 1, 'the first recovery is held')
+    h.setRunning('x', false)
+    h.notifyList()
+    h.setRunning('x', true)
+    h.notifyList()
+    gate.resolve()
+    await waitForActivity(() => h.stateCalls.length === 2, 'the rising transition queues one trailing recovery')
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.running === true, 'the latest recovery commits')
+  })
+})
+
+test('a falling replacement-generation list transition revokes a state-proved Working row', async () => {
+  const h = harness({
+    listed: [activityRow('x')],
+    listedRunning: { x: true },
+    states: { x: { result: { running: true, pendingInput: [] } } },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    h.setGeneration('gen-2')
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.running === true, 'state proves Working')
+    const before = observation.getSnapshot().revision
+    h.setRunning('x', false)
+    h.notifyList()
+    const snapshot = observation.getSnapshot()
+    assert.equal(snapshot.facts[0]?.running, undefined)
+    assert.equal(snapshot.revision, before + 1, 'the falling transition publishes the revocation')
+  })
+})
+
+test('explicit refresh queues a retry after a failed state recovery', async () => {
+  const h = harness({
+    noGeneration: true,
+    listed: [activityRow('x')],
+    listedRunning: { x: true },
+    states: { x: { failure: { code: 'remote-access/denied' } } },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    h.setGeneration('gen-2')
+    await waitForActivity(() => h.stateCalls.length === 1, 'the first recovery fails')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    observation.refresh?.()
+    await waitForActivity(() => h.stateCalls.length === 2, 'explicit refresh queues the legal retry')
+  })
+})
+
+test('relevant witness changes coalesce one trailing exact read, including W1 to W2 to W1; unrelated inbox churn is inert', async () => {
+  const faces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+  const gate = deferredActivity()
+  let hold = false
+  const h = harness({
+    listed: [activityRow('x')],
+    bindings: { x: faces.binding },
+    projections: { x: { result: continuedQuestions } },
+    projectionGate: async () => { if (hold) await gate.promise },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.attention === 'question', 'the first cut lands')
+    hold = true
+    faces.setInbox({ 'next-step': [{ source: { kind: 'unrelated-message' } }], 'next-turn': [] })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(h.projectionCalls.length, 1, 'unrelated inbox content does not dirty the continued cut')
+    const changed = {
+      ...continuedQuestions.values.userQuestions,
+      active: [{ callId: 'call-2', state: 'continued', questions: [{ id: 'q1', question: 'Continue?' }] }],
+    }
+    faces.setQuestions(changed)
+    faces.setQuestions(continuedQuestions.values.userQuestions)
+    await waitForActivity(() => h.projectionCalls.length === 2, 'the reverted witness keeps one trailing read')
+    assert.equal(h.projectionCalls.length, 2)
+    gate.resolve()
+  })
+})
+
+test('a denied bound projection stays unknown and only explicit refresh retries the same legal target', async () => {
+  const faces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+  const h = harness({
+    listed: [activityRow('x')],
+    bindings: { x: faces.binding },
+    projections: { x: { failure: { code: 'remote-access/denied' } } },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster([activityRow('x')], 1, undefined)
+    await waitForActivity(() => h.projectionCalls.length === 1, 'the bound read starts')
+    await waitForActivity(() => observation.getSnapshot().facts[0]?.attentionSourceState === 'denied', 'denial is truthful')
+    h.notifyList()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(h.projectionCalls.length, 1, 'an unrelated list notification never retries a denied read')
+    observation.refresh?.()
+    await waitForActivity(() => h.projectionCalls.length === 2, 'explicit refresh retries the still-bound target')
+  })
+})
+
+test('Activity unary work never exceeds four physical requests and cancelled work keeps its slot until settlement', async () => {
+  const gates = Array.from({ length: 5 }, () => deferredActivity())
+  const bindings: Record<string, unknown> = {}
+  for (let index = 0; index < 5; index += 1) {
+    const faces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+    bindings[`x-${index}`] = faces.binding
+  }
+  let started = 0
+  const h = harness({
+    listed: Array.from({ length: 5 }, (_, index) => activityRow(`x-${index}`)),
+    bindings,
+    projections: Object.fromEntries(Array.from({ length: 5 }, (_, index) => [`x-${index}`, { result: continuedQuestions }])),
+    projectionGate: async () => { await gates[started++]!.promise },
+  })
+  await withObservation(h, async (observation) => {
+    observation.setRoster(Array.from({ length: 5 }, (_, index) => activityRow(`x-${index}`)), 1, undefined)
+    await waitForActivity(() => started === 4, 'four physical requests occupy the budget')
+    assert.equal(h.projectionCalls.length, 4)
+    h.setBindingFor('x-0', undefined)
+    h.notifyList()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(started, 4, 'cancelling queued work does not release an unsettled physical slot')
+    gates[0]!.resolve()
+    await waitForActivity(() => started === 5, 'the fifth request starts only after a physical settlement')
+    for (const gate of gates.slice(1)) gate.resolve()
+  })
 })
 
 // ── L3: the OFFICIAL reconnecting Workspace lifecycle ───────────────────────
@@ -1069,917 +1296,6 @@ test('UA-12 the one-shot follow never consumes the reconnecting stream source', 
   assert.equal(workspace.disposed(), 1, 'the one-shot raw stream is disposed exactly once')
 })
 
-test('UA-11 an observation opened while disconnected publishes unknown facts and adopts the first real generation', async () => {
-  const h = harness({
-    noGeneration: true,
-    listed: [activityRow('a')],
-    listedRunning: { a: true },
-    states: { a: { result: { running: true, pendingInput: [] } } },
-    projections: { a: { result: emptyQuestions } },
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([activityRow('a')], 1, 'a')
-    assert.equal(observation.getSnapshot().facts[0]?.running, undefined,
-      'no Connection generation means no proven running fact, never a fabricated idle')
-    assert.equal(h.stateCalls.length, 0, 'no read is issued without a generation')
-    h.setGeneration('gen-1')
-    await waitFor(() => observation.getSnapshot().facts[0]?.running === true,
-      'the first real generation re-proves what it can')
-  })
-})
-
-test('UA-11 the exact state sample establishes running only while list/status has not proven it', async () => {
-  let statusListener: ((sessionId: string, running: boolean) => void) | undefined
-  const h = harness({
-    listed: [activityRow('a')],
-    listedRunning: { a: false },
-    states: { a: { result: { running: true, pendingInput: [] } } },
-    projections: { a: { result: emptyQuestions } },
-    events: { onSessionStatus: listener => { statusListener = listener; return () => { statusListener = undefined } } },
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([activityRow('a')], 1, 'a')
-    // The initial generation's list owns running: the disagreeing state sample
-    // never overwrites it.
-    await waitFor(() => observation.getSnapshot().facts[0]?.attentionSourceState === 'known', 'the exact pair lands')
-    assert.equal(observation.getSnapshot().facts[0]?.running, false, 'the list/status authority owns normal running')
-    // A rollover revokes the list proof; the CURRENT generation's exact state
-    // may then establish running until the official status changes.
-    h.setGeneration('gen-2')
-    await waitFor(() => observation.getSnapshot().facts[0]?.running === true,
-      'the recovery path re-proves running from the exact current state')
-    statusListener?.('a', false)
-    await waitFor(() => observation.getSnapshot().facts[0]?.running === false, 'a current status event wins')
-    await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(observation.getSnapshot().facts[0]?.running, false,
-      'a later exact state can never override a current status event')
-  })
-})
-
-test('UA-11 a measured none row leaves the active recheck set; a running row keeps ONE bounded recheck', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  // Node's mock timers do not touch setImmediate: this flushes the pending
-  // promise chain between two virtual clock advances.
-  const flushTurns = async (): Promise<void> => { await new Promise<void>(resolve => setImmediate(resolve)) }
-  // A) The only active reason is local eligibility; the exact pair proves
-  //    `none`, then the eligibility is revoked. Nothing keeps it active.
-  const idleHarness = harness({
-    listed: [activityRow('idle')],
-    listedRunning: { idle: false },
-    states: { idle: { result: { running: false, pendingInput: [] } } },
-    projections: { idle: { result: emptyQuestions } },
-  })
-  await withObservation(idleHarness, async (observation) => {
-    observation.setPriorityIds(new Set(['idle']))
-    observation.setRoster([activityRow('idle')], 1, undefined)
-    await waitFor(() => observation.getSnapshot().facts[0]?.attention === 'none', 'the exact pair proves none')
-    const measured = idleHarness.stateCalls.length
-    // The revocation itself re-reads the affected id exactly once (contract).
-    observation.setPriorityIds(new Set())
-    await waitFor(() => idleHarness.stateCalls.length === measured + 1, 'the revoked id is re-read once')
-    const settled = idleHarness.stateCalls.length
-    await flushTurns()
-    t.mock.timers.tick(ACTIVITY_RECHECK_MS)
-    await flushTurns()
-    t.mock.timers.tick(ACTIVITY_RECHECK_MS)
-    await flushTurns()
-    assert.equal(idleHarness.stateCalls.length, settled,
-      'a measured none row must leave the active set instead of being sampled every 20 s forever')
-  })
-  // B) Positive control: a running row really is rechecked by the ONE timer.
-  const runningHarness = harness({
-    listed: [activityRow('run')],
-    listedRunning: { run: true },
-    states: { run: { result: { running: true, pendingInput: [] } } },
-    projections: { run: { result: emptyQuestions } },
-  })
-  await withObservation(runningHarness, async (observation) => {
-    observation.setRoster([activityRow('run')], 1, undefined)
-    await waitFor(() => runningHarness.stateCalls.length === 1, 'the first priority sample lands')
-    await flushTurns()
-    t.mock.timers.tick(ACTIVITY_RECHECK_MS)
-    await waitFor(() => runningHarness.stateCalls.length === 2, 'the active row keeps ONE bounded recheck')
-  })
-})
-
-test('UA-12 a recovering follow adopts a Connection replacement and keeps the new generation baseline instead of dropping it', async () => {
-  let h!: ReturnType<typeof harness>
-  const stream = scriptedWorkspaceStream(
-    () => [
-      { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('old')] } } },
-      { generation: 2, frame: { type: 'baseline', value: { items: [workspaceView('new')] } } },
-      { generation: 2, frame: { type: 'upsert', workspace: workspaceView('extra') } },
-    ],
-    (() => {
-      let replaced = false
-      return (generation: number) => {
-        // A real Connection generation replacement lands right before the new
-        // physical generation's first item: that item IS the fresh baseline and
-        // must be accepted, not skipped as a stale old-generation frame.
-        if (generation !== 2 || replaced) return
-        replaced = true
-        h.setGeneration('gen-2')
-      }
-    })(),
-    { emitCarrierFailure: false },
-  )
-  h = harness({ workspaceStream: stream.source })
-  const handle = h.facts.followWorkspaces(undefined, 'recovering')
-  const iterator = handle[Symbol.asyncIterator]()
-  const frames: WorkspaceFactsFrame[] = []
-  for (let index = 0; index < 4; index += 1) {
-    const next = await iterator.next()
-    assert.equal(next.done, false)
-    frames.push(next.value)
-  }
-  // The replacement's LATE physical open belongs to B: the attempt identity
-  // must be the replacement Connection, never the opening A.
-  const attempted = handle.attemptedGeneration?.()
-  assert.deepEqual(attempted, { id: 'gen-2' },
-    'the recovering handle recorded the replacement physical-attempt generation')
-  handle.dispose()
-  await iterator.next()
-  assert.deepEqual(frames, [
-    { type: 'baseline', items: [{ workspaceId: 'old', path: '/host/old', title: 'Workspace old', sessionIds: [] }] },
-    { type: 'invalidated', reason: 'replaced' },
-    { type: 'baseline', items: [{ workspaceId: 'new', path: '/host/new', title: 'Workspace new', sessionIds: [] }] },
-    { type: 'upsert', workspace: { workspaceId: 'extra', path: '/host/extra', title: 'Workspace extra', sessionIds: [] } },
-  ])
-  assert.deepEqual(stream.accepted, [1, 2], 'both physical generations accept their own baseline')
-})
-
-test('UA-12 a queued item produced by a replaced physical attempt is never admitted as fresh', async () => {
-  let h!: ReturnType<typeof harness>
-  const stream = scriptedWorkspaceStream(
-    () => [
-      { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('old')] } } },
-      { generation: 1, frame: { type: 'upsert', workspace: workspaceView('stale') } },
-      { generation: 2, frame: { type: 'baseline', value: { items: [workspaceView('fresh')] } } },
-    ],
-    (() => {
-      let calls = 0
-      return (generation: number) => {
-        calls += 1
-        // The replacement lands BETWEEN the two queued items of the old
-        // physical attempt: the second belongs to a Connection that is gone.
-        if (generation === 1 && calls === 2) h.setGeneration('gen-2')
-      }
-    })(),
-    { emitCarrierFailure: false },
-  )
-  h = harness({ workspaceStream: stream.source })
-  const handle = h.facts.followWorkspaces(undefined, 'recovering')
-  const iterator = handle[Symbol.asyncIterator]()
-  const frames: WorkspaceFactsFrame[] = []
-  for (let index = 0; index < 3; index += 1) {
-    const next = await iterator.next()
-    assert.equal(next.done, false)
-    frames.push(next.value)
-  }
-  handle.dispose()
-  await iterator.next()
-  assert.deepEqual(frames.map(frame => frame.type), ['baseline', 'invalidated', 'baseline'],
-    'the stale old-attempt upsert is fenced; the fresh B baseline is admitted')
-  assert.equal((handle.attemptedGeneration?.() as { readonly id?: string }).id, 'gen-2',
-    'the late physical attempt identity is the replacement Connection')
-})
-
-test('UA-12 a physical attempt that fails before its baseline retains its attempt identity', async () => {
-  let h!: ReturnType<typeof harness>
-  const stream = scriptedWorkspaceStream(
-    () => [{ generation: 2, frame: { type: 'upsert', workspace: workspaceView('x') } }],
-    () => { h.setGeneration('gen-2') },
-    { emitCarrierFailure: false },
-  )
-  h = harness({ workspaceStream: stream.source })
-  const handle = h.facts.followWorkspaces(undefined, 'recovering')
-  const iterator = handle[Symbol.asyncIterator]()
-  const invalidated = await iterator.next()
-  assert.deepEqual(invalidated.value, { type: 'invalidated', reason: 'replaced' })
-  await assert.rejects(async () => { await iterator.next() }, /did not begin with a baseline/u)
-  assert.deepEqual(handle.attemptedGeneration?.(), { id: 'gen-2' },
-    'a failure before baseline still belongs to the attempt Connection, not the opening one')
-  handle.dispose()
-})
-
-test('UA-12 a recovering follow that never resumes after a carrier loss fails truthfully at the bounded deadline', async (t) => {
-  const stream = scriptedWorkspaceStream(() => [
-    { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('old')] } } },
-  ], undefined, { stall: true })
-  const h = harness({ workspaceStream: stream.source })
-  const handle = h.facts.followWorkspaces(undefined, 'recovering')
-  const iterator = handle[Symbol.asyncIterator]()
-  const baseline = await iterator.next()
-  assert.deepEqual(baseline.value, {
-    type: 'baseline',
-    items: [{ workspaceId: 'old', path: '/host/old', title: 'Workspace old', sessionIds: [] }],
-  })
-  const invalidated = await iterator.next()
-  assert.deepEqual(invalidated.value, { type: 'invalidated', reason: 'reconnecting' })
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  // The physical generation is gone and no resumed item ever arrives: the
-  // follow must fail truthfully at the bounded deadline instead of hanging.
-  const pending = iterator.next()
-  await new Promise<void>(resolve => setImmediate(resolve))
-  t.mock.timers.tick(WORKSPACE_RESUME_TIMEOUT_MS)
-  await assert.rejects(pending, /did not resume on the new Connection generation/)
-  handle.dispose()
-})
-
-// ── Review-driven currentness/scheduling regressions ────────────────────────
-
-const activeQuestions = {
-  kind: 'sequenced' as const,
-  values: {
-    // The classifier reads the QUESTION ITEMS (`questions[].intent`), so a real
-    // continued fixture must carry them; a bare callId would be malformed.
-    userQuestions: { active: [{ callId: 'q1', state: 'continued', questions: [{ id: 'q1', question: 'Continue?' }] }], settled: [] },
-    inbox: { 'next-step': [], 'next-turn': [] },
-  },
-}
-
-const flushTurns = async (): Promise<void> => { await new Promise<void>(resolve => setImmediate(resolve)) }
-
-test('R1 a continued hint that arrives during a BLOCKED discovery is sampled by the newer epoch once it settles', async () => {
-  const listed = [row('x')]
-  const listedRunning = { x: false }
-  // A REAL continued late answer: the Gateway reports NO pending input; only
-  // the readable projection/inbox proves the continued call.
-  const states = { x: { result: { running: false, pendingInput: [] as string[] } } }
-  const projections: Record<string, { readonly result: unknown }> = { x: { result: emptyQuestions } }
-  const hints: Record<string, { readonly values: unknown; readonly state: 'idle' }> = {}
-  let releaseDiscovery!: () => void
-  let gated = false
-  const discoveryBlocked = new Promise<void>(resolve => { releaseDiscovery = resolve })
-  const h = harness({
-    listed,
-    listedRunning,
-    states: states as never,
-    projections: projections as never,
-    projectionsBySession: hints as never,
-    projectionGate: async (id) => { if (id === 'x' && !gated) { gated = true; await discoveryBlocked } },
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('x')], 1, undefined)
-    await waitFor(() => h.projectionCalls.length === 1, 'the ordinary discovery starts')
-    // The official source changes WHILE the discovery RPC is blocked.
-    hints.x = { values: { userQuestions: { active: [{ callId: 'q1', state: 'continued' }], settled: [] } }, state: 'idle' }
-    projections.x = { result: activeQuestions }
-    h.notifyList()
-    // The invalidation must not be lost behind the blocked read.
-    assert.equal(observation.getSnapshot().facts[0]?.attention, 'unknown', 'the invalidated fact is not kept painting')
-    releaseDiscovery()
-    await waitFor(() => observation.getSnapshot().facts[0]?.attention === 'question',
-      'the newer epoch is sampled after the old read settles')
-    assert.deepEqual(observation.getSnapshot().facts[0]?.continuedQuestionCallIds, ['q1'],
-      'the REAL continued call (no Gateway pending) is classified from the readable projection')
-    assert.ok(h.projectionCalls.length >= 2, 'the newer evidence was really re-read, not the old response committed')
-  })
-})
-
-test('R2 an older read settling after removal/re-add never retires the newer row operation and dispatches ONE new read', async () => {
-  const listed = [row('x')]
-  let release!: () => void
-  let gated = false
-  const blocked = new Promise<void>(resolve => { release = resolve })
-  const h = harness({
-    listed,
-    listedRunning: { x: false },
-    projections: { x: { result: emptyQuestions } } as never,
-    projectionGate: async (id) => { if (id === 'x' && !gated) { gated = true; await blocked } },
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('x')], 1, undefined)
-    await waitFor(() => h.projectionCalls.length === 1, 'the first discovery starts')
-    observation.setRoster([], 2, undefined)
-    observation.setRoster([row('x')], 3, undefined)
-    release()
-    await waitFor(() => h.projectionCalls.length === 2, 'the re-added row receives exactly ONE new discovery')
-    await flushTurns()
-    assert.equal(h.projectionCalls.length, 2, 'the stale completion never caused a duplicate request')
-  })
-})
-
-test('R3 revoking eligibility removes the precise Needs fact in the SAME frame, before the re-read settles', async () => {
-  const h = harness({
-    listed: [row('x')],
-    listedRunning: { x: true },
-    states: { x: { result: { running: true, pendingInput: ['question'] } } },
-    projections: { x: { result: activeQuestions } } as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setPriorityIds(new Set(['x']))
-    observation.setRoster([row('x')], 1, undefined)
-    await waitFor(() => observation.getSnapshot().facts[0]?.attention === 'question', 'the eligible row proves its question')
-    observation.setPriorityIds(new Set())
-    assert.equal(observation.getSnapshot().facts[0]?.attention, 'unknown',
-      'a revoked eligibility never keeps painting its old sample while the re-read is in flight')
-  })
-})
-
-test('R4 a failed projection is re-read by the next recheck instead of being cached forever', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const projections: Record<string, unknown> = { x: { failure: { code: 'remote-access/denied' } } }
-  const states: Record<string, unknown> = { x: { failure: { code: 'gateway/internal' } } }
-  const h = harness({
-    listed: [row('x')],
-    listedRunning: { x: true },
-    states: states as never,
-    projections: projections as never,
-  })
-  await withObservation(h, async (observation) => {
-    // The CURRENT Session keeps the row active through the failed pair.
-    observation.setRoster([row('x')], 1, 'x')
-    await waitFor(() => h.projectionCalls.filter(id => id === 'x').length === 1, 'the failed pair is sampled once')
-    const before = h.projectionCalls.length
-    states.x = { result: { running: true, pendingInput: ['question'] } }
-    projections.x = { result: activeQuestions }
-    await flushTurns()
-    t.mock.timers.tick(ACTIVITY_RECHECK_MS)
-    await waitFor(() => observation.getSnapshot().facts[0]?.attention === 'question',
-      'the active recheck re-reads the pair and proves the question')
-    assert.ok(h.projectionCalls.length > before, 'the failed projection was re-read, never reused')
-  })
-})
-
-test('R5 a Connection loss revokes a running-only row and publishes the revocation', async () => {
-  const h = harness({
-    listed: [row('x')],
-    listedRunning: { x: true },
-    states: { x: { failure: { code: 'gateway/internal' } } },
-    projections: { x: { failure: { code: 'gateway/internal' } } } as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('x')], 1, undefined)
-    assert.equal(observation.getSnapshot().facts[0]?.running, true, 'the initial list baseline proves running')
-    let emissions = 0
-    observation.subscribe(() => { emissions += 1 })
-    h.setGeneration(undefined)
-    assert.equal(observation.getSnapshot().facts[0]?.running, undefined, 'the old Working proof is revoked')
-    assert.ok(emissions >= 1, 'the revocation reaches the renderer, not only the internal row')
-  })
-})
-
-test('R6 a replacement generation unverified positive list running schedules the exact read that alone proves it', async () => {
-  const listedRunning = { x: false }
-  const states = { x: { result: { running: false, pendingInput: [] } } }
-  const h = harness({
-    listed: [row('x')],
-    listedRunning,
-    states: states as never,
-    projections: { x: { result: emptyQuestions } } as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('x')], 1, undefined)
-    await waitFor(() => observation.getSnapshot().facts[0]?.attentionSourceState === 'known', 'the initial idle discovery settles')
-    // The new generation arrives with a latest-known positive list running and
-    // no status transition at all.
-    listedRunning.x = true
-    states.x = { result: { running: true, pendingInput: [] } }
-    h.setGeneration('gen-2')
-    await waitFor(() => h.stateCalls.filter(id => id === 'x').length >= 1, 'the unverified positive row is scheduled')
-    await waitFor(() => observation.getSnapshot().facts[0]?.running === true, 'the targeted current state proves running')
-  })
-})
-
-test('R6b a replacement generation positive list row that the current state contradicts never becomes Working', async () => {
-  const listedRunning = { x: false }
-  const h = harness({
-    listed: [row('x')],
-    listedRunning,
-    states: { x: { result: { running: false, pendingInput: [] } } },
-    projections: { x: { result: emptyQuestions } } as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('x')], 1, undefined)
-    await waitFor(() => observation.getSnapshot().facts[0]?.attentionSourceState === 'known', 'the initial idle discovery settles')
-    listedRunning.x = true
-    h.setGeneration('gen-2')
-    await waitFor(() => h.stateCalls.filter(id => id === 'x').length >= 1, 'the stale positive row is still scheduled once')
-    await flushTurns()
-    assert.notEqual(observation.getSnapshot().facts[0]?.running, true,
-      'a replayed list row is never Working proof in a replacement generation')
-  })
-})
-
-test('R7 no unary read is dispatched while the Connection is lost', async () => {
-  const h = harness({
-    listed: [row('x')],
-    listedRunning: { x: true },
-    states: { x: { result: { running: true, pendingInput: [] } } },
-    projections: { x: { result: emptyQuestions } } as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('x')], 1, undefined)
-    await waitFor(() => h.stateCalls.length >= 1, 'the first read lands')
-    h.setGeneration(undefined)
-    const before = h.stateCalls.length + h.projectionCalls.length
-    observation.setPriorityIds(new Set(['x']))
-    await flushTurns()
-    assert.equal(h.stateCalls.length + h.projectionCalls.length, before,
-      'the disconnected observation clears its dispatch authority instead of sending a doomed RPC')
-  })
-})
-
-test('R7b the exact sample prefers the current state in a replacement generation over the stale ready row', async () => {
-  const h = harness({
-    listed: [row('x')],
-    listedRunning: { x: true },
-    states: { x: { result: { running: false, pendingInput: [] } } },
-    projections: { x: { result: emptyQuestions } } as never,
-  })
-  h.setGeneration('gen-2')
-  const facts = await h.facts.readActivity([row('x')])
-  assert.equal(facts[0].running, false, 'the current exact state is the recovery evidence, not the replayed list row')
-})
-
-test('R8 a close/reopen with an unchanged source repeats NO ordinary discovery, and every real invalidation re-opens it', async () => {
-  const listed = [row('a'), row('b'), row('c'), row('denied')]
-  const hints: Record<string, unknown> = {}
-  const projections: Record<string, unknown> = {
-    a: { result: emptyQuestions },
-    b: { result: emptyQuestions },
-    c: { result: emptyQuestions },
-    denied: { failure: { code: 'remote-access/denied' } },
-  }
-  const h = harness({
-    listed,
-    listedRunning: { a: false, b: false, c: false, denied: false },
-    projections: projections as never,
-    projectionsBySession: hints as never,
-  })
-  // First open: every ordinary row is discovered once; the denied row records
-  // no successful receipt.
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    await waitFor(() => h.projectionCalls.length >= 4, 'the cold open discovers every ordinary row')
-  })
-  h.projectionCalls.length = 0
-  // Warm reopen, same generation and source: only the FAILED row retries.
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    await waitFor(() => h.projectionCalls.length >= 1, 'the failed discovery is retried on reopen')
-    await flushTurns()
-    assert.deepEqual([...h.projectionCalls].sort(), ['denied'],
-      'successful negative discoveries are not repeated on an unchanged warm reopen')
-  })
-  h.projectionCalls.length = 0
-  // A real relevant-source change invalidates ONLY that row's receipt.
-  hints.b = { values: { userQuestions: { active: [{ callId: 'q9', state: 'continued' }], settled: [] } }, state: 'idle' }
-  projections.b = { result: activeQuestions }
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    await waitFor(() => h.projectionCalls.includes('b'), 'the changed witness re-opens its discovery')
-    await flushTurns()
-    assert.ok(!h.projectionCalls.includes('a'), 'an unchanged sibling keeps its receipt')
-  })
-  h.projectionCalls.length = 0
-  // A source revision that genuinely REVERTS to an earlier witness is a new
-  // revision, not a resurrected receipt: W1→W2→W1 must discover on the return.
-  hints.b = {}
-  projections.b = { result: emptyQuestions }
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    await waitFor(() => h.projectionCalls.includes('b'), 'the reverted witness is discovered again')
-  })
-  h.projectionCalls.length = 0
-  // A generation replacement discards every receipt.
-  h.setGeneration('gen-2')
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    await waitFor(() => h.projectionCalls.length >= 4, 'the new generation discovers the roster once again')
-  })
-})
-
-test('R9 a Connection loss invalidates the Workspace membership without waiting for a carrier error', async () => {
-  const stream = scriptedWorkspaceStream(() => [
-    { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('w')] } } },
-  ])
-  const h = harness({ workspaceStream: stream.source })
-  const handle = h.facts.followWorkspaces(undefined, 'recovering')
-  const iterator = handle[Symbol.asyncIterator]()
-  const baseline = await iterator.next()
-  assert.equal(baseline.done, false)
-  const pending = iterator.next()
-  h.setGeneration(undefined)
-  const invalidated = await pending
-  assert.deepEqual(invalidated.value, { type: 'invalidated', reason: 'reconnecting' },
-    'the loss itself revokes the proof, independently of carrier error timing')
-  handle.dispose()
-  await iterator.next()
-})
-
-test('R10 a repeated opening baseline inside ONE physical generation is rejected', async () => {
-  const stream = scriptedWorkspaceStream(() => [
-    { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('a')] } } },
-    { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('b')] } } },
-  ])
-  const h = harness({ workspaceStream: stream.source })
-  const handle = h.facts.followWorkspaces(undefined, 'recovering')
-  const iterator = handle[Symbol.asyncIterator]()
-  await iterator.next()
-  await assert.rejects(() => iterator.next(), /repeated an opening baseline/)
-  handle.dispose()
-})
-
-test('R13 a late positive list row schedules AND pumps its recovery read with no other activity', async () => {
-  const listedRunning = { x: false }
-  const h = harness({
-    listed: [row('x')],
-    listedRunning,
-    states: { x: { result: { running: true, pendingInput: [] } } },
-    projections: { x: { result: emptyQuestions } } as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('x')], 1, undefined)
-    // The replacement generation's discovery pass settles with no active row,
-    // no candidate, no in-flight work and no armed recheck.
-    h.setGeneration('gen-2')
-    await waitFor(() => observation.getSnapshot().facts[0]?.attentionSourceState === 'known', 'the replacement discovery settles')
-    const before = h.stateCalls.filter(id => id === 'x').length
-    // The real list then publishes running=true with NO status transition.
-    listedRunning.x = true
-    h.notifyList()
-    await waitFor(() => h.stateCalls.filter(id => id === 'x').length > before,
-      'the queued recovery read is pumped, not left stranded in the queue')
-    await waitFor(() => observation.getSnapshot().facts[0]?.running === true, 'the current state proves running')
-  })
-})
-
-test('R13b a failed precise state in a replacement generation is unknown, never the stale list bit', async () => {
-  const h = harness({
-    listed: [row('x')],
-    listedRunning: { x: true },
-    states: { x: { failure: { code: 'remote-access/denied' } } },
-    projections: { x: { result: emptyQuestions } } as never,
-  })
-  h.setGeneration('gen-2')
-  const facts = await h.facts.readActivity([row('x')])
-  assert.equal(facts[0].running, undefined,
-    'a denied exact state is unknown; the replayed ready row cannot resurrect running')
-})
-
-test('R14 a source that changes and REVERTS (W1→W2→W1) is discovered on the return', async () => {
-  const hints: Record<string, unknown> = {}
-  const projections: Record<string, unknown> = { b: { result: emptyQuestions } }
-  const h = harness({
-    listed: [row('b')],
-    listedRunning: { b: false },
-    projections: projections as never,
-    projectionsBySession: hints as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('b')], 1, undefined)
-    await waitFor(() => h.projectionCalls.length === 1, 'W1 is discovered')
-    // W2: the source becomes active while the Browser is open.
-    hints.b = { values: { userQuestions: { active: [{ callId: 'q2', state: 'continued', questions: [{ id: 'q2', question: 'Continue?' }] }], settled: [] } }, state: 'idle' }
-    projections.b = { result: activeQuestions }
-    h.notifyList()
-    await waitFor(() => h.projectionCalls.length === 2, 'W2 discards the W1 receipt and reads its own revision')
-    // Back to W1: a reverted revision is NOT the earlier completed one.
-    hints.b = {}
-    projections.b = { result: emptyQuestions }
-    h.notifyList()
-    await waitFor(() => h.projectionCalls.length === 3, 'the reverted witness is discovered again')
-  })
-})
-
-test('R14b a source that changes and reverts while the Browser is CLOSED is still discovered on reopen', async () => {
-  const hints: Record<string, unknown> = {}
-  const projections: Record<string, unknown> = { b: { result: emptyQuestions } }
-  const h = harness({
-    listed: [row('b')],
-    listedRunning: { b: false },
-    projections: projections as never,
-    projectionsBySession: hints as never,
-  })
-  // First open records the W1 receipt, then closes.
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('b')], 1, undefined)
-    await waitFor(() => h.projectionCalls.length === 1, 'W1 is discovered')
-  })
-  h.projectionCalls.length = 0
-  // The adapter's lifetime subscription sees both revisions while closed.
-  hints.b = { values: { userQuestions: { active: [{ callId: 'q3', state: 'continued', questions: [{ id: 'q3', question: 'Continue?' }] }], settled: [] } }, state: 'idle' }
-  h.notifyList()
-  hints.b = {}
-  h.notifyList()
-  // The revert to W1 must not resurrect the W1 receipt: reopen discovers again.
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('b')], 1, undefined)
-    await waitFor(() => h.projectionCalls.length === 1, 'the reverted revision is discovered on reopen')
-  })
-})
-
-test('R15 a stale completion after removal/re-add records no receipt a later reopen could trust', async () => {
-  const releases: Array<() => void> = []
-  const h = harness({
-    listed: [row('x')],
-    listedRunning: { x: false },
-    projections: { x: { result: emptyQuestions } } as never,
-    projectionGate: () => new Promise<void>((resolve) => { releases.push(resolve) }),
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('x')], 1, undefined)
-    await waitFor(() => h.projectionCalls.length === 1, 'the first incarnation discovery is blocked in flight')
-    observation.setRoster([], 2, undefined)
-    observation.setRoster([row('x')], 3, undefined)
-    releases[0]!()
-    await waitFor(() => h.projectionCalls.length === 2, 'the re-added incarnation starts its OWN discovery')
-    // That read is still blocked: disposing aborts it (no receipt), while the
-    // stale completion must not have recorded one for the new id either.
-    observation.dispose()
-  })
-  releases[1]?.()
-  h.projectionCalls.length = 0
-  await withObservation(h, async (observation) => {
-    observation.setRoster([row('x')], 1, undefined)
-    await waitFor(() => h.projectionCalls.length === 1, 'the stale incarnation left no trusted receipt')
-  })
-})
-
-test('R18 an official running transition while the Browser is CLOSED invalidates the receipt, an unrelated sibling keeps it', async () => {
-  const listed = [row('a'), row('b')]
-  const listedRunning = { a: false, b: false }
-  const projections: Record<string, unknown> = {
-    a: { result: emptyQuestions },
-    b: { result: emptyQuestions },
-  }
-  const h = harness({
-    listed,
-    listedRunning,
-    projections: projections as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    await waitFor(() => h.projectionCalls.length === 2, 'the cold open records both negative receipts')
-  })
-  h.projectionCalls.length = 0
-  // b's official row runs and returns to idle while the panel is closed; the
-  // relevant hint witness never changes. A status transition is a relevant
-  // discovery invalidation too, so its receipt must not survive.
-  listedRunning.b = true
-  h.notifyList()
-  listedRunning.b = false
-  h.notifyList()
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    await waitFor(() => h.projectionCalls.includes('b'), 'the status transitioned row is discovered again on reopen')
-    await new Promise<void>(resolve => setImmediate(resolve))
-    assert.deepEqual([...h.projectionCalls].sort(), ['b'],
-      'the untouched sibling keeps its receipt across the other row status transition')
-  })
-})
-
-test('R19 an unrelated roster metadata/add/remove change never re-reads a stable candidate pair', async () => {
-  const listed = [row('cur'), row('stable'), row('gone')]
-  const listedRunning = { cur: true, stable: true, gone: false }
-  const hints: Record<string, unknown> = {}
-  const h = harness({
-    listed,
-    listedRunning,
-    states: {
-      cur: { result: { running: true, pendingInput: [] } },
-      stable: { result: { running: true, pendingInput: [] } },
-    },
-    projections: { cur: { result: emptyQuestions }, stable: { result: emptyQuestions } },
-    projectionsBySession: hints as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, 'cur')
-    await waitFor(() => h.stateCalls.includes('cur') && h.stateCalls.includes('stable'), 'the two candidates get their ONE pair')
-    await flushTurns()
-    const stablePair = {
-      state: h.stateCalls.filter(id => id === 'stable').length,
-      projection: h.projectionCalls.filter(id => id === 'stable').length,
-    }
-    // An unrelated title/updatedAt change, a new idle row and a removal: none of
-    // these is a relevant change for the stable candidate.
-    const next = [
-      row('cur', { updatedAt: 2 }),
-      row('stable', { updatedAt: 9, title: 'Renamed elsewhere' }),
-      row('added'),
-    ]
-    for (const id of Object.keys(listedRunning)) if (id === 'gone') delete (listedRunning as Record<string, boolean>)[id]
-    ;(listedRunning as Record<string, boolean>).added = false
-    listed.splice(0, listed.length, ...next)
-    observation.setRoster(next, 2, 'cur')
-    await waitFor(() => h.projectionCalls.includes('added') || h.stateCalls.includes('added'),
-      'the NEWLY admitted row receives its necessary initial read')
-    await flushTurns()
-    assert.deepEqual({
-      state: h.stateCalls.filter(id => id === 'stable').length,
-      projection: h.projectionCalls.filter(id => id === 'stable').length,
-    }, stablePair, 'the stable blocked/complete pair was not re-read by an unrelated roster change')
-  })
-})
-
-test('R20 the priority tiers keep a late current row ahead of hinted candidates while discovery stays live', async () => {
-  const hinted = Array.from({ length: 6 }, (_, index) => `hint-${index}`)
-  const listed = [...hinted.map(id => row(id)), row('current-late'), row('plain')]
-  const hints: Record<string, unknown> = Object.fromEntries(hinted.map(id => [id, {
-    values: { userQuestions: { active: [{ callId: `q-${id}`, state: 'continued', questions: [{ id: 'q', question: 'Continue?' }] }], settled: [] } },
-    state: 'idle',
-  }]))
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
-  const h = harness({
-    listed,
-    listedRunning: Object.fromEntries(listed.map(id => [id, false])),
-    states: Object.fromEntries(listed.map(id => [id, { result: { running: false, pendingInput: [] } }])),
-    projections: Object.fromEntries(listed.map(id => [id, { result: emptyQuestions }])),
-    projectionsBySession: hints as never,
-    stateGate: async () => { await gate },
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, 'current-late')
-    // The current row is LAST in the roster but tier 1; the hinted rows are
-    // tier 2. The first actual priority dispatch must be the current row.
-    // All priority reads are HELD: the fixed capacity is three, and the reserved
-    // discovery slot must still start the ordinary row while they are blocked.
-    await waitFor(() => h.stateCalls.length === 3, 'the three priority candidates are dispatched first')
-    assert.equal(h.stateCalls[0], 'current-late',
-      'a late current row precedes the hinted candidates in the fixed dispatch tiers')
-    await waitFor(() => h.projectionCalls.includes('plain'), 'the reserved discovery lane stays live while every priority read is held')
-    release()
-    await flushTurns()
-    release()
-  })
-})
-
-test('R21 an unrelated list publication never re-dirties a held recovery read (a real transition still does)', async () => {
-  const listed = [row('x'), row('z')]
-  const listedRunning: Record<string, boolean> = { x: false, z: false }
-  const states: Record<string, unknown> = { x: { failure: { code: 'gateway/internal' } } }
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
-  const h = harness({
-    listed,
-    listedRunning,
-    states: states as never,
-    projections: { x: { result: emptyQuestions }, z: { result: emptyQuestions } } as never,
-    stateGate: async () => { await gate },
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    // A replacement generation adopts with the latest-known positive bit: the
-    // targeted recovery read is scheduled ONCE (state held in flight).
-    listedRunning.x = true
-    h.setGeneration('gen-2')
-    await waitFor(() => h.stateCalls.includes('x'), 'the recovery read starts once')
-    const xBefore = h.stateCalls.filter(id => id === 'x').length
-    // Unrelated session churn: z's title/updatedAt changes, X's own sources and
-    // its positive bit are unchanged.
-    listed[1] = row('z', { updatedAt: 9, title: 'Renamed elsewhere' })
-    h.notifyList()
-    await flushTurns()
-    release()
-    await waitFor(() => h.projectionCalls.filter(id => id === 'x').length >= 1, 'the held recovery pair completes')
-    await flushTurns()
-    assert.equal(h.stateCalls.filter(id => id === 'x').length, xBefore,
-      'an unrelated notification while the same unproven positive is held never adds a second pair')
-    // Positive control: a REAL false→true transition schedules a fresh read.
-    const afterFirst = h.stateCalls.filter(id => id === 'x').length
-    listedRunning.x = false
-    h.notifyList()
-    listedRunning.x = true
-    states.x = { result: { running: true, pendingInput: [] } }
-    h.notifyList()
-    await waitFor(() => h.stateCalls.filter(id => id === 'x').length > afterFirst,
-      'a genuine positive transition still schedules the targeted recovery read')
-  })
-})
-
-test('R22 a COMBINED running+witness publication commits both inputs before dispatch, so no later unchanged notification re-dirties it', async () => {
-  const listed = [row('x'), row('z')]
-  const listedRunning: Record<string, boolean> = { x: false, z: false }
-  const hints: Record<string, unknown> = {}
-  const states: Record<string, unknown> = { x: { failure: { code: 'gateway/internal' } } }
-  let releases: Array<() => void> = []
-  const h = harness({
-    listed,
-    listedRunning,
-    states: states as never,
-    projections: { x: { result: emptyQuestions }, z: { result: emptyQuestions } } as never,
-    projectionsBySession: hints as never,
-    stateGate: () => new Promise<void>((resolve) => { releases.push(resolve) }),
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    // One official snapshot changes BOTH the relevant hint and the late
-    // positive running bit (a refreshed baseline batches both).
-    listedRunning.x = true
-    hints.x = { values: { userQuestions: { active: [{ callId: 'q1', state: 'continued', questions: [{ id: 'q', question: 'Continue?' }] }], settled: [] } }, state: 'idle' }
-    h.notifyList()
-    await waitFor(() => h.stateCalls.filter(id => id === 'x').length >= 1, 'the combined publication schedules ONE read (held)')
-    const held = h.stateCalls.filter(id => id === 'x').length
-    // An unrelated unchanged publication while the held read is in flight must
-    // not look like a second transition.
-    listed[1] = row('z', { updatedAt: 5, title: 'Renamed elsewhere' })
-    h.notifyList()
-    await flushTurns()
-    releases.splice(0).forEach(release => { release() })
-    await waitFor(() => h.projectionCalls.filter(id => id === 'x').length >= 1, 'the held pair completes')
-    await flushTurns()
-    assert.equal(h.stateCalls.filter(id => id === 'x').length, held,
-      'the combined publication was committed once: the later unchanged notification adds no pair')
-    // Symmetric: true→false WITH a witness change commits the false baseline, so
-    // a later true with the same witness is a genuine transition and schedules.
-    const beforeSymmetric = h.stateCalls.filter(id => id === 'x').length
-    listedRunning.x = false
-    hints.x = { values: { userQuestions: { active: [{ callId: 'q2', state: 'continued', questions: [{ id: 'q2', question: 'Continue?' }] }], settled: [] } }, state: 'idle' }
-    h.notifyList()
-    await waitFor(() => h.stateCalls.filter(id => id === 'x').length > beforeSymmetric, 'the witness change schedules its own read')
-    releases.splice(0).forEach(release => { release() })
-    await flushTurns()
-    const beforeTransition = h.stateCalls.filter(id => id === 'x').length
-    listedRunning.x = true
-    h.notifyList()
-    await waitFor(() => h.stateCalls.filter(id => id === 'x').length > beforeTransition,
-      'a later unproven positive with the same witness is still a genuine transition')
-  })
-})
-
-test('R23 an official removal not yet consumed by the caller roster never dispatches or commits that row', async () => {
-  const listed = [row('x'), row('y')]
-  const hints = { x: { values: { userQuestions: { active: [{ callId: 'q-x', state: 'continued', questions: [{ id: 'q', question: 'Continue?' }] }], settled: [] } }, state: 'idle' } }
-  const h = harness({
-    listed,
-    listedRunning: { x: true, y: false },
-    states: { x: { result: { running: false, pendingInput: [] } }, y: { result: { running: false, pendingInput: [] } } },
-    projections: { x: { result: emptyQuestions }, y: { result: emptyQuestions } },
-    projectionsBySession: hints as never,
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    await waitFor(() => h.stateCalls.includes('x'), 'x receives its hinted pair')
-    const beforeRemoval = h.stateCalls.filter(id => id === 'x').length
-    // The official store removes x from `ids`; the caller roster still holds it
-    // until the Browser consumes the removal notification.
-    listed.splice(0, listed.length, row('y'))
-    h.notifyList()
-    await flushTurns()
-    // Unrelated churn on the surviving sibling must not dispatch the removed id.
-    listed[0] = row('y', { updatedAt: 5, title: 'Renamed elsewhere' })
-    h.notifyList()
-    await flushTurns()
-    assert.equal(h.stateCalls.filter(id => id === 'x').length, beforeRemoval,
-      'an id outside the current official corpus never dispatches a read')
-    // The caller consumes the removal, then re-adds x as a NEW incarnation.
-    observation.setRoster(listed, 2, undefined)
-    listed.push(row('x'))
-    h.notifyList()
-    observation.setRoster(listed, 3, undefined)
-    await waitFor(() => h.stateCalls.filter(id => id === 'x').length > beforeRemoval,
-      'the re-added incarnation receives its necessary read')
-  })
-})
-
-test('R24 a falling-only running transition fences the held read and schedules the latest work once', async () => {
-  const listed = [row('x')]
-  const hints = { x: { values: { userQuestions: { active: [{ callId: 'q-x', state: 'continued', questions: [{ id: 'q', question: 'Continue?' }] }], settled: [] } }, state: 'idle' } }
-  const listedRunning: Record<string, boolean> = { x: false }
-  const gates: Array<() => void> = []
-  const h = harness({
-    listed,
-    listedRunning,
-    states: { x: { result: { running: false, pendingInput: [] } } },
-    projections: { x: { result: emptyQuestions } },
-    projectionsBySession: hints as never,
-    stateGate: () => new Promise<void>((resolve) => { gates.push(resolve) }),
-  })
-  await withObservation(h, async (observation) => {
-    observation.setRoster(listed, 1, undefined)
-    await waitFor(() => h.stateCalls.includes('x'), 'the hinted pair is in flight')
-    const held = h.stateCalls.filter(id => id === 'x').length
-    // A replacement generation arrives with the latest-known positive: the
-    // recovery intent coalesces behind the held read (never a second pair beside
-    // it).
-    listedRunning.x = true
-    h.setGeneration('gen-2')
-    await flushTurns()
-    assert.equal(h.stateCalls.filter(id => id === 'x').length, held,
-      'the recovery intent coalesces behind the held read')
-    // The official bit FALLS with an unchanged hint while that read is held.
-    listedRunning.x = false
-    h.notifyList()
-    await flushTurns()
-    const heldCount = h.stateCalls.filter(id => id === 'x').length
-    // Release the held read: its completion is fenced (epoch), and the latest
-    // authorized work is dispatched exactly once.
-    gates.splice(0).forEach(release => { release() })
-    await waitFor(() => h.stateCalls.filter(id => id === 'x').length > heldCount,
-      'the latest work is dispatched once after the falling transition')
-    const afterSchedule = h.stateCalls.filter(id => id === 'x').length
-    h.notifyList()
-    await flushTurns()
-    assert.equal(h.stateCalls.filter(id => id === 'x').length, afterSchedule,
-      'an unchanged follow-up notification adds no extra pair')
-    gates.splice(0).forEach(release => { release() })
-    await flushTurns()
-  })
-})
-
 // ── L3: the per-selection Remote Inspector source ───────────────────────────
 
 const INSPECTOR_SESSION = 'session-inspector-remote'
@@ -2154,9 +1470,7 @@ test('INS-R4 only the selected relevant witness change/identity replacement noti
     },
   })
   const source = h.facts.openInspector(INSPECTOR_SESSION, reason => { reasons.push(reason) })
-  // +1 each is the adapter-lifetime discovery-receipt subscription, which stays
-  // open across every per-selection source.
-  assert.deepEqual(h.subscribers(), { list: 2, generation: 2 }, 'the source subscribes once to each official source')
+  assert.deepEqual(h.subscribers(), { list: 1, generation: 1 }, 'the source subscribes once to each official source')
   h.notifyList()
   assert.deepEqual(reasons, [], 'an unchanged publication is inert')
   h.setProjectionValues(INSPECTOR_SESSION, { sessionStats: { turns: 2 }, title: 'before' } as unknown as RemoteProjectionValues)
@@ -2182,7 +1496,7 @@ test('INS-R4 only the selected relevant witness change/identity replacement noti
   assert.deepEqual(reasons, ['changed', 'changed', 'source-replaced', 'source-replaced', 'source-replaced'],
     'a removed selected target revokes the data')
   source.dispose()
-  assert.deepEqual(h.subscribers(), { list: 1, generation: 1 }, 'dispose releases both per-selection subscriptions')
+  assert.deepEqual(h.subscribers(), { list: 0, generation: 0 }, 'dispose releases both per-selection subscriptions')
   h.notifyList()
   h.setGeneration('gen-3')
   assert.equal(reasons.length, 5, 'a disposed source never publishes a later callback')

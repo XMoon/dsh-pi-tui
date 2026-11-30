@@ -37,21 +37,16 @@ export interface SessionBrowserRowClassification {
 
 /** Whether the Client-root eligibility proves THIS Client may answer the
  * pending candidate the Host reported for `sessionId`. */
-function provedAnswerable(
-  fact: SessionActivityFact,
+function classifyLiveEligibility(
+  sessionId: string,
   eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
-): boolean {
-  if (fact.attentionSourceState !== 'known') return false
-  if (fact.attention === 'approval') {
-    return eligibility?.some(entry => entry.sessionId === fact.sessionId && entry.kind === 'approval') === true
-  }
-  if (fact.attention !== 'question' && fact.attention !== 'plan-review') return false
-  if (eligibility?.some(entry => entry.sessionId === fact.sessionId && entry.kind === 'question') === true) return true
-  // A `continued` Question is not a forwarded token: its official proof is the
-  // `active` projection minus the inbox's queued replies, and the answer is
-  // re-authorized by the existing QuestionInteractionPort after the user cuts
-  // into the Session. It still requires THIS composition's answer capability.
-  return eligibility !== undefined && (fact.continuedQuestionCallIds?.length ?? 0) > 0
+): { readonly pending: SessionBrowserPending; readonly answerable: boolean } {
+  const live = eligibility?.filter(entry => entry.live && entry.sessionId === sessionId) ?? []
+  if (live.some(entry => entry.kind === 'approval')) return { pending: 'approval', answerable: true }
+  const questions = live.filter(entry => entry.kind === 'question')
+  if (questions.length === 0) return { pending: 'unknown', answerable: false }
+  const pending = questions.every(entry => entry.subtype === 'plan-review') ? 'plan-review' : 'question'
+  return { pending, answerable: true }
 }
 
 function classifyPending(
@@ -59,15 +54,21 @@ function classifyPending(
   eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
 ): { readonly pending: SessionBrowserPending; readonly answerable: boolean } {
   if (activity === undefined) return { pending: 'unknown', answerable: false }
-  const { attention, attentionSourceState } = activity
+  const { attention, attentionSourceState, continuedQuestionCallIds } = activity
+  // A continued candidate is the only Activity-derived answerability. Its exact
+  // cut proves no same-call queued reply; the existing interaction owner still
+  // re-authorizes the actual answer after navigation.
+  const continued = attentionSourceState === 'known'
+    && (attention === 'question' || attention === 'plan-review')
+    && (continuedQuestionCallIds?.length ?? 0) > 0
+  if (continued && eligibility !== undefined) return { pending: attention, answerable: true }
   if (attention === 'none') {
     return { pending: attentionSourceState === 'known' ? 'none' : attentionSourceState, answerable: false }
   }
   if (attention === 'unknown') {
     return { pending: attentionSourceState === 'known' ? 'unknown' : attentionSourceState, answerable: false }
   }
-  const answerable = provedAnswerable(activity, eligibility)
-  return { pending: answerable ? attention : 'unverified', answerable }
+  return { pending: 'unverified', answerable: false }
 }
 
 /** The ONE pure Session Browser admission/classification policy.
@@ -82,7 +83,10 @@ export function classifySessionBrowserRow(
   eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
 ): SessionBrowserRowClassification {
   const exactActivity = activity?.sessionId === row.id ? activity : undefined
-  const { pending, answerable } = classifyPending(exactActivity, eligibility)
+  const live = classifyLiveEligibility(row.id, eligibility)
+  const derived = classifyPending(exactActivity, eligibility)
+  const pending = live.answerable ? live.pending : derived.pending
+  const answerable = live.answerable || derived.answerable
   const working = exactActivity?.running === true
   const normal = row.origin !== 'subagent'
   return {
@@ -114,6 +118,9 @@ export interface SessionBrowserSearchResult {
 export interface SessionBrowserAnswerEligibility {
   readonly sessionId: string
   readonly kind: 'question' | 'approval'
+  /** Present only when the invocation's own non-empty question batch is wholly
+   *  plan-review. It adds no label, payload or answer authority. */
+  readonly subtype?: 'plan-review'
   readonly live: true
 }
 

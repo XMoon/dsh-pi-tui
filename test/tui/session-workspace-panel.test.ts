@@ -1818,7 +1818,7 @@ test('an Activity sample applies immediately, including a revocation, and never 
       fact(CURRENT, { running: false, attention: 'none', attentionSourceState: 'known' }),
       fact(OTHER, { running: false, attention: 'none', attentionSourceState: 'known' }),
     ],
-    answerEligibility: [eligibility(OTHER)],
+    answerEligibility: [],
   })
   await h.paint()
   h.vt.sendInput('\x1b[B')

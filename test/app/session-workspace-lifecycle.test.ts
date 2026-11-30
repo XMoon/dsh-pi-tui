@@ -178,12 +178,14 @@ interface ControlledActivityObservation {
     readonly rosterRevision: number
     readonly currentSessionId: string | undefined
   }>
-  readonly priorityIds: Array<ReadonlySet<string>>
   readonly disposeCount: () => number
   /** Publish measured facts for a roster revision (defaults to the current). */
   publish(facts: readonly SessionActivityFact[], rosterRevision?: number): void
   /** Publish ONE whole-observation failure. */
   fail(message: string): void
+  /** Replace the live snapshot without delivering the source callback, modeling
+   *  the callback-order window between two independent official sources. */
+  replaceFactsSilently(facts: readonly SessionActivityFact[]): void
 }
 
 interface ControlledInspectorSource {
@@ -250,7 +252,6 @@ function factsSource(initial: readonly SessionActivityFact[] = [], withInspector
       const emit = (): void => { for (const listener of [...listeners]) listener() }
       const observation = {
         rosters: [] as ControlledActivityObservation['rosters'],
-        priorityIds: [] as ReadonlySet<string>[],
         disposeCount: () => disposed,
         publish(next: readonly SessionActivityFact[], publishedRosterRevision?: number): void {
           if (disposed > 0) return
@@ -267,6 +268,12 @@ function factsSource(initial: readonly SessionActivityFact[] = [], withInspector
           revision += 1
           emit()
         },
+        replaceFactsSilently(next: readonly SessionActivityFact[]): void {
+          if (disposed > 0) return
+          facts = next
+          error = undefined
+          revision += 1
+        },
       }
       const handle: ActivityObservation = {
         setRoster(rows, nextRosterRevision, currentSessionId) {
@@ -278,7 +285,6 @@ function factsSource(initial: readonly SessionActivityFact[] = [], withInspector
           revision += 1
           emit()
         },
-        setPriorityIds(ids) { observation.priorityIds.push(new Set(ids)) },
         getSnapshot: () => ({
           rosterRevision,
           revision,
@@ -1546,11 +1552,6 @@ test('the workspace observes Activity incrementally on the read owner roster, ne
   await waitUntil(() => h.view().includes('Current session'), 'the projection titles land')
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.facts.observations[0]!.rosters.length, 1, 'a projection repaint never re-commits the roster')
-  assert.deepEqual(
-    h.facts.observations[0]!.priorityIds.at(-1),
-    new Set([CURRENT]),
-    'the root answer eligibility is forwarded as the ONE scheduling priority hint',
-  )
 })
 
 test('an eligibility loss drops the Needs row immediately without a roster read', async () => {
@@ -1573,15 +1574,107 @@ test('an eligibility loss drops the Needs row immediately without a roster read'
   assert.ok(!h.view().includes('Needs attention'),
     `a revoked need never survives a busy cursor:\n${h.view()}`)
   assert.equal(h.listCalls, listCalls, 'an eligibility change never reads the roster')
-  assert.deepEqual(
-    h.facts.observations[0]!.priorityIds.at(-1),
-    new Set(),
-    'the revoked id is forwarded as the empty scheduling priority set',
-  )
   // The incremental re-measurement of the affected id confirms the new fact.
   h.facts.observations[0]!.publish([activityFact(CURRENT, { attention: 'none', attentionSourceState: 'known' })])
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Needs attention'), 'the re-measured row confirms no proved need')
+})
+
+test('the first shared publication after one source invalidation reads both live snapshots', async () => {
+  let live = true
+  const eligible: readonly SessionBrowserAnswerEligibility[] = [{ sessionId: CURRENT, kind: 'question', live: true }]
+  const snapshots: SessionBrowserReadSnapshot[] = []
+  const presentation: SessionBrowserPresentation = {
+    open: request => ({
+      isDisposed: () => false,
+      setSnapshot: snapshot => { snapshots.push(snapshot) },
+      close: () => { request.onClose() },
+    }),
+    notify: () => {},
+  }
+  const h = harness({
+    currentSessionId: CURRENT,
+    nativePresentation: presentation,
+    initialFacts: [activityFact(CURRENT, {
+      running: true,
+      pendingKinds: ['question'],
+      continuedQuestionCallIds: [],
+      attention: 'question',
+      attentionSourceState: 'known',
+    })],
+    eligibility: () => live ? eligible : [],
+  })
+  await h.runSessions('')
+  await waitUntil(() => snapshots.at(-1)?.rows[0]?.title === 'Current session'
+    && snapshots.at(-1)?.workspace?.answerEligibility?.length === 1
+    && snapshots.at(-1)?.workspace?.activity?.[0]?.running === true, 'the positive shared frame lands')
+  await new Promise<void>(resolve => setImmediate(resolve))
+
+  // Two independent official sources revoke synchronously. Deliver NEITHER
+  // callback; a later Workspace publication is the first shared frame.
+  live = false
+  h.facts.observations[0]!.replaceFactsSilently([activityFact(CURRENT)])
+  const before = snapshots.length
+  h.facts.handles[0]!.push({
+    type: 'upsert',
+    workspace: { workspaceId: 'workspace-current', path: '/ws', title: 'Workspace', sessionIds: [CURRENT] },
+  })
+  await waitUntil(() => snapshots.length > before, 'the independent Workspace source publishes')
+  const first = snapshots[before]!
+  assert.deepEqual(first.workspace?.answerEligibility, [], 'the first frame cannot reuse the cached root token')
+  assert.equal(first.workspace?.activity?.[0]?.running, undefined, 'the first frame cannot reuse the cached Working fact')
+  assert.equal(first.workspace?.activity?.[0]?.attention, 'unknown', 'the first frame cannot reuse the cached Need fact')
+})
+
+test('an Inspector-first publication upgrades to a full frame when live Activity or eligibility changed', async () => {
+  let live = true
+  const eligible: readonly SessionBrowserAnswerEligibility[] = [{ sessionId: CURRENT, kind: 'question', live: true }]
+  const snapshots: SessionBrowserReadSnapshot[] = []
+  const inspectorOnly: Array<boolean | undefined> = []
+  let reportSelection: ((selection: { sessionId: string; origin: 'browse' | 'search' } | undefined) => void) | undefined
+  const presentation: SessionBrowserPresentation = {
+    open: request => {
+      reportSelection = request.onInspectorSelection
+      return {
+        isDisposed: () => false,
+        setSnapshot: (snapshot, options) => { snapshots.push(snapshot); inspectorOnly.push(options?.inspectorOnly) },
+        close: () => { request.onClose() },
+      }
+    },
+    notify: () => {},
+  }
+  const h = harness({
+    currentSessionId: CURRENT,
+    inspector: true,
+    nativePresentation: presentation,
+    initialFacts: [activityFact(CURRENT, {
+      running: true,
+      pendingKinds: ['question'],
+      continuedQuestionCallIds: [],
+      attention: 'question',
+      attentionSourceState: 'known',
+    })],
+    eligibility: () => live ? eligible : [],
+  })
+  await h.runSessions('')
+  await waitUntil(() => snapshots.at(-1)?.workspace?.activity?.[0]?.running === true, 'the positive frame lands')
+  reportSelection?.({ sessionId: CURRENT, origin: 'browse' })
+  await waitUntil(() => h.facts.inspectorSources[0]?.reads === 1, 'the real Inspector source read starts')
+
+  live = false
+  h.facts.observations[0]!.replaceFactsSilently([activityFact(CURRENT)])
+  const before = snapshots.length
+  h.facts.inspectorSources[0]!.resolveNext(inspectorCut(CURRENT, 1))
+  await waitUntil(() => snapshots.length > before, 'the Inspector result publishes')
+  assert.notEqual(inspectorOnly[before], true, 'a semantic change cannot be mislabeled inspector-only')
+  assert.deepEqual(snapshots[before]?.workspace?.answerEligibility, [])
+  assert.equal(snapshots[before]?.workspace?.activity?.[0]?.running, undefined)
+  assert.equal(snapshots[before]?.workspace?.activity?.[0]?.attention, 'unknown')
+
+  const beforeClear = snapshots.length
+  reportSelection?.(undefined)
+  await waitUntil(() => snapshots.length > beforeClear, 'a genuine Inspector-only clear publishes')
+  assert.equal(inspectorOnly.at(-1), true, 'the existing Inspector-only optimization survives unchanged semantics')
 })
 
 test('closing the workspace disposes the ONE Activity observation and publishes nothing', async () => {
@@ -1615,10 +1708,16 @@ test('a failed Activity observation is ONE nonfatal line and keeps the roster an
 })
 
 test('a stale Activity revision never paints onto a newer accepted roster', async () => {
+  const continued = activityFact(CURRENT, {
+    running: false,
+    continuedQuestionCallIds: ['call-continued'],
+    attention: 'question',
+    attentionSourceState: 'known',
+  })
   const h = harness({
     currentSessionId: CURRENT,
-    initialFacts: [questionFact(CURRENT)],
-    eligibility: () => [{ sessionId: CURRENT, kind: 'question', live: true }],
+    initialFacts: [continued],
+    eligibility: () => [],
   })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('Needs attention'), 'the first revision facts paint')
@@ -1634,7 +1733,7 @@ test('a stale Activity revision never paints onto a newer accepted roster', asyn
   // The CURRENT revision's own publication applies truthfully.
   observation.publish([activityFact(CURRENT, { attention: 'none', attentionSourceState: 'known' })], acceptedRevision)
   await waitUntil(() => !h.view().includes('Needs attention'), 'the current revision facts repaint')
-  observation.publish([questionFact(CURRENT)], acceptedRevision)
+  observation.publish([continued], acceptedRevision)
   await waitUntil(() => h.view().includes('Needs attention'), 'the current revision re-proves the need')
 })
 

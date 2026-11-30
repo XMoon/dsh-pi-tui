@@ -25,7 +25,7 @@ import type { ApprovalRequestListener, UserQuestionProvider } from '../../src/ru
 
 type QuestionListener = (
   this: unknown,
-  request: { questions: readonly { id?: string; question: string; options?: readonly { label: string }[] }[]; wait?: { callId?: unknown; timed?: unknown }; signal?: AbortSignal },
+  request: { questions: readonly { id?: string; question: string; intent?: { readonly kind?: string }; options?: readonly { label: string }[] }[]; wait?: { callId?: unknown; timed?: unknown }; signal?: AbortSignal },
   next: () => Promise<AskUserQuestionAnswer>,
 ) => Promise<AskUserQuestionAnswer>
 
@@ -90,11 +90,21 @@ function createDelivery(initialSessionId: string | undefined = 'session-1'): {
   delivery: ReturnType<typeof createSplitClientInteractionDelivery>
   setSessionId(sessionId: string | undefined): void
   notifyCommittedSession(): void
+  setGeneration(id: number | undefined): void
 } {
   const seat = new EventSeat()
+  let generation: { readonly id: number } | undefined = { id: 1 }
+  const generationListeners = new Set<() => void>()
   const delivery = createSplitClientInteractionDelivery({
     remote: seat as unknown as SplitClientInteractionEventsSource,
     sessions: new SessionSeat(),
+    generation: {
+      getSnapshot: () => generation,
+      subscribe: (listener) => {
+        generationListeners.add(listener)
+        return () => { generationListeners.delete(listener) }
+      },
+    },
   })
   let currentSessionId: string | undefined = initialSessionId
   const listeners = new Set<() => void>()
@@ -110,6 +120,10 @@ function createDelivery(initialSessionId: string | undefined = 'session-1'): {
     delivery,
     setSessionId: (sessionId: string | undefined) => { currentSessionId = sessionId },
     notifyCommittedSession: () => { for (const listener of [...listeners]) listener() },
+    setGeneration: (id) => {
+      generation = id === undefined ? undefined : { id }
+      for (const listener of [...generationListeners]) listener()
+    },
   }
 }
 
@@ -245,6 +259,7 @@ test('an unbound delivery keeps the legacy immediate forward (TSP split)', async
   const delivery = createSplitClientInteractionDelivery({
     remote: seat as unknown as SplitClientInteractionEventsSource,
     sessions: new SessionSeat(),
+    generation: { getSnapshot: () => ({ id: 1 }), subscribe: () => () => {} },
   })
   // No committed-Session authority is installed: this is the TSP split path,
   // whose native modal seat keeps its own admission. The root must forward
@@ -264,6 +279,7 @@ test('a request whose owner has no Session takes the official fail-closed next p
   const delivery = createSplitClientInteractionDelivery({
     remote: seat as unknown as SplitClientInteractionEventsSource,
     sessions: { scopeOf: () => undefined },
+    generation: { getSnapshot: () => ({ id: 1 }), subscribe: () => () => {} },
   })
   let nextCalls = 0
   const result = await seat.emitQuestion({ questions: QUESTIONS }, async () => {
@@ -631,4 +647,68 @@ test('root disposal while the admission wait is still pending withholds the invo
   assert.equal(settled, false,
     'a request waiting for a surface must be withheld, never answered by the disposal')
   assert.equal(nextCalls, 0)
+})
+
+test('independent Question and Approval invocations expose two tokens and retire only their own identity', async () => {
+  const { seat, delivery } = createDelivery()
+  const question = deferred<AskUserQuestionAnswer>()
+  const approval = deferred<unknown>()
+  delivery.attachSurface(1, {
+    onQuestion: async () => await question.promise,
+    onApproval: async () => await approval.promise,
+  })
+  const questionResult = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'q-live' } }, async () => CANCEL)
+  const approvalResult = seat.emitApproval({ toolName: 'bash', callId: 'a-live' }, async () => 'next')
+  await tick()
+  assert.deepEqual(delivery.currentEligibleRequests().map(token => token.kind), ['question', 'approval'])
+  question.resolve(PROCEED)
+  await questionResult
+  assert.deepEqual(delivery.currentEligibleRequests().map(token => token.kind), ['approval'])
+  approval.resolve('rejected')
+  assert.equal(await approvalResult, 'rejected')
+  assert.deepEqual(delivery.currentEligibleRequests(), [])
+  delivery.dispose()
+})
+
+test('request abort and generation loss retire eligibility synchronously without changing invocation settlement', async () => {
+  const { seat, delivery, setGeneration } = createDelivery()
+  const controller = new AbortController()
+  const held = deferred<AskUserQuestionAnswer>()
+  delivery.attachSurface(1, {
+    onQuestion: async () => await held.promise,
+    onApproval: () => 'rejected',
+  })
+  const result = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'q-generation' }, signal: controller.signal }, async () => CANCEL)
+  result.catch(() => {})
+  await tick()
+  assert.equal(delivery.currentEligibleRequests().length, 1)
+  setGeneration(undefined)
+  assert.deepEqual(delivery.currentEligibleRequests(), [], 'generation loss retires the token before the invocation finally')
+  setGeneration(2)
+  assert.deepEqual(delivery.currentEligibleRequests(), [])
+  controller.abort(new Error('request aborted'))
+  await assert.rejects(result, /request aborted/u)
+  delivery.dispose()
+})
+
+test('only a non-empty wholly plan-review invocation carries the narrow subtype', async () => {
+  const { seat, delivery } = createDelivery()
+  const held = deferred<AskUserQuestionAnswer>()
+  delivery.attachSurface(1, {
+    onQuestion: async () => await held.promise,
+    onApproval: () => 'rejected',
+  })
+  const result = seat.emitQuestion({
+    questions: [
+      { id: 'q1', question: 'Plan?', intent: { kind: 'plan-review' } },
+      { id: 'q2', question: 'Also plan?', intent: { kind: 'plan-review' } },
+    ],
+    wait: { callId: 'q-plan' },
+  }, async () => CANCEL)
+  result.catch(() => {})
+  await tick()
+  assert.equal(delivery.currentEligibleRequests()[0]?.subtype, 'plan-review')
+  held.resolve(PROCEED)
+  await result
+  delivery.dispose()
 })

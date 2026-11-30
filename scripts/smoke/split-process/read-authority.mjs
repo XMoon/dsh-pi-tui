@@ -185,20 +185,20 @@ export async function runReadAuthority(context) {
       assertNoHostWrite(sessionX, writesBefore, 'UA read of X')
 
       // ── PR1: the ONE per-open INCREMENTAL Activity observation over the SAME
-      //    real generated Client wire. It must publish the official running
-      //    projection with the roster, discover X's real pending question
-      //    without a Gateway state sample per row, promote it to an exact pair,
-      //    and NEVER take an all-roster sample.
+      //    real generated Client wire. The initial official list owns running;
+      //    only already-bound rows may receive an exact continued-Question read.
+      //    This probe composes no root interaction-delivery token, so it must not
+      //    turn X's open forwarded Question into a continued/Needs candidate.
       // A short window keeps the real timed question answerable for the rest of
       // this scene while still draining a 2-row corpus many times over.
       const activityNonce = signalProbe(clientA, { op: 'activity', windowMs: 3_000 })
       const activity = await waitProbe(clientA, activityNonce,
         record => record.phase === 'activity-result', 'UA activity observation result', 60_000)
       const counters = activity.counters ?? {}
-      assert(typeof counters.state === 'number' && counters.state >= 1,
-        `UA the observation never sampled the current Session: ${JSON.stringify(counters)}`)
+      assert.equal(counters.state, 0,
+        `UA the initial generation must not run state recovery: ${JSON.stringify(counters)}`)
       assert(typeof counters.projections === 'number' && counters.projections >= 1,
-        `UA the observation never discovered an ordinary row: ${JSON.stringify(counters)}`)
+        `UA the observation never exact-read an already-bound row: ${JSON.stringify(counters)}`)
       assert(counters.peak <= 4,
         `UA the observation exceeded the fixed actual unary capacity: ${JSON.stringify(counters)}`)
       assert(counters.state <= 4,
@@ -213,11 +213,12 @@ export async function runReadAuthority(context) {
       const xFacts = activitySnapshots
         .map(snapshot => (snapshot.facts ?? []).find(fact => fact.sessionId === sessionX))
         .filter(fact => fact !== undefined)
-      assert(xFacts.some(fact => fact.attention === 'question' && fact.attentionSourceState === 'known'),
-        `UA the incremental observation never discovered X's real pending question: ${JSON.stringify(xFacts)}`)
-      const xQuestionFact = xFacts.find(fact => fact.attention === 'question')
-      assert(xQuestionFact.running === true,
-        `UA the observation's running fact for X was ${JSON.stringify(xQuestionFact.running)}`)
+      assert.ok(xFacts.every(fact => fact.pendingKinds === undefined
+        && !(Array.isArray(fact.continuedQuestionCallIds) && fact.continuedQuestionCallIds.length > 0)
+        && fact.attention === 'unknown'),
+        `UA the incremental probe fabricated a pending/continued fact without the root token: ${JSON.stringify(xFacts)}`)
+      assert.equal(xFacts.find(fact => fact.sessionId === sessionX)?.running, true,
+        'UA the official list still owns X running truth')
       assert(typeof rosterSnapshot.rosterRevision === 'number'
         && typeof rosterSnapshot.revision === 'number',
       'UA the observation snapshot carries no separate roster/activity revisions')
@@ -626,8 +627,8 @@ export async function runReadAuthority(context) {
         const coldCalls = (hostSessionEvents(dshHome, sessionX) ?? [])
           .filter(event => event.type === 'tool/call' && event.data?.callId === callId)
         assert(coldCalls.length === 1, 'UA the cold session was migrated or re-triggered')
-        // The incremental observation over the cold rows publishes the same
-        // continued fact (real state/projections via the production adapter).
+        // The incremental observation over cold rows must not scan the persisted
+        // continued Question. The explicit exact read above is the positive control.
         const activityNonce = signalProbe(cold.client, { op: 'activity', windowMs: 4_000 })
         // The probe's `activity-snapshot` records carry only the revisions; the
         // FACTS live in the `activity-result.snapshots` array (one snapshot per
@@ -635,11 +636,16 @@ export async function runReadAuthority(context) {
         const activityResult = await waitProbe(cold.client, activityNonce,
           record => record.phase === 'activity-result', 'UA cold activity result', 60_000)
         const activitySnap = (activityResult.snapshots ?? []).find(record =>
-          (record.facts ?? []).some(entry => entry.sessionId === sessionX
-            && Array.isArray(entry.continuedQuestionCallIds)
-            && entry.continuedQuestionCallIds.includes(callId)))
+          (record.facts ?? []).some(entry => entry.sessionId === sessionX))
         assert(activitySnap !== undefined,
-          `UA cold incremental observation never published the continued fact: ${JSON.stringify(activityResult.counters)}`)
+          `UA cold incremental observation published no row: ${JSON.stringify(activityResult.counters)}`)
+        assert.equal(activityResult.counters?.state, 0,
+          `UA cold observation dispatched state: ${JSON.stringify(activityResult.counters)}`)
+        assert.equal(activityResult.counters?.projections, 0,
+          `UA cold observation dispatched projections: ${JSON.stringify(activityResult.counters)}`)
+        const coldFact = activitySnap.facts.find(entry => entry.sessionId === sessionX)
+        assert.equal(coldFact.continuedQuestionCallIds, undefined,
+          'UA cold observation fabricated a continued candidate')
         trace('ua-05c', {
           oldHostPid: hostBefore.hostPid,
           newHostPid: coldHost.ready.pid,

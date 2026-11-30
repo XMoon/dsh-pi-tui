@@ -107,6 +107,7 @@ export interface SplitClientSurfaceInteraction {
 export interface ForwardedAnswerEligibility {
   readonly sessionId: string
   readonly kind: 'question' | 'approval'
+  readonly subtype?: 'plan-review'
   readonly live: true
 }
 

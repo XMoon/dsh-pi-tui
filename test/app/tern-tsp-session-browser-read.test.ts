@@ -832,16 +832,16 @@ test('a failed resume attempt re-enables the panel and each intent settles indep
   await waitUntil('the retry settles pending', () => presentation.latest()?.resumePending === false, 3_000)
 })
 
-test('an explicit refresh re-opens the ONE Activity observation so unfinished discovery is retried', async (t) => {
-  const observations: Array<{ disposed: number }> = []
+test('an explicit refresh retries admissible work on the SAME Activity observation', async (t) => {
+  const observations: Array<{ disposed: number; refreshed: number }> = []
   const facts: SessionWorkspaceFactsPort = {
     readActivity: async () => [],
     observeActivity: () => {
-      const record = { disposed: 0 }
+      const record = { disposed: 0, refreshed: 0 }
       observations.push(record)
       return {
         setRoster() {},
-        setPriorityIds() {},
+        refresh: () => { record.refreshed += 1 },
         getSnapshot: () => ({ rosterRevision: 0, revision: 0, facts: [] }),
         subscribe: () => () => {},
         dispose: () => { record.disposed += 1 },
@@ -865,8 +865,9 @@ test('an explicit refresh re-opens the ONE Activity observation so unfinished di
   owner.open()
   assert.equal(observations.length, 1, 'opening starts exactly ONE observation')
   owner.refresh()
-  assert.equal(observations[0]!.disposed, 1, 'the explicit refresh disposes the unfinished observation')
-  assert.equal(observations.length, 2, 'the refresh re-opens exactly ONE observation so failed discovery retries')
+  assert.equal(observations[0]!.refreshed, 1, 'the explicit refresh retries only currently admissible targets')
+  assert.equal(observations[0]!.disposed, 0, 'the explicit refresh keeps the one observation alive')
+  assert.equal(observations.length, 1, 'the refresh does not recreate a cold scanner')
 })
 
 test('R17 an explicit refresh owns exactly ONE projection chain and an older chain cannot overwrite it', async (t) => {

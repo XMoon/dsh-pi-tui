@@ -14,10 +14,9 @@
  * Two activity consumers exist and they are NOT interchangeable:
  *
  * - {@link SessionWorkspaceFactsPort.observeActivity} is the ONE per-open
- *   incremental observation the Session Browser runs. It schedules bounded
- *   per-id exact reads from the caller's roster, publishes provisional
- *   unknowns immediately and commits each measured row as it lands. It never
- *   blocks a roster publication on a whole-corpus sample.
+ *   incremental observation the Session Browser runs. It publishes the official
+ *   running projection and observes only already-bound continued-Question
+ *   candidates; unbound historical rows remain unknown without Activity IO.
  * - {@link SessionWorkspaceFactsPort.readActivity} keeps the EXACT precise
  *   sample semantics for the qualification probe and focused reads: one
  *   complete, fenced answer for an explicit row list.
@@ -146,30 +145,30 @@ export interface ActivityObservationSnapshot {
 /**
  * The ONE per-open incremental Activity observation.
  *
- * The handle owns its scheduling (bounded exact reads, priority lane and
- * background discovery) and its lifecycle. Its single caller-owned input is the
- * roster: `setRoster` commits identity/epoch changes BEFORE emitting any
- * callback, a removed id loses every fact and every queued/in-flight read
- * immediately, and an unrelated roster update never invalidates unrelated rows.
+ * The handle owns event-driven binding observation, bounded targeted recovery
+ * and its lifecycle. Its single caller-owned input is the roster: `setRoster`
+ * commits identity/epoch changes BEFORE emitting any callback, a removed id
+ * loses every fact and every queued/in-flight read immediately, and an unrelated
+ * roster update never invalidates unrelated rows.
  */
 export interface ActivityObservation {
   /** Commit one accepted roster revision. `rows` are the caller's main-Session
-   *  rows in display order; `currentSessionId` only raises the current
-   *  Session's read priority (it grants no fact). Identity/epoch changes are
-   *  committed before listeners run. */
+   *  rows in display order; `currentSessionId` only admits one bounded running
+   *  recovery for that row (it grants no positive fact). Identity/epoch changes
+   *  are committed before listeners run. */
   setRoster(
     rows: readonly SessionSummary[],
     rosterRevision: number,
     currentSessionId: string | undefined,
   ): void
-  /** The current root answer-eligibility ids: a scheduling hint ONLY. It never
-   *  authorizes a Needs row and it never classifies a pending kind. */
-  setPriorityIds(ids: ReadonlySet<string>): void
+  /** Retry only currently admissible bound/running targets after an explicit
+   *  user refresh. Backends without queued reads may omit this. */
+  refresh?(): void
   getSnapshot(): ActivityObservationSnapshot
-  /** Coalesced invalidation callback; the scheduling boundary is the owner's. */
+  /** Coalesced invalidation callback; the publication boundary is the owner's. */
   subscribe(listener: () => void): () => void
   /** Mark disposed before any callback, unsubscribe, abort requests and clear
-   *  timers/queues exactly once. */
+   *  queued work exactly once. */
   dispose(): void
 }
 

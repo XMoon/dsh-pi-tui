@@ -144,6 +144,9 @@ interface ActiveRead {
   listSubscription: (() => void) | undefined
   answerEligibility: readonly SessionBrowserAnswerEligibility[] | undefined
   eligibilitySubscription: (() => void) | undefined
+  /** Reentrancy fence for live eligibility/Activity getters that may notify
+   *  synchronously while the shared publication is already being assembled. */
+  publicationDepth: number
   resumePending: boolean
   readonly resumeSettlement: Promise<SessionBrowserResumeSettlement>
   readonly resolveResume: (outcome: SessionBrowserResumeSettlement) => void
@@ -306,15 +309,41 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
 
   const publish = (panel: ActiveRead, initialQuery?: string, inspectorOnly = false): void => {
     if (!isActive(panel)) return
-    // The ONE publication boundary: an accepted roster/search state can never
-    // carry an Inspector cut for a target it no longer admits. Reconcile BEFORE
-    // snapshot construction so the first publication of the new state is clean.
-    reconcileInspectorSelection(panel)
-    const options = initialQuery === undefined && !inspectorOnly ? undefined : {
-      ...(initialQuery === undefined ? {} : { initialQuery }),
-      ...(inspectorOnly ? { inspectorOnly: true } : {}),
+    panel.publicationDepth += 1
+    try {
+      const previousActivity = activityProvenanceOf(panel)
+      const previousEligibility = panel.answerEligibility
+      // Eligibility and Activity are independent official subscriptions. Their
+      // callbacks can arrive in either order, so the shared boundary reads both
+      // LIVE snapshots instead of relabelling either callback's cached cut.
+      const readEligibility = options.forwardedAnswerEligibility
+      panel.answerEligibility = readEligibility === undefined ? undefined : [...readEligibility()]
+      panel.activitySnapshot = panel.activityHandle?.getSnapshot()
+      const currentActivity = activityProvenanceOf(panel)
+      const activityChanged = previousActivity.activityRevision !== currentActivity.activityRevision
+        || previousActivity.activityRosterRevision !== currentActivity.activityRosterRevision
+        || previousActivity.activityError !== currentActivity.activityError
+      const eligibilityChanged = previousEligibility === undefined || panel.answerEligibility === undefined
+        ? previousEligibility !== panel.answerEligibility
+        : previousEligibility.length !== panel.answerEligibility.length
+          || previousEligibility.some((entry, index) => {
+            const current = panel.answerEligibility?.[index]
+            return current === undefined || entry.sessionId !== current.sessionId
+              || entry.kind !== current.kind || entry.subtype !== current.subtype || entry.live !== current.live
+          })
+      // The ONE publication boundary: an accepted roster/search state can never
+      // carry an Inspector cut for a target it no longer admits. Reconcile BEFORE
+      // snapshot construction so the first publication of the new state is clean.
+      reconcileInspectorSelection(panel)
+      const effectiveInspectorOnly = inspectorOnly && !activityChanged && !eligibilityChanged
+      const snapshotOptions = initialQuery === undefined && !effectiveInspectorOnly ? undefined : {
+        ...(initialQuery === undefined ? {} : { initialQuery }),
+        ...(effectiveInspectorOnly ? { inspectorOnly: true } : {}),
+      }
+      panel.handle?.setSnapshot(snapshotOf(panel), snapshotOptions)
+    } finally {
+      panel.publicationDepth -= 1
     }
-    panel.handle?.setSnapshot(snapshotOf(panel), options)
   }
 
   // ── Selected-Session Inspector lifecycle ──────────────────────────────────
@@ -1089,23 +1118,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const handle = facts.observeActivity(panel.controller.signal)
     panel.activityHandle = handle
     panel.activityUnsubscribe = handle.subscribe(() => { onActivityChanged(panel) })
-    handle.setPriorityIds(eligibleIdsOf(panel))
     if (panel.listRevision > 0) {
       handle.setRoster(panel.rosterRows, panel.listRevision, panel.subject.currentSessionId)
     }
-  }
-
-  /** ONE explicit refresh re-opens the observation: rows whose discovery never
-   *  completed (denied/unavailable/cancelled) are retried, while the adapter's
-   *  successful receipts still answer an unchanged source without a read. */
-  const restartActivityObservation = (panel: ActiveRead): void => {
-    if (!isActive(panel) || panel.activityHandle === undefined) return
-    panel.activityUnsubscribe?.()
-    panel.activityUnsubscribe = undefined
-    const previous = panel.activityHandle
-    panel.activityHandle = undefined
-    previous.dispose()
-    startActivityObservation(panel)
   }
 
   /** One Activity publication from the observation: accepted only while it was
@@ -1116,11 +1131,8 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const snapshot = panel.activityHandle?.getSnapshot()
     if (snapshot === undefined || snapshot.rosterRevision !== panel.listRevision) return
     panel.activitySnapshot = snapshot
-    publish(panel)
+    if (panel.publicationDepth === 0) publish(panel)
   }
-
-  const eligibleIdsOf = (panel: ActiveRead): ReadonlySet<string> =>
-    new Set((panel.answerEligibility ?? []).map(entry => entry.sessionId))
 
   /** Release the ONE Workspace handle of this panel (exactly once). */
   const disposeWorkspaceHandle = (panel: ActiveRead): void => {
@@ -1223,10 +1235,8 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const read = options.forwardedAnswerEligibility
     panel.answerEligibility = read === undefined ? undefined : [...read()]
     // The answer gate repaints in THIS frame (the classification is a fact, not
-    // a deferred animation) and the observation re-reads ONLY the affected ids:
-    // an eligibility change never triggers a roster read.
-    panel.activityHandle?.setPriorityIds(eligibleIdsOf(panel))
-    publish(panel)
+    // a deferred animation); eligibility never triggers Activity or roster IO.
+    if (panel.publicationDepth === 0) publish(panel)
   }
 
   /** One ready official roster from either list path. `initial` is the open's
@@ -1468,6 +1478,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         listSubscription: undefined,
         answerEligibility: undefined,
         eligibilitySubscription: undefined,
+        publicationDepth: 0,
         listState: 'loading',
         listError: undefined,
         listRevision: 0,
@@ -1562,7 +1573,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         retire(panel, false)
         return handle
       }
-      panel.handle.setSnapshot(snapshotOf(panel))
+      publish(panel)
       if (!isActive(panel)) return handle
       // An explicit initial query is the OPENING input, not a list-settlement
       // effect: the search editor must be live (and editable) before any Host
@@ -1572,16 +1583,18 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         publish(panel, openOptions.initialQuery)
       }
       startWorkspaceFollow(panel)
+      // Subscribe before the first read so an eligibility change cannot land in
+      // the gap between a cached view and its subscription.
+      const subscribeEligibility = options.subscribeForwardedAnswerEligibility
+      if (subscribeEligibility !== undefined) {
+        panel.eligibilitySubscription = subscribeEligibility(() => refreshAnswerEligibility(panel))
+      }
       panel.answerEligibility = options.forwardedAnswerEligibility === undefined
         ? undefined
         : [...options.forwardedAnswerEligibility()]
       // The ONE incremental Activity observation exists for the whole panel
       // lifetime; the first roster commit follows in the list path.
       startActivityObservation(panel)
-      const subscribeEligibility = options.subscribeForwardedAnswerEligibility
-      if (subscribeEligibility !== undefined) {
-        panel.eligibilitySubscription = subscribeEligibility(() => refreshAnswerEligibility(panel))
-      }
       startList(panel)
       return handle
     },
@@ -1591,7 +1604,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         clearTimeout(active.refreshTimer)
         active.refreshTimer = undefined
       }
-      restartActivityObservation(active)
+      active.activityHandle?.refresh?.()
       startRefresh(active)
     },
     dispose() {
