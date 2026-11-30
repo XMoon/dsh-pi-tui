@@ -25,6 +25,13 @@ type WorkEvent = Record<string, any>
 const GRANT_KEY = 'llm-pi-ai/f7b-grant'
 const API_KEY_KEY = 'llm-pi-ai/f7b-api-key'
 const ORPHAN_KEY = 'other-plugin/f7b-orphan'
+const SEEDED_SECRET_VALUES = [
+  'f7b-grant-token-sentinel-20261112',
+  'f7b-api-key-value-sentinel-20261112',
+  'f7b-env-value-sentinel-20261112',
+  'f7b-orphan-token-sentinel-20261112',
+  'f7b-account-token-sentinel-20261112',
+]
 const ACCOUNT_KEY = 'deepseek-account-platform/default'
 
 const SETTINGS_CATEGORIES = [
@@ -292,6 +299,11 @@ test('clearing exact stored records updates a second Client while the Account ro
     expect(finalList).not.toContain(GRANT_KEY)
     expect(finalList).not.toContain(ORPHAN_KEY)
     expect(finalList).not.toContain(ACCOUNT_KEY)
+    const capturedCredentialSurfaces = [aList, bList, bAfterRefresh, accountFrame, finalList]
+    for (const value of SEEDED_SECRET_VALUES) {
+      expect(capturedCredentialSurfaces.some(frame => frame.includes(value)),
+        'a credential secret value appeared in a captured safe UI surface').toBe(false)
+    }
 
     await leaveWorkspace(clientA, 'A final Account exit')
     await submitCommand(clientA, '/logout deepseek-account', 'A final Account deep link')

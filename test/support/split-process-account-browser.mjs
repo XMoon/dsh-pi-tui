@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 const ACCOUNT_GRANT = 'p3b-account-grant'
 const F7B_ACCOUNT_GRANT = 'f7b-account-token-sentinel-20261112'
 const ACCOUNT_PROFILE = 'M6 Account'
+const BROWSER_CLOSE_TIMEOUT_MS = 10_000
 
 function assert(condition, message) {
   if (!condition) throw new Error(message)
@@ -424,7 +425,7 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
   }
 }
 
-export function createAccountBrowser({ platform, captureKernelIdentity, browserProcessTerminal, onLaunchPending, onCheckpoint } = {}) {
+export function createAccountBrowser({ platform, captureKernelIdentity, browserProcessTerminal, onCheckpoint } = {}) {
   const facts = {
     launchInvoked: false,
     launchPending: false,
@@ -437,6 +438,7 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
     browserGone: false,
     navigationPending: false,
     navigationSettled: false,
+    closeConfirmationSettled: null,
     toolVersions: null,
     operationsJoined: 0,
   }
@@ -446,16 +448,25 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
   let browser
   let context
   let navigationPromise
-  let closing = false
   let closePromise
   let admissionOpen = true
   const operations = new Set()
 
   function track(operation) {
     if (!admissionOpen) throw new Error('the Browser resource admission is closed')
-    const promise = (async () => operation())()
+    let resolveOperation
+    let rejectOperation
+    const promise = new Promise((resolve, reject) => {
+      resolveOperation = resolve
+      rejectOperation = reject
+    })
     operations.add(promise)
     void promise.finally(() => operations.delete(promise)).catch(() => undefined)
+    try {
+      resolveOperation(operation())
+    } catch (error) {
+      rejectOperation(error)
+    }
     return promise
   }
 
@@ -465,35 +476,77 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
     platform: platform.observation(),
   })
 
+  const waitForBrowserTerminal = async () => {
+    assert(typeof browserProcessTerminal === 'function', 'the Browser has no kernel terminal observer')
+    const deadline = Date.now() + BROWSER_CLOSE_TIMEOUT_MS
+    for (;;) {
+      const terminal = browserProcessTerminal(facts.browserPid, facts.browserBirth)
+      facts.browserTerminal = terminal
+      if (terminal === 'gone' || terminal === 'reused') return terminal
+      if (Date.now() >= deadline) throw new Error(`the Browser process terminal state is ${terminal}`)
+      await sleep(50)
+    }
+  }
+
+  const closeBrowserResource = async (resource, label, abnormal, closePromises) => {
+    const promise = Promise.resolve().then(() => resource.close())
+    closePromises.push(promise)
+    if (!abnormal) {
+      await promise
+      return false
+    }
+    let timer
+    let timedOut = false
+    try {
+      await Promise.race([
+        promise,
+        new Promise((resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            reject(new Error(`${label} close did not settle within ${String(BROWSER_CLOSE_TIMEOUT_MS)}ms`))
+          }, BROWSER_CLOSE_TIMEOUT_MS)
+        }),
+      ])
+      return false
+    } catch (error) {
+      if (!timedOut) throw error
+      return true
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   const ensureStarted = async () => {
-    if (browser !== undefined) return
+    if (browserServer !== undefined) return
     if (launchPromise !== undefined) return await launchPromise
     inputs ??= browserInputs()
     facts.toolVersions = inputs.versions
     facts.launchPending = true
     facts.launchInvoked = true
     launchPromise = track(async () => {
+      let server
       try {
-        browserServer = await inputs.playwright.chromium.launchServer({
+        server = await inputs.playwright.chromium.launchServer({
           host: '127.0.0.1',
           port: 0,
           headless: true,
         })
-        const child = browserServer.process()
-        facts.browserPid = child.pid
-        facts.browserBirth = captureKernelIdentity?.(child.pid) ?? null
-        assert(facts.browserBirth !== null, 'the Browser process has no captured kernel identity')
-        await onLaunchPending?.()
-        facts.launchSettled = true
-        facts.launchPending = false
-        publish()
-        return browserServer
       } catch (error) {
         facts.launchFailed = true
         facts.launchPending = false
         publish()
         throw error
       }
+      browserServer = server
+      facts.launchSettled = true
+      facts.launchPending = false
+      publish()
+      const child = server.process()
+      facts.browserPid = child.pid
+      facts.browserBirth = captureKernelIdentity?.(child.pid) ?? null
+      assert(facts.browserBirth !== null, 'the Browser process has no captured kernel identity')
+      publish()
+      return server
     })
     publish('account-browser-launch-pending')
     return await launchPromise
@@ -502,6 +555,16 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
   const openPage = async () => {
     await ensureStarted()
     return await track(async () => {
+      if (context !== undefined) {
+        const ownedContext = context
+        await ownedContext.close()
+        context = undefined
+      }
+      if (browser !== undefined) {
+        const ownedBrowser = browser
+        await ownedBrowser.close()
+        browser = undefined
+      }
       browser = await inputs.playwright.chromium.connect(browserServer.wsEndpoint())
       context = await browser.newContext({ viewport: { width: 1400, height: 900 } })
       return await context.newPage()
@@ -588,42 +651,81 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
     observation() {
       return { ...facts, platform: platform.observation() }
     },
-    async close() {
+    async close({ abnormal = false } = {}) {
       if (closePromise !== undefined) return await closePromise
-      closing = true
       admissionOpen = false
       closePromise = (async () => {
         platform.interruptHeldAuthorize()
-        const producers = [launchPromise, navigationPromise, ...operations].filter(promise => promise !== undefined)
+        const producers = [...new Set([launchPromise, navigationPromise, ...operations]
+          .filter(promise => promise !== undefined))]
         await Promise.allSettled(producers)
         facts.operationsJoined = producers.length
         launchPromise = undefined
         navigationPromise = undefined
         if (browserServer !== undefined) {
-          assert(typeof browserProcessTerminal === 'function', 'the Browser has no kernel terminal observer')
           const child = browserServer.process()
           if (child.pid !== facts.browserPid) throw new Error('the BrowserServer process handle is not the captured Browser')
+        }
+        const closePromises = []
+        let forced = false
+        if (context !== undefined) {
+          forced = await closeBrowserResource(context, 'Browser context', abnormal, closePromises)
+        }
+        if (!forced && browser !== undefined) {
+          forced = await closeBrowserResource(browser, 'Browser connection', abnormal, closePromises)
+        }
+        if (!forced && browserServer !== undefined) {
+          forced = await closeBrowserResource(browserServer, 'BrowserServer', abnormal, closePromises)
+        }
+        if (forced) {
+          assert(browserServer !== undefined, 'the forced Browser terminal has no owned BrowserServer')
+          assert(typeof browserProcessTerminal === 'function', 'the Browser has no kernel terminal observer')
+          const child = browserServer.process()
+          if (child.pid !== facts.browserPid) throw new Error('the forced Browser terminal handle is not the captured Browser')
+          const before = browserProcessTerminal(facts.browserPid, facts.browserBirth)
+          facts.browserTerminal = before
+          if (before === 'live') {
+            try {
+              if (child.kill('SIGKILL') === false) throw new Error('the owned Browser process signal was not sent')
+            } catch (error) {
+              if (error?.code !== 'ESRCH') throw error
+            }
+          } else if (before !== 'gone' && before !== 'reused') {
+            throw new Error(`the owned Browser process identity is ${before} before the forced signal`)
+          }
+          await waitForBrowserTerminal()
+          // The forced process terminal is the owned proof. A public close that
+          // was already hung on the same resource is allowed to stay unsettled;
+          // record that fact instead of waiting on that confirmation forever.
+          let timer
+          let settled = true
           try {
-            child.kill('SIGKILL')
-          } catch (error) {
-            if (error?.code !== 'ESRCH') throw error
+            await Promise.race([
+              Promise.allSettled(closePromises),
+              new Promise(resolve => {
+                timer = setTimeout(() => {
+                  settled = false
+                  resolve()
+                }, BROWSER_CLOSE_TIMEOUT_MS)
+              }),
+            ])
+          } finally {
+            clearTimeout(timer)
           }
-          const deadline = Date.now() + 10_000
-          for (;;) {
-            const terminal = browserProcessTerminal(facts.browserPid, facts.browserBirth)
-            facts.browserTerminal = terminal
-            if (terminal === 'gone' || terminal === 'reused') break
-            if (Date.now() >= deadline) throw new Error(`the Browser process terminal state is ${terminal}`)
-            await sleep(50)
-          }
-          facts.browserGone = true
-          browserServer = undefined
-          context = undefined
-          browser = undefined
+          facts.closeConfirmationSettled = settled
+        } else if (browserServer !== undefined) {
+          await waitForBrowserTerminal()
+          facts.closeConfirmationSettled = true
         } else if (facts.browserPid === null) {
           facts.browserTerminal = 'not-launched'
-          facts.browserGone = true
+          facts.closeConfirmationSettled = true
+        } else {
+          throw new Error('the captured Browser process has no owned BrowserServer')
         }
+        facts.browserGone = true
+        browserServer = undefined
+        context = undefined
+        browser = undefined
         facts.browserClosed = true
         facts.navigationPending = false
         publish()

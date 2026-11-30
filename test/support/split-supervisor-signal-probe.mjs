@@ -1577,7 +1577,15 @@ try {
           }
           if (at === 'account-browser-launch-pending') {
             if (facts.launchInvoked !== true || facts.launchPending !== true
-              || facts.launchSettled === true || facts.launchFailed === true) return undefined
+              || facts.launchSettled === true || facts.launchFailed === true) {
+              fail(`account-browser-launch-pending: missed the real pre-handle launch window ${JSON.stringify({
+                launchInvoked: facts.launchInvoked,
+                launchPending: facts.launchPending,
+                launchSettled: facts.launchSettled,
+                launchFailed: facts.launchFailed,
+                browserPid: facts.browserPid,
+              })}`)
+            }
           } else {
             if (facts.launchInvoked !== true || facts.launchSettled !== true
               || facts.browserTerminal !== 'open') return undefined
@@ -1906,14 +1914,23 @@ try {
         const facts = current?.accountBrowser
         const note = processNote(current, at)
         if (note === undefined || facts === undefined
-          || note.detail?.workerPid !== killedWorkerPid) {
+          || note.detail?.workerPid !== killedWorkerPid
+          || note.detail?.workerBirth !== current.worker?.birth) {
           fail(`${String(at)}: the live checkpoint closed before the Worker SIGKILL`)
         }
         if (at === 'account-browser-launch-pending') {
-          if (facts.launchInvoked !== true || facts.launchPending !== true || facts.launchSettled === true) {
-            fail('account-browser-launch-pending: the launch producer settled before the Worker SIGKILL')
+          if (facts.launchInvoked !== true || facts.launchPending !== true
+            || facts.launchSettled === true || facts.launchFailed === true) {
+            fail(`account-browser-launch-pending: the real launch producer settled before the Worker SIGKILL ${JSON.stringify({
+              launchInvoked: facts.launchInvoked,
+              launchPending: facts.launchPending,
+              launchSettled: facts.launchSettled,
+              launchFailed: facts.launchFailed,
+              browserPid: facts.browserPid,
+            })}`)
           }
         } else if (facts.launchInvoked !== true || facts.launchSettled !== true
+          || facts.launchFailed === true
           || facts.browserTerminal !== 'open' || facts.platform?.heldRequestActive !== true
           || facts.navigationPending !== true
           || identityLiveness(kernel, facts.browserPid, facts.browserBirth) !== 'live') {
@@ -2358,13 +2375,22 @@ try {
     const facts = receipt.accountBrowser
     const platform = receipt.accountPlatform
     const notes = (receipt.notes ?? []).map(note => note?.event)
-    if (facts?.launchInvoked !== true || (!facts.launchSettled && !facts.launchFailed) || facts.browserClosed !== true
+    const acquiredBrowser = Number.isInteger(facts?.browserPid) && facts.browserPid > 0
+    if (facts?.launchInvoked !== true
+      || (facts.launchSettled === true && !acquiredBrowser)
+      || (acquiredBrowser && (facts.launchSettled !== true || facts.launchFailed === true))
+      || (!facts.launchSettled && !facts.launchFailed) || facts.browserClosed !== true
       || facts.browserGone !== true || !['gone', 'reused', 'not-launched'].includes(facts.browserTerminal)
+      || typeof facts.closeConfirmationSettled !== 'boolean'
       || facts.navigationPending !== false
       || (facts.browserTerminal === 'not-launched'
         ? facts.browserPid !== null
         : typeof facts.browserPid !== 'number' || typeof facts.browserBirth !== 'string')) {
       fail(`${String(at)}: the Browser launch/terminal facts are not proven`)
+    }
+    if (at === 'account-browser-request-active'
+      && (facts.launchSettled !== true || facts.launchFailed !== false || !acquiredBrowser)) {
+      fail('account-browser-request-active: the acquired Browser launch did not settle')
     }
     if (platform?.closeSettled !== true || platform.listenerClosed !== true
       || platform.openSockets !== 0 || platform.heldRequestActive !== false

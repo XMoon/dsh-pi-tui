@@ -204,8 +204,8 @@ let accountBrowser
 let accountHostHold
 let accountSettlementPromise
 let accountSettlementFailure
-let releaseAccountPostHost
-const accountPostHost = new Promise(resolve => { releaseAccountPostHost = resolve })
+let accountBrowserClosedPromise
+let releaseAccountBrowserClosed
 const SUPERVISOR_DIR = fileURLToPath(new URL('.', import.meta.url))
 const PROCESS_PTY_OWNER = fileURLToPath(new URL('./split-process-pty-owner.mjs', import.meta.url))
 const PROCESS_HOST_SCENARIOS = new Set([
@@ -629,16 +629,25 @@ function accountBrowserProcessTerminal(pid, birth) {
   return serializeKernelIdentity(observation.identity) === birth ? 'live' : 'reused'
 }
 
-function settleAccountResources(reason) {
+function accountResourcesPresent() {
+  return accountSettlementPromise !== undefined || accountPlatform !== undefined
+    || accountBrowser !== undefined || accountHostHold !== undefined
+}
+
+function settleAccountResources(reason, { hostOperations = Promise.resolve(), abnormal = false } = {}) {
   if (accountSettlementPromise !== undefined) return accountSettlementPromise
+  if (!accountResourcesPresent()) return Promise.resolve()
   accountAdmissionOpen = false
+  accountBrowserClosedPromise = new Promise(resolve => { releaseAccountBrowserClosed = resolve })
   accountSettlementPromise = (async () => {
     let browser
+    let platform
     try {
       await releaseAccountHostHold(`account-settle:${reason}`)
+      writeReceipt({ accountHostHold: null })
       if (accountBrowser !== undefined) {
         browser = accountBrowser
-        await browser.close()
+        await browser.close({ abnormal })
         accountBrowser = undefined
         writeReceipt({ accountBrowser: { ...(receipt.accountBrowser ?? {}), ...browser.observation() } })
         appendNote('account-browser-closed', { reason: `account-settle:${reason}` })
@@ -646,10 +655,11 @@ function settleAccountResources(reason) {
     } catch (error) {
       accountSettlementFailure = accountSettlementFailure ?? error
     }
-    await accountPostHost
+    releaseAccountBrowserClosed()
+    await hostOperations
     try {
       if (accountPlatform !== undefined) {
-        const platform = accountPlatform
+        platform = accountPlatform
         await platform.close()
         accountPlatform = undefined
         writeReceipt({
@@ -662,6 +672,18 @@ function settleAccountResources(reason) {
       }
     } catch (error) {
       accountSettlementFailure = accountSettlementFailure ?? error
+    }
+    const browserFacts = browser?.observation()
+    const platformFacts = platform?.observation()
+    if (browserFacts !== undefined || platformFacts !== undefined) {
+      writeReceipt({
+        ...(browserFacts === undefined ? {} : {
+          accountBrowser: { ...(receipt.accountBrowser ?? {}), ...browserFacts },
+        }),
+        ...(platformFacts === undefined ? {} : {
+          accountPlatform: { ...(receipt.accountPlatform ?? {}), ...platformFacts },
+        }),
+      })
     }
     if (accountSettlementFailure !== undefined) throw accountSettlementFailure
   })()
@@ -2597,58 +2619,42 @@ async function terminateHost(handle, reason) {
   return handle.exitResult
 }
 
-async function officialStopHost(handle = activeHost, { releasePostHost = true } = {}) {
+async function officialStopHost(handle = activeHost) {
   if (handle === undefined) throw new Error('STOP_HOST: no Host exists in this scene')
-  const accountSettlement = settleAccountResources('STOP_HOST')
-  let result
-  let stopError
+  await assertCrossHomePreRelease(handle, 'STOP_HOST')
+  if (handle.exited) {
+    await assertHostGroupGone(handle, 'STOP_HOST')
+    const result = handle.exitResult ?? { code: handle.child.exitCode, signal: handle.child.signalCode }
+    if (result.code !== 0 || result.signal !== null) {
+      throw new Error(`STOP_HOST: Host had already exited abnormally: ${JSON.stringify(result)}`)
+    }
+    return result
+  }
+  if (handle.child.exitCode !== null || handle.child.signalCode !== null) {
+    const result = await waitForHostClose(handle, 'STOP_HOST pending close', KILL_GRACE_MS)
+    await assertHostGroupGone(handle, 'STOP_HOST')
+    if (result.code !== 0 || result.signal !== null) {
+      throw new Error(`STOP_HOST: official shutdown was abnormal: ${JSON.stringify(result)}`)
+    }
+    if (activeHost === handle) activeHost = undefined
+    syncHostReceipt()
+    return result
+  }
   try {
-    await assertCrossHomePreRelease(handle, 'STOP_HOST')
-    if (handle.exited) {
-      await assertHostGroupGone(handle, 'STOP_HOST')
-      result = handle.exitResult ?? { code: handle.child.exitCode, signal: handle.child.signalCode }
-      if (result.code !== 0 || result.signal !== null) {
-        throw new Error(`STOP_HOST: Host had already exited abnormally: ${JSON.stringify(result)}`)
-      }
-    } else if (handle.child.exitCode !== null || handle.child.signalCode !== null) {
-      result = await waitForHostClose(handle, 'STOP_HOST pending close', KILL_GRACE_MS)
-      await assertHostGroupGone(handle, 'STOP_HOST')
-      if (result.code !== 0 || result.signal !== null) {
-        throw new Error(`STOP_HOST: official shutdown was abnormal: ${JSON.stringify(result)}`)
-      }
-      if (activeHost === handle) activeHost = undefined
-      syncHostReceipt()
-    } else {
-      try {
-        handle.child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`)
-        result = await waitForHostClose(handle, 'STOP_HOST', HOST_SHUTDOWN_GRACE_MS)
-        await assertHostGroupGone(handle, 'STOP_HOST')
-        if (activeHost === handle) activeHost = undefined
-        syncHostReceipt()
-        if (result.code !== 0 || result.signal !== null) {
-          throw new Error(`STOP_HOST: official shutdown was abnormal: ${JSON.stringify(result)}`)
-        }
-      } catch (error) {
-        await terminateHost(handle, 'STOP_HOST timeout').catch(() => undefined)
-        if (activeHost === handle) activeHost = undefined
-        throw error
-      }
+    handle.child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`)
+    const result = await waitForHostClose(handle, 'STOP_HOST', HOST_SHUTDOWN_GRACE_MS)
+    await assertHostGroupGone(handle, 'STOP_HOST')
+    if (activeHost === handle) activeHost = undefined
+    syncHostReceipt()
+    if (result.code !== 0 || result.signal !== null) {
+      throw new Error(`STOP_HOST: official shutdown was abnormal: ${JSON.stringify(result)}`)
     }
+    return result
   } catch (error) {
-    stopError = error
+    await terminateHost(handle, 'STOP_HOST timeout').catch(() => undefined)
+    if (activeHost === handle) activeHost = undefined
+    throw error
   }
-  if (releasePostHost) {
-    releaseAccountPostHost()
-    try {
-      await accountSettlement
-    } catch (error) {
-      stopError = stopError === undefined
-        ? error
-        : new AggregateError([stopError, error], 'STOP_HOST: Account resource settlement failed')
-    }
-  }
-  if (stopError !== undefined) throw stopError
-  return result
 }
 
 async function cleanupSceneRoot(reason) {
@@ -2832,9 +2838,15 @@ async function cleanup(reason, options = {}) {
   cleanupPromise = (async () => {
     let clean = true
     let accountSettlementNoted = false
-    const accountSettlement = settleAccountResources(reason)
+    let releaseAccountHostOperations
+    let accountSettlement
+    if (accountResourcesPresent()) {
+      const hostOperations = new Promise(resolve => { releaseAccountHostOperations = resolve })
+      accountSettlement = settleAccountResources(reason, { hostOperations, abnormal: true })
+    }
     const settleAccounts = async () => {
-      releaseAccountPostHost()
+      releaseAccountHostOperations?.()
+      if (accountSettlement === undefined) return
       try {
         await accountSettlement
       } catch (error) {
@@ -3014,6 +3026,7 @@ async function cleanup(reason, options = {}) {
       } else {
         await reclaimClientFallbackHosts(`cleanup:${reason}:client`)
       }
+      if (accountSettlement !== undefined) await accountBrowserClosedPromise
       for (const handle of [...hosts].reverse()) {
         try {
           // A leader whose OS process already exited is not a live target: its
@@ -3039,6 +3052,7 @@ async function cleanup(reason, options = {}) {
         }
       }
       activeHost = undefined
+      await settleAccounts()
       if (scene !== undefined) {
         // Only the supervisor owns the scene root. A worker crash may leave a
         // tui-test Client behind; the official record files are re-read BEFORE
@@ -5498,9 +5512,6 @@ function accountBrowserOwner() {
       platform: accountPlatform,
       captureKernelIdentity: pid => workerKernelBirth(pid) ?? null,
       browserProcessTerminal: accountBrowserProcessTerminal,
-      onLaunchPending: () => processProbeHold('account-browser-launch-pending', {
-        workerPid: receipt.worker?.pid,
-      }),
       onCheckpoint: (point, detail) => {
         appendNote(point, { ...detail, workerPid: receipt.worker?.pid, workerPpid: receipt.worker?.ppid, workerBirth: receipt.worker?.birth })
         writeReceipt({ accountBrowser: { ...(receipt.accountBrowser ?? {}), point, ...detail, ...accountBrowser?.observation(), workerPid: receipt.worker?.pid } })
@@ -11324,7 +11335,6 @@ async function auditPublicLaunchLedger(reason) {
 }
 
 async function handleFinalize(message) {
-  const accountSettlement = settleAccountResources('FINALIZE')
   if (scene?.kind === 'process') {
     const preconditions = []
     try {
@@ -11453,27 +11463,45 @@ async function handleFinalize(message) {
       hostStopError = hostStopError ?? error
     }
   }
-  // A failed native Client close must not prevent the final Host reclaim.
-  if (activeHost !== undefined) {
+  let releaseAccountHostOperations
+  let accountSettlement
+  if (accountResourcesPresent()) {
+    const hostOperations = new Promise(resolve => { releaseAccountHostOperations = resolve })
+    accountSettlement = settleAccountResources('FINALIZE', { hostOperations })
+  }
+  if (accountSettlement !== undefined) await accountBrowserClosedPromise
+  try {
+    // A failed native Client close must not prevent the final Host reclaim.
+    if (activeHost !== undefined) {
+      try {
+        await officialStopHost(activeHost)
+      } catch (error) {
+        hostStopError = hostStopError ?? error
+      }
+    }
+    for (const handle of hosts) {
+      if (!handle.exited) {
+        try {
+          await terminateHost(handle, 'FINALIZE')
+        } catch (error) {
+          hostStopError = hostStopError ?? error
+        }
+      } else {
+        try {
+          await assertHostGroupGone(handle, 'FINALIZE')
+        } catch (error) {
+          hostStopError = hostStopError ?? error
+        }
+      }
+    }
+  } finally {
+    releaseAccountHostOperations?.()
+  }
+  if (accountSettlement !== undefined) {
     try {
-      await officialStopHost(activeHost, { releasePostHost: false })
+      await accountSettlement
     } catch (error) {
       hostStopError = hostStopError ?? error
-    }
-  }
-  for (const handle of hosts) {
-    if (!handle.exited) {
-      try {
-        await terminateHost(handle, 'FINALIZE')
-      } catch (error) {
-        hostStopError = hostStopError ?? error
-      }
-    } else {
-      try {
-        await assertHostGroupGone(handle, 'FINALIZE')
-      } catch (error) {
-        hostStopError = hostStopError ?? error
-      }
     }
   }
   if (scene?.kind !== 'process' && message.clientsClosed !== true) {
@@ -11531,12 +11559,6 @@ async function handleFinalize(message) {
     } catch (error) {
       hostStopError = hostStopError ?? error
     }
-  }
-  releaseAccountPostHost()
-  try {
-    await accountSettlement
-  } catch (error) {
-    hostStopError = hostStopError ?? error
   }
   if (hostStopError !== undefined) throw hostStopError
   if (scene !== undefined) {
@@ -14662,7 +14684,31 @@ async function dispatch(message) {
           if (blocking) throw new Error('STOP_HOST: a live or un-finished qualification Client owns the Host')
         }
         const stopped = activeHost
-        const result = await officialStopHost(stopped)
+        let result
+        if (!accountResourcesPresent()) {
+          result = await officialStopHost(stopped)
+        } else {
+          let releaseHostOperations
+          const hostOperations = new Promise(resolve => { releaseHostOperations = resolve })
+          const accountSettlement = settleAccountResources('STOP_HOST', { hostOperations })
+          await accountBrowserClosedPromise
+          let stopError
+          try {
+            result = await officialStopHost(stopped)
+          } catch (error) {
+            stopError = error
+          } finally {
+            releaseHostOperations()
+          }
+          try {
+            await accountSettlement
+          } catch (error) {
+            stopError = stopError === undefined
+              ? error
+              : new AggregateError([stopError, error], 'STOP_HOST: Account resource settlement failed')
+          }
+          if (stopError !== undefined) throw stopError
+        }
         if (requestId !== undefined) reply(requestId, { code: result.code, signal: result.signal, generation: stopped.generation })
         break
       }
