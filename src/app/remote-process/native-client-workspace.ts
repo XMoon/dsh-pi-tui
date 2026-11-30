@@ -1,4 +1,10 @@
-import type { NativeResult, NativeWorkspaceSummary } from './native-client.ts'
+import type {
+  NativeClosedFailure,
+  NativeReadFailure,
+  NativeReadResult,
+  NativeStaleFailure,
+  NativeWorkspaceSummary,
+} from './native-client.ts'
 
 /** The official generated `workspace.follow` face consumed for one baseline. */
 export interface NativeWorkspaceFollowFrame {
@@ -20,11 +26,11 @@ export interface NativeWorkspaceReadSource {
   isClosed(): boolean
 }
 
-function closedResult(): NativeResult<never> {
+function closedResult(): NativeClosedFailure {
   return { kind: 'closed', code: 'NATIVE_CLIENT_CLOSED', message: 'The Native Client is closed.' }
 }
 
-function staleResult(): NativeResult<never> {
+function staleResult(): NativeStaleFailure {
   return { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'The result belongs to a replaced Connection generation.' }
 }
 
@@ -59,8 +65,8 @@ function workspaceSummaryOf(value: unknown): NativeWorkspaceSummary {
 /** Read exactly one official baseline, including actual iterator teardown. */
 export async function readNativeWorkspaceBaseline(
   source: NativeWorkspaceReadSource,
-  classifyReadFailure: (error: unknown) => NativeResult<never>,
-): Promise<NativeResult<readonly NativeWorkspaceSummary[]>> {
+  classifyReadFailure: (error: unknown) => NativeReadFailure,
+): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>> {
   if (source.isClosed()) return closedResult()
   const captured = source.generation.getSnapshot()
   if (captured === undefined) {

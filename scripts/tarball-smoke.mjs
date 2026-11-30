@@ -389,18 +389,24 @@ function main() {
       symlinkSync(extracted, nativePackageLink, 'dir')
       writeFileSync(join(nativeConsumer, 'package.json'), '{"type":"module"}\n')
       writeFileSync(join(nativeConsumer, 'index.ts'), [
-        "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeClient, type NativeSession, type NativeWorkspaceSummary, type NativePromptResolutionResult } from '@xmoon76/dsh-pi-tui/native-client'",
+        "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeClient, type NativeCreateResult, type NativeSession, type NativeWorkspaceSummary, type NativePromptResolutionResult } from '@xmoon76/dsh-pi-tui/native-client'",
         'const version: 1 = NATIVE_CLIENT_API_VERSION',
         'declare const session: NativeSession',
         'declare const client: NativeClient',
         'async function readSkills() { return await session.skills() }',
         'async function resolvePrompt(requestId: string): Promise<NativePromptResolutionResult> { return await session.resolvePrompt(requestId, { maxMessages: 50, pageLimit: 4 }) }',
         'async function discoverWorkspaces() { const result = await client.listWorkspaces(); if (result.kind === "ok") { const rows: readonly NativeWorkspaceSummary[] = result.value; return rows.map(row => `${row.workspaceId}:${row.path}:${row.title}:${row.sessionIds.join(",")}`) } return [] }',
+        'async function create(workspaceId: string): Promise<NativeCreateResult> { return await client.createSession({ workspaceId }) }',
+        'function publishedId(result: NativeCreateResult): string | undefined { return result.kind === "published-with-error" ? result.sessionId : undefined }',
+        'async function catalogKinds() { const models = await client.modelCatalog(); const presets = await client.listPresets(); const permissions = await client.permissionCatalog(); return [models.kind, presets.kind, permissions.kind] as const }',
         'void attachNativeClient',
         'void version',
         'void readSkills',
         'void resolvePrompt',
         'void discoverWorkspaces',
+        'void create',
+        'void publishedId',
+        'void catalogKinds',
         '',
       ].join('\n'))
       const nativeImport = spawnSync(process.execPath, ['--input-type=module', '-e', [
@@ -757,18 +763,24 @@ function main() {
           check('installed Native Client imports through its public subpath',
             installedImport.status === 0, installedImport.stderr.trim())
           writeFileSync(join(probeDir, 'native-client-types.mts'), [
-            "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeClient, type NativeSession, type NativeWorkspaceSummary, type NativePromptResolutionResult } from '@xmoon76/dsh-pi-tui/native-client'",
+            "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeClient, type NativeCreateResult, type NativeSession, type NativeWorkspaceSummary, type NativePromptResolutionResult } from '@xmoon76/dsh-pi-tui/native-client'",
             'const version: 1 = NATIVE_CLIENT_API_VERSION',
             'declare const session: NativeSession',
             'declare const client: NativeClient',
             'async function readSkills() { return await session.skills() }',
             'async function resolvePrompt(requestId: string): Promise<NativePromptResolutionResult> { return await session.resolvePrompt(requestId, { maxMessages: 50, pageLimit: 4 }) }',
             'async function discoverWorkspaces() { const result = await client.listWorkspaces(); if (result.kind === "ok") { const rows: readonly NativeWorkspaceSummary[] = result.value; return rows.map(row => `${row.workspaceId}:${row.path}:${row.title}:${row.sessionIds.join(",")}`) } return [] }',
+            'async function create(workspaceId: string): Promise<NativeCreateResult> { return await client.createSession({ workspaceId }) }',
+            'function publishedId(result: NativeCreateResult): string | undefined { return result.kind === "published-with-error" ? result.sessionId : undefined }',
+            'async function catalogKinds() { const models = await client.modelCatalog(); const presets = await client.listPresets(); const permissions = await client.permissionCatalog(); return [models.kind, presets.kind, permissions.kind] as const }',
             'void attachNativeClient',
             'void version',
             'void readSkills',
             'void resolvePrompt',
             'void discoverWorkspaces',
+            'void create',
+            'void publishedId',
+            'void catalogKinds',
             '',
           ].join('\n'))
           const installedTsc = createRequire(import.meta.url).resolve('typescript/bin/tsc')

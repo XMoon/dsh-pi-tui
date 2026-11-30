@@ -74,6 +74,7 @@ import { abortable } from './native-client-operations.ts'
 import { promptResolutionOf } from './native-client-prompt.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from './native-client-realm.ts'
 import { readNativeWorkspaceBaseline } from './native-client-workspace.ts'
+import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
 import { nativePromptWriteFailure, nativeWriteFailure } from './native-client-write-result.ts'
 import {
   nativeJsonValueOf,
@@ -110,38 +111,82 @@ export interface NativeFailure {
   readonly message: string
 }
 
-export type NativeResult<T> =
-  | { readonly kind: 'ok'; readonly value: T }
-  | { readonly kind: 'accepted'; readonly requestId?: string; readonly value?: T }
-  | { readonly kind: 'committed'; readonly value: T }
-  | ({ readonly kind: 'not-dispatched' } & NativeFailure)
-  | ({ readonly kind: 'rejected' } & NativeFailure)
-  | ({
-    readonly kind: 'unknown'
-    readonly requestId?: string
-    readonly requestedSessionId?: string
-    readonly committedSessionId?: string
-  } & NativeFailure)
-  | ({ readonly kind: 'unsupported' } & NativeFailure)
-  | ({ readonly kind: 'unavailable' } & NativeFailure)
-  | ({ readonly kind: 'stale' } & NativeFailure)
-  | ({ readonly kind: 'closed' } & NativeFailure)
+export type NativeNotDispatchedFailure = { readonly kind: 'not-dispatched' } & NativeFailure
+export type NativeRejectedFailure = { readonly kind: 'rejected' } & NativeFailure
+export type NativeUnsupportedFailure = { readonly kind: 'unsupported' } & NativeFailure
+export type NativeUnavailableFailure = { readonly kind: 'unavailable' } & NativeFailure
+export type NativeStaleFailure = { readonly kind: 'stale' } & NativeFailure
+export type NativeClosedFailure = { readonly kind: 'closed' } & NativeFailure
 
-type NativeFailureResult = Extract<NativeResult<never>, {
-  readonly kind: 'not-dispatched' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'
-}>
-type NativeReadResult<T> = { readonly kind: 'ok'; readonly value: T } | NativeFailureResult
-type NativePromptFailure =
-  | ({ readonly kind: 'not-dispatched' } & NativeFailure)
-  | ({ readonly kind: 'rejected' } & NativeFailure)
-  | ({ readonly kind: 'unsupported' } & NativeFailure)
-  | ({ readonly kind: 'unavailable' } & NativeFailure)
-  | ({ readonly kind: 'stale' } & NativeFailure)
-  | ({ readonly kind: 'closed' } & NativeFailure)
+/**
+ * A dispatched write whose outcome could not be proven. Correlation metadata is
+ * present only on the operation that genuinely knows the fact: a published or
+ * requested Session id, or a settled command id.
+ */
+export type NativeUnknownFailure = ({ readonly kind: 'unknown' } & NativeFailure) & {
+  readonly requestedSessionId?: string
+  readonly commandId?: string
+}
+
+/** Actual read outcomes: no accepted, committed or unknown success claim. */
+export type NativeReadFailure =
+  | NativeRejectedFailure
+  | NativeUnsupportedFailure
+  | NativeUnavailableFailure
+  | NativeStaleFailure
+  | NativeClosedFailure
+export type NativeReadResult<T> = { readonly kind: 'ok'; readonly value: T } | NativeReadFailure
+
+/** Actual mutation outcomes: no generic `ok` and no admission ACK. */
+export type NativeMutationFailure =
+  | NativeRejectedFailure
+  | NativeUnknownFailure
+  | NativeUnsupportedFailure
+  | NativeUnavailableFailure
+  | NativeStaleFailure
+  | NativeClosedFailure
+export type NativeMutationResult<T> = { readonly kind: 'committed'; readonly value: T } | NativeMutationFailure
+
+/** One official admission ACK; never a committed, stopped or terminal claim. */
+export type NativeAdmissionResult<T> = { readonly kind: 'accepted'; readonly value: T } | NativeMutationFailure
+
+export type NativeCreateResult =
+  | { readonly kind: 'committed'; readonly value: { readonly sessionId: string } }
+  | {
+    readonly kind: 'published-with-error'
+    readonly sessionId: string
+    readonly code: string
+    readonly message: string
+    readonly requestedSessionId?: string
+  }
+  | NativeRejectedFailure
+  | NativeUnavailableFailure
+  | NativeClosedFailure
+  | NativeUnknownFailure
+
+export type NativeOpenResult =
+  | { readonly kind: 'ok'; readonly value: NativeSession }
+  | NativeUnavailableFailure
+  | NativeStaleFailure
+  | NativeClosedFailure
+  | NativeUnknownFailure
+
+export type NativePromptFailure =
+  | NativeNotDispatchedFailure
+  | NativeRejectedFailure
+  | NativeUnsupportedFailure
+  | NativeUnavailableFailure
+  | NativeStaleFailure
+  | NativeClosedFailure
 export type NativePromptResult =
   | { readonly kind: 'accepted'; readonly requestId: string }
   | ({ readonly kind: 'unknown'; readonly requestId: string } & NativeFailure)
   | NativePromptFailure
+
+type NativeAdmissionFailure =
+  | NativeNotDispatchedFailure
+  | NativeStaleFailure
+  | NativeClosedFailure
 
 export interface NativePromptResolutionOptions {
   readonly maxMessages?: number
@@ -562,12 +607,6 @@ export interface NativeSessionConfiguration {
   readonly policy?: NativeSessionPolicyRead
 }
 
-export interface NativeCatalog {
-  readonly models: NativeModelCatalog
-  readonly presets: NativePresetRoster
-  readonly permissions: NativePermissionCatalog
-}
-
 export interface NativeCommandDescriptor {
   readonly definitionId?: string
   readonly name: string
@@ -665,43 +704,45 @@ export interface NativeSubagentSnapshot {
 }
 
 export interface NativeSession {
-  snapshot(): NativeResult<NativeSessionSnapshot>
-  history(options?: NativeHistoryOptions): Promise<NativeResult<NativeHistoryPage>>
-  subscribe(listener: (result: NativeResult<NativeSessionView>) => void): () => void
+  snapshot(): NativeReadResult<NativeSessionSnapshot>
+  history(options?: NativeHistoryOptions): Promise<NativeReadResult<NativeHistoryPage>>
+  subscribe(listener: (result: NativeReadResult<NativeSessionView>) => void): () => void
   prompt(input: NativePromptInput): Promise<NativePromptResult>
   resolvePrompt(requestId: string, options?: NativePromptResolutionOptions): Promise<NativePromptResolutionResult>
-  cancel(): Promise<NativeResult<undefined>>
-  updateQueue(itemId: string, action: NativeQueueAction): Promise<NativeResult<undefined>>
-  rename(title: string): Promise<NativeResult<{ readonly title: string; readonly seq: number }>>
-  configuration(): Promise<NativeResult<NativeSessionConfiguration>>
-  selectModel(input: Omit<NativeModelSelection, 'reasoningEffort'> & { readonly reasoningEffort?: string }): Promise<NativeResult<NativeModelSelection>>
-  selectPreset(presetId: string): Promise<NativeResult<string>>
-  selectPermissionPreset(presetId: string): Promise<NativeResult<NativePermissionSelection>>
-  selectPlanMode(active: boolean): Promise<NativeResult<NativePlanProjection>>
-  commands(): Promise<NativeResult<readonly NativeCommandDescriptor[]>>
-  skills(): Promise<NativeResult<readonly NativeSkillDescriptor[]>>
-  command(line: string): Promise<NativeResult<NativeCommandExecution | { readonly matched: false }>>
-  readFile(input: NativeFileReadInput): Promise<NativeResult<NativeFileBytes>>
-  readAttachment(attachment: NativeImageAttachmentRef): Promise<NativeResult<NativeStoredImage>>
-  observeJobs(listener: (result: NativeResult<readonly NativeJob[]>) => void): () => void
-  observeSubagents(listener: (result: NativeResult<NativeSubagentSnapshot>) => void): () => void
+  cancel(): Promise<NativeAdmissionResult<undefined>>
+  updateQueue(itemId: string, action: NativeQueueAction): Promise<NativeAdmissionResult<undefined>>
+  rename(title: string): Promise<NativeMutationResult<{ readonly title: string; readonly seq: number }>>
+  configuration(): Promise<NativeReadResult<NativeSessionConfiguration>>
+  selectModel(input: Omit<NativeModelSelection, 'reasoningEffort'> & { readonly reasoningEffort?: string }): Promise<NativeMutationResult<NativeModelSelection>>
+  selectPreset(presetId: string): Promise<NativeMutationResult<string>>
+  selectPermissionPreset(presetId: string): Promise<NativeMutationResult<NativePermissionSelection>>
+  selectPlanMode(active: boolean): Promise<NativeMutationResult<NativePlanProjection>>
+  commands(): Promise<NativeReadResult<readonly NativeCommandDescriptor[]>>
+  skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
+  command(line: string): Promise<NativeMutationResult<NativeCommandExecution | { readonly matched: false }>>
+  readFile(input: NativeFileReadInput): Promise<NativeReadResult<NativeFileBytes>>
+  readAttachment(attachment: NativeImageAttachmentRef): Promise<NativeReadResult<NativeStoredImage>>
+  observeJobs(listener: (result: NativeReadResult<readonly NativeJob[]>) => void): () => void
+  observeSubagents(listener: (result: NativeReadResult<NativeSubagentSnapshot>) => void): () => void
   close(): Promise<void>
 }
 
 export interface NativeClient {
-  status(): NativeResult<NativeClientStatus>
-  subscribeStatus(listener: (result: NativeResult<NativeClientStatus>) => void): () => void
-  listSessions(): Promise<NativeResult<readonly NativeSessionSummary[]>>
-  listWorkspaces(): Promise<NativeResult<readonly NativeWorkspaceSummary[]>>
-  readSession(sessionId: string, options?: NativeHistoryOptions): Promise<NativeResult<NativeHistoryPage>>
-  createWorkspace(path: string): Promise<NativeResult<NativeWorkspaceCreateResult>>
+  status(): NativeReadResult<NativeClientStatus>
+  subscribeStatus(listener: (result: NativeReadResult<NativeClientStatus>) => void): () => void
+  listSessions(): Promise<NativeReadResult<readonly NativeSessionSummary[]>>
+  listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
+  readSession(sessionId: string, options?: NativeHistoryOptions): Promise<NativeReadResult<NativeHistoryPage>>
+  createWorkspace(path: string): Promise<NativeMutationResult<NativeWorkspaceCreateResult>>
   createSession(input?: {
     readonly workspaceId?: string
     readonly sessionId?: string
     readonly agentPreset?: string
-  }): Promise<NativeResult<{ readonly sessionId: string }>>
-  openSession(sessionId: string): Promise<NativeResult<NativeSession>>
-  catalog(): Promise<NativeResult<NativeCatalog>>
+  }): Promise<NativeCreateResult>
+  openSession(sessionId: string): Promise<NativeOpenResult>
+  modelCatalog(): Promise<NativeReadResult<NativeModelCatalog>>
+  listPresets(): Promise<NativeReadResult<NativePresetRoster>>
+  permissionCatalog(): Promise<NativeReadResult<NativePermissionCatalog>>
   close(): Promise<void>
 }
 
@@ -751,7 +792,7 @@ interface NativeClientState {
   readonly handles: Set<OwnedNativeSession>
   readonly handlesBySession: Map<string, Set<OwnedNativeSession>>
   readonly handleListeners: Set<() => void>
-  readonly statusListeners: Set<(result: NativeResult<NativeClientStatus>) => void>
+  readonly statusListeners: Set<(result: NativeReadResult<NativeClientStatus>) => void>
   readonly statusSubscriptions: Array<() => void>
   readonly lifetime: AbortController
   readonly operations: Set<Promise<unknown>>
@@ -891,52 +932,64 @@ function failureOf(error: unknown, fallbackCode: string, fallbackMessage: string
   }
 }
 
-function closedResult(): NativeFailureResult {
+/**
+ * The official `SessionCreateError` wraps the real Host/transport failure as
+ * `rpcError`; only that wrapped fact is a trustworthy create classification,
+ * never a code attached by an arbitrary local throw.
+ */
+function sessionCreateRpcErrorOf(error: unknown): unknown {
+  if (typeof error !== 'object' || error === null) return undefined
+  const rpcError = (error as { readonly rpcError?: unknown }).rpcError
+  return typeof rpcError === 'object' && rpcError !== null ? rpcError : undefined
+}
+
+function closedResult(): NativeClosedFailure {
   return { kind: 'closed', code: 'NATIVE_CLIENT_CLOSED', message: 'The Native Client is closed.' }
 }
 
-function closedSessionResult(): NativeFailureResult {
+function closedSessionResult(): NativeClosedFailure {
   return { kind: 'closed', code: 'NATIVE_SESSION_CLOSED', message: 'The Native Session handle is closed.' }
 }
 
-function staleResult(): NativeFailureResult {
+function staleResult(): NativeStaleFailure {
   return { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'The result belongs to a replaced Connection generation.' }
 }
 
-function unavailableResult(code: string, message: string): NativeFailureResult {
+function unavailableResult(code: string, message: string): NativeUnavailableFailure {
   return { kind: 'unavailable', code, message }
 }
 
-function notDispatchedResult(code = 'NATIVE_OPERATION_NOT_DISPATCHED', message = 'The operation was not dispatched.'): NativeFailureResult {
+function notDispatchedResult(code = 'NATIVE_OPERATION_NOT_DISPATCHED', message = 'The operation was not dispatched.'): NativeNotDispatchedFailure {
   return { kind: 'not-dispatched', code, message }
 }
 
-function unsupportedResult(code: string, message: string): NativeFailureResult {
+function unsupportedResult(code: string, message: string): NativeUnsupportedFailure {
   return { kind: 'unsupported', code, message }
 }
 
-function rejectedResult(failure: NativeFailure): NativeFailureResult {
+function rejectedResult(failure: NativeFailure): NativeRejectedFailure {
   return { kind: 'rejected', ...failure }
 }
 
 function unknownResult(failure: NativeFailure, extra?: {
-  readonly requestId?: string
   readonly requestedSessionId?: string
-  readonly committedSessionId?: string
-}): NativeFailureResult {
+  readonly commandId?: string
+}): NativeUnknownFailure {
   return { kind: 'unknown', ...failure, ...extra }
 }
 
-function asPromptFailure(result: NativeFailureResult): NativePromptResult {
-  if (result.kind === 'unknown') throw new Error('native-client: a prompt failure after request creation must carry requestId')
+function asPromptFailure(result: NativePromptFailure): NativePromptResult {
   return result
 }
 
-function asPromptResolutionFailure(result: NativeFailureResult, requestId: string): NativePromptResolutionResult {
+function asPromptResolutionFailure(
+  result: NativePromptFailure | NativeUnknownFailure,
+  requestId: string,
+): NativePromptResolutionResult {
   return result.kind === 'unknown' ? { ...result, requestId } : result
 }
 
-function readFailure(error: unknown, officialMessage: boolean): NativeFailureResult {
+function readFailure(error: unknown, officialMessage: boolean): NativeReadFailure {
   const failure = failureOf(error, 'NATIVE_READ_UNAVAILABLE', 'The authoritative read is unavailable.', officialMessage)
   return isRemoteBusinessRefusalCode(remoteFailureCode(error))
     ? rejectedResult(failure)
@@ -981,10 +1034,22 @@ async function settleRead<T, U>(
 
 async function settleWrite<T, U>(
   call: () => Promise<RemoteResult<T>>,
+  success: 'accepted',
+  map: (value: T) => U,
+  classify?: (error: unknown) => RemoteWriteFailure,
+): Promise<NativeAdmissionResult<U>>
+async function settleWrite<T, U>(
+  call: () => Promise<RemoteResult<T>>,
+  success: 'committed',
+  map: (value: T) => U,
+  classify?: (error: unknown) => RemoteWriteFailure,
+): Promise<NativeMutationResult<U>>
+async function settleWrite<T, U>(
+  call: () => Promise<RemoteResult<T>>,
   success: 'accepted' | 'committed',
   map: (value: T) => U,
   classify: (error: unknown) => RemoteWriteFailure = classifyRemoteWriteFailure,
-): Promise<NativeResult<U>> {
+): Promise<NativeAdmissionResult<U> | NativeMutationResult<U>> {
   let result: RemoteResult<T>
   try {
     result = await call()
@@ -1000,6 +1065,20 @@ async function settleWrite<T, U>(
   } catch {
     return unknownResult({ code: 'NATIVE_INVALID_RESPONSE', message: 'The official service returned an unusable response.' })
   }
+}
+
+/**
+ * A create's success proves the official receipt. Only the pinned Gateway
+ * pre-invocation refusal set proves that the addressed create never ran; every
+ * business/domain code stays unknown because a create can publish before a
+ * later step fails.
+ */
+function classifyCreateWriteFailure(error: unknown): RemoteWriteFailure {
+  const failure = classifyRemoteWriteFailure(error)
+  if (failure.kind !== 'rejected') return failure
+  return GATEWAY_PRE_INVOCATION_CODES.has(failure.error.code)
+    ? failure
+    : { kind: 'indeterminate', error: failure.error }
 }
 
 function classifyConfigurationCommandFailure(error: unknown): RemoteWriteFailure {
@@ -1243,7 +1322,6 @@ async function readRootHistory(
   requireNonEmpty(sessionId, 'sessionId')
   validateHistoryOptions(options)
   if (state.closed) return closedResult()
-  if (signal?.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The read was cancelled before dispatch.')
   const known = state.sessions.subagentAddress(sessionId as SessionId)
   const listedChild = state.sessions.list.getSnapshot().byId[sessionId as SessionId]?.origin === 'subagent'
   const knownChild = known !== undefined || listedChild
@@ -1600,7 +1678,6 @@ async function readHistory(
   signal?: AbortSignal,
 ): Promise<NativeReadResult<NativeHistoryPage>> {
   if (state.closed) return closedResult()
-  if (signal?.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The read was cancelled before dispatch.')
   const captured = currentGeneration(state)
   if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
   return await settleRead(
@@ -1751,7 +1828,7 @@ class OwnedNativeSession implements NativeSession {
     return signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
   }
 
-  private recheck(generation: Generation): NativeFailureResult | undefined {
+  private recheck(generation: Generation): NativeClosedFailure | NativeStaleFailure | undefined {
     if (this.closed || this.state.closed) return this.closed ? closedSessionResult() : closedResult()
     if (!Object.is(generation, currentGeneration(this.state)) || !isInitialGenerationCurrent(this.state)) return staleResult()
     if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
@@ -1760,7 +1837,9 @@ class OwnedNativeSession implements NativeSession {
     return undefined
   }
 
-  private admission(signal?: AbortSignal): { readonly signal: AbortSignal; readonly generation: Generation } | NativeFailureResult {
+  private admission(): { readonly signal: AbortSignal; readonly generation: Generation } | NativeClosedFailure | NativeStaleFailure
+  private admission(signal: AbortSignal | undefined): { readonly signal: AbortSignal; readonly generation: Generation } | NativeAdmissionFailure
+  private admission(signal?: AbortSignal): { readonly signal: AbortSignal; readonly generation: Generation } | NativeAdmissionFailure {
     if (this.closed || this.state.closed) return this.closed ? closedSessionResult() : closedResult()
     if (signal?.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.')
     if (!isInitialGenerationCurrent(this.state)) return staleResult()
@@ -1857,7 +1936,7 @@ class OwnedNativeSession implements NativeSession {
     }
   }
 
-  async history(options?: NativeHistoryOptions): Promise<NativeResult<NativeHistoryPage>> {
+  async history(options?: NativeHistoryOptions): Promise<NativeReadResult<NativeHistoryPage>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
     validateHistoryOptions(options)
@@ -1867,7 +1946,7 @@ class OwnedNativeSession implements NativeSession {
     return interrupted ?? result
   }
 
-  subscribe(listener: (result: NativeResult<NativeSessionView>) => void): () => void {
+  subscribe(listener: (result: NativeReadResult<NativeSessionView>) => void): () => void {
     if (this.closed || this.state.closed) {
       listener(this.closed ? closedSessionResult() : closedResult())
       return () => {}
@@ -1889,7 +1968,7 @@ class OwnedNativeSession implements NativeSession {
       }
       offs.length = 0
     }
-    const terminal = (result: NativeFailureResult): void => {
+    const terminal = (result: NativeReadFailure): void => {
       if (released) return
       release()
       try { listener(result) } catch (error) {
@@ -1911,7 +1990,7 @@ class OwnedNativeSession implements NativeSession {
         terminal(failure)
         return
       }
-      let result: NativeResult<NativeSessionView>
+      let result: NativeReadResult<NativeSessionView>
       try {
         const source = this.binding.eventSource.getSnapshot()
         const sessionFacts = sessionSnapshotFacts(this.binding.session.getSnapshot())
@@ -2196,7 +2275,7 @@ class OwnedNativeSession implements NativeSession {
     return await this.track(operation)
   }
 
-  async cancel(): Promise<NativeResult<undefined>> {
+  async cancel(): Promise<NativeAdmissionResult<undefined>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
     return await this.track(settleWrite(
@@ -2206,7 +2285,7 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
-  async updateQueue(itemId: string, action: NativeQueueAction): Promise<NativeResult<undefined>> {
+  async updateQueue(itemId: string, action: NativeQueueAction): Promise<NativeAdmissionResult<undefined>> {
     requireNonEmpty(itemId, 'itemId')
     if (action.kind === 'edit' && (action.content.length === 0
       || action.content.some(block => block.type !== 'text' || block.text.trim() === ''))) {
@@ -2221,7 +2300,7 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
-  async rename(title: string): Promise<NativeResult<{ readonly title: string; readonly seq: number }>> {
+  async rename(title: string): Promise<NativeMutationResult<{ readonly title: string; readonly seq: number }>> {
     requireNonEmpty(title, 'title')
     const admission = this.admission()
     if ('kind' in admission) return admission
@@ -2251,10 +2330,10 @@ class OwnedNativeSession implements NativeSession {
     return projections
   }
 
-  async configuration(): Promise<NativeResult<NativeSessionConfiguration>> {
+  async configuration(): Promise<NativeReadResult<NativeSessionConfiguration>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeResult<NativeSessionConfiguration>> => {
+    const operation = (async (): Promise<NativeReadResult<NativeSessionConfiguration>> => {
       const projections = await this.readConfigurationValues(admission)
       const projectionsInterrupted = this.recheck(admission.generation)
       if (projectionsInterrupted !== undefined) return projectionsInterrupted
@@ -2279,7 +2358,7 @@ class OwnedNativeSession implements NativeSession {
     return await this.track(operation)
   }
 
-  async selectModel(input: NativeModelSelection): Promise<NativeResult<NativeModelSelection>> {
+  async selectModel(input: NativeModelSelection): Promise<NativeMutationResult<NativeModelSelection>> {
     requireNonEmpty(input.provider, 'provider')
     requireNonEmpty(input.model, 'model')
     if (input.reasoningEffort !== undefined) requireNonEmpty(input.reasoningEffort, 'reasoningEffort')
@@ -2298,7 +2377,7 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
-  async selectPreset(presetId: string): Promise<NativeResult<string>> {
+  async selectPreset(presetId: string): Promise<NativeMutationResult<string>> {
     requireNonEmpty(presetId, 'presetId')
     const admission = this.admission()
     if ('kind' in admission) return admission
@@ -2317,7 +2396,7 @@ class OwnedNativeSession implements NativeSession {
     line: string,
     admission: { readonly signal: AbortSignal; readonly generation: Generation },
     classify: (error: unknown) => RemoteWriteFailure = classifyRemoteWriteFailure,
-  ): Promise<NativeResult<NativeCommandExecution | { readonly matched: false }>> {
+  ): Promise<NativeMutationResult<NativeCommandExecution | { readonly matched: false }>> {
     const interrupted = this.recheck(admission.generation)
     if (interrupted !== undefined) return interrupted
     let result: RemoteResult<CommandExecution | undefined>
@@ -2335,7 +2414,7 @@ class OwnedNativeSession implements NativeSession {
     }
   }
 
-  async command(line: string): Promise<NativeResult<NativeCommandExecution | { readonly matched: false }>> {
+  async command(line: string): Promise<NativeMutationResult<NativeCommandExecution | { readonly matched: false }>> {
     requireNonEmpty(line, 'line')
     if (!line.startsWith('/')) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command line must start with a slash')
     const admission = this.admission()
@@ -2355,7 +2434,7 @@ class OwnedNativeSession implements NativeSession {
     )
   }
 
-  async commands(): Promise<NativeResult<readonly NativeCommandDescriptor[]>> {
+  async commands(): Promise<NativeReadResult<readonly NativeCommandDescriptor[]>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
     return await this.track(settleRead(
@@ -2366,7 +2445,7 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
-  async skills(): Promise<NativeResult<readonly NativeSkillDescriptor[]>> {
+  async skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
     return await this.track(settleRead(
@@ -2377,11 +2456,11 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
-  async selectPermissionPreset(presetId: string): Promise<NativeResult<NativePermissionSelection>> {
+  async selectPermissionPreset(presetId: string): Promise<NativeMutationResult<NativePermissionSelection>> {
     requireNonEmpty(presetId, 'presetId')
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeResult<NativePermissionSelection>> => {
+    const operation = (async (): Promise<NativeMutationResult<NativePermissionSelection>> => {
       const catalog = await settleRead(
         () => abortable(this.state.remote.permissionPresets.catalog(), admission.signal),
         admission.generation,
@@ -2405,45 +2484,46 @@ class OwnedNativeSession implements NativeSession {
         return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNSUPPORTED', 'The effective permission command is not the official canonical definition.')
       }
       const execution = await this.execute(`/permission ${presetId}`, admission, classifyConfigurationCommandFailure)
-      if (execution.kind !== 'committed') return execution as NativeResult<NativePermissionSelection>
+      if (execution.kind !== 'committed') return execution
       if ('matched' in execution.value) {
         return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNAVAILABLE', 'The official permission command is not registered.')
       }
+      const commandId = execution.value.commandId
       if (execution.value.result.kind === 'error') {
-        return unknownResult({ code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text })
+        return unknownResult({ code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text }, { commandId })
       }
       const projections = await this.readConfigurationValues(admission)
       const readbackInterrupted = this.recheck(admission.generation)
       if (readbackInterrupted !== undefined) {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_STALE', message: 'The permission command settled but its Session readback is no longer current.' })
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_STALE', message: 'The permission command settled but its Session readback is no longer current.' }, { commandId })
       }
       if (projections.kind !== 'ok') {
         return unknownResult({
           code: 'NATIVE_CONFIG_READBACK_FAILED',
           message: 'The permission command settled but its Session readback is unavailable.',
-        })
+        }, { commandId })
       }
       if (projections.value.permissions === undefined) {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISSING', message: 'The official permission projection is absent after the command.' })
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISSING', message: 'The official permission projection is absent after the command.' }, { commandId })
       }
       let selection: NativePermissionSelection
       try {
         selection = permissionSelectionOf(projections.value.permissions)
       } catch {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_INVALID', message: 'The official permission projection is unusable after the command.' })
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_INVALID', message: 'The official permission projection is unusable after the command.' }, { commandId })
       }
       if (selection.currentValue !== presetId) {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISMATCH', message: 'The official permission readback did not match the accepted selection.' })
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISMATCH', message: 'The official permission readback did not match the accepted selection.' }, { commandId })
       }
       return { kind: 'committed', value: selection }
     })()
     return await this.track(operation)
   }
 
-  async selectPlanMode(active: boolean): Promise<NativeResult<NativePlanProjection>> {
+  async selectPlanMode(active: boolean): Promise<NativeMutationResult<NativePlanProjection>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeResult<NativePlanProjection>> => {
+    const operation = (async (): Promise<NativeMutationResult<NativePlanProjection>> => {
       const command = await this.commandDefinition(admission, 'plan')
       const commandInterrupted = this.recheck(admission.generation)
       if (commandInterrupted !== undefined) return commandInterrupted
@@ -2455,43 +2535,44 @@ class OwnedNativeSession implements NativeSession {
         return unsupportedResult('NATIVE_PLAN_COMMAND_UNSUPPORTED', 'The effective plan command is not the official canonical definition.')
       }
       const execution = await this.execute(active ? '/plan' : '/plan off', admission, classifyConfigurationCommandFailure)
-      if (execution.kind !== 'committed') return execution as NativeResult<NativePlanProjection>
+      if (execution.kind !== 'committed') return execution
       if ('matched' in execution.value) {
         return unsupportedResult('NATIVE_PLAN_COMMAND_UNAVAILABLE', 'The official plan command is not registered.')
       }
+      const commandId = execution.value.commandId
       if (execution.value.result.kind === 'error') {
-        return unknownResult({ code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text })
+        return unknownResult({ code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text }, { commandId })
       }
       const projections = await this.readConfigurationValues(admission)
       const readbackInterrupted = this.recheck(admission.generation)
       if (readbackInterrupted !== undefined) {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_STALE', message: 'The plan command settled but its Session readback is no longer current.' })
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_STALE', message: 'The plan command settled but its Session readback is no longer current.' }, { commandId })
       }
       if (projections.kind !== 'ok') {
         return unknownResult({
           code: 'NATIVE_CONFIG_READBACK_FAILED',
           message: 'The plan command settled but its Session readback is unavailable.',
-        })
+        }, { commandId })
       }
       if (projections.value.plan === undefined) {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISSING', message: 'The official plan projection is absent after the command.' })
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISSING', message: 'The official plan projection is absent after the command.' }, { commandId })
       }
       let plan: NativePlanProjection
       try {
         plan = planOf(projections.value.plan)
       } catch {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_INVALID', message: 'The official plan projection is unusable after the command.' })
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_INVALID', message: 'The official plan projection is unusable after the command.' }, { commandId })
       }
       const matches = plan.pending ? plan.active !== active : plan.active === active
       if (!matches) {
-        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISMATCH', message: 'The official plan readback did not confirm the requested mode.' })
+        return unknownResult({ code: 'NATIVE_CONFIG_READBACK_MISMATCH', message: 'The official plan readback did not confirm the requested mode.' }, { commandId })
       }
       return { kind: 'committed', value: plan }
     })()
     return await this.track(operation)
   }
 
-  async readFile(input: NativeFileReadInput): Promise<NativeResult<NativeFileBytes>> {
+  async readFile(input: NativeFileReadInput): Promise<NativeReadResult<NativeFileBytes>> {
     requireNonEmpty(input.path, 'path')
     if (input.range !== undefined) {
       for (const value of [input.range.offset, input.range.length]) {
@@ -2524,7 +2605,7 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
-  async readAttachment(attachment: NativeImageAttachmentRef): Promise<NativeResult<NativeStoredImage>> {
+  async readAttachment(attachment: NativeImageAttachmentRef): Promise<NativeReadResult<NativeStoredImage>> {
     if (attachment.attachmentId === '' || !Number.isSafeInteger(attachment.bytes) || attachment.bytes < 0
       || !Number.isSafeInteger(attachment.width) || attachment.width < 0
       || !Number.isSafeInteger(attachment.height) || attachment.height < 0
@@ -2538,7 +2619,7 @@ class OwnedNativeSession implements NativeSession {
     }
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeResult<NativeStoredImage>> => {
+    const operation = (async (): Promise<NativeReadResult<NativeStoredImage>> => {
       let beforeSeq: number | undefined
       while (true) {
         const interrupted = this.recheck(admission.generation)
@@ -2573,7 +2654,7 @@ class OwnedNativeSession implements NativeSession {
     return await this.track(operation)
   }
 
-  observeJobs(listener: (result: NativeResult<readonly NativeJob[]>) => void): () => void {
+  observeJobs(listener: (result: NativeReadResult<readonly NativeJob[]>) => void): () => void {
     if (this.closed || this.state.closed) {
       listener(this.closed ? closedSessionResult() : closedResult())
       return () => {}
@@ -2594,7 +2675,7 @@ class OwnedNativeSession implements NativeSession {
     let observedGeneration: Generation = currentGeneration(this.state)
     let openedGeneration: Generation
     let release: () => void
-    const publish = (result: NativeResult<readonly NativeJob[]>): void => {
+    const publish = (result: NativeReadResult<readonly NativeJob[]>): void => {
       if (released || this.closed || this.state.closed) return
       try {
         listener(result)
@@ -2699,7 +2780,7 @@ class OwnedNativeSession implements NativeSession {
     return release
   }
 
-  observeSubagents(listener: (result: NativeResult<NativeSubagentSnapshot>) => void): () => void {
+  observeSubagents(listener: (result: NativeReadResult<NativeSubagentSnapshot>) => void): () => void {
     if (this.closed || this.state.closed) {
       listener(this.closed ? closedSessionResult() : closedResult())
       return () => {}
@@ -2733,7 +2814,7 @@ class OwnedNativeSession implements NativeSession {
       reader.dispose()
       this.subscriptions.delete(release)
     }
-    const terminal = (result: NativeFailureResult): void => {
+    const terminal = (result: NativeReadFailure): void => {
       if (released || this.closed || this.state.closed) {
         release()
         return
@@ -2800,7 +2881,7 @@ class OwnedNativeSession implements NativeSession {
             else consumeTrailing()
             return
           }
-          let result: NativeResult<NativeSubagentSnapshot>
+          let result: NativeReadResult<NativeSubagentSnapshot>
           try {
             result = { kind: 'ok', value: subagentSnapshotOf(outcome.value) }
           } catch {
@@ -3274,10 +3355,10 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     const handles = new Set<OwnedNativeSession>()
     const handlesBySession = new Map<string, Set<OwnedNativeSession>>()
     const handleListeners = new Set<() => void>()
-    const statusListeners = new Set<(result: NativeResult<NativeClientStatus>) => void>()
+    const statusListeners = new Set<(result: NativeReadResult<NativeClientStatus>) => void>()
     const statusSubscriptions: Array<() => void> = []
     const notifyHandles = (): void => { for (const listener of [...handleListeners]) listener() }
-    const status = (): NativeResult<NativeClientStatus> => {
+    const status = (): NativeReadResult<NativeClientStatus> => {
       if (state?.closed === true) {
         if (state.closeFailed || state.terminalStatus === undefined) return closedResult()
         const current = state.terminalStatus
@@ -3413,6 +3494,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
             },
             created: value.created,
           }),
+          classifyCreateWriteFailure,
         )
       })()),
       createSession: input => trackClientOperation(activeState, (async () => {
@@ -3420,8 +3502,9 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         if (input?.workspaceId !== undefined) requireNonEmpty(input.workspaceId, 'workspaceId')
         if (input?.agentPreset !== undefined) requireNonEmpty(input.agentPreset, 'agentPreset')
         const requestedSessionId = input?.sessionId === undefined ? `session-${randomUUID()}` : requireNonEmpty(input.sessionId, 'sessionId')
-        const captured = currentGeneration(activeState)
-        if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
+        if (currentGeneration(activeState) === undefined) {
+          return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
+        }
         try {
           const sessionId = await abortable(activeState.sessions.create({
             ...input?.workspaceId === undefined ? {} : { workspaceId: input.workspaceId as WorkspaceId },
@@ -3431,40 +3514,25 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           if (sessionId === '') return unknownResult({ code: 'NATIVE_INVALID_RESPONSE', message: 'The official Session create returned an empty identity.' }, { requestedSessionId })
           return { kind: 'committed', value: { sessionId } }
         } catch (error) {
-          const record = typeof error === 'object' && error !== null ? error as Record<string, unknown> : {}
-          const rpcError = record.rpcError
-          const code = remoteFailureCode(error) ?? remoteFailureCode(rpcError)
-          const details = typeof rpcError === 'object' && rpcError !== null
-            ? (rpcError as Record<string, unknown>).details
-            : typeof error === 'object' && error !== null
-              ? (error as Record<string, unknown>).details
-              : undefined
-          const published = code === 'session/workspace-attach-failed' && typeof details === 'object' && details !== null
-            && typeof (details as Record<string, unknown>).sessionId === 'string'
-            ? (details as Record<string, unknown>).sessionId as string
-            : typeof record.publishedSessionId === 'string' ? record.publishedSessionId : undefined
+          const officialError = sessionCreateRpcErrorOf(error)
+          const published = publishedSessionIdOfCreateError(officialError)
           if (published !== undefined) {
-            return unknownResult(
-              { code: code ?? 'session/workspace-attach-failed', message: 'The Session was published but its workspace attachment failed.' },
-              { requestedSessionId, committedSessionId: published },
-            )
+            return {
+              kind: 'published-with-error',
+              sessionId: published,
+              code: 'session/workspace-attach-failed',
+              message: 'The Session was published but its workspace attachment failed.',
+              requestedSessionId,
+            }
           }
-          const proven = code !== undefined && (
-            code === 'gateway/bad-request'
-            || code === 'workspace/not-found'
-            || code === 'agent-preset/not-found'
-            || code === 'agent-preset/invalid'
-            || code === 'agent-preset/conflict'
-            || code === 'session/conflict'
-            || code === 'session/agent-busy'
-            || ['gateway/ambiguous-endpoint', 'gateway/arguments-invalid', 'gateway/binding-invalid',
-              'gateway/context-failed', 'gateway/context-not-found', 'gateway/context-unavailable',
-              'gateway/definition-unavailable', 'gateway/input-invalid', 'gateway/invocation-unavailable',
-              'gateway/lookup-failed', 'gateway/lookup-not-found', 'gateway/lookup-unavailable',
-              'gateway/method-unavailable', 'gateway/provider-mismatch', 'gateway/service-unavailable',
-              'gateway/signature-invalid', 'gateway/interactions-forbidden'].includes(code)
-          )
-          if (proven) return rejectedResult({ code, message: 'The official Session create refused the request.' })
+          const code = remoteFailureCode(officialError)
+          // The official create entry runs its target-shape guard and Workspace
+          // lookup before creating anything. Only those two facts (plus the
+          // pinned pre-invocation Gateway set) prove that no Session was made;
+          // every other domain code can follow a real publication.
+          if (code !== undefined && (code === 'workspace/not-found' || GATEWAY_PRE_INVOCATION_CODES.has(code))) {
+            return rejectedResult({ code, message: 'The official Session create refused the request.' })
+          }
           return unknownResult(
             { code: code ?? 'NATIVE_SESSION_CREATE_UNKNOWN', message: 'The Session create outcome could not be determined.' },
             { requestedSessionId },
@@ -3528,17 +3596,47 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           )
         }
       })()),
-      catalog: () => trackClientOperation(activeState, (async () => {
+      modelCatalog: () => trackClientOperation(activeState, (async () => {
         if (activeState.closed) return closedResult()
         const captured = currentGeneration(activeState)
         if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
-        const models = await settleRead(() => abortable(activeState.remote.session.modelCatalog(), activeState.lifetime.signal), captured, activeState.generation, modelCatalogOf)
-        if (models.kind !== 'ok') return models
-        const presets = await settleRead(() => abortable(activeState.remote.agentPresets.list(), activeState.lifetime.signal), captured, activeState.generation, presetRosterOf)
-        if (presets.kind !== 'ok') return presets
-        const permissions = await settleRead(() => abortable(activeState.remote.permissionPresets.catalog(), activeState.lifetime.signal), captured, activeState.generation, permissionCatalogOf)
-        if (permissions.kind !== 'ok') return permissions
-        return { kind: 'ok', value: { models: models.value, presets: presets.value, permissions: permissions.value } }
+        const result = await settleRead(
+          () => abortable(activeState.remote.session.modelCatalog(), activeState.lifetime.signal),
+          captured,
+          activeState.generation,
+          modelCatalogOf,
+        )
+        if (activeState.closed) return closedResult()
+        if (!Object.is(captured, currentGeneration(activeState))) return staleResult()
+        return result
+      })()),
+      listPresets: () => trackClientOperation(activeState, (async () => {
+        if (activeState.closed) return closedResult()
+        const captured = currentGeneration(activeState)
+        if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
+        const result = await settleRead(
+          () => abortable(activeState.remote.agentPresets.list(), activeState.lifetime.signal),
+          captured,
+          activeState.generation,
+          presetRosterOf,
+        )
+        if (activeState.closed) return closedResult()
+        if (!Object.is(captured, currentGeneration(activeState))) return staleResult()
+        return result
+      })()),
+      permissionCatalog: () => trackClientOperation(activeState, (async () => {
+        if (activeState.closed) return closedResult()
+        const captured = currentGeneration(activeState)
+        if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
+        const result = await settleRead(
+          () => abortable(activeState.remote.permissionPresets.catalog(), activeState.lifetime.signal),
+          captured,
+          activeState.generation,
+          permissionCatalogOf,
+        )
+        if (activeState.closed) return closedResult()
+        if (!Object.is(captured, currentGeneration(activeState))) return staleResult()
+        return result
       })()),
       close: () => {
         if (activeState.closePromise !== undefined) return activeState.closePromise

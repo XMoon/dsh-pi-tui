@@ -1,9 +1,9 @@
 import type { RemoteWriteFailure } from '../../runtime/remote/write-failure.ts'
-import type { NativePromptResult, NativeResult } from './native-client.ts'
+import type { NativePromptResult, NativeRejectedFailure, NativeUnknownFailure } from './native-client.ts'
 
-type NativeFailureResult = Extract<NativeResult<never>, { readonly kind: 'unknown' | 'rejected' }>
+type NativeWriteFailure = NativeRejectedFailure | NativeUnknownFailure
 
-function unknownFailure(code: string, message: string): NativeFailureResult {
+function unknownFailure(code: string, message: string): NativeUnknownFailure {
   return { kind: 'unknown', code, message }
 }
 
@@ -13,7 +13,7 @@ function unknownFailure(code: string, message: string): NativeFailureResult {
  * genuinely pre-dispatch cancellation themselves; a cancellation reported by
  * the official service has already entered the call path.
  */
-export function nativeWriteFailure(failure: RemoteWriteFailure): NativeFailureResult {
+export function nativeWriteFailure(failure: RemoteWriteFailure): NativeWriteFailure {
   if (failure.kind === 'rejected') {
     return { kind: 'rejected', code: failure.error.code, message: failure.error.message }
   }
