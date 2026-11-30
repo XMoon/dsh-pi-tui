@@ -15,8 +15,10 @@
  * invoked with a fixed argument array through `/bin/launchctl` (no shell).
  *
  * The default job does NOT start at login and is NOT restarted automatically:
- * `RunAtLoad=false` and `KeepAlive=false` are deliberate. The product does not
- * rewrite user runtime directives in an existing same-owner plist.
+ * `RunAtLoad=false` and `KeepAlive=false` are deliberate. A FRESH definition
+ * created with the explicit `daemon install --autostart` opt-in instead asks
+ * launchd to start the Host at login and to restart it after an abnormal exit;
+ * the product never rewrites those keys in an existing same-owner plist.
  *
  * @module app/remote-process/local-host-launchd
  */
@@ -80,6 +82,21 @@ export interface LaunchdProfileFacts {
 export interface LaunchdUnitFacts extends LaunchdProfileFacts {
   readonly nodePath: string
   readonly hostEntryPath: string
+}
+
+/**
+ * The creation mode of ONE FRESH LaunchAgent. It never applies to an existing
+ * user definition: an owned plist is always reused byte-for-byte.
+ */
+export interface LaunchdCreateOptions {
+  /**
+   * Opt this NEW plist in to launchd login startup and failure recovery:
+   * `RunAtLoad=true` starts the Host when the job is loaded (login/bootstrap),
+   * and `KeepAlive={SuccessfulExit:false}` restarts it after an abnormal exit
+   * (launchd also runs it once on load for that key). The product default
+   * keeps both off; launchd remains the authority for the actual schedule.
+   */
+  readonly autostart?: boolean
 }
 
 /** The one installed plist of a profile scope. */
@@ -203,7 +220,8 @@ function decodePlistValue(value: string): string {
 }
 
 /** Render the complete, fixed LaunchAgent plist for one installed Host. */
-export function renderLaunchdPlist(facts: LaunchdUnitFacts): string {
+export function renderLaunchdPlist(facts: LaunchdUnitFacts, options: LaunchdCreateOptions = {}): string {
+  const autostart = options.autostart === true
   const label = buildLaunchdLabel(facts.scopeId)
   const logs = launchdLogPaths(facts.scopeDir)
   const lines = [
@@ -221,9 +239,11 @@ export function renderLaunchdPlist(facts: LaunchdUnitFacts): string {
     '  <key>WorkingDirectory</key>',
     `  <string>${encodePlistValue(facts.profileRealpath, 'WorkingDirectory')}</string>`,
     '  <key>RunAtLoad</key>',
-    '  <false/>',
+    ...(autostart ? ['  <true/>'] : ['  <false/>']),
     '  <key>KeepAlive</key>',
-    '  <false/>',
+    ...(autostart
+      ? ['  <dict>', '    <key>SuccessfulExit</key>', '    <false/>', '  </dict>']
+      : ['  <false/>']),
     '  <key>StandardOutPath</key>',
     `  <string>${encodePlistValue(logs.stdout, 'StandardOutPath')}</string>`,
     '  <key>StandardErrorPath</key>',
@@ -906,13 +926,18 @@ function rollbackNewLaunchdFile(installed: CreatedLaunchdFile, error: unknown): 
  * job source, then writes the plist atomically. A job loaded from our target
  * path with no owned file is an unprovable source and is refused rather than
  * conflated with a new file. It never bootstraps, kickstarts, enables, stops or
- * restarts a job and never creates the profile runtime scope.
+ * restarts a job and creates no profile runtime scope for a plain install; only
+ * a FRESH definition requested with `autostart` prepares the private scope
+ * (through the caller's fresh facts supplier) and the default log sinks before
+ * the plist is published.
  */
 export async function installLaunchdUnit(
   facts: LaunchdProfileFacts,
   deps: LaunchdAdapterDeps = {},
   /** Command-local strict supplier, invoked ONLY for a fresh plist. */
   strictFacts?: () => LaunchdUnitFacts,
+  /** The creation mode of a FRESH plist; an existing plist is always reused. */
+  options: LaunchdCreateOptions = {},
 ): Promise<LaunchdUnitInstall> {
   const accountHome = resolveAccountHome(deps)
   const label = buildLaunchdLabel(facts.scopeId)
@@ -963,7 +988,14 @@ export async function installLaunchdUnit(
   if (full === undefined) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: a fresh plist requires the current Node and Host entry facts')
   }
-  const content = renderLaunchdPlist({ ...full, hostEntryPath: resolveNamedLaunchdEntry(full) })
+  const content = renderLaunchdPlist({ ...full, hostEntryPath: resolveNamedLaunchdEntry(full) }, options)
+  if (options.autostart === true) {
+    // The fresh facts supplier has already created/proven the private profile
+    // scope. The default launchd log sinks are real inputs of the opt-in job,
+    // so they are prepared BEFORE the definition is published; a failed
+    // preparation publishes no plist and keeps the retained history.
+    ensureLaunchdLogFiles(full)
+  }
   const installed = installLaunchdFile({ dir, label, content })
   try {
     const verify = deps.verifyInstalledUnit ?? ((current: LaunchdProfileFacts) => inspectOwnedLaunchdUnit(current, deps))
@@ -987,13 +1019,28 @@ async function kickstartLaunchdJob(unit: OwnedLaunchdUnit, deps: LaunchdAdapterD
 }
 
 /**
+ * Does one loaded observation already satisfy a start REQUEST?
+ *
+ * A real `pid` or launchd's own `spawn scheduled` transition means the manager
+ * has already accepted the launch. Neither is Host readiness — the caller's
+ * authenticated wait owns that verdict — so this only prevents a second
+ * destructive transition.
+ */
+function launchdStartRequested(service: LaunchdLoadedService): boolean {
+  return service.pid !== undefined || service.state === 'spawn scheduled'
+}
+
+/**
  * Start the installed job through launchd only: prove the captured file
  * identity and the profile launch anchors, inspect the current service,
  * refuse a foreign loaded definition, reload a verified IDLE loaded job from
  * the current on-disk user plist (launchd's `kickstart` reuses the cached
  * bootstrap definition, which may predate a user edit), `bootstrap` exactly
- * once when the job is not loaded, then `kickstart` exactly once when no
- * process is running. The USER-OWNED definition is executed as written:
+ * once when the job is not loaded, then `kickstart` exactly once only when the
+ * job is still provably idle. A real PID or launchd's own `spawn scheduled`
+ * transition is already an accepted start request: the caller waits for the
+ * authenticated Host instead of mutating the job again. The USER-OWNED
+ * definition is executed as written:
  * `RunAtLoad`, `KeepAlive`, custom arguments, working directory, triggers and
  * extra environment keys are legal launchd configuration and are not judged
  * here; the caller proves the resulting Host through the official
@@ -1018,7 +1065,9 @@ export async function startLaunchdService(
     if (!launchdServiceMatches(facts, unit, observed.service)) {
       throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job does not match this profile plist; run daemon uninstall before reinstalling')
     }
-    if (observed.service.pid !== undefined) return
+    // A launchd-confirmed spawn request is not idle: the caller waits for the
+    // real authenticated Host instead of bootout/bootstrap/kickstart again.
+    if (launchdStartRequested(observed.service)) return
     // A PID-less loaded job is the IDLE cached definition. `kickstart` would
     // execute that cached definition even when the user edited the on-disk
     // plist; only a transition that is not provably idle is refused.
@@ -1040,7 +1089,10 @@ export async function startLaunchdService(
     if (raced.kind !== 'loaded' || !launchdServiceMatches(facts, unit, raced.service)) {
       throw launchctlFailure(bootstrap, 'bootstrap')
     }
-    if (raced.service.pid !== undefined) return
+    if (launchdStartRequested(raced.service)) return
+    if (raced.service.state !== 'not running') {
+      throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the bootstrapped job is in an unconfirmed state; refusing to start')
+    }
     assertLaunchdFileIdentity(unit)
     await kickstartLaunchdJob(unit, deps)
     return
@@ -1049,7 +1101,10 @@ export async function startLaunchdService(
   if (observed.kind !== 'loaded' || !launchdServiceMatches(facts, unit, observed.service)) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the bootstrapped job is not this profile plist')
   }
-  if (observed.service.pid !== undefined) return
+  if (launchdStartRequested(observed.service)) return
+  if (observed.service.state !== 'not running') {
+    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the bootstrapped job is in an unconfirmed state; refusing to start')
+  }
   assertLaunchdFileIdentity(unit)
   await kickstartLaunchdJob(unit, deps)
 }

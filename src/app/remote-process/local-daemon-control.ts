@@ -105,6 +105,12 @@ export interface DaemonControlIntent {
   readonly verb: DaemonControlVerb
   /** `logs` only: 1..1000, already validated by the CLI action. */
   readonly lines?: number
+  /**
+   * `install` only: a single FRESH-definition intent to let the macOS launchd
+   * LaunchAgent start the Host at login and restart it after a failure. It is
+   * not a start request and not a persisted preference.
+   */
+  readonly autostart?: boolean
 }
 
 /** The official Profile facts the control plane consumes (never guessed paths). */
@@ -1460,8 +1466,13 @@ async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps
 }
 
 /** The `install` handler: explicit unit installation only, never host control. */
-async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
-  if (platformOf(deps) === 'darwin') return await runDarwinInstall(profile, deps)
+async function runInstall(
+  profile: DaemonControlProfile,
+  intent: DaemonControlIntent,
+  deps: DaemonControlDeps,
+): Promise<DaemonControlResult> {
+  const autostart = intent.autostart === true
+  if (platformOf(deps) === 'darwin') return await runDarwinInstall(profile, deps, autostart)
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
     assertNotAborted(deps.signal)
@@ -1677,7 +1688,11 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
 }
 
 /** The Darwin `install` handler: explicit LaunchAgent plist only, never host control. */
-async function runDarwinInstall(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
+async function runDarwinInstall(
+  profile: DaemonControlProfile,
+  deps: DaemonControlDeps,
+  autostart: boolean,
+): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
     assertNotAborted(deps.signal)
@@ -1685,14 +1700,21 @@ async function runDarwinInstall(profile: DaemonControlProfile, deps: DaemonContr
       launchdFactsOf(inspected, profile),
       launchdDepsOf(deps),
       () => collectLaunchdUnitFacts({
-        scope: inspected,
+        // A fresh login-startup definition needs its private runtime scope
+        // before the adapter prepares the default launchd log sinks; a plain
+        // install and every existing-definition reuse create no scope.
+        scope: autostart ? ensureInstalledProfileScopeDirectory(inspected) : inspected,
         hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
         dshAnchor: profile.installAnchor,
         profile: profile.name,
       }),
+      { autostart },
     )
     const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
-    return { code: 0, stdout: `profile=${profileName}\nunit=${installed.label}\n`, stderr: '' }
+    const preserved = autostart && !installed.created
+      ? 'dsh-pi-tui daemon: note: existing definition preserved; --autostart applies only to a new installation\n'
+      : ''
+    return { code: 0, stdout: `profile=${profileName}\nunit=${installed.label}\n`, stderr: preserved }
   })
 }
 
@@ -1968,7 +1990,17 @@ export async function runDaemonControl(
   deps: DaemonControlDeps = {},
 ): Promise<DaemonControlResult> {
   try {
-    if (platformOf(deps) === 'win32' && (intent.verb === 'install' || intent.verb === 'uninstall')) {
+    const platform = platformOf(deps)
+    // `--autostart` is a macOS launchd-only install intent. Refuse it on every
+    // other platform before any scope, admin seat or manager IO exists; the
+    // Linux install/enable split and the Windows refusal stay untouched.
+    if (intent.verb === 'install' && intent.autostart === true && platform !== 'darwin') {
+      throw new DaemonControlError(
+        'UNSUPPORTED_PLATFORM',
+        'daemon install --autostart is supported on macOS only; use daemon install (and daemon enable on Linux)',
+      )
+    }
+    if (platform === 'win32' && (intent.verb === 'install' || intent.verb === 'uninstall')) {
       throw new DaemonControlError('UNSUPPORTED_PLATFORM', `daemon ${intent.verb} is not supported on Windows; there is no Windows service manager`)
     }
     switch (intent.verb) {
@@ -1983,7 +2015,7 @@ export async function runDaemonControl(
       case 'logs':
         return await runLogs(profile, intent, deps)
       case 'install':
-        return await runInstall(profile, deps)
+        return await runInstall(profile, intent, deps)
       case 'uninstall':
         return await runUninstall(profile, deps)
       case 'enable':

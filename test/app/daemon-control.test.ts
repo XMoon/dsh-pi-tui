@@ -1487,6 +1487,75 @@ test('darwin install writes one owned LaunchAgent without observing or controlli
   assert.equal(existsSync(join(fx.unitDir, fx.unitName)), false, 'macOS must not write a systemd unit')
 })
 
+test('darwin install --autostart prepares the private scope and both default log sinks before the plist', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  const fx = fixture(t)
+  const launchctl = fakeLaunchd(fx, { loaded: false })
+  const result = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, darwinDepsOf(fx, {
+    launchctl: launchctl.run,
+    readRecord: () => { throw new Error('install must never read a Host record') },
+    inspectProcess: () => { throw new Error('install must never inspect a Host process') },
+    authenticate: async () => { throw new Error('install must never authenticate a Host') },
+    ensureHost: async () => { throw new Error('install must never start a Host') },
+  }))
+  assertCode(result, 0)
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${buildLaunchdLabel(fx.scope.scopeId)}\n`)
+  assert.equal(result.stderr, '')
+  assert.equal(statSync(fx.scope.dir).mode & 0o777, 0o700, 'the login-startup definition needs the real private profile scope')
+  const logs = launchdLogPaths(fx.scope.dir)
+  assert.equal(statSync(logs.stdout).mode & 0o777, 0o600)
+  assert.equal(statSync(logs.stderr).mode & 0o777, 0o600)
+  const content = readFileSync(launchdPlistPathOf(fx), 'utf8')
+  // The native plist decoder is the authority for what launchd will run.
+  const decoded = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '--', launchdPlistPathOf(fx)], { encoding: 'utf8', timeout: 5_000 })
+  assert.equal(decoded.status, 0, decoded.stderr)
+  const plist = JSON.parse(decoded.stdout) as { RunAtLoad?: boolean; KeepAlive?: { SuccessfulExit?: boolean } }
+  assert.equal(plist.RunAtLoad, true)
+  assert.deepEqual(plist.KeepAlive, { SuccessfulExit: false })
+  assert.match(content, new RegExp(`<string>${fx.scope.dshHome}</string>`, 'u'), 'the official anchors are still written')
+  assert.equal(launchctl.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart' || args[0] === 'bootout'), false,
+    'a login-startup opt-in never loads or starts the job itself')
+  assert.equal(existsSync(join(fx.unitDir, fx.unitName)), false, 'macOS must not write a systemd unit')
+})
+
+test('darwin install --autostart refuses an unprepared log sink and publishes no plist', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  const fx = fixture(t)
+  mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
+  // A directory where the fixed private sink must be a regular 0600 file.
+  mkdirSync(launchdLogPaths(fx.scope.dir).stdout, { mode: 0o700 })
+  const launchctl = fakeLaunchd(fx, { loaded: false })
+  const result = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, darwinDepsOf(fx, { launchctl: launchctl.run }))
+  assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+  assert.equal(result.stdout, '')
+  assert.equal(existsSync(launchdPlistPathOf(fx)), false, 'an unprepared log input must never publish a broken definition')
+})
+
+test('daemon install --autostart is refused on Linux and Windows before any scope or manager IO', async t => {
+  const fx = fixture(t)
+  const systemctlCalls: string[][] = []
+  const launchctlCalls: string[][] = []
+  for (const platform of ['linux', 'win32'] as const) {
+    const result = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, {
+      platform,
+      uid: process.getuid?.() ?? 1000,
+      unitDir: fx.unitDir,
+      darwinAccountHome: fx.accountHome,
+      systemctl: async args => { systemctlCalls.push([...args]); return exited(0) },
+      launchctl: async args => { launchctlCalls.push([...args]); return exitedLaunchctl(0) },
+      readRecord: () => { throw new Error('a refused option must never read a Host record') },
+      inspectProcess: () => { throw new Error('a refused option must never inspect a Host process') },
+      authenticate: async () => { throw new Error('a refused option must never authenticate a Host') },
+      ensureHost: async () => { throw new Error('a refused option must never start a Host') },
+    })
+    assertCode(result, 3, /UNSUPPORTED_PLATFORM/u)
+    assert.equal(result.stdout, '')
+  }
+  assert.deepEqual(systemctlCalls, [], 'a refused --autostart never probes the systemd user manager')
+  assert.deepEqual(launchctlCalls, [], 'a refused --autostart never probes launchd')
+  assert.equal(existsSync(fx.scope.dir), false, 'a refused --autostart must not create the profile runtime scope')
+  assert.equal(existsSync(launchdPlistPathOf(fx)), false)
+  assert.equal(existsSync(launchdLogPaths(fx.scope.dir).stdout), false)
+})
+
 test('darwin install is idempotent and refuses a same-label job from another source', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
   const launchctl = fakeLaunchd(fx, { loaded: false })
@@ -1504,6 +1573,24 @@ test('darwin install is idempotent and refuses a same-label job from another sou
   assertCode(second, 0)
   assert.equal(second.stdout, first.stdout)
   assert.equal(readFileSync(launchdPlistPathOf(fx), 'utf8'), content, 'a repeat install never rewrites the owned plist')
+
+  // A custom user definition: --autostart must preserve it and say so.
+  const edited = `${content}\n<!-- user runtime edit -->\n`
+  writeFileSync(launchdPlistPathOf(fx), edited, { mode: 0o600 })
+  const flagged = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, deps)
+  assertCode(flagged, 0)
+  assert.equal(flagged.stdout, first.stdout, 'the success stdout stays the exact two lines')
+  assert.match(flagged.stderr, /existing definition preserved; --autostart applies only to a new installation/u)
+  assert.equal(readFileSync(launchdPlistPathOf(fx), 'utf8'), edited, 'a flagged reuse never rewrites user bytes')
+  assert.equal(existsSync(fx.scope.dir), false, 'a flagged reuse creates no runtime scope or log sink')
+  // An existing historical log is retained, never truncated by a reuse.
+  mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
+  const retained = launchdLogPaths(fx.scope.dir).stdout
+  writeFileSync(retained, 'previous launchd history\n', { mode: 0o600 })
+  const reusedAgain = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, deps)
+  assertCode(reusedAgain, 0)
+  assert.equal(readFileSync(retained, 'utf8'), 'previous launchd history\n')
+  assert.equal(existsSync(launchdLogPaths(fx.scope.dir).stderr), false, 'a reuse creates no new log sink')
 
   const foreignFx = fixture(t)
   const foreignPath = join(foreignFx.accountHome, 'foreign.plist')

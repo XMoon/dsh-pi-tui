@@ -381,6 +381,13 @@ export interface DaemonControlIntent {
   readonly verb: DaemonControlVerb
   /** `logs` only: a validated integer in 1..1000. */
   readonly lines?: number
+  /**
+   * `install` only: opt this FRESH macOS LaunchAgent in to launchd login
+   * startup and failure recovery. It is a single installation intent, never a
+   * start request or a persisted preference, and it never changes an existing
+   * user definition.
+   */
+  readonly autostart?: boolean
 }
 
 /** The client-launch arm of {@link TuiDaemonStartupValues}. */
@@ -627,7 +634,7 @@ function tuiCommand(ctx: Context): Command {
   ): Command => {
     const command = withUsageExitCode(daemon.command(name).description(description))
     configure?.(command)
-    command.action((options: { readonly lines?: string } = {}) => {
+    command.action((options: { readonly lines?: string; readonly autostart?: boolean } = {}) => {
       rejectSessionFlags(program, command, 'daemon')
       // A Host-only process must never acquire the public management route: it
       // already owns the Host business and would recurse into a second
@@ -642,7 +649,11 @@ function tuiCommand(ctx: Context): Command {
         }
         lines = parsed
       }
-      publishDaemonControl(ctx, { verb: name, ...(lines === undefined ? {} : { lines }) })
+      publishDaemonControl(ctx, {
+        verb: name,
+        ...(lines === undefined ? {} : { lines }),
+        ...(options.autostart === true ? { autostart: true } : {}),
+      })
     })
     return command
   }
@@ -653,7 +664,9 @@ function tuiCommand(ctx: Context): Command {
   addControlVerb('logs', 'show available source-labelled Host logs without requiring a running Host', command => {
     command.option('--lines <count>', 'number of log lines per source (1-1000, default 100)')
   })
-  addControlVerb('install', 'install this profile service definition (systemd unit or launchd plist) without starting it')
+  addControlVerb('install', 'install this profile service definition (systemd unit or launchd plist) without starting it', command => {
+    command.option('--autostart', 'start the profile Host at login and restart it after a failure (macOS fresh installs only)')
+  })
   addControlVerb('uninstall', 'remove only this profile managed service definition')
   addControlVerb('enable', 'enable this profile systemd unit at login (Linux only); does not start or stop the Host')
   addControlVerb('disable', 'disable this profile systemd unit at login (Linux only); does not start or stop the Host')
@@ -665,6 +678,7 @@ Examples:
   dsh --profile pi-tui daemon restart
   dsh --profile pi-tui daemon logs --lines 200
   dsh --profile pi-tui daemon install
+  dsh --profile pi-tui daemon install --autostart
   dsh --profile pi-tui daemon uninstall
   dsh --profile pi-tui daemon enable
   dsh --profile pi-tui daemon disable
