@@ -1636,6 +1636,16 @@ export async function runHostHistorySearch(context) {
       `history H6 N: witness did not qualify the exact blank scope: ${JSON.stringify(blankWitnessEvidence(nWitness))}`)
     assert(JSON.stringify(nWitness.items.map(blankRecallIdentity)) === JSON.stringify(expectedD.map(blankRecallIdentity)),
       `history H6 N: directory witness changed order/identity or included E: ${JSON.stringify({ expectedD, actual: nWitness.items })}`)
+    await scene.exitC1Client(nClient, 'history H6 N coverage Client exit')
+    const nFinal = await scene.startC1Client('history H6 blank N final resume', {
+      DSH_HOME: h6Home,
+      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
+    }, { cwd: directoryD })
+    nClient = nFinal.client
+    nClient.send(`/resume ${nSession}\r`)
+    await nClient.waitForScreen(nSession, 'history H6 N final resume header', 120_000)
+    await clearResumeDraft(nClient, 'history H6 N final resume draft')
+    await waitForComposerDraft(nClient, '', 'history H6 N final resume composer', 120_000)
     await nClient.waitForScreen('↑↓ Directory history', 'history H6 N borrowed cue', 120_000)
     const nEditableFrame = ptyFrameWitness(nClient, await nClient.viewport(), ['↑↓ Directory history'])
     const nDirectoryResult = await restoreHistoryScope({
@@ -1797,7 +1807,8 @@ export async function runHostHistorySearch(context) {
       candidateSha256: context.candidateSha256,
       hostPid: h6Host.ready.pid,
       hostInstanceId: h6Host.ready.localHost?.instanceId,
-      clientPid: mFinal.ready.pid,
+      nClientPid: nFinal.ready.pid,
+      mClientPid: mFinal.ready.pid,
       directoryDDigest: sha256(directoryD),
       directoryEDigest: sha256(directoryE),
       frames: {
