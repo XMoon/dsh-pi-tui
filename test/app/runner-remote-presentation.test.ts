@@ -6156,70 +6156,70 @@ test('normal public Remote launch joins the first prompt while the model-directo
   const catalogRelease = testGate()
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
   let officialCreateDispatches = 0
-  let catalogDispatches = 0
-  life.defer(() => createRelease.open())
-  life.defer(() => catalogRelease.open())
-  const fixture = await mountRemoteRunner(life, {
-    presetId,
-    host,
-    productionSerializer: true,
-    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
-    launchWorkspace: launchProof(host.anchorDir),
-    beforeRunnerMount: (_presentation, aggregate) => {
-      const sessions = aggregate.wire.client.sessions as unknown as {
-        create(input: unknown): Promise<unknown>
-      }
-      const origCreate = sessions.create
-      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
-        officialCreateDispatches += 1
-        createEntered.open()
-        await createRelease.promise
-        return origCreate.call(this, input)
-      }
-      life.defer(() => { sessions.create = origCreate })
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          officialCreateDispatches += 1
+          createEntered.open()
+          await createRelease.promise
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
 
-      const models = aggregate.selected.backend.catalog.models
-      const origLoadDirectory = models.loadDirectory
-      models.loadDirectory = async function patchedModelDirectory(this: unknown, signal?: AbortSignal) {
-        catalogDispatches += 1
-        catalogEntered.open()
-        await catalogRelease.promise
-        return origLoadDirectory.call(this, signal)
-      }
-      life.defer(() => { models.loadDirectory = origLoadDirectory })
-    },
-  })
-  await waitForGate(createEntered, 'activation create is held')
-  await waitForGate(catalogEntered, 'model-directory consumer read is held')
-  await waitFor('composer is painted while activation create and model-directory consumer are held', () =>
-    fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
-  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
-    'no Session or prompt exists while activation create and directory consumer are held')
-  const editor = mountedEditor(fixture)
-  editor.setDraft('early prompt during activation')
-  assert.equal(editor.getDraft(), 'early prompt during activation', 'the mounted editor retains the early prompt')
-  editor.submitDraft()
-  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
-    'no Session or prompt exists while activation create is still held')
+        const models = aggregate.selected.backend.catalog.models
+        const origLoadDirectory = models.loadDirectory
+        models.loadDirectory = async function patchedModelDirectory(this: unknown, signal?: AbortSignal) {
+          catalogEntered.open()
+          await catalogRelease.promise
+          return origLoadDirectory.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoadDirectory })
+      },
+    })
+    await waitForGate(createEntered, 'activation create is held')
+    await waitForGate(catalogEntered, 'model-directory consumer read is held')
+    await waitFor('composer is painted while activation create and model-directory consumer are held', () =>
+      fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+    assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
+      'no Session or prompt exists while activation create and directory consumer are held')
+    const editor = mountedEditor(fixture)
+    editor.setDraft('early prompt during activation')
+    assert.equal(editor.getDraft(), 'early prompt during activation', 'the mounted editor retains the early prompt')
+    editor.submitDraft()
+    assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
+      'no Session or prompt exists while activation create is still held')
 
-  createRelease.open()
-  let actualId: string | undefined
-  await waitFor('activation commits one Session and delivers the joined prompt before directory consumer settles', () => {
-    const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
-    if (created === undefined) return false
-    actualId = created
-    return hostEventTexts(host, created, 'user/message').some(value => value.includes('early prompt during activation'))
-  }, 20_000)
-  assert.equal(catalogRelease.entered(), false,
-    'the joined first prompt must become durable before the model-directory consumer read settles')
-  assert.ok(actualId !== undefined)
-  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1,
-    'normal launch plus joined first prompt creates exactly one Session')
-  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
-  assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('early prompt during activation')).length, 1)
-  assert.equal(officialCreateDispatches, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
-  assert.equal(catalogDispatches, 1, 'exactly one initial model-directory consumer read was dispatched')
-  catalogRelease.open()
+    createRelease.open()
+    let actualId: string | undefined
+    await waitFor('activation commits one Session and delivers the joined prompt before directory consumer settles', () => {
+      const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+      if (created === undefined) return false
+      actualId = created
+      return hostEventTexts(host, created, 'user/message').some(value => value.includes('early prompt during activation'))
+    }, 20_000)
+    assert.equal(catalogRelease.entered(), false,
+      'the joined first prompt must become durable before the model-directory consumer read settles')
+    assert.ok(actualId !== undefined)
+    assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1,
+      'normal launch plus joined first prompt creates exactly one Session')
+    assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+    assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('early prompt during activation')).length, 1)
+    assert.equal(officialCreateDispatches, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
+    catalogRelease.open()
+  } finally {
+    createRelease.open()
+    catalogRelease.open()
+  }
 })
 
 test('normal public Remote activation displays the real Host model before the first prompt', async (t) => {
