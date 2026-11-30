@@ -88,7 +88,7 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
-import { PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../src/runtime/remote/pi-tui-history-search-contract.ts'
+import { PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL, PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../src/runtime/remote/pi-tui-history-search-contract.ts'
 
 process.env.NO_COLOR = ''
 process.env.FORCE_COLOR = ''
@@ -191,7 +191,11 @@ interface RemoteRunnerFixture {
 export async function mountRemotePresentationHost(
   life: TestLifecycle,
   presetId: string,
-  options: { readonly llmAdapter?: LlmAdapter; readonly pluginManagerProfile?: boolean } = {},
+  options: {
+    readonly llmAdapter?: LlmAdapter
+    readonly pluginManagerProfile?: boolean
+    readonly beforeHostRuntime?: (ctx: Context) => Promise<void>
+  } = {},
 ) {
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
   // The streaming stand-in rides the shared fixture's `smoke` route; the
@@ -199,6 +203,7 @@ export async function mountRemotePresentationHost(
   const base = await createRemoteApplicationHostFixture(life, presetId, {
     llmAdapter: options.llmAdapter ?? new StubStreamingLlmAdapter(),
     ...(options.pluginManagerProfile === true ? { pluginManagerProfile: true } : {}),
+    ...(options.beforeHostRuntime === undefined ? {} : { beforeHostRuntime: options.beforeHostRuntime }),
   })
   await base.ctx.plugin(TokenMeter)
   await base.ctx.plugin(toolTodo, { allowParallelInProgress: false })
@@ -2310,6 +2315,86 @@ test('a same-carrier recovery during pending borrow admission cannot revive a st
       'the recovery happened on the SAME transport carrier, not a reconnect surrogate')
   } finally {
     releaseFirst()
+    await fixture.dispose()
+  }
+})
+
+test('a current Client fails closed against an actual old Host descriptor set while Session recall still works', async (t) => {
+  const life = testLifecycle(t)
+  const sessionId = 'rbs-h1-old-host-session'
+  const presetId = 'rbs-h1-old-host-preset'
+  const seedPrompt = 'old host still returns real accepted Session history'
+  let omittedBlankDescriptor = false
+  const host = await mountRemotePresentationHost(life, presetId, {
+    pluginManagerProfile: true,
+    beforeHostRuntime: async ctx => {
+      // Fixture-local registration control: preserve the real contribution,
+      // registry, service and transport; omit ONLY the fourth history method.
+      const registry = ctx.typert as unknown as {
+        register(contribution: {
+          readonly invocations?: readonly { readonly id?: string }[]
+        }): () => void
+      }
+      const realRegister = registry.register.bind(registry)
+      registry.register = contribution => {
+        const invocations = (contribution.invocations ?? [])
+          .filter(descriptor => descriptor.id !== PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.id)
+        omittedBlankDescriptor = invocations.length !== (contribution.invocations?.length ?? 0)
+        return realRegister({ ...contribution, invocations })
+      }
+    },
+  })
+  assert.equal(omittedBlankDescriptor, true, 'the Host registered the base-equivalent descriptor set')
+  assert.equal(host.ctx.typert.local.get('piTuiHistorySearch/readBlankDirectoryRecall'), undefined,
+    'the real Host registry has no fourth descriptor')
+  assert.ok(host.ctx.typert.local.get('piTuiHistorySearch/readSessionRecall') !== undefined,
+    'the three original history descriptors remain registered')
+
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: sessionId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async () => {
+      await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      await host.ctx.sessionController.prompt({
+        requestId: 'rbs-h1-old-host-seed-request' as never,
+        sessionId: SessionId(sessionId),
+        mode: 'queue',
+        content: [{ type: 'text', text: seedPrompt }] as never,
+      }, new AbortController().signal)
+      await waitFor('the old-descriptor Host accepted a real prompt', () =>
+        hostEventTexts(host, sessionId, 'agent/inbox/spliced').some(value => value.includes(seedPrompt)), 20_000)
+      const session = host.ctx.sessions.get(SessionId(sessionId))
+      assert.ok(session)
+      assert.equal(await host.ctx.sessions.flush(session), true)
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  try {
+    await waitFor('the unchanged Session recall path still serves real accepted history', () =>
+      recall.snapshot().includes(seedPrompt), 20_000)
+    const port = fixture.override.presentation.historySearch as unknown as {
+      readBlankDirectoryRecall(
+        request: { readonly sessionId: string; readonly cwd: string },
+        signal: AbortSignal,
+      ): Promise<unknown>
+    }
+    await assert.rejects(
+      port.readBlankDirectoryRecall({ sessionId, cwd: host.anchorDir }, new AbortController().signal),
+      /readBlankDirectoryRecall.*HTTP 404/,
+      'the genuine missing Host descriptor fails truthfully, never ready-empty',
+    )
+    assert.equal(recall.directoryPreference(), undefined, 'no borrow is installed without the descriptor')
+    assert.ok(!fixture.vt.getViewport().join('\n').includes('↑↓ Directory history'),
+      'the borrowed-source cue is not painted against the old descriptor set')
+  } finally {
     await fixture.dispose()
   }
 })
