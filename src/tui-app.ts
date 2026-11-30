@@ -18558,6 +18558,8 @@ export class TuiApp {
 
   /** The current plan-mode composer hint (undefined = none). */
   private planHint: string | undefined
+  /** The exact render-time placeholder currently installed in the host editor. */
+  private composerPlaceholder: string | undefined
 
   /** Re-derive the composer plan hint from the COMMITTED collaboration fact
    * (the official plan projection's effective/pending state) and repaint the
@@ -18583,11 +18585,18 @@ export class TuiApp {
     if (this.viewerMode !== undefined) return
     const hint = this.planHint
       ?? (this.memoryRecall?.source() === 'directory' ? '↑↓ Directory history' : undefined)
+    if (hint === this.composerPlaceholder) return
     if (hint === undefined) {
       this.clearViewerPlaceholder()
-      return
+    } else {
+      this.setViewerPlaceholder(hint)
     }
-    this.editor.setPlaceholder(hint)
+    // A late async recall proof changes only the render-time placeholder; no
+    // editor document event is guaranteed to repaint it. Defer the initial
+    // constructor projection until the surface geometry has been installed.
+    queueMicrotask(() => {
+      if (!this.disposed) this.requestRender()
+    })
   }
 
   /**
@@ -19234,11 +19243,13 @@ export class TuiApp {
    * only — it is NEVER part of the draft text). A replacement editor in
    * the seat has no placeholder surface; the hint is host-editor-only. */
   private setViewerPlaceholder(text: string): void {
+    this.composerPlaceholder = text
     this.editor.setPlaceholder(text)
   }
 
   /** Clear the host editor's render-time placeholder. */
   private clearViewerPlaceholder(): void {
+    this.composerPlaceholder = undefined
     this.editor.setPlaceholder('')
   }
 

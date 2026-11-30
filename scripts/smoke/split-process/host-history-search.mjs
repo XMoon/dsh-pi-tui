@@ -1745,6 +1745,23 @@ export async function runHostHistorySearch(context) {
     await nClient.waitForScreen(mSession, 'history H6 M cold resume header', 120_000)
     await clearResumeDraft(nClient, 'history H6 M cold resume draft')
     await waitForComposerDraft(nClient, '', 'history H6 M cold resume composer', 120_000)
+    const mCoverage = await blankDirectoryRecallSettled(nClient, requestPath, {
+      sessionId: mSession, cwd: directoryD,
+    }, 'history H6 M cold coverage settled')
+    assert(mCoverage.kind === 'ready',
+      `history H6 M: cold coverage did not settle: ${JSON.stringify(blankWitnessEvidence(mCoverage))}`)
+    assert(JSON.stringify(mCoverage.items.map(blankRecallIdentity)) === JSON.stringify(expectedM.map(blankRecallIdentity)),
+      `history H6 M: cold coverage lost directory identity: ${JSON.stringify({ expectedM, actual: mCoverage.items })}`)
+    await scene.exitC1Client(nClient, 'history H6 M coverage Client exit')
+    const mFinal = await scene.startC1Client('history H6 blank M final resume', {
+      DSH_HOME: h6Home,
+      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
+    }, { cwd: directoryD })
+    nClient = mFinal.client
+    nClient.send(`/resume ${mSession}\r`)
+    await nClient.waitForScreen(mSession, 'history H6 M final resume header', 120_000)
+    await clearResumeDraft(nClient, 'history H6 M final resume draft')
+    await waitForComposerDraft(nClient, '', 'history H6 M final resume composer', 120_000)
     await nClient.waitForScreen('↑↓ Directory history', 'history H6 M borrowed cue', 120_000)
     const mDirectoryResult = await restoreHistoryScope({
       client: nClient, dshHome, sessionId: mSession, scope: '[Current Directory]',
@@ -1780,7 +1797,7 @@ export async function runHostHistorySearch(context) {
       candidateSha256: context.candidateSha256,
       hostPid: h6Host.ready.pid,
       hostInstanceId: h6Host.ready.localHost?.instanceId,
-      clientPid: mResumed.ready.pid,
+      clientPid: mFinal.ready.pid,
       directoryDDigest: sha256(directoryD),
       directoryEDigest: sha256(directoryE),
       frames: {

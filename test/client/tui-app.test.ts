@@ -6610,6 +6610,28 @@ test('PR2-C: the Host seed and an official rpcId merge through the real editor m
   }
 })
 
+test('a late borrowed Directory source repaints the quiet cue without user input', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'session-a' })
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    await vt.waitForRender()
+    assert.ok(!vt.getViewport().join('\n').includes('↑↓ Directory history'))
+    recall.applyDirectory([
+      { sessionId: 'peer', messageId: 'm1', firstEventSeq: 1, text: 'borrowed prompt' },
+    ], 'session-a', '/repo/host')
+    app.reseedInputRecall()
+    await vt.waitForRender()
+    assert.ok(vt.getViewport().join('\n').includes('↑↓ Directory history'),
+      'the async source-only placeholder change requests its own repaint')
+  } finally {
+    app.stop()
+  }
+})
+
 test('borrowed Directory recall paints the quiet cue and same-owner revocation restores the exact browse draft', async () => {
   const vt = new VirtualTerminal(100, 24)
   const recall = createInputMemoryRecall()
