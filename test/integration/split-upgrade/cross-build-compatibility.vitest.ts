@@ -28,11 +28,14 @@ import { test } from 'vitest'
 
 import { createUpgradeScene, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
 import {
+  RELOAD_NOTICE,
   assertHostArtifactsKept,
+  assertNoHandoffRequested,
   assertReexecRecordOrder,
   c1WorkHadRelease,
   hostArtifacts,
   hostSessionEvents,
+  latestSurfaceStatus,
   recordIndex,
   sessionLogFiles,
   turnEndCount,
@@ -43,6 +46,7 @@ import {
   waitForHostSessionEventAfter,
   waitForPaintedText,
   waitForPidGone,
+  waitForReloadNotice,
   waitForReplacement,
   waitForSurfaceConnected,
   waitForSurfaceSession,
@@ -256,6 +260,31 @@ test('different packaged Client builds preserve one live Host and durable Sessio
     assert.ok(processGroupAlive(hostAPgid), 'Host A process group disappeared on the side-by-side install')
     assert.equal(turnEndCount(scene, sessionId), 0, 'the side-by-side install released the held Turn')
     assert.equal(userPromptCount(scene, sessionId, HOLD_PROMPT), 1, 'the side-by-side install replayed the prompt')
+
+    // ── manual reload resolves the Profile, not the qualification target ──
+    const manualBoundary = recordIndex(clientA)
+    const baselineFrame = await clientA.text()
+    await clientA.submit('/reload-client')
+    await waitForReloadNotice(clientA, RELOAD_NOTICE.alreadyCurrent,
+      'manual Profile refusal with side-new present', manualBoundary, { baselineFrame })
+    assertNoHandoffRequested(clientA, manualBoundary, 'manual Profile refusal')
+    assert.equal(await clientA.isAlive(), true, 'the manual Profile refusal killed the old Client')
+    assert.equal(await clientA.businessPid(), aPid, 'the manual Profile refusal replaced the old Client PID')
+    const manualStatus = latestSurfaceStatus(clientA)
+    assert.ok(manualStatus !== undefined, 'the manual Profile refusal lost the latest surface status')
+    assert.equal(manualStatus.pid, aPid, 'the latest surface status names another Client PID')
+    assert.equal(manualStatus.sessionOpen, true, 'the manual Profile refusal closed the Session')
+    assert.equal(manualStatus.openSessionId, sessionId, 'the manual Profile refusal opened another Session')
+    assert.equal(manualStatus.transport, 'connected', 'the manual Profile refusal disconnected the Client')
+    assert.equal(manualStatus.surfaceMounted, true, 'the manual Profile refusal unmounted the surface')
+    assert.equal(manualStatus.host.instanceId, identityA.instanceId,
+      'the manual Profile refusal authenticated another Host instance')
+    await assertHostArtifactsKept(scene, hostA, beforeA, 'manual Profile refusal')
+    assert.equal(c1WorkHadRelease(hostA.workRoot), false, 'the manual Profile refusal released the held Turn')
+    assert.equal(turnEndCount(scene, sessionId), 0, 'the manual Profile refusal settled the held Turn')
+    assert.equal(userPromptCount(scene, sessionId, HOLD_PROMPT), 1, 'the manual Profile refusal replayed the prompt')
+    assert.deepEqual(sessionLogFiles(scene), sessionLogsAtStart,
+      'the manual Profile refusal created another Session log')
 
     // ── the old Host credential is a real positive control ────────────────
     const oldLaunch = parseLaunchConnect(beforeA.launchBytes)

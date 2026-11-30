@@ -50,7 +50,6 @@ export default defineConfig({
           name: 'split-upgrade',
           include: [
             'test/integration/split-upgrade/client-reload.vitest.ts',
-            'test/integration/split-upgrade/reload-target-source.vitest.ts',
             'test/integration/split-upgrade/cross-build-compatibility.vitest.ts',
           ],
           environment: 'node',
