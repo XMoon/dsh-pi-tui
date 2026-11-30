@@ -298,6 +298,9 @@ export function renderUnitContent(facts: UnitFacts): string {
     'StandardOutput=journal',
     'StandardError=journal',
     '',
+    '[Install]',
+    'WantedBy=default.target',
+    '',
   ]
   return lines.join('\n')
 }
@@ -687,8 +690,9 @@ async function waitForUnitLoaded(unitName: string, runtimeDir: string | undefine
 //
 // These are the ONLY management writes of the Host supervision boundary. They
 // never create a Host, never run a Session/Agent and never replace the official
-// Host shutdown owner: stop sends the manager's SIGTERM, uninstall removes only
-// the verified profile unit path. Runtime configuration is never rewritten.
+// Host shutdown owner: stop sends the manager's SIGTERM, enable/disable submit
+// one native install-state request, and uninstall removes only the verified
+// profile unit path. Runtime configuration is never rewritten.
 
 /** One profile unit path whose identity metadata belongs to this scope/profile. */
 export interface OwnedProfileUnit {
@@ -935,6 +939,27 @@ export function uninstallOwnedProfileUnit(unit: OwnedProfileUnit): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the profile unit file could not be removed', error)
+  }
+}
+
+/**
+ * Submit ONE native `systemctl --user enable|disable <unit>` for an already
+ * verified owned profile unit. Enablement, install links and the manager's
+ * reload are systemd's responsibility: this adapter never parses Install
+ * directives, edits user configuration, retries or reports a Host transition.
+ */
+export async function setOwnedProfileUnitEnablement(
+  unit: OwnedProfileUnit,
+  verb: 'enable' | 'disable',
+  runtimeDir: string | undefined,
+  systemctl: SystemctlRunner,
+): Promise<void> {
+  assertUnitFileIdentity(unit)
+  const result = await systemctl(
+    ['--user', '--no-pager', '--no-ask-password', verb, unit.unitName], runtimeDir,
+  )
+  if (result.kind !== 'exited' || result.code !== 0) {
+    throw new LocalScopeError('HOST_MANAGER_ERROR', `managed Host: systemctl could not ${verb} the unit`)
   }
 }
 

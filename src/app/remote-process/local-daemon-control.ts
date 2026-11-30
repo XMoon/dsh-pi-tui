@@ -13,9 +13,9 @@
  *
  * `status` and `logs` are strictly read-only: they never create the profile run
  * directory, never write a service definition, never start a Host and never
- * touch a Session. The five mutating verbs (start, stop, restart, install and
- * uninstall) are serialized by one short-lived profile-scoped admin seat: Linux
- * holds the abstract-socket name, macOS holds the Darwin `O_EXLOCK` `admin` seat
+ * touch a Session. The mutating verbs (start, stop, restart, install, uninstall,
+ * enable and disable) are serialized by one short-lived profile-scoped admin
+ * seat: Linux holds the abstract-socket name, macOS holds the Darwin `O_EXLOCK` `admin` seat
  * file beside the Host singleton seat. The kernel releases it when the command
  * dies, so there is no persistent lock file or second state machine.
  *
@@ -65,6 +65,7 @@ import {
   queryOwnedProfileUnit,
   runSystemctl,
   selectRuntimeDir,
+  setOwnedProfileUnitEnablement,
   stopOwnedProfileUnit,
   uninstallOwnedProfileUnit,
   type OwnedProfileUnit,
@@ -97,7 +98,7 @@ import {
 } from '../../runtime/native-process/win32.ts'
 
 /** The public management verbs (the fixed M6-2C set). */
-export type DaemonControlVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'install' | 'uninstall'
+export type DaemonControlVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'install' | 'uninstall' | 'enable' | 'disable'
 
 /** One typed management intent published by the startup row. */
 export interface DaemonControlIntent {
@@ -208,6 +209,8 @@ export interface DaemonControlStatus {
   readonly host: DaemonHostState
   readonly unit: string | 'none'
   readonly unitState: DaemonUnitState
+  /** The manager's native UnitFileState, projected on Linux only. */
+  readonly unitFileState?: string
   readonly compatibility: DaemonCompatibility
   readonly pid?: number
   readonly instance?: string
@@ -260,6 +263,8 @@ export interface DaemonControlDeps {
    * request.
    */
   readonly observeAcpStatus?: typeof observeAuthenticatedLocalAcpStatus
+  /** The one narrow current-UID Linger read; production uses `loginctl`. */
+  readonly lingerState?: (uid: number) => Promise<string | undefined>
 }
 
 /** The shared authenticated Host observation used by status, ACP and start. */
@@ -519,6 +524,8 @@ async function readSnapshot(
   /** The manager's raw ActiveState; `unitState` is the coarse presentation. */
   let unitActiveState = ''
   let unitMainPid = 0
+  /** No owned name means no installed definition; other platforms never project this fact. */
+  let unitFileState: string | undefined = platform === 'linux' ? 'not-found' : undefined
   let userManager: 'not-checked' | 'available' | 'error' = 'not-checked'
   let unitInspectionFailure: DaemonControlError | undefined
   let unitQueryFailure: DaemonControlError | undefined
@@ -542,6 +549,7 @@ async function readSnapshot(
           const state = await queryOwnedProfileUnit(inspected, runtimeDir, systemctl)
           userManager = 'available'
           unitMainPid = state.mainPid
+          unitFileState = state.unitFileState === '' ? 'unknown' : state.unitFileState
           unitActiveState = state.loadState === 'not-found' ? '' : state.activeState
           unitState = state.loadState === 'not-found'
             ? 'not-found'
@@ -554,6 +562,7 @@ async function readSnapshot(
           userManager = 'error'
           unitQueryFailure = toDaemonControlError(error)
           unitState = 'unknown'
+          unitFileState = 'unknown'
         }
       }
     } catch (error) {
@@ -562,6 +571,7 @@ async function readSnapshot(
       // runs so `status` reports the authenticated Host truthfully.
       unitInspectionFailure = toDaemonControlError(error)
       unitState = 'unknown'
+      unitFileState = 'unknown'
     }
   } else if (platform === 'darwin') {
     // The installed plist file is the ONLY launchd-IO admission: with no owned
@@ -750,6 +760,7 @@ async function readSnapshot(
         ? (launchdUnit === undefined ? 'none' : launchdUnit.label)
         : (unit === undefined ? 'none' : unit.unitName),
       unitState,
+      ...(unitFileState === undefined ? {} : { unitFileState }),
       compatibility: host === 'ready'
         ? 'compatible'
         : host === 'incompatible'
@@ -774,6 +785,9 @@ export function formatDaemonStatus(status: DaemonControlStatus): string {
     `host=${status.host}`,
     `unit=${status.unit}`,
     `unit-state=${status.unitState}`,
+    ...(status.unitFileState === undefined
+      ? []
+      : [`unit-file-state=${status.unitFileState.replace(/[\u0000-\u001f\u007f]/gu, '')}`]),
     `compatibility=${status.compatibility}`,
   ]
   if (status.pid !== undefined) lines.push(`pid=${String(status.pid)}`)
@@ -1465,6 +1479,116 @@ async function runInstall(profile: DaemonControlProfile, deps: DaemonControlDeps
   })
 }
 
+/** The current user's real Linger setting, or undefined when it cannot be confirmed. */
+function queryLingerState(uid: number): Promise<string | undefined> {
+  return new Promise(resolve => {
+    execFile('loginctl', ['show-user', String(uid), '-p', 'Linger', '--value'], {
+      timeout: 3_000,
+      maxBuffer: 4_096,
+      encoding: 'utf8',
+    }, (error, stdout) => {
+      if (error !== null) {
+        resolve(undefined)
+        return
+      }
+      const value = stdout.trim()
+      resolve(value === 'yes' || value === 'no' ? value : undefined)
+    })
+  })
+}
+
+/**
+ * The Linux-only `enable`/`disable` handler. It acts on this Profile's already
+ * installed and manager-verified unit through ONE native request; enablement
+ * never starts, stops or rewrites the Host or its definition.
+ */
+async function runUnitEnablement(
+  profile: DaemonControlProfile,
+  verb: 'enable' | 'disable',
+  deps: DaemonControlDeps,
+): Promise<DaemonControlResult> {
+  if (platformOf(deps) !== 'linux') {
+    throw new DaemonControlError('UNSUPPORTED_PLATFORM', `daemon ${verb} requires Linux systemd`)
+  }
+  const inspected = inspectScope(profile, deps)
+  return await withAdminSeat(inspected, deps, async () => {
+    assertNotAborted(deps.signal)
+    const systemctl = deps.systemctl ?? runSystemctl
+    const runtimeDir = runtimeDirOf(deps)
+    let unit
+    try {
+      unit = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir)
+    } catch (error) {
+      throw toDaemonControlError(error)
+    }
+    if (unit.kind === 'none') {
+      throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'no owned unit for this profile; run daemon install first')
+    }
+    let before
+    try {
+      before = await queryOwnedProfileUnit(unit, runtimeDir, systemctl)
+    } catch (error) {
+      throw toDaemonControlError(error)
+    }
+    if (before.loadState === 'not-found') {
+      throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the installed unit is not loaded by the user manager; reload or reinstall it first')
+    }
+    assertNotAborted(deps.signal)
+    try {
+      await setOwnedProfileUnitEnablement(unit, verb, runtimeDir, systemctl)
+    } catch (error) {
+      const failure = toDaemonControlError(error)
+      if (failure.code === 'IDENTITY_OR_OWNERSHIP_REFUSED') throw failure
+      throw afterCommittedAction(failure, `native ${verb}`)
+    }
+    let state = 'not-found'
+    let remaining
+    try {
+      remaining = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir)
+    } catch (error) {
+      throw afterCommittedAction(
+        new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
+        `native ${verb}`,
+      )
+    }
+    if (remaining.kind === 'owned') {
+      try {
+        state = (await queryOwnedProfileUnit(remaining, runtimeDir, systemctl)).unitFileState
+      } catch (error) {
+        throw afterCommittedAction(
+          new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
+          `native ${verb}`,
+        )
+      }
+      if (state === '') {
+        throw afterCommittedAction(
+          new DaemonControlError('TRANSITION_UNCERTAIN', 'the user manager reported no unit-file-state after the native request'),
+          `native ${verb}`,
+        )
+      }
+    }
+    const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
+    let stderr = ''
+    if (verb === 'enable') {
+      const uid = uidOf(deps)
+      const linger = deps.lingerState === undefined ? await queryLingerState(uid) : await deps.lingerState(uid)
+      if (linger === 'no') {
+        stderr = 'dsh-pi-tui daemon: note: Linger is disabled for the current user. To start at system boot and keep the user manager running after logout, run: loginctl enable-linger\n'
+      } else if (linger === undefined) {
+        stderr = 'dsh-pi-tui daemon: note: Linger could not be confirmed; query loginctl show-user <uid> -p Linger --value manually\n'
+      }
+    }
+    if (verb === 'enable' && state === 'static') {
+      stderr += 'dsh-pi-tui daemon: note: the native unit-file-state is static; no login enablement was established. If desired, adjust the definition (for example add [Install] with WantedBy=default.target and reload), then run daemon enable again\n'
+    }
+    return {
+      code: 0,
+      stdout: `profile=${profileName}\nunit=${unit.unitName}\nunit-file-state=${state}\n`,
+      stderr,
+    }
+  })
+}
+
 /** The `uninstall` handler: remove this Profile's service definition only. */
 async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   if (platformOf(deps) === 'darwin') return await runDarwinUninstall(profile, deps)
@@ -1510,11 +1634,34 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
     }
     const systemctl = deps.systemctl ?? runSystemctl
     assertNotAborted(deps.signal)
-    uninstallOwnedProfileUnit(pre.unit)
     try {
-      const reload = await systemctl(['--user', '--no-pager', '--no-ask-password', 'daemon-reload'], runtimeDirOf(deps))
-      if (reload.kind !== 'exited' || reload.code !== 0) {
-        throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'daemon-reload failed after removing the profile unit')
+      await setOwnedProfileUnitEnablement(pre.unit, 'disable', runtimeDirOf(deps), systemctl)
+    } catch (error) {
+      const failure = toDaemonControlError(error)
+      if (failure.code === 'IDENTITY_OR_OWNERSHIP_REFUSED') throw failure
+      throw afterCommittedAction(failure, 'native disable for uninstall')
+    }
+    // Native disable owns its install links and reload. Only when an owned
+    // definition still exists do we repeat the original unlink and reload.
+    let removalNeeded = true
+    try {
+      removalNeeded = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir).kind === 'owned'
+    } catch (error) {
+      throw afterCommittedAction(
+        new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
+        'native disable for uninstall',
+      )
+    }
+    if (removalNeeded) {
+      assertNotAborted(deps.signal)
+      uninstallOwnedProfileUnit(pre.unit)
+    }
+    try {
+      if (removalNeeded) {
+        const reload = await systemctl(['--user', '--no-pager', '--no-ask-password', 'daemon-reload'], runtimeDirOf(deps))
+        if (reload.kind !== 'exited' || reload.code !== 0) {
+          throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'daemon-reload failed after removing the profile unit')
+        }
       }
       const post = await readSnapshot(profile, deps, inspected)
       if (post.unitInspectionFailure !== undefined) throw post.unitInspectionFailure
@@ -1839,6 +1986,10 @@ export async function runDaemonControl(
         return await runInstall(profile, deps)
       case 'uninstall':
         return await runUninstall(profile, deps)
+      case 'enable':
+        return await runUnitEnablement(profile, 'enable', deps)
+      case 'disable':
+        return await runUnitEnablement(profile, 'disable', deps)
     }
   } catch (error) {
     const failure = toDaemonControlError(error)

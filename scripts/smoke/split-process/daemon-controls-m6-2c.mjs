@@ -125,7 +125,7 @@ function installVerifiedUnit(installation, admitted) {
   assert(props.FragmentPath !== undefined && realpathSync(props.FragmentPath) === realpathSync(unitPath),
     'install did not make the manager load this exact unit source')
   assert(props.ActiveState === 'inactive', `install must not start the unit (ActiveState=${String(props.ActiveState)})`)
-  assert(props.UnitFileState !== 'enabled', 'install must not enable the unit')
+  assert(props.UnitFileState === 'disabled', `install must leave a fresh default unit disabled (UnitFileState=${String(props.UnitFileState)})`)
   assert(Number(props.MainPID ?? '0') === 0, 'install must not start a Host')
   assert(hostPids(installation.dshHome).length === 0, 'install must not start a Host process')
   const repeat = runDaemon(installation, ['install'])
@@ -134,6 +134,23 @@ function installVerifiedUnit(installation, admitted) {
   assert(repeatProps.ActiveState === 'inactive' && Number(repeatProps.MainPID ?? '0') === 0,
     'a repeat install must not start the unit or a Host')
   return { unit, unitPath }
+}
+
+/**
+ * One native enablement command checked against the manager's real UnitFileState;
+ * enable/disable never start, stop or rewrite a Host definition.
+ */
+function setEnablement(installation, unit, verb, expectedState) {
+  const result = runDaemon(installation, [verb])
+  assert(result.status === 0, `daemon ${verb} failed: ${result.stderr.slice(-800)}`)
+  const lines = result.stdout.split('\n').filter(line => line !== '')
+  assert(lines.length === 3 && lines[0] === 'profile=pi-tui' && lines[1] === `unit=${unit}`
+    && lines[2] === `unit-file-state=${expectedState}`,
+  `daemon ${verb} must print the verified native state in three lines: ${result.stdout}`)
+  const props = showUnitProps(unit)
+  assert(props.UnitFileState === expectedState,
+    `daemon ${verb} reported ${expectedState} but the manager reports ${String(props.UnitFileState)}`)
+  return result
 }
 
 function profileScopeId(uid, profileDir) {
@@ -406,6 +423,12 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
   let result
   try {
     installVerifiedUnit(installation, admitted)
+    // Native enablement is independent of Host control: enabling a stopped,
+    // freshly installed unit must reach the manager's real enabled state with
+    // no Host process and no active service.
+    setEnablement(installation, unit, 'enable', 'enabled')
+    assert(showUnitProps(unit).ActiveState === 'inactive', 'enable must not start the unit')
+    assert(hostPids(dshHome).length === 0, 'enable must not start a Host process')
     const started = runDaemon(installation, ['start'])
     const ready = assertStatus(started, { host: 'ready', manager: 'systemd', 'unit-state': 'active' }, 'daemon start')
     assert(typeof ready.instance === 'string' && ready.instance !== '', 'start must print the instance identity')
@@ -429,11 +452,21 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
     const journalSection = logs.stdout.split('[dsh-pi-tui daemon: systemd user-unit journal]\n')[1] ?? ''
     assert(/dsh-pi-tui host: ready/u.test(journalSection), 'the systemd journal section must carry the readable ready line')
     assert(!/"m4a0"|ownerEntries|profile-booted|services/u.test(logs.stdout), 'the default systemd Host journal must not carry qualification JSON')
+    // A live disable changes only the manager's install state: the authenticated
+    // Host keeps the same instance and PID and stays ready.
+    setEnablement(installation, unit, 'disable', 'disabled')
+    const liveDisabled = assertStatus(runDaemon(installation, ['status']), { host: 'ready' }, 'status after a live disable')
+    assert(liveDisabled.instance === ready.instance && liveDisabled.pid === ready.pid,
+      'disable must keep the same live Host instance and PID')
+    assert(hostPids(dshHome).length === 1, 'a live disable must not stop the Host')
+    setEnablement(installation, unit, 'enable', 'enabled')
     const stopped = runDaemon(installation, ['stop'])
     assertStatus(stopped, { host: 'stopped' }, 'daemon stop')
+    assert(showUnitProps(unit).UnitFileState === 'enabled', 'stop must not change native enablement')
     await waitFor(() => hostPids(dshHome).length === 0, 'the stopped Host exit', 30_000)
     const stoppedAgain = runDaemon(installation, ['stop'])
     assertStatus(stoppedAgain, { host: 'stopped' }, 'daemon stop idempotence')
+    assert(showUnitProps(unit).UnitFileState === 'enabled', 'an idempotent stop must not change native enablement')
     const defaults = readFileSync(unitPath, 'utf8')
     const customized = `${defaults}\n[Service]\nEnvironment="MY_CUSTOM_FLAG=1"\nRestartSec=5\nExecStartPre=/usr/bin/true\n`
     writeFileSync(unitPath, customized, { mode: 0o600 })
@@ -468,6 +501,7 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
     assert(readFileSync(`/proc/${beforeRestart.pid}/environ`, 'utf8').split('\0').includes('MY_DROPIN_FLAG=1'), 'the Host received the real drop-in environment')
     const afterRestart = assertStatus(runDaemon(installation, ['restart']), { host: 'ready' }, 'restart preserves customized service and drop-in')
     assert(afterRestart.instance !== beforeRestart.instance, 'restart must produce a NEW Host instance')
+    assert(showUnitProps(unit).UnitFileState === 'enabled', 'restart must not change native enablement')
     assert(hostPids(dshHome).length === 1, 'restart must not leave two Hosts')
     assert(readFileSync(unitPath, 'utf8') === customized && readFileSync(dropInPath, 'utf8') === dropInBytes, 'restart must not restore defaults or change drop-ins')
     assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'stop before the bad ExecStart control')
@@ -494,9 +528,20 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
     assertStatus(runDaemon(installation, ['status']), { host: 'ready' }, 'linked service status')
     assert(runDaemon(installation, ['logs']).status === 0, 'drop-ins and links do not deny the target unit journal')
     assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'linked service stop')
+    // The decisive uninstall target is an actually enabled owned run-owned unit,
+    // not a definition that was never registered with systemd. The exact default
+    // registration link is the independent positive/negative oracle: `is-enabled`
+    // also returns not-found when the definition is gone but a wants link remains.
+    assert(showUnitProps(unit).UnitFileState === 'enabled', 'the linked unit must still be enabled before uninstall')
+    const wantsLink = join(dirname(unitPath), 'default.target.wants', unit)
+    assert(lstatOrUndefined(wantsLink) !== undefined, 'the enabled owned unit must have its exact default.target.wants registration')
     assertStatus(runDaemon(installation, ['start']), { host: 'ready' }, 'linked service restart precondition')
     const removed = runDaemon(installation, ['uninstall'])
     assertStatus(removed, { unit: 'none', host: 'stopped' }, 'daemon uninstall')
+    const afterUninstall = showUnitProps(unit)
+    assert(afterUninstall.LoadState === 'not-found' || afterUninstall.FragmentPath === '',
+      'uninstall must remove the native registration of the owned unit')
+    assert(lstatOrUndefined(wantsLink) === undefined, 'uninstall must remove the exact run-owned default.target.wants registration')
     assert(existsSync(unitPath) === false, 'uninstall must remove only the profile unit link')
     assert(readFileSync(source, 'utf8') === customized, 'uninstall preserves the linked configuration source')
     assert(readFileSync(dropInPath, 'utf8') === dropInBytes, 'uninstall preserves user drop-ins')

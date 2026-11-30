@@ -62,6 +62,8 @@ All commands below select the same Profile explicitly:
 | Restart with manager/identity checks | `dsh --profile pi-tui daemon restart` |
 | Inspect available Host logs | `dsh --profile pi-tui daemon logs` |
 | Install the optional user service definition (Linux/macOS only) | `dsh --profile pi-tui daemon install` |
+| Enable the installed unit at login (Linux only; does not start the Host) | `dsh --profile pi-tui daemon enable` |
+| Disable the installed unit at login (Linux only; does not stop the Host) | `dsh --profile pi-tui daemon disable` |
 | Remove the owned user service definition (Linux/macOS only) | `dsh --profile pi-tui daemon uninstall` |
 
 `status` and `logs` are read-only observations: they neither create nor
@@ -180,8 +182,28 @@ profile details; do not publish them.
 Without a service definition, daemon mode can still use the independent
 Host process. `daemon install` is an **explicit** opt-in to profile-scoped
 supervision on Linux (verified systemd user unit) or macOS (user LaunchAgent);
-Windows has no service definition and refuses `install`/`uninstall`. Installing the definition is not an implicit start, enable or
-restart, and does not migrate a live Host into a new manager.
+Windows has no service definition and refuses `install`/`uninstall`. `enable` and
+`disable` are Linux-only: they submit one native `systemctl --user` request for
+the already installed unit and refuse with exit 3 when none exists. They do not
+start, stop or rewrite a Host or a service definition, and a native exit 0 is
+reported with the manager's actual `unit-file-state` (which may be `static`,
+meaning systemd established no login enablement). Installing the definition is not an
+implicit start, enable or restart, and does not migrate a live Host into a new
+manager.
+
+On Linux, a fresh unit carries `[Install] WantedBy=default.target` but stays
+disabled until `daemon enable`. Because the user manager normally activates
+`default.target` at login, that is when the Host starts; if you need it to run
+before login or after logout, check `loginctl show-user "$(id -u)" -p Linger
+--value`. A `enable` with Linger `no` prints a hint to run `loginctl
+enable-linger`; the product never enables Linger for you. If an older unit is
+reported `static`, add `[Install]` with `WantedBy=default.target` yourself and
+reload the manager, or explicitly uninstall and reinstall with the current
+version. `daemon disable` only withdraws login activation; it does not change
+`Restart=on-failure`, and a running Host keeps running until you explicitly stop
+it. `daemon uninstall` disables natively,
+removes the owned definition if systemd did not already do so, and confirms it
+is gone; sessions, credentials and the Profile are retained.
 
 The `daemon stop`, `restart` and `uninstall` operations can interrupt
 Host work. Check `daemon status` and the running sessions first.

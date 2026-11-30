@@ -206,6 +206,8 @@ interface UnitState {
   startResult?: SystemctlResult
   reloadResult?: SystemctlResult
   unitPathResult?: SystemctlResult
+  enableResult?: SystemctlResult
+  disableResult?: SystemctlResult
   /** The MainPID the real manager would assign when `start` is accepted. */
   startPid?: number
 }
@@ -226,6 +228,16 @@ function unitSystemctl(path: string, initial: UnitState = {}) {
     if (args.includes('daemon-reload')) {
       state.loadState = 'loaded'
       return initial.reloadResult ?? exited(0)
+    }
+    if (args.includes('enable')) {
+      if (initial.enableResult !== undefined) return initial.enableResult
+      state.unitFileState = 'enabled'
+      return exited(0)
+    }
+    if (args.includes('disable')) {
+      if (initial.disableResult !== undefined) return initial.disableResult
+      state.unitFileState = 'disabled'
+      return exited(0)
     }
     if (args.includes('stop')) {
       if (initial.stopResult !== undefined) return initial.stopResult
@@ -3768,6 +3780,273 @@ test('uninstall reports a failed daemon-reload instead of claiming completion', 
   assert.match(result.stderr, /profile unit removal may already be committed; final verification failed/u)
   assert.match(result.stderr, /Run daemon status before retrying/u)
   assert.equal(existsSync(unit.path), false, 'the file removal itself is recorded before the reload failure')
+})
+
+// ── native enablement ────────────────────────────────────────────────────────
+
+test('enable submits one native request and reports the actual enabled state without touching the Host', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0, unitFileState: 'disabled' })
+  const record = recordOf(fx.scope)
+  let signals = 0
+  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+    systemctl: systemctl.run,
+    lingerState: async () => 'yes',
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    kill: () => { signals += 1 },
+  }))
+  assertCode(result, 0)
+  assert.deepEqual(result.stdout.split('\n').filter(line => line !== ''), [
+    `profile=${fx.profile.name}`,
+    `unit=${unit.path.split('/').pop()}`,
+    'unit-file-state=enabled',
+  ])
+  assert.equal(result.stderr, '', 'a confirmed Linger=yes enable emits no hint')
+  assert.equal(systemctl.calls.filter(args => args.includes('enable')).length, 1, 'exactly one native enable')
+  assert.equal(systemctl.calls.some(args => args.includes('start') || args.includes('stop')), false)
+  assert.equal(signals, 0, 'enable never signals a Host')
+  assert.equal(existsSync(unit.path), true, 'enable never rewrites or removes the definition')
+})
+
+test('disable leaves a live Host running and reports the native disabled state', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242, unitFileState: 'enabled' })
+  const record = recordOf(fx.scope)
+  let signals = 0
+  const result = await runDaemonControl({ verb: 'disable' }, fx.profile, depsOf(fx, {
+    systemctl: systemctl.run,
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    kill: () => { signals += 1 },
+  }))
+  assertCode(result, 0)
+  assert.match(result.stdout, /^unit-file-state=disabled$/mu)
+  assert.equal(systemctl.calls.some(args => args.includes('stop') || args.includes('start')), false, 'disable is not a Host transition')
+  assert.equal(signals, 0, 'disable never signals the live Host')
+  assert.equal(existsSync(unit.path), true)
+})
+
+test('enable and disable refuse before manager IO when this profile has no owned unit', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  for (const verb of ['enable', 'disable'] as const) {
+    const calls: string[][] = []
+    const result = await runDaemonControl({ verb }, fx.profile, depsOf(fx, {
+      systemctl: async args => { calls.push([...args]); return exited(0) },
+      lingerState: async () => { throw new Error('no native query without a unit') },
+    }))
+    assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assert.match(result.stderr, /daemon install/u)
+    assert.deepEqual(calls, [], `${verb} with no unit must issue no manager call`)
+    await t.test(`${verb} with no unit creates no scope`, () => {
+      assert.equal(existsSync(fx.scope.dir), false)
+    })
+  }
+})
+
+test('enable and disable refuse unsupported platforms before scope or manager IO', async t => {
+  const fx = fixture(t)
+  for (const platform of ['darwin', 'win32'] as const) {
+    for (const verb of ['enable', 'disable'] as const) {
+      const calls: string[][] = []
+      const result = await runDaemonControl({ verb }, fx.profile, depsOf(fx, {
+        platform,
+        systemctl: async args => { calls.push([...args]); return exited(0) },
+      }))
+      assertCode(result, 3, /UNSUPPORTED_PLATFORM/u)
+      assert.deepEqual(calls, [], `${platform} ${verb} must not query the manager`)
+    }
+  }
+  assert.equal(existsSync(fx.scope.dir), false)
+})
+
+test('a native enable failure is reported as uncertain with no automatic rollback', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, {
+    activeState: 'inactive', mainPid: 0, enableResult: exited(1, '', 'rejected'),
+  })
+  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+    systemctl: systemctl.run,
+    lingerState: async () => { throw new Error('no linger query after a failed native call') },
+  }))
+  assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+  assert.match(result.stderr, /may already be committed/u)
+  assert.match(result.stderr, /daemon status/u)
+  assert.equal(existsSync(unit.path), true, 'a failed native call never removes the definition')
+})
+
+test('a committed native enable with an unreadable result is TRANSITION_UNCERTAIN, not a retry', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const fake = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
+  let shows = 0
+  const enableCalls: string[][] = []
+  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+    systemctl: async args => {
+      if (args.includes('show')) {
+        shows += 1
+        if (shows === 2) return exited(1, '', 'bus lost after enable')
+      }
+      if (args.includes('enable')) enableCalls.push([...args])
+      return fake.run(args)
+    },
+    lingerState: async () => { throw new Error('no linger query after an unconfirmed native call') },
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.match(result.stderr, /may already be committed/u)
+  assert.match(result.stderr, /daemon status/u)
+  assert.equal(enableCalls.length, 1, 'an unconfirmed native call is never retried')
+})
+
+test('a committed native enable that reports no unit-file-state is TRANSITION_UNCERTAIN, not exit 0', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  let shows = 0
+  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+    systemctl: async args => {
+      if (args.includes('show')) {
+        shows += 1
+        return exited(0, `LoadState=loaded\nActiveState=inactive\nFragmentPath=${unit.path}\nMainPID=0\nUnitFileState=${shows === 1 ? 'disabled' : ''}\n`)
+      }
+      return exited(0)
+    },
+    lingerState: async () => { throw new Error('no linger query after an unconfirmed native call') },
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /may already be committed/u)
+  assert.match(result.stderr, /daemon status/u)
+})
+
+test('an ownership refusal observed after a native enable is committed uncertainty, not pre-dispatch refusal', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+    systemctl: async args => {
+      if (args.includes('enable')) {
+        writeFileSync(unit.path, unit.content.replace('local-host-manager-v1', 'someone-else'), { mode: 0o600 })
+        return exited(0)
+      }
+      if (args.includes('show')) {
+        return exited(0, `LoadState=loaded\nActiveState=inactive\nFragmentPath=${unit.path}\nMainPID=0\nUnitFileState=disabled\n`)
+      }
+      return exited(0)
+    },
+    lingerState: async () => { throw new Error('no linger query after an unconfirmed native call') },
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /may already be committed/u)
+  assert.match(result.stderr, /daemon status/u)
+})
+
+test('an unloaded owned unit is not given a native enablement mutation', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, {
+    loadState: 'not-found', activeState: 'inactive', mainPid: 0,
+  })
+  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+  assert.equal(systemctl.calls.some(args => args.includes('enable') || args.includes('disable')), false)
+})
+
+test('a native static state is reported truthfully with a legacy install hint', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = {
+    run: async (args: readonly string[]): Promise<SystemctlResult> => {
+      if (args.includes('show')) {
+        return exited(0, `LoadState=loaded\nActiveState=inactive\nFragmentPath=${unit.path}\nMainPID=0\nUnitFileState=static\n`)
+      }
+      return exited(0)
+    },
+    calls: [] as string[][],
+  }
+  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+    systemctl: async args => { systemctl.calls.push([...args]); return systemctl.run(args) },
+    lingerState: async () => 'yes',
+  }))
+  assertCode(result, 0)
+  assert.match(result.stdout, /^unit-file-state=static$/mu)
+  assert.match(result.stderr, /WantedBy=default\.target/u)
+})
+
+test('Linger no and an unreadable Linger are hints only and never change the enable outcome', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  for (const [linger, pattern] of [
+    ['no', /loginctl enable-linger/u],
+    [undefined, /could not be confirmed/u],
+  ] as const) {
+    const unit = writeOwnedUnit(fx)
+    const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
+    const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+      systemctl: systemctl.run,
+      lingerState: async () => linger,
+    }))
+    assertCode(result, 0)
+    assert.match(result.stdout, /^unit-file-state=enabled$/mu)
+    assert.match(result.stderr, pattern)
+  }
+})
+
+test('status projects the native unit file state and reports unknown when the manager query fails', async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0, unitFileState: 'indirect' })
+  const healthy = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assertCode(healthy, 0)
+  assert.match(healthy.stdout, /^unit-state=inactive\nunit-file-state=indirect$/mu)
+  let queries = 0
+  const failing = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+    systemctl: async args => {
+      if (args.includes('show')) {
+        queries += 1
+        if (queries === 1) return exited(1, '', 'bus lost')
+      }
+      return systemctl.run(args)
+    },
+  }))
+  assert.match(failing.stdout, /^unit-file-state=unknown$/mu)
+  const absentFx = fixture(t)
+  const absent = await runDaemonControl({ verb: 'status' }, absentFx.profile, depsOf(absentFx))
+  assert.match(absent.stdout, /^unit-file-state=not-found$/mu)
+})
+
+test('uninstall disables natively before removal and skips unlink and reload when systemd removed the link', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const fake = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
+  const calls: string[][] = []
+  const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, {
+    systemctl: async args => {
+      calls.push([...args])
+      if (args.includes('disable')) unlinkSync(unit.path)
+      return fake.run(args)
+    },
+  }))
+  assertCode(result, 0)
+  assert.equal(calls.some(args => args.includes('disable')), true, 'uninstall must disable natively')
+  assert.equal(calls.some(args => args.includes('daemon-reload')), false, 'native disable already reloaded the manager')
+  assert.equal(existsSync(unit.path), false)
+  assert.match(result.stdout, /^unit=none$/mu)
+})
+
+test('uninstall refuses to delete the definition when native disable fails', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, {
+    activeState: 'inactive', mainPid: 0, disableResult: exited(1, '', 'native refusal'),
+  })
+  const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+  assert.match(result.stderr, /may already be committed/u)
+  assert.equal(existsSync(unit.path), true, 'a failed native disable never deletes the definition')
+  assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false)
 })
 
 // ── output contract ─────────────────────────────────────────────────────────

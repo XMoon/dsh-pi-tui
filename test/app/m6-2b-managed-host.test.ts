@@ -117,7 +117,7 @@ test('a control character or newline in a unit value fails closed', () => {
   assert.throws(() => renderUnitContent(unitFacts({ profile: 'a\u0000b' })), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
 })
 
-test('the unit carries only owner metadata, full scope and the minimal startup facts, with no secret or enable', () => {
+test('the unit carries owner metadata, full scope, the minimal startup facts and a default.target install stanza, with no secret or implicit enable', () => {
   const content = renderUnitContent(unitFacts())
   assert.match(content, /^X-DshPiTuiOwner=local-host-manager-v1$/mu)
   assert.match(content, new RegExp(`^X-DshPiTuiScopeId=${'a'.repeat(64)}$`, 'mu'))
@@ -128,7 +128,9 @@ test('the unit carries only owner metadata, full scope and the minimal startup f
   assert.match(content, /^Environment="SPLIT_PROCESS_PROFILE=pi-tui"$/mu)
   assert.match(content, /^Type=exec$/mu)
   assert.match(content, /^Restart=on-failure$/mu)
-  for (const forbidden of ['WantedBy', 'enable', 'DSH_PI_TUI_BACKEND', 'SPLIT_PROCESS_EXTRA_PATCH', 'EnvironmentFile', 'Type=notify', 'ExecStop', 'token', 'cookie']) {
+  assert.match(content, /^\[Install\]$/mu)
+  assert.match(content, /^WantedBy=default\.target$/mu)
+  for (const forbidden of ['enable', 'DSH_PI_TUI_BACKEND', 'SPLIT_PROCESS_EXTRA_PATCH', 'EnvironmentFile', 'Type=notify', 'ExecStop', 'token', 'cookie']) {
     assert.equal(content.includes(forbidden), false, `the unit must not carry ${forbidden}`)
   }
 })
