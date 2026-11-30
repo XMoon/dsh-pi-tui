@@ -610,6 +610,17 @@ test('shows a real non-current completion unread and clears it after committed n
       return row !== undefined && /unread/i.test(row)
     }, 'the non-current completion is painted as unread', 60_000)
 
+    // Passive search selection and a Browser close must leave the earned bit.
+    await focusSearchResult(clientA, sessionX, 'A focuses the completed sibling without committing')
+    await leaveSearchToBrowse(clientA, 'A returns to browse without committing')
+    await clientA.press('Escape')
+    await waitFrameGone(clientA, 'Sessions ·', 'passive Browser close')
+    await openWorkspace(clientA, 'A reopens the Workspace after passive selection')
+    await waitFramePredicate(clientA, frame => {
+      const row = sessionRow(frame, sessionX)
+      return row !== undefined && /unread/i.test(row)
+    }, 'passive selection and close did not clear unread', 60_000)
+
     // Committing X as current clears its Client-local reminder.
     await focusSearchResult(clientA, sessionX, 'A selects the completed sibling')
     await clientA.press('Enter')
@@ -642,7 +653,10 @@ test('paints a real running subagent as a parent Working count without a child r
     const host = await scene.startHost({ scenario: 'child', holdChild: true })
     const client = await scene.startClient({ label: 'child-count', ...clientDirectories(scene, 'child-count') })
     const parent = await openEmptySession(scene, client, 'parent delegates real work')
+    const parentCut = durableEvents(scene, parent).length
     await submitAuthoredPrompt(scene, client, parent, 'parent delegates', 'F1 parent prompt')
+    await scene.waitForSessionEvent(parent, parentCut,
+      event => event.type === 'turn/end', 'the delegating parent is idle while its child runs', 20_000)
     const started = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'subagent-start', 'official subagent start')
     const childId = String(started.childId)
@@ -664,6 +678,14 @@ test('paints a real running subagent as a parent Working count without a child r
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'subagent-end' && event.childId === childId,
       'official subagent end')
+    await openWorkspace(client, 'parent reopens Workspace after the real child ended')
+    await waitFramePredicate(client, frame => {
+      const row = sessionRow(frame, parent)
+      return row !== undefined && !/Working/.test(row) && !/child/u.test(row)
+        && !frame.includes(shortSessionId(childId))
+    }, 'the parent child count is withdrawn with the real child', 60_000)
+    await client.press('Escape')
+    await waitFrameGone(client, 'Sessions ·', 'Workspace closed after withdrawal')
     await exitClientNormally(client, 'child-count parent')
     await scene.stopHost(host)
   } catch (error) {

@@ -1028,9 +1028,6 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     panel.rosterSemantics = semantics
     panel.rosterRows = listedRows.filter((row) => row.origin !== 'subagent')
     panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
-    // Direct root unread has no list stream of its own: only this accepted
-    // official roster may prune a Session that no longer exists.
-    options.sessionBrowserStatus?.acceptRoster(panel.rosterRows)
     panel.listState = panel.rows.length === 0 ? 'empty' : 'ready'
     panel.listError = undefined
     panel.refreshError = undefined
@@ -1048,6 +1045,11 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     // BEFORE the presenter is notified; the observation publishes its
     // provisional running facts synchronously inside this call.
     panel.activityHandle?.setRoster(panel.rosterRows, panel.listRevision, panel.subject.currentSessionId)
+    // Direct root unread has no list stream of its own. Prune ONLY after this
+    // acceptance boundary has committed the revision, selection reconciliation
+    // and Activity roster: the root's synchronous notification must observe the
+    // coherent new cut, not a half-accepted one.
+    options.sessionBrowserStatus?.acceptRoster(panel.rosterRows)
     return { listedRows, changed, metadataChanged }
   }
 
