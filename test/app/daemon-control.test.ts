@@ -3902,6 +3902,48 @@ test('a committed native enable with an unreadable result is TRANSITION_UNCERTAI
   assert.equal(enableCalls.length, 1, 'an unconfirmed native call is never retried')
 })
 
+test('a committed native enable that reports no unit-file-state is TRANSITION_UNCERTAIN, not exit 0', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  let shows = 0
+  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+    systemctl: async args => {
+      if (args.includes('show')) {
+        shows += 1
+        return exited(0, `LoadState=loaded\nActiveState=inactive\nFragmentPath=${unit.path}\nMainPID=0\nUnitFileState=${shows === 1 ? 'disabled' : ''}\n`)
+      }
+      return exited(0)
+    },
+    lingerState: async () => { throw new Error('no linger query after an unconfirmed native call') },
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /may already be committed/u)
+  assert.match(result.stderr, /daemon status/u)
+})
+
+test('an ownership refusal observed after a native enable is committed uncertainty, not pre-dispatch refusal', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+    systemctl: async args => {
+      if (args.includes('enable')) {
+        writeFileSync(unit.path, unit.content.replace('local-host-manager-v1', 'someone-else'), { mode: 0o600 })
+        return exited(0)
+      }
+      if (args.includes('show')) {
+        return exited(0, `LoadState=loaded\nActiveState=inactive\nFragmentPath=${unit.path}\nMainPID=0\nUnitFileState=disabled\n`)
+      }
+      return exited(0)
+    },
+    lingerState: async () => { throw new Error('no linger query after an unconfirmed native call') },
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /may already be committed/u)
+  assert.match(result.stderr, /daemon status/u)
+})
+
 test('an unloaded owned unit is not given a native enablement mutation', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)

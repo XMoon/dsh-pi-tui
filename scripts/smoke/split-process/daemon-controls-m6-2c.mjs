@@ -529,23 +529,25 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
     assert(runDaemon(installation, ['logs']).status === 0, 'drop-ins and links do not deny the target unit journal')
     assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'linked service stop')
     // The decisive uninstall target is an actually enabled owned run-owned unit,
-    // not a definition that was never registered with systemd.
+    // not a definition that was never registered with systemd. The exact default
+    // registration link is the independent positive/negative oracle: `is-enabled`
+    // also returns not-found when the definition is gone but a wants link remains.
     assert(showUnitProps(unit).UnitFileState === 'enabled', 'the linked unit must still be enabled before uninstall')
+    const wantsLink = join(dirname(unitPath), 'default.target.wants', unit)
+    assert(lstatOrUndefined(wantsLink) !== undefined, 'the enabled owned unit must have its exact default.target.wants registration')
     assertStatus(runDaemon(installation, ['start']), { host: 'ready' }, 'linked service restart precondition')
     const removed = runDaemon(installation, ['uninstall'])
     assertStatus(removed, { unit: 'none', host: 'stopped' }, 'daemon uninstall')
     const afterUninstall = showUnitProps(unit)
     assert(afterUninstall.LoadState === 'not-found' || afterUninstall.FragmentPath === '',
       'uninstall must remove the native registration of the owned unit')
-    const isEnabledAfter = systemctl(['--user', '--no-pager', '--no-ask-password', 'is-enabled', unit])
-    assert(isEnabledAfter.status !== 0 || !/^enabled$/mu.test(isEnabledAfter.stdout ?? ''),
-      'uninstall must not leave the owned unit enabled in the user manager')
+    assert(lstatOrUndefined(wantsLink) === undefined, 'uninstall must remove the exact run-owned default.target.wants registration')
     assert(existsSync(unitPath) === false, 'uninstall must remove only the profile unit link')
     assert(readFileSync(source, 'utf8') === customized, 'uninstall preserves the linked configuration source')
     assert(readFileSync(dropInPath, 'utf8') === dropInBytes, 'uninstall preserves user drop-ins')
     assert(readFileSync(join(installation.profileDir, 'package.json')).equals(profileManifest),
       'uninstall must not rewrite the Profile manifest')
-    trace('daemon-control-systemd-lifecycle', { instance: afterRestart.instance, customUnitPreserved: true, loadedDropIn: true, mode0644: true, sourcePreserved: true, badExecNoFallback: true, enablementLifecycle: true })
+    trace('daemon-control-systemd-lifecycle', { instance: afterRestart.instance, customUnitPreserved: true, loadedDropIn: true, mode0644: true, sourcePreserved: true, badExecNoFallback: true })
     result = {
       status: 'PASS',
       scope: 'REAL_SYSTEMD_USER_L6',
@@ -553,7 +555,6 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
       stopIdempotent: true,
       newInstanceOnRestart: true,
       journalLogs: true,
-      nativeEnableDisable: true,
       uninstallProfilePreserved: true,
     }
   } catch (error) {

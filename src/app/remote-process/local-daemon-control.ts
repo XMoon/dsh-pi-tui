@@ -1546,16 +1546,23 @@ async function runUnitEnablement(
     try {
       remaining = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir)
     } catch (error) {
-      const failure = toDaemonControlError(error)
-      if (failure.code === 'IDENTITY_OR_OWNERSHIP_REFUSED') throw failure
-      throw afterCommittedAction(new DaemonControlError('TRANSITION_UNCERTAIN', failure.reason), `native ${verb}`)
+      throw afterCommittedAction(
+        new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
+        `native ${verb}`,
+      )
     }
     if (remaining.kind === 'owned') {
       try {
-        state = (await queryOwnedProfileUnit(remaining, runtimeDir, systemctl)).unitFileState || 'unknown'
+        state = (await queryOwnedProfileUnit(remaining, runtimeDir, systemctl)).unitFileState
       } catch (error) {
         throw afterCommittedAction(
           new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
+          `native ${verb}`,
+        )
+      }
+      if (state === '') {
+        throw afterCommittedAction(
+          new DaemonControlError('TRANSITION_UNCERTAIN', 'the user manager reported no unit-file-state after the native request'),
           `native ${verb}`,
         )
       }
@@ -1571,8 +1578,8 @@ async function runUnitEnablement(
         stderr = 'dsh-pi-tui daemon: note: Linger could not be confirmed; query loginctl show-user <uid> -p Linger --value manually\n'
       }
     }
-    if (state === 'static') {
-      stderr += 'dsh-pi-tui daemon: note: this legacy unit has no [Install] section; add [Install] with WantedBy=default.target yourself or uninstall and reinstall to make it start automatically\n'
+    if (verb === 'enable' && state === 'static') {
+      stderr += 'dsh-pi-tui daemon: note: the native unit-file-state is static; no login enablement was established. If desired, adjust the definition (for example add [Install] with WantedBy=default.target and reload), then run daemon enable again\n'
     }
     return {
       code: 0,
@@ -1640,9 +1647,10 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
     try {
       removalNeeded = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir).kind === 'owned'
     } catch (error) {
-      const failure = toDaemonControlError(error)
-      if (failure.code === 'IDENTITY_OR_OWNERSHIP_REFUSED') throw failure
-      throw afterCommittedAction(new DaemonControlError('TRANSITION_UNCERTAIN', failure.reason), 'native disable for uninstall')
+      throw afterCommittedAction(
+        new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
+        'native disable for uninstall',
+      )
     }
     if (removalNeeded) {
       assertNotAborted(deps.signal)

@@ -466,9 +466,13 @@ or load verification.
   LaunchAgent. On Linux it disables the owned unit natively before removal and unlinks/reloads only when that native disable left a definition in place; native disable is not a Host terminal proof. On macOS it unlinks only this Profile's verified path; any needed Linux reload follows the unlink.
   An existing same-scope definition is uninstallable without reinstalling the
   build that originally generated it.
-  An `inactive`/unloaded unit or unloaded plist is unlink-only and leaves an
-  independent running Host untouched; that successful result claims no
-  interrupted Session. For a symlink the unlink leaves its source target
+  An `inactive`/unloaded unit or unloaded plist needs no Host stop: on Linux the
+  native disable still runs before any remaining definition is removed; on macOS
+  the verified plist is unlinked. An independent running Host is left untouched;
+  that successful result claims no interrupted Session. Login enablement and
+  `Restart=on-failure` are separate facts: disabling withdraws activation at the
+  user manager's default target and does not change the unit's restart policy.
+  For a symlink the unlink leaves its source target
   intact; drop-in files and launchd private logs are also retained. It never
   removes the Profile, `DSH_HOME`, Sessions, credentials, `launch.json` or
   another Profile's service, and it never kills an independent Host. A reload

@@ -186,8 +186,8 @@ Windows has no service definition and refuses `install`/`uninstall`. `enable` an
 `disable` are Linux-only: they submit one native `systemctl --user` request for
 the already installed unit and refuse with exit 3 when none exists. They do not
 start, stop or rewrite a Host or a service definition, and a native exit 0 is
-reported with the manager's actual `unit-file-state` (which may be `static`
-for an older unit without `[Install]`). Installing the definition is not an
+reported with the manager's actual `unit-file-state` (which may be `static`,
+meaning systemd established no login enablement). Installing the definition is not an
 implicit start, enable or restart, and does not migrate a live Host into a new
 manager.
 
@@ -199,8 +199,9 @@ before login or after logout, check `loginctl show-user "$(id -u)" -p Linger
 enable-linger`; the product never enables Linger for you. If an older unit is
 reported `static`, add `[Install]` with `WantedBy=default.target` yourself and
 reload the manager, or explicitly uninstall and reinstall with the current
-version. `daemon disable` only withdraws login activation; a running Host keeps
-running until you explicitly stop it. `daemon uninstall` disables natively,
+version. `daemon disable` only withdraws login activation; it does not change
+`Restart=on-failure`, and a running Host keeps running until you explicitly stop
+it. `daemon uninstall` disables natively,
 removes the owned definition if systemd did not already do so, and confirms it
 is gone; sessions, credentials and the Profile are retained.
 
