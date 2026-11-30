@@ -116,11 +116,12 @@ async function submitCommand(client: SplitProcessClient, command: string, label:
 }
 
 async function leaveWorkspace(client: SplitProcessClient, label: string): Promise<void> {
-  for (let attempt = 0; attempt < 6; attempt += 1) {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
     const before = await client.text()
     if (before.includes('❯') && !before.includes('❯ /') && !before.includes('→ ')) return
     await client.press('Esc')
-    await waitForFrame(client, frame => frame !== before || frame.includes('❯'), `${label} Esc ${String(attempt)}`, 10_000)
+    await waitForFrame(client, frame => frame !== before || frame.includes('❯'), `${label} Esc ${String(attempt)}`, 2_000)
+      .catch(() => {})
   }
   const finalFrame = await client.text()
   if (!finalFrame.includes('❯') || finalFrame.includes('❯ /')) {

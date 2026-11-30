@@ -183,12 +183,12 @@ function pidAlive(pid) {
   }
 }
 
-async function waitUntil(predicate, label, timeoutMs) {
+async function waitUntil(predicate, label, timeoutMs, intervalMs = 100) {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
     const value = await predicate()
     if (value !== undefined && value !== null && value !== false) return value
-    await sleep(100)
+    await sleep(intervalMs)
   }
   fail(`${label}: timed out after ${String(timeoutMs)}ms`)
 }
@@ -1602,7 +1602,7 @@ try {
             birth: note.detail.workerBirth,
           }
           return current
-        }, `${String(at)} live Browser producer`, 900_000)
+        }, `${String(at)} live Browser producer`, 900_000, 10)
       } else {
         receipt = await waitUntil(() => {
           const current = latestProcessReceipt(tmpBase, runId)
