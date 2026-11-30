@@ -22,7 +22,7 @@
 
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -119,10 +119,12 @@ async function readBlankDirectoryRecall(client, requestPath, request, label) {
 /** Wait until the optional Host witness proves ready or a definite ineligible target. */
 async function blankDirectoryRecallSettled(client, requestPath, request, label, timeoutMs = 120_000) {
   const started = Date.now()
+  let lastAnswer
   for (;;) {
-    const answer = await readBlankDirectoryRecall(client, requestPath, request, label)
-    if (answer.kind === 'ready' || answer.kind === 'not-eligible') return answer
-    assert(Date.now() - started < timeoutMs, `${label}: blank-directory recall did not settle`)
+    lastAnswer = await readBlankDirectoryRecall(client, requestPath, request, label)
+    if (lastAnswer.kind === 'ready' || lastAnswer.kind === 'not-eligible') return lastAnswer
+    assert(Date.now() - started < timeoutMs,
+      `${label}: blank-directory recall did not settle: ${JSON.stringify(blankWitnessEvidence(lastAnswer))}`)
     await new Promise(resolve => setTimeout(resolve, 50))
   }
 }
@@ -781,7 +783,8 @@ async function waitForExtraProof(path, kind, label, timeoutMs = 120_000) {
 
 /** The real installed Split accepted-input history search case. */
 export async function runHostHistorySearch(context) {
-  const { workDir, dshHome, trace } = context
+  const { workDir, trace } = context
+  let dshHome = context.dshHome
   const scene = createC1Scene(context)
   installExtraFixture(scene, workDir)
   const requestPath = join(workDir, 'host-history-search-request.json')
@@ -1521,13 +1524,23 @@ export async function runHostHistorySearch(context) {
       'W04b: returning to A browses only, never submits')
     await clearRecallComposer(recallClient, 'W04b A window cleared before exit')
     await scene.exitC1Client(recallClient, 'history recall client exit')
+    await scene.stopC1Host(recallHost.host)
     await scene.awaitSceneSeatFree()
-    host = recallHost.host
+    host = undefined
 
     // ── RBS-H6: a real blank Session borrows only its Host directory. ────────
-    // Two peer Clients submit ordinary accepted text in D and E. A third real
-    // Client uses /new in D, proves the persisted blank boundary, then exercises
-    // the actual Ctrl+R/↑↓ surface before and after its first durable acceptance.
+    // W01–W04 intentionally exercise damaged/legacy sources. H6 uses a fresh
+    // official Session home and temporarily parks the profile-local derived
+    // store, so neither old sources nor H6's rebuild can contaminate the other.
+    // The canonical installed profile remains shared for runtime resolution.
+    const h6Home = join(workDir, 'history-h6-home')
+    mkdirSync(join(h6Home, 'profiles'), { recursive: true, mode: 0o700 })
+    symlinkSync(context.installation.profileDir, join(h6Home, 'profiles', 'pi-tui'), 'dir')
+    const h6DerivedDir = join(context.installation.profileDir, '.dsh-pi-tui')
+    const h6DerivedBackup = join(workDir, 'history-h6-derived-backup')
+    renameSync(h6DerivedDir, h6DerivedBackup)
+    dshHome = h6Home
+    const logF = join(workDir, 'history-search-blank-directory.log')
     const h6Tag = `h6-${String(process.pid)}-${Date.now().toString(36)}`
     mkdirSync(join(workDir, 'history-h6-d'), { recursive: true, mode: 0o700 })
     mkdirSync(join(workDir, 'history-h6-e'), { recursive: true, mode: 0o700 })
@@ -1538,10 +1551,14 @@ export async function runHostHistorySearch(context) {
     const eText = `hsp-h6-e-distinct-${h6Tag}`
     const ownText = `hsp-h6-n-own-${h6Tag}`
     const priorDraft = `hsp-h6-prior-${h6Tag}-tail`
-    const h6Host = host
-    assert(h6Host !== undefined, 'history H6 Host must remain the warmed W04 Host')
+    let h6Host = await scene.startC1Host('history-search', 'history blank-directory host', {
+      DSH_HOME: h6Home,
+      DSH_PI_TUI_LOG: logF,
+      DSH_PI_TUI_LOG_LEVEL: 'debug',
+    })
 
     const dPeerResult = await scene.startC1Client('history H6 D peer', {
+      DSH_HOME: h6Home,
       SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
     }, { cwd: directoryD })
     const dPeer = dPeerResult.client
@@ -1561,6 +1578,7 @@ export async function runHostHistorySearch(context) {
     assert(dHeader.cwd === directoryD, `history H6 D peer header cwd digest ${sha256(String(dHeader.cwd))} != expected ${sha256(String(directoryD))}`)
 
     const ePeerResult = await scene.startC1Client('history H6 E peer', {
+      DSH_HOME: h6Home,
       SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
     }, { cwd: directoryE })
     const ePeer = ePeerResult.client
@@ -1582,13 +1600,35 @@ export async function runHostHistorySearch(context) {
       { sessionId: dSession, messageId: dNewest.message.id, firstEventSeq: dNewest.event.seq, text: dNewestText },
     ].reverse()
     const nClientResult = await scene.startC1Client('history H6 blank N', {
+      DSH_HOME: h6Home,
       SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
     }, { cwd: directoryD })
-    const nClient = nClientResult.client
+    let nClient = nClientResult.client
     assert(nClientResult.ready.sessionOpen === false, 'history H6 N: Client did not start sessionless')
     await waitForComposerDraft(nClient, '', 'history H6 N sessionless composer', 120_000)
     const nSession = await openBlankSession(nClient, 'history H6 N /new', undefined)
     const nInitial = await assertBlankSessionPersistence(dshHome, nSession, directoryD, 'history H6 N initial')
+
+    // A real cold resume materializes the header-only Session in the Host's
+    // authoritative corpus before the Client seed starts. This is the same
+    // ordinary public Session id created above, not a synthetic blank fixture.
+    await scene.exitC1Client(nClient, 'history H6 N initial Client exit')
+    await scene.stopC1Host(h6Host.host)
+    h6Host = await scene.startC1Host('history-search', 'history blank-directory resumed host', {
+      DSH_HOME: h6Home,
+      DSH_PI_TUI_LOG: logF,
+      DSH_PI_TUI_LOG_LEVEL: 'debug',
+    })
+    host = h6Host
+    const resumedN = await scene.startC1Client('history H6 blank N cold resume', {
+      DSH_HOME: h6Home,
+      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
+    }, { cwd: directoryD })
+    nClient = resumedN.client
+    nClient.send(`/resume ${nSession}\r`)
+    await nClient.waitForScreen(nSession, 'history H6 N cold resume header', 120_000)
+    await clearResumeDraft(nClient, 'history H6 N cold resume draft')
+    await waitForComposerDraft(nClient, '', 'history H6 N cold resume composer', 120_000)
     const nWitness = await blankDirectoryRecallSettled(nClient, requestPath, {
       sessionId: nSession, cwd: directoryD,
     }, 'history H6 N qualified directory witness')
@@ -1613,21 +1653,21 @@ export async function runHostHistorySearch(context) {
     assert(nAfterRestore.accepted === 0 && nAfterRestore.turnStarts === 0,
       `history H6 N: Ctrl+R restore changed persisted blank state: ${JSON.stringify(nAfterRestore)}`)
 
-    // A non-empty prior draft with an interior caret makes the ↓ restoration
-    // observable as both exact text and exact insertion position.
     nClient.send('\x15')
     await waitForComposerDraft(nClient, '', 'history H6 N restored draft cleared', 30_000)
     await nClient.waitForScreen('↑↓ Directory history', 'history H6 N cue after restore clear', 30_000)
     nClient.send(priorDraft)
     await waitForComposerDraft(nClient, priorDraft, 'history H6 N prior draft', 30_000)
-    nClient.send('\x1b[F')
-    for (let step = 0; step < 4; step += 1) nClient.send('\x1b[D')
+
+    // Preserve the existing editor browse contract: Home establishes the
+    // browse-entry caret, then ↑ recalls and ↓ restores that exact bookmark.
+    nClient.send('\x1b[H')
     nClient.send('\x1b[A')
     await waitForComposerDraft(nClient, dNewestText, 'history H6 N ↑ recalls newest D', 30_000)
     nClient.send('\x1b[B')
     await waitForComposerDraft(nClient, priorDraft, 'history H6 N ↓ restores prior draft', 30_000)
     nClient.send('X')
-    await waitForComposerDraft(nClient, priorDraft.replace('-tail', 'Xtail'), 'history H6 N ↓ restores interior caret', 30_000)
+    await waitForComposerDraft(nClient, `X${priorDraft}`, 'history H6 N ↓ restores browse-entry caret', 30_000)
     const nAfterBrowse = sessionHistoryCounts(dshHome, nSession)
     assert(nAfterBrowse.accepted === 0 && nAfterBrowse.turnStarts === 0,
       `history H6 N: arrow browsing submitted or started a Turn: ${JSON.stringify(nAfterBrowse)}`)
@@ -1748,6 +1788,12 @@ export async function runHostHistorySearch(context) {
       mAfterBrowse,
       quiesced: true,
     })
+    const canonicalDerivedDir = join(realpathSync(context.installation.profileDir), '.dsh-pi-tui')
+    assert(realpathSync(h6DerivedDir) === canonicalDerivedDir,
+      'history H6: refusing to remove a non-canonical generated derived store')
+    rmSync(h6DerivedDir, { recursive: true })
+    renameSync(h6DerivedBackup, h6DerivedDir)
+    dshHome = context.dshHome
 
     // W06: the active derived store is v3, private and profile-local; the
     // legacy v1 file set stayed byte/mode/inode identical.
