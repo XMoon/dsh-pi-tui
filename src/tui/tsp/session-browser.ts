@@ -23,11 +23,11 @@ import {
 } from '../presentation/session-workspace-view.ts'
 import {
   buildSessionInspectorView,
-  type SessionInspectorFact,
   type SessionInspectorGroup,
   type SessionInspectorView,
 } from '../presentation/session-inspector-view.ts'
 import { formatSessionAge, sanitizeTerminalText, shortSessionId, workspaceKey } from '../pickers/sessions.ts'
+import { SESSION_WORKSPACE_CHORDS, matchesKeyId } from '../keybindings/hints.ts'
 
 const DETAILS_BODY_KEY_PREFIX = 'session-browser-details-body-'
 const BROWSE_ACTIONS = ['close', 'details', 'use-directory', 'new-session', 'add-directory', 'resume'] as const
@@ -165,7 +165,7 @@ function eligibleBrowseRows(panel: SessionBrowserPanel): readonly SessionBrowser
   return snapshot.rows.filter(row =>
     classifySessionBrowserRow(
       row, activityById.get(row.id), snapshot.workspace?.answerEligibility,
-      snapshot.status?.rows.get(row.id), panel.request.subject.currentSessionId,
+      snapshot.status?.rows.get(row.id),
     ).browseEligible)
 }
 
@@ -242,12 +242,6 @@ function rowFor(panel: SessionBrowserPanel, id: string | undefined): SessionBrow
   return id === undefined ? undefined : visibleRows(panel).find((row) => row.id === id)
 }
 
-function firstBrowseId(panel: SessionBrowserPanel): string | undefined {
-  const current = panel.request.subject.currentSessionId
-  const rows = visibleRows(panel)
-  return rows.some((row) => row.id === current) ? current : rows[0]?.id
-}
-
 /** The selected Folder is an OFFICIAL Host Workspace, not the synthetic
  *  Unassigned/Membership-ambiguous projection group. */
 function officialWorkspaceSelected(panel: SessionBrowserPanel): boolean {
@@ -284,26 +278,33 @@ function inspectorView(panel: SessionBrowserPanel): SessionInspectorView | undef
     workspaces: panel.snapshot.workspace?.facts ?? [],
     workspaceBaselineProven: panel.snapshot.workspace?.baselineProven === true,
     currentSessionId: panel.request.subject.currentSessionId,
-    ...(result === undefined || result.snippet === undefined
+    ...(result === undefined
       ? {}
-      : { excerpt: { source: result.source, snippet: result.snippet } }),
+      : { excerpt: { source: result.source, ...(result.snippet === undefined ? {} : { snippet: result.snippet }) } }),
   })
 }
 
-/** The selected preview's compact fact rows (identity/status stay text lines). */
-function previewFacts(panel: SessionBrowserPanel, facts: readonly SessionInspectorFact[], nativeKv: boolean): Node[] {
-  if (facts.length === 0) return []
-  if (nativeKv) {
-    return [ui.kv({
-      key: `session-browser-preview-kv-${panel.serial}`,
-      layout: 'grid',
-      items: facts.map(fact => ({ k: sanitizeTerminalText(fact.label), v: sanitizeTerminalText(fact.value) })),
-    })]
+/** The selected preview's compact GROUPS (identity/status stay text lines).
+ *  Every group key is panel+group scoped so two groups never collide. */
+function previewGroupNodes(panel: SessionBrowserPanel, groups: readonly SessionInspectorGroup[], nativeKv: boolean): Node[] {
+  const nodes: Node[] = []
+  for (const group of groups) {
+    nodes.push(ui.text(span(sanitizeTerminalText(group.head), 'muted')))
+    if (group.facts.length === 0) continue
+    if (nativeKv && group.prose !== true) {
+      nodes.push(ui.kv({
+        key: `session-browser-preview-kv-${panel.serial}-${group.id}`,
+        layout: 'grid',
+        items: group.facts.map(fact => ({ k: sanitizeTerminalText(fact.label), v: sanitizeTerminalText(fact.value) })),
+      }))
+      continue
+    }
+    for (const fact of group.facts) {
+      nodes.push(ui.text(span(sanitizeTerminalText(fact.label), 'muted')))
+      nodes.push(ui.text({ wrap: 'word' }, sanitizeTerminalText(fact.value)))
+    }
   }
-  return facts.flatMap(fact => [
-    ui.text(span(sanitizeTerminalText(fact.label), 'muted')),
-    ui.text({ wrap: 'word' }, sanitizeTerminalText(fact.value)),
-  ])
+  return nodes
 }
 
 /** The selected Session's quiet native side preview: a short read summary, not
@@ -321,8 +322,9 @@ function previewLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
     { key: `session-browser-preview-${panel.serial}`, gap: 'xs' },
     ui.text(sanitizeTerminalText(view.title)),
     ui.text(span(sanitizeTerminalText(`${view.shortId} · ${view.stateLabel}`), 'muted')),
+    ui.text(span(sanitizeTerminalText(view.freshness), 'muted')),
     ...(view.notice === '' ? [] : [ui.text(span(sanitizeTerminalText(view.notice), view.state === 'error' ? 'error' : 'muted'))]),
-    ...previewFacts(panel, view.summary, nativeKv),
+    ...previewGroupNodes(panel, view.summaryGroups, nativeKv),
   )
 }
 
@@ -340,6 +342,7 @@ function actionDisabledReason(panel: SessionBrowserPanel, base: BrowseAction): s
       : 'Select an official Workspace while sessionless.'
   }
   if (base === 'new-session') {
+    if (panel.request.onNewSession === undefined) return 'Session creation is unavailable.'
     return officialWorkspaceSelected(panel) ? undefined : 'Select an official Workspace folder first.'
   }
   if (base === 'add-directory') return panel.request.onAddDirectory === undefined ? 'Directory entry is unavailable.' : undefined
@@ -381,7 +384,30 @@ function stepActionFocus(panel: SessionBrowserPanel, delta: -1 | 1): BrowseActio
  *  `session:<old>` item beside a new `selected` id would make Enter/Footer act
  *  on a row the frame never selected. */
 function selectFirstVisibleSession(panel: SessionBrowserPanel): void {
-  const next = firstBrowseId(panel)
+  const current = panel.request.subject.currentSessionId
+  const rows = visibleRows(panel)
+  if (rows.some((row) => row.id === current)) {
+    panel.selected = current
+    panel.selectedItem = `session:${current}`
+    return
+  }
+  // A PROVEN hidden quiet current blank has no Session row. The existing
+  // Browser re-anchors on that row's ONE proved current Folder (never on an
+  // arbitrary first Session) so the Folder's real New/Current state stays
+  // reachable. A merely not-yet-listed current row keeps the normal loading
+  // fallback; without blank proof no Folder is fabricated.
+  if (!queryMode(panel)) {
+    const model = workspaceModel(panel)
+    const hiddenCurrentFolder = model?.workspaceBaselineProven === true
+      ? model.currentQuietBlankWorkspaceId
+      : undefined
+    if (hiddenCurrentFolder !== undefined) {
+      panel.selected = undefined
+      panel.selectedItem = `workspace:${hiddenCurrentFolder}`
+      return
+    }
+  }
+  const next = rows[0]?.id
   panel.selected = next
   panel.selectedItem = next === undefined ? undefined : `session:${next}`
 }
@@ -428,6 +454,12 @@ function actionLabel(action: BrowseAction): string {
 function actionList(panel: SessionBrowserPanel): PickerAction[] {
   const focus = panel.zone === 'actions' ? focusedAction(panel) : undefined
   const folderSelected = !queryMode(panel) && panel.selectedItem?.startsWith('workspace:') === true
+  // The ONLY Current marker the native bar may carry is the existing New
+  // action of the SAME proved hidden-current Workspace. It adds no action id,
+  // event, item row or badge capability.
+  const currentBlankWorkspaceId = folderSelected
+    ? workspaceModel(panel)?.currentQuietBlankWorkspaceId
+    : undefined
   // A Folder-only action is offered only while a Folder is selected: the
   // native bar has no whole-segment drop of its own, and an inapplicable
   // button is what pushes the enabled primary action out of a narrow pane.
@@ -438,37 +470,80 @@ function actionList(panel: SessionBrowserPanel): PickerAction[] {
   }).map((base) => {
     const disabled = actionDisabledReason(panel, base)
     const focused = base === focus
+    const currentMarker = base === 'new-session'
+      && disabled === undefined
+      && currentBlankWorkspaceId !== undefined
+      && panel.selectedItem === `workspace:${currentBlankWorkspaceId}`
+      ? ' · Current'
+      : ''
+    // The local F2 chord is advertised only on a REAL enabled Details offer;
+    // a disabled Details stays the plain existing label.
+    const chord = base === 'details' && disabled === undefined ? ' [F2]' : ''
     return {
       id: base === 'close' ? base : actionId(panel, base),
-      label: `${panel.directoryEntry && base === 'close' ? 'Cancel' : actionLabel(base)}${focused ? ' [Enter]' : ''}`,
+      label: `${panel.directoryEntry && base === 'close' ? 'Cancel' : actionLabel(base)}${chord}${currentMarker}${focused ? ' [Enter]' : ''}`,
       ...(base === 'resume' ? { primary: true } : {}),
       ...(disabled === undefined ? {} : { disabled }),
     }
   })
 }
 
+/** The visible title identity of one row: the sanitized title, or the canonical
+ *  short id when the title has no usable content. */
+function titleIdentity(row: SessionBrowserRow): string {
+  return row.title === undefined || row.title.trim() === '' ? shortSessionId(row.id) : sanitizeTerminalText(row.title)
+}
+
+/** Exact same-title collisions in the actual listed corpus. Native clipping is
+ *  client-owned, so only a KNOWN same-title conflict forces the short id into
+ *  the label; every other row stays title-first and its full ID remains in the
+ *  row detail / Details reader. */
+function duplicateTitleIds(rows: readonly SessionBrowserRow[]): ReadonlySet<string> {
+  const groups = new Map<string, string[]>()
+  for (const row of rows) {
+    const title = titleIdentity(row)
+    const group = groups.get(title) ?? []
+    group.push(row.id)
+    groups.set(title, group)
+  }
+  const duplicates = new Set<string>()
+  for (const ids of groups.values()) {
+    if (ids.length < 2) continue
+    for (const id of ids) duplicates.add(id)
+  }
+  return duplicates
+}
+
 function rowItem(
   row: SessionBrowserRow,
   depth: number | undefined,
-  result?: SessionBrowserSearchResult,
-  fact?: SessionWorkspaceRowFact,
+  result: SessionBrowserSearchResult | undefined,
+  fact: SessionWorkspaceRowFact | undefined,
+  grouped: boolean,
+  showId: boolean,
 ): PickerItem {
-  const title = row.title === undefined || row.title.trim() === '' ? shortSessionId(row.id) : row.title
+  const title = titleIdentity(row)
+  const shortId = sanitizeTerminalText(shortSessionId(row.id))
+  const label = showId ? `${title} · ${shortId}` : title
   // Host-authoritative on-disk format state: a read-only label with no new
   // control. `current` and absent add nothing.
   const migration = row.formatStatus === 'migration-required' ? 'Migration required' : undefined
-  const workspaceText = row.workspace === undefined
-    ? workspaceKey(row.cwd)
-    : `${row.workspace.title} · ${row.workspace.path}`
+  // A real grouped official child never repeats its Workspace path; flat
+  // fallback, synthetic groups and Search keep the real source hint.
+  const workspaceText = grouped
+    ? undefined
+    : row.workspace === undefined
+      ? workspaceKey(row.cwd)
+      : `${sanitizeTerminalText(row.workspace.title)} · ${sanitizeTerminalText(row.workspace.path)}`
   const status = fact === undefined ? undefined : workspaceRowStatusLabel(fact)
   const detail = [
     workspaceText,
     status,
     `Updated ${formatSessionAge(row.updatedAt)}`,
     migration,
-    row.preset === undefined ? undefined : `Preset ${row.preset}`,
+    row.preset === undefined ? undefined : `Preset ${sanitizeTerminalText(row.preset)}`,
     row.live ? 'Live' : 'Persisted',
-    shortSessionId(row.id),
+    shortId,
   ].filter((part): part is string => part !== undefined).map(sanitizeTerminalText).join(' · ')
   const badges: NonNullable<PickerItem['badges']>[number][] = []
   if (row.parentSession !== undefined) badges.push({ text: 'Fork', tone: 'muted' })
@@ -478,13 +553,15 @@ function rowItem(
   })
   return {
     id: `session:${row.id}`,
-    label: sanitizeTerminalText(title),
+    label: sanitizeTerminalText(label),
     // The search-excerpt branch keeps the SAME status and state labels: a Host
     // content match must never hide why a row is active or that it needs migration.
     detail: result?.snippet === undefined
       ? detail
       : [
-          `${row.workspace?.title ?? workspaceKey(row.cwd)} · ${row.workspace?.path ?? ''}`,
+          grouped
+            ? undefined
+            : `${row.workspace?.title ?? workspaceKey(row.cwd)} · ${row.workspace?.path ?? ''}`,
           status,
           `Updated ${formatSessionAge(row.updatedAt)}`,
           migration,
@@ -588,27 +665,37 @@ function showMoreItem(group: { readonly workspaceId: string; readonly remaining:
 function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
   const model = workspaceModel(panel)
   if (model === undefined || !model.workspaceBaselineProven) {
-    return eligibleBrowseRows(panel).map(row => rowItem(row, 0, undefined, model?.rowsById.get(row.id)))
+    const rows = eligibleBrowseRows(panel)
+    const duplicates = duplicateTitleIds(rows)
+    return rows.map(row => rowItem(row, 0, undefined, model?.rowsById.get(row.id), false, duplicates.has(row.id)))
   }
   const display = {
     expanded: new Map([...panel.expandedWorkspaces].map(([id, value]) => [id, value] as const)),
     historyLimit: panel.historyLimits,
   }
   const projected = visibleWorkspaceBrowserRows(model, display, panel.selected, panel.request.subject.currentSessionId)
+  const projectedRows = projected.flatMap((row) => {
+    if (row.kind !== 'session') return []
+    const session = panel.snapshot.rows.find(candidate => candidate.id === row.sessionId)
+    return session === undefined ? [] : [session]
+  })
+  const duplicates = duplicateTitleIds(projectedRows)
   return projected.flatMap((row): PickerItem[] => {
     if (row.kind === 'folder') return [workspaceItem({ id: row.id, workspaceId: row.workspaceId, title: row.title, path: row.path, rows: [], total: row.total, needs: row.needs, working: row.working, unread: row.unread, expanded: row.expanded, current: row.current, next: row.next })]
     if (row.kind === 'showMore') return [showMoreItem({ workspaceId: row.workspaceId, remaining: row.remaining })]
     if (row.kind === 'session') {
       const session = panel.snapshot.rows.find(candidate => candidate.id === row.sessionId)
-      return session === undefined ? [] : [rowItem(session, 1, undefined, model.rowsById.get(row.sessionId))]
+      return session === undefined ? [] : [rowItem(session, 1, undefined, model.rowsById.get(row.sessionId), true, duplicates.has(row.sessionId))]
     }
     return []
   })
 }
 function pickerLayerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
   if (panel.snapshot.workspace?.baselineProven === true) return visibleBrowseItems(panel)
+  const rows = eligibleBrowseRows(panel)
+  const duplicates = duplicateTitleIds(rows)
   const statusById = workspaceModel(panel)?.rowsById
-  return eligibleBrowseRows(panel).map(row => rowItem(row, 0, undefined, statusById?.get(row.id)))
+  return rows.map(row => rowItem(row, 0, undefined, statusById?.get(row.id), false, duplicates.has(row.id)))
 }
 
 function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
@@ -616,8 +703,9 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   const searching = !pathEntry && queryMode(panel)
   const searchResults = searching ? visibleSearchResults(panel) : []
   const searchStatus = searching ? workspaceModel(panel)?.rowsById : undefined
+  const searchDuplicates = duplicateTitleIds(searchResults.map((result) => result.row))
   const rows: readonly PickerItem[] = pathEntry ? [] : searching
-    ? searchResults.map((result) => rowItem(result.row, undefined, result, searchStatus?.get(result.row.id)))
+    ? searchResults.map((result) => rowItem(result.row, undefined, result, searchStatus?.get(result.row.id), false, searchDuplicates.has(result.row.id)))
     : pickerLayerItems(panel)
   const selected = pathEntry ? undefined : panel.selectedItem ?? (panel.selected === undefined ? undefined : `session:${panel.selected}`)
   const currentId = panel.request.subject.currentSessionId
@@ -1182,6 +1270,13 @@ export class TspSessionBrowser {
                 : key.name === 'end' ? 'end'
                   : undefined
       return scroll === undefined ? undefined : { kind: 'reader-scroll', step: scroll }
+    }
+    // Exact unmodified F2: one local inspect intent through the SAME offered
+    // Details admission the action click uses. A typed query with no legal
+    // selected result, a Folder/Show-more/New row and a pending switch all fall
+    // through as inert; `act` still re-proves canInteract/currentness/target.
+    if (matchesKeyId(key, SESSION_WORKSPACE_CHORDS.inspect.keys[0])) {
+      return this.visibleActionIntent(panel, 'details')
     }
     if (key.name === 'escape') {
       if (panel.query !== '') return { kind: 'query', query: '', cursor: 0 }

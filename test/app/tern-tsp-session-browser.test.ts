@@ -566,7 +566,7 @@ test('a failed Activity sample is ONE low-noise diagnostic and never fabricates 
   await waitUntil('the row is selected', () => props(pane).selected === 'session:session-current')
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [Enter]')))
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   const grids = detailGroups(pane)
@@ -699,7 +699,7 @@ test('the same Activity facts paint the compact row status and the complete Deta
   // the just-published Activity frame cannot invalidate it.
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [Enter]')))
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   const grids = detailGroups(pane)
@@ -728,7 +728,7 @@ test('global Cards search never keeps a Folder-only Footer action target', async
   }
   const m = await mounted(t, reader({
     list: async () => [row('session-current'), row('session-other', { updatedAt: 90 })],
-  }), false, 'ready', {}, { sessionBrowser: true }, facts)
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, { onWorkspaceNewSession: () => {} })
   const { pane } = m
   await waitUntil('the Folder is listed', () => items(pane).some(item => item.id === 'workspace:ws-folder'))
   sendSelect(pane, 'workspace:ws-folder', picker(pane)!.id)
@@ -939,6 +939,39 @@ test('native Browser flat fallback keeps all listed Sessions, then a global card
   assert.equal(m.fatals.length, 0)
 })
 
+test('a hidden quiet current blank re-anchors on its proved current Folder', async (t) => {
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'baseline' as const, items: [
+          { workspaceId: 'ws-current', path: '/srv/current', title: 'Project', sessionIds: ['session-current', 'session-other'] },
+        ] }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, reader({
+    list: async () => [row('session-current', { blank: true }), row('session-other', { updatedAt: 90 })],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, { onWorkspaceNewSession: () => {} })
+  const { pane } = m
+  await waitUntil('the current Folder is listed', () => items(pane).some(item => item.id === 'workspace:ws-current'))
+  await waitUntil('the hidden current blank re-anchors on the Folder', () => props(pane).selected === 'workspace:ws-current')
+  assert.ok(!items(pane).some(item => item.id === 'session:session-current'),
+    'the quiet current blank has no synthetic item')
+  assert.deepEqual(props(pane).current, [], 'no item carries a fabricated current marker')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER)?.label, 'New session · Current',
+    'the existing New action of the proved Folder carries Current')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.',
+    'a Folder selection never inherits a Session resume target')
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the ordinary sibling Session stays selectable', () => props(pane).selected === 'session:session-other')
+})
+
 test('native flat fallback filters quiet blanks and revokes Details/action/Inspector targets', async (t) => {
   const rows = [
     row('session-current', { title: 'Current visible', blank: false }),
@@ -984,9 +1017,58 @@ test('native flat fallback filters quiet blanks and revokes Details/action/Inspe
     hasMore: false,
     listRevision: 3,
   })
-  await waitUntil('the committed current blank stays visible while other blanks are filtered',
-    () => items(pane).map(entry => entry.id).join(',') === 'session:session-current')
-  assert.equal(props(pane).state, 'ready', 'the remaining current blank does not fabricate a Host empty/error state')
+  await waitUntil('the committed current quiet blank is filtered with the rest',
+    () => items(pane).length === 0)
+  assert.deepEqual(props(pane).current, [], 'no item carries a fabricated Current marker')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'without a proved Workspace no New action/Current target is fabricated')
+  assert.equal(props(pane).state, 'ready', 'the hidden current blank does not fabricate a Host empty/error state')
+})
+
+test('TSP F2: an exact unmodified F2 opens the SAME admitted Details reading', async (t) => {
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'baseline' as const, items: [
+          { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
+        ] }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, reader({
+    list: async () => [row('session-current'), row('session-other', { updatedAt: 90 })],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts)
+  const { pane } = m
+  await waitUntil('the Folder baseline is listed', () => items(pane).some(item => item.id === 'workspace:ws-folder'))
+  await waitUntil('the initial Session row is selected', () => props(pane).selected === 'session:session-current')
+
+  pane.key('\x1bOQ')
+  await waitUntil('exact F2 opens the same Details reading', () => details(pane) !== undefined)
+  pane.key('\x1b')
+  await waitUntil('Esc returns to the same Browser', () => details(pane) === undefined
+    && props(pane).selected === 'session:session-current')
+
+  // A Folder target has no Session reading to open.
+  sendSelect(pane, 'workspace:ws-folder', picker(pane)!.id)
+  await waitUntil('the Folder is selected', () => props(pane).selected === 'workspace:ws-folder')
+  pane.key('\x1bOQ')
+  await new Promise<void>(resolve => setTimeout(resolve, 50))
+  assert.equal(details(pane), undefined, 'F2 on a Folder dispatches no reading')
+
+  // A typed query with no accepted result target is inert.
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('a Session row is selected before the query', () => props(pane).selected === 'session:session-other')
+  pane.key('needle')
+  await waitUntil('typing enters the Cards query', () => props(pane).layout === 'cards')
+  pane.key('\x1bOQ')
+  await new Promise<void>(resolve => setTimeout(resolve, 50))
+  assert.equal(details(pane), undefined, 'F2 in a typed query without a legal target dispatches no reading')
 })
 
 test('Current keyboard Enter closes the native Browser with no Resume intent', async (t) => {
@@ -1067,16 +1149,16 @@ test('footer keyboard focus visits only enabled actions', async (t) => {
     .map((action) => String(action.label))
 
   pane.key('\t')
-  await waitUntil('the first Tab focuses enabled Footer actions', () => props(pane).focus !== 'list' && actionLabels().includes('Details [Enter]'))
-  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [Enter]'])
+  await waitUntil('the first Tab focuses enabled Footer actions', () => props(pane).focus !== 'list' && actionLabels().includes('Details [F2] [Enter]'))
+  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [F2] [Enter]'])
   assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'The current session is already active.')
 
   pane.key('\u001b[C')
   await waitUntil('ArrowRight skips disabled Resume and wraps to Close', () => actionLabels().includes('Close [Enter]'))
   assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Close [Enter]'])
   pane.key('\u001b[C')
-  await waitUntil('the enabled footer ring returns to Details', () => actionLabels().includes('Details [Enter]'))
-  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [Enter]'])
+  await waitUntil('the enabled footer ring returns to Details', () => actionLabels().includes('Details [F2] [Enter]'))
+  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [F2] [Enter]'])
 })
 
 test('empty Browser footer focus falls back to enabled Close', async (t) => {
@@ -1604,7 +1686,7 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   // the just-published Activity frame cannot invalidate it.
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [Enter]')))
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   assert.equal(kvNodes(pane).length, 0, 'not one `kv` node reached a pane that cannot draw one')
@@ -1648,7 +1730,7 @@ test('native Session: a KV re-render and a resize never remount the Reader body'
   // the just-published Activity frame cannot invalidate it.
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [Enter]')))
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   assert.ok(kvNodes(pane).length > 0, 'the short-fact groups paint native grids on a kv-capable pane')
@@ -1719,7 +1801,7 @@ test('TSP PR3: the real presenter reports its typed Session row and keeps it thr
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
     ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>)
-      .some(action => String(action.label).includes('Details [Enter]')))
+      .some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('the Details Reader opens', () => details(pane) !== undefined)
   assert.deepEqual(m.inspectorSelections.at(-1), { sessionId: 'session-other', origin: 'browse' },
@@ -1793,9 +1875,12 @@ test('TSP PR2: inspector-only data never invalidates a painted native action', a
   pending.shift()!({ kind: 'ready', data })
   // Read the ACTUAL native preview wire value, not an intermediate variable.
   const previewFact = (label: string): unknown => {
-    const kv = kvNodes(pane)[0]
-    const items = (kv?.p.items ?? []) as Array<{ readonly k?: unknown; readonly v?: unknown }>
-    return items.find(item => String(item.k) === label)?.v
+    for (const kv of kvNodes(pane)) {
+      const items = (kv.p.items ?? []) as Array<{ readonly k?: unknown; readonly v?: unknown }>
+      const found = items.find(item => String(item.k) === label)
+      if (found !== undefined) return found.v
+    }
+    return undefined
   }
   await waitUntil('the preview paints the settled wire fact', () => String(previewFact('Turns')) === '1')
   assert.equal(String(pickerActionByBase(pane, 'details', BROWSER)?.id), token,
@@ -1979,7 +2064,7 @@ test('TSP F2: Details revocation re-anchors ONE coherent surviving selection', a
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
     ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>)
-      .some(action => String(action.label).includes('Details [Enter]')))
+      .some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('Details opens for X', () => details(pane) !== undefined)
 

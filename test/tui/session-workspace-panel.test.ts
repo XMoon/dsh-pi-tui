@@ -285,7 +285,7 @@ test('a retained first-submit path enters Browser directly, submits once, and ex
   assert.equal(h.closes, 1, 'success returns through the existing chooser owner')
 })
 test('Browse counts and paints only eligible rows while preserving the Current Workspace marker', async () => {
-  const h = harness({ columns: 100, rows: 24 })
+  const h = harness({ columns: 100, rows: 24, onNewSession: () => {} })
   const rows = [
     row(CURRENT, 4_000, { title: 'Quiet current blank', blank: true }),
     row(OTHER, 3_000, { title: 'Quiet other blank', blank: true }),
@@ -305,11 +305,15 @@ test('Browse counts and paints only eligible rows while preserving the Current W
   }))
   await h.paint()
   const view = h.view()
-  assert.ok(view.includes('Sessions · 2'), `the header counts the eligible corpus:\n${view}`)
+  assert.ok(view.includes('Sessions · 1'), `the header counts the eligible corpus:\n${view}`)
   assert.ok(view.includes('Started history'))
-  assert.ok(view.includes('Quiet current blank'), 'the committed current blank is browsable')
+  assert.ok(!view.includes('Quiet current blank'), 'the committed current quiet blank has no Session row')
   assert.ok(!view.includes('Quiet other blank'))
   assert.ok(view.includes('Project'), 'the real Current Workspace remains reachable with no visible current child')
+  assert.ok(view.includes('+ New session [current]'),
+    'the hidden current blank marks the existing New action of its ONE proved Workspace')
+  assert.ok(/^> .*Project/m.test(view),
+    'the hidden current blank re-anchors the typed cursor on its proved current Folder')
   assert.ok(!view.includes('No visible sessions'), 'one eligible row is not an empty corpus')
 })
 
@@ -332,7 +336,7 @@ test('the browse list paints the header, current marker, and the Return verb', a
   assert.ok(!view.includes('Current: curren'), 'the header never repeats the Current Session id')
   assert.ok(!view.includes('Workspace:'), 'the header never repeats an All-workspaces scope')
   assert.ok(view.includes('Current session') && view.includes('Other session'), `both titles paint:\n${view}`)
-  assert.ok(/^> {3}● current-/m.test(view), `Current keeps only its own row marker:\n${view}`)
+  assert.ok(/^> {3}Current session \[current\]/m.test(view), `Current keeps only its own row marker:\n${view}`)
   const lines = view.split('\n')
   assert.ok(lines[lines.length - 1]!.includes('Close [Esc]'), 'the action bar is the last physical row')
   assert.ok(lines[lines.length - 1]!.includes('Return [Enter]'),
@@ -907,9 +911,9 @@ test('content hits keep the full source and a readable snippet ahead of age and 
     h.vt.resize(columns, rows)
     await h.paint()
     const frame = panelFrame(h)
-    const resultLine = frame.find(line => line.includes(shortSessionId(CURRENT)) && line.includes('Both'))
+    const resultLine = frame.find(line => line.includes('发布') && line.includes('Both'))
     assert.ok(resultLine !== undefined, `${columns}x${rows}: the content hit paints its full source:\n${frame.join('\n')}`)
-    assert.ok(resultLine.includes('…中文'), `${columns}x${rows}: a readable CJK excerpt prefix leads the row:\n${resultLine}`)
+    assert.ok(resultLine.includes('…中文') || resultLine.includes('中文摘要'), `${columns}x${rows}: a readable CJK excerpt prefix leads the row:\n${resultLine}`)
     assert.ok(!resultLine.includes(cwd), `${columns}x${rows}: cwd yields to the Host excerpt:\n${resultLine}`)
     assert.ok(!resultLine.includes('PWNED'), `${columns}x${rows}: hostile snippet payload never paints`)
     assert.ok(visibleWidth(resultLine) <= columns, `${columns}x${rows}: the result row fits its width`)
@@ -932,8 +936,8 @@ test('wide search preview follows the selected hit with its source and Host exce
   }), 'needle')
   await h.paint()
   let view = h.view()
-  assert.ok(view.includes('Match: Content'), `the wide preview states the selected hit source:\n${view}`)
-  assert.ok(view.includes('Excerpt:'), 'a real snippet paints its excerpt label')
+  assert.ok(view.includes('Match · Content'), `the wide preview states the selected hit source:\n${view}`)
+  assert.ok(view.includes('Matching content'), 'a real snippet paints its excerpt label')
   assert.ok(view.includes('alpha first sentence'), 'the Host excerpt is readable in the preview')
 
   h.vt.sendInput('\x1b[B')
@@ -941,9 +945,9 @@ test('wide search preview follows the selected hit with its source and Host exce
   h.vt.sendInput('\x1b[B')
   await h.paint()
   view = h.view()
-  assert.ok(view.includes('Match: Both'), `the preview follows the newly selected hit:\n${view}`)
+  assert.ok(/Match[^A-Za-z]*Both/u.test(view), `the preview follows the newly selected hit:\n${view}`)
   assert.ok(view.includes('beta different excerpt'), 'the second hit shows its own Host excerpt')
-  assert.ok(!view.includes('Match: Content'), 'the previous selection provenance is gone')
+  assert.ok(!/Match[^A-Za-z]*Content/u.test(view), 'the previous selection provenance is gone')
 
   h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchResults: [] }))
   await h.paint()
@@ -1031,11 +1035,11 @@ test('two same-title same-cwd same-age Sessions keep distinct stable ids and res
     h.vt.resize(width, 24)
     await h.paint()
     const view = h.view()
-    assert.ok(view.includes('current-') && view.includes('other-se'),
-      `${width} columns: both stable short ids are painted:\n${view}`)
+    assert.ok(view.includes('Fix pipeline  current-') && view.includes('Fix pipeline  other-se'),
+      `${width} columns: both colliding titles keep their necessary short ids:\n${view}`)
     // The wide layout ALSO paints the selected row's read-only preview: count
-    // the two LIST rows by their identity columns, never the pane total.
-    const listRows = view.split('\n').filter(line => /^[ >] *(● )?(current-|other-se)/.test(line))
+    // the two LIST rows by their painted identity, never the pane total.
+    const listRows = view.split('\n').filter(line => /^[ >] *Fix pipeline  (current-|other-se)/.test(line))
     assert.equal(listRows.length, 2, `${width} columns: both same-title rows remain painted:\n${view}`)
     for (const line of h.vt.getViewport()) {
       assert.ok(visibleWidth(line) <= width, `${width} columns: a row overflows: ${JSON.stringify(line)}`)
@@ -1060,11 +1064,12 @@ test('a long cwd or Host snippet never squeezes the Session identity out of a ro
     h.vt.resize(width, 24)
     await h.paint()
     const view = h.view()
-    // The Session row is a CHILD of its Folder: the identity starts two cells
-    // right of the Folder label, so a 44-column frame truncates the TITLE, not
-    // the stable id that keeps two same-cwd rows distinguishable.
-    assert.ok(/current-  Alpha/.test(view), `${width} columns: the first identity survives a long cwd:\n${view}`)
-    assert.ok(/other-se  Beta/.test(view), `${width} columns: two same-cwd Sessions stay distinguishable:\n${view}`)
+    // A grouped official child omits the redundant cwd; the title keeps the
+    // identity slot, and two different titles need no per-row short id.
+    assert.ok(view.includes('Alpha session'), `${width} columns: the first title survives a long cwd:\n${view}`)
+    assert.ok(view.includes('Beta session'), `${width} columns: the second title survives a long cwd:\n${view}`)
+    assert.ok(!view.includes('/very/long/shared/workspace/path'),
+      `${width} columns: a grouped child never repeats its Workspace path`)
     for (const line of h.vt.getViewport()) {
       assert.ok(visibleWidth(line) <= width, `${width} columns: a row overflows: ${JSON.stringify(line)}`)
     }
@@ -1084,8 +1089,8 @@ test('a long cwd or Host snippet never squeezes the Session identity out of a ro
   }), 'needle')
   await h.paint()
   const searchView = h.view()
-  assert.ok(searchView.includes('current-  Alpha'), `the stable id and title prefix survive a long snippet:\n${searchView}`)
-  assert.ok(searchView.includes('Content · …a very l'), `the full source and excerpt prefix outrank age/cwd:\n${searchView}`)
+  assert.ok(searchView.includes('Alpha ses…'), `a recognisable title prefix survives a long snippet:\n${searchView}`)
+  assert.ok(/Content · …a very l/.test(searchView), `the full source and excerpt prefix outrank age/cwd:\n${searchView}`)
   for (const line of h.vt.getViewport()) {
     assert.ok(visibleWidth(line) <= 44, `the search row fits 44 columns: ${JSON.stringify(line)}`)
   }
@@ -1168,6 +1173,19 @@ function panelFrame(h: Harness): string[] {
 function lineIndexOf(frame: readonly string[], needle: string): number {
   const index = frame.findIndex(line => line.includes(needle))
   assert.ok(index >= 0, `the frame paints ${JSON.stringify(needle)}:\n${frame.join('\n')}`)
+  return index
+}
+
+/** The LEFT list/result line that owns this text. The compact right Overview may
+ *  legitimately repeat a selected title, so a preview line can never be used as
+ *  the physical row a click or wheel targets. */
+function listLineIndexOf(frame: readonly string[], needle: string): number {
+  const width = visibleWidth(frame[0] ?? '')
+  const boundary = width >= 80
+    ? Math.min(Math.max(44, Math.floor(width * 0.65)), width - 2 - 34)
+    : width
+  const index = frame.findIndex(line => line.slice(0, boundary).includes(needle))
+  assert.ok(index >= 0, `the LEFT list paints ${JSON.stringify(needle)}:\n${frame.join('\n')}`)
   return index
 }
 
@@ -1308,7 +1326,7 @@ test('a folder keeps Needs, Working and Recent priority in its Session rows', as
   const frame = panelFrame(h)
   const view = frame.join('\n')
   assert.ok(view.includes('Project · 33'), `official Workspace membership is the outer group:\n${view}`)
-  assert.match(view, /Needs row.*‣ Needs: Question/, `proved Needs stays in its folder and keeps its live type:\n${view}`)
+  assert.match(view, /Needs row.*‣ Needs attention · Question/, `proved Needs stays in its folder and keeps its live type:\n${view}`)
   assert.match(view, /Working row.*‣ Working/, `proved running row stays inside the Workspace:\n${view}`)
   const needsLine = lineIndexOf(frame, 'Needs row')
   const workingLine = lineIndexOf(frame, 'Working row')
@@ -1373,7 +1391,7 @@ test('selection and Preview never read; Space starts one loading read and then s
   h.vt.sendInput('\x1b[B')
   await h.paint()
   assert.equal(calls.length, 0, 'changing the typed selection and repainting the Preview never reads Markdown')
-  assert.ok(h.view().includes('Whole session'), 'the wide Inspector reads the selected Session data')
+  assert.ok(h.view().includes('Overview') && h.view().includes('Loading statistics…'), 'the wide compact Overview paints its fixed identity/status region without a read')
   h.vt.sendInput(' ')
   await h.paint()
   assert.equal(calls.length, 1, 'Space starts exactly ONE official read')
@@ -1712,22 +1730,22 @@ test('the frozen two-column ladder paints the inline Inspector from 80x12 and st
   })
   await h.paint()
   const wide = panelFrame(h).join('\n')
-  assert.ok(wide.includes('Whole session'), `the wide layout paints the inline Inspector:\n${wide}`)
+  assert.ok(wide.includes('Overview'), `the wide layout paints the inline Overview:\n${wide}`)
   assert.ok(wide.includes('Sessions · 2'), 'the list pane stays beside the Inspector')
   // 80 is the frozen two-column floor: left 44 + two-cell gap + right 34.
   h.vt.resize(80, 24)
   await h.paint()
-  assert.ok(panelFrame(h).join('\n').includes('Whole session'),
+  assert.ok(panelFrame(h).join('\n').includes('Overview'),
     '80x24 is the start of the two-column ladder')
   h.vt.resize(79, 24)
   await h.paint()
-  assert.ok(!panelFrame(h).join('\n').includes('Whole session'),
+  assert.ok(!panelFrame(h).join('\n').includes('Overview'),
     '79 columns stays single-column (the Inspector needs F2)')
   // A short narrow frame still opens Reader and keeps its ONE Esc exit usable.
   h.vt.resize(80, 10)
   await h.paint()
-  assert.ok(!panelFrame(h).join('\n').includes('Whole session'),
-    'a 10-row frame has no room for the identity-plus-fact Inspector')
+  assert.ok(!panelFrame(h).join('\n').includes('Overview'),
+    'a 10-row frame has no room for the identity-plus-fact Overview')
   h.vt.sendInput('\x1b[B')
   await h.paint()
   h.vt.sendInput(' ')
@@ -2007,7 +2025,8 @@ test('compact Working rows omit unknown pending spam', async () => {
   const view = h.view()
   // The compact LEFT rows are the spam budget; the inline Inspector may show
   // the complete Pending/Source facts (that is its reading job).
-  const compact = panelFrame(h).map(line => line.slice(0, 55)).join('\n')
+  const compactWidth = Math.min(Math.max(44, Math.floor(100 * 0.65)), 100 - 2 - 34)
+  const compact = panelFrame(h).map(line => line.slice(0, compactWidth)).join('\n')
   assert.equal(compact.split('‣ Working').length - 1, 3, `all three running rows retain the Working summary:\n${view}`)
   assert.ok(!compact.includes('Pending denied') && !compact.includes('Pending unknown') && !compact.includes('Pending unavailable'),
     `compact rows do not repeat unknown/unanswerable pending state:\n${view}`)
@@ -2161,7 +2180,7 @@ test('one Folder keeps Tab on itself and no Folder is a no-op', async () => {
   await flat.paint()
   flat.vt.sendInput('\t')
   await flat.paint()
-  assert.ok(/^> {3}● current-/m.test(flat.view()), 'with no Folder, Tab is a no-op on the flat roster')
+  assert.ok(/^> {3}Current session \[current\]/m.test(flat.view()), 'with no Folder, Tab is a no-op on the flat roster')
 })
 
 test('root Add, official first-child New, synthetic exclusion and explicit mouse actions', async () => {
@@ -2357,7 +2376,7 @@ test('the typed selection drives Preview, Enter and Space; Folder selection neve
   let view = h.view()
   assert.ok(/^> .*Beta/m.test(view), `the Folder click selects it:\n${view}`)
   assert.ok(view.includes('Sessions: 1'), 'the preview follows the Folder target')
-  assert.ok(!view.includes('Whole session'), 'a Folder has no Session Inspector')
+  assert.ok(!view.includes('Overview'), 'a Folder has no Session Overview')
   h.vt.sendInput(' ')
   await h.paint()
   assert.ok(!h.view().includes('Transcript ·'), 'Space on a Folder never opens a stale Session Reader')
@@ -2365,11 +2384,11 @@ test('the typed selection drives Preview, Enter and Space; Folder selection neve
   // its own chooser regression).
   h.vt.sendInput('\x1b[C')
   await h.paint()
-  const otherLine = lineIndexOf(panelFrame(h), 'Other session')
+  const otherLine = listLineIndexOf(panelFrame(h), 'Other session')
   await clickCell(h, 8, otherLine)
   view = h.view()
   assert.ok(/^> .*Other session/m.test(view), 'a Session click selects only')
-  assert.ok(view.includes('Whole session'), 'the inline Inspector follows the Session target')
+  assert.ok(view.includes('Overview'), 'the inline Overview follows the Session target')
   assert.deepEqual(h.resumes, [], 'a Session click never resumes')
   h.vt.sendInput('\r')
   await h.paint()
@@ -2440,7 +2459,7 @@ test('one-line header, truthful Current/Next, and a Footer of the live typed ver
   assert.ok(!lines[lines.length - 1]!.includes('Open [Enter]'),
     'the opened Session never advertises the deliberate no-op Enter')
   assert.ok(lines[lines.length - 1]!.includes('Read [Space]'), 'the opened Session still advertises its Reader')
-  assert.ok(/^> {3}● current-/m.test(h.view()), 'Current is a row marker, not the selection')
+  assert.ok(/^> {3}Current session \[current\]/m.test(h.view()), 'Current is a row marker, not the selection')
   // A non-current Session advertises its real Open verb.
   h.vt.sendInput('\t') // Beta Folder
   await h.paint()
@@ -2991,10 +3010,10 @@ test('a current Session row click only selects; the painted bar is the only Retu
   h.vt.sendInput('\x1b[B')
   await h.paint()
   const frame = panelFrame(h)
-  await clickCell(h, 4, lineIndexOf(frame, '● current-'))
+  await clickCell(h, 4, lineIndexOf(frame, 'Current session'))
   assert.equal(h.closes, 0, 'a Session row click never returns to a session')
   assert.deepEqual(h.resumes, [], 'a Session row click never resumes another session')
-  assert.ok(/^> {3}● current-/m.test(h.view()), `the click only moved the selection:\n${h.view()}`)
+  assert.ok(/^> {3}Current session \[current\]/m.test(h.view()), `the click only moved the selection:\n${h.view()}`)
   await clickBarAction(h, 'Return [Enter]')
   assert.equal(h.closes, 1, 'the painted Return bar segment is the one return action')
 })
@@ -3327,7 +3346,7 @@ test('Preview and Reader keep one truthful pending admission', async () => {
   browse.handle.setSnapshot(snapshot({ resumePending: true }))
   await browse.paint()
   let view = browse.view()
-  assert.ok(view.includes('Whole session'), `the inline Inspector stays readable while the writer pends:\n${view}`)
+  assert.ok(view.includes('Overview'), `the inline Overview stays readable while the writer pends:\n${view}`)
   assert.ok(!view.includes('Open [Enter]') && !view.includes('Read [Space]'), 'the Footer hides both blocked verbs')
   browse.handle.setSnapshot(snapshot())
   await browse.paint()
@@ -4363,22 +4382,24 @@ test('G01: a Session child row indents two cells inside its Folder and keeps eve
   assert.equal(frame[lineIndexOf(frame, '+ New session')]!.indexOf('+ New session'), 4,
     `the New action keeps its relative indent at column 4:\n${view}`)
   const historyLine = lineIndexOf(frame, 'History 0')
-  assert.equal(frame[historyLine]!.indexOf(shortSessionId('session-g01-history-0')), 4,
-    `a non-current Session identity starts at column 4:\n${view}`)
+  assert.equal(frame[historyLine]!.indexOf('History 0'), 4,
+    `a non-current Session title starts at column 4:\n${view}`)
+  assert.ok(!frame[historyLine]!.slice(0, 64).includes('/ws'),
+    'a grouped official child omits its redundant Workspace path')
   // Anchor the LEFT tree row: the inline Inspector repeats the same title in
   // the right column, which is not a list row and owns no cursor.
-  const currentLine = frame.findIndex(line => line.includes('●') && line.includes(shortSessionId(CURRENT)))
+  const currentLine = frame.findIndex(line => line.startsWith('>   Current title') && line.includes('[current]'))
   assert.ok(currentLine >= 0, `the Current Session row is painted:\n${view}`)
-  assert.equal(frame[currentLine]!.indexOf('●'), 4, `the Current bullet follows the Session indent at column 4:\n${view}`)
-  assert.equal(frame[currentLine]!.indexOf(shortSessionId(CURRENT)), 6,
-    `the Current identity follows its bullet at column 6:\n${view}`)
+  assert.equal(frame[currentLine]!.indexOf('Current title'), 4, `the title starts at column 4:\n${view}`)
+  assert.ok(!frame[currentLine]!.slice(0, 64).includes(shortSessionId(CURRENT)),
+    'one visible non-colliding title needs no per-row short id')
   assert.equal(frame[lineIndexOf(frame, 'Show more sessions')]!.indexOf('Show more sessions'), 6,
     `the Show-more label keeps its relative indent at column 6:\n${view}`)
   assert.ok(view.includes('中文会话'), 'a CJK title paints in the indented row')
   for (const line of frame) {
     assert.ok(visibleWidth(line) <= 100, `every painted row fits the pane: ${JSON.stringify(line)}`)
   }
-  assert.ok(/^> {3}● current-/m.test(view), `the fixed "> " gutter stays outside the tree indent:\n${view}`)
+  assert.ok(/^> {3}Current title \[current\]/m.test(view), `the fixed "> " gutter stays outside the tree indent:\n${view}`)
 })
 
 test('G02: the flat search result keeps its own columns while Browse indents its Session children', async () => {
@@ -4397,17 +4418,19 @@ test('G02: the flat search result keeps its own columns while Browse indents its
   ] })
   await h.paint()
   let frame = panelFrame(h)
-  const currentResult = lineIndexOf(frame, 'Current title')
-  assert.equal(frame[currentResult]!.indexOf('●'), 2, `a search Current bullet stays at column 2:\n${frame.join('\n')}`)
-  assert.equal(frame[currentResult]!.indexOf(shortSessionId(CURRENT)), 4, 'and its identity follows at column 4')
-  const otherResult = lineIndexOf(frame, 'Other title')
-  assert.equal(frame[otherResult]!.indexOf(shortSessionId(OTHER)), 2,
-    `a flat search result carries no tree indent:\n${frame.join('\n')}`)
+  const currentResult = frame.findIndex(line => line.startsWith('> Current t') && line.includes('[current]'))
+  assert.ok(currentResult >= 0, `a search Current row starts at column 2:\n${frame.join('\n')}`)
+  assert.equal(frame[currentResult]!.indexOf('Current t'), 2, 'the search title starts at column 2')
+  assert.ok(!frame[currentResult]!.includes(shortSessionId(CURRENT)),
+    'a non-colliding search title needs no per-row short id')
+  const otherResult = frame.findIndex(line => line.startsWith('  Other title'))
+  assert.ok(otherResult >= 0, `a flat search result carries no tree indent:\n${frame.join('\n')}`)
   h.vt.sendInput('\x1b')
   await h.paint()
   frame = panelFrame(h)
-  assert.equal(frame[lineIndexOf(frame, 'Other title')]!.indexOf(shortSessionId(OTHER)), 4,
-    `the same Session is indented two cells in the Browse tree:\n${frame.join('\n')}`)
+  const otherBrowse = frame.findIndex(line => line.includes('Other title'))
+  assert.equal(frame[otherBrowse]!.indexOf('Other title'), 4,
+    `the same Session title is indented two cells in the Browse tree:\n${frame.join('\n')}`)
 })
 
 test('M01: a Browse Folder title click toggles it once and never writes the official Workspace', async () => {
@@ -4812,8 +4835,8 @@ test('a narrow Working row keeps the compact child count before dropping it', as
   })
   await h.paint()
   const view = h.view()
-  assert.ok(view.includes('‣ Working · 2 children'), `the compact positive count is retained:\n${view}`)
-  assert.ok(!view.includes('2 running children'), 'the full phrase yields whole instead of being truncated')
+  assert.ok(view.includes('‣ Working · 2 running children'), `the positive child count stays a complete phrase:\n${view}`)
+  assert.ok(!view.includes('2 running child…'), 'the phrase is never truncated mid-word')
   h.dispose()
 })
 
@@ -4843,20 +4866,19 @@ test('Needs attention and Working stay complete right-aligned status groups acro
     h.vt.resize(width, 24)
     await h.paint()
     const frame = panelFrame(h)
-    const needsLine = frame.find(line => line.includes('status-n'))
+    const needsLine = frame.find(line => line.includes('修复流水'))
     assert.ok(needsLine !== undefined, `${width} columns: the Needs row is painted:\n${frame.join('\n')}`)
     assert.ok(needsLine.includes(width === 44 || width === 80 ? '‣ Needs: Question' : '‣ Needs attention · Question'), `${width} columns: the primary status is a complete phrase:\n${needsLine}`)
     assert.equal((needsLine.match(/‣/g) ?? []).length, 1, `${width} columns: one status group uses one marker:\n${needsLine}`)
-    assert.ok(needsLine.includes('status-n'), `${width} columns: the stable short id survives the status:\n${needsLine}`)
-    assert.ok(needsLine.includes('修复流水'), `${width} columns: a recognisable CJK title prefix survives:\n${needsLine}`)
+    assert.ok(needsLine.includes('修复流水'), `${width} columns: a recognisable CJK title prefix survives the status:\n${needsLine}`)
     // The frozen left column is 44 cells at 44/80/120 (55% of 80/120 capped by
     // the 44-cell list minimum), so the optional Working segment fits only in
     // the single-column 72 frame and once the split gives the list >= 66 cells.
     assert.equal(needsLine.includes('Working'), width === 72 || width >= 120,
       `${width} columns: Working is kept whole when it fits and dropped whole when it does not:\n${needsLine}`)
-    const workingLine = frame.find(line => line.includes('status-w'))
+    const workingLine = frame.find(line => line.includes('Working title'))
     assert.ok(workingLine?.includes('‣ Working'), `${width} columns: the Working group is complete:\n${workingLine}`)
-    const pendingLine = frame.find(line => line.includes('status-p'))
+    const pendingLine = frame.find(line => line.includes('Pending title'))
     assert.ok(pendingLine?.includes('‣ Pending unverified'), `${width} columns: pending is neutral and never Needs:\n${pendingLine}`)
     assert.ok(!frame.join('\n').includes('Needs attent…'), `${width} columns: a status phrase is never truncated mid-word`)
     for (const painted of h.vt.getViewport()) {
@@ -4895,7 +4917,7 @@ test('a 50/52-column CJK row drops the optional Working segment before the title
   // and the reserved 8-cell title prefix must survive.
   const nonCurrent = make(50, CURRENT)
   await nonCurrent.paint()
-  let needsLine = panelFrame(nonCurrent).find(line => line.includes('status-n'))
+  let needsLine = panelFrame(nonCurrent).find(line => line.includes('修复流水'))
   assert.ok(needsLine !== undefined, `the non-current Needs row is painted:\n${nonCurrent.view()}`)
   assert.ok(needsLine.includes('‣ Needs: Question'), `the complete narrow status phrase stays:\n${needsLine}`)
   assert.ok(!needsLine.includes('Working'), `the optional Working segment yields at its real separator width:\n${needsLine}`)
@@ -4906,7 +4928,7 @@ test('a 50/52-column CJK row drops the optional Working segment before the title
   // the complete Needs status and 8-cell title prefix must still win.
   const current = make(52, 'session-status-needs')
   await current.paint()
-  needsLine = panelFrame(current).find(line => line.includes('status-n'))
+  needsLine = panelFrame(current).find(line => line.includes('修复流水'))
   assert.ok(needsLine !== undefined, `the current Needs row is painted:\n${current.view()}`)
   assert.match(needsLine, /^> .*‣ Needs: Question/m, `the current narrow status phrase stays complete:\n${needsLine}`)
   assert.ok(!needsLine.includes('Working'), `the current bullet does not buy the optional Working segment:\n${needsLine}`)
@@ -5141,14 +5163,14 @@ test('H08: the wide two-column list spends its own pane budget on history', asyn
   ] })
   await h.paint()
   let frame = panelFrame(h)
-  assert.ok(frame.join('\n').includes('Whole session'),
-    `the wide layout paints the inline Inspector:\n${frame.join('\n')}`)
-  assert.ok(frame.join('\n').includes('Alpha · /ws'),
-    'the Inspector names the official Workspace fact, never a cwd guess')
-  let visible = frame.map(line => line.slice(0, 66)).filter(line => /H08 \d+/.test(line)).length
+  assert.ok(frame.join('\n').includes('Overview'),
+    `the wide layout paints the inline Overview:\n${frame.join('\n')}`)
+  assert.ok(!frame.join('\n').includes('Alpha · /ws'),
+    'the compact Overview never repeats the grouped Workspace path')
+  let visible = frame.map(line => line.slice(0, 78)).filter(line => /H08 \d+/.test(line)).length
   assert.equal(visible, 17,
     `the wide pane budget grows to exactly 17 ordinary rows:\n${frame.join('\n')}`)
-  assert.ok(frame.map(line => line.slice(0, 66)).some(line => line.includes('Show more sessions · 13 remaining')),
+  assert.ok(frame.map(line => line.slice(0, 78)).some(line => line.includes('Show more sessions · 13 remaining')),
     'the remaining count matches the wide watermark')
   h.vt.resize(160, 60)
   await h.paint()
@@ -5349,7 +5371,7 @@ test('F2/W02: a 44x20 long list keeps the wheel-selected typed row painted and n
   more.dispose()
 })
 
-test('F2/W03: the right Inspector takes its OWN wheel while the list selection and gap stay inert', async () => {
+test('F2/W03: the passive right Overview and its gap are inert; only the list wheel moves the typed selection', async () => {
   const h = harness({ columns: 120, rows: 24 })
   h.handle.setSnapshot(snapshot({
     rows: [
@@ -5393,21 +5415,22 @@ test('F2/W03: the right Inspector takes its OWN wheel while the list selection a
   await wheelCell(h, 5, top, 'down')
   assert.ok(/^> .*Other session/m.test(h.view()), `the left column wheel moves the tree selection:\n${h.view()}`)
   const selected = h.view()
-  const left = selected.split('\n').map(line => line.slice(0, 66)).join('\n')
-  // The wide frame is 120 cells: left 0..65, a two-cell gap 66..67, right 68+.
+  const left = selected.split('\n').map(line => line.slice(0, 78)).join('\n')
+  // The wide frame is 120 cells: left 0..77, a two-cell gap 78..79, right 80+.
+  // The right Overview is passive: its wheel changes no selection, no focus and
+  // no reading position (the full page is the only inspector scroll owner).
   await wheelCell(h, 80, top + 5, 'down')
-  const scrolled = h.view()
-  assert.notEqual(scrolled, selected, 'the right Inspector scrolls its own fact body')
-  assert.equal(scrolled.split('\n').map(line => line.slice(0, 66)).join('\n'), left,
-    'the Inspector wheel never scrolls, reorders or re-selects the left list')
-  assert.ok(/^> .*Other session/m.test(scrolled), 'the list keyboard selection is unchanged')
+  assert.equal(h.view(), selected, 'the right Overview consumes the wheel without moving any content')
+  assert.equal(h.view().split('\n').map(line => line.slice(0, 78)).join('\n'), left,
+    'the Overview wheel never scrolls, reorders or re-selects the left list')
+  assert.ok(/^> .*Other session/m.test(h.view()), 'the list keyboard selection is unchanged')
   // The wheel never steals the list seat: the next real Down still moves it.
   h.vt.sendInput('\x1b[B')
   await h.paint()
-  assert.ok(/^> .*Beta/m.test(h.view()), `the list keeps keyboard focus after the Inspector wheel:\n${h.view()}`)
-  await wheelCell(h, 66, top + 1, 'down')
+  assert.ok(/^> .*Beta/m.test(h.view()), `the list keeps keyboard focus after the Overview wheel:\n${h.view()}`)
+  await wheelCell(h, 78, top + 1, 'down')
   const gapFrame = h.view()
-  await wheelCell(h, 66, top + 2, 'down')
+  await wheelCell(h, 78, top + 2, 'down')
   assert.equal(h.view(), gapFrame, 'the two-cell column gap is inert')
   assert.deepEqual(h.resumes, [])
   assert.equal(h.closes, 0)
@@ -5439,20 +5462,20 @@ test('F2/W04+W05: Search Results wheel takes focus, moves only the selection, cl
   // The Search Input row itself is not a scroll sink.
   await wheelCell(h, 5, top, 'down')
   assert.equal(h.view(), inputFrame, 'the global Search Input is never a wheel sink')
-  const firstResult = lineIndexOf(panelFrame(h), 'Other session')
+  const firstResult = listLineIndexOf(panelFrame(h), 'Other ses')
   await wheelCell(h, 5, firstResult, 'down')
-  assert.ok(/^> .*Third session/m.test(h.view()), `the Results wheel moves its own selection:\n${h.view()}`)
+  assert.ok(/^> .*Third ses/m.test(h.view()), `the Results wheel moves its own selection:\n${h.view()}`)
   assert.ok(h.view().includes('Search: needle'), 'the query text is untouched by the wheel')
   assert.deepEqual(h.queries, [], 'the wheel never issues a Host query')
 
   // Clamp inside the painted result viewport in both directions.
   for (let step = 0; step < 4; step += 1) await wheelCell(h, 5, firstResult, 'down')
-  assert.ok(/^> .*Third session/m.test(h.view()), 'the last result clamps the wheel')
+  assert.ok(/^> .*Third ses/m.test(h.view()), 'the last result clamps the wheel')
   for (let step = 0; step < 4; step += 1) await wheelCell(h, 5, firstResult, 'up')
-  assert.ok(/^> .*Other session/m.test(h.view()), 'the first result clamps the wheel')
+  assert.ok(/^> .*Other ses/m.test(h.view()), 'the first result clamps the wheel')
   // Walk back onto the result the refresh below will remove.
   await wheelCell(h, 5, firstResult, 'down')
-  assert.ok(/^> .*Third session/m.test(h.view()), `the wheel returns to the second result:\n${h.view()}`)
+  assert.ok(/^> .*Third ses/m.test(h.view()), `the wheel returns to the second result:\n${h.view()}`)
 
   // Esc returns to the editor without leaving the global search.
   h.vt.sendInput('\x1b')
@@ -5471,9 +5494,9 @@ test('F2/W04+W05: Search Results wheel takes focus, moves only the selection, cl
     ],
   }))
   await h.paint()
-  assert.ok(/^> .*Current session/m.test(h.view()), `a refreshed result page re-anchors the selection:\n${h.view()}`)
-  await wheelCell(h, 5, lineIndexOf(panelFrame(h), 'Current session'), 'down')
-  assert.ok(/^> .*Other session/m.test(h.view()), 'the wheel only walks the CURRENT painted results')
+  assert.ok(/^> .*Current s/m.test(h.view()), `a refreshed result page re-anchors the selection:\n${h.view()}`)
+  await wheelCell(h, 5, listLineIndexOf(panelFrame(h), 'Current s'), 'down')
+  assert.ok(/^> .*Other ses/m.test(h.view()), 'the wheel only walks the CURRENT painted results')
   assert.ok(!h.view().includes('Third session'), 'a removed result is never repainted by the wheel')
   h.vt.sendInput('\r')
   await h.paint()
@@ -5550,7 +5573,7 @@ test('F2/W06+W07: Reader wheel scrolls only its real body; chrome and Preview st
   h.vt.sendInput('\x1b')
   await h.paint()
   const browse = h.view()
-  assert.ok(browse.includes('Whole session'), 'Esc restores the inline Inspector')
+  assert.ok(browse.includes('Overview'), 'Esc restores the inline Overview')
   await wheelCell(h, 80, top + 1, 'down')
   assert.ok(!h.view().includes('item 00'), 'the closed Reader content never returns')
   assert.ok(/^> .*Other session/m.test(h.view()), 'the typed Browse selection survives the Reader round trip')
@@ -5958,7 +5981,7 @@ test('the real panel reports ONLY its painted typed Session target across tree/R
   })
   await h.paint()
   assert.notEqual(h.view(), before, 'matching same-id Inspector data repaints the visible facts')
-  assert.ok(h.view().includes('Whole session'), 'the settled cut paints its reading groups')
+  assert.ok(h.view().includes('Overview'), 'the settled cut paints its compact Overview groups')
   assert.ok(!h.view().includes('Loading statistics…'), 'a settled cut replaces the loading status region')
   assert.deepEqual(reports.at(-1), { sessionId: CURRENT, origin: 'browse' }, 'the same-id Inspector snapshot changes no selection')
 })
@@ -6200,7 +6223,7 @@ test('the full-width Inspector keeps a complete long Session id readable at 44x2
   assert.ok(!page.includes('…'), `the full-width identity never truncates the id:\n${page}`)
   h.vt.sendInput('\x1b')
   await h.paint()
-  assert.ok(/^> .*12345678/m.test(h.view()), `Esc returns to the same list selection:\n${h.view()}`)
+  assert.ok(/^> +Long id session/m.test(h.view()), `Esc returns to the same list selection:\n${h.view()}`)
 })
 
 test('F1: a same-looking selected-row bar action never retargets a replacement row', async () => {
@@ -6240,7 +6263,7 @@ test('F1: a same-looking selected-row bar action never retargets a replacement r
   // only their hidden full ids differ. A press on X's Inspect verb followed by
   // an accepted X->Y replacement must not open Y's Inspector.
   const before = h.view()
-  assert.ok(/^> .*abcdefgh/m.test(before), `X is the typed result:\n${before}`)
+  assert.ok(/^> +Same title/m.test(before), `X is the typed result:\n${before}`)
   const inspect = press('Inspect [F2]')
   down(inspect)
   await h.paint()
@@ -6325,33 +6348,47 @@ test('F3: a same-id data-only reflow keeps the semantic Inspector fact at the to
   ] })
   settleActivity(h)
   await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
   let width = 120
   const top = bodyTopRow(h)
-  const rightStart = (): number => Math.min(Math.max(44, Math.floor(width * 0.55)), width - 2 - 34) + 2
+  const rightStart = (): number => Math.min(Math.max(44, Math.floor(width * 0.65)), width - 2 - 34) + 2
   const rightLine = (row: number): string => panelFrame(h)[row]!.slice(rightStart()).trimEnd()
-  // Wheel the inline body until the semantic `Token usage` group owns the top.
-  for (let step = 0; step < 20 && !rightLine(top + 4).startsWith('Token usage'); step += 1) {
-    await wheelCell(h, 80, top + 5, 'down')
-  }
-  assert.equal(rightLine(top + 4), 'Token usage', `the wheel anchors the named group:\n${h.view()}`)
+  // The compact Overview is PASSIVE and fixed: identity/status/freshness/notice
+  // first, then the real P0-P3 groups. It has no scroll anchor or scrollport.
+  assert.equal(rightLine(top), 'Overview')
+  assert.equal(rightLine(top + 1), 'Other session')
+  assert.ok(rightLine(top + 2).includes('other-se · Persisted'))
+  assert.ok(rightLine(top + 3).startsWith('Updated '))
+  assert.equal(rightLine(top + 4), 'Read-only statistics')
+  assert.equal(rightLine(top + 5), 'Model & Context')
+  const rightText = panelFrame(h).map(line => line.slice(rightStart())).join('\n')
+  assert.ok(rightText.indexOf('Model & Context') < rightText.indexOf('Activity & Goal')
+    && rightText.indexOf('Activity & Goal') < rightText.indexOf('Usage'),
+    `the compact groups keep their P1->P3 order:\n${h.view()}`)
+  const frozen = h.view()
+  await wheelCell(h, 80, top + 5, 'down')
+  assert.equal(h.view(), frozen, 'the compact Overview wheel changes no reading position')
 
-  // Change ONLY the Inspector data for the SAME id, and make a fact before it
-  // wrap one extra row. A numeric row offset would now show the previous fact.
+  // Change ONLY the Inspector data for the SAME id: the SAME compact groups
+  // repaint in the SAME fixed identity region, with no stale previous data.
   const longModel = { ...inspectorData, model: { ...inspectorData.model, model: 'deepseek-v4-pro-with-a-very-long-model-name' } }
   h.handle.setSnapshot({ ...base, inspector: { sessionId: OTHER, state: 'ready', refreshing: false, data: longModel } }, { inspectorOnly: true })
   await h.paint()
-  assert.equal(rightLine(top + 4), 'Token usage', `the anchored fact survives preceding wrap changes:\n${h.view()}`)
+  assert.equal(rightLine(top), 'Overview')
+  assert.ok(panelFrame(h).join('\n').replace(/\s+/gu, '').includes('deepseek-v4-pro-with-a-very-long-model-name'),
+    `the same-id data-only repaint reaches the compact fact:\n${h.view()}`)
 
-  // The same anchor survives a compact/wide round trip: the semantic fact, not
-  // its physical row, owns the reading position.
+  // The same fixed Overview survives a narrow/wide re-project without moving
+  // the list or inventing a scroll anchor.
   width = 100
   h.vt.resize(width, 24)
   await h.paint()
-  assert.equal(rightLine(top + 4), 'Token usage', `the anchored fact survives a narrow re-project:\n${h.view()}`)
+  assert.equal(rightLine(top), 'Overview')
   width = 120
   h.vt.resize(width, 24)
   await h.paint()
-  assert.equal(rightLine(top + 4), 'Token usage', `the anchored fact survives the wide re-project:\n${h.view()}`)
+  assert.equal(rightLine(top), 'Overview')
 
   // The full page uses the same semantic anchor.
   h.vt.sendInput('\x1bOQ') // F2
@@ -6403,10 +6440,13 @@ test('F3: loading/error keeps the split, fixed freshness and a readable short pa
   await h.paint()
   const readyFrame = panelFrame(h)
   const bodyStart = bodyTopRow(h)
-  assert.ok(readyFrame[bodyStart]!.slice(46).includes('Other session'), `the 80x12 split paints the selected identity:\n${h.view()}`)
+  assert.ok(readyFrame[bodyStart]!.slice(46).includes('Overview'), `the 80x12 split paints the fixed Overview head:\n${h.view()}`)
+  assert.ok(readyFrame[bodyStart + 1]!.slice(46).includes('Other session'), `the split paints the selected identity:\n${h.view()}`)
   const readyLeft = readyFrame.map(line => line.slice(0, 44)).join('\n')
-  const readyBodyTop = readyFrame[bodyStart + 4]!.slice(46).trimEnd()
-  assert.equal(readyBodyTop, 'Whole session', `the ready body starts at the first fact group:\n${h.view()}`)
+  assert.equal(readyFrame[bodyStart + 4]!.slice(46).trimEnd(), 'Read-only statistics',
+    `the ready fixed notice row sits where the loading notice will be:\n${h.view()}`)
+  assert.equal(readyFrame[bodyStart + 5]!.slice(46).trimEnd(), 'Model & Context',
+    `the ready body starts at the first compact fact group:\n${h.view()}`)
 
   // A loading publication changes only the notice row: the split, the left
   // list and the one granted fact row stay exactly where they were.
@@ -6415,9 +6455,9 @@ test('F3: loading/error keeps the split, fixed freshness and a readable short pa
   const loadingFrame = panelFrame(h)
   assert.equal(loadingFrame.map(line => line.slice(0, 44)).join('\n'), readyLeft,
     'loading never changes the left list or the split')
-  assert.equal(loadingFrame[bodyStart + 4]!.slice(46).trimEnd(), 'Whole session',
-    'loading never steals the granted fact row')
-  assert.ok(loadingFrame[bodyStart + 2]!.slice(46).includes('Updated'),
+  assert.equal(loadingFrame[bodyStart + 4]!.slice(46).trimEnd(), 'Loading statistics…',
+    'loading changes only the fixed notice row')
+  assert.ok(loadingFrame[bodyStart + 3]!.slice(46).includes('Updated'),
     'freshness stays a fixed truthful identity fact while loading')
 
   // A short full page keeps the complete identity, Back/Close and a scrollable
@@ -6479,6 +6519,64 @@ test('F4: a wrapper-matching but nested-mismatched Inspector stays loading', () 
   assert.equal(view.notice, 'Loading statistics…')
   assert.equal(view.title, 'Other session', 'the roster identity is still painted')
   assert.match(view.freshness, /^Updated /u)
+})
+
+test('F4: the compact Overview adds no fake facts for absent/null/zero cut data', () => {
+  const absent = buildSessionInspectorView({
+    row: row(OTHER, 2_000, { title: 'Other session' }),
+    fact: undefined,
+    inspector: { sessionId: OTHER, state: 'ready', refreshing: false, data: { sessionId: OTHER, asOfSeq: 1 } },
+    workspaces: [],
+    workspaceBaselineProven: true,
+    currentSessionId: CURRENT,
+  })
+  assert.equal(absent.state, 'ready')
+  assert.deepEqual(absent.summaryGroups, [],
+    'a cut with no model/activity/usage facts paints no fabricated Unknown/zero groups')
+  assert.ok(!JSON.stringify(absent.summaryGroups).includes('Unknown'))
+  assert.ok(!JSON.stringify(absent.summaryGroups).includes('No goal'))
+
+  const zero = buildSessionInspectorView({
+    row: row(OTHER, 2_000, { title: 'Other session' }),
+    fact: undefined,
+    inspector: {
+      sessionId: OTHER,
+      state: 'ready',
+      refreshing: false,
+      data: {
+        sessionId: OTHER,
+        asOfSeq: 2,
+        stats: { turns: 0, steps: 0, llmMs: 0, toolMs: 0 },
+        usage: { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 },
+        todos: { pending: 0, inProgress: 0, completed: 0 },
+        goal: null,
+      },
+    },
+    workspaces: [],
+    workspaceBaselineProven: true,
+    currentSessionId: CURRENT,
+  })
+  assert.deepEqual(zero.summaryGroups.map(group => group.id), ['activity-goal', 'usage'])
+  assert.equal(zero.summaryGroups[0]!.facts.find(fact => fact.label === 'Todo')?.value, '0/0',
+    'a real zero todo record keeps its legal 0/0 count instead of a fake empty entry')
+  assert.ok(!zero.summaryGroups[0]!.facts.some(fact => fact.label === 'Goal phase'),
+    'a null goal adds no phase row')
+  assert.ok(!zero.summaryGroups[1]!.facts.some(fact => fact.label === 'Cache hit'),
+    'a null cache percentage adds no fake cache row')
+
+  const sourceOnly = buildSessionInspectorView({
+    row: row(OTHER, 2_000, { title: 'Other session' }),
+    fact: undefined,
+    inspector: { sessionId: OTHER, state: 'ready', refreshing: false, data: { sessionId: OTHER, asOfSeq: 3 } },
+    workspaces: [],
+    workspaceBaselineProven: true,
+    currentSessionId: CURRENT,
+    excerpt: { source: 'Metadata' },
+  })
+  assert.deepEqual(sourceOnly.summaryGroups.map(group => group.id), ['excerpt'])
+  assert.equal(sourceOnly.summaryGroups[0]!.head, 'Match · Metadata',
+    'a source-only accepted hit still names its real source')
+  assert.deepEqual(sourceOnly.summaryGroups[0]!.facts, [], 'no excerpt value is fabricated')
 })
 
 test('F4: the Sessionless chooser keeps Choose but never offers or opens the Inspector', async () => {
@@ -6553,9 +6651,10 @@ test('PR3 visual checklist: the Inspector holds the frozen size matrix and palet
       `${columns}x${rows}: a real exit verb survives`)
     const split = columns >= 80 && rows >= 12
     if (split) {
-      const right = frame.map(line => line.slice(Math.min(Math.max(44, Math.floor(columns * 0.55)), columns - 2 - 34) + 2)).join('\n')
+      const right = frame.map(line => line.slice(Math.min(Math.max(44, Math.floor(columns * 0.65)), columns - 2 - 34) + 2)).join('\n')
       assert.ok(right.includes('Other session') && right.includes('Updated'), `${columns}x${rows}: identity+freshness paint in the right pane`)
-      assert.ok(right.includes('Whole session'), `${columns}x${rows}: at least one fact group is granted`)
+      assert.match(right, /(Model & Context|Activity & Goal|Usage|Match ·)/u,
+        `${columns}x${rows}: at least one real compact fact group is granted`)
     }
     h.vt.sendInput('\x1bOQ')
     await h.paint()
@@ -6581,7 +6680,7 @@ test('PR3 visual checklist: the Inspector holds the frozen size matrix and palet
     setTheme('custom', { ...currentPalette, primary: '#123456', accent: '#654321', textStrong: '#abcdef' })
     h.handle.setSnapshot(base)
     await h.paint()
-    assert.ok(h.view().includes('Other session') && h.view().includes('Whole session'), 'custom keeps the Inspector identity and body')
+    assert.ok(h.view().includes('Other session') && h.view().includes('Model & Context'), 'custom keeps the Overview identity and body')
     for (const line of panelFrame(h)) assert.ok(visibleWidth(line) <= 120, 'custom palette never overflows')
   } finally {
     setTheme('dark')

@@ -885,7 +885,7 @@ test('the current Session Return closes the real lease once with zero switch and
     { workspaceId: 'ws-a', path: '/ws', title: 'project-a', sessionIds: [CURRENT] },
   ))
   await waitUntil(() => h.view().includes('project-a · 1'), 'the official baseline is proved')
-  assert.ok(/^> {3}● current-/m.test(h.view()), `the current Session is the initial cursor:\n${h.view()}`)
+  assert.ok(/^> {3}/m.test(h.view()) && h.view().includes('[current]'), `the current Session is the initial cursor:\n${h.view()}`)
   assert.ok(h.view().includes('Return [Enter]'), `the real screen advertises the Return verb:\n${h.view()}`)
 
   h.vt.sendInput('\r')
@@ -1910,7 +1910,7 @@ test('E-L2: the second Left within the window opens the ONE All-scope workspace;
   await waitUntil(() => h.view().includes('project-a · 2'), 'the gesture opens the full Workspace tree')
   const all = h.view()
   assert.ok(all.includes('project-a · 2'), `the official current Workspace folder remains first:\n${all}`)
-  assert.ok(all.includes('other'), `the same Browse keeps the sibling Workspace folder available:\n${all}`)
+  assert.ok(all.includes('Other session'), `the same Browse keeps the sibling Session row available in All scope:\n${all}`)
   assert.ok(!all.includes('Workspace information unavailable'), 'the official baseline remains usable')
   assert.deepEqual(h.switchCalls, [], 'the gesture itself never switches a Session')
 

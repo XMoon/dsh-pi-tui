@@ -196,6 +196,11 @@ export interface SessionWorkspaceView {
   /** The ONE Workspace whose official membership proves `current`; undefined
    *  when sessionless, absent or ambiguous. */
   readonly currentWorkspaceId: string | undefined
+  /** The proved official Workspace that uniquely contains a hidden quiet
+   *  current blank Session. Pure view fact: no Session row is added back and no
+   *  create/resume authority is implied; only the existing New action may carry
+   *  the Current marker. Undefined unless the baseline is proven. */
+  readonly currentQuietBlankWorkspaceId: string | undefined
   readonly nextCreateWorkspaceId: string | undefined
   readonly workspaceBaselineProven: boolean
 }
@@ -370,12 +375,23 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
 
   const rowsById = new Map<string, SessionWorkspaceRowFact>()
   const classified: SessionWorkspaceRowFact[] = []
+  /** Derived in the SAME classification pass, before the skip: a hidden quiet
+   *  current blank may only move its marker onto the existing New action of its
+   *  ONE proved official Workspace. It is never added back to the eligible
+   *  projection or the group ids. */
+  let currentQuietBlankWorkspaceId: string | undefined
   for (const row of roster) {
     const activity = activityById.get(row.id)
     const classification = classifySessionBrowserRow(
-      row, activity, input.answerEligibility, statusById?.get(row.id), input.currentSessionId,
+      row, activity, input.answerEligibility, statusById?.get(row.id),
     )
-    if (!classification.browseEligible) continue
+    if (!classification.browseEligible) {
+      if (row.id === input.currentSessionId && row.blank === true && input.workspaceBaselineProven) {
+        const membership = workspaceMembershipOf(input.workspaces, row.id, true)
+        if (membership.kind === 'assigned') currentQuietBlankWorkspaceId = membership.workspaceIds[0]
+      }
+      continue
+    }
     const fact: SessionWorkspaceRowFact = {
       sessionId: row.id,
       priority: classification.priority,
@@ -416,7 +432,7 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
       groups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : kind === 'unread' ? 'Completed · unread' : 'Recent', path: '', ids, unread: kind === 'unread' ? ids.length : 0 })
       listIds.push(...ids)
     }
-    return { groups, listIds, rowsById, outsideAttention: { kind: 'none' }, currentWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: input.workspaceBaselineProven }
+    return { groups, listIds, rowsById, outsideAttention: { kind: 'none' }, currentWorkspaceId, currentQuietBlankWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: input.workspaceBaselineProven }
   }
 
   if (!input.workspaceBaselineProven) {
@@ -429,7 +445,7 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
       legacyGroups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : kind === 'unread' ? 'Completed · unread' : 'Recent', path: '', ids, unread: kind === 'unread' ? ids.length : 0 })
       legacyListIds.push(...ids)
     }
-    return { groups: legacyGroups, listIds: legacyListIds, rowsById, outsideAttention: { kind: 'none' }, currentWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: false }
+    return { groups: legacyGroups, listIds: legacyListIds, rowsById, outsideAttention: { kind: 'none' }, currentWorkspaceId, currentQuietBlankWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: false }
   }
 
   const listIds = classified
@@ -471,5 +487,5 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
     outsideAttention = unknown ? { kind: 'unknown' } : { kind: 'count', count }
   }
 
-  return { groups, listIds, rowsById, outsideAttention, currentWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: input.workspaceBaselineProven }
+  return { groups, listIds, rowsById, outsideAttention, currentWorkspaceId, currentQuietBlankWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: input.workspaceBaselineProven }
 }

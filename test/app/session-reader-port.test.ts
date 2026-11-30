@@ -105,6 +105,34 @@ test('list prefers the semantic query engine and sorts newest-first', async () =
   assert.equal(rows[0].live, true)
 })
 
+test('list carries the live turn-boundary blank bit and keeps cold rows unknown', async () => {
+  const blankHeader = header('live-blank', 300)
+  const startedHeader = header('live-started', 200)
+  const blankSession = { id: 'live-blank' }
+  const startedSession = { id: 'live-started' }
+  const reader = new DirectSessionReader(host({
+    sessionQuery: query([
+      { header: blankHeader, live: true },
+      { header: startedHeader, live: true },
+      { header: header('cold-session', 100), live: false },
+    ]),
+    sessionProjections: {
+      cachedSnapshot: (session: { id: string }) => ({
+        values: { sessionListMetadata: { blank: session.id === 'live-blank', lastPromptAt: 300 } },
+      }),
+    },
+  }), {
+    sessionOf: (id) => String(id) === 'live-blank' ? blankSession : String(id) === 'live-started' ? startedSession : undefined,
+    agentOf: (id) => String(id) === 'live-blank' ? { session: blankSession } : String(id) === 'live-started' ? { session: startedSession } : undefined,
+  }, NO_DURABLE_MODEL_SELECTION)
+  const rows = await reader.list(undefined)
+  assert.ok(rows !== undefined)
+  const byId = new Map(rows.map(entry => [entry.id, entry]))
+  assert.equal(byId.get('live-blank')?.blank, true, 'a live blank Session carries the official true bit')
+  assert.equal(byId.get('live-started')?.blank, false, 'a live started Session carries the proven false bit')
+  assert.equal(byId.get('cold-session')?.blank, undefined, 'a cold row remains unknown, not guessed false')
+})
+
 test('list passes the official session-query formatStatus through and never invents one', async () => {
   const reader = new DirectSessionReader(host({
     sessionQuery: query([
@@ -356,7 +384,7 @@ test('list captures the attached Session header and live activity after query li
     agentOf: () => undefined,
   }, NO_DURABLE_MODEL_SELECTION)
   const rows = await reader.list(undefined)
-  assert.deepEqual(rows, [{ id: 'session-live-header', updatedAt: 1_200, createdAt: 900, cwd: '/attached', parentSession: undefined, origin: undefined, live: true }])
+  assert.deepEqual(rows, [{ id: 'session-live-header', updatedAt: 1_200, createdAt: 900, cwd: '/attached', parentSession: undefined, origin: undefined, blank: false, live: true }])
 })
 
 test('projectionBatch classifies live rows from the attached Session without cold fallback', async () => {

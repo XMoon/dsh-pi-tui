@@ -66,7 +66,9 @@ export type SessionInspectorViewState =
 /** The accepted Search hit that admitted the selected result, display-only. */
 export interface SessionInspectorExcerpt {
   readonly source: 'Content' | 'Metadata' | 'Both'
-  readonly snippet: string
+  /** A source-only accepted hit is a real fact; the full reading excerpt exists
+   *  only when the Host really supplied one. */
+  readonly snippet?: string
 }
 
 export interface SessionInspectorViewInput {
@@ -105,8 +107,9 @@ export interface SessionInspectorView {
   readonly notice: string
   /** Full reading groups, in reading order. Empty while no cut is available. */
   readonly groups: readonly SessionInspectorGroup[]
-  /** The compact selected-preview subset (never a second fact authority). */
-  readonly summary: readonly SessionInspectorFact[]
+  /** The compact selected-preview groups (never a second fact authority):
+   *  Model & Context, Activity & Goal, Usage and the accepted Match source. */
+  readonly summaryGroups: readonly SessionInspectorGroup[]
 }
 
 /** The display token for an absent optional value: unknown, never zero. */
@@ -351,7 +354,7 @@ function inspectorGroups(
         { label: 'Parent session', value: row.parentSession === undefined ? 'No parent session' : sanitizedPhysicalLine(row.parentSession) },
       ],
     },
-    ...(input.excerpt === undefined ? [] : [{
+    ...(input.excerpt?.snippet === undefined ? [] : [{
       id: 'excerpt',
       head: `Host search excerpt · ${input.excerpt.source}`,
       facts: [
@@ -363,21 +366,69 @@ function inspectorGroups(
   return groups
 }
 
-/** The compact selected-preview subset: identity freshness plus the facts the
- *  native side hint can present without becoming a second reading page. */
-function summaryOf(
-  groups: readonly SessionInspectorGroup[],
+/** The compact selected-preview groups. Only facts the current cut really
+ *  carries are listed; a missing goal/todo/parent/model adds no fake entry, and
+ *  the roster preset/parent hints stay visibly labelled. Relative freshness is
+ *  the row's own `Updated` line, so the compact view never repeats ISO time. */
+function summaryGroupsOf(
+  input: SessionInspectorViewInput,
+  data: Extract<SessionInspectorSnapshot, { readonly state: 'ready' }>['data'] | undefined,
   row: SessionBrowserRow,
-): SessionInspectorFact[] {
-  const wanted = ['Model', 'Effort', 'Preset', 'Context', 'Turns', 'Steps', 'Total', 'Cache hit']
-  const facts: SessionInspectorFact[] = []
-  for (const group of groups) {
-    for (const fact of group.facts) {
-      if (wanted.includes(fact.label)) facts.push(fact)
+): SessionInspectorGroup[] {
+  const groups: SessionInspectorGroup[] = []
+  const modelFacts: SessionInspectorFact[] = []
+  if (data?.model !== undefined) {
+    modelFacts.push({ label: 'Model', value: `${sanitizedPhysicalLine(data.model.provider)}/${sanitizedPhysicalLine(data.model.model)}` })
+    if (data.model.reasoningEffort !== undefined) {
+      modelFacts.push({ label: 'Effort', value: sanitizedPhysicalLine(data.model.reasoningEffort) })
     }
   }
-  facts.push({ label: 'Updated', value: new Date(row.updatedAt).toISOString() })
-  return facts
+  const preset = data?.preset ?? (row.preset === undefined ? undefined : `${sanitizedPhysicalLine(row.preset)} (roster)`)
+  if (preset !== undefined) modelFacts.push({ label: 'Preset', value: preset })
+  if (data?.context !== undefined) modelFacts.push({ label: 'Context', value: contextValue(data) })
+  if (modelFacts.length > 0) groups.push({ id: 'model-context', head: 'Model & Context', facts: modelFacts })
+
+  const activityFacts: SessionInspectorFact[] = []
+  if (data?.stats !== undefined) {
+    activityFacts.push({ label: 'Turns', value: String(data.stats.turns) })
+    activityFacts.push({ label: 'Steps', value: String(data.stats.steps) })
+  }
+  if (data?.goal !== null && data?.goal !== undefined) {
+    activityFacts.push({ label: 'Goal phase', value: sanitizedPhysicalLine(data.goal.phase) })
+  }
+  if (data?.todos !== null && data?.todos !== undefined) {
+    const total = data.todos.pending + data.todos.inProgress + data.todos.completed
+    activityFacts.push({ label: 'Todo', value: `${data.todos.completed}/${total}` })
+  }
+  if (row.parentSession !== undefined) {
+    activityFacts.push({ label: 'Parent', value: sanitizedPhysicalLine(shortSessionId(row.parentSession)) })
+  }
+  if (activityFacts.length > 0) groups.push({ id: 'activity-goal', head: 'Activity & Goal', facts: activityFacts })
+
+  const usageFacts: SessionInspectorFact[] = []
+  if (data?.usage !== undefined) {
+    usageFacts.push({ label: 'Total', value: formatTokens(data.usage.totalTokens) })
+    if (data.usage.cacheHitPct !== undefined) {
+      usageFacts.push({ label: 'Cache hit', value: `${data.usage.cacheHitPct.toFixed(1)}%` })
+    }
+    usageFacts.push({ label: 'Output', value: formatTokens(data.usage.outputTokens) })
+  }
+  if (data?.stats !== undefined) {
+    usageFacts.push({ label: 'LLM', value: formatInspectorDuration(data.stats.llmMs) })
+  }
+  if (usageFacts.length > 0) groups.push({ id: 'usage', head: 'Usage', facts: usageFacts })
+
+  if (input.excerpt !== undefined) {
+    groups.push({
+      id: 'excerpt',
+      head: `Match · ${input.excerpt.source}`,
+      facts: input.excerpt.snippet === undefined
+        ? []
+        : [{ label: 'Matching content', value: sanitizedPhysicalLine(input.excerpt.snippet) }],
+      prose: true,
+    })
+  }
+  return groups
 }
 
 /** Build the ONE display projection of the selected Session's Inspector. */
@@ -404,9 +455,10 @@ export function buildSessionInspectorView(input: SessionInspectorViewInput): Ses
     stateLabel,
     identityState,
     freshness: `Updated ${formatSessionAge(row.updatedAt)}`,
+    summaryGroups: summaryGroupsOf(input, data, row),
   }
   if (matching === undefined || matching.state === 'loading') {
-    return { ...base, state: 'loading', notice: 'Loading statistics…', groups, summary: [] }
+    return { ...base, state: 'loading', notice: 'Loading statistics…', groups }
   }
   if (matching.state !== 'ready') {
     const notice = matching.state === 'unavailable'
@@ -416,13 +468,12 @@ export function buildSessionInspectorView(input: SessionInspectorViewInput): Ses
         : matching.state === 'migration-required'
           ? 'Migration required'
           : `Statistics failed: ${sanitizedPhysicalLine(matching.message)}`
-    return { ...base, state: matching.state, notice, groups, summary: [] }
+    return { ...base, state: matching.state, notice, groups }
   }
   return {
     ...base,
     state: matching.refreshing ? 'refreshing' : 'ready',
     notice: matching.refreshing ? 'Refreshing' : '',
     groups,
-    summary: summaryOf(groups, row),
   }
 }
