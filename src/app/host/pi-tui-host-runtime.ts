@@ -100,9 +100,11 @@ import { PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../runtime/remote/pi-tui-his
 import {
   PiTuiHistorySearchHostService,
   type HistorySearchPersistenceLike,
+  type HistorySearchLiveSessionLike,
   type HistorySearchProfileContextLike,
   type HistorySearchQueryLike,
   type HistorySearchSessionsLike,
+  type HistoryTurnBoundaryLike,
 } from './features/history-search.ts'
 import { captureHistoryRevisionAuthority } from './features/history-search-revision-authority.ts'
 
@@ -143,6 +145,7 @@ export const PI_TUI_HOST_READY_SERVICE = 'piTuiHostReady'
 /** The narrow structural view of the authoritative Host Agent registry. */
 interface AgentRegistryLike {
   get(sessionId: string): unknown
+  turnBoundaryOf?(session: unknown): HistoryTurnBoundaryLike | undefined
 }
 
 /** The canonical live preference references the prompt sections read. Every
@@ -365,6 +368,12 @@ export async function apply(ctx: Context, _config: TuiConfigValue): Promise<void
         sessionPersistence: () => ctx.reflect.get('sessionPersistence') as HistorySearchPersistenceLike | undefined,
         sessionQuery: () => ctx.reflect.get('sessionQuery') as HistorySearchQueryLike | undefined,
         sessions: () => ctx.reflect.get('sessions') as HistorySearchSessionsLike | undefined,
+        turnBoundaryOf: (session: HistorySearchLiveSessionLike) => {
+          const agents = ctx.reflect.get('agents') as AgentRegistryLike | undefined
+          const agent = agents?.get(String(session.id)) as { readonly session?: unknown } | undefined
+          if (agent?.session !== session) return undefined
+          return agents?.turnBoundaryOf?.(session)
+        },
         // The SAME consumer Context resolves the official persistence service
         // these closures read; the authority capture proves that exact runtime
         // binding and package identity before any durable proof is reused.

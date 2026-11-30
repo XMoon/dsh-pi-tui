@@ -27,6 +27,7 @@ import type {
   RemoteHistoryDirectoryState,
   RemoteHistoryOpenScope,
 } from '../../client/history/remote-scope.ts'
+import type { InputMemoryRecall } from '../../client/history/memory-recall.ts'
 import type { RemoteSessionFacts } from './presentation-source.ts'
 
 export interface RemoteHistoryScopeDeps {
@@ -37,6 +38,7 @@ export interface RemoteHistoryScopeDeps {
   /** The owning port object: its methods may be receiver-sensitive. */
   readonly workspaceFacts: SessionWorkspaceFactsPort
   readonly workspaceIntent: WorkspaceNextIntentOwner | undefined
+  readonly inputRecall?: InputMemoryRecall
   readonly diag: Diag
 }
 
@@ -49,6 +51,7 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
   private invalidated = false
   private unsubscribeFace: (() => void) | undefined
   private unsubscribeIntent: (() => void) | undefined
+  private unsubscribeRecall: (() => void) | undefined
   /** The exact transport token captured at open; re-proved on every read. */
   private transportToken: unknown
   private transportSessionId: string | undefined
@@ -68,12 +71,21 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
     this.deps = deps
     this.initialScope = deps.sessionId === undefined ? 'all' : 'session'
     this.directoryState = initialDirectory
+    if (deps.inputRecall !== undefined) {
+      this.unsubscribeRecall = deps.inputRecall.subscribe(() => { this.publish() })
+    }
     if (deps.sessionId !== undefined) this.observeActiveSession(deps.sessionId)
     else this.observeSessionlessWorkspace()
   }
 
   directory(): RemoteHistoryDirectoryState {
     return this.directoryState
+  }
+
+  blankDirectory(): { readonly sessionId: string; readonly cwd: string } | undefined {
+    if (this.disposed) return undefined
+    const preference = this.deps.inputRecall?.directoryPreference()
+    return preference?.sessionId === this.deps.sessionId ? preference : undefined
   }
 
   isCurrent(): boolean {
@@ -108,6 +120,8 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
     this.unsubscribeFace = undefined
     this.unsubscribeIntent?.()
     this.unsubscribeIntent = undefined
+    this.unsubscribeRecall?.()
+    this.unsubscribeRecall = undefined
     this.unsubscribeConnection?.()
     this.unsubscribeConnection = undefined
     this.inspector?.dispose()

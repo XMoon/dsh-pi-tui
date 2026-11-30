@@ -403,7 +403,7 @@ every session switch). The Daemon/Split Client does NOT do this: it never reads
 the Client file; its boot recall is empty until the current Session's Host seed
 commits (see the next section).
 
-### Daemon/Split Client: Session-scoped Host recall (↑/↓)
+### Daemon/Split Client: Session-scoped and blank-directory Host recall (↑/↓)
 
 The Daemon/Split backend (`dsh --profile` with the split Client process) has a
 different ↑/↓ owner, by product decision: ONE Client-root in-memory recall
@@ -430,7 +430,11 @@ authority (`src/client/history/memory-recall.ts`) created by
   occurrence is a real accepted main-Composer submission (the accepted renderer
   settlement; a consecutive duplicate collapses, a non-consecutive one is legal
   history). Child-Viewer drafts, attachment-bearing inputs and pending pastes
-  never enter. No byte cap and no TTL.
+  never enter. A proven blank ordinary Session may TEMPORARILY borrow qualified
+  same-directory Host rows while its own projection is empty; borrowed rows are
+  recall input, not accepted local/Session history, and never mix with own rows.
+  The local/Host-seed projection has no separate byte cap or TTL; a borrowed
+  answer keeps the Host's fixed 64 KiB envelope budget.
 - **Host seed.** After the current Session hydrates, the application schedules
   ONE detached `piTuiHistorySearch/readSessionRecall` read for that exact scope
   and carrier (no poll). `loading` retries with 1s/2s/4s/8s… capped at 10s;
@@ -442,6 +446,25 @@ authority (`src/client/history/memory-recall.ts`) created by
   ordered by Host acceptance time (newest first), with its original text
   trimmed; empty/whitespace-only and `!` shell-mode rows are skipped whole,
   never truncated.
+- **Blank-directory borrow.** Only after that same-owner Session seed is
+  authoritatively `ready` with zero items, the application captures the existing
+  exact Host cwd scope and makes ONE optional
+  `piTuiHistorySearch/readBlankDirectoryRecall` flight. A `ready` answer binds a
+  temporary Directory preference to the exact Session/cwd; `ready-empty` is a
+  valid preference but paints no recall cue. `not-eligible`, terminal failure or
+  an absent older-Host method preserves the empty Session-only projection.
+  `loading` uses the same bounded backoff; every late answer is fenced by the
+  original carrier/owner/scope. The exact cwd/source capture remains leased
+  until the preference is revoked; a later cwd/source/transport invalidation
+  strips the borrowed projection and re-seats the same owner's draft bookmark.
+  Any own row wins without falsifying the Host's
+  accepted-zero fact, but suppresses borrowing for that owner. Actual accepted
+  user input from this Client, another producer, or a started Turn revokes the
+  preference and borrowed rows; an empty owner then receives the normal
+  Session-only reseed. A local-only command is not Host acceptance and keeps the
+  preference. Both renderers show the quiet `↑↓ Directory history` placeholder
+  only for a non-empty borrowed projection and an empty draft, below their
+  existing viewer/plan/notice priorities.
 - **Merge.** Current-scope local occurrences stay first in admission order. A
   seed row whose official `rpcId` equals a local occurrence's official request
   correlation is dropped (the local original text wins and appears once). The
@@ -498,6 +521,14 @@ Client's JSONL files are neither read nor written.
   the Server owns the ordering, the Client never re-ranks. Rows whose event-time
   directory is unknown are absent from `Directory`, never guessed from the
   open-time cwd.
+- **Blank-session default.** A current ordinary Session with a live, exact
+  Session/cwd Directory preference opens Ctrl+R on `Current directory` and runs
+  the same real Directory search; Session scope is never replaced by a synthetic
+  empty page. If the proof arrives while an untouched Session-scoped seat is
+  open, the seat adopts Directory once. Any explicit query, scope, selection,
+  More or Retry intent makes the seat user-owned and suppresses that automatic
+  adoption. Sessionless `All` adoption and every manual scope control are
+  unchanged.
 - **Paging.** One page is at most 25 rows. `More` reads at most one further
   page, keeps the current rows/selection/scroll while in flight and appends only
   a same-generation continuation. In PiTui, the first explicit user navigation

@@ -4505,6 +4505,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // `entries` getter reads the same authority on demand). Pure state.
       if (disposed) return
       if (historyRecall === undefined) composer.reseatRecallAfterReseed()
+      render()
     },
     resetInputRecallScope() {
       // A real carrier/Session scope change invalidates the composer's
@@ -4512,6 +4513,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // getter already reads the cleared root; no second memory is created.
       if (disposed) return
       composer.invalidateRecallNavigation()
+      render()
     },
     beginInputHistoryScope(owner) {
       // TSP I-A: the formal Session publication the application already owns.
@@ -5216,13 +5218,16 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // SDK-level affordance) — the business gates below are still the
     // authority, the paint only tells the truth about them.
     const readonly = composerHeld() ? { readonly: true } : {}
+    const directoryHint = state.text === '' && options.inputRecall?.source() === 'directory'
+      ? '↑↓ Directory history'
+      : undefined
     return composerActionsSupported()
       ? ui.editor({
           key: 'composer',
           text: state.text,
           cursor: state.cursor,
           maxLines: 8,
-          placeholder: 'What would you like to work on?',
+          placeholder: directoryHint ?? 'What would you like to work on?',
           ...readonly,
         })
       : ui.editor({
@@ -5230,7 +5235,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
           text: state.text,
           cursor: state.cursor,
           maxLines: 8,
-          placeholder: 'Message',
+          placeholder: directoryHint ?? 'Message',
           prompt: '> ',
           ...readonly,
         })
@@ -6373,11 +6378,12 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       }
       render()
     },
-    settleSubmission: (attemptId, result, officialRequestId) => {
+    settleSubmission: (attemptId, result, officialRequestId, hostAccepted = true) => {
       const hold = heldSubmission
       if (hold === undefined || hold.attemptId !== attemptId) return
       heldSubmission = undefined
       if (result === 'accepted') {
+        if (hostAccepted) options.inputRecall?.revokeDirectory()
         // The accepted occurrence is what the ↑ recall records. Order: the
         // recall occurrence (the document is still available), then the clear.
         // Feature History PR2-A: the Split Client's process memory is committed
@@ -6385,7 +6391,10 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
         if (hold.remember) {
           if (options.inputRecall === undefined) historyRecall!.rememberAccepted(hold.text)
           else options.inputRecall.remember(hold.text, officialRequestId)
+        } else if (hostAccepted && options.inputRecall !== undefined) {
+          composer.reseatRecallAfterReseed()
         }
+        if (hostAccepted && hold.remember) options.inputRecall?.takeReseedNeeded()
         composer.setDraft('')
       }
       render()

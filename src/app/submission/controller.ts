@@ -2354,7 +2354,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         }
       }
     }
-    deps.app().settleSubmission?.(hold.id, 'accepted')
+    deps.app().settleSubmission?.(hold.id, 'accepted', undefined, false)
     if (composerHold === hold) composerHold = undefined
     flushDeferredDraftRestores()
   }

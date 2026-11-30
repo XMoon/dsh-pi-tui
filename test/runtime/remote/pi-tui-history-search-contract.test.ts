@@ -21,6 +21,7 @@ import {
   HISTORY_SESSION_RECALL_MAX_BYTES,
   HISTORY_SESSION_RECALL_MAX_TEXT_CHARS,
   PI_TUI_HISTORY_SEARCH,
+  PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL,
   PI_TUI_HISTORY_SEARCH_READ_TEXT,
   PI_TUI_HISTORY_SEARCH_SESSION_RECALL,
   PI_TUI_HISTORY_SEARCH_NAMESPACE,
@@ -30,6 +31,9 @@ import {
   historySearchPreview,
   historySearchRequestHash,
   parseHistorySearchRowId,
+  parseHistoryBlankDirectoryRecallItem,
+  parseHistoryBlankDirectoryRecallRequest,
+  parseHistoryBlankDirectoryRecallResponse,
   parseHistoryReadTextRequest,
   parseHistoryReadTextResponse,
   parseHistorySearchRequest,
@@ -39,6 +43,10 @@ import {
   parseHistorySessionRecallResponse,
   type HistorySearchCursor,
 } from '../../../src/runtime/remote/pi-tui-history-search-contract.ts'
+import {
+  PI_TUI_CLIENT_CONTRIBUTION,
+  PI_TUI_HOST_CONTRIBUTION,
+} from '../../../src/runtime/remote/pi-tui-remote-contribution.ts'
 
 const CURSOR: HistorySearchCursor = {
   v: 2,
@@ -48,19 +56,29 @@ const CURSOR: HistorySearchCursor = {
   afterRowId: '42',
 }
 
-test('the contract owns exactly the three strict unary endpoints of the private namespace', () => {
+test('the contract owns the strict unary history endpoints of the private namespace', () => {
   assert.equal(PI_TUI_HISTORY_SEARCH.id, '@xmoon76/dsh-pi-tui#piTuiHistorySearch/search')
   assert.equal(PI_TUI_HISTORY_SEARCH_READ_TEXT.id, '@xmoon76/dsh-pi-tui#piTuiHistorySearch/readText')
   assert.equal(
     PI_TUI_HISTORY_SEARCH_SESSION_RECALL.id,
     '@xmoon76/dsh-pi-tui#piTuiHistorySearch/readSessionRecall',
   )
+  assert.equal(
+    PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.id,
+    '@xmoon76/dsh-pi-tui#piTuiHistorySearch/readBlankDirectoryRecall',
+  )
+  assert.ok(PI_TUI_HOST_CONTRIBUTION.invocations.includes(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL))
+  assert.ok(PI_TUI_CLIENT_CONTRIBUTION.descriptors.includes(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL))
   assert.equal(PI_TUI_HISTORY_SEARCH.service, PI_TUI_HISTORY_SEARCH_NAMESPACE)
   assert.equal(PI_TUI_HISTORY_SEARCH_READ_TEXT.namespace, PI_TUI_HISTORY_SEARCH_NAMESPACE)
   assert.equal(PI_TUI_HISTORY_SEARCH_SESSION_RECALL.namespace, PI_TUI_HISTORY_SEARCH_NAMESPACE)
   assert.equal(PI_TUI_HISTORY_SEARCH.method, 'search')
   assert.equal(PI_TUI_HISTORY_SEARCH_READ_TEXT.method, 'readText')
   assert.equal(PI_TUI_HISTORY_SEARCH_SESSION_RECALL.method, 'readSessionRecall')
+  assert.equal(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.method, 'readBlankDirectoryRecall')
+  assert.equal(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.namespace, PI_TUI_HISTORY_SEARCH_NAMESPACE)
+  assert.deepEqual(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.parameters.map(parameter => parameter.name), ['request'])
+  assert.deepEqual(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.cancellation, { parameter: 'signal' })
   assert.deepEqual(PI_TUI_HISTORY_SEARCH.parameters.map(parameter => parameter.name), ['request'])
   assert.deepEqual(PI_TUI_HISTORY_SEARCH_READ_TEXT.parameters.map(parameter => parameter.name), ['request'])
   assert.deepEqual(PI_TUI_HISTORY_SEARCH_SESSION_RECALL.parameters.map(parameter => parameter.name), ['request'])
@@ -304,6 +322,54 @@ test('the session-recall wire is strictly session-addressed, bounded and correla
   assert.ok(Buffer.byteLength(JSON.stringify(tooBig), 'utf8') > HISTORY_SESSION_RECALL_MAX_BYTES)
   assert.throws(() => parseHistorySessionRecallResponse(tooBig), /exceeds/u)
   assert.throws(() => parseHistorySessionRecallResponse({ kind: 'stale', reason: 'cursor-stale' }), /unknown kind/u)
+})
+
+test('blank-directory recall round-trips exact scope and source identity under the shared bounds', () => {
+  const request = { sessionId: 'blank-target', cwd: '/repo/d' }
+  assert.deepEqual(parseHistoryBlankDirectoryRecallRequest(request), request)
+  assert.throws(() => parseHistoryBlankDirectoryRecallRequest({ ...request, cwd: 'relative/path' }), /absolute/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallRequest({ ...request, cwd: '/repo/\0d' }), /NUL/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallRequest({ ...request, limit: 1 }), /unexpected field/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallRequest({ ...request, sessionId: '' }), /non-empty/u)
+
+  const item = { sessionId: 'source-session', messageId: 'm1', firstEventSeq: 2, text: 'borrowed prompt' }
+  assert.deepEqual(parseHistoryBlankDirectoryRecallItem(item), item)
+  assert.throws(() => parseHistoryBlankDirectoryRecallItem({ ...item, rpcId: 'rpc-1' }), /unexpected field/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallItem({ ...item, text: '' }), /non-empty/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallItem({
+    ...item, text: 'x'.repeat(HISTORY_SESSION_RECALL_MAX_TEXT_CHARS + 1),
+  }), /at most/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallItem({ ...item, firstEventSeq: -1 }), /non-negative/u)
+
+  const answer = { kind: 'ready', sessionId: 'blank-target', cwd: '/repo/d', items: [item] }
+  assert.deepEqual(parseHistoryBlankDirectoryRecallResponse(JSON.parse(JSON.stringify(answer))), answer)
+  assert.deepEqual(parseHistoryBlankDirectoryRecallResponse({ kind: 'ready', sessionId: 'blank-target', cwd: '/repo/d', items: [] }),
+    { kind: 'ready', sessionId: 'blank-target', cwd: '/repo/d', items: [] })
+  assert.deepEqual(parseHistoryBlankDirectoryRecallResponse({ kind: 'not-eligible' }), { kind: 'not-eligible' })
+  assert.deepEqual(parseHistoryBlankDirectoryRecallResponse({ kind: 'loading' }), { kind: 'loading' })
+  assert.deepEqual(parseHistoryBlankDirectoryRecallResponse({ kind: 'incomplete', reason: 'reconciling' }),
+    { kind: 'incomplete', reason: 'reconciling' })
+  assert.deepEqual(parseHistoryBlankDirectoryRecallResponse({ kind: 'unavailable', reason: 'service-missing' }),
+    { kind: 'unavailable', reason: 'service-missing' })
+  assert.throws(() => parseHistoryBlankDirectoryRecallResponse({ kind: 'ready', sessionId: 'blank-target', cwd: 'relative', items: [] }), /absolute/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallResponse({ kind: 'not-eligible', items: [] }), /unexpected field/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallResponse({ kind: 'incomplete', reason: 'foreign' }), /unknown incomplete reason/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallResponse({ kind: 'unavailable', reason: 'foreign' }), /unknown unavailable reason/u)
+  assert.throws(() => parseHistoryBlankDirectoryRecallResponse({
+    kind: 'ready', sessionId: 'blank-target', cwd: '/repo/d',
+    items: Array.from({ length: HISTORY_SESSION_RECALL_LIMIT + 1 }, (_value, index) => ({
+      sessionId: `source-${String(index)}`, messageId: `m${String(index)}`, firstEventSeq: index, text: 'x',
+    })),
+  }), /at most 100/u)
+  const tooBig = {
+    kind: 'ready', sessionId: 'blank-target', cwd: '/repo/d',
+    items: Array.from({ length: 10 }, (_value, index) => ({
+      sessionId: `source-${String(index)}`, messageId: `m${String(index)}`, firstEventSeq: index,
+      text: 'x'.repeat(HISTORY_SESSION_RECALL_MAX_TEXT_CHARS),
+    })),
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(tooBig), 'utf8') > HISTORY_SESSION_RECALL_MAX_BYTES)
+  assert.throws(() => parseHistoryBlankDirectoryRecallResponse(tooBig), /exceeds/u)
 })
 
 test('the preview is a bounded code-point-safe prefix', () => {

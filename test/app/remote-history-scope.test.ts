@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createRemoteHistoryOpenScope } from '../../src/app/remote/history-scope.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 import type { RemoteSessionFacts } from '../../src/app/remote/presentation-source.ts'
 import type {
@@ -356,4 +357,27 @@ test('a sessionless capture follows the confirmed Workspace and revokes on inten
   assert.equal(revisionScope.isCurrent(), false, 'even a same-id revision change revokes the captured intent')
   revisionScope.dispose()
   intent.dispose()
+})
+
+test('blank-directory preference is exact-Session scoped, observable and disposed with the open', async () => {
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'session-a' })
+  const scope = createRemoteHistoryOpenScope({
+    sessionId: 'session-a', isScopeCurrent: () => true, sessionFacts: activeFacts(),
+    workspaceFacts: workspacePort(new FollowHandle()), workspaceIntent: undefined,
+    inputRecall: recall, diag: DIAG,
+  })
+  let publications = 0
+  scope.subscribe(() => { publications += 1 })
+  recall.applyDirectory([], 'session-a', '/repo/a')
+  assert.deepEqual(scope.blankDirectory?.(), { sessionId: 'session-a', cwd: '/repo/a' })
+  assert.equal(publications, 1, 'the open observes the root preference publication')
+  recall.revokeDirectory()
+  assert.equal(scope.blankDirectory?.(), undefined)
+  assert.equal(publications, 2, 'revocation reaches the same open')
+  scope.dispose()
+
+  recall.applyDirectory([], 'session-a', '/repo/a')
+  assert.equal(publications, 2, 'a disposed open releases the root observation')
+  assert.equal(scope.blankDirectory?.(), undefined, 'a disposed open exposes no stale preference')
 })

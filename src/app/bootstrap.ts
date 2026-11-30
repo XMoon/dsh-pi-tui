@@ -2332,7 +2332,21 @@ export function applyRunnerWithRuntime(
     let recallSeedAbort: AbortController | undefined
     let recallSeedFlight = 0
     let recallSeedGenerationUnsubscribe: (() => void) | undefined
+    let remoteDirectoryPreference: {
+      readonly capture: ReturnType<typeof createRemoteHistoryOpenScope>
+      readonly unsubscribeCapture: () => void
+      readonly unsubscribePreference: () => void
+    } | undefined
+    const retireRemoteDirectoryPreference = (): void => {
+      const lease = remoteDirectoryPreference
+      if (lease === undefined) return
+      remoteDirectoryPreference = undefined
+      lease.unsubscribePreference()
+      lease.unsubscribeCapture()
+      lease.capture.dispose()
+    }
     const cancelRemoteRecallSeed = (): void => {
+      retireRemoteDirectoryPreference()
       recallSeedAbort?.abort()
       recallSeedAbort = undefined
     }
@@ -2350,25 +2364,44 @@ export function applyRunnerWithRuntime(
         signal.addEventListener('abort', onAbort, { once: true })
       })
     }
+    const isAcceptedHostInput = (event: unknown): boolean => {
+      if (typeof event !== 'object' || event === null) return false
+      const record = event as { readonly type?: unknown; readonly data?: unknown }
+      if (record.type === 'turn/start') return true
+      if (record.type !== 'user/message' && record.type !== 'agent/inbox/spliced') return false
+      if (typeof record.data !== 'object' || record.data === null) return false
+      const data = record.data as { readonly source?: { readonly kind?: unknown }; readonly inserted?: unknown }
+      if (record.type === 'user/message') return data.source?.kind === 'user'
+      return Array.isArray(data.inserted) && data.inserted.some(item =>
+        typeof item === 'object' && item !== null
+        && (item as { readonly source?: { readonly kind?: unknown } }).source?.kind === 'user')
+    }
     const scheduleRemoteRecallSeed = (sessionId: string): void => {
       const port = remoteSources?.historySearch as HistorySearchReadPort | undefined
-      if (inputRecall === undefined || port === undefined || cleanedUp || lifecycleController.signal.aborted) return
+      const sessionFacts = remoteSources?.sessionFacts
+      if (inputRecall === undefined || port === undefined || sessionFacts === undefined
+        || cleanedUp || lifecycleController.signal.aborted) return
       cancelRemoteRecallSeed()
       const flight = ++recallSeedFlight
       const ownerGeneration = ownership.generation()
       const carrier = recallCarrierOf(sessionId)
+      const acceptedEpoch = inputRecall.hostAcceptanceEpoch()
       const controller = new AbortController()
       recallSeedAbort = controller
       const signal = AbortSignal.any([controller.signal, lifecycleController.signal])
-      const isCurrent = (): boolean => !cleanedUp
-        && recallSeedAbort === controller
-        && flight === recallSeedFlight
+      const isOwnerCurrent = (): boolean => !cleanedUp
         && ownership.currentSessionId() === sessionId
         && ownership.generation() === ownerGeneration
+        && inputRecall.hostAcceptanceEpoch() === acceptedEpoch
         && Object.is(recallCarrierOf(sessionId).connection, carrier.connection)
         && Object.is(recallCarrierOf(sessionId).binding, carrier.binding)
+      const isCurrent = (): boolean => isOwnerCurrent()
+        && recallSeedAbort === controller
+        && flight === recallSeedFlight
       runDetached('remote session recall seed', async () => {
         let retryMs = 1000
+        let directoryCapture: ReturnType<typeof createRemoteHistoryOpenScope> | undefined
+        let unsubscribeDirectory: (() => void) | undefined
         try {
           for (;;) {
             const answer = await port.readSessionRecall({ sessionId }, signal)
@@ -2382,6 +2415,68 @@ export function applyRunnerWithRuntime(
               }
               inputRecall.applySeed(answer.items, sessionId)
               surface.display.reseedInputRecall()
+              if (answer.items.length === 0 && port.readBlankDirectoryRecall !== undefined) {
+                directoryCapture = createRemoteHistoryOpenScope({
+                  sessionId,
+                  isScopeCurrent: isOwnerCurrent,
+                  sessionFacts,
+                  workspaceFacts: backend.sessionWorkspaceFacts,
+                  workspaceIntent: undefined,
+                  inputRecall,
+                  diag,
+                })
+                const capture = directoryCapture
+                await new Promise<void>((resolve, reject) => {
+                  const cleanup = (): void => {
+                    signal.removeEventListener('abort', onAbort)
+                    unsubscribeDirectory?.()
+                    unsubscribeDirectory = undefined
+                  }
+                  const onAbort = (): void => {
+                    cleanup()
+                    reject(signal.reason instanceof Error ? signal.reason : new Error('directory recall capture aborted'))
+                  }
+                  const settled = (): void => {
+                    if (!capture.directory().available && capture.isCurrent()) return
+                    cleanup()
+                    resolve()
+                  }
+                  signal.addEventListener('abort', onAbort, { once: true })
+                  unsubscribeDirectory = capture.subscribe(settled)
+                  settled()
+                })
+                if (!isCurrent() || !capture.isCurrent()) return
+                const cwd = capture.directory().cwd
+                if (cwd === undefined) return
+                for (;;) {
+                  const directory = await port.readBlankDirectoryRecall({ sessionId, cwd }, signal)
+                  signal.throwIfAborted()
+                  if (!isCurrent() || !capture.isCurrent()) return
+                  if (directory.kind === 'ready') {
+                    if (directory.sessionId !== sessionId || directory.cwd !== cwd) {
+                      diag.error('remote blank directory recall answered for another scope', {})
+                      return
+                    }
+                    const unsubscribeCapture = capture.subscribe(() => {
+                      if (!capture.isCurrent() && inputRecall.revokeDirectory(false)) {
+                        surface.display.reseedInputRecall()
+                      }
+                    })
+                    const unsubscribePreference = inputRecall.subscribe(() => {
+                      if (inputRecall.directoryPreference() === undefined) retireRemoteDirectoryPreference()
+                    })
+                    remoteDirectoryPreference = { capture, unsubscribeCapture, unsubscribePreference }
+                    directoryCapture = undefined
+                    if (!isOwnerCurrent() || !capture.isCurrent()) return
+                    inputRecall.applyDirectory(directory.items, sessionId, cwd)
+                    surface.display.reseedInputRecall()
+                    return
+                  }
+                  if (directory.kind !== 'loading') return
+                  await waitRecallRetry(retryMs, signal)
+                  retryMs = Math.min(retryMs * 2, 10_000)
+                }
+              }
               return
             }
             if (answer.kind !== 'loading') {
@@ -2398,6 +2493,8 @@ export function applyRunnerWithRuntime(
           diag.warn('remote session recall read failed', { session: sessionId, error: safeErrorMessage(error) })
         } finally {
           if (recallSeedAbort === controller) recallSeedAbort = undefined
+          unsubscribeDirectory?.()
+          directoryCapture?.dispose()
         }
       }, { diag, sessionId: () => sessionId })
     }
@@ -2645,6 +2742,10 @@ export function applyRunnerWithRuntime(
       })
       remoteIngressHandle = remoteSources.liveIngress.subscribe(sessionId, {
         onDurableEvent: (id, event) => {
+          if (id === sessionId && isAcceptedHostInput(event)) {
+            if (inputRecall?.revokeDirectory() === true) surface.display.reseedInputRecall()
+            if (inputRecall?.takeReseedNeeded() === true) scheduleRemoteRecallSeed(sessionId)
+          }
           // The discardable working fold advances FIRST: the SAME event's
           // matched compaction settle (inside routeSessionEvent) must observe
           // the live turn boundary synchronously, not a stale hydrate value.
@@ -4861,6 +4962,7 @@ export function applyRunnerWithRuntime(
           sessionFacts: remoteSources.sessionFacts,
           workspaceFacts: backend.sessionWorkspaceFacts,
           workspaceIntent: scope.sessionId === undefined ? workspaceNextIntent : undefined,
+          inputRecall,
           diag,
         })
         return { sessionId: scope.sessionId, isCurrent: () => sessionScope.isCurrent(scope), remote }

@@ -189,6 +189,14 @@ export function createRemoteHistorySeat(options: RemoteHistorySeatOptions): Remo
       return
     }
     directory = options.scope.directory()
+    const blank = options.scope.blankDirectory?.()
+    if (!userChanged && serial > 0 && scope === 'session' && options.scope.initialScope === 'session'
+      && blank !== undefined && blank.sessionId === options.sessionId
+      && directory.available && directory.cwd === blank.cwd) {
+      scope = 'current'
+      startFresh()
+      return
+    }
     // A sessionless open starts on All while the official Workspace baseline is
     // still absent. The FIRST confirmed baseline may adopt Directory once, and
     // only while the user has not changed the query/scope/selection.
@@ -692,9 +700,11 @@ export function createRemoteHistorySeat(options: RemoteHistorySeatOptions): Remo
       if (closed) return
       serial += 1
       userChanged = false
-      scope = nextScope
       query = nextQuery
       directory = options.scope.directory()
+      const blank = options.scope.blankDirectory?.()
+      scope = nextScope === 'session' && blank !== undefined && blank.sessionId === options.sessionId
+        && directory.available && directory.cwd === blank.cwd ? 'current' : nextScope
       startFresh()
     },
     setQuery(nextQuery) {
@@ -705,8 +715,8 @@ export function createRemoteHistorySeat(options: RemoteHistorySeatOptions): Remo
     },
     setScope(nextScope) {
       if (closed) return
-      if (nextScope === scope) return
       userChanged = true
+      if (nextScope === scope) return
       scope = nextScope
       startFresh()
     },
@@ -728,6 +738,7 @@ export function createRemoteHistorySeat(options: RemoteHistorySeatOptions): Remo
     },
     retry() {
       if (closed || moreLoading) return
+      userChanged = true
       staleAutoUsed = false
       startFresh()
     },

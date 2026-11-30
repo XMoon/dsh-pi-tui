@@ -31,6 +31,7 @@
  */
 
 import { INPUT_RECALL_LIMIT } from './recall-scope.ts'
+import type { HistoryBlankDirectoryRecallItem } from '../../runtime/history-search-dto.ts'
 
 /**
  * The exact recall scope of this Client root: the authenticated carrier
@@ -54,15 +55,31 @@ export interface InputRecallSeedItem {
   readonly text: string
 }
 
+export interface InputRecallDirectoryPreference {
+  readonly sessionId: string
+  readonly cwd: string
+}
+
 /** The ONE process-lifetime recall capability injected into each renderer. */
 export interface InputMemoryRecall {
   /** Newest-first defensive snapshot; callers cannot mutate the store. */
   snapshot(): readonly string[]
+  /** The source of the current arrow projection, for the quiet composer cue. */
+  source(): 'own' | 'directory'
+  /** One per-scope Host-acceptance epoch; stale directory reads must match it. */
+  hostAcceptanceEpoch(): number
+  /** One already-qualified, scope-bound temporary Directory preference. */
+  directoryPreference(): InputRecallDirectoryPreference | undefined
+  subscribe(listener: () => void): () => void
   /**
    * Record one already-admitted local input of the CURRENT scope. The optional
    * official request id replaces the matching Host seed row (local text wins).
    */
   remember(text: string, officialRequestId?: string): void
+  /** Revoke temporary Directory borrowing after actual Host acceptance. */
+  revokeDirectory(requestReseed?: boolean): boolean
+  /** Consume the one same-owner Session-only reseed requested by revocation. */
+  takeReseedNeeded(): boolean
   /** Bind the exact carrier+Session scope; a different scope clears the list.
    *  Returns true only when the scope actually changed (the caller must then
    *  retire the renderer's disposable projection). */
@@ -73,6 +90,12 @@ export interface InputMemoryRecall {
    * remaining Host rows follow in Host order.
    */
   applySeed(items: readonly InputRecallSeedItem[], sessionId: string): void
+  /** Replace an empty own projection with qualified same-directory borrowing. */
+  applyDirectory(
+    items: readonly HistoryBlankDirectoryRecallItem[],
+    sessionId: string,
+    cwd: string,
+  ): void
 }
 
 /** One stored occurrence with enough provenance for the single-scope merge. */
@@ -103,7 +126,7 @@ function candidateRows(rows: readonly RecallRow[]): RecallRow[] {
 
 /** The visible newest-first projection: adjacent equal text collapses only at
  *  this display boundary; non-adjacent repeats survive. */
-function visibleTexts(rows: readonly RecallRow[]): string[] {
+function visibleTexts(rows: readonly { readonly text: string }[]): string[] {
   const out: string[] = []
   for (const row of rows) {
     if (out.length > 0 && out[out.length - 1] === row.text) continue
@@ -118,12 +141,42 @@ export function createInputMemoryRecall(): InputMemoryRecall {
   /** Newest first — the projection each renderer mirrors or reads. */
   let entries: RecallRow[] = []
   let scope: InputRecallScope = { carrier: EMPTY_CARRIER, sessionId: undefined }
+  let directory: InputRecallDirectoryPreference | undefined
+  let borrowed: readonly HistoryBlankDirectoryRecallItem[] | undefined
+  let reseedNeeded = false
+  let acceptedEpoch = 0
+  const listeners = new Set<() => void>()
+  const publish = (): void => {
+    for (const listener of [...listeners]) listener()
+  }
+  const revokeDirectory = (requestReseed: boolean): boolean => {
+    const firstAcceptance = requestReseed && acceptedEpoch === 0
+    if (firstAcceptance) acceptedEpoch = 1
+    if (firstAcceptance && entries.length === 0) reseedNeeded = true
+    if (directory === undefined) return false
+    directory = undefined
+    borrowed = undefined
+    publish()
+    return true
+  }
 
   return {
-    snapshot: () => visibleTexts(entries),
+    snapshot: () => visibleTexts(borrowed === undefined
+      ? entries
+      : borrowed.map(item => ({ text: item.text, source: 'borrowed' as const }))),
+    source: () => borrowed !== undefined && borrowed.length > 0 ? 'directory' : 'own',
+    directoryPreference: () => directory,
+    hostAcceptanceEpoch: () => acceptedEpoch,
+    subscribe: listener => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
     remember: (text: string, officialRequestId?: string): void => {
       const trimmed = text.trim()
       if (trimmed === '') return
+      // A local-only command does not disprove the Host's accepted-zero fact,
+      // but it permanently wins the arrow projection for this owner.
+      borrowed = undefined
       // The Host may have projected the accepted occurrence already. Only an
       // EXACT official correlation identifies it; the local original text wins.
       const withoutSameIdentity = officialRequestId === undefined
@@ -137,6 +190,13 @@ export function createInputMemoryRecall(): InputMemoryRecall {
         },
         ...withoutSameIdentity,
       ])
+      publish()
+    },
+    revokeDirectory: (requestReseed = true): boolean => revokeDirectory(requestReseed),
+    takeReseedNeeded: (): boolean => {
+      const needed = reseedNeeded
+      reseedNeeded = false
+      return needed
     },
     bindScope: (next: InputRecallScope): boolean => {
       const same = scope.sessionId === next.sessionId
@@ -148,10 +208,17 @@ export function createInputMemoryRecall(): InputMemoryRecall {
       // expose the outgoing list: a new Host identity is not inferred from an
       // equal Session id string.
       entries = []
+      directory = undefined
+      borrowed = undefined
+      reseedNeeded = false
+      acceptedEpoch = 0
+      publish()
       return true
     },
     applySeed: (items: readonly InputRecallSeedItem[], sessionId: string): void => {
       if (scope.sessionId !== sessionId) return
+      if (items.length > 0) revokeDirectory(false)
+      borrowed = undefined
       const local = entries.filter(row => row.source === 'local')
       const localRpcIds = new Set<string>()
       for (const row of local) {
@@ -170,6 +237,13 @@ export function createInputMemoryRecall(): InputMemoryRecall {
       // bounded candidate window here; only the snapshot compresses adjacent
       // text for display.
       entries = candidateRows([...local, ...host])
+      publish()
+    },
+    applyDirectory: (items, sessionId, cwd): void => {
+      if (scope.sessionId !== sessionId || directory !== undefined) return
+      directory = { sessionId, cwd }
+      borrowed = entries.length === 0 ? [...items] : undefined
+      publish()
     },
   }
 }

@@ -564,6 +564,48 @@ test('session recall reads one exact Session in Host order with the stored ident
   }
 })
 
+test('directory recall filters whole rows before the shared limit and preserves the full tie order', (t) => {
+  const index = HistorySearchIndex.open({ profileDir: profileDir(t) })
+  try {
+    seed(index, 'directory-a', [
+      occurrence('a-new', 'newest', 4000, '/repo/d'),
+      occurrence('a-2-z', 'same session seq two z', 3000, '/repo/d', 2),
+      occurrence('a-2-a', 'same session seq two a', 3000, '/repo/d', 2),
+      occurrence('a-1', 'same session lower seq', 3000, '/repo/d', 1),
+      occurrence('a-boundary', 'x'.repeat(64), 2500, '/repo/d'),
+      occurrence('a-over', 'x'.repeat(65), 6000, '/repo/d'),
+      { ...occurrence('a-nontext', 'attachment only', 7000, '/repo/d'), hasNonText: true },
+    ], { headerCwd: '/repo/d', effectiveCwd: '/repo/d' })
+    seed(index, 'directory-b', [
+      occurrence('b-2', 'same time later session', 3000, '/repo/d', 2),
+      occurrence('b-1', 'same time lower seq', 3000, '/repo/d', 1),
+    ], { headerCwd: '/repo/d', effectiveCwd: '/repo/d' })
+    seed(index, 'directory-other', [occurrence('other-cwd', 'wrong directory', 9000, '/repo/e')])
+    seed(index, 'directory-null', [occurrence('null-cwd', 'unknown directory', 10_000, null)], {
+      headerCwd: null,
+      effectiveCwd: null,
+    })
+    seed(index, 'directory-filtered-only', [
+      occurrence('filtered-over', 'x'.repeat(65), 11_000, '/repo/d'),
+      { ...occurrence('filtered-nontext', 'attachment', 12_000, '/repo/d'), hasNonText: true },
+    ])
+
+    const rows = index.directoryRecallRows('/repo/d', 100, 64)
+    assert.deepEqual(rows.map(row => row.messageId), [
+      'a-new', 'a-2-a', 'a-2-z', 'a-1', 'b-2', 'b-1', 'a-boundary',
+    ], 'cwd/non-text/length filters precede LIMIT; accepted time and every tie-break stay Host-owned')
+    assert.equal(rows.at(-1)?.content.length, 64, 'the inclusive whole-row bound is never truncated')
+    assert.deepEqual(index.directoryRecallRows('/repo/d', 2, 64).map(row => row.messageId), ['a-new', 'a-2-a'])
+    assert.ok(index.directoryRecallRows('/repo/d', 100, 63).every(row => row.messageId !== 'a-boundary'))
+    assert.equal(index.hasOccurrences('directory-a'), true)
+    assert.equal(index.hasOccurrences('directory-filtered-only'), true,
+      'unfiltered target presence includes attachment-only and overlong accepted inputs')
+    assert.equal(index.hasOccurrences('missing'), false)
+  } finally {
+    index.close()
+  }
+})
+
 /** One synthetic durable proof basis; the opaque revision is compared literally. */
 function sourceBasis(
   scopeKey = 'a'.repeat(64),

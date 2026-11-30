@@ -18,6 +18,8 @@
 
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type {
+  HistoryBlankDirectoryRecallRequest,
+  HistoryBlankDirectoryRecallResponse,
   HistoryReadTextRequest,
   HistoryReadTextResponse,
   HistorySearchRequest,
@@ -43,6 +45,11 @@ export interface RemoteHistorySearchNamespace {
     request: HistorySessionRecallRequest,
     signal?: AbortSignal,
   ): Promise<RemoteResult<HistorySessionRecallResponse>>
+  /** Optional because an older Host cannot prove blank-directory borrowing. */
+  readBlankDirectoryRecall?(
+    request: HistoryBlankDirectoryRecallRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<HistoryBlankDirectoryRecallResponse>>
 }
 
 /** The authenticated Owner peer refused the read before the Host service ran. */
@@ -116,6 +123,22 @@ export class RemoteHistorySearchPort implements HistorySearchReadPort {
   ): Promise<HistorySessionRecallResponse> {
     const namespace = this.namespaceOf()
     const read = namespace?.readSessionRecall
+    if (namespace === undefined || read === undefined) {
+      return { kind: 'unavailable', reason: 'service-missing' }
+    }
+    return await this.settle(
+      captured => read.call(namespace, request, captured),
+      signal,
+      { kind: 'unavailable', reason: 'service-missing' },
+    )
+  }
+
+  async readBlankDirectoryRecall(
+    request: HistoryBlankDirectoryRecallRequest,
+    signal: AbortSignal,
+  ): Promise<HistoryBlankDirectoryRecallResponse> {
+    const namespace = this.namespaceOf()
+    const read = namespace?.readBlankDirectoryRecall
     if (namespace === undefined || read === undefined) {
       return { kind: 'unavailable', reason: 'service-missing' }
     }

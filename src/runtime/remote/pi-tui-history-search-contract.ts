@@ -6,11 +6,13 @@
  * endpoint   @xmoon76/dsh-pi-tui#piTuiHistorySearch/search
  * endpoint   @xmoon76/dsh-pi-tui#piTuiHistorySearch/readText
  * endpoint   @xmoon76/dsh-pi-tui#piTuiHistorySearch/readSessionRecall
+ * endpoint   @xmoon76/dsh-pi-tui#piTuiHistorySearch/readBlankDirectoryRecall
  * service    piTuiHistorySearch   (Host Cordis service key)
  * namespace  piTuiHistorySearch   (wire namespace)
  * method     search(request, signal)             -> ready | loading | incomplete | unavailable | stale
  * method     readText(request, signal)           -> ready | loading | incomplete | unavailable
  * method     readSessionRecall(request, signal)  -> ready | loading | incomplete | unavailable
+ * method     readBlankDirectoryRecall(request, signal) -> ready | not-eligible | loading | incomplete | unavailable
  * ```
  *
  * The wire is deliberately small and strict: three exact scopes, a literal
@@ -24,6 +26,9 @@
 
 import { createHash } from 'node:crypto'
 import type {
+  HistoryBlankDirectoryRecallItem,
+  HistoryBlankDirectoryRecallRequest,
+  HistoryBlankDirectoryRecallResponse,
   HistoryReadTextRequest,
   HistoryReadTextResponse,
   HistorySearchIncompleteReason,
@@ -39,6 +44,9 @@ import type {
 } from '../history-search-dto.ts'
 
 export type {
+  HistoryBlankDirectoryRecallItem,
+  HistoryBlankDirectoryRecallRequest,
+  HistoryBlankDirectoryRecallResponse,
   HistoryReadTextRequest,
   HistoryReadTextResponse,
   HistorySearchIncompleteReason,
@@ -92,6 +100,9 @@ export const PI_TUI_HISTORY_SEARCH_READ_TEXT_ENDPOINT = '@xmoon76/dsh-pi-tui#piT
 /** The session-scoped recall endpoint's stable identity. */
 export const PI_TUI_HISTORY_SEARCH_SESSION_RECALL_ENDPOINT = '@xmoon76/dsh-pi-tui#piTuiHistorySearch/readSessionRecall'
 
+/** The blank-Session temporary directory recall endpoint's stable identity. */
+export const PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL_ENDPOINT = '@xmoon76/dsh-pi-tui#piTuiHistorySearch/readBlankDirectoryRecall'
+
 /** The literal query bound (UTF-16 code units, never trimmed). */
 
 /** Inclusive page-size bound of one search request. */
@@ -125,6 +136,9 @@ const REQUEST_LABEL = 'piTuiHistorySearch/search request'
 const READ_REQUEST_LABEL = 'piTuiHistorySearch/readText request'
 const RECALL_REQUEST_LABEL = 'piTuiHistorySearch/readSessionRecall request'
 const RECALL_ITEM_LABEL = 'piTuiHistorySearch recall item'
+const BLANK_REQUEST_LABEL = 'piTuiHistorySearch/readBlankDirectoryRecall request'
+const BLANK_ITEM_LABEL = 'piTuiHistorySearch blank directory recall item'
+const BLANK_ANSWER_LABEL = 'piTuiHistorySearch/readBlankDirectoryRecall result'
 const ITEM_LABEL = 'piTuiHistorySearch item'
 const ANSWER_LABEL = 'piTuiHistorySearch/search result'
 const READ_ANSWER_LABEL = 'piTuiHistorySearch/readText result'
@@ -470,6 +484,86 @@ export function parseHistorySessionRecallResponse(value: unknown): HistorySessio
   throw new TypeError(`${RECALL_ANSWER_LABEL}: unknown kind ${JSON.stringify(record.kind)}`)
 }
 
+/** Validate one exact blank-Session directory request; normalization is Host-only. */
+export function parseHistoryBlankDirectoryRecallRequest(value: unknown): HistoryBlankDirectoryRecallRequest {
+  const record = recordOf(value, BLANK_REQUEST_LABEL)
+  exactKeys(record, ['sessionId', 'cwd'], BLANK_REQUEST_LABEL)
+  requiredKeys(record, ['sessionId', 'cwd'], BLANK_REQUEST_LABEL)
+  const cwd = nonEmptyString(record.cwd, `${BLANK_REQUEST_LABEL} cwd`)
+  if (!isAbsolute(cwd)) throw new TypeError(`${BLANK_REQUEST_LABEL}: cwd must be an absolute Host path`)
+  if (cwd.includes('\0')) throw new TypeError(`${BLANK_REQUEST_LABEL}: cwd must not contain NUL`)
+  return {
+    sessionId: nonEmptyString(record.sessionId, `${BLANK_REQUEST_LABEL} sessionId`),
+    cwd,
+  }
+}
+
+/** Validate one borrowed occurrence and retain its original Session identity. */
+export function parseHistoryBlankDirectoryRecallItem(value: unknown): HistoryBlankDirectoryRecallItem {
+  const record = recordOf(value, BLANK_ITEM_LABEL)
+  exactKeys(record, ['sessionId', 'messageId', 'firstEventSeq', 'text'], BLANK_ITEM_LABEL)
+  requiredKeys(record, ['sessionId', 'messageId', 'firstEventSeq', 'text'], BLANK_ITEM_LABEL)
+  if (typeof record.text !== 'string' || record.text.length === 0
+    || record.text.length > HISTORY_SESSION_RECALL_MAX_TEXT_CHARS) {
+    throw new TypeError(
+      `${BLANK_ITEM_LABEL}: text must be a non-empty string of at most ${HISTORY_SESSION_RECALL_MAX_TEXT_CHARS} characters (the response envelope owns the actual fit)`,
+    )
+  }
+  return {
+    sessionId: nonEmptyString(record.sessionId, `${BLANK_ITEM_LABEL} sessionId`),
+    messageId: nonEmptyString(record.messageId, `${BLANK_ITEM_LABEL} messageId`),
+    firstEventSeq: nonNegativeInteger(record.firstEventSeq, `${BLANK_ITEM_LABEL} firstEventSeq`),
+    text: record.text,
+  }
+}
+
+/** Validate the closed blank-directory answer under the same actual byte budget. */
+export function parseHistoryBlankDirectoryRecallResponse(value: unknown): HistoryBlankDirectoryRecallResponse {
+  if (Buffer.byteLength(JSON.stringify(value), 'utf8') > HISTORY_SESSION_RECALL_MAX_BYTES) {
+    throw new TypeError(`${BLANK_ANSWER_LABEL}: the answer exceeds ${HISTORY_SESSION_RECALL_MAX_BYTES} bytes`)
+  }
+  const record = recordOf(value, BLANK_ANSWER_LABEL)
+  if (record.kind === 'ready') {
+    exactKeys(record, ['kind', 'sessionId', 'cwd', 'items'], BLANK_ANSWER_LABEL)
+    requiredKeys(record, ['kind', 'sessionId', 'cwd', 'items'], BLANK_ANSWER_LABEL)
+    const cwd = nonEmptyString(record.cwd, `${BLANK_ANSWER_LABEL} cwd`)
+    if (!isAbsolute(cwd)) throw new TypeError(`${BLANK_ANSWER_LABEL}: cwd must be an absolute Host path`)
+    if (cwd.includes('\0')) throw new TypeError(`${BLANK_ANSWER_LABEL}: cwd must not contain NUL`)
+    if (!Array.isArray(record.items) || record.items.length > HISTORY_SESSION_RECALL_LIMIT) {
+      throw new TypeError(`${BLANK_ANSWER_LABEL}: items must be an array of at most ${HISTORY_SESSION_RECALL_LIMIT} rows`)
+    }
+    return {
+      kind: 'ready',
+      sessionId: nonEmptyString(record.sessionId, `${BLANK_ANSWER_LABEL} sessionId`),
+      cwd,
+      items: record.items.map(parseHistoryBlankDirectoryRecallItem),
+    }
+  }
+  if (record.kind === 'not-eligible') {
+    exactKeys(record, ['kind'], BLANK_ANSWER_LABEL)
+    return { kind: 'not-eligible' }
+  }
+  if (record.kind === 'loading') {
+    exactKeys(record, ['kind'], BLANK_ANSWER_LABEL)
+    return { kind: 'loading' }
+  }
+  if (record.kind === 'incomplete') {
+    exactKeys(record, ['kind', 'reason'], BLANK_ANSWER_LABEL)
+    if (!INCOMPLETE_REASONS.includes(record.reason as HistorySearchIncompleteReason)) {
+      throw new TypeError(`${BLANK_ANSWER_LABEL}: unknown incomplete reason ${JSON.stringify(record.reason)}`)
+    }
+    return { kind: 'incomplete', reason: record.reason as HistorySearchIncompleteReason }
+  }
+  if (record.kind === 'unavailable') {
+    exactKeys(record, ['kind', 'reason'], BLANK_ANSWER_LABEL)
+    if (!UNAVAILABLE_REASONS.includes(record.reason as HistorySearchUnavailableReason)) {
+      throw new TypeError(`${BLANK_ANSWER_LABEL}: unknown unavailable reason ${JSON.stringify(record.reason)}`)
+    }
+    return { kind: 'unavailable', reason: record.reason as HistorySearchUnavailableReason }
+  }
+  throw new TypeError(`${BLANK_ANSWER_LABEL}: unknown kind ${JSON.stringify(record.kind)}`)
+}
+
 /**
  * Validate one SQLite row anchor as a canonical signed 64-bit decimal string.
  * SQLite's own `CAST` silently clamps out-of-range text and accepts `+1`/`012`,
@@ -633,6 +727,20 @@ const RECALL_RESULT_CODEC: TypertCodec = {
   decode: parseHistorySessionRecallResponse,
 }
 
+const BLANK_DIRECTORY_REQUEST_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL_ENDPOINT}:request`,
+  create: () => ({ parse: parseHistoryBlankDirectoryRecallRequest }),
+  decode: parseHistoryBlankDirectoryRecallRequest,
+}
+
+const BLANK_DIRECTORY_RESULT_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL_ENDPOINT}:result`,
+  create: () => ({ parse: parseHistoryBlankDirectoryRecallResponse }),
+  decode: parseHistoryBlankDirectoryRecallResponse,
+}
+
 /** The ONE shared search descriptor both contributions derive from. */
 export const PI_TUI_HISTORY_SEARCH: InvocationDescriptor = {
   id: PI_TUI_HISTORY_SEARCH_SEARCH_ENDPOINT,
@@ -675,6 +783,20 @@ export const PI_TUI_HISTORY_SEARCH_SESSION_RECALL: InvocationDescriptor = {
   result: RECALL_RESULT_CODEC,
 }
 
+/** The ONE shared blank-directory recall descriptor both contributions derive from. */
+export const PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL: InvocationDescriptor = {
+  id: PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL_ENDPOINT,
+  service: PI_TUI_HISTORY_SEARCH_NAMESPACE,
+  namespace: PI_TUI_HISTORY_SEARCH_NAMESPACE,
+  method: 'readBlankDirectoryRecall',
+  invocation: { kind: 'direct' },
+  parameters: [
+    { name: 'request', wire: 'request', source: 'json', codec: BLANK_DIRECTORY_REQUEST_CODEC },
+  ],
+  cancellation: { parameter: 'signal' },
+  result: BLANK_DIRECTORY_RESULT_CODEC,
+}
+
 /** The `search` call result as the Client receives it. */
 export type PiTuiHistorySearchCall = RemoteResult<HistorySearchResponse>
 
@@ -684,6 +806,9 @@ export type PiTuiHistoryReadTextCall = RemoteResult<HistoryReadTextResponse>
 /** The `readSessionRecall` call result as the Client receives it. */
 export type PiTuiHistorySessionRecallCall = RemoteResult<HistorySessionRecallResponse>
 
+/** The `readBlankDirectoryRecall` call result as the Client receives it. */
+export type PiTuiHistoryBlankDirectoryRecallCall = RemoteResult<HistoryBlankDirectoryRecallResponse>
+
 /** The mounted Client namespace slice this contract owns. */
 export interface PiTuiHistorySearchNamespace {
   search(request: HistorySearchRequest, signal?: AbortSignal): Promise<PiTuiHistorySearchCall>
@@ -692,6 +817,10 @@ export interface PiTuiHistorySearchNamespace {
     request: HistorySessionRecallRequest,
     signal?: AbortSignal,
   ): Promise<PiTuiHistorySessionRecallCall>
+  readBlankDirectoryRecall(
+    request: HistoryBlankDirectoryRecallRequest,
+    signal?: AbortSignal,
+  ): Promise<PiTuiHistoryBlankDirectoryRecallCall>
 }
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -708,6 +837,10 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       request: HistorySessionRecallRequest,
       signal?: AbortSignal,
     ) => Promise<PiTuiHistorySessionRecallCall>
+    'piTuiHistorySearch/readBlankDirectoryRecall': (
+      request: HistoryBlankDirectoryRecallRequest,
+      signal?: AbortSignal,
+    ) => Promise<PiTuiHistoryBlankDirectoryRecallCall>
   }
 
   interface TypertRemoteNamespaceMap {
@@ -718,6 +851,10 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
         request: HistorySessionRecallRequest,
         signal?: AbortSignal,
       ) => Promise<PiTuiHistorySessionRecallCall>
+      readBlankDirectoryRecall: (
+        request: HistoryBlankDirectoryRecallRequest,
+        signal?: AbortSignal,
+      ) => Promise<PiTuiHistoryBlankDirectoryRecallCall>
     }
   }
 }

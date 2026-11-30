@@ -22,6 +22,7 @@ export interface RemoteHistoryDirectoryState {
 /** The narrow per-open capture the seat consumes; owned by the application. */
 export interface RemoteHistoryOpenScopeLike {
   readonly initialScope: 'session' | 'all'
+  blankDirectory?(): { readonly sessionId: string; readonly cwd: string } | undefined
   directory(): RemoteHistoryDirectoryState
   isCurrent(): boolean
   subscribe(listener: () => void): () => void

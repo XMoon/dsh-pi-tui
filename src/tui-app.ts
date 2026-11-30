@@ -8933,6 +8933,7 @@ export class TuiApp {
       // never unshift an independent editor row that the authoritative root no
       // longer projects.
       this.restoreEditorRecall(false)
+      this.refreshComposerPlaceholder()
       return undefined
     }
     this.editor.addToHistory(trimmed)
@@ -8949,6 +8950,7 @@ export class TuiApp {
   reseedInputRecall(): void {
     if (this.memoryRecall === undefined || this.disposed) return
     this.restoreEditorRecall(true)
+    this.refreshComposerPlaceholder()
   }
 
   /** A real recall-root scope change: replace the disposable editor mirror
@@ -8958,6 +8960,7 @@ export class TuiApp {
   resetInputRecallScope(): void {
     if (this.memoryRecall === undefined || this.disposed) return
     this.restoreEditorRecall(false)
+    this.refreshComposerPlaceholder()
   }
 
   /** The selected recall authority's newest-first projection. */
@@ -9005,6 +9008,7 @@ export class TuiApp {
         this.editor.setInputMode(browseDraft.mode)
       }
     }
+    this.refreshComposerPlaceholder()
   }
 
   /**
@@ -18578,6 +18582,7 @@ export class TuiApp {
   private refreshComposerPlaceholder(): void {
     if (this.viewerMode !== undefined) return
     const hint = this.planHint
+      ?? (this.memoryRecall?.source() === 'directory' ? '↑↓ Directory history' : undefined)
     if (hint === undefined) {
       this.clearViewerPlaceholder()
       return
@@ -25695,6 +25700,7 @@ export class TuiApp {
     attemptId: string,
     result: 'accepted' | 'not-accepted' | 'unknown',
     officialRequestId?: string,
+    hostAccepted = true,
   ): void {
     // A disposed surface never settles again. A STOPPED surface (a real
     // stop(), not the external editor's temporary suspension) still completes
@@ -25718,16 +25724,19 @@ export class TuiApp {
       // a refusal keeps its retained draft as the live document across the
       // round trip.
       if (result === 'accepted') {
+        if (hostAccepted) this.memoryRecall?.revokeDirectory()
         // Feature History PR2-A: the process memory is a LOGICAL owner, not a
         // physical effect, so its row commits now, in the same accepted
         // stack as a live settlement. The deferred record then carries only
         // the CLEAR that must wait for the re-presented screen.
         if (hold.remember) this.memoryRecall?.remember(hold.text, officialRequestId)
+        if (hostAccepted && hold.remember) this.memoryRecall?.takeReseedNeeded()
         this.deferredAcceptedSettle = { text: hold.text, remember: hold.remember }
       }
       return
     }
     if (result === 'accepted') {
+      if (hostAccepted) this.memoryRecall?.revokeDirectory()
       // The accepted occurrence is what the editor's ↑ recall records. Order:
       // remember FIRST (the text is still available), then the clear.
       if (hold.remember) {
@@ -25742,7 +25751,11 @@ export class TuiApp {
           this.editor.addToHistory(hold.text.trim())
           this.historyRecall!.rememberAccepted(hold.text)
         }
+      } else if (hostAccepted && this.memoryRecall !== undefined) {
+        this.restoreEditorRecall(true)
+        this.refreshComposerPlaceholder()
       }
+      if (hostAccepted && hold.remember) this.memoryRecall?.takeReseedNeeded()
       this.clearSubmittedDraft()
       this.resetEditorMode()
     }

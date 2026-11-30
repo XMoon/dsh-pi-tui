@@ -26,7 +26,14 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { Context, symbols } from '@deepseek-ai/cordis'
-import { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, type SessionHeader } from '@deepseek-ai/dsh-session'
+import {
+  SESSION_FORMAT_VERSION,
+  SessionId,
+  SessionLogOffset,
+  SessionSeq,
+  buildForkSeed,
+  type SessionHeader,
+} from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
@@ -35,10 +42,14 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import {
   HISTORY_SEARCH_CURSOR_MAX_BYTES,
   HISTORY_SEARCH_QUERY_MAX_CHARS,
+  HISTORY_SESSION_RECALL_MAX_BYTES,
   PI_TUI_HISTORY_SEARCH_NAMESPACE,
+  parseHistoryBlankDirectoryRecallResponse,
   parseHistoryReadTextResponse,
   parseHistorySearchResponse,
   parseHistorySessionRecallResponse,
+  type HistoryBlankDirectoryRecallRequest,
+  type HistoryBlankDirectoryRecallResponse,
   type HistoryReadTextRequest,
   type HistoryReadTextResponse,
   type HistorySearchIncompleteReason,
@@ -85,6 +96,11 @@ interface HistoryHost {
     peer?: PeerScope,
     signal?: AbortSignal,
   ): Promise<HistorySessionRecallResponse>
+  readBlankDirectoryRecall(
+    request: HistoryBlankDirectoryRecallRequest,
+    peer?: PeerScope,
+    signal?: AbortSignal,
+  ): Promise<HistoryBlankDirectoryRecallResponse>
   service(): PiTuiHistorySearchHostService
   dispose(): Promise<void>
 }
@@ -104,7 +120,7 @@ async function historyHost(
   const nonOwner = connection.createPeer({ principal: { kind: 'viewer' } } as never)
   const gateway = host.ctx.typertGateway
   const invoke = async (
-    method: 'search' | 'readText' | 'readSessionRecall',
+    method: 'search' | 'readText' | 'readSessionRecall' | 'readBlankDirectoryRecall',
     request: unknown,
     peer: PeerScope,
     signal: AbortSignal,
@@ -130,6 +146,9 @@ async function historyHost(
     ),
     readSessionRecall: async (request, peer = owner, signal = new AbortController().signal) => (
       parseHistorySessionRecallResponse(await invoke('readSessionRecall', request, peer, signal))
+    ),
+    readBlankDirectoryRecall: async (request, peer = owner, signal = new AbortController().signal) => (
+      parseHistoryBlankDirectoryRecallResponse(await invoke('readBlankDirectoryRecall', request, peer, signal))
     ),
     service: () => host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as PiTuiHistorySearchHostService,
     dispose: async () => {
@@ -9469,5 +9488,203 @@ test('cold legacy diagnostics report aggregate exclusion and checkpoint deletion
     else process.env.DSH_PI_TUI_LOG = previousLog
     if (previousLevel === undefined) delete process.env.DSH_PI_TUI_LOG_LEVEL
     else process.env.DSH_PI_TUI_LOG_LEVEL = previousLevel
+  }
+})
+
+test('a real blank Session borrows only current-directory rows with original source identity', async (t) => {
+  const wire = await historyHost(testLifecycle(t), 'history-blank-directory-ready')
+  try {
+    const otherDir = join(wire.host.workRoot, 'other-directory')
+    const emptyDir = join(wire.host.workRoot, 'empty-directory')
+    mkdirSync(otherDir, { recursive: true })
+    mkdirSync(emptyDir, { recursive: true })
+    await wire.host.harness.create(SessionId('directory-source-a'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await prompt(wire, 'directory-source-a', 'req-directory-a', 'directory older')
+    await wire.host.harness.create(SessionId('directory-source-b'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await prompt(wire, 'directory-source-b', 'req-directory-b', 'directory newer')
+    await wire.host.harness.create(SessionId('directory-source-other'), { provider: 'smoke', model: 'smoke' }, { cwd: otherDir })
+    await prompt(wire, 'directory-source-other', 'req-directory-other', 'other directory secret')
+    const blank = await wire.host.harness.create(SessionId('directory-blank'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    const empty = await wire.host.harness.create(SessionId('directory-empty-blank'), { provider: 'smoke', model: 'smoke' }, { cwd: emptyDir })
+    await wire.host.ctx.sessions.flush(blank.session)
+    await wire.host.ctx.sessions.flush(empty.session)
+    await (wire.service() as unknown as { verifySources(): Promise<void> }).verifySources()
+    await waitForReady(wire, 'blank directory corpus')
+
+    const answer = await wire.readBlankDirectoryRecall({ sessionId: 'directory-blank', cwd: wire.host.anchorDir })
+    assert.equal(answer.kind, 'ready', JSON.stringify(answer))
+    if (answer.kind !== 'ready') throw new Error('expected ready')
+    assert.equal(answer.sessionId, 'directory-blank')
+    assert.equal(answer.cwd, wire.host.anchorDir)
+    assert.deepEqual(answer.items.map(item => item.text).sort(), ['directory newer', 'directory older'])
+    assert.deepEqual(new Set(answer.items.map(item => item.sessionId)), new Set(['directory-source-a', 'directory-source-b']))
+    assert.ok(answer.items.every(item => item.sessionId !== 'directory-blank'))
+    assert.ok(answer.items.every(item => !Object.hasOwn(item, 'rpcId')))
+    assert.ok(answer.items.every(item => item.messageId !== '' && Number.isSafeInteger(item.firstEventSeq)))
+
+    assert.deepEqual(
+      await wire.readBlankDirectoryRecall({ sessionId: 'directory-empty-blank', cwd: emptyDir }),
+      { kind: 'ready', sessionId: 'directory-empty-blank', cwd: emptyDir, items: [] },
+    )
+    assert.deepEqual(
+      await wire.readBlankDirectoryRecall({ sessionId: 'directory-blank', cwd: otherDir }),
+      { kind: 'unavailable', reason: 'index-unavailable' },
+      'a different requested cwd is not a qualified empty directory',
+    )
+    assert.deepEqual(
+      await wire.readBlankDirectoryRecall({ sessionId: 'directory-source-a', cwd: wire.host.anchorDir }),
+      { kind: 'not-eligible' },
+    )
+    await assert.rejects(
+      wire.readBlankDirectoryRecall({ sessionId: 'directory-blank', cwd: wire.host.anchorDir }, wire.nonOwner),
+      /access denied|restricted to the authenticated Owner peer/u,
+    )
+  } finally {
+    await wire.dispose()
+  }
+})
+
+test('a blank-directory answer skips normalized and over-budget rows whole without reordering', async (t) => {
+  const wire = await historyHost(testLifecycle(t), 'history-blank-directory-budget')
+  try {
+    const sourceId = 'directory-budget-source'
+    await wire.host.harness.create(SessionId(sourceId), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    const texts = [0, 1, 2].map(index => `${String(index)}${'中'.repeat(8191)}`)
+    for (const [index, text] of texts.entries()) {
+      await prompt(wire, sourceId, `req-directory-budget-${String(index)}`, text)
+    }
+    await prompt(wire, sourceId, 'req-directory-budget-shell', '!echo directory-shell')
+    const blank = await wire.host.harness.create(SessionId('directory-budget-blank'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await wire.host.ctx.sessions.flush(blank.session)
+    await (wire.service() as unknown as { verifySources(): Promise<void> }).verifySources()
+    await waitForReady(wire, 'blank directory budget corpus')
+
+    const answer = await wire.readBlankDirectoryRecall({ sessionId: 'directory-budget-blank', cwd: wire.host.anchorDir })
+    assert.equal(answer.kind, 'ready', JSON.stringify(answer))
+    if (answer.kind !== 'ready') throw new Error('expected ready')
+    assert.deepEqual(answer.items.map(item => item.text), [texts[2], texts[1]])
+    assert.ok(Buffer.byteLength(JSON.stringify(answer), 'utf8') <= HISTORY_SESSION_RECALL_MAX_BYTES)
+    assert.ok(answer.items.every(item => item.text === item.text.trim() && !item.text.startsWith('!')))
+  } finally {
+    await wire.dispose()
+  }
+})
+
+test('blank-directory recall refuses pre-turn acceptance, started, child, inherited and unresolved target proof', async (t) => {
+  const wire = await historyHost(testLifecycle(t), 'history-blank-directory-negative')
+  try {
+    const started = await wire.host.harness.create(SessionId('directory-started'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await prompt(wire, 'directory-started', 'req-directory-started', 'started source input')
+    const pendingBlank = await wire.host.harness.create(SessionId('directory-pending-blank'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await wire.host.ctx.sessions.flush(started.session)
+    await wire.host.ctx.sessions.flush(pendingBlank.session)
+    await (wire.service() as unknown as { verifySources(): Promise<void> }).verifySources()
+    await waitForReady(wire, 'blank directory negatives')
+    assert.ok(wire.host.ctx.agents.turnBoundaryOf(started.session).lastTurn > 0)
+    assert.deepEqual(
+      await wire.readBlankDirectoryRecall({ sessionId: 'directory-started', cwd: wire.host.anchorDir }),
+      { kind: 'not-eligible' },
+    )
+
+    const index = indexOfService(wire.service())
+    index.markSession({ sessionId: 'directory-pending-blank', dirty: true })
+    assert.deepEqual(
+      await wire.readBlankDirectoryRecall({ sessionId: 'directory-pending-blank', cwd: wire.host.anchorDir }),
+      { kind: 'loading' },
+      'a dirty target is never qualified empty',
+    )
+    index.markSession({ sessionId: 'directory-pending-blank', dirty: false })
+
+    // Hold only the existing drain scheduling seam. The accepted insertion and
+    // its pending fact are still the real official Agent/Inbox producer path.
+    const internals = wire.service() as unknown as {
+      enqueueDrain(): void
+      pending: Map<string, unknown>
+    }
+    const originalEnqueueDrain = internals.enqueueDrain
+    internals.enqueueDrain = () => {}
+    try {
+      pendingBlank.inbox.append('next-turn', createUserMessage({
+        content: [{ type: 'text', text: 'accepted before turn' }],
+        source: { kind: 'user' },
+      }))
+      assert.equal(internals.pending.has('directory-pending-blank'), true)
+      assert.deepEqual(
+        await wire.readBlankDirectoryRecall({ sessionId: 'directory-pending-blank', cwd: wire.host.anchorDir }),
+        { kind: 'loading' },
+        'an unresolved accepted pending batch cannot authorize borrowing',
+      )
+    } finally {
+      internals.enqueueDrain = originalEnqueueDrain
+      originalEnqueueDrain.call(wire.service())
+    }
+    assert.deepEqual(
+      { openTurnStartSeq: wire.host.ctx.agents.turnBoundaryOf(pendingBlank.session).openTurnStartSeq, lastTurn: wire.host.ctx.agents.turnBoundaryOf(pendingBlank.session).lastTurn },
+      { openTurnStartSeq: null, lastTurn: 0 },
+    )
+    await wire.host.ctx.sessions.flush(pendingBlank.session)
+    await waitFor('pre-turn accepted occurrence', () => index.hasOccurrences('directory-pending-blank'), 10_000)
+    assert.equal(index.hasOccurrences('directory-pending-blank'), true,
+      'the real pre-turn Inbox insertion is present without recall eligibility filters')
+    await (wire.service() as unknown as { verifySources(): Promise<void> }).verifySources()
+    await waitForReady(wire, 'pre-turn accepted corpus')
+    assert.deepEqual(
+      await wire.readBlankDirectoryRecall({ sessionId: 'directory-pending-blank', cwd: wire.host.anchorDir }),
+      { kind: 'not-eligible' },
+      'unfiltered accepted presence revokes blank eligibility even before a Turn starts',
+    )
+
+    const child = await wire.host.ctx.agents.create({
+      sessionId: SessionId('directory-child'),
+      agentOptions: { provider: 'smoke', model: 'smoke' },
+      meta: { cwd: wire.host.anchorDir, origin: 'subagent' },
+    })
+    await wire.host.ctx.sessions.flush(child.agent.session)
+    await (wire.service() as unknown as { verifySources(): Promise<void> }).verifySources()
+    await waitForReady(wire, 'child blank corpus')
+    assert.deepEqual(
+      await wire.readBlankDirectoryRecall({ sessionId: 'directory-child', cwd: wire.host.anchorDir }),
+      { kind: 'not-eligible' },
+    )
+
+    const sourceEvents = started.session.snapshotEvents()
+    assert.ok(sourceEvents.length > 0)
+    const seed = buildForkSeed(sourceEvents, SessionSeq(sourceEvents.length - 1))
+    const inherited = await wire.host.ctx.agents.create({
+      sessionId: SessionId('directory-inherited'),
+      agentOptions: { provider: 'smoke', model: 'smoke' },
+      meta: { cwd: wire.host.anchorDir, isSeeded: true, parentSession: SessionId('directory-started') },
+      inheritedEventCount: SessionLogOffset(sourceEvents.length),
+      seed,
+    })
+    assert.ok(inherited.agent.session.inheritedEventCount > 0)
+    await wire.host.ctx.sessions.flush(inherited.agent.session)
+    await (wire.service() as unknown as { verifySources(): Promise<void> }).verifySources()
+    await waitForReady(wire, 'inherited blank corpus')
+    assert.deepEqual(
+      await wire.readBlankDirectoryRecall({ sessionId: 'directory-inherited', cwd: wire.host.anchorDir }),
+      { kind: 'not-eligible' },
+    )
+  } finally {
+    await wire.dispose()
+  }
+})
+
+test('a Host without the official turn-boundary capability answers unavailable, not not-eligible', async (t) => {
+  const life = testLifecycle(t)
+  const source = mutableSource('/repo/missing-boundary', 'missing-boundary')
+  source.live = true
+  const { deps } = mutableDeps(source)
+  const ctx = new Context()
+  const service = directService(ctx, deps, life.tempDir('dsh-history-missing-boundary-'))
+  try {
+    await waitDirectReady(service)
+    assert.deepEqual(
+      await service.readBlankDirectoryRecall({ sessionId: 'missing-boundary', cwd: '/repo/missing-boundary' }, new AbortController().signal),
+      { kind: 'unavailable', reason: 'service-missing' },
+    )
+  } finally {
+    await service.dispose()
+    await ctx.fiber.dispose()
   }
 })

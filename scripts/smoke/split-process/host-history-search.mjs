@@ -29,7 +29,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
-import { hostStatus } from '../../lib/split-smoke-processes.mjs'
+import { hostStatus, waitForSurfaceStatus } from '../../lib/split-smoke-processes.mjs'
 import { readC1WorkEvents, waitForC1WorkEvent } from '../../lib/split-smoke-fixtures.mjs'
 import {
   hostSessionEvents,
@@ -112,6 +112,21 @@ async function readSessionRecall(client, requestPath, request, label) {
   return probe(client, requestPath, { op: 'readSessionRecall', ...request }, label)
 }
 
+async function readBlankDirectoryRecall(client, requestPath, request, label) {
+  return probe(client, requestPath, { op: 'readBlankDirectoryRecall', ...request }, label)
+}
+
+/** Wait until the optional Host witness proves ready or a definite ineligible target. */
+async function blankDirectoryRecallSettled(client, requestPath, request, label, timeoutMs = 120_000) {
+  const started = Date.now()
+  for (;;) {
+    const answer = await readBlankDirectoryRecall(client, requestPath, request, label)
+    if (answer.kind === 'ready' || answer.kind === 'not-eligible') return answer
+    assert(Date.now() - started < timeoutMs, `${label}: blank-directory recall did not settle`)
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+}
+
 /** Wait for the bounded recall window of ONE target to leave `loading`. */
 async function recallSettled(client, requestPath, sessionId, label, timeoutMs = 120_000) {
   const started = Date.now()
@@ -168,7 +183,8 @@ function composerDraftOf(lines) {
   const row = lines.filter(line => line.trimStart().startsWith('❯')).at(-1)
   if (row === undefined) return undefined
   const at = row.indexOf('❯')
-  return row.slice(at + '❯'.length).trim()
+  const draft = row.slice(at + '❯'.length).trim()
+  return draft === '↑↓ Directory history' || /^…+$/u.test(draft) ? '' : draft
 }
 
 /** The visible recall projection (newest first) from accepted texts oldest-first. */
@@ -212,6 +228,82 @@ function acceptedIdsOf(dshHome, sessionId) {
     }
   }
   return [...ids].sort()
+}
+
+function sessionHistoryCounts(dshHome, sessionId) {
+  const events = hostSessionEvents(dshHome, sessionId) ?? []
+  return {
+    events: events.length,
+    accepted: acceptedIdsOf(dshHome, sessionId).length,
+    turnStarts: events.filter(event => event.type === 'turn/start').length,
+  }
+}
+
+async function assertBlankSessionPersistence(dshHome, sessionId, cwd, label) {
+  const header = await waitForHostSessionHeader(dshHome, sessionId, `${label} durable header`)
+  assert(header.origin !== 'subagent', `${label}: /new published a child Session`)
+  assert(header.cwd === cwd, `${label}: header cwd digest ${sha256(String(header.cwd))} != expected ${sha256(String(cwd))}`)
+  const counts = sessionHistoryCounts(dshHome, sessionId)
+  assert(counts.accepted === 0 && counts.turnStarts === 0,
+    `${label}: persisted blank Session already has input/Turn evidence: ${JSON.stringify(counts)}`)
+  return { header, counts }
+}
+
+async function openBlankSession(client, label, previousSessionId) {
+  client.send('/new\r')
+  const status = await waitForSurfaceStatus(client, record => record.sessionOpen === true
+    && typeof record.openSessionId === 'string'
+    && record.openSessionId !== previousSessionId, `${label} surface status`)
+  await waitForComposerDraft(client, '', `${label} empty composer`, 60_000)
+  return status.openSessionId
+}
+
+/** Restore one exact painted History row without submitting it. */
+async function restoreHistoryScope({ client, dshHome, sessionId, scope, target, forbidden, label }) {
+  const before = acceptedIdsOf(dshHome, sessionId)
+  const turnStarts = sessionHistoryCounts(dshHome, sessionId).turnStarts
+  client.send('\x12')
+  await client.waitForScreen('Input History', `${label} History seat`, 120_000)
+  await client.waitForScreen(scope, `${label} default scope`, 120_000)
+  const frame = await waitForStableHistoryResult(client, target, `${label} stable selected result`)
+  const capturedAt = new Date().toISOString()
+  for (const text of forbidden) {
+    assert(!frame.join('\n').includes(text), `${label}: foreign Directory text leaked into the frame: ${JSON.stringify(text)}`)
+  }
+  client.send('\r')
+  await client.waitForScreenGone('Input History', `${label} restore closes History`, 30_000)
+  await waitForComposerDraft(client, target, `${label} restored draft`)
+  assert(JSON.stringify(acceptedIdsOf(dshHome, sessionId)) === JSON.stringify(before)
+    && sessionHistoryCounts(dshHome, sessionId).turnStarts === turnStarts,
+    `${label}: restoring the History row submitted or changed accepted input/Turn state`)
+  return { frame, capturedAt }
+}
+
+function blankRecallIdentity(item) {
+  return [item.sessionId, item.messageId, item.firstEventSeq, item.text]
+}
+
+/** Minimal real-PTY frame evidence; never copy metadata rows containing private paths. */
+function ptyFrameWitness(client, lines, needles, capturedAt = new Date().toISOString()) {
+  const keyLines = lines.map(line => line.trimEnd())
+    .filter(line => needles.some(needle => line.includes(needle)))
+  assert(keyLines.length > 0, `H6 frame witness has no key lines for ${JSON.stringify(needles)}`)
+  return {
+    capturedAt,
+    columns: client.columns,
+    rows: client.rows,
+    keyLines,
+  }
+}
+
+function blankWitnessEvidence(answer) {
+  if (answer.kind !== 'ready') return answer
+  return {
+    kind: answer.kind,
+    sessionId: answer.sessionId,
+    cwdDigest: sha256(answer.cwd),
+    items: answer.items,
+  }
 }
 
 /** The FIRST non-empty ↑ must be exactly the expected newest row. An empty
@@ -1429,9 +1521,233 @@ export async function runHostHistorySearch(context) {
       'W04b: returning to A browses only, never submits')
     await clearRecallComposer(recallClient, 'W04b A window cleared before exit')
     await scene.exitC1Client(recallClient, 'history recall client exit')
-    await scene.stopC1Host(recallHost.host)
     await scene.awaitSceneSeatFree()
-    host = undefined
+    host = recallHost.host
+
+    // ── RBS-H6: a real blank Session borrows only its Host directory. ────────
+    // Two peer Clients submit ordinary accepted text in D and E. A third real
+    // Client uses /new in D, proves the persisted blank boundary, then exercises
+    // the actual Ctrl+R/↑↓ surface before and after its first durable acceptance.
+    const h6Tag = `h6-${String(process.pid)}-${Date.now().toString(36)}`
+    mkdirSync(join(workDir, 'history-h6-d'), { recursive: true, mode: 0o700 })
+    mkdirSync(join(workDir, 'history-h6-e'), { recursive: true, mode: 0o700 })
+    const directoryD = realpathSync(join(workDir, 'history-h6-d'))
+    const directoryE = realpathSync(join(workDir, 'history-h6-e'))
+    const dOlderText = `hsp-h6-d-older-${h6Tag}`
+    const dNewestText = `hsp-h6-d-newest-${h6Tag}`
+    const eText = `hsp-h6-e-distinct-${h6Tag}`
+    const ownText = `hsp-h6-n-own-${h6Tag}`
+    const priorDraft = `hsp-h6-prior-${h6Tag}-tail`
+    const h6Host = host
+    assert(h6Host !== undefined, 'history H6 Host must remain the warmed W04 Host')
+
+    const dPeerResult = await scene.startC1Client('history H6 D peer', {
+      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
+    }, { cwd: directoryD })
+    const dPeer = dPeerResult.client
+    const dSession = await scene.openC1Session(dPeer, dOlderText, 'history H6 D older peer input')
+    const dOlder = await waitForAcceptedMessage(dshHome, dSession, dOlderText, 'history H6 D older accepted')
+    await waitForHostSessionEvent(dshHome, dSession, event => event.type === 'turn/end', 'history H6 D older Turn settled')
+    await submitPrompt(dPeer, dNewestText)
+    const dNewest = await waitForAcceptedMessage(dshHome, dSession, dNewestText, 'history H6 D newest accepted')
+    const dNewestEventIndex = (hostSessionEvents(dshHome, dSession) ?? []).findIndex(event =>
+      event.type === 'agent/inbox/spliced'
+      && Array.isArray(event.data?.inserted)
+      && event.data.inserted.some(message => message?.id === dNewest.message.id))
+    assert(dNewestEventIndex >= 0, 'history H6 D newest accepted event index was not found')
+    await waitForHostSessionEventAfter(dshHome, dSession, dNewestEventIndex,
+      event => event.type === 'turn/end', 'history H6 D newest Turn settled')
+    const dHeader = await waitForHostSessionHeader(dshHome, dSession, 'history H6 D peer header')
+    assert(dHeader.cwd === directoryD, `history H6 D peer header cwd digest ${sha256(String(dHeader.cwd))} != expected ${sha256(String(directoryD))}`)
+
+    const ePeerResult = await scene.startC1Client('history H6 E peer', {
+      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
+    }, { cwd: directoryE })
+    const ePeer = ePeerResult.client
+    const eSession = await scene.openC1Session(ePeer, eText, 'history H6 E peer input')
+    const eAccepted = await waitForAcceptedMessage(dshHome, eSession, eText, 'history H6 E accepted')
+    await waitForHostSessionEvent(dshHome, eSession, event => event.type === 'turn/end', 'history H6 E peer Turn settled')
+    const eHeader = await waitForHostSessionHeader(dshHome, eSession, 'history H6 E peer header')
+    assert(eHeader.cwd === directoryE, `history H6 E peer header cwd digest ${sha256(String(eHeader.cwd))} != expected ${sha256(String(directoryE))}`)
+    const dEligibility = await blankDirectoryRecallSettled(dPeer, requestPath, {
+      sessionId: dSession, cwd: directoryD,
+    }, 'history H6 D nonblank authority settled')
+    assert(dEligibility.kind === 'not-eligible',
+      `history H6 D: accepted peer was not authoritatively nonblank: ${JSON.stringify(blankWitnessEvidence(dEligibility))}`)
+    await scene.exitC1Client(dPeer, 'history H6 D peer exit')
+    await scene.exitC1Client(ePeer, 'history H6 E peer exit')
+
+    const expectedD = [
+      { sessionId: dSession, messageId: dOlder.message.id, firstEventSeq: dOlder.event.seq, text: dOlderText },
+      { sessionId: dSession, messageId: dNewest.message.id, firstEventSeq: dNewest.event.seq, text: dNewestText },
+    ].reverse()
+    const nClientResult = await scene.startC1Client('history H6 blank N', {
+      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
+    }, { cwd: directoryD })
+    const nClient = nClientResult.client
+    assert(nClientResult.ready.sessionOpen === false, 'history H6 N: Client did not start sessionless')
+    await waitForComposerDraft(nClient, '', 'history H6 N sessionless composer', 120_000)
+    const nSession = await openBlankSession(nClient, 'history H6 N /new', undefined)
+    const nInitial = await assertBlankSessionPersistence(dshHome, nSession, directoryD, 'history H6 N initial')
+    const nWitness = await blankDirectoryRecallSettled(nClient, requestPath, {
+      sessionId: nSession, cwd: directoryD,
+    }, 'history H6 N qualified directory witness')
+    assert(nWitness.kind === 'ready' && nWitness.sessionId === nSession && nWitness.cwd === directoryD,
+      `history H6 N: witness did not qualify the exact blank scope: ${JSON.stringify(blankWitnessEvidence(nWitness))}`)
+    assert(JSON.stringify(nWitness.items.map(blankRecallIdentity)) === JSON.stringify(expectedD.map(blankRecallIdentity)),
+      `history H6 N: directory witness changed order/identity or included E: ${JSON.stringify({ expectedD, actual: nWitness.items })}`)
+    await nClient.waitForScreen('↑↓ Directory history', 'history H6 N borrowed cue', 120_000)
+    const nEditableFrame = ptyFrameWitness(nClient, await nClient.viewport(), ['↑↓ Directory history'])
+    const nDirectoryResult = await restoreHistoryScope({
+      client: nClient, dshHome, sessionId: nSession, scope: '[Current Directory]',
+      target: dNewestText, forbidden: [eText], label: 'history H6 N default Directory restore',
+    })
+    const nDirectoryFrame = nDirectoryResult.frame
+    assert(nDirectoryFrame.join('\n').includes(dOlderText),
+      'history H6 N: Directory results omitted the older D occurrence')
+    const nDirectoryFrameWitness = ptyFrameWitness(nClient, nDirectoryFrame, [
+      'Input History', '[Current Directory]', 'Results ·', dOlderText, dNewestText,
+      'Copy All [Alt+C]', 'Use Selected [Enter]',
+    ], nDirectoryResult.capturedAt)
+    const nAfterRestore = sessionHistoryCounts(dshHome, nSession)
+    assert(nAfterRestore.accepted === 0 && nAfterRestore.turnStarts === 0,
+      `history H6 N: Ctrl+R restore changed persisted blank state: ${JSON.stringify(nAfterRestore)}`)
+
+    // A non-empty prior draft with an interior caret makes the ↓ restoration
+    // observable as both exact text and exact insertion position.
+    nClient.send('\x15')
+    await waitForComposerDraft(nClient, '', 'history H6 N restored draft cleared', 30_000)
+    await nClient.waitForScreen('↑↓ Directory history', 'history H6 N cue after restore clear', 30_000)
+    nClient.send(priorDraft)
+    await waitForComposerDraft(nClient, priorDraft, 'history H6 N prior draft', 30_000)
+    nClient.send('\x1b[F')
+    for (let step = 0; step < 4; step += 1) nClient.send('\x1b[D')
+    nClient.send('\x1b[A')
+    await waitForComposerDraft(nClient, dNewestText, 'history H6 N ↑ recalls newest D', 30_000)
+    nClient.send('\x1b[B')
+    await waitForComposerDraft(nClient, priorDraft, 'history H6 N ↓ restores prior draft', 30_000)
+    nClient.send('X')
+    await waitForComposerDraft(nClient, priorDraft.replace('-tail', 'Xtail'), 'history H6 N ↓ restores interior caret', 30_000)
+    const nAfterBrowse = sessionHistoryCounts(dshHome, nSession)
+    assert(nAfterBrowse.accepted === 0 && nAfterBrowse.turnStarts === 0,
+      `history H6 N: arrow browsing submitted or started a Turn: ${JSON.stringify(nAfterBrowse)}`)
+    nClient.send('\x1b[F')
+    nClient.send('\x15')
+    await waitForComposerDraft(nClient, '', 'history H6 N browse draft cleared', 30_000)
+    await nClient.waitForScreen('↑↓ Directory history', 'history H6 N cue before first submit', 30_000)
+
+    await submitPrompt(nClient, ownText)
+    const nOwn = await waitForAcceptedMessage(dshHome, nSession, ownText, 'history H6 N first durable acceptance')
+    await waitForHostSessionEvent(dshHome, nSession, event => event.type === 'turn/start', 'history H6 N first Turn started')
+    const nAfterAcceptance = sessionHistoryCounts(dshHome, nSession)
+    assert(nAfterAcceptance.accepted === 1 && nAfterAcceptance.turnStarts === 1,
+      `history H6 N: first ordinary input did not create exactly one accepted occurrence/Turn: ${JSON.stringify(nAfterAcceptance)}`)
+    const nAfterWitness = await blankDirectoryRecallSettled(nClient, requestPath, {
+      sessionId: nSession, cwd: directoryD,
+    }, 'history H6 N accepted witness')
+    assert(nAfterWitness.kind === 'not-eligible',
+      `history H6 N: accepted Session still qualified for borrowing: ${JSON.stringify(nAfterWitness)}`)
+    await nClient.waitForScreenGone('↑↓ Directory history', 'history H6 N borrowed cue revoked', 30_000)
+    const nSessionResult = await restoreHistoryScope({
+      client: nClient, dshHome, sessionId: nSession, scope: '[Current Session]',
+      target: ownText, forbidden: [dOlderText, dNewestText, eText], label: 'history H6 N Session-only Ctrl+R',
+    })
+    const nSessionFrame = nSessionResult.frame
+    const nSessionFrameWitness = ptyFrameWitness(nClient, nSessionFrame, [
+      'Input History', '[Current Session]', 'Results ·', ownText,
+      'Copy All [Alt+C]', 'Use Selected [Enter]',
+    ], nSessionResult.capturedAt)
+    nClient.send('\x15')
+    await waitForComposerDraft(nClient, '', 'history H6 N Session draft cleared', 30_000)
+    nClient.send('\x1b[A')
+    await waitForComposerDraft(nClient, ownText, 'history H6 N ↑ recalls own input', 30_000)
+    nClient.send('\x1b[A')
+    await waitForComposerDraft(nClient, ownText, 'history H6 N ↑ clamps at own boundary', 30_000)
+    await clearRecallComposer(nClient, 'history H6 N own browse cleared')
+    await waitForHostSessionEvent(dshHome, nSession, event => event.type === 'turn/end', 'history H6 N first Turn settled')
+
+    // /new from the now-started N must publish a different actual blank owner,
+    // re-prove D, and borrow D (including N's own accepted row) without E.
+    const mSession = await openBlankSession(nClient, 'history H6 /new from started N', nSession)
+    const mInitial = await assertBlankSessionPersistence(dshHome, mSession, directoryD, 'history H6 M initial')
+    const nOwnIdentity = {
+      sessionId: nSession,
+      messageId: nOwn.message.id,
+      firstEventSeq: nOwn.event.seq,
+      text: ownText,
+    }
+    const expectedM = [nOwnIdentity, ...expectedD]
+    const mWitness = await blankDirectoryRecallSettled(nClient, requestPath, {
+      sessionId: mSession, cwd: directoryD,
+    }, 'history H6 M directory witness')
+    assert(mWitness.kind === 'ready' && mWitness.sessionId === mSession && mWitness.cwd === directoryD,
+      `history H6 M: /new did not publish a qualified blank scope: ${JSON.stringify(blankWitnessEvidence(mWitness))}`)
+    assert(JSON.stringify(mWitness.items.map(blankRecallIdentity)) === JSON.stringify(expectedM.map(blankRecallIdentity)),
+      `history H6 M: /new borrow changed order/identity or included E: ${JSON.stringify({ expectedM, actual: mWitness.items })}`)
+    await nClient.waitForScreen('↑↓ Directory history', 'history H6 M borrowed cue', 120_000)
+    const mDirectoryResult = await restoreHistoryScope({
+      client: nClient, dshHome, sessionId: mSession, scope: '[Current Directory]',
+      target: ownText, forbidden: [eText], label: 'history H6 M default Directory restore',
+    })
+    const mDirectoryFrame = mDirectoryResult.frame
+    assert(mDirectoryFrame.join('\n').includes(dNewestText),
+      'history H6 M: /new Directory results omitted the D peer row')
+    const mAfterRestore = sessionHistoryCounts(dshHome, mSession)
+    assert(mAfterRestore.accepted === 0 && mAfterRestore.turnStarts === 0,
+      `history H6 M: /new restore changed persisted blank state: ${JSON.stringify(mAfterRestore)}`)
+    nClient.send('\x15')
+    await waitForComposerDraft(nClient, '', 'history H6 M restored draft cleared', 30_000)
+    await nClient.waitForScreen('↑↓ Directory history', 'history H6 M cue before arrow', 30_000)
+    nClient.send('\x1b[A')
+    await waitForComposerDraft(nClient, ownText, 'history H6 M ↑ recalls newest D after /new', 30_000)
+    nClient.send('\x1b[B')
+    await waitForComposerDraft(nClient, '', 'history H6 M ↓ restores blank draft', 30_000)
+    const mAfterBrowse = sessionHistoryCounts(dshHome, mSession)
+    assert(mAfterBrowse.accepted === 0 && mAfterBrowse.turnStarts === 0,
+      `history H6 M: /new arrow browsing submitted or started a Turn: ${JSON.stringify(mAfterBrowse)}`)
+
+    const eIdentity = {
+      sessionId: eSession,
+      messageId: eAccepted.message.id,
+      firstEventSeq: eAccepted.event.seq,
+      text: eText,
+    }
+    await scene.exitC1Client(nClient, 'history H6 blank Client exit')
+    await scene.stopC1Host(h6Host.host)
+    await scene.awaitSceneSeatFree()
+    trace('host-history-search/rbs-h6', {
+      candidateSha256: context.candidateSha256,
+      hostPid: h6Host.ready.pid,
+      hostInstanceId: h6Host.ready.localHost?.instanceId,
+      clientPid: nClientResult.ready.pid,
+      directoryDDigest: sha256(directoryD),
+      directoryEDigest: sha256(directoryE),
+      frames: {
+        blankEditable: { ...nEditableFrame, sessionId: nSession, counts: nInitial.counts },
+        ctrlRDirectory: { ...nDirectoryFrameWitness, sessionId: nSession, counts: nAfterRestore },
+        acceptedSession: { ...nSessionFrameWitness, sessionId: nSession, counts: nAfterAcceptance },
+      },
+      occurrenceIdentityDigest: sha256(JSON.stringify({ d: expectedD, e: eIdentity, n: nOwnIdentity })),
+      dSession,
+      dCandidates: expectedD,
+      eSession,
+      eCandidate: eIdentity,
+      nSession,
+      nInitial: nInitial.counts,
+      nWitness: blankWitnessEvidence(nWitness),
+      nAfterRestore,
+      nAfterBrowse,
+      nOwn: nOwnIdentity,
+      nOwnEventType: nOwn.event.type,
+      nAfterAcceptance,
+      nAfterWitness: blankWitnessEvidence(nAfterWitness),
+      mSession,
+      mInitial: mInitial.counts,
+      mWitness: blankWitnessEvidence(mWitness),
+      mAfterRestore,
+      mAfterBrowse,
+      quiesced: true,
+    })
 
     // W06: the active derived store is v3, private and profile-local; the
     // legacy v1 file set stayed byte/mode/inode identical.
@@ -1489,6 +1805,9 @@ export async function runHostHistorySearch(context) {
       v3UserVersion: derived.userVersion,
       v3Proofs: derived.proofs,
       legacyV1Untouched: true,
+      blankDirectoryBorrow: true,
+      blankDirectoryRevokedAfterAcceptance: true,
+      newBlankBorrowAfterStartedSession: true,
       hostLogs: [logA, logB, logC, logD],
       quiesced: true,
     })

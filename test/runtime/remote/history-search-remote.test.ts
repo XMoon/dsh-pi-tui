@@ -19,6 +19,7 @@ import {
 } from '../../../src/runtime/remote/history-search-remote.ts'
 import type { RemoteConnectionGenerationSource } from '../../../src/runtime/remote/session-reader-remote.ts'
 import type {
+  HistoryBlankDirectoryRecallRequest,
   HistoryReadTextRequest,
   HistorySearchRequest,
   HistorySessionRecallRequest,
@@ -33,6 +34,7 @@ const READ: HistoryReadTextRequest = {
   limit: 16,
 }
 const RECALL: HistorySessionRecallRequest = { sessionId: 's1' }
+const BLANK: HistoryBlankDirectoryRecallRequest = { sessionId: 'blank', cwd: '/repo/d' }
 
 function generationOf(id: string): RemoteConnectionGenerationSource {
   const current = { id }
@@ -51,6 +53,7 @@ function namespaceOf(overrides: Partial<RemoteHistorySearchNamespace>): RemoteHi
     search: async () => ({ ok: true, value: { kind: 'ready', generation: 'g', items: [], nextCursor: null } }),
     readText: async () => ({ ok: true, value: { kind: 'ready', chunk: 'x', nextOffset: null, contentLength: 1 } }),
     readSessionRecall: async () => ({ ok: true, value: { kind: 'ready', sessionId: 's1', items: [] } }),
+    readBlankDirectoryRecall: async () => ({ ok: true, value: { kind: 'ready', sessionId: 'blank', cwd: '/repo/d', items: [] } }),
     ...overrides,
   }
 }
@@ -63,6 +66,8 @@ test('a missing private namespace is a truthful service-missing answer', async (
     { kind: 'unavailable', reason: 'service-missing' })
   assert.deepEqual(await port.readSessionRecall(RECALL, new AbortController().signal),
     { kind: 'unavailable', reason: 'service-missing' })
+  assert.deepEqual(await port.readBlankDirectoryRecall(BLANK, new AbortController().signal),
+    { kind: 'unavailable', reason: 'service-missing' })
 })
 
 test('a mounted namespace without the new method is service-missing, never an empty success', async () => {
@@ -71,6 +76,65 @@ test('a mounted namespace without the new method is service-missing, never an em
   const port = new RemoteHistorySearchPort(namespace, generationOf('g'))
   assert.deepEqual(await port.readSessionRecall(RECALL, new AbortController().signal),
     { kind: 'unavailable', reason: 'service-missing' })
+})
+
+test('a mounted namespace without blank-directory recall is service-missing, never ready-empty', async () => {
+  const namespace = namespaceOf({})
+  delete (namespace as { readBlankDirectoryRecall?: unknown }).readBlankDirectoryRecall
+  const port = new RemoteHistorySearchPort(namespace, generationOf('g'))
+  assert.deepEqual(await port.readBlankDirectoryRecall(BLANK, new AbortController().signal),
+    { kind: 'unavailable', reason: 'service-missing' })
+})
+
+test('the blank-directory answer crosses unchanged and preserves its method receiver', async () => {
+  const namespace = namespaceOf({
+    async readBlankDirectoryRecall(this: unknown, request, signal) {
+      assert.equal(this, namespace)
+      assert.deepEqual(request, BLANK)
+      assert.equal(signal, controller.signal)
+      return {
+        ok: true,
+        value: {
+          kind: 'ready', sessionId: 'blank', cwd: '/repo/d',
+          items: [{ sessionId: 'source', messageId: 'm1', firstEventSeq: 0, text: 'borrowed' }],
+        },
+      }
+    },
+  })
+  const controller = new AbortController()
+  const port = new RemoteHistorySearchPort(namespace, generationOf('g'))
+  assert.deepEqual(await port.readBlankDirectoryRecall(BLANK, controller.signal), {
+    kind: 'ready', sessionId: 'blank', cwd: '/repo/d',
+    items: [{ sessionId: 'source', messageId: 'm1', firstEventSeq: 0, text: 'borrowed' }],
+  })
+})
+
+test('a blank-directory answer is discarded on generation replacement and caller abort', async () => {
+  let generation = { id: 'g1' }
+  const source: RemoteConnectionGenerationSource = {
+    getSnapshot: () => generation,
+    subscribe: () => () => {},
+  }
+  let resolveBlank: ((value: { ok: true; value: { kind: 'ready'; sessionId: string; cwd: string; items: never[] } }) => void) | undefined
+  const port = new RemoteHistorySearchPort(namespaceOf({
+    readBlankDirectoryRecall: async () => await new Promise(resolve => { resolveBlank = resolve }),
+  }), source)
+  const pending = port.readBlankDirectoryRecall(BLANK, new AbortController().signal)
+  generation = { id: 'g2' }
+  resolveBlank?.({ ok: true, value: { kind: 'ready', sessionId: 'blank', cwd: '/repo/d', items: [] } })
+  await assert.rejects(pending, RemoteHistorySearchSupersededError)
+
+  let calls = 0
+  const aborted = new AbortController()
+  aborted.abort()
+  const refused = new RemoteHistorySearchPort(namespaceOf({
+    readBlankDirectoryRecall: async () => {
+      calls += 1
+      return { ok: true, value: { kind: 'not-eligible' } }
+    },
+  }), generationOf('g'))
+  await assert.rejects(refused.readBlankDirectoryRecall(BLANK, aborted.signal), { name: 'AbortError' })
+  assert.equal(calls, 0)
 })
 
 test('the session-recall answer crosses unchanged and preserves its method receiver', async () => {
