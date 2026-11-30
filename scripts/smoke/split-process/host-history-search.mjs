@@ -1652,7 +1652,9 @@ export async function runHostHistorySearch(context) {
     nClient.send('\x15')
     await waitForComposerDraft(nClient, '', 'history H6 N browse draft cleared', 30_000)
 
-    await submitPrompt(nClient, ownText)
+    nClient.send(ownText)
+    await waitForComposerDraft(nClient, ownText, 'history H6 N first ordinary input ready')
+    nClient.send('\r')
     const nOwn = await waitForAcceptedMessage(dshHome, nSession, ownText, 'history H6 N first durable acceptance')
     await waitForHostSessionEvent(dshHome, nSession, event => event.type === 'turn/start', 'history H6 N first Turn started')
     const nAfterAcceptance = sessionHistoryCounts(dshHome, nSession)
@@ -1663,6 +1665,7 @@ export async function runHostHistorySearch(context) {
     }, 'history H6 N accepted witness')
     assert(nAfterWitness.kind === 'not-eligible',
       `history H6 N: accepted Session still qualified for borrowing: ${JSON.stringify(nAfterWitness)}`)
+    await waitForComposerDraft(nClient, '', 'history H6 N accepted settlement clears the composer', 30_000)
     const nSessionResult = await restoreHistoryScope({
       client: nClient, dshHome, sessionId: nSession, scope: '[Current Session]',
       target: ownText, forbidden: [dOlderText, dNewestText, eText], label: 'history H6 N Session-only Ctrl+R',
