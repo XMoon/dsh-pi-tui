@@ -8933,6 +8933,7 @@ export class TuiApp {
       // never unshift an independent editor row that the authoritative root no
       // longer projects.
       this.restoreEditorRecall(false)
+      this.refreshComposerPlaceholder()
       return undefined
     }
     this.editor.addToHistory(trimmed)
@@ -8949,6 +8950,7 @@ export class TuiApp {
   reseedInputRecall(): void {
     if (this.memoryRecall === undefined || this.disposed) return
     this.restoreEditorRecall(true)
+    this.refreshComposerPlaceholder()
   }
 
   /** A real recall-root scope change: replace the disposable editor mirror
@@ -8958,6 +8960,7 @@ export class TuiApp {
   resetInputRecallScope(): void {
     if (this.memoryRecall === undefined || this.disposed) return
     this.restoreEditorRecall(false)
+    this.refreshComposerPlaceholder()
   }
 
   /** The selected recall authority's newest-first projection. */
@@ -9005,6 +9008,7 @@ export class TuiApp {
         this.editor.setInputMode(browseDraft.mode)
       }
     }
+    this.refreshComposerPlaceholder()
   }
 
   /**
@@ -18554,6 +18558,8 @@ export class TuiApp {
 
   /** The current plan-mode composer hint (undefined = none). */
   private planHint: string | undefined
+  /** The exact render-time placeholder currently installed in the host editor. */
+  private composerPlaceholder: string | undefined
 
   /** Re-derive the composer plan hint from the COMMITTED collaboration fact
    * (the official plan projection's effective/pending state) and repaint the
@@ -18578,11 +18584,19 @@ export class TuiApp {
   private refreshComposerPlaceholder(): void {
     if (this.viewerMode !== undefined) return
     const hint = this.planHint
+      ?? (this.memoryRecall?.source() === 'directory' ? '↑↓ Directory history' : undefined)
+    if (hint === this.composerPlaceholder) return
     if (hint === undefined) {
       this.clearViewerPlaceholder()
-      return
+    } else {
+      this.setViewerPlaceholder(hint)
     }
-    this.editor.setPlaceholder(hint)
+    // A late async recall proof changes only the render-time placeholder; no
+    // editor document event is guaranteed to repaint it. Defer the initial
+    // constructor projection until the surface geometry has been installed.
+    queueMicrotask(() => {
+      if (!this.disposed) this.requestRender()
+    })
   }
 
   /**
@@ -19229,11 +19243,13 @@ export class TuiApp {
    * only — it is NEVER part of the draft text). A replacement editor in
    * the seat has no placeholder surface; the hint is host-editor-only. */
   private setViewerPlaceholder(text: string): void {
+    this.composerPlaceholder = text
     this.editor.setPlaceholder(text)
   }
 
   /** Clear the host editor's render-time placeholder. */
   private clearViewerPlaceholder(): void {
+    this.composerPlaceholder = undefined
     this.editor.setPlaceholder('')
   }
 
@@ -25695,6 +25711,7 @@ export class TuiApp {
     attemptId: string,
     result: 'accepted' | 'not-accepted' | 'unknown',
     officialRequestId?: string,
+    hostAccepted = true,
   ): void {
     // A disposed surface never settles again. A STOPPED surface (a real
     // stop(), not the external editor's temporary suspension) still completes
@@ -25718,6 +25735,7 @@ export class TuiApp {
       // a refusal keeps its retained draft as the live document across the
       // round trip.
       if (result === 'accepted') {
+        if (hostAccepted) this.memoryRecall?.revokeDirectory()
         // Feature History PR2-A: the process memory is a LOGICAL owner, not a
         // physical effect, so its row commits now, in the same accepted
         // stack as a live settlement. The deferred record then carries only
@@ -25728,6 +25746,7 @@ export class TuiApp {
       return
     }
     if (result === 'accepted') {
+      if (hostAccepted) this.memoryRecall?.revokeDirectory()
       // The accepted occurrence is what the editor's ↑ recall records. Order:
       // remember FIRST (the text is still available), then the clear.
       if (hold.remember) {
@@ -25742,6 +25761,9 @@ export class TuiApp {
           this.editor.addToHistory(hold.text.trim())
           this.historyRecall!.rememberAccepted(hold.text)
         }
+      } else if (hostAccepted && this.memoryRecall !== undefined) {
+        this.restoreEditorRecall(true)
+        this.refreshComposerPlaceholder()
       }
       this.clearSubmittedDraft()
       this.resetEditorMode()

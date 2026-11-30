@@ -60,6 +60,7 @@ import type { LocalClientTransport } from './local-transport.ts'
 import type { ProfileDaemonAdmin } from './local-profile-daemon-admin.ts'
 import type { SplitClientInteractionDeliveryOwner } from './client-interaction-delivery.ts'
 import {
+  parseHistoryBlankDirectoryRecallRequest,
   parseHistoryReadTextRequest,
   parseHistorySessionRecallRequest,
   parseHistorySearchRequest,
@@ -1856,6 +1857,16 @@ async function startSurfaceLocalClient(
             const result = await domains.remote.piTuiHistorySearch.readText(exact)
             if (!result.ok) {
               emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the history-read request' })
+              return
+            }
+            emit({ phase: 'result', answer: result.value })
+            return
+          }
+          if (op === 'readBlankDirectoryRecall') {
+            const exact = parseHistoryBlankDirectoryRecallRequest(input)
+            const result = await domains.remote.piTuiHistorySearch.readBlankDirectoryRecall(exact)
+            if (!result.ok) {
+              emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the blank-directory recall request' })
               return
             }
             emit({ phase: 'result', answer: result.value })

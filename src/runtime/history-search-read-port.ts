@@ -2,7 +2,7 @@
  * The narrow Remote accepted-history read seam.
  *
  * It is the transport-neutral shape the application presentation bundle exposes
- * to the Client-local search owner: two strict wire requests and the Host's own
+ * to the Client-local search owner: strict wire requests and the Host's own
  * typed answer unions. It names no Client object, no transport and no Host
  * service, so `app/**` can carry the capability without importing the Remote
  * implementation.
@@ -11,6 +11,8 @@
  */
 
 import type {
+  HistoryBlankDirectoryRecallRequest,
+  HistoryBlankDirectoryRecallResponse,
   HistoryReadTextRequest,
   HistoryReadTextResponse,
   HistorySearchRequest,
@@ -27,4 +29,9 @@ export interface HistorySearchReadPort {
     request: HistorySessionRecallRequest,
     signal: AbortSignal,
   ): Promise<HistorySessionRecallResponse>
+  /** Optional on older Hosts; absence is a truthful unavailable capability. */
+  readBlankDirectoryRecall?(
+    request: HistoryBlankDirectoryRecallRequest,
+    signal: AbortSignal,
+  ): Promise<HistoryBlankDirectoryRecallResponse>
 }

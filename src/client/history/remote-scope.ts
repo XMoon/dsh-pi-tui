@@ -17,9 +17,16 @@ export interface RemoteHistoryDirectoryState {
   readonly reason?: string
 }
 
+export interface RemoteHistoryBlankDirectoryPreference {
+  readonly sessionId: string
+  readonly cwd: string
+}
+
 export interface RemoteHistoryOpenScope {
   /** The already-decided default Scope for this open. */
   readonly initialScope: 'session' | 'all'
+  /** Optional positive Host proof for a blank ordinary Session. */
+  blankDirectory?(): RemoteHistoryBlankDirectoryPreference | undefined
   directory(): RemoteHistoryDirectoryState
   isCurrent(): boolean
   subscribe(listener: () => void): () => void

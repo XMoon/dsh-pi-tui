@@ -85,6 +85,36 @@ export type HistorySessionRecallResponse =
   | { readonly kind: 'incomplete'; readonly reason: HistorySearchIncompleteReason }
   | { readonly kind: 'unavailable'; readonly reason: HistorySearchUnavailableReason }
 
+/** One exact blank Session plus its already-proven effective Host directory. */
+export interface HistoryBlankDirectoryRecallRequest {
+  readonly sessionId: string
+  readonly cwd: string
+}
+
+/** One borrowed directory occurrence; its original Session provenance is retained. */
+export interface HistoryBlankDirectoryRecallItem {
+  readonly sessionId: string
+  readonly messageId: string
+  readonly firstEventSeq: number
+  readonly text: string
+}
+
+/**
+ * Qualified temporary directory recall for a genuinely blank live Session.
+ * `ready.items=[]` is a proven empty directory; unknown authority is never that.
+ */
+export type HistoryBlankDirectoryRecallResponse =
+  | {
+    readonly kind: 'ready'
+    readonly sessionId: string
+    readonly cwd: string
+    readonly items: readonly HistoryBlankDirectoryRecallItem[]
+  }
+  | { readonly kind: 'not-eligible' }
+  | { readonly kind: 'loading' }
+  | { readonly kind: 'incomplete'; readonly reason: HistorySearchIncompleteReason }
+  | { readonly kind: 'unavailable'; readonly reason: HistorySearchUnavailableReason }
+
 /** Bounded first-cold-round progress: settled expected IDs out of the fixed roster. */
 export interface HistorySearchProgress {
   /** Expected IDs currently queryable; may decrease when a source is revoked. */

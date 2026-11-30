@@ -2331,10 +2331,47 @@ export function applyRunnerWithRuntime(
      */
     let recallSeedAbort: AbortController | undefined
     let recallSeedFlight = 0
+    /** Optional Directory admission is fenced separately from the Session seed. */
+    let recallBorrowAbort: AbortController | undefined
+    let recallBorrowGeneration = 0
+    let recallRecoveryPending = false
+    /** One deferred reproof, consumed by the next seed admission. */
+    let recallReseedAfterFlight = false
     let recallSeedGenerationUnsubscribe: (() => void) | undefined
-    const cancelRemoteRecallSeed = (): void => {
+    let remoteDirectoryPreference: {
+      readonly capture: ReturnType<typeof createRemoteHistoryOpenScope>
+      readonly unsubscribeCapture: () => void
+      readonly unsubscribePreference: () => void
+    } | undefined
+    const retireRemoteDirectoryPreference = (reseat = true): void => {
+      const lease = remoteDirectoryPreference
+      if (lease === undefined) return
+      remoteDirectoryPreference = undefined
+      const revoked = inputRecall?.revokeDirectory(false) === true
+      lease.unsubscribePreference()
+      lease.unsubscribeCapture()
+      lease.capture.dispose()
+      if (revoked && reseat && !cleanedUp) surface.display.reseedInputRecall()
+    }
+    const cancelRemoteRecallSeed = (reseat = true): void => {
+      retireRemoteDirectoryPreference(reseat)
+      recallBorrowAbort?.abort()
+      recallBorrowAbort = undefined
       recallSeedAbort?.abort()
       recallSeedAbort = undefined
+    }
+    /**
+     * A measured recovery invalidates BOTH an installed borrow and an admission
+     * still in flight, without cancelling the original Session seed. Only the
+     * current ACK may admit one fresh reproof.
+     */
+    const invalidateRecallBorrowForRecovery = (): void => {
+      recallBorrowGeneration += 1
+      recallBorrowAbort?.abort()
+      recallBorrowAbort = undefined
+      retireRemoteDirectoryPreference()
+      recallRecoveryPending = true
+      recallReseedAfterFlight = true
     }
     const waitRecallRetry = async (delayMs: number, signal: AbortSignal): Promise<void> => {
       signal.throwIfAborted()
@@ -2350,25 +2387,60 @@ export function applyRunnerWithRuntime(
         signal.addEventListener('abort', onAbort, { once: true })
       })
     }
+    const isAcceptedHostInput = (event: unknown): boolean => {
+      if (typeof event !== 'object' || event === null) return false
+      const record = event as { readonly type?: unknown; readonly data?: unknown }
+      if (record.type === 'turn/start') return true
+      if (record.type !== 'user/message' && record.type !== 'agent/inbox/spliced') return false
+      if (typeof record.data !== 'object' || record.data === null) return false
+      const data = record.data as { readonly source?: { readonly kind?: unknown }; readonly inserted?: unknown }
+      if (record.type === 'user/message') return data.source?.kind === 'user'
+      return Array.isArray(data.inserted) && data.inserted.some(item =>
+        typeof item === 'object' && item !== null
+        && (item as { readonly source?: { readonly kind?: unknown } }).source?.kind === 'user')
+    }
     const scheduleRemoteRecallSeed = (sessionId: string): void => {
       const port = remoteSources?.historySearch as HistorySearchReadPort | undefined
-      if (inputRecall === undefined || port === undefined || cleanedUp || lifecycleController.signal.aborted) return
+      const sessionFacts = remoteSources?.sessionFacts
+      if (inputRecall === undefined || port === undefined || sessionFacts === undefined
+        || cleanedUp || lifecycleController.signal.aborted) return
+      if (recallRecoveryPending) {
+        recallReseedAfterFlight = true
+        return
+      }
       cancelRemoteRecallSeed()
+      // A deferred reproof from a refold or an in-flight acceptance is consumed
+      // by THIS admission, never scheduled again when the old flight settles.
+      recallReseedAfterFlight = false
       const flight = ++recallSeedFlight
       const ownerGeneration = ownership.generation()
       const carrier = recallCarrierOf(sessionId)
+      const borrowGeneration = recallBorrowGeneration
+      const acceptedEpoch = inputRecall.hostAcceptanceEpoch()
       const controller = new AbortController()
       recallSeedAbort = controller
       const signal = AbortSignal.any([controller.signal, lifecycleController.signal])
-      const isCurrent = (): boolean => !cleanedUp
-        && recallSeedAbort === controller
-        && flight === recallSeedFlight
+      // The ORIGINAL Session seed keeps the existing same-scope merge contract:
+      // owner/carrier currentness only. Acceptance disqualifies only the OPTIONAL
+      // directory borrow below, never already-admitted Host history.
+      const isOwnerCurrent = (): boolean => !cleanedUp
         && ownership.currentSessionId() === sessionId
         && ownership.generation() === ownerGeneration
         && Object.is(recallCarrierOf(sessionId).connection, carrier.connection)
         && Object.is(recallCarrierOf(sessionId).binding, carrier.binding)
+      const isBorrowCurrent = (): boolean => isOwnerCurrent()
+        && recallBorrowGeneration === borrowGeneration
+        && acceptedEpoch === 0
+        && inputRecall.hostAcceptanceEpoch() === acceptedEpoch
+        && sessionFacts.mainViewRetained(sessionId)
+      const isCurrent = (): boolean => isOwnerCurrent()
+        && recallSeedAbort === controller
+        && flight === recallSeedFlight
       runDetached('remote session recall seed', async () => {
         let retryMs = 1000
+        let directoryCapture: ReturnType<typeof createRemoteHistoryOpenScope> | undefined
+        let unsubscribeDirectory: (() => void) | undefined
+        let borrowController: AbortController | undefined
         try {
           for (;;) {
             const answer = await port.readSessionRecall({ sessionId }, signal)
@@ -2382,6 +2454,76 @@ export function applyRunnerWithRuntime(
               }
               inputRecall.applySeed(answer.items, sessionId)
               surface.display.reseedInputRecall()
+              if (answer.items.length === 0 && port.readBlankDirectoryRecall !== undefined && isBorrowCurrent()) {
+                borrowController = new AbortController()
+                recallBorrowAbort = borrowController
+                const borrowSignal = AbortSignal.any([signal, borrowController.signal])
+                directoryCapture = createRemoteHistoryOpenScope({
+                  sessionId,
+                  isScopeCurrent: isBorrowCurrent,
+                  sessionFacts,
+                  workspaceFacts: backend.sessionWorkspaceFacts,
+                  workspaceIntent: undefined,
+                  inputRecall,
+                  diag,
+                })
+                const capture = directoryCapture
+                await new Promise<void>((resolve, reject) => {
+                  const cleanup = (): void => {
+                    borrowSignal.removeEventListener('abort', onAbort)
+                    unsubscribeDirectory?.()
+                    unsubscribeDirectory = undefined
+                  }
+                  const onAbort = (): void => {
+                    cleanup()
+                    reject(borrowSignal.reason instanceof Error ? borrowSignal.reason : new Error('directory recall capture aborted'))
+                  }
+                  const settled = (): void => {
+                    const state = capture.directory()
+                    // Only `directory-checking` is a pending state. A terminal
+                    // unavailable reason must settle the wait, not hold the
+                    // flight and its observations until an unrelated abort.
+                    if (!state.available && state.reason === 'directory-checking' && capture.isCurrent()) return
+                    cleanup()
+                    resolve()
+                  }
+                  borrowSignal.addEventListener('abort', onAbort, { once: true })
+                  unsubscribeDirectory = capture.subscribe(settled)
+                  settled()
+                })
+                if (!isCurrent() || !capture.isCurrent()) return
+                const cwd = capture.directory().cwd
+                if (cwd === undefined) return
+                for (;;) {
+                  const directory = await port.readBlankDirectoryRecall({ sessionId, cwd }, borrowSignal)
+                  borrowSignal.throwIfAborted()
+                  if (!isCurrent() || !capture.isCurrent()) return
+                  if (directory.kind === 'ready') {
+                    if (directory.sessionId !== sessionId || directory.cwd !== cwd) {
+                      diag.error('remote blank directory recall answered for another scope', {})
+                      return
+                    }
+                    const unsubscribeCapture = capture.subscribe(() => {
+                      if (!capture.isCurrent() && inputRecall.revokeDirectory(false)) {
+                        surface.display.reseedInputRecall()
+                      }
+                    })
+                    const unsubscribePreference = inputRecall.subscribe(() => {
+                      if (inputRecall.directoryPreference() === undefined) retireRemoteDirectoryPreference(false)
+                    })
+                    remoteDirectoryPreference = { capture, unsubscribeCapture, unsubscribePreference }
+                    directoryCapture = undefined
+                    if (!isCurrent() || !isBorrowCurrent() || !capture.isCurrent()) return
+                    inputRecall.applyDirectory(directory.items, sessionId, cwd)
+                    if (recallBorrowAbort === borrowController) recallBorrowAbort = undefined
+                    surface.display.reseedInputRecall()
+                    return
+                  }
+                  if (directory.kind !== 'loading') return
+                  await waitRecallRetry(retryMs, borrowSignal)
+                  retryMs = Math.min(retryMs * 2, 10_000)
+                }
+              }
               return
             }
             if (answer.kind !== 'loading') {
@@ -2397,7 +2539,13 @@ export function applyRunnerWithRuntime(
           if (signal.aborted || error instanceof RemoteHistorySearchSupersededError) return
           diag.warn('remote session recall read failed', { session: sessionId, error: safeErrorMessage(error) })
         } finally {
+          const reproofNeeded = recallReseedAfterFlight && recallSeedAbort === controller
           if (recallSeedAbort === controller) recallSeedAbort = undefined
+          if (recallBorrowAbort === borrowController) recallBorrowAbort = undefined
+          unsubscribeDirectory?.()
+          directoryCapture?.dispose()
+          if (reproofNeeded && !cleanedUp && ownership.currentSessionId() === sessionId
+            && ownership.generation() === ownerGeneration) scheduleRemoteRecallSeed(sessionId)
         }
       }, { diag, sessionId: () => sessionId })
     }
@@ -2409,7 +2557,12 @@ export function applyRunnerWithRuntime(
         // A carrier rollover is a DIFFERENT scope even while sessionless: the
         // old carrier's local rows and the mounted mirror are discarded before
         // the new generation is read (never inferred same Host).
-        if (bindRecallScope(sessionId)) surface.display.resetInputRecallScope()
+        const rebound = bindRecallScope(sessionId)
+        if (rebound) {
+          recallBorrowGeneration += 1
+          recallRecoveryPending = false
+          surface.display.resetInputRecallScope()
+        }
         if (sessionId !== undefined && remoteIngressHandle !== undefined) scheduleRemoteRecallSeed(sessionId)
       })
     }
@@ -2440,6 +2593,9 @@ export function applyRunnerWithRuntime(
       herdrReporter?.setQualified(false)
       disposeRemoteInitRetry()
       cancelRemoteRecallSeed()
+      recallBorrowGeneration += 1
+      recallRecoveryPending = false
+      recallReseedAfterFlight = false
       // Keep the generation observer alive across owner/init replacement: it
       // IS the root's rollover signal. It is released only at the final
       // lifecycle abort, where the same disposal also runs.
@@ -2502,6 +2658,11 @@ export function applyRunnerWithRuntime(
             const refoldOwner = ownership.owner()
             const refoldGeneration = ownership.generation()
             if (cleanedUp || handle === undefined || sessionId === undefined || refoldOwner === undefined) return
+            // A recovery reconcile can reveal facts the early Session seed
+            // never saw. Invalidate an INSTALLED borrow and any pending borrow
+            // admission now; the original Session seed merge stays intact.
+            // A paging reconcile must not revoke a valid borrow.
+            if (remoteRefoldRequest.measure) invalidateRecallBorrowForRecovery()
             // The old window's working-fold proof is VOID: rehydrateFromWindow
             // re-seeds it from the NEW window's fold.
             invalidateWorkingFold()
@@ -2526,6 +2687,8 @@ export function applyRunnerWithRuntime(
                 && ownership.generation() === refoldGeneration) {
                 sessionRuntime.markLiveHydrateReady(refoldOwner, refoldGeneration, outcome.proof.generation)
                 backend.catalog.models.markSessionCurrent?.(sessionId)
+                recallRecoveryPending = false
+                if (recallReseedAfterFlight) scheduleRemoteRecallSeed(sessionId)
               }
               return
             }
@@ -2645,6 +2808,16 @@ export function applyRunnerWithRuntime(
       })
       remoteIngressHandle = remoteSources.liveIngress.subscribe(sessionId, {
         onDurableEvent: (id, event) => {
+          if (id === sessionId && isAcceptedHostInput(event)) {
+            if (inputRecall?.revokeDirectory() === true) surface.display.reseedInputRecall()
+            if (inputRecall?.takeReseedNeeded() === true) {
+              // Do not cancel an original Host seed just because acceptance
+              // landed: it still owns legitimate older rows. Let it settle,
+              // then run exactly one replacement read with the new facts.
+              if (recallSeedAbort === undefined) scheduleRemoteRecallSeed(sessionId)
+              else recallReseedAfterFlight = true
+            }
+          }
           // The discardable working fold advances FIRST: the SAME event's
           // matched compaction settle (inside routeSessionEvent) must observe
           // the live turn boundary synchronously, not a stale hydrate value.
@@ -4861,6 +5034,7 @@ export function applyRunnerWithRuntime(
           sessionFacts: remoteSources.sessionFacts,
           workspaceFacts: backend.sessionWorkspaceFacts,
           workspaceIntent: scope.sessionId === undefined ? workspaceNextIntent : undefined,
+          inputRecall,
           diag,
         })
         return { sessionId: scope.sessionId, isCurrent: () => sessionScope.isCurrent(scope), remote }

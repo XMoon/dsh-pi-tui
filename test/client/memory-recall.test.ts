@@ -63,6 +63,20 @@ test('the scope is the exact carrier+Session; a different one clears and a same 
   assert.deepEqual([...memory.snapshot()], [], 'a same-id A→B→A publish is a different scope, never inferred from the value')
 })
 
+test('Host acceptance is one scope epoch even before a Directory preference exists', () => {
+  const memory = createInputMemoryRecall()
+  memory.bindScope(SCOPE_A)
+  assert.equal(memory.hostAcceptanceEpoch(), 0)
+  memory.revokeDirectory()
+  assert.equal(memory.hostAcceptanceEpoch(), 1, 'acceptance fences an in-flight read even before proof exists')
+  assert.equal(memory.takeReseedNeeded(), true, 'the empty owner requests one Session-only reseed')
+  memory.revokeDirectory()
+  assert.equal(memory.hostAcceptanceEpoch(), 1, 'inbox/user/turn observations of the same acceptance do not mint another epoch')
+  assert.equal(memory.takeReseedNeeded(), false, 'duplicate acceptance evidence cannot request a second reseed')
+  memory.bindScope(SCOPE_B)
+  assert.equal(memory.hostAcceptanceEpoch(), 0, 'a new owner starts a new acceptance epoch')
+})
+
 test('a Host seed follows local occurrences and keeps the Host newest-first order', () => {
   const memory = createInputMemoryRecall()
   memory.bindScope(SCOPE_A)
@@ -188,4 +202,62 @@ test('snapshots are defensive and two memories never share state', () => {
   snapshot.push('mutated by a caller')
   snapshot[0] = 'overwritten by a caller'
   assert.deepEqual([...first.snapshot()], ['only in first'], 'the caller cannot mutate the store through a snapshot')
+})
+
+test('qualified Directory borrowing replaces an empty own projection and keeps ready-empty proof', () => {
+  const memory = createInputMemoryRecall()
+  memory.bindScope(SCOPE_A)
+  memory.applyDirectory([
+    { sessionId: 'peer-a', messageId: 'm1', firstEventSeq: 4, text: 'newest peer' },
+    { sessionId: 'peer-b', messageId: 'm2', firstEventSeq: 2, text: 'older peer' },
+  ], 'session-a', '/repo/host')
+  assert.deepEqual([...memory.snapshot()], ['newest peer', 'older peer'])
+  assert.equal(memory.source(), 'directory')
+  assert.deepEqual(memory.directoryPreference(), { sessionId: 'session-a', cwd: '/repo/host' })
+
+  memory.applyDirectory([], 'session-a', '/repo/host')
+  assert.deepEqual([...memory.snapshot()], ['newest peer', 'older peer'], 'a duplicate answer cannot replace the active borrow')
+  memory.bindScope(SCOPE_B)
+  memory.applyDirectory([], 'session-b', '/repo/other')
+  assert.deepEqual([...memory.snapshot()], [])
+  assert.deepEqual(memory.directoryPreference(), { sessionId: 'session-b', cwd: '/repo/other' }, 'ready-empty is still qualified proof')
+})
+
+test('own local input wins without falsifying blank proof, while Host acceptance revokes both', () => {
+  const memory = createInputMemoryRecall()
+  memory.bindScope(SCOPE_A)
+  memory.applyDirectory([
+    { sessionId: 'peer', messageId: 'm1', firstEventSeq: 1, text: 'borrowed' },
+  ], 'session-a', '/repo/host')
+  memory.remember('/local')
+  assert.deepEqual([...memory.snapshot()], ['/local'])
+  assert.equal(memory.source(), 'own')
+  assert.deepEqual(memory.directoryPreference(), { sessionId: 'session-a', cwd: '/repo/host' }, 'a local-only command does not disprove Host accepted-zero')
+
+  memory.revokeDirectory()
+  assert.equal(memory.directoryPreference(), undefined)
+  assert.equal(memory.takeReseedNeeded(), false, 'existing own recall needs no Session-only reseed')
+  assert.deepEqual([...memory.snapshot()], ['/local'])
+})
+
+test('revocation removes borrowed rows, requests one empty-owner reseed and fences late answers', () => {
+  const memory = createInputMemoryRecall()
+  memory.bindScope(SCOPE_A)
+  memory.applyDirectory([
+    { sessionId: 'peer', messageId: 'm1', firstEventSeq: 1, text: 'borrowed' },
+  ], 'session-a', '/repo/host')
+  memory.revokeDirectory()
+  assert.deepEqual([...memory.snapshot()], [])
+  assert.equal(memory.takeReseedNeeded(), true)
+  assert.equal(memory.takeReseedNeeded(), false, 'the reseed request is consumed once')
+  memory.applyDirectory([
+    { sessionId: 'peer', messageId: 'm2', firstEventSeq: 2, text: 'late borrowed' },
+  ], 'session-b', '/repo/host')
+  assert.deepEqual([...memory.snapshot()], [], 'an answer for another scope cannot revive a revoked projection')
+
+  memory.applySeed(seeded([{ messageId: 'own', text: 'own accepted' }]), 'session-a')
+  memory.applyDirectory([
+    { sessionId: 'peer', messageId: 'm3', firstEventSeq: 3, text: 'other peer' },
+  ], 'session-a', '/repo/host')
+  assert.deepEqual([...memory.snapshot()], ['own accepted'], 'Directory borrowing never mixes with own rows')
 })

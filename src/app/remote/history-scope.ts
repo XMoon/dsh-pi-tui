@@ -21,12 +21,13 @@
 import { isAbsolute } from 'node:path'
 import type { SessionInspectorSource, SessionWorkspaceFactsPort } from '../../runtime/session-workspace-facts-port.ts'
 import { type Diag } from '../../runtime/process/diagnostics.ts'
-import { runDetached } from '../../runtime/process/tasks.ts'
+import { runDetached, runOwned } from '../../runtime/process/tasks.ts'
 import type { WorkspaceNextIntentOwner } from '../session/workspace-next-intent.ts'
 import type {
   RemoteHistoryDirectoryState,
   RemoteHistoryOpenScope,
 } from '../../client/history/remote-scope.ts'
+import type { InputMemoryRecall } from '../../client/history/memory-recall.ts'
 import type { RemoteSessionFacts } from './presentation-source.ts'
 
 export interface RemoteHistoryScopeDeps {
@@ -37,6 +38,7 @@ export interface RemoteHistoryScopeDeps {
   /** The owning port object: its methods may be receiver-sensitive. */
   readonly workspaceFacts: SessionWorkspaceFactsPort
   readonly workspaceIntent: WorkspaceNextIntentOwner | undefined
+  readonly inputRecall?: InputMemoryRecall
   readonly diag: Diag
 }
 
@@ -49,6 +51,7 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
   private invalidated = false
   private unsubscribeFace: (() => void) | undefined
   private unsubscribeIntent: (() => void) | undefined
+  private unsubscribeRecall: (() => void) | undefined
   /** The exact transport token captured at open; re-proved on every read. */
   private transportToken: unknown
   private transportSessionId: string | undefined
@@ -68,12 +71,21 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
     this.deps = deps
     this.initialScope = deps.sessionId === undefined ? 'all' : 'session'
     this.directoryState = initialDirectory
+    if (deps.inputRecall !== undefined) {
+      this.unsubscribeRecall = deps.inputRecall.subscribe(() => { this.publish() })
+    }
     if (deps.sessionId !== undefined) this.observeActiveSession(deps.sessionId)
     else this.observeSessionlessWorkspace()
   }
 
   directory(): RemoteHistoryDirectoryState {
     return this.directoryState
+  }
+
+  blankDirectory(): { readonly sessionId: string; readonly cwd: string } | undefined {
+    if (this.disposed) return undefined
+    const preference = this.deps.inputRecall?.directoryPreference()
+    return preference?.sessionId === this.deps.sessionId ? preference : undefined
   }
 
   isCurrent(): boolean {
@@ -108,6 +120,8 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
     this.unsubscribeFace = undefined
     this.unsubscribeIntent?.()
     this.unsubscribeIntent = undefined
+    this.unsubscribeRecall?.()
+    this.unsubscribeRecall = undefined
     this.unsubscribeConnection?.()
     this.unsubscribeConnection = undefined
     this.inspector?.dispose()
@@ -168,6 +182,7 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
     if (openInspector === undefined) {
       // No official exact cut is available: refuse Directory, keep Session/All.
       this.directoryState = { available: false, reason: 'directory-unavailable' }
+      this.publish()
       return
     }
     const inspector = openInspector.call(this.deps.workspaceFacts, sessionId, (reason) => {
@@ -177,28 +192,38 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
       if (reason === 'source-replaced') this.invalidate('session-transport-replaced')
     })
     this.inspector = inspector
-    runDetached('history open scope inspector', async () => {
-      const result = await inspector.read(this.abort.signal)
+    const settleUnavailable = (): void => {
       if (this.disposed || this.invalidated || this.abort.signal.aborted) return
-      if (result.kind !== 'ready') {
-        this.directoryState = { available: false, reason: 'directory-unavailable' }
-        this.publish()
-        return
-      }
-      if (result.data.sessionId !== sessionId
-        || !facts.isTransportTokenCurrent(sessionId, token)
-        || !this.deps.isScopeCurrent()) {
-        this.invalidate('session-transport-replaced')
-        return
-      }
-      const cwd = result.data.effectiveCwd
-      if (typeof cwd !== 'string' || cwd === '' || !isAbsolute(cwd)) {
-        this.directoryState = { available: false, reason: 'directory-unavailable' }
-        this.publish()
-        return
-      }
-      this.setDirectory({ available: true, cwd })
-    }, { diag: this.deps.diag })
+      this.directoryState = { available: false, reason: 'directory-unavailable' }
+      this.publish()
+    }
+    runOwned('history open scope inspector', () => inspector.read(this.abort.signal), {
+      diag: this.deps.diag,
+      isCancellation: () => this.disposed || this.invalidated || this.abort.signal.aborted,
+      onResult: (result) => {
+        if (this.disposed || this.invalidated || this.abort.signal.aborted) return
+        if (result.kind !== 'ready') {
+          this.directoryState = { available: false, reason: 'directory-unavailable' }
+          this.publish()
+          return
+        }
+        if (result.data.sessionId !== sessionId
+          || !facts.isTransportTokenCurrent(sessionId, token)
+          || !this.deps.isScopeCurrent()) {
+          this.invalidate('session-transport-replaced')
+          return
+        }
+        const cwd = result.data.effectiveCwd
+        if (typeof cwd !== 'string' || cwd === '' || !isAbsolute(cwd)) {
+          this.directoryState = { available: false, reason: 'directory-unavailable' }
+          this.publish()
+          return
+        }
+        this.setDirectory({ available: true, cwd })
+      },
+      onCancel: settleUnavailable,
+      onError: settleUnavailable,
+    })
   }
 
   private observeSessionlessWorkspace(): void {

@@ -6610,6 +6610,86 @@ test('PR2-C: the Host seed and an official rpcId merge through the real editor m
   }
 })
 
+test('a late borrowed Directory source repaints the quiet cue without user input', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'session-a' })
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    await vt.waitForRender()
+    assert.ok(!vt.getViewport().join('\n').includes('↑↓ Directory history'))
+    recall.applyDirectory([
+      { sessionId: 'peer', messageId: 'm1', firstEventSeq: 1, text: 'borrowed prompt' },
+    ], 'session-a', '/repo/host')
+    app.reseedInputRecall()
+    await vt.waitForRender()
+    assert.ok(vt.getViewport().join('\n').includes('↑↓ Directory history'),
+      'the async source-only placeholder change requests its own repaint')
+  } finally {
+    app.stop()
+  }
+})
+
+test('borrowed Directory recall paints the quiet cue and same-owner revocation restores the exact browse draft', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'session-a' })
+  recall.applyDirectory([
+    { sessionId: 'peer', messageId: 'm1', firstEventSeq: 1, text: 'borrowed prompt' },
+  ], 'session-a', '/repo/host')
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    await vt.waitForRender()
+    assert.ok(vt.getViewport().join('\n').includes('↑↓ Directory history'), 'the real Composer paints the borrowed source cue')
+    app.setDraft('prior draft')
+    assert.deepEqual([...app.getInputHistory()], ['borrowed prompt'], 'the mount mirrors the borrowed projection')
+    vt.sendInput('\x1b[H')
+    await vt.waitForRender()
+    vt.sendInput('\x1b[A')
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'borrowed prompt', 'the real ↑ sink recalls the borrowed row')
+
+    recall.revokeDirectory()
+    app.reseedInputRecall()
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'prior draft', 'same-owner source revocation restores the pre-browse draft')
+    assert.ok(!vt.getViewport().join('\n').includes('↑↓ Directory history'), 'the cue disappears with the borrowed pool')
+    assert.equal(recall.takeReseedNeeded(), true, 'an empty owner requests the Session-only reseed after borrowed input disappears')
+    assert.equal(recall.takeReseedNeeded(), false, 'the request is consumed once')
+  } finally {
+    app.stop()
+  }
+})
+
+test('a local-command acceptance keeps blank proof while a true Host acceptance revokes it', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'session-a' })
+  recall.applyDirectory([], 'session-a', '/repo/host')
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    app.setDraft('/local')
+    app.holdSubmission('local-command')
+    app.settleSubmission('local-command', 'accepted', undefined, false)
+    assert.deepEqual(recall.directoryPreference(), { sessionId: 'session-a', cwd: '/repo/host' },
+      'the local command handover is not Host acceptance')
+
+    app.setDraft('true Host input')
+    app.holdSubmission('host-input')
+    app.settleSubmission('host-input', 'accepted')
+    assert.equal(recall.directoryPreference(), undefined, 'true Host acceptance revokes the blank preference')
+    assert.deepEqual([...recall.snapshot()], ['true Host input', '/local'])
+  } finally {
+    app.stop()
+  }
+})
+
 test('PR2-C: a legacy recorded input evicts an older root candidate from the editor ↑ sink too', async () => {
   const vt = new VirtualTerminal(100, 24)
   const recall = createInputMemoryRecall()

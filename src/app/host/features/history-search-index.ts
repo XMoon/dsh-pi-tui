@@ -1191,6 +1191,35 @@ export class HistorySearchIndex {
     return rows.map(occurrenceOfRaw)
   }
 
+  /**
+   * Bounded same-directory full-text recall candidates. Eligibility filters run
+   * before the shared candidate LIMIT; the caller owns trim/`!` normalization
+   * and the actual serialized-envelope budget.
+   */
+  directoryRecallRows(
+    cwd: string,
+    limit: number,
+    maxContentChars: number,
+  ): HistoryOccurrenceRow[] {
+    this.assertOpen()
+    const rows = this.db.prepare(
+      `SELECT session_id, message_id, rpc_id, first_seq, accepted_ms, effective_cwd,
+              content, preview, content_length, content_sha256, has_non_text
+       FROM history_occurrences
+       WHERE effective_cwd = ? AND has_non_text = 0 AND content_length <= ?
+       ORDER BY accepted_ms DESC, session_id ASC, first_seq DESC, message_id ASC
+       LIMIT ?`,
+    ).all(cwd, maxContentChars, limit) as unknown as RawOccurrenceRow[]
+    return rows.map(occurrenceOfRaw)
+  }
+
+  /** Unfiltered accepted-occurrence presence for one exact Session. */
+  hasOccurrences(sessionId: string): boolean {
+    this.assertOpen()
+    return this.db.prepare('SELECT 1 FROM history_occurrences WHERE session_id = ? LIMIT 1')
+      .get(sessionId) !== undefined
+  }
+
   sessionCount(): number {
     this.assertOpen()
     return (this.db.prepare('SELECT COUNT(*) AS count FROM history_sessions').get() as { count: number }).count

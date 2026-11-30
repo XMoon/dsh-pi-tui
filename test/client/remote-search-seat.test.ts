@@ -84,6 +84,7 @@ interface FakeScope {
   readonly scope: RemoteHistoryOpenScope
   setCurrent(current: boolean): void
   setDirectory(next: { available: boolean; cwd?: string; reason?: string }): void
+  setBlank(next: { sessionId: string; cwd: string } | undefined): void
   notify(): void
   readonly disposeCalls: () => number
 }
@@ -91,12 +92,14 @@ interface FakeScope {
 function makeScope(initialScope: 'session' | 'all', directory: { available: boolean; cwd?: string; reason?: string }): FakeScope {
   let current = true
   let dir = directory
+  let blank: { sessionId: string; cwd: string } | undefined
   let disposes = 0
   const listeners = new Set<() => void>()
   return {
     scope: {
       initialScope,
       directory: () => dir,
+      blankDirectory: () => blank,
       isCurrent: () => current,
       subscribe: (listener) => {
         listeners.add(listener)
@@ -106,6 +109,7 @@ function makeScope(initialScope: 'session' | 'all', directory: { available: bool
     },
     setCurrent(next) { current = next },
     setDirectory(next) { dir = next },
+    setBlank(next) { blank = next },
     notify() { for (const listener of [...listeners]) listener() },
     disposeCalls: () => disposes,
   }
@@ -536,4 +540,56 @@ test('a same-id changed row identity restarts its body and a removed selection c
   assert.equal(seat.view().body.kind, 'none')
   assert.equal(seat.view().hasMore, false)
   seat.close()
+})
+
+test('a proven blank Directory is the initial scope and late proof adopts an untouched Session open once', async () => {
+  const read = new FakeRead()
+  read.responses.push({ kind: 'ready', generation: 'g1', items: [item(1, 'directory row')], nextCursor: null })
+  const scope = makeScope('session', { available: true, cwd: '/repo/host' })
+  scope.setBlank({ sessionId: 'session-a', cwd: '/repo/host' })
+  const seat = seatOf(read, scope)
+  seat.open('session', '')
+  await waitFor(() => seat.view().status === 'ready', 'known blank directory')
+  assert.equal(seat.view().scope, 'current')
+  assert.deepEqual(read.calls[0], { scope: 'directory', cwd: '/repo/host', query: '', limit: 25 })
+  seat.close()
+
+  const lateRead = new FakeRead()
+  lateRead.responses.push({ kind: 'ready', generation: 'g1', items: [], nextCursor: null })
+  lateRead.responses.push({ kind: 'ready', generation: 'g1', items: [item(2, 'late directory')], nextCursor: null })
+  const lateScope = makeScope('session', { available: false, reason: 'directory-checking' })
+  const late = seatOf(lateRead, lateScope)
+  late.open('session', '')
+  await waitFor(() => lateRead.calls.length === 1, 'initial Session read')
+  lateScope.setDirectory({ available: true, cwd: '/repo/host' })
+  lateScope.setBlank({ sessionId: 'session-a', cwd: '/repo/host' })
+  lateScope.notify()
+  await waitFor(() => late.view().scope === 'current' && late.view().status === 'ready', 'late adoption')
+  assert.equal(lateRead.calls.length, 2, 'adoption dispatches the real Directory scope once')
+  lateScope.notify()
+  assert.equal(lateRead.calls.length, 2, 'an already-current Directory is not searched again')
+  late.close()
+})
+
+test('query, explicit scope, selection and Retry intent suppress late blank adoption', async () => {
+  for (const action of ['query', 'scope', 'select', 'retry'] as const) {
+    const read = new FakeRead()
+    read.responses.push({ kind: 'ready', generation: 'g1', items: [item(1, 'session row')], nextCursor: null })
+    const scope = makeScope('session', { available: false, reason: 'directory-checking' })
+    const seat = seatOf(read, scope)
+    seat.open('session', '')
+    await waitFor(() => seat.view().status === 'ready', 'initial Session result')
+    if (action === 'query') seat.setQuery('')
+    if (action === 'scope') seat.setScope('session')
+    if (action === 'select') seat.select(seat.view().selectedId!)
+    if (action === 'retry') {
+      read.responses.push({ kind: 'ready', generation: 'g1', items: [], nextCursor: null })
+      seat.retry()
+    }
+    scope.setDirectory({ available: true, cwd: '/repo/host' })
+    scope.setBlank({ sessionId: 'session-a', cwd: '/repo/host' })
+    scope.notify()
+    assert.equal(seat.view().scope, 'session', `${action} preserves the user's Session choice`)
+    seat.close()
+  }
 })

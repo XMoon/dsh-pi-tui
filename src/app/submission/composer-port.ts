@@ -68,5 +68,7 @@ export interface SubmissionComposerPort {
     attemptId: string,
     result: 'accepted' | 'not-accepted' | 'unknown',
     officialRequestId?: string,
+    /** False only for the local-command handover, which is not Host acceptance. */
+    hostAccepted?: boolean,
   ): void
 }

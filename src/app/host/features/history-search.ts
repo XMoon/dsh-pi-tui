@@ -2,13 +2,15 @@
  * The Host-owned accepted-input history search service (`piTuiHistorySearch`).
  *
  * It derives a disposable, profile-local SQLite index from the OFFICIAL rc.5
- * Session event log and serves THREE Owner-only private reads:
+ * Session event log and serves FOUR Owner-only private reads:
  *
  * ```text
  * search(request, signal)             -> bounded preview rows with a keyset cursor
  * readText(request, signal)           -> exact original text chunks by content hash
  * readSessionRecall(request, signal)  -> the bounded newest-first recall window
  *                                        of ONE exact Session (full text)
+ * readBlankDirectoryRecall(request, signal) -> qualified temporary same-directory
+ *                                        full text for a genuinely blank Session
  * ```
  *
  * Authority and lifecycle:
@@ -50,9 +52,12 @@ import {
   encodeHistorySearchCursor,
   historyReadTextChunk,
   historySearchRequestHash,
+  parseHistoryBlankDirectoryRecallRequest,
   parseHistoryReadTextRequest,
   parseHistorySearchRequest,
   parseHistorySessionRecallRequest,
+  type HistoryBlankDirectoryRecallItem,
+  type HistoryBlankDirectoryRecallResponse,
   type HistoryReadTextResponse,
   type HistorySearchIncompleteReason,
   type HistorySearchRequest,
@@ -164,6 +169,14 @@ export interface HistorySearchObservationLike {
 export interface HistorySearchLiveSessionLike {
   readonly id: unknown
   readonly header: HistorySearchSessionHeaderLike
+  /** Official live fork cut; older structural corpus fixtures may omit it. */
+  readonly inheritedEventCount?: number
+}
+
+/** The two official turn-boundary facts required for blank eligibility. */
+export interface HistoryTurnBoundaryLike {
+  readonly openTurnStartSeq: number | null
+  readonly lastTurn: number
 }
 
 /**
@@ -213,6 +226,11 @@ export type PiTuiHistorySearchHostDeps = {
   sessionQuery(): HistorySearchQueryLike | undefined
   /** The existing Host `sessions` registry; the live half of the official corpus. */
   sessions(): HistorySearchSessionsLike | undefined
+  /**
+   * Optional official blank-boundary read. The composition resolves the exact
+   * live Agent and proves `agent.session === session` before calling the registry.
+   */
+  turnBoundaryOf?(session: HistorySearchLiveSessionLike): HistoryTurnBoundaryLike | undefined
   /**
    * Optional pass-scoped qualification of the ACTUAL official persistence
    * runtime. A Host fixture without it keeps the ordinary official replay path
@@ -901,6 +919,121 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
     runSignal.throwIfAborted()
     this.assertSameLiveInvocation(invocation)
     return { kind: 'ready', sessionId: exact.sessionId, items }
+  }
+
+  /**
+   * Qualified temporary directory recall for one exact blank live Session. The
+   * global index must already be complete; target proof, unfiltered EXISTS and
+   * the bounded directory query then run in ONE synchronous read cut.
+   */
+  async readBlankDirectoryRecall(
+    request: unknown,
+    signal: AbortSignal,
+  ): Promise<HistoryBlankDirectoryRecallResponse> {
+    const invocation = this.requireOwner(signal)
+    const exact = parseHistoryBlankDirectoryRecallRequest(request)
+    const runSignal = this.liveSignal(signal, invocation)
+    runSignal.throwIfAborted()
+    if (this.disposed) return { kind: 'unavailable', reason: 'index-unavailable' }
+    await this.awaitWrites(runSignal)
+    runSignal.throwIfAborted()
+    this.assertSameLiveInvocation(invocation)
+    this.observeCoverageBasis()
+    const stateAnswer = this.stateAnswer()
+    if (stateAnswer !== undefined) return stateAnswer
+
+    const cwd = normalizeHistoryCwd(exact.cwd)
+    if (cwd === null) return { kind: 'unavailable', reason: 'index-unavailable' }
+    const sessions = this.deps.sessions()
+    const readBoundary = this.deps.turnBoundaryOf
+    if (sessions === undefined || readBoundary === undefined) {
+      return { kind: 'unavailable', reason: 'service-missing' }
+    }
+    const liveSession = sessions.get(exact.sessionId)
+    if (liveSession === undefined) return { kind: 'unavailable', reason: 'service-missing' }
+    const boundary = readBoundary(liveSession)
+    if (boundary === undefined) return { kind: 'unavailable', reason: 'service-missing' }
+    if (liveSession.header.origin === 'subagent') return { kind: 'not-eligible' }
+    if (
+      typeof liveSession.inheritedEventCount !== 'number'
+      || !Number.isSafeInteger(liveSession.inheritedEventCount)
+      || liveSession.inheritedEventCount < 0
+    ) {
+      return { kind: 'unavailable', reason: 'service-missing' }
+    }
+    if (liveSession.inheritedEventCount > 0) return { kind: 'not-eligible' }
+    if (boundary.openTurnStartSeq !== null || boundary.lastTurn !== 0) {
+      return { kind: 'not-eligible' }
+    }
+
+    const index = this.requireIndex()
+    const checkpoint = index.checkpointOf(exact.sessionId)
+    if (checkpoint === undefined || checkpoint.dirty || checkpoint.uncertainSources !== 0) {
+      return { kind: 'loading' }
+    }
+    if (
+      checkpoint.headerHash !== sessionHeaderHash(liveSession.header)
+      || checkpoint.inheritedCut !== liveSession.inheritedEventCount
+      || normalizeHistoryCwd(checkpoint.effectiveCwd) !== cwd
+    ) {
+      return { kind: 'unavailable', reason: 'index-unavailable' }
+    }
+    if (
+      this.sourceFaulted
+      || this.indexFaulted
+      || this.pending.has(exact.sessionId)
+      || this.heldPending.has(exact.sessionId)
+      || this.droppedAccepted.has(exact.sessionId)
+      || this.reconcilePending.has(exact.sessionId)
+      || this.activeCandidates.has(exact.sessionId)
+      || this.sessionRepairFlights.has(exact.sessionId)
+      || this.disposalRequests.has(exact.sessionId)
+      || this.rebuildRequests.has(exact.sessionId)
+    ) {
+      return { kind: 'loading' }
+    }
+    // This presence probe is deliberately UNFILTERED: attachment-only, shell,
+    // blank and overlong accepted inputs all revoke blank eligibility.
+    if (index.hasOccurrences(exact.sessionId)) return { kind: 'not-eligible' }
+    const rows = index.directoryRecallRows(
+      cwd,
+      HISTORY_SESSION_RECALL_LIMIT,
+      HISTORY_SESSION_RECALL_MAX_TEXT_CHARS,
+    )
+    const items: HistoryBlankDirectoryRecallItem[] = []
+    for (const row of rows) {
+      const text = row.content.trim()
+      if (text === '' || text.startsWith('!')) continue
+      const item: HistoryBlankDirectoryRecallItem = {
+        sessionId: row.sessionId,
+        messageId: row.messageId,
+        firstEventSeq: row.firstEventSeq,
+        text,
+      }
+      const candidate: HistoryBlankDirectoryRecallResponse = {
+        kind: 'ready',
+        sessionId: exact.sessionId,
+        cwd: exact.cwd,
+        items: [...items, item],
+      }
+      if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > HISTORY_SESSION_RECALL_MAX_BYTES) continue
+      items.push(item)
+    }
+
+    runSignal.throwIfAborted()
+    this.assertSameLiveInvocation(invocation)
+    this.observeCoverageBasis()
+    const finalState = this.stateAnswer()
+    if (finalState !== undefined) return finalState
+    if (this.deps.sessions()?.get(exact.sessionId) !== liveSession) {
+      return { kind: 'unavailable', reason: 'index-unavailable' }
+    }
+    const finalBoundary = this.deps.turnBoundaryOf?.(liveSession)
+    if (finalBoundary === undefined) return { kind: 'unavailable', reason: 'service-missing' }
+    if (finalBoundary.openTurnStartSeq !== null || finalBoundary.lastTurn !== 0) {
+      return { kind: 'not-eligible' }
+    }
+    return { kind: 'ready', sessionId: exact.sessionId, cwd: exact.cwd, items }
   }
 
   /** Abort owned work, withdraw listeners, join every owned flight, close the DB. */
