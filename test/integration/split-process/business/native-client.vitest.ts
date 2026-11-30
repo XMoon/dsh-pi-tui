@@ -3148,10 +3148,20 @@ test('qualifies the installed Native Client business and interaction paths', { t
     // 9. Real child observation, continuity and terminal history.
     {
       const host = await scene.startHost({ scenario: 'child', holdChild: true })
+      const childOriginalFetch = globalThis.fetch
+      const childHandles: NativeSession[] = []
+      const childPageRequests: Array<Record<string, any>> = []
       let client: NativeClient | undefined
       let mux: NativeMuxControl | undefined
       try {
-        mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!, { observeEndpoints: ['job/list'] })
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'session/page' && typeof init?.body === 'string') {
+            const message = JSON.parse(init.body) as Record<string, any>
+            if (message.payload?.args?.request?.address !== undefined) childPageRequests.push(message.payload.args.request)
+          }
+          return await childOriginalFetch(input, init)
+        }
+        mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!, { observeEndpoints: ['job/list', '$events'] })
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'child')
         const snapshots: Array<NativeResult<NativeSubagentSnapshot>> = []
@@ -3172,6 +3182,42 @@ test('qualifies the installed Native Client business and interaction paths', { t
           event => event.type === 'subagent/catalog' && event.data?.childId === child.id,
           'subagent/catalog child identity')
         expect(seqOf(catalog)).toBeGreaterThan(seqOf(call))
+        expect(['one-shot', 'continuable']).toContain(child.mode)
+        const childAddress = {
+          kind: 'subagent',
+          parentSessionId: sessionId,
+          childSessionId: child.id,
+          mode: child.mode,
+        }
+        const childUser = await scene.waitForSessionEvent(child.id, 0,
+          event => event.type === 'user/message' && eventText(event).includes('c1-child-task'),
+          'child durable user event')
+        const childRead = ok(await client.readSession(child.id, { maxMessages: 10 }), 'public child root read')
+        expect(childRead.records.some(entry => entry.type === 'event' && entry.event.seq === seqOf(childUser))).toBe(true)
+        expect(childPageRequests.at(-1)?.address).toEqual(childAddress)
+        const childOpened = ok(await client.openSession(child.id), 'open child history owner')
+        childHandles.push(childOpened)
+        const childSibling = ok(await client.openSession(child.id), 'open sibling child history owner')
+        childHandles.push(childSibling)
+        const childSnapshot = ok(childOpened.snapshot(), 'child opening snapshot')
+        expect(childSnapshot.sessionId).toBe(child.id)
+        expect(childSnapshot.subagent).toEqual({
+          parentSessionId: sessionId,
+          childSessionId: child.id,
+          mode: child.mode,
+        })
+        expect(childSnapshot.running).toBe(true)
+        const childHistoryPage = ok(await childOpened.history({ maxMessages: 10 }), 'owned child history')
+        expect(childHistoryPage.records.some(entry => entry.type === 'event' && entry.event.seq === seqOf(childUser))).toBe(true)
+        expect(childPageRequests.at(-1)?.address).toEqual(childAddress)
+        const childViews: Array<NativeResult<NativeSessionView>> = []
+        const offChild = childOpened.subscribe(result => { childViews.push(result) })
+        defined(await waitFor('public child opening baseline', () => childViews.at(-1),
+          result => result?.kind === 'ok'
+            && result.value.window.entries.some(entry => entry.type === 'event' && entry.event.seq === seqOf(childUser)),
+          20_000), 'public child opening baseline')
+        await childSibling.close()
+        expect(childOpened.snapshot().kind).toBe('ok')
         offFirst()
         writeFileSync(host.childReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const inactive = await waitFor('Native inactive child', () => snapshots.at(-1),
@@ -3185,6 +3231,35 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const childHistory = durableEvents(scene, child.id)
         expect(childHistory.some(event => event.type === 'assistant/message'
           && textOf(event.data?.message?.content).includes('child answer'))).toBe(true)
+        defined(await waitFor('public child live terminal append', () => childViews.at(-1),
+          result => result?.kind === 'ok'
+            && result.value.window.entries.some(entry => entry.type === 'event'
+              && entry.event.type === 'assistant/message'
+              && JSON.stringify(entry.event.data).includes('child answer')),
+          20_000), 'public child live terminal append')
+        offChild()
+        await childOpened.close()
+        const childStreamCount = fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
+          .filter(event => event.kind === 'child-stream-held').length
+        const coldRead = ok(await client.readSession(child.id), 'cold public child read')
+        expect(coldRead.records.some(entry => entry.type === 'event' && entry.event.seq === seqOf(childMessage))).toBe(true)
+        expect(childPageRequests.at(-1)?.address).toEqual(childAddress)
+        const coldOpened = ok(await client.openSession(child.id), 'cold child history owner')
+        childHandles.push(coldOpened)
+        const coldSnapshot = ok(coldOpened.snapshot(), 'cold child snapshot')
+        expect(coldSnapshot.running).toBe(false)
+        expect(coldSnapshot.subagent).toEqual({
+          parentSessionId: sessionId,
+          childSessionId: child.id,
+          mode: child.mode,
+        })
+        const coldHistoryPage = ok(await coldOpened.history(), 'cold owned child history')
+        expect(coldHistoryPage.records.some(entry => entry.type === 'event' && entry.event.seq === seqOf(childMessage))).toBe(true)
+        expect(childPageRequests.at(-1)?.address).toEqual(childAddress)
+        await coldOpened.close()
+        expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
+          .filter(event => event.kind === 'child-stream-held').length,
+        'cold child reads must not start a new child stream').toBe(childStreamCount)
         await waitForPromptTerminal(scene, sessionId, parentPrompt.requestId, 'child parent prompt')
         const activeJobOpen = defined(await waitFor('last active subagent Job stream', () => mux?.opens().filter(open => open.endpoint === 'job/list').at(-1),
           open => open !== undefined), 'last active subagent Job stream')
@@ -3236,8 +3311,49 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(beforeReentrantLoss.transport).toBe('connected')
         offStatus()
         offReentrant()
-        pass('subagent', { sessionId, toolCallId: call.data?.callId, child, catalog, childEnd, childMessage, inactive, closedWithObserver: true, activeJobStreamId: activeJobOpen.streamId, reentrantCloseSilent: true, reentrantCloseStatus: reentrantClosedStatus })
+        const freshClient = await attach(scene, host)
+        let freshRediscovery: { readonly childId: string; readonly records: number } | undefined
+        try {
+          const freshStatus = ok(freshClient.status(), 'fresh root after child generation loss')
+          expect(freshStatus.identity.scopeId).toBe(scene.scope.scopeId)
+          expect(freshStatus.identity.instanceId).toBe(host.ready.localHost.instanceId)
+          const freshSession = ok(await freshClient.openSession(sessionId), 'fresh parent open after child generation loss')
+          const freshSnapshots: Array<NativeResult<NativeSubagentSnapshot>> = []
+          const offFresh = freshSession.observeSubagents(result => { freshSnapshots.push(result) })
+          const freshChild = defined(await waitFor('fresh child rediscovery', () => freshSnapshots.at(-1),
+            result => result?.kind === 'ok'
+              && result.value.descendants.some(entry => entry.kind === 'child' && entry.id === child.id),
+            20_000), 'fresh child rediscovery')
+          assert(freshChild.kind === 'ok')
+          const freshRead = ok(await freshClient.readSession(child.id), 'fresh child read after generation loss')
+          expect(freshRead.records.length).toBeGreaterThan(0)
+          freshRediscovery = { childId: child.id, records: freshRead.records.length }
+          offFresh()
+          await freshSession.close()
+        } finally {
+          await freshClient.close()
+        }
+        pass('subagent', {
+          sessionId,
+          toolCallId: call.data?.callId,
+          child,
+          catalog,
+          childEnd,
+          childMessage,
+          inactive,
+          addressedRead: childPageRequests.at(-2)?.address,
+          addressedOwnedHistory: childPageRequests.at(-1)?.address,
+          coldRead: coldRead.records.length,
+          coldHistory: coldHistoryPage.records.length,
+          freshRediscovery,
+          closedWithObserver: true,
+          activeJobStreamId: activeJobOpen.streamId,
+          reentrantCloseSilent: true,
+          reentrantCloseStatus: reentrantClosedStatus,
+        })
       } finally {
+        globalThis.fetch = childOriginalFetch
+        await Promise.allSettled(childHandles.map(handle => handle.close()))
         try {
           mux?.releaseHeld()
           mux?.dispose()

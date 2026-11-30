@@ -13,6 +13,7 @@ import type {
   SessionSnapshot,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
+  SessionAddress,
   SessionEventsPage,
   SessionEventEntry,
   SessionSummary as SessionListRow,
@@ -80,6 +81,10 @@ import {
   sessionEventOf,
   type NativeSessionWindowProjection,
 } from './native-client-window.ts'
+import {
+  mapNativeSubagentActivity,
+  type NativeSubagentActivityOutcome,
+} from './native-client-subagents.ts'
 
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
@@ -1227,6 +1232,22 @@ function historyPageOf(page: SessionEventsPage): NativeHistoryPage {
   }
 }
 
+async function readRootHistory(
+  state: NativeClientState,
+  sessionId: string,
+  options: NativeHistoryOptions | undefined,
+  signal?: AbortSignal,
+): Promise<NativeReadResult<NativeHistoryPage>> {
+  requireNonEmpty(sessionId, 'sessionId')
+  validateHistoryOptions(options)
+  if (state.closed) return Promise.resolve(closedResult())
+  if (signal?.aborted) return Promise.resolve(notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The read was cancelled before dispatch.'))
+  const known = state.sessions.subagentAddress(sessionId as SessionId)
+  if (known !== undefined && !isInitialGenerationCurrent(state)) return Promise.resolve(staleResult())
+  const address = known === undefined ? ordinaryAddress(sessionId) : knownSubagentAddress(known)
+  return readHistory(state, address, options, signal)
+}
+
 function sessionSummaryOf(row: SessionListRow): NativeSessionSummary {
   const title = row.projections?.values.title
   return {
@@ -1532,10 +1553,27 @@ function validateHistoryOptions(options: NativeHistoryOptions | undefined): void
   }
 }
 
-function historyRequest(sessionId: string, options?: NativeHistoryOptions): SessionPageRequest {
+function ordinaryAddress(sessionId: string): SessionAddress {
+  return { kind: 'session', sessionId: sessionId as SessionId }
+}
+
+function knownSubagentAddress(address: {
+  readonly parentSessionId: string
+  readonly childSessionId: string
+  readonly mode: 'one-shot' | 'continuable' | 'unknown'
+}): SessionAddress {
+  return {
+    kind: 'subagent',
+    parentSessionId: address.parentSessionId as SessionId,
+    childSessionId: address.childSessionId as SessionId,
+    mode: address.mode,
+  }
+}
+
+function historyRequest(address: SessionAddress, options?: NativeHistoryOptions): SessionPageRequest {
   validateHistoryOptions(options)
   return {
-    address: { kind: 'session', sessionId: sessionId as SessionId },
+    address,
     ...options?.beforeSeq === undefined ? {} : { beforeSeq: options.beforeSeq },
     ...options?.throughSeq === undefined ? {} : { throughSeq: options.throughSeq },
     ...options?.maxMessages === undefined ? {} : { maxMessages: options.maxMessages },
@@ -1545,16 +1583,15 @@ function historyRequest(sessionId: string, options?: NativeHistoryOptions): Sess
 
 async function readHistory(
   state: NativeClientState,
-  sessionId: string,
+  address: SessionAddress,
   options: NativeHistoryOptions | undefined,
   signal?: AbortSignal,
 ): Promise<NativeReadResult<NativeHistoryPage>> {
-  requireNonEmpty(sessionId, 'sessionId')
-  const request = historyRequest(sessionId, options)
   if (state.closed) return closedResult()
   if (signal?.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The read was cancelled before dispatch.')
   const captured = currentGeneration(state)
   if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
+  const request = historyRequest(address, options)
   return await settleRead(
     () => state.remote.session.page(request, signal),
     captured,
@@ -1644,15 +1681,18 @@ class OwnedNativeSession implements NativeSession {
   private readonly state: NativeClientState
   private readonly reference: SessionReference
   private readonly binding: SessionBinding
+  private readonly historyAddress: SessionAddress
 
   constructor(
     state: NativeClientState,
     reference: SessionReference,
     binding: SessionBinding,
+    historyAddress: SessionAddress,
   ) {
     this.state = state
     this.reference = reference
     this.binding = binding
+    this.historyAddress = historyAddress
   }
 
   get sessionId(): string { return this.reference.sessionId }
@@ -1809,7 +1849,10 @@ class OwnedNativeSession implements NativeSession {
   async history(options?: NativeHistoryOptions): Promise<NativeResult<NativeHistoryPage>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
-    return await this.track(readHistory(this.state, this.sessionId, options, admission.signal))
+    const result = await this.track(readHistory(this.state, this.historyAddress, options, admission.signal))
+    if (result.kind !== 'ok') return result
+    const interrupted = this.recheck(admission.generation)
+    return interrupted ?? result
   }
 
   subscribe(listener: (result: NativeResult<NativeSessionView>) => void): () => void {
@@ -2082,7 +2125,7 @@ class OwnedNativeSession implements NativeSession {
       for (let pageNumber = 0; pageNumber < pageLimit; pageNumber += 1) {
         const interrupted = this.recheck(admission.generation)
         if (interrupted !== undefined) return asPromptResolutionFailure(interrupted, requestId)
-        const page = await readHistory(this.state, this.sessionId, {
+        const page = await readHistory(this.state, ordinaryAddress(this.sessionId), {
           maxMessages,
           ...throughSeq === undefined ? {} : { throughSeq },
           ...beforeSeq === undefined ? {} : { beforeSeq },
@@ -2488,7 +2531,7 @@ class OwnedNativeSession implements NativeSession {
       while (true) {
         const interrupted = this.recheck(admission.generation)
         if (interrupted !== undefined) return interrupted
-        const page = await readHistory(this.state, this.sessionId, { maxMessages: 50, ...beforeSeq === undefined ? {} : { beforeSeq } }, admission.signal)
+        const page = await readHistory(this.state, ordinaryAddress(this.sessionId), { maxMessages: 50, ...beforeSeq === undefined ? {} : { beforeSeq } }, admission.signal)
         if (page.kind !== 'ok') return page
         if (page.value.records.some(entry => eventHasImage(entry, attachment))) break
         const first = page.value.records[0]
@@ -2647,19 +2690,23 @@ class OwnedNativeSession implements NativeSession {
       listener(this.closed ? closedSessionResult() : closedResult())
       return () => {}
     }
-    const initialFailure = this.recheck(this.state.initialGeneration)
+    const captured = this.state.initialGeneration
+    const initialFailure = this.recheck(captured)
     if (initialFailure !== undefined) {
       try { listener(initialFailure) } catch (error) {
         this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(error) })
       }
       return () => {}
     }
+    if (captured === undefined) return () => {}
     const jobs = this.state.jobs
     if (jobs === undefined) {
       listener(unsupportedResult('NATIVE_SUBAGENTS_UNAVAILABLE', 'The official Jobs service required by subagent observation is unavailable.'))
       return () => {}
     }
     const reader = new RemoteTaskReader(this.state.sessions, jobs, this.state.generation)
+    const controller = new AbortController()
+    const observerSignal = AbortSignal.any([controller.signal, this.lifetime.signal])
     let released = false
     let reading = false
     let again = false
@@ -2667,6 +2714,7 @@ class OwnedNativeSession implements NativeSession {
     const release = (): void => {
       if (released) return
       released = true
+      controller.abort(new Error('native-client: Subagent observer released'))
       for (const off of offs) off()
       reader.dispose()
       this.subscriptions.delete(release)
@@ -2682,9 +2730,15 @@ class OwnedNativeSession implements NativeSession {
         this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(error) })
       }
     }
+    const consumeTrailing = (): void => {
+      if (again && !released) {
+        again = false
+        read()
+      }
+    }
     const read = (): void => {
       if (released || this.closed || this.state.closed) return
-      const interrupted = this.recheck(this.state.initialGeneration)
+      const interrupted = this.recheck(captured)
       if (interrupted !== undefined) {
         terminal(interrupted)
         return
@@ -2695,53 +2749,75 @@ class OwnedNativeSession implements NativeSession {
         return
       }
       reading = true
-      const operation = reader.readDescendants(this.sessionId, this.lifetime.signal).then(
-        value => {
+      const operation = (async (): Promise<NativeSubagentActivityOutcome | undefined> => {
+        const value = await reader.readDescendants(this.sessionId, observerSignal)
+        if (released || this.closed || this.state.closed || observerSignal.aborted) return undefined
+        const interruptedAfterRead = this.recheck(captured)
+        if (interruptedAfterRead !== undefined) {
+          terminal(interruptedAfterRead)
+          return undefined
+        }
+        if (value === undefined) return undefined
+        return await mapNativeSubagentActivity(value, {
+          roster: () => this.state.sessions.list.getSnapshot(),
+          parentEvidence: () => {
+            const snapshot = this.binding.session.getSnapshot()
+            return this.isCurrentBinding() && snapshot.openState === 'open' && !snapshot.removed
+          },
+          state: (childId, signal) => this.state.remote.session.state({ sessionId: childId as SessionId }, signal),
+          isCurrent: () => !released && !this.closed && !this.state.closed
+            && !observerSignal.aborted && this.recheck(captured) === undefined,
+        }, observerSignal)
+      })().then(
+        outcome => {
           reading = false
           if (released || this.closed || this.state.closed) return
-          const interruptedAfterRead = this.recheck(this.state.initialGeneration)
+          const interruptedAfterRead = this.recheck(captured)
           if (interruptedAfterRead !== undefined) {
             terminal(interruptedAfterRead)
             return
           }
-          if (value === undefined) return
+          if (outcome === undefined) {
+            consumeTrailing()
+            return
+          }
+          if (outcome.kind === 'abandoned') {
+            consumeTrailing()
+            return
+          }
           let result: NativeResult<NativeSubagentSnapshot>
-          try {
-            result = { kind: 'ok', value: subagentSnapshotOf(value) }
-          } catch {
-            result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official subagent snapshot is unusable.')
+          if (outcome.kind !== 'ok') {
+            result = outcome
+          } else {
+            try {
+              result = { kind: 'ok', value: subagentSnapshotOf(outcome.value) }
+            } catch {
+              result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official subagent snapshot is unusable.')
+            }
           }
           try { listener(result) } catch (error) {
             this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(error) })
             release()
             return
           }
-          if (again && !released) {
-            again = false
-            read()
-          }
+          consumeTrailing()
         },
         error => {
           reading = false
-          if (released || this.closed || this.state.closed) return
-          const interruptedAfterRead = this.recheck(this.state.initialGeneration)
+          if (released || this.closed || this.state.closed || observerSignal.aborted) return
+          const interruptedAfterRead = this.recheck(captured)
           if (interruptedAfterRead !== undefined) {
             terminal(interruptedAfterRead)
             return
           }
-          if (!released && !this.closed && !this.state.closed) {
-            try {
-              listener(unavailableResult(remoteFailureCode(error) ?? 'NATIVE_SUBAGENTS_UNAVAILABLE', 'The official subagent catalog is unavailable.'))
-            } catch (listenerError) {
-              this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(listenerError) })
-              release()
-              return
-            }
+          try {
+            listener(unavailableResult(remoteFailureCode(error) ?? 'NATIVE_SUBAGENTS_UNAVAILABLE', 'The official subagent catalog is unavailable.'))
+          } catch (listenerError) {
+            this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(listenerError) })
+            release()
+            return
           }
-          if (again && !released) {
-            again = false
-            read()
-          }
+          consumeTrailing()
         },
       )
       this.operations.add(operation)
@@ -3308,9 +3384,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         lifetime: activeState.lifetime.signal,
         isClosed: () => activeState.closed,
       }, error => readFailure(error, false))),
-      readSession: (sessionId, options) => trackClientOperation(activeState, activeState.closed
-        ? Promise.resolve(closedResult())
-        : readHistory(activeState, sessionId, options, activeState.lifetime.signal)),
+      readSession: (sessionId, options) => trackClientOperation(activeState, readRootHistory(activeState, sessionId, options, activeState.lifetime.signal)),
       createWorkspace: path => trackClientOperation(activeState, (async () => {
         requireNonEmpty(path, 'path')
         if (!isAbsolute(path)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'workspace path must be absolute')
@@ -3416,7 +3490,10 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
             reference.release()
             return unavailableResult('NATIVE_SESSION_OPEN_FAILED', 'The official Session history open did not complete.')
           }
-          const handle = new OwnedNativeSession(activeState, reference, binding)
+          const historyAddress = snapshot.subagent === null
+            ? ordinaryAddress(sessionId)
+            : knownSubagentAddress(snapshot.subagent.address)
+          const handle = new OwnedNativeSession(activeState, reference, binding, historyAddress)
           activeState.handles.add(handle)
           const siblings = activeState.handlesBySession.get(sessionId) ?? new Set<OwnedNativeSession>()
           siblings.add(handle)
