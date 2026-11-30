@@ -1067,6 +1067,138 @@ test('the sessionless pending Close survives the 44x20 frame and completes by po
   h.app.stop()
 })
 
+function modelMountStub(body: string, onFirstFocus?: () => void): {
+  readonly body: string
+  focused: boolean
+  readonly disposedCount: number
+  render(): string[]
+  invalidate(): void
+  setMaxRows(): void
+  dispose(): void
+} {
+  let focusedValue = false
+  let disposed = 0
+  return {
+    body,
+    get focused() { return focusedValue },
+    set focused(value: boolean) {
+      const was = focusedValue
+      focusedValue = value
+      if (value && !was) onFirstFocus?.()
+    },
+    get disposedCount() { return disposed },
+    render: () => [body],
+    invalidate: () => {},
+    setMaxRows: () => {},
+    dispose: () => { disposed += 1 },
+  }
+}
+
+test('a newer /model panel mounted from a synchronous focus callback wins the mount window', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  let panelB: ReturnType<typeof modelMountStub> | undefined
+  let closerB: (() => void) | undefined
+  const panelA = modelMountStub('A-model-mount-body', () => {
+    if (panelB !== undefined) return
+    panelB = modelMountStub('B-model-mount-body')
+    closerB = app.openModelPicker(panelB)
+  })
+  const closerA = app.openModelPicker(panelA)
+  await vt.waitForRender()
+  assert.ok(viewOf(vt).includes('B-model-mount-body'), `the newer mount must own the surface:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('A-model-mount-body'), `the retired mount must leave no ghost:\n${viewOf(vt)}`)
+  assert.equal(panelA.disposedCount, 1, 'the superseded mount disposes its own panel exactly once')
+  assert.equal(panelB?.focused, true, 'the newer mount owns the live focused seat')
+  closerA() // the stale mount's closer must be inert for the newer owner
+  await vt.waitForRender()
+  assert.ok(viewOf(vt).includes('B-model-mount-body'),
+    `the retired mount's closer must not retire the newer owner:\n${viewOf(vt)}`)
+  closerB?.()
+  closerB?.() // idempotent: a repeated close never double-disposes or resurrects
+  await vt.waitForRender()
+  assert.ok(!viewOf(vt).includes('B-model-mount-body'), 'the current closer closes its own panel')
+  assert.ok(!viewOf(vt).includes('A-model-mount-body'), 'the retired mount never resurfaces')
+  assert.equal(panelB?.disposedCount, 1, 'the newer panel is disposed exactly once')
+  const panelC = modelMountStub('C-model-after-close-body')
+  const closerC = app.openModelPicker(panelC)
+  await vt.waitForRender()
+  assert.ok(viewOf(vt).includes('C-model-after-close-body'), `the slot stays usable after the window:\n${viewOf(vt)}`)
+  closerC()
+  await vt.waitForRender()
+  assert.equal(panelC.disposedCount, 1, 'the follow-up mount closes exactly once')
+  app.dispose()
+})
+
+test('a throw after a synchronous newer /model mount leaves the newer panel live', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  let panelB: ReturnType<typeof modelMountStub> | undefined
+  let closerB: (() => void) | undefined
+  const panelA = modelMountStub('A-model-throw-body', () => {
+    if (panelB !== undefined) return
+    panelB = modelMountStub('B-model-survives-body')
+    closerB = app.openModelPicker(panelB)
+    throw new Error('model mount focus failure')
+  })
+  assert.throws(() => app.openModelPicker(panelA), /model mount focus failure/u)
+  await vt.waitForRender()
+  assert.ok(viewOf(vt).includes('B-model-survives-body'),
+    `the newer mount survives the failed older mount:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('A-model-throw-body'), `the failed mount leaves no ghost:\n${viewOf(vt)}`)
+  assert.equal(panelB?.focused, true, 'the newer mount keeps the focused seat')
+  closerB?.()
+  await vt.waitForRender()
+  assert.ok(!viewOf(vt).includes('B-model-survives-body'), 'the surviving panel closes normally')
+  assert.ok(!viewOf(vt).includes('A-model-throw-body'), 'the failed mount never resurfaces')
+  app.dispose()
+})
+
+test('a newer /model panel mounted from a synchronous remount callback keeps its slots', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  let panelB: ReturnType<typeof modelMountStub> | undefined
+  let closerB: (() => void) | undefined
+  let rowsCalls = 0
+  let reenter = false
+  const panelA = modelMountStub('A-model-remount-body')
+  const gatedA = {
+    ...panelA,
+    setMaxRows: () => {
+      rowsCalls += 1
+      if (!reenter || rowsCalls < 2 || panelB !== undefined) return
+      panelB = modelMountStub('B-model-remount-body')
+      closerB = app.openModelPicker(panelB)
+    },
+  }
+  const closerA = app.openModelPicker(gatedA)
+  await vt.waitForRender()
+  assert.ok(viewOf(vt).includes('A-model-remount-body'), viewOf(vt))
+  reenter = true
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  await vt.waitForRender()
+  assert.ok(viewOf(vt).includes('B-model-remount-body'),
+    `the newer remount must own the surface:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('A-model-remount-body'),
+    `the superseded remount must leave no ghost:\n${viewOf(vt)}`)
+  closerA() // the retired mount's closer must be inert
+  await vt.waitForRender()
+  assert.ok(viewOf(vt).includes('B-model-remount-body'),
+    `the retired mount's closer must not retire the newer owner:\n${viewOf(vt)}`)
+  closerB?.()
+  await vt.waitForRender()
+  assert.ok(!viewOf(vt).includes('B-model-remount-body'), 'the surviving panel closes normally')
+  assert.equal(panelB?.disposedCount, 1)
+  app.dispose()
+})
+
 test('the publication stale-retirement closes only a picker whose subject is no longer current', async () => {
   let current = true
   const h = await openPicker({

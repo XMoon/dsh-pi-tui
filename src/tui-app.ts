@@ -28268,6 +28268,10 @@ export class TuiApp {
    * reappear.
    */
   openModelPicker(component: Component & RowBudgetAware & { retireIfStale?(): void }): () => void {
+    if (this.disposed) {
+      component.dispose?.()
+      return () => {}
+    }
     // A new `/model` interaction retires any previous Team-disable confirmation
     // seat: that seat belongs to the previous interaction's exact capture.
     this.closeTeamDisableConfirmation()
@@ -28280,7 +28284,20 @@ export class TuiApp {
       return () => {}
     }
     this.modelPickerComponent = component
-    this.mountModelPickerOverlay(component)
+    try {
+      this.mountModelPickerOverlay(component)
+    } catch (error) {
+      // A synchronous focus/blur callback inside the mount may already have
+      // superseded this component with a newer panel. Only clear the slot this
+      // mount still owns; never retire the newer owner.
+      if (this.modelPickerComponent === component) {
+        this.modelPickerComponent = undefined
+        this.modelPickerOverlay = undefined
+        this.modelPickerFrame = undefined
+      }
+      component.dispose?.()
+      throw error
+    }
     // EXACT component closure: a fullscreen screen swap remounts the SAME
     // component behind a fresh handle (the user's close must still reach it),
     // while a stale closer from a replaced panel must never close panel B.
@@ -28471,6 +28488,13 @@ export class TuiApp {
    *  preserved (plan §9.3/§19.6). */
   private mountModelPickerOverlay(component: Component & RowBudgetAware): void {
     const frame = this.createModelPickerFrame(component)
+    if (this.modelPickerComponent !== component) {
+      // A synchronous setMaxRows/mount callback already superseded this panel
+      // before the physical mount: release the frame instead of stacking it
+      // over the newer owner.
+      frame.dispose?.()
+      return
+    }
     this.modelPickerFrame = frame
     const handle = this.showOverlayOnHost(
       frame,
@@ -28480,11 +28504,30 @@ export class TuiApp {
         remount: (logical) => {
           if (this.modelPickerComponent !== component) return
           const next = this.createModelPickerFrame(component)
+          if (this.modelPickerComponent !== component) {
+            // Frame construction itself runs the component's setMaxRows
+            // callback; a synchronous newer mount owns the slot now. Release
+            // this frame and leave the successor's slots untouched.
+            next.dispose?.()
+            return
+          }
           this.modelPickerFrame = next
           this.rebindOverlayRaw(logical, next, { width: 88, maxHeight: 28 })
+          // Rebinding can synchronously run focus/blur callbacks that start a
+          // newer model panel; never overwrite the newer frame slot.
+          if (this.modelPickerComponent === component) this.modelPickerFrame = next
         },
       },
     )
+    if (this.modelPickerComponent !== component) {
+      // A synchronous focus/blur callback during the physical mount started a
+      // newer model panel. This raw handle belongs to the retired one: drop its
+      // remount registration and hide it, but NEVER overwrite the newer
+      // owner's slot/close handle.
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return
+    }
     this.modelPickerOverlay = handle
   }
 
