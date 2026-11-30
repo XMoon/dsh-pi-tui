@@ -64,8 +64,6 @@ export interface InputRecallDirectoryPreference {
 export interface InputMemoryRecall {
   /** Newest-first defensive snapshot; callers cannot mutate the store. */
   snapshot(): readonly string[]
-  /** The source of the current arrow projection, for the quiet composer cue. */
-  source(): 'own' | 'directory'
   /** One per-scope Host-acceptance epoch; stale directory reads must match it. */
   hostAcceptanceEpoch(): number
   /** One already-qualified, scope-bound temporary Directory preference. */
@@ -161,10 +159,7 @@ export function createInputMemoryRecall(): InputMemoryRecall {
   }
 
   return {
-    snapshot: () => visibleTexts(borrowed === undefined
-      ? entries
-      : borrowed.map(item => ({ text: item.text, source: 'borrowed' as const }))),
-    source: () => borrowed !== undefined && borrowed.length > 0 ? 'directory' : 'own',
+    snapshot: () => visibleTexts(borrowed ?? entries),
     directoryPreference: () => directory,
     hostAcceptanceEpoch: () => acceptedEpoch,
     subscribe: listener => {

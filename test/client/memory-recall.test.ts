@@ -212,7 +212,6 @@ test('qualified Directory borrowing replaces an empty own projection and keeps r
     { sessionId: 'peer-b', messageId: 'm2', firstEventSeq: 2, text: 'older peer' },
   ], 'session-a', '/repo/host')
   assert.deepEqual([...memory.snapshot()], ['newest peer', 'older peer'])
-  assert.equal(memory.source(), 'directory')
   assert.deepEqual(memory.directoryPreference(), { sessionId: 'session-a', cwd: '/repo/host' })
 
   memory.applyDirectory([], 'session-a', '/repo/host')
@@ -231,7 +230,6 @@ test('own local input wins without falsifying blank proof, while Host acceptance
   ], 'session-a', '/repo/host')
   memory.remember('/local')
   assert.deepEqual([...memory.snapshot()], ['/local'])
-  assert.equal(memory.source(), 'own')
   assert.deepEqual(memory.directoryPreference(), { sessionId: 'session-a', cwd: '/repo/host' }, 'a local-only command does not disprove Host accepted-zero')
 
   memory.revokeDirectory()

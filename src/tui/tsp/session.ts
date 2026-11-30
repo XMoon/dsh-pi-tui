@@ -4505,7 +4505,6 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // `entries` getter reads the same authority on demand). Pure state.
       if (disposed) return
       if (historyRecall === undefined) composer.reseatRecallAfterReseed()
-      render()
     },
     resetInputRecallScope() {
       // A real carrier/Session scope change invalidates the composer's
@@ -4513,7 +4512,6 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // getter already reads the cleared root; no second memory is created.
       if (disposed) return
       composer.invalidateRecallNavigation()
-      render()
     },
     beginInputHistoryScope(owner) {
       // TSP I-A: the formal Session publication the application already owns.
@@ -5218,16 +5216,13 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // SDK-level affordance) — the business gates below are still the
     // authority, the paint only tells the truth about them.
     const readonly = composerHeld() ? { readonly: true } : {}
-    const directoryHint = state.text === '' && options.inputRecall?.source() === 'directory'
-      ? '↑↓ Directory history'
-      : undefined
     return composerActionsSupported()
       ? ui.editor({
           key: 'composer',
           text: state.text,
           cursor: state.cursor,
           maxLines: 8,
-          placeholder: directoryHint ?? 'What would you like to work on?',
+          placeholder: 'What would you like to work on?',
           ...readonly,
         })
       : ui.editor({
@@ -5235,7 +5230,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
           text: state.text,
           cursor: state.cursor,
           maxLines: 8,
-          placeholder: directoryHint ?? 'Message',
+          placeholder: 'Message',
           prompt: '> ',
           ...readonly,
         })

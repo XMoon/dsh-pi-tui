@@ -186,7 +186,7 @@ function composerDraftOf(lines) {
   if (row === undefined) return undefined
   const at = row.indexOf('❯')
   const draft = row.slice(at + '❯'.length).trim()
-  return draft === '↑↓ Directory history' || /^…+$/u.test(draft) ? '' : draft
+  return /^…+$/u.test(draft) ? '' : draft
 }
 
 /** The visible recall projection (newest first) from accepted texts oldest-first. */
@@ -1616,8 +1616,6 @@ export async function runHostHistorySearch(context) {
       `history H6 N: witness did not qualify the exact blank scope: ${JSON.stringify(blankWitnessEvidence(nWitness))}`)
     assert(JSON.stringify(nWitness.items.map(blankRecallIdentity)) === JSON.stringify(expectedD.map(blankRecallIdentity)),
       `history H6 N: directory witness changed order/identity or included E: ${JSON.stringify({ expectedD, actual: nWitness.items })}`)
-    await nClient.waitForScreen('↑↓ Directory history', 'history H6 N borrowed cue', 120_000)
-    const nEditableFrame = ptyFrameWitness(nClient, await nClient.viewport(), ['↑↓ Directory history'])
     const nDirectoryResult = await restoreHistoryScope({
       client: nClient, dshHome, sessionId: nSession, scope: '[Current Directory]',
       target: dNewestText, forbidden: [eText], label: 'history H6 N default Directory restore',
@@ -1635,7 +1633,6 @@ export async function runHostHistorySearch(context) {
 
     nClient.send('\x15')
     await waitForComposerDraft(nClient, '', 'history H6 N restored draft cleared', 30_000)
-    await nClient.waitForScreen('↑↓ Directory history', 'history H6 N cue after restore clear', 30_000)
     nClient.send(priorDraft)
     await waitForComposerDraft(nClient, priorDraft, 'history H6 N prior draft', 30_000)
 
@@ -1654,9 +1651,10 @@ export async function runHostHistorySearch(context) {
     nClient.send('\x1b[F')
     nClient.send('\x15')
     await waitForComposerDraft(nClient, '', 'history H6 N browse draft cleared', 30_000)
-    await nClient.waitForScreen('↑↓ Directory history', 'history H6 N cue before first submit', 30_000)
 
-    await submitPrompt(nClient, ownText)
+    nClient.send(ownText)
+    await waitForComposerDraft(nClient, ownText, 'history H6 N first ordinary input ready')
+    nClient.send('\r')
     const nOwn = await waitForAcceptedMessage(dshHome, nSession, ownText, 'history H6 N first durable acceptance')
     await waitForHostSessionEvent(dshHome, nSession, event => event.type === 'turn/start', 'history H6 N first Turn started')
     const nAfterAcceptance = sessionHistoryCounts(dshHome, nSession)
@@ -1667,7 +1665,7 @@ export async function runHostHistorySearch(context) {
     }, 'history H6 N accepted witness')
     assert(nAfterWitness.kind === 'not-eligible',
       `history H6 N: accepted Session still qualified for borrowing: ${JSON.stringify(nAfterWitness)}`)
-    await nClient.waitForScreenGone('↑↓ Directory history', 'history H6 N borrowed cue revoked', 30_000)
+    await waitForComposerDraft(nClient, '', 'history H6 N accepted settlement clears the composer', 30_000)
     const nSessionResult = await restoreHistoryScope({
       client: nClient, dshHome, sessionId: nSession, scope: '[Current Session]',
       target: ownText, forbidden: [dOlderText, dNewestText, eText], label: 'history H6 N Session-only Ctrl+R',
@@ -1705,7 +1703,6 @@ export async function runHostHistorySearch(context) {
     assert(JSON.stringify(mWitness.items.map(blankRecallIdentity)) === JSON.stringify(expectedM.map(blankRecallIdentity)),
       `history H6 M: /new borrow changed order/identity or included E: ${JSON.stringify({ expectedM, actual: mWitness.items })}`)
     const mEditableBeforeRecall = ptyFrameWitness(nClient, await nClient.viewport(), ['session', '❯'])
-    await nClient.waitForScreen('↑↓ Directory history', 'history H6 M borrowed cue', 120_000)
     const mDirectoryResult = await restoreHistoryScope({
       client: nClient, dshHome, sessionId: mSession, scope: '[Current Directory]',
       target: ownText, forbidden: [eText], label: 'history H6 M default Directory restore',
@@ -1718,7 +1715,6 @@ export async function runHostHistorySearch(context) {
       `history H6 M: /new restore changed persisted blank state: ${JSON.stringify(mAfterRestore)}`)
     nClient.send('\x15')
     await waitForComposerDraft(nClient, '', 'history H6 M restored draft cleared', 30_000)
-    await nClient.waitForScreen('↑↓ Directory history', 'history H6 M cue before arrow', 30_000)
     nClient.send('\x1b[A')
     await waitForComposerDraft(nClient, ownText, 'history H6 M ↑ recalls newest D after /new', 30_000)
     nClient.send('\x1b[B')
@@ -1746,7 +1742,6 @@ export async function runHostHistorySearch(context) {
       directoryEDigest: sha256(directoryE),
       frames: {
         blankEditableBeforeRecall: { ...nEditableBeforeRecall, sessionId: nSession, counts: nInitial.counts },
-        blankEditable: { ...nEditableFrame, sessionId: nSession, counts: nInitial.counts },
         mEditableBeforeRecall: { ...mEditableBeforeRecall, sessionId: mSession, counts: mInitial.counts },
         ctrlRDirectory: { ...nDirectoryFrameWitness, sessionId: nSession, counts: nAfterRestore },
         acceptedSession: { ...nSessionFrameWitness, sessionId: nSession, counts: nAfterAcceptance },
