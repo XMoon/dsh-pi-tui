@@ -21,7 +21,7 @@
 import { isAbsolute } from 'node:path'
 import type { SessionInspectorSource, SessionWorkspaceFactsPort } from '../../runtime/session-workspace-facts-port.ts'
 import { type Diag } from '../../runtime/process/diagnostics.ts'
-import { runDetached } from '../../runtime/process/tasks.ts'
+import { runDetached, runOwned } from '../../runtime/process/tasks.ts'
 import type { WorkspaceNextIntentOwner } from '../session/workspace-next-intent.ts'
 import type {
   RemoteHistoryDirectoryState,
@@ -192,28 +192,38 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
       if (reason === 'source-replaced') this.invalidate('session-transport-replaced')
     })
     this.inspector = inspector
-    runDetached('history open scope inspector', async () => {
-      const result = await inspector.read(this.abort.signal)
+    const settleUnavailable = (): void => {
       if (this.disposed || this.invalidated || this.abort.signal.aborted) return
-      if (result.kind !== 'ready') {
-        this.directoryState = { available: false, reason: 'directory-unavailable' }
-        this.publish()
-        return
-      }
-      if (result.data.sessionId !== sessionId
-        || !facts.isTransportTokenCurrent(sessionId, token)
-        || !this.deps.isScopeCurrent()) {
-        this.invalidate('session-transport-replaced')
-        return
-      }
-      const cwd = result.data.effectiveCwd
-      if (typeof cwd !== 'string' || cwd === '' || !isAbsolute(cwd)) {
-        this.directoryState = { available: false, reason: 'directory-unavailable' }
-        this.publish()
-        return
-      }
-      this.setDirectory({ available: true, cwd })
-    }, { diag: this.deps.diag })
+      this.directoryState = { available: false, reason: 'directory-unavailable' }
+      this.publish()
+    }
+    runOwned('history open scope inspector', () => inspector.read(this.abort.signal), {
+      diag: this.deps.diag,
+      isCancellation: () => this.disposed || this.invalidated || this.abort.signal.aborted,
+      onResult: (result) => {
+        if (this.disposed || this.invalidated || this.abort.signal.aborted) return
+        if (result.kind !== 'ready') {
+          this.directoryState = { available: false, reason: 'directory-unavailable' }
+          this.publish()
+          return
+        }
+        if (result.data.sessionId !== sessionId
+          || !facts.isTransportTokenCurrent(sessionId, token)
+          || !this.deps.isScopeCurrent()) {
+          this.invalidate('session-transport-replaced')
+          return
+        }
+        const cwd = result.data.effectiveCwd
+        if (typeof cwd !== 'string' || cwd === '' || !isAbsolute(cwd)) {
+          this.directoryState = { available: false, reason: 'directory-unavailable' }
+          this.publish()
+          return
+        }
+        this.setDirectory({ available: true, cwd })
+      },
+      onCancel: settleUnavailable,
+      onError: settleUnavailable,
+    })
   }
 
   private observeSessionlessWorkspace(): void {

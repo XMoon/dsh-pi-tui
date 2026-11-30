@@ -256,6 +256,27 @@ test('a missing or stale exact cut refuses Directory but keeps the Session/All o
   stale.dispose()
 })
 
+test('a rejected Inspector read settles Directory as unavailable and releases the source', async () => {
+  let disposed = 0
+  const inspector = {
+    read: async () => { throw new Error('transport read cancelled') },
+    dispose: () => { disposed += 1 },
+  }
+  const scope = createRemoteHistoryOpenScope({
+    sessionId: 'session-a',
+    isScopeCurrent: () => true,
+    sessionFacts: activeFacts(),
+    workspaceFacts: workspacePort(new FollowHandle(), inspector),
+    workspaceIntent: undefined,
+    diag: DIAG,
+  })
+  await waitFor(() => scope.directory().reason === 'directory-unavailable', 'the rejected Inspector read')
+  assert.equal(scope.directory().available, false)
+  assert.equal(scope.isCurrent(), true, 'a rejected read refuses Directory without retiring the Session/All open')
+  scope.dispose()
+  assert.equal(disposed, 1, 'the Inspector source is released once')
+})
+
 test('an inspector invalidation revokes the captured authority', async () => {
   let invalidate: ((reason: 'changed' | 'source-replaced') => void) | undefined
   const port = {

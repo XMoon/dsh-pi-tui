@@ -1931,6 +1931,11 @@ test('an original Session seed held across local acceptance merges old Host rows
   let seedReads = 0
   let held = false
   let heldAnswer: unknown
+  let replacementEntered = false
+  let replacementReturned = false
+  let releaseReplacement!: () => void
+  const replacementGate = new Promise<void>(resolve => { releaseReplacement = resolve })
+  life.defer(() => releaseReplacement())
   const fixture = await mountRemoteRunner(life, {
     presetId,
     resumeSessionId: mainId,
@@ -1949,6 +1954,10 @@ test('an original Session seed held across local acceptance merges old Host rows
           held = true
           heldAnswer = answer
           await seedGate
+        } else if (seedReads === 2) {
+          replacementEntered = true
+          await replacementGate
+          replacementReturned = true
         }
         return answer
       }
@@ -1974,15 +1983,19 @@ test('an original Session seed held across local acceptance merges old Host rows
     assert.equal(seedReads, 1, 'acceptance does not cancel the already-admitted original Session seed')
 
     releaseSeed()
-    await waitFor('the original seed merges and the deferred replacement read runs', () =>
-      seedReads >= 2
+    await waitFor('the original result merges before any replacement answer returns', () =>
+      replacementEntered && !replacementReturned
       && recall.snapshot().includes(oldPrompt)
       && recall.snapshot().includes(ownPrompt), 20_000)
+    assert.deepEqual([...recall.snapshot()], [ownPrompt, oldPrompt],
+      'the original Host rows and local own occurrence merge in the original answer turn')
+    assert.deepEqual([...editor.getInputHistory()], [ownPrompt, oldPrompt],
+      'the real editor mirror merges without waiting for another Host answer')
+    releaseReplacement()
+    await waitFor('the deferred replacement read settles', () => replacementReturned, 10_000)
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.deepEqual([...recall.snapshot()], [ownPrompt, oldPrompt],
-      'the original Host rows and local own occurrence merge once in newest-first order')
-    assert.deepEqual([...editor.getInputHistory()], [ownPrompt, oldPrompt],
-      'the real editor mirror has no duplicate own or old Host row')
+      'the deferred replacement does not duplicate or reorder the merged rows')
   } finally {
     releaseSeed()
     await fixture.dispose()
@@ -2084,21 +2097,15 @@ test('a terminal unavailable blank-seed Inspector skips Directory recall and rel
   }
 })
 
-test('a measured refold retires an installed borrow and a stale answer cannot restore it', async (t) => {
+test('a measured refold retires an installed borrow and reproofs only after ACK', async (t) => {
   const life = testLifecycle(t)
   const seedId = 'rbs-h1-refold-seed'
   const mainId = 'rbs-h1-refold-main'
   const presetId = 'rbs-h1-refold-preset'
   const seedPrompt = 'directory seed restored after refold'
-  const stalePrompt = 'stale directory answer from the cancelled flight'
   const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
   await host.harness.create(SessionId(seedId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  let releaseStale!: () => void
-  const staleGate = new Promise<void>(resolve => { releaseStale = resolve })
-  life.defer(() => releaseStale())
   let blankReads = 0
-  let staleHeld = false
-  let staleReturned = false
   let refoldSink: ((sessionId: string, reason?: 'recovery') => void) | undefined
   const fixture = await mountRemoteRunner(life, {
     presetId,
@@ -2129,20 +2136,9 @@ test('a measured refold retires an installed borrow and a stale answer cannot re
       }
       const realBlankRead = port.readBlankDirectoryRecall
       if (realBlankRead === undefined) throw new Error('the real optional blank-directory read is unavailable')
-      port.readBlankDirectoryRecall = async function trackedBlankRead(this: unknown, request, signal) {
+      port.readBlankDirectoryRecall = async function countedBlankRead(this: unknown, request, signal) {
         const answer = await realBlankRead.call(this, request, signal)
-        if (request.sessionId !== mainId) return answer
-        blankReads += 1
-        if (blankReads === 2 && answer && typeof answer === 'object') {
-          staleHeld = true
-          await staleGate
-          staleReturned = true
-          const record = answer as { readonly items?: readonly { readonly text?: unknown }[] }
-          return {
-            ...record,
-            items: record.items?.map(item => ({ ...item, text: stalePrompt })),
-          }
-        }
+        if (request.sessionId === mainId) blankReads += 1
         return answer
       }
       const ingress = presentation.liveIngress
@@ -2169,22 +2165,151 @@ test('a measured refold retires an installed borrow and a stale answer cannot re
     const requestRefold = refoldSink
     if (requestRefold === undefined) throw new Error('the live ingress refold sink was not subscribed')
     requestRefold(mainId, 'recovery')
-    await waitFor('the measured refold retires the installed borrow and starts reproof', () =>
-      recall.directoryPreference() === undefined && staleHeld, 20_000)
-    const connection = fixture.aggregate.wire.client.connection as unknown as { reconnect(): void }
-    connection.reconnect()
-    releaseStale()
-    await waitFor('the stale cancelled answer was returned', () => staleReturned, 10_000)
-    await waitFor('current reproof restores exactly the real borrow', () =>
-      blankReads >= 3
+    await waitFor('the measured refold retires the installed borrow', () =>
+      recall.directoryPreference() === undefined
+      && !editor.getInputHistory().includes(seedPrompt), 20_000)
+    await waitFor('the current ACK reproofs only the real borrow', () =>
+      blankReads >= 2
       && recall.directoryPreference()?.sessionId === mainId
       && recall.source() === 'directory'
       && editor.getInputHistory().length === 1
       && editor.getInputHistory()[0] === seedPrompt, 20_000)
-    assert.ok(!recall.snapshot().includes(stalePrompt), 'the stale ready cannot restore cancelled rows')
-    assert.ok(!fixture.vt.getViewport().join('\n').includes(stalePrompt), 'the stale row never reached the real frame')
   } finally {
-    releaseStale()
+    await fixture.dispose()
+  }
+})
+
+test('a same-carrier recovery during pending borrow admission cannot revive a stale ready', async (t) => {
+  const life = testLifecycle(t)
+  const seedId = 'rbs-h1-pending-recovery-seed'
+  const mainId = 'rbs-h1-pending-recovery-main'
+  const presetId = 'rbs-h1-pending-recovery-preset'
+  const seedPrompt = 'directory seed held before the recovery'
+  const acceptedPrompt = 'accepted during the same-carrier recovery gap'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(seedId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve })
+  life.defer(() => releaseFirst())
+  let firstHeld = false
+  let firstReturned = false
+  let blankReads = 0
+  let sessionSeedReads = 0
+  let suppressed = false
+  let refoldSink: ((sessionId: string, reason?: 'recovery') => void) | undefined
+  let carrierToken: unknown
+  let mainAgent: { readonly session: object } | undefined
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async presentation => {
+      await host.ctx.sessionController.prompt({
+        requestId: 'rbs-h1-pending-seed-request' as never,
+        sessionId: SessionId(seedId),
+        mode: 'queue',
+        content: [{ type: 'text', text: seedPrompt }] as never,
+      }, new AbortController().signal)
+      await waitFor('the pending-recovery directory seed was accepted durably', () =>
+        hostEventTexts(host, seedId, 'agent/inbox/spliced').some(value => value.includes(seedPrompt)), 20_000)
+      mainAgent = await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      for (const sessionId of [seedId, mainId]) {
+        const session = host.ctx.sessions.get(SessionId(sessionId))
+        assert.ok(session)
+        assert.equal(await host.ctx.sessions.flush(session), true)
+      }
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+        readBlankDirectoryRecall(request: { readonly sessionId: string; readonly cwd: string }, signal: AbortSignal): Promise<unknown>
+      }
+      const realSessionRead = port.readSessionRecall
+      port.readSessionRecall = async function countedSessionRead(this: unknown, request, signal) {
+        const answer = await realSessionRead.call(this, request, signal)
+        if (request.sessionId === mainId) {
+          sessionSeedReads += 1
+          carrierToken = presentation.sessionFacts.captureTransportToken(mainId)
+        }
+        return answer
+      }
+      const realBlankRead = port.readBlankDirectoryRecall
+      if (realBlankRead === undefined) throw new Error('the real optional blank-directory read is unavailable')
+      port.readBlankDirectoryRecall = async function heldFirstBlankRead(this: unknown, request, signal) {
+        const answer = await realBlankRead.call(this, request, signal)
+        if (request.sessionId !== mainId) return answer
+        blankReads += 1
+        if (blankReads === 1) {
+          firstHeld = true
+          await firstGate
+          firstReturned = true
+        }
+        return answer
+      }
+      const ingress = presentation.liveIngress
+      const realSubscribe = ingress.subscribe
+      ingress.subscribe = function suppressingIngress(sessionId, sinks, hydrate) {
+        if (sessionId !== mainId) return realSubscribe.call(this, sessionId, sinks, hydrate)
+        refoldSink = sinks.onWindowRefoldRequired
+        const wrapped = {
+          ...sinks,
+          onDurableEvent: (id: string, event: unknown) => {
+            const record = event as { readonly type?: unknown; readonly data?: { readonly content?: readonly { readonly text?: unknown }[] } }
+            const text = record.type === 'user/message'
+              ? record.data?.content?.map(item => String(item.text ?? '')).join(' ') ?? ''
+              : ''
+            if (id === mainId && text.includes(acceptedPrompt)) {
+              suppressed = true
+              return
+            }
+            return sinks.onDurableEvent(id, event as Parameters<typeof sinks.onDurableEvent>[1])
+          },
+        }
+        return realSubscribe.call(this, sessionId, wrapped, hydrate)
+      }
+      life.defer(() => {
+        port.readSessionRecall = realSessionRead
+        port.readBlankDirectoryRecall = realBlankRead
+        ingress.subscribe = realSubscribe
+      })
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  try {
+    await waitFor('the first positive Directory answer is held before any proof is installed', () =>
+      firstHeld && recall.directoryPreference() === undefined, 20_000)
+    const mainAppend = (mainAgent as unknown as {
+      readonly session: { append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void }
+    }).session
+    mainAppend.append('user/message', {
+      id: 'u-rbs-h1-pending-recovery',
+      role: 'user',
+      content: [{ type: 'text', text: acceptedPrompt }],
+      source: { kind: 'user' },
+    }, { surfaceOp: 'append' })
+    await waitFor('the accepted event was withheld from incremental delivery', () => suppressed, 20_000)
+    const requestRefold = refoldSink
+    if (requestRefold === undefined) throw new Error('the live ingress refold sink was not subscribed')
+    requestRefold(mainId, 'recovery')
+    await waitFor('the current refold ACK started one fresh Session seed containing the accepted input', () =>
+      sessionSeedReads >= 2 && fixture.override.presentation.sessionFacts.isTransportTokenCurrent(mainId, carrierToken), 20_000)
+    releaseFirst()
+    await waitFor('the stale first answer returned', () => firstReturned, 10_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(recall.directoryPreference(), undefined, 'the stale pending ready never installs a preference')
+    assert.equal(recall.source(), 'own')
+    assert.ok(recall.snapshot().includes(acceptedPrompt), 'the current seed owns the accepted input')
+    assert.ok(!recall.snapshot().includes(seedPrompt), 'the stale Directory rows never enter the root')
+    assert.ok(!editor.getInputHistory().includes(seedPrompt), 'the stale Directory rows never reach the editor')
+    assert.equal(fixture.override.presentation.sessionFacts.isTransportTokenCurrent(mainId, carrierToken), true,
+      'the recovery happened on the SAME transport carrier, not a reconnect surrogate')
+  } finally {
+    releaseFirst()
     await fixture.dispose()
   }
 })
