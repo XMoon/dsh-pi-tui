@@ -395,9 +395,16 @@ function summaryGroupsOf(
       modelFacts.push({ label: 'Effort', value: sanitizedPhysicalLine(data.model.reasoningEffort) })
     }
   }
-  const preset = data?.preset ?? (row.preset === undefined ? undefined : `${sanitizedPhysicalLine(row.preset)} (roster)`)
+  const preset = data?.preset !== undefined
+    ? sanitizedPhysicalLine(data.preset)
+    : row.preset === undefined
+      ? undefined
+      : `${sanitizedPhysicalLine(row.preset)} (roster)`
   if (preset !== undefined) modelFacts.push({ label: 'Preset', value: preset })
-  if (data?.context !== undefined) modelFacts.push({ label: 'Context', value: contextValue(data) })
+  if (data?.context !== undefined) {
+    const context = contextValue(data)
+    if (context !== MISSING) modelFacts.push({ label: 'Context', value: context })
+  }
   if (modelFacts.length > 0) groups.push({ id: 'model-context', head: 'Model & Context', facts: modelFacts })
 
   const activityFacts: SessionInspectorFact[] = []

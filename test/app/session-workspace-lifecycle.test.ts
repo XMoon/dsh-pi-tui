@@ -843,7 +843,7 @@ test('global search remains a flat union and Host-only hits still paint', async 
   h.vt.sendInput('/')
   await h.vt.waitForRender()
   h.vt.sendInput('needle')
-  await waitUntil(() => h.view().includes('host excerpt without the literal term'), 'the global Host hit paints')
+  await waitUntil(() => h.view().includes('host excerpt without'), 'the global Host hit paints its bounded excerpt')
   const view = h.view()
   assert.ok(view.includes('Search all workspaces'))
   assert.ok(view.includes('Other session'), 'a Host-only result from another Workspace paints')

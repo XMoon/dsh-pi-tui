@@ -301,7 +301,10 @@ function previewGroupNodes(panel: SessionBrowserPanel, groups: readonly SessionI
     }
     for (const fact of group.facts) {
       nodes.push(ui.text(span(sanitizeTerminalText(fact.label), 'muted')))
-      nodes.push(ui.text({ wrap: 'word' }, sanitizeTerminalText(fact.value)))
+      nodes.push(ui.text(
+        group.prose === true ? { wrap: 'word', lines: 3 } : { wrap: 'word' },
+        sanitizeTerminalText(fact.value),
+      ))
     }
   }
   return nodes
@@ -466,6 +469,12 @@ function actionList(panel: SessionBrowserPanel): PickerAction[] {
   return browseActions(panel).filter((base) => {
     if (base === 'use-directory') return panel.request.subject.currentSessionId === undefined && folderSelected
     if (base === 'new-session') return folderSelected
+    // With a Folder selected there is no Session target: Details and Resume are
+    // necessarily disabled. Painting those disabled session buttons beside the
+    // longer Current marker pushes the enabled Add action out of a 400-wide
+    // action bar. Keep the existing Close/New/Add order and labels; only omit
+    // the inapplicable session actions in this state.
+    if (folderSelected && (base === 'details' || base === 'resume')) return false
     return true
   }).map((base) => {
     const disabled = actionDisabledReason(panel, base)
@@ -491,7 +500,8 @@ function actionList(panel: SessionBrowserPanel): PickerAction[] {
 /** The visible title identity of one row: the sanitized title, or the canonical
  *  short id when the title has no usable content. */
 function titleIdentity(row: SessionBrowserRow): string {
-  return row.title === undefined || row.title.trim() === '' ? shortSessionId(row.id) : sanitizeTerminalText(row.title)
+  const sanitized = row.title === undefined ? undefined : sanitizeTerminalText(row.title)
+  return sanitized === undefined || sanitized.trim() === '' ? shortSessionId(row.id) : sanitized
 }
 
 /** Exact same-title collisions in the actual listed corpus. Native clipping is
@@ -680,12 +690,18 @@ function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
     return session === undefined ? [] : [session]
   })
   const duplicates = duplicateTitleIds(projectedRows)
+  const officialWorkspaceIds = new Set(model.groups
+    .filter(group => group.kind === undefined && group.path !== '')
+    .map(group => group.workspaceId))
   return projected.flatMap((row): PickerItem[] => {
     if (row.kind === 'folder') return [workspaceItem({ id: row.id, workspaceId: row.workspaceId, title: row.title, path: row.path, rows: [], total: row.total, needs: row.needs, working: row.working, unread: row.unread, expanded: row.expanded, current: row.current, next: row.next })]
     if (row.kind === 'showMore') return [showMoreItem({ workspaceId: row.workspaceId, remaining: row.remaining })]
     if (row.kind === 'session') {
       const session = panel.snapshot.rows.find(candidate => candidate.id === row.sessionId)
-      return session === undefined ? [] : [rowItem(session, 1, undefined, model.rowsById.get(row.sessionId), true, duplicates.has(row.sessionId))]
+      // Synthetic unassigned/ambiguous groups are not official Workspaces: keep
+      // their real cwd source hint, exactly like flat fallback and Search.
+      const grouped = officialWorkspaceIds.has(row.workspaceId)
+      return session === undefined ? [] : [rowItem(session, 1, undefined, model.rowsById.get(row.sessionId), grouped, duplicates.has(row.sessionId))]
     }
     return []
   })
@@ -1273,8 +1289,10 @@ export class TspSessionBrowser {
     }
     // Exact unmodified F2: one local inspect intent through the SAME offered
     // Details admission the action click uses. A typed query with no legal
-    // selected result, a Folder/Show-more/New row and a pending switch all fall
-    // through as inert; `act` still re-proves canInteract/currentness/target.
+    // selected result, a Folder/Show-more/New row, Details itself, a directory
+    // editor and a closed page fall through as inert. A pending switch does not
+    // gate this read-only page: the existing Details admission is the sole gate,
+    // and `act` still re-proves canInteract/currentness/target.
     if (matchesKeyId(key, SESSION_WORKSPACE_CHORDS.inspect.keys[0])) {
       return this.visibleActionIntent(panel, 'details')
     }

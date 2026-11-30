@@ -304,19 +304,22 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
     await waitForFrame(browser, '❯', 'RBS-1 resumed blank composer')
     const idsBeforeBrowse = [...await scene.sessionIds()].sort()
     await browser.submit('/sessions')
-    const hiddenFrame = await waitForFrame(browser, 'New session', 'RBS-1 Browser with quiet blanks')
+    const hiddenFrame = await waitForFrame(browser, 'New session · Current', 'RBS-1 Browser with quiet blanks')
     expect(hiddenFrame).toContain('Started H')
     expect(hiddenFrame).not.toContain('Quiet B')
     expect(hiddenFrame).not.toContain('Quiet C')
     expect(hiddenFrame).toContain('Sessions · 1')
-    expect(hiddenFrame).toContain('Current')
+    expect(hiddenFrame, 'the proved Workspace New action carries Current').toContain('New session · Current')
+    const blankEventsBeforeClose = scene.sessionEvents(firstBlankId)?.length ?? 0
     await clickFrameText(browser, 'Close [Esc]', 'RBS-1 pointer Close')
     await waitForFrame(browser, '❯', 'RBS-1 Browser Close returns to composer')
     expect([...await scene.sessionIds()].sort(), 'opening and pointer-closing the Browser creates no Session').toEqual(idsBeforeBrowse)
+    expect(scene.sessionEvents(firstBlankId)?.length ?? 0,
+      'pointer Close writes no durable event to the actual blank Session').toBe(blankEventsBeforeClose)
 
     await browser.submit('/sessions')
-    await waitForFrame(browser, 'New session', 'RBS-1 Browser before pointer New')
-    await clickFrameText(browser, 'New session', 'RBS-1 pointer New')
+    await waitForFrame(browser, 'New session · Current', 'RBS-1 Browser before pointer New')
+    await clickFrameText(browser, 'New session · Current', 'RBS-1 pointer New')
     await waitForFrame(browser, '❯', 'RBS-1 pointer New returns to composer')
     expect([...await scene.sessionIds()].sort(), 'actual same-id reuse creates no additional Session').toEqual(idsBeforeBrowse)
 
@@ -337,9 +340,13 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'RBS-1 reused blank first answer')
     const pushedFrame = await waitForFrameMatch(browser,
-      frame => frame.includes('Sessions · 2') && !frame.includes('Quiet C'),
-      'RBS-1 official blank-false push admits only the started blank')
+      frame => frame.includes('Sessions · 2') && frame.includes('Quiet B')
+        && frame.includes('[current]') && !frame.includes('New session · Current')
+        && !frame.includes('Quiet C'),
+      'RBS-1 official blank-false push moves Current to the started blank row')
     expect(pushedFrame).toContain('Started H')
+    expect(pushedFrame, 'the New action no longer claims Current after the peer turn')
+      .not.toContain('New session · Current')
     expect([...await scene.sessionIds()].sort(), 'the first real prompt creates no additional Session').toEqual(idsBeforeBrowse)
     await clickFrameText(browser, 'Close [Esc]', 'RBS-1 pointer Close after official push')
     await waitForFrame(browser, '❯', 'RBS-1 composer after pushed Browser Close')

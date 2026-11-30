@@ -12,7 +12,7 @@ import type {
 import { TspSessionBrowser } from '../../src/tui/tsp/session-browser.ts'
 import type { SessionContentSearchPage, SessionProjectionSummary, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import { findSessionMatch, formatSessionAge } from '../../src/tui/pickers/sessions.ts'
+import { findSessionMatch, formatSessionAge, shortSessionId } from '../../src/tui/pickers/sessions.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
@@ -601,12 +601,13 @@ test('a Folder or Show more selection never inherits the previous Session action
   await waitUntil('the Folder and its children are listed', () => items(pane).some(item => item.id === 'workspace:ws-folder'))
   sendSelect(pane, 'workspace:ws-folder', picker(pane)!.id)
   await waitUntil('the Folder is the typed selection', () => props(pane).selected === 'workspace:ws-folder')
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.',
-    'Resume never targets the Session selected before the Folder')
-  assert.equal(pickerActionByBase(pane, 'details', BROWSER)?.disabled, 'Select a session to read its details.')
-  sendPickerAction(pane, 'resume', BROWSER)
-  await new Promise<void>(resolve => setImmediate(resolve))
-  assert.deepEqual(m.resumeIntents, [], 'a disabled Folder-era Resume dispatches nothing')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'the inapplicable Resume button is omitted, never targeting the Session selected before the Folder')
+  assert.equal(pickerActionByBase(pane, 'details', BROWSER), undefined,
+    'the inapplicable Details button is omitted with a Folder selection')
+  assert.ok(pickerActionByBase(pane, 'add-directory', BROWSER) !== undefined,
+    'the existing Add directory action remains')
+  assert.deepEqual(m.resumeIntents, [], 'an omitted Folder-era Resume dispatches nothing')
   // A real re-expanded Folder exposes Show more; selecting it has the same rule.
   pane.key('\r')
   await waitUntil('Enter collapses the currently expanded Folder', () =>
@@ -615,7 +616,8 @@ test('a Folder or Show more selection never inherits the previous Session action
   await waitUntil('Enter expands the Folder and reveals Show more', () => items(pane).some(item => item.id === 'more:ws-folder'))
   sendSelect(pane, 'more:ws-folder', picker(pane)!.id)
   await waitUntil('Show more is the typed selection', () => props(pane).selected === 'more:ws-folder')
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.',
+    'Show more keeps the existing disabled Resume action; only a Folder omits session actions')
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('a Session row is selected again', () => props(pane).selected === 'session:session-other')
   await waitUntil('Resume is enabled for that Session', () => pickerActionByBase(pane, 'resume', BROWSER)?.disabled === undefined)
@@ -638,7 +640,7 @@ test('synthetic Unassigned/ambiguous groups never authorize a Host create or dir
     }),
   }
   const m = await mounted(t, reader({
-    list: async () => [row('session-unassigned')],
+    list: async () => [row('session-unassigned', { title: '\u001b[31m', cwd: '/synthetic/source' })],
   }), false, 'ready', {}, { sessionBrowser: true }, facts, {
     onUseDirectory: () => { throw new Error('synthetic groups must never adopt a directory') },
     onWorkspaceNewSession: () => { throw new Error('synthetic groups must never create a Session') },
@@ -647,6 +649,15 @@ test('synthetic Unassigned/ambiguous groups never authorize a Host create or dir
   await waitUntil('the synthetic Unassigned group is listed', () => items(pane).some(item => item.id === 'workspace:unassigned'))
   sendSelect(pane, 'workspace:unassigned', picker(pane)!.id)
   await waitUntil('the synthetic group is selected', () => props(pane).selected === 'workspace:unassigned')
+  if (!items(pane).some(item => item.id === 'session:session-unassigned')) {
+    sendActivate(pane, 'workspace:unassigned', picker(pane)!.id)
+  }
+  await waitUntil('the synthetic child is listed', () => items(pane).some(item => item.id === 'session:session-unassigned'))
+  const syntheticChild = items(pane).find(item => item.id === 'session:session-unassigned')!
+  assert.equal(syntheticChild.label, shortSessionId('session-unassigned'),
+    'a control-only title falls back to the canonical short id')
+  assert.match(String(syntheticChild.detail), /synthetic\/source/u,
+    'a synthetic group keeps its real cwd source hint')
   assert.equal(pickerActionByBase(pane, 'new-session', BROWSER)?.disabled, 'Select an official Workspace folder first.')
   assert.equal(pickerActionByBase(pane, 'use-directory', BROWSER)?.disabled, 'Select an official Workspace while sessionless.')
   sendPickerAction(pane, 'new-session', BROWSER)
@@ -966,8 +977,12 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
   assert.deepEqual(props(pane).current, [], 'no item carries a fabricated current marker')
   assert.equal(pickerActionByBase(pane, 'new-session', BROWSER)?.label, 'New session · Current',
     'the existing New action of the proved Folder carries Current')
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.',
-    'a Folder selection never inherits a Session resume target')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'the inapplicable Resume button is omitted rather than pushing Add out')
+  assert.equal(pickerActionByBase(pane, 'details', BROWSER), undefined,
+    'the inapplicable Details button is omitted in the Folder state')
+  assert.ok(pickerActionByBase(pane, 'add-directory', BROWSER) !== undefined,
+    'the existing Add directory action remains in the Folder state')
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('the ordinary sibling Session stays selectable', () => props(pane).selected === 'session:session-other')
 })
@@ -1365,6 +1380,26 @@ test('projection failure remains secondary to loading and hasMore search status'
       && message.includes('Some session details are unavailable')
   })
   assert.deepEqual(items(pane).map((item) => item.id), ['session:needle-session'])
+})
+
+test('native compact preview clamps a long Host excerpt to three lines while Details keeps it complete', async (t) => {
+  const longSnippet = Array.from({ length: 60 }, (_, index) => `word${index}`).join(' ')
+  const m = await mounted(t, reader({
+    list: async () => [row('session-current'), row('session-content', { cwd: '/workspace/other' })],
+    projectionBatch: async (rows) => new Map(rows.map(entry => [entry.id, { title: entry.id === 'session-content' ? 'Content title' : 'Current title' }])),
+    search: async () => ({ items: [{ sessionId: 'session-content', snippet: longSnippet }], hasMore: false }),
+  }), false, 'ready')
+  const { pane } = m
+  pane.key('needle')
+  await waitUntil('the native cards search is ready', () => props(pane).layout === 'cards' && props(pane).state === 'ready')
+  sendSelect(pane, 'session:session-content', picker(pane)!.id)
+  await waitUntil('the content result is selected', () => props(pane).selected === 'session:session-content')
+  const excerpt = layerNodes(pane, BROWSER).find(node =>
+    node.k === 'text' && node.p.lines === 3 && String(node.p.text ?? '').startsWith('word0'))
+  assert.ok(excerpt !== undefined, 'the compact preview sends the Host excerpt through the native three-line clamp')
+  assert.ok(String(excerpt.p.text).includes('word59'), 'the clamp keeps the complete accepted value; the client owns the visual cut')
+  // The existing complete-Details excerpt proof covers the full page; this
+  // focused case owns only the compact bound.
 })
 
 test('no Workspace baseline renders a flat fallback; official baseline has a dedicated folder-item proof above', async (t) => {

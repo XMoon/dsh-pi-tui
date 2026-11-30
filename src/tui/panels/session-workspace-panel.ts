@@ -186,7 +186,7 @@ const WIDE_RIGHT_MIN_CELLS = 34
 const WIDE_TWO_FACT_MIN_COLUMNS = 120
 /** One Inspector identity region (title/status/freshness/notice) plus at least
  *  one fact row. The split decision never depends on loading/error data. */
-const INSPECTOR_SPLIT_MIN_BUDGET = 5
+const INSPECTOR_SPLIT_MIN_BUDGET = 6
 /** The two plain cells that make a Session a CHILD of its Folder row. `> ` stays
  *  in the fixed tree gutter, so the bullet and the identity move together. */
 const SESSION_TREE_INDENT = 2
@@ -2487,7 +2487,7 @@ export class SessionWorkspacePanel implements Component {
       if (row === undefined || fact === undefined) return []
       const grouped = this.rowGroupedUnderOfficialWorkspace(entry.workspaceId)
       const prefix = this.browseRowLayout(row, fact, grouped, width, false, false).titlePrefix
-      return [{ id: entry.sessionId, prefix }]
+      return [{ id: entry.sessionId, prefix, title: row.title === undefined ? '' : sanitizedPhysicalLine(row.title) }]
     }))
     let painted = 0
     for (const entry of visibleRows) {
@@ -2780,6 +2780,7 @@ export class SessionWorkspacePanel implements Component {
     this.searchIdentityIds = this.collidingIdentityIds(visible.map((result) => ({
       id: result.row.id,
       prefix: this.searchRowLayout(result, false, width, false).titlePrefix,
+      title: result.row.title === undefined ? '' : sanitizedPhysicalLine(result.row.title),
     })))
     for (const result of visible) {
       if (lines.length >= budget) break
@@ -3087,6 +3088,10 @@ export class SessionWorkspacePanel implements Component {
     const lines: InspectorReadingLine[] = []
     for (const group of groups) {
       if (lines.length >= bodyBudget) break
+      // A non-prose group head without one real value is an orphan; withhold it
+      // whole rather than paint a misleading section label. The prose Match
+      // head is itself the accepted source fact, so it may stand alone.
+      if (group.prose !== true && bodyBudget - lines.length < 2) break
       lines.push({
         text: color.textMuted(truncateToWidth(group.head, width, '…', false)),
         token: `${group.id}/@head`,
@@ -3094,10 +3099,10 @@ export class SessionWorkspacePanel implements Component {
       })
       if (group.prose === true) {
         for (const fact of group.facts) {
-          if (lines.length >= bodyBudget) break
-          lines.push({ text: color.textDim(truncateToWidth(fact.label, width, '…', false)), token: `${group.id}/${fact.label}`, offset: 0 })
+          if (bodyBudget - lines.length < 2) break
           const wrapped = wrapTextWithAnsi(fact.value, Math.max(1, width))
           const shown = wrapped.slice(0, 3)
+          lines.push({ text: color.textDim(truncateToWidth(fact.label, width, '…', false)), token: `${group.id}/${fact.label}`, offset: 0 })
           shown.forEach((line, index) => {
             if (lines.length >= bodyBudget) return
             const text = index === shown.length - 1 && wrapped.length > shown.length
@@ -3324,13 +3329,20 @@ export class SessionWorkspacePanel implements Component {
   /** The visible-title collisions of the REAL painted set. A row whose visible
    *  title prefix equals another painted row keeps its short id; every other
    *  row is title-first. One pass, no persistent map and no render IO. */
-  private collidingIdentityIds(entries: readonly { readonly id: string; readonly prefix: string }[]): ReadonlySet<string> {
+  private collidingIdentityIds(entries: readonly { readonly id: string; readonly prefix: string; readonly title?: string }[]): ReadonlySet<string> {
     const groups = new Map<string, string[]>()
+    const add = (key: string, id: string): void => {
+      if (key === '') return
+      const group = groups.get(key) ?? []
+      group.push(id)
+      groups.set(key, group)
+    }
     for (const entry of entries) {
-      if (entry.prefix === '') continue
-      const group = groups.get(entry.prefix) ?? []
-      group.push(entry.id)
-      groups.set(entry.prefix, group)
+      add(`prefix:${entry.prefix}`, entry.id)
+      // Two exact same titles collide even when a variable source/status width
+      // makes their painted prefix lengths differ. This is the identity fact,
+      // not a second layout solver.
+      if (entry.title !== undefined && entry.title.trim() !== '') add(`title:${entry.title}`, entry.id)
     }
     const collisions = new Set<string>()
     for (const ids of groups.values()) {
@@ -3356,7 +3368,7 @@ export class SessionWorkspacePanel implements Component {
     const marker = selected ? color.primary('> ') : '  '
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
     const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
-    const titled = title !== undefined && title !== ''
+    const titled = title !== undefined && title.trim() !== ''
     const contentWidth = Math.max(1, width - 2 - SESSION_TREE_INDENT)
     const age = color.textMuted(formatSessionAge(row.updatedAt))
     const cwd = grouped ? undefined : color.textDim(workspaceKey(row.cwd))
@@ -3381,35 +3393,41 @@ export class SessionWorkspacePanel implements Component {
       }
     }
     // The status group is reserved WHOLE at the right edge before the identity
-    // is laid out: full key state > title prefix > age > cwd. A status group
-    // that cannot fit beside a minimal identity yields whole, never sliced.
+    // is laid out: key status and the current chip outrank the title tail. The
+    // title gets the remaining cells (a long title yields), and age/cwd only
+    // use cells left after the real identity. A collision id is part of that
+    // identity reservation, never an optional afterthought.
     const full = status.secondary === undefined
       ? status.primary
       : `${status.primary}${color.textMuted(' · ')}${status.secondary}`
-    const minimumIdentity = (titled ? Math.min(visibleWidth(title), MIN_TITLE_CELLS) : visibleWidth(shortId))
-      + (current ? CURRENT_CHIP_CELLS : 0) + 2
+    const idCells = showId && titled ? 2 + visibleWidth(shortId) : 0
+    const chipCells = current ? CURRENT_CHIP_CELLS : 0
+    const minimumTitle = titled ? Math.min(visibleWidth(title), MIN_TITLE_CELLS) : Math.min(visibleWidth(shortId), 1)
     const candidates = [
       full,
       ...(status.compact === undefined || status.compact === full ? [] : [status.compact]),
       ...(status.primary === full ? [] : [status.primary]),
     ]
-    const statusText = candidates.find((text) => visibleWidth(text) + 2 + minimumIdentity <= contentWidth)
+    const fitsWith = (identityCells: number): string | undefined =>
+      candidates.find((text) => visibleWidth(text) + 2 + identityCells <= contentWidth)
+    // Prefer a recognisable title, but a key status never disappears merely to
+    // keep more title cells: retry with the smallest truthful identity.
+    const statusText = fitsWith(idCells + chipCells + minimumTitle)
+      ?? fitsWith(idCells + chipCells + 1)
     const identityBudget = statusText === undefined
       ? contentWidth
       : Math.max(0, contentWidth - visibleWidth(statusText) - 2)
     let identityCellsBudget = identityBudget
     let tail = ''
-    if (baseIdentity <= identityBudget) {
-      const facts = [age, ...(cwd === undefined ? [] : [cwd])]
-      let room = identityBudget - baseIdentity
-      for (const factText of facts) {
-        const cost = 3 + visibleWidth(factText)
-        if (cost > room) continue
-        tail = `${tail}${color.textMuted(' · ')}${factText}`
-        room -= cost
-      }
-      identityCellsBudget = Math.max(0, identityBudget - visibleWidth(tail))
+    const identityFull = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+    let room = identityBudget - visibleWidth(identityFull)
+    for (const factText of [age, ...(cwd === undefined ? [] : [cwd])]) {
+      const cost = 3 + visibleWidth(factText)
+      if (cost > room) continue
+      tail = `${tail}${color.textMuted(' · ')}${factText}`
+      room -= cost
     }
+    identityCellsBudget = Math.max(0, identityBudget - visibleWidth(tail))
     const identity = composeIdentity(title, shortId, identityCellsBudget, { selected, showId, current })
     const left = `${identity}${tail}`
     return {
@@ -3436,46 +3454,54 @@ export class SessionWorkspacePanel implements Component {
     const marker = selected ? color.primary('> ') : '  '
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
     const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
-    const titled = title !== undefined && title !== ''
+    const titled = title !== undefined && title.trim() !== ''
     const contentWidth = Math.max(1, width - 2)
     const source = result.source
-    if (result.snippet === undefined) {
-      const meta = [
-        color.textMuted(`${source} · ${formatSessionAge(row.updatedAt)}`),
-        color.textDim(workspaceKey(row.cwd)),
-      ].join(color.textMuted(' · '))
-      const identityFull = (titled ? visibleWidth(title) : visibleWidth(shortId))
-        + (showId && titled ? 2 + visibleWidth(shortId) : 0)
-        + (current ? CURRENT_CHIP_CELLS : 0)
-      const metaCells = visibleWidth(meta)
-      if (metaCells > 0 && identityFull + 2 + metaCells <= contentWidth) {
-        const identityBudget = contentWidth - 2 - metaCells
-        return {
-          line: fit(`${marker}${padColumn(composeIdentity(title, shortId, identityBudget, { selected, showId, current }), identityBudget)}  ${meta}`, width),
-          titlePrefix: identityTitlePrefix(title, shortId, identityBudget, current),
-        }
-      }
+    const idCells = showId && titled ? 2 + visibleWidth(shortId) : 0
+    const chipCells = current ? CURRENT_CHIP_CELLS : 0
+    const minimumTitle = titled ? 1 : Math.min(visibleWidth(shortId), 1)
+    const fixedIdentity = idCells + chipCells + minimumTitle
+    const sourceSegment = `  ${color.textDim(source)}${color.textMuted(' · ')}`
+    const sourceCells = visibleWidth(sourceSegment)
+    // The source word is a required accepted fact; a long title/excerpt yields
+    // before it. Only an actual extreme-width impossibility drops the source.
+    if (sourceCells + fixedIdentity > contentWidth) {
       return {
         line: fit(`${marker}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
         titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
       }
     }
-    // A recognised title prefix and the WHOLE source word outrank the excerpt;
-    // the excerpt is one bounded tail, never a second wrapped result row.
-    const snippet = sanitizedPhysicalLine(result.snippet)
-    const minimumIdentity = (titled ? Math.min(visibleWidth(title), MIN_TITLE_CELLS) : visibleWidth(shortId))
-      + (current ? CURRENT_CHIP_CELLS : 0) + 2
-    const sourceSegment = `  ${color.textDim(source)}${color.textMuted(' · ')}`
-    const sourceCells = visibleWidth(sourceSegment)
-    const canKeepSource = contentWidth >= minimumIdentity + sourceCells + 2 + 1
-    const excerptCells = canKeepSource
-      ? Math.max(0, contentWidth - minimumIdentity - sourceCells - 2)
-      : 0
-    const identityBudget = Math.max(1, contentWidth - (canKeepSource ? sourceCells : 0) - (excerptCells > 0 ? excerptCells + 2 : 0))
+    // Reserve a readable excerpt when the row has room, but never at the cost
+    // of the whole source or the necessary collision id. The title yields into
+    // that reservation; when the grant is too tight the excerpt yields whole.
+    const excerptReserve = 8
+    const canReserveExcerpt = contentWidth >= sourceCells + fixedIdentity + 1 + 2 + excerptReserve
+    const identityBudget = contentWidth - sourceCells - (canReserveExcerpt ? 2 + excerptReserve : 0)
+    const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
     const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
-    let line = `${marker}${composeIdentity(title, shortId, identityBudget, { selected, showId, current })}`
-    if (canKeepSource && excerptCells > 0) {
-      line += sourceSegment
+    if (result.snippet === undefined) {
+      // Metadata-only Search keeps the source word whole and adds age/cwd only
+      // from cells left after the real identity; a long title never erases the
+      // source to preserve its own unbounded text.
+      const meta = [color.textMuted(formatSessionAge(row.updatedAt))]
+      if (row.cwd !== undefined) meta.push(color.textDim(workspaceKey(row.cwd)))
+      let extra = ''
+      let room = identityBudget - visibleWidth(identity)
+      for (const factText of meta) {
+        const cost = 3 + visibleWidth(factText)
+        if (cost > room) continue
+        extra += `${color.textMuted(' · ')}${factText}`
+        room -= cost
+      }
+      return {
+        line: fit(`${marker}${identity}${sourceSegment}${extra}`, width),
+        titlePrefix,
+      }
+    }
+    const snippet = sanitizedPhysicalLine(result.snippet)
+    const excerptCells = Math.max(0, contentWidth - sourceCells - visibleWidth(identity) - 2)
+    let line = `${marker}${identity}${sourceSegment}`
+    if (excerptCells > 0) {
       line += color.textMuted(`…${truncateToWidth(snippet, excerptCells, '', false)}…`)
     }
     return { line: fit(line, width), titlePrefix }

@@ -921,6 +921,78 @@ test('content hits keep the full source and a readable snippet ahead of age and 
   assert.ok(!h.raw().includes('\x1b]0;PWNED'), 'the injected OSC never reaches the raw terminal stream')
 })
 
+test('R1: same-title content hits keep their collision ids and full source at normal and narrow grants', async () => {
+  const sharedTitle = 'Alpha shared long title that collides'
+  const alpha = row(OTHER, 3_000, { title: sharedTitle, cwd: '/alpha' })
+  const beta = row(THIRD, 2_000, { title: sharedTitle, cwd: '/beta' })
+  const h = harness({ columns: 120, rows: 40, initialMode: 'search' })
+  h.handle.setSnapshot(snapshot({
+    rows: [alpha, beta],
+    query: 'needle',
+    searchState: 'ready',
+    searchResults: [
+      { row: alpha, source: 'Both', snippet: 'alpha accepted excerpt words' },
+      { row: beta, source: 'Content', snippet: 'beta accepted excerpt words' },
+    ],
+  }), 'needle')
+  await h.paint()
+  for (const width of [120, 80] as const) {
+    h.vt.resize(width, 40)
+    await h.paint()
+    const frame = panelFrame(h)
+    for (const [entry, source] of [[alpha, 'Both'], [beta, 'Content']] as const) {
+      const line = frame.find(candidate => candidate.includes(sharedTitle.slice(0, 12)) && candidate.includes(source))
+      assert.ok(line !== undefined, `${width} columns: ${entry.id} paints its source:\n${frame.join('\n')}`)
+      assert.ok(line.includes(shortSessionId(entry.id)),
+        `${width} columns: the collision id is reserved before the excerpt:\n${line}`)
+    }
+    for (const painted of h.vt.getViewport()) {
+      assert.ok(visibleWidth(painted) <= width, `${width} columns: a search row overflows: ${JSON.stringify(painted)}`)
+    }
+  }
+})
+
+test('R1: a metadata-only hit keeps its full source beside a long title at 44 cells', async () => {
+  const hit = row(CURRENT, 3_000, { title: 'A very long metadata title that would otherwise consume the whole row' })
+  const h = harness({ columns: 44, rows: 24, initialMode: 'search' })
+  h.handle.setSnapshot(snapshot({
+    rows: [hit],
+    query: 'needle',
+    searchState: 'ready',
+    searchResults: [{ row: hit, source: 'Metadata' }],
+  }), 'needle')
+  await h.paint()
+  const line = panelFrame(h).find(candidate => candidate.includes('Metadata'))
+  assert.ok(line !== undefined, `the source survives a long title:\n${h.view()}`)
+  assert.ok(line.includes('A very'), `the title still paints a readable prefix:\n${line}`)
+  assert.ok(visibleWidth(line) <= 44, `the metadata row fits 44 cells: ${JSON.stringify(line)}`)
+})
+
+test('R1: a long current title never drops its complete Plan review status at 44 cells', async () => {
+  const h = harness({ columns: 44, rows: 24 })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: '修复流水线'.repeat(20) })] }))
+  h.handle.updateWorkspaces({ type: 'baseline', items: [
+    { workspaceId: 'ws-plan', path: '/ws/plan', title: 'Plan', sessionIds: [CURRENT] },
+  ] })
+  h.handle.setActivityFacts({
+    listRevision: 1,
+    facts: [fact(CURRENT, {
+      running: false,
+      pendingKinds: ['question'],
+      continuedQuestionCallIds: [],
+      attention: 'plan-review',
+      attentionSourceState: 'known',
+    })],
+    answerEligibility: [{ sessionId: CURRENT, kind: 'question', subtype: 'plan-review', live: true }],
+  })
+  await h.paint()
+  const line = panelFrame(h).find(candidate => candidate.includes('[current]'))
+  assert.ok(line !== undefined, `the current row is painted:\n${h.view()}`)
+  assert.ok(line.includes('Plan review'), `the complete key status survives the long title:\n${line}`)
+  assert.ok(line.includes('修复'), `a readable title prefix survives the status:\n${line}`)
+  assert.ok(visibleWidth(line) <= 44, `the status row fits 44 cells: ${JSON.stringify(line)}`)
+})
+
 test('wide search preview follows the selected hit with its source and Host excerpt', async () => {
   const h = harness({ columns: 120, rows: 40, initialMode: 'search' })
   const alpha = row(CURRENT, 3_000, { title: 'Alpha session' })
@@ -6581,6 +6653,31 @@ test('F4: the compact Overview adds no fake facts for absent/null/zero cut data'
     'a null goal adds no phase row')
   assert.ok(!zero.summaryGroups[1]!.facts.some(fact => fact.label === 'Cache hit'),
     'a null cache percentage adds no fake cache row')
+
+  const sanitized = buildSessionInspectorView({
+    row: row(OTHER, 2_000, { title: 'Other session' }),
+    fact: undefined,
+    inspector: {
+      sessionId: OTHER,
+      state: 'ready',
+      refreshing: false,
+      data: {
+        sessionId: OTHER,
+        asOfSeq: 5,
+        preset: 'coding\u001b[31m',
+        context: { approximate: true },
+      },
+    },
+    workspaces: [],
+    workspaceBaselineProven: true,
+    currentSessionId: CURRENT,
+  })
+  const modelGroup = sanitized.summaryGroups.find(group => group.id === 'model-context')
+  assert.ok(modelGroup !== undefined)
+  assert.equal(modelGroup.facts.find(fact => fact.label === 'Preset')?.value, 'coding',
+    'the exact-cut preset crosses the same sanitizer as the full groups')
+  assert.ok(!modelGroup.facts.some(fact => fact.label === 'Context'),
+    'a purely missing context adds no fake em dash value')
 
   const sourceOnly = buildSessionInspectorView({
     row: row(OTHER, 2_000, { title: 'Other session' }),

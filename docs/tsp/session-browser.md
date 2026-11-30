@@ -250,7 +250,11 @@ production default; TSP keeps the experimental opt-in described in
   Resume; the read-owner admission and settlement contract above is unchanged.
 - Footer order is Close, Details, Use directory (sessionless Folder selection),
   New session, Add directory, Resume; each unavailable action carries its own
-  reason and only enabled actions take keyboard focus. Resume keeps the `primary` action
+  reason and only enabled actions take keyboard focus. With a Folder
+  selected there is no Session target, so the inapplicable Details and Resume
+  buttons are omitted rather than painted disabled; the remaining actions keep
+  their order and labels, and Add stays pointer-contained in the narrow client
+  action bar. Show more keeps the existing disabled session actions. Resume keeps the `primary` action
   designation in every state; it is enabled only for a listed, non-current
   selection while no switch is pending. Loading, empty, unavailable, error, no
   selection, current-row and pending states keep it disabled with an explicit
@@ -286,11 +290,6 @@ production default; TSP keeps the experimental opt-in described in
 The real-client runs are `REAL_TERN_HEADLESS`, not `REAL_TERN_GUI` and not a
 physical G8 acceptance. The unreadable disabled-Resume hover is an
 Owner-accepted client limitation; G8 visual acceptance is not claimed as complete.
-At a 400x600 pane the client's single-row action bar can clip the secondary
-Folder-selected Add/Resume actions beside the `New session · Current` label;
-the complete Current label, Close and Details stay visible, the clipped actions
-remain reachable through the real Tab/arrow/Enter route, and Owner visual
-acceptance of that narrow packing is still pending.
 Physical GUI, IME, wheel, the real OS window's theme/chrome and physical
 PageUp/PageDown are outside this contract and are not claimed. Remote TSP
 Resume is not claimed; no Remote L5/L6 success is established. A same-id

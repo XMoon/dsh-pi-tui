@@ -172,6 +172,19 @@ export default async function (h) {
   h.capture('session-browser-inspector-preview-1280x800',
     'Session Browser: the selected Session native side Inspector summary')
 
+  // Exact unmodified F2 through the FINAL production presenter (not only the
+  // private primitive probe): open the same Details, then Back to the same row.
+  await h.key('F2', 500)
+  const f2Details = await waitFrame(h, (value) => value?.page === 'details'
+    && value?.readerBodyKey !== undefined, 'final presenter exact F2 Details', 160)
+  h.check('exact unmodified F2 opens the same Details reading in the final production presenter',
+    f2Details, JSON.stringify({ page: lastFrame(h)?.page, selected: lastFrame(h)?.selected }))
+  await h.key('Escape', 700)
+  const f2Back = await waitFrame(h, (value) => value?.page === 'browse'
+    && value?.selected === 'session:session-long', 'final presenter F2 Back', 160)
+  h.check('F2 Back returns to the same selected Session row', f2Back,
+    JSON.stringify({ page: lastFrame(h)?.page, selected: lastFrame(h)?.selected }))
+
   // The client animates an entered list row (class `arr-a`): let the layout settle
   // before a rect is used as a visibility/containment proof.
   await h.sleep(600)
@@ -326,17 +339,16 @@ export default async function (h) {
   // ── 4. Hidden quiet current blank: Folder New carries Current, no resume ──
   await press(h, 'Home', 1)
   const currentFolderSelected = await waitFrame(h, (value) => value?.selected === 'workspace:ws-current', 'select the Current Folder')
-  const folderResume = lastFrame(h)?.actions?.find((action) => String(action.label).startsWith('Resume'))
-  const currentResumeButton = buttonFor(h, h.snapshot(), 'Resume')
-  h.check('the hidden current quiet blank leaves only its New-action Current marker and a disabled Session Resume',
+  const folderLabels = (lastFrame(h)?.actions ?? []).map((action) => String(action.label))
+  h.check('the hidden current quiet blank leaves only its New-action Current marker and no Session Details/Resume buttons',
     currentFolderSelected
-    && (lastFrame(h)?.actions ?? []).some((action) => String(action.label) === 'New session · Current')
-    && folderResume?.primary === true
-    && folderResume?.disabled === 'Select a session to resume.'
-    && currentResumeButton !== undefined && hasClass(currentResumeButton, 'off'),
-    JSON.stringify({ selected: lastFrame(h)?.selected, actions: lastFrame(h)?.actions, button: currentResumeButton?.class }))
+    && folderLabels.includes('New session · Current')
+    && folderLabels.includes('Add directory')
+    && folderLabels.includes('Close')
+    && !folderLabels.some((label) => label.startsWith('Resume') || label.startsWith('Details')),
+    JSON.stringify({ selected: lastFrame(h)?.selected, actions: lastFrame(h)?.actions }))
   h.capture('session-browser-footer-current-blank-1280x800',
-    'Hidden current blank: the existing Folder New action carries Current; Resume stays disabled')
+    'Hidden current blank: the existing Folder New action carries Current; inapplicable Session actions are omitted')
 
   await press(h, 'Down', 1)
   const longSelected = await waitFrame(h, (value) => value?.selected === 'session:session-long', 'keyboard selects the long row')
@@ -456,6 +468,27 @@ export default async function (h) {
   await h.resize(400, 600)
   const narrowTree = await waitFrame(h, (value) => value?.page === 'browse' && value?.layout === 'tree'
     && value?.selected === 'session:session-long', 'the 400x600 tree with the same selection')
+  await press(h, 'Home', 1, 500)
+  const narrowFolder = await waitFrame(h, (value) => value?.selected === 'workspace:ws-current', '400x600 current Folder selection')
+  const folderActionSnap = h.snapshot()
+  const folderActions = nodesWith(folderActionSnap, 'pk-btn').map((node) => {
+    const label = h.descendantsText(node).replace(' [Enter]', '')
+    return { label, contained: containedXY(folderActionSnap.chains, node) }
+  })
+  h.measure('400x600 Folder action pointer geometry', JSON.stringify(folderActions))
+  // Measure every action, not only the required exit. The 400-wide client
+  // action bar is a client-owned constraint; this records which enabled
+  // existing actions are completely pointer-contained instead of asserting a
+  // layout the presenter cannot observe.
+  h.measure('400x600 Folder action pointer containment', JSON.stringify(folderActions))
+  h.check('400x600: the current Folder state keeps New/Add/Close pointer-contained',
+    folderActions.some((entry) => entry.label === 'New session · Current' && entry.contained)
+    && folderActions.some((entry) => entry.label === 'Add directory' && entry.contained)
+    && folderActions.some((entry) => entry.label === 'Close' && entry.contained)
+    && !folderActions.some((entry) => entry.label === 'Details' || entry.label === 'Resume'),
+    JSON.stringify(folderActions))
+  await press(h, 'Down', 1, 500)
+  await waitFrame(h, (value) => value?.selected === 'session:session-long', '400x600 restore selected Session')
   await h.key('Tab', 500)
   const narrowFooter = await waitFrame(h, (value) => Array.isArray(value?.actions)
     && value.actions.some((action) => String(action.label) === 'Details [F2] [Enter]'), '400x600 Footer Details')
@@ -811,6 +844,21 @@ export default async function (h) {
       disabled: (lastFrame(h)?.actions ?? []).find((action) => String(action.label).startsWith('Resume'))?.disabled }))
   h.capture('session-browser-footer-resume-pending-1280x800',
     'Resume intent is pending; this read harness never performs a business Session switch')
+
+  // Final production presenter: select the current Folder and click the exact
+  // New label. The subject records the one Workspace intent; no Session switch
+  // or create is implied by this read harness.
+  await press(h, 'Home', 1, 500)
+  const newFolder = await waitFrame(h, (value) => value?.selected === 'workspace:ws-current', 'New intent Folder selection')
+  const newSnap = h.snapshot()
+  const newButton = buttonFor(h, newSnap, 'New session · Current')
+  const newClicked = newButton !== undefined && await h.click(newSnap.chains, newButton)
+  const newIntentSeen = await waitFrame(h, () => records(h).some((entry) => entry.newSessionIntent), 'final presenter New intent', 80)
+  const newIntents = records(h).filter((entry) => entry.newSessionIntent)
+  h.check('the final production presenter click on New session · Current emits the exact proved Workspace intent',
+    newFolder && newClicked && newIntentSeen && newIntents.length === 1
+    && newIntents[0]?.newSessionIntent?.workspaceId === 'ws-current',
+    JSON.stringify({ newClicked, intents: newIntents, selected: lastFrame(h)?.selected }))
 
   h.measure('run totals', JSON.stringify({
     frames: frames(h).length,

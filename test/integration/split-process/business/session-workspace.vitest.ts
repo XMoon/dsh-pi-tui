@@ -107,7 +107,20 @@ async function waitFramePredicate(
 }
 
 function sessionRow(frame: string, sessionId: string): string | undefined {
-  return frame.split('\n').find(line => line.includes(shortSessionId(sessionId)))
+  const token = shortSessionId(sessionId)
+  return frame.split('\n').find(line => {
+    // These split Sessions are untitled, so the exact short id is the left-row
+    // identity. Require the tree gutter and a token boundary; a short id in the
+    // right Overview (or as a prefix of a longer id) is not this row.
+    const gutter = line.slice(0, 4)
+    if (gutter !== '>   ' && gutter !== '    ') return false
+    const at = line.indexOf(token)
+    if (at < 0 || at >= 60) return false
+    const before = line[at - 1]
+    const after = line[at + token.length]
+    return (before === undefined || before === ' ')
+      && (after === undefined || after === ' ')
+  })
 }
 
 function composerDraft(frame: string): string | undefined {
@@ -264,7 +277,7 @@ async function openWorkspace(client: SplitProcessClient, label: string): Promise
   await waitFrame(client, 'Sessions ·', `${label}: Session Workspace opened`, 30_000)
 }
 
-async function focusSearchResult(client: SplitProcessClient, sessionId: string, label: string): Promise<void> {
+async function focusSearchResult(client: SplitProcessClient, sessionId: string, label: string): Promise<string> {
   await client.press('/')
   await waitFrame(client, 'Search all workspaces', `${label}: search entered`, 30_000)
   // Re-entering search preserves the previous query. Clear it through the real
@@ -274,7 +287,15 @@ async function focusSearchResult(client: SplitProcessClient, sessionId: string, 
   await client.type(sessionId)
   // The first Enter only focuses the first result row; it never resumes it.
   await client.press('Enter')
-  await waitFrame(client, `> ${shortSessionId(sessionId)}`, `${label}: result row focused`, 60_000)
+  const frame = await waitFramePredicate(client, value => {
+    const selected = value.split('\n').find(line => line.startsWith('> '))
+    return selected !== undefined && value.includes(`Search: ${sessionId}`)
+      && (value.includes('Open [Enter]') || value.includes('Return [Enter]'))
+  }, `${label}: result row focused`, 60_000)
+  const selected = frame.split('\n').find(line => line.startsWith('> '))!
+  // The actual title-first row identity, not the retired ID-first prefix. The
+  // exact query above and the selected action bar make this the unique target.
+  return selected.slice(2).split('  ')[0]!.trim()
 }
 
 async function leaveSearchToBrowse(client: SplitProcessClient, label: string): Promise<void> {
@@ -397,7 +418,7 @@ test('keeps Session Workspace read-only through activity refresh until a Session
       return sessionRow(frame, sessionX) !== undefined && sessionRow(frame, sessionY) !== undefined
         && lines.some(line => line.includes('▾') || line.includes('▸'))
     }, 'the grouped official Workspace lists both Sessions')
-    await focusSearchResult(clientA, sessionX, 'A selects the sibling Session in search')
+    const focusedTitle = await focusSearchResult(clientA, sessionX, 'A selects the sibling Session in search')
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'opening the Workspace switched A').toBe(sessionY)
     const workIndex = workEvents(host).length
     const eventIndex = durableEvents(scene, sessionX).length
@@ -412,7 +433,7 @@ test('keeps Session Workspace read-only through activity refresh until a Session
     'A reconnected on a new generation with the Workspace open')
     await waitFramePredicate(clientA,
       frame => frame.includes('Search all workspaces')
-        && frame.includes(`> ${shortSessionId(sessionX)}`)
+        && frame.includes(`> ${focusedTitle}`)
         && !frame.includes('Workspace membership unavailable'),
     'the recovered Workspace kept the focused result row and no revocation')
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'the carrier recovery switched A').toBe(sessionY)
@@ -422,7 +443,7 @@ test('keeps Session Workspace read-only through activity refresh until a Session
     const callId = await triggerQuestion(scene, host, clientB, sessionX,
       'workspace activity question seed', 'late Question arrival')
     await waitFramePredicate(clientA,
-      frame => frame.includes(`> ${shortSessionId(sessionX)}`) && !frame.includes('[1] Proceed'),
+      frame => frame.includes(`> ${focusedTitle}`) && !frame.includes('[1] Proceed'),
       'the search selection stayed on X with no answerable modal')
     // The grouped Needs fact belongs to the browse tree: use the panel's direct
     // Backspace -> Shift+Tab state transition, prove the exact X/Y rows while
