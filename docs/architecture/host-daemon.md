@@ -51,7 +51,9 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   be loaded by the real `gui/<uid>` launchd domain with this Profile's metadata,
   the three official profile environment anchors and a printed source file that
   is the canonical target of the exact plist path; it is started through
-  `bootstrap` (only when not loaded) and one `kickstart`. Managed start/restart
+  `bootstrap` (only when not loaded) plus, only while the loaded job stays
+  provably PID-less idle, one `kickstart`; an already submitted native start is
+  left to the authenticated readiness wait. Managed start/restart
   does not preflight the current CLI package root, Node or `dist` against the
   user's command: the manager executes the real definition and the authenticated
   Host proves the result. A manager error, an unloaded service, a foreign source
@@ -147,9 +149,10 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   restart, throttling and any user override; the product never rewrites those
   keys in an existing definition. The two private launchd logs are the
   DEFAULT sinks; a stopped/unloaded plist does not govern an independent Host.
-- **Explicit macOS installation and reuse.** `daemon install` writes only the
-  account-home LaunchAgent plist, atomically as 0600 and never overwriting an
-  existing file; it requires a queryable `gui/<uid>` domain and a same-label job
+- **Explicit macOS installation and reuse.** `daemon install` is the ONLY path
+  that writes this Profile's LaunchAgent service definition, atomically as 0600
+  and never overwriting an existing file; it requires a queryable `gui/<uid>`
+  domain and a same-label job
   that is not loaded from another source, and it never `bootstrap`s,
   `kickstart`s, enables or restarts a job, or migrates a running independent
   Host. Only a FRESH definition requested with `--autostart` prepares this
@@ -185,9 +188,10 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   logs, Sessions, Workspace and credentials, and leaves a running independent
   Host untouched.
 - **Stop/log ownership.** An independent Host writes its private `host.log` and
-  has no periodic auto-restart (only an explicitly enabled manager restarts a
-  supervised Host; a macOS LaunchAgent does so only when it was created with the
-  fresh `--autostart` definition). Host stop remains
+  has no periodic auto-restart. A supervised Host restarts only per its own
+  configured native policy — the LaunchAgent's `KeepAlive` and the systemd
+  unit's `Restart` — which is independent of login enablement and of whether
+  this product generated the definition. Host stop remains
   the Host's own `runProfile` shutdown owner; the manager only sends the OS
   signal (`systemctl stop` or a verified `launchctl bootout`), and a Client
   exit/crash never stops the Host. A running/starting launchd job without an
@@ -485,8 +489,9 @@ or load verification.
   start a new one when the real command or target is broken; there is no
   rollback, retry, fallback or dry-run parser for user-owned directives, and the
   failure is reported through the existing committed/uncertain taxonomy.
-   An `install` only writes and verifies
-  this Profile's service definition; it never starts, stops, enables or migrates
+   An `install` writes and verifies this Profile's
+  service definition (plus the fresh `--autostart` scope/log preparation already
+  specified above); it never starts, stops, enables or migrates
   anything, so a running independent Host keeps its instance and stays
   `manager=process`. `uninstall` is idempotent when no service definition is
   installed; it stops only a running verified systemd unit whose `MainPID` is
