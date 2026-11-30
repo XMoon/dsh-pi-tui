@@ -1724,6 +1724,27 @@ export async function runHostHistorySearch(context) {
       `history H6 M: /new did not publish a qualified blank scope: ${JSON.stringify(blankWitnessEvidence(mWitness))}`)
     assert(JSON.stringify(mWitness.items.map(blankRecallIdentity)) === JSON.stringify(expectedM.map(blankRecallIdentity)),
       `history H6 M: /new borrow changed order/identity or included E: ${JSON.stringify({ expectedM, actual: mWitness.items })}`)
+
+    // A real cold resume of the SAME new blank owner materializes its header in
+    // the authoritative corpus before the Client seed. It keeps /new as the
+    // publisher while removing a fresh Session's checkpoint race from the borrow.
+    await scene.exitC1Client(nClient, 'history H6 M first Client exit')
+    await scene.stopC1Host(h6Host.host)
+    h6Host = await scene.startC1Host('history-search', 'history blank-directory M resume host', {
+      DSH_HOME: h6Home,
+      DSH_PI_TUI_LOG: logF,
+      DSH_PI_TUI_LOG_LEVEL: 'debug',
+    })
+    host = h6Host
+    const mResumed = await scene.startC1Client('history H6 blank M cold resume', {
+      DSH_HOME: h6Home,
+      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
+    }, { cwd: directoryD })
+    nClient = mResumed.client
+    nClient.send(`/resume ${mSession}\r`)
+    await nClient.waitForScreen(mSession, 'history H6 M cold resume header', 120_000)
+    await clearResumeDraft(nClient, 'history H6 M cold resume draft')
+    await waitForComposerDraft(nClient, '', 'history H6 M cold resume composer', 120_000)
     await nClient.waitForScreen('↑↓ Directory history', 'history H6 M borrowed cue', 120_000)
     const mDirectoryResult = await restoreHistoryScope({
       client: nClient, dshHome, sessionId: mSession, scope: '[Current Directory]',
@@ -1759,7 +1780,7 @@ export async function runHostHistorySearch(context) {
       candidateSha256: context.candidateSha256,
       hostPid: h6Host.ready.pid,
       hostInstanceId: h6Host.ready.localHost?.instanceId,
-      clientPid: nClientResult.ready.pid,
+      clientPid: mResumed.ready.pid,
       directoryDDigest: sha256(directoryD),
       directoryEDigest: sha256(directoryE),
       frames: {
