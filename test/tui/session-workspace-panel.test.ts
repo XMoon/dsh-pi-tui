@@ -1096,6 +1096,24 @@ test('a long cwd or Host snippet never squeezes the Session identity out of a ro
   }
 })
 
+test('G03: an untitled or empty-title Session row paints its canonical short id as the identity', async () => {
+  const h = harness({ columns: 100, rows: 24 })
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: 'Current session' }),
+    row(OTHER, 2_000),
+    row(THIRD, 1_000, { title: '' }),
+  ] }))
+  await h.paint()
+  const frame = panelFrame(h)
+  for (const id of [OTHER, THIRD]) {
+    const shortId = shortSessionId(id)
+    const line = frame.find(candidate => candidate.slice(0, 64).includes(shortId))
+    assert.ok(line !== undefined, `the untitled row paints its canonical short id:\n${frame.join('\n')}`)
+    assert.equal(line.indexOf(shortId), 4, `the untitled identity starts at the tree indent:\n${line}`)
+    assert.ok(!line.includes('undefined'), 'an absent title never becomes a literal undefined label')
+  }
+})
+
 test('a released handle is inert and cannot repaint or close a newer workspace', async () => {
   const h = harness()
   h.handle.setSnapshot(snapshot())
