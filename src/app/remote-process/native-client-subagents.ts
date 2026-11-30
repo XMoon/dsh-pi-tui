@@ -92,6 +92,7 @@ export async function mapNativeSubagentActivity(
   const roster = deps.roster()
   const actualIds = new Set(roster?.ids ?? [])
   const descendants: NativeSubagentActivityEntry[] = []
+  const actualWitnesses: Array<{ readonly id: string; readonly running: boolean | undefined }> = []
   for (const entry of snapshot.descendants) {
     if (entry.kind !== 'child') {
       descendants.push(entry)
@@ -113,10 +114,12 @@ export async function mapNativeSubagentActivity(
     }
     const row = actualIds.has(entry.id) ? roster?.byId[entry.id] : undefined
     if (row !== undefined && typeof row.running === 'boolean') {
+      actualWitnesses.push({ id: entry.id, running: row.running })
       descendants.push({ ...entry, activity: row.running ? 'running' : 'inactive' })
       continue
     }
     if (signal.aborted || !deps.isCurrent()) return { kind: 'abandoned' }
+    actualWitnesses.push({ id: entry.id, running: undefined })
     let result: NativeSubagentStateResult
     try {
       result = await deps.state(entry.id, signal)
@@ -133,11 +136,21 @@ export async function mapNativeSubagentActivity(
     descendants.push({ ...entry, activity: result.value.running ? 'running' : 'inactive' })
   }
   if (signal.aborted || !deps.isCurrent()) return { kind: 'abandoned' }
+  const currentRoster = deps.roster()
+  if (currentRoster === undefined || signal.aborted || !deps.isCurrent()) return { kind: 'abandoned' }
+  const currentIds = new Set(currentRoster.ids)
+  for (const witness of actualWitnesses) {
+    const row = currentIds.has(witness.id) ? currentRoster.byId[witness.id] : undefined
+    const running = typeof row?.running === 'boolean' ? row.running : undefined
+    if (running !== witness.running) return { kind: 'abandoned' }
+  }
+  const parentAvailable = currentRoster.byId[snapshot.parentSessionId] !== undefined || deps.parentEvidence()
+  if (signal.aborted || !deps.isCurrent()) return { kind: 'abandoned' }
   return {
     kind: 'ok',
     value: {
       parentSessionId: snapshot.parentSessionId,
-      parentAvailable: snapshot.parentAvailable || deps.parentEvidence(),
+      parentAvailable,
       descendants,
     },
   }

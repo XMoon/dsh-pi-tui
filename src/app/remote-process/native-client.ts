@@ -1240,12 +1240,24 @@ async function readRootHistory(
 ): Promise<NativeReadResult<NativeHistoryPage>> {
   requireNonEmpty(sessionId, 'sessionId')
   validateHistoryOptions(options)
-  if (state.closed) return Promise.resolve(closedResult())
-  if (signal?.aborted) return Promise.resolve(notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The read was cancelled before dispatch.'))
+  if (state.closed) return closedResult()
+  if (signal?.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The read was cancelled before dispatch.')
+  const captured = currentGeneration(state)
+  if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
   const known = state.sessions.subagentAddress(sessionId as SessionId)
-  if (known !== undefined && !isInitialGenerationCurrent(state)) return Promise.resolve(staleResult())
-  const address = known === undefined ? ordinaryAddress(sessionId) : knownSubagentAddress(known)
-  return readHistory(state, address, options, signal)
+  const listedChild = state.sessions.list.getSnapshot().byId[sessionId as SessionId]?.origin === 'subagent'
+  const knownChild = known !== undefined || listedChild
+  if (knownChild && !isInitialGenerationCurrent(state)) return staleResult()
+  if (knownChild && known === undefined) {
+    return unavailableResult('NATIVE_SUBAGENT_ADDRESS_UNAVAILABLE', 'The native child has no current official direct-parent address.')
+  }
+  const result = await readHistory(state, historyRequest(
+    known === undefined ? ordinaryAddress(sessionId) : knownSubagentAddress(known),
+    options,
+  ), signal)
+  if (state.closed) return closedResult()
+  if (!Object.is(captured, currentGeneration(state))) return staleResult()
+  return result
 }
 
 function sessionSummaryOf(row: SessionListRow): NativeSessionSummary {
@@ -1571,7 +1583,6 @@ function knownSubagentAddress(address: {
 }
 
 function historyRequest(address: SessionAddress, options?: NativeHistoryOptions): SessionPageRequest {
-  validateHistoryOptions(options)
   return {
     address,
     ...options?.beforeSeq === undefined ? {} : { beforeSeq: options.beforeSeq },
@@ -1583,15 +1594,13 @@ function historyRequest(address: SessionAddress, options?: NativeHistoryOptions)
 
 async function readHistory(
   state: NativeClientState,
-  address: SessionAddress,
-  options: NativeHistoryOptions | undefined,
+  request: SessionPageRequest,
   signal?: AbortSignal,
 ): Promise<NativeReadResult<NativeHistoryPage>> {
   if (state.closed) return closedResult()
   if (signal?.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The read was cancelled before dispatch.')
   const captured = currentGeneration(state)
   if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
-  const request = historyRequest(address, options)
   return await settleRead(
     () => state.remote.session.page(request, signal),
     captured,
@@ -1849,7 +1858,8 @@ class OwnedNativeSession implements NativeSession {
   async history(options?: NativeHistoryOptions): Promise<NativeResult<NativeHistoryPage>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const result = await this.track(readHistory(this.state, this.historyAddress, options, admission.signal))
+    validateHistoryOptions(options)
+    const result = await this.track(readHistory(this.state, historyRequest(this.historyAddress, options), admission.signal))
     if (result.kind !== 'ok') return result
     const interrupted = this.recheck(admission.generation)
     return interrupted ?? result
@@ -2125,11 +2135,11 @@ class OwnedNativeSession implements NativeSession {
       for (let pageNumber = 0; pageNumber < pageLimit; pageNumber += 1) {
         const interrupted = this.recheck(admission.generation)
         if (interrupted !== undefined) return asPromptResolutionFailure(interrupted, requestId)
-        const page = await readHistory(this.state, ordinaryAddress(this.sessionId), {
+        const page = await readHistory(this.state, historyRequest(ordinaryAddress(this.sessionId), {
           maxMessages,
           ...throughSeq === undefined ? {} : { throughSeq },
           ...beforeSeq === undefined ? {} : { beforeSeq },
-        }, admission.signal)
+        }), admission.signal)
         if (page.kind !== 'ok') {
           const failure = this.recheck(admission.generation) ?? page
           return failure.kind === 'rejected'
@@ -2531,7 +2541,9 @@ class OwnedNativeSession implements NativeSession {
       while (true) {
         const interrupted = this.recheck(admission.generation)
         if (interrupted !== undefined) return interrupted
-        const page = await readHistory(this.state, ordinaryAddress(this.sessionId), { maxMessages: 50, ...beforeSeq === undefined ? {} : { beforeSeq } }, admission.signal)
+        const historyOptions = { maxMessages: 50, ...beforeSeq === undefined ? {} : { beforeSeq } }
+        validateHistoryOptions(historyOptions)
+        const page = await readHistory(this.state, historyRequest(ordinaryAddress(this.sessionId), historyOptions), admission.signal)
         if (page.kind !== 'ok') return page
         if (page.value.records.some(entry => eventHasImage(entry, attachment))) break
         const first = page.value.records[0]

@@ -26,6 +26,11 @@ function snapshot(descendants: NativeSubagentSnapshotFacts['descendants']): Nati
   return { parentSessionId: 'parent', parentAvailable: false, descendants }
 }
 
+interface MutableRoster {
+  ids: string[]
+  byId: Record<string, { running: boolean }>
+}
+
 function deps(options: {
   roster: NativeSubagentActivityRoster
   state?: (sessionId: string) => NativeSubagentStateResult | Promise<NativeSubagentStateResult>
@@ -133,4 +138,113 @@ test('a currentness change during the async sample abandons the whole result', a
   const outcome = await mapNativeSubagentActivity(snapshot([child('missing')]), source.deps, new AbortController().signal)
   assert.deepEqual(outcome, { kind: 'abandoned' })
   assert.deepEqual(source.stateCalls, ['missing'])
+})
+
+test('a relevant actual row revoked while a passive state is pending abandons the old sample', async () => {
+  const roster: MutableRoster = {
+    ids: ['sibling'],
+    byId: { sibling: { running: true } },
+  }
+  const started = Promise.withResolvers<void>()
+  const sample = Promise.withResolvers<NativeSubagentStateResult>()
+  const outcomePromise = mapNativeSubagentActivity(
+    snapshot([child('sibling', 'inactive'), child('missing')]),
+    {
+      roster: () => roster,
+      parentEvidence: () => false,
+      state: async () => {
+        started.resolve()
+        return await sample.promise
+      },
+      isCurrent: () => true,
+    },
+    new AbortController().signal,
+  )
+  await started.promise
+  roster.byId = { sibling: { running: false } }
+  sample.resolve({ ok: true, value: { running: true } })
+  assert.deepEqual(await outcomePromise, { kind: 'abandoned' })
+})
+
+test('a missing child becoming an actual row beats the older passive answer', async () => {
+  const roster: MutableRoster = { ids: [], byId: {} }
+  const started = Promise.withResolvers<void>()
+  const sample = Promise.withResolvers<NativeSubagentStateResult>()
+  const outcomePromise = mapNativeSubagentActivity(snapshot([child('missing')]), {
+    roster: () => roster,
+    parentEvidence: () => false,
+    state: async () => {
+      started.resolve()
+      return await sample.promise
+    },
+    isCurrent: () => true,
+  }, new AbortController().signal)
+  await started.promise
+  roster.ids = ['missing']
+  roster.byId = { missing: { running: false } }
+  sample.resolve({ ok: true, value: { running: true } })
+  assert.deepEqual(await outcomePromise, { kind: 'abandoned' })
+})
+
+test('an irrelevant roster change keeps a still-valid passive sample', async () => {
+  const roster: MutableRoster = {
+    ids: ['running'],
+    byId: { running: { running: true } },
+  }
+  const started = Promise.withResolvers<void>()
+  const sample = Promise.withResolvers<NativeSubagentStateResult>()
+  const outcomePromise = mapNativeSubagentActivity(
+    snapshot([child('running', 'inactive'), child('missing')]),
+    {
+      roster: () => roster,
+      parentEvidence: () => false,
+      state: async () => {
+        started.resolve()
+        return await sample.promise
+      },
+      isCurrent: () => true,
+    },
+    new AbortController().signal,
+  )
+  await started.promise
+  roster.ids = ['running', 'other']
+  roster.byId = { ...roster.byId, other: { running: false } }
+  sample.resolve({ ok: true, value: { running: true } })
+  const outcome = await outcomePromise
+  assert.equal(outcome.kind, 'ok')
+  if (outcome.kind !== 'ok') return
+  assert.deepEqual(outcome.value.descendants, [
+    { ...child('running'), activity: 'running' },
+    { ...child('missing'), activity: 'running' },
+  ])
+})
+
+test('a revoked parent presence is not restored from an older snapshot', async () => {
+  const roster: MutableRoster = {
+    ids: [],
+    byId: { parent: { running: false } },
+  }
+  const started = Promise.withResolvers<void>()
+  const sample = Promise.withResolvers<NativeSubagentStateResult>()
+  const sourceSnapshot: NativeSubagentSnapshotFacts = {
+    parentSessionId: 'parent',
+    parentAvailable: true,
+    descendants: [child('missing')],
+  }
+  const outcomePromise = mapNativeSubagentActivity(sourceSnapshot, {
+    roster: () => roster,
+    parentEvidence: () => false,
+    state: async () => {
+      started.resolve()
+      return await sample.promise
+    },
+    isCurrent: () => true,
+  }, new AbortController().signal)
+  await started.promise
+  roster.byId = {}
+  sample.resolve({ ok: true, value: { running: true } })
+  const outcome = await outcomePromise
+  assert.equal(outcome.kind, 'ok')
+  if (outcome.kind !== 'ok') return
+  assert.equal(outcome.value.parentAvailable, false)
 })
