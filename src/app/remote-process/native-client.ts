@@ -2185,7 +2185,6 @@ class OwnedNativeSession implements NativeSession {
         return value.values
       },
     )
-    if (projections.kind !== 'ok') return projections
     return this.recheck(admission.generation) ?? projections
   }
 
@@ -2273,6 +2272,18 @@ class OwnedNativeSession implements NativeSession {
     return await this.track(this.execute(line, admission.signal))
   }
 
+  private async commandDefinition(admission: {
+    readonly signal: AbortSignal
+    readonly generation: Generation
+  }, name: string): Promise<NativeReadResult<NativeCommandDescriptor | undefined>> {
+    return await settleRead(
+      () => abortable(this.state.remote.commands.list(this.sessionId as SessionId), admission.signal),
+      admission.generation,
+      this.state.generation,
+      value => value.map(commandDescriptorOf).find(command => command.name === name),
+    )
+  }
+
   async commands(): Promise<NativeResult<readonly NativeCommandDescriptor[]>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
@@ -2312,15 +2323,21 @@ class OwnedNativeSession implements NativeSession {
       }
       const interrupted = this.recheck(admission.generation)
       if (interrupted !== undefined) return interrupted
+      const command = await this.commandDefinition(admission, 'permission')
+      if (command.kind !== 'ok') return command
+      if (command.value === undefined) {
+        return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNAVAILABLE', 'The official permission command is not registered.')
+      }
+      if (command.value.definitionId !== '@deepseek-ai/dsh-permission-presets') {
+        return unknownResult({ code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN', message: 'The permission command is not the official canonical command.' })
+      }
       const execution = await this.execute(`/permission ${presetId}`, admission.signal)
       if (execution.kind !== 'committed') return execution as NativeResult<NativePermissionSelection>
       if ('matched' in execution.value) {
         return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNAVAILABLE', 'The official permission command is not registered.')
       }
       if (execution.value.result.kind === 'error') {
-        return execution.value.commandId === '@deepseek-ai/dsh-permission-presets'
-          ? rejectedResult({ code: 'NATIVE_PERMISSION_COMMAND_REJECTED', message: execution.value.result.text })
-          : unknownResult({ code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN', message: 'The permission command failed without an official canonical refusal.' })
+        return rejectedResult({ code: 'NATIVE_PERMISSION_COMMAND_REJECTED', message: execution.value.result.text })
       }
       const projections = await this.readConfigurationValues(admission)
       if (projections.kind !== 'ok') {
@@ -2350,15 +2367,21 @@ class OwnedNativeSession implements NativeSession {
     const admission = this.admission()
     if ('kind' in admission) return admission
     const operation = (async (): Promise<NativeResult<NativePlanProjection>> => {
+      const command = await this.commandDefinition(admission, 'plan')
+      if (command.kind !== 'ok') return command
+      if (command.value === undefined) {
+        return unsupportedResult('NATIVE_PLAN_COMMAND_UNAVAILABLE', 'The official plan command is not registered.')
+      }
+      if (command.value.definitionId !== '@deepseek-ai/dsh-plan-mode') {
+        return unknownResult({ code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN', message: 'The plan command is not the official canonical command.' })
+      }
       const execution = await this.execute(active ? '/plan' : '/plan off', admission.signal)
       if (execution.kind !== 'committed') return execution as NativeResult<NativePlanProjection>
       if ('matched' in execution.value) {
         return unsupportedResult('NATIVE_PLAN_COMMAND_UNAVAILABLE', 'The official plan command is not registered.')
       }
       if (execution.value.result.kind === 'error') {
-        return execution.value.commandId === '@deepseek-ai/dsh-plan-mode'
-          ? rejectedResult({ code: 'NATIVE_PLAN_COMMAND_REJECTED', message: execution.value.result.text })
-          : unknownResult({ code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN', message: 'The plan command failed without an official canonical refusal.' })
+        return rejectedResult({ code: 'NATIVE_PLAN_COMMAND_REJECTED', message: execution.value.result.text })
       }
       const projections = await this.readConfigurationValues(admission)
       if (projections.kind !== 'ok') {
