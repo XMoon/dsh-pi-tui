@@ -1650,6 +1650,20 @@ workspace/question/approval store and keeps no cross-session cache.
   ordinary roster. Both consume exactly the main rows the caller obtained —
   never an alternative corpus, no added or dropped row, `subagent` children
   excluded — and share the SAME validators/`deriveAttention` classification.
+- **Client-root completion/currentness (SB-2).** One process-lifetime,
+  read-only Session Browser status view observes official list membership, the
+  Connection generation, `api-session/status`, explicit `api-session/added`/
+  `removed`, and the committed current Session. `completionUnread` is a
+  Client-local reminder set ONLY by a proved current-generation running→idle
+  of a non-current main Session; it is not turn success, a Host fact or a read
+  position. A generation change revokes running/child positives but keeps
+  proved unread; a real commit, a new running, or authoritative removal clears
+  it. `subagentCatalog` proves direct relation only — external rows and
+  synthetic `byId.running` never prove a child is running; a positive count is
+  shown even when siblings are unknown, while `0` requires a proven complete
+  local catalog. The view performs no extra read, retains no Session and does
+  not survive the Client root. Each revision only lends the committed-Session
+  getter and coalesced invalidation; an HMR detach is identity-fenced.
 - **Bound continued Questions, not cold discovery.** The incremental observer
   borrows only already-retained `sessions.binding(id)` objects for authorized
   listed main rows. It subscribes to the public `userQuestions` and `inbox`

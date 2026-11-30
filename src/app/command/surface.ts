@@ -146,6 +146,9 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly acpPresentation?: () => AcpAccessPresentation | undefined
   /** Native Session Browser presenter, read live; absent on unsupported renderers. */
   readonly sessionBrowserPresentation?: () => SessionBrowserPresentation | undefined
+  /** The Client-root status view, read live; absent in fixtures/compositions
+   *  that never installed one. Never disposed or written by this surface. */
+  readonly sessionBrowserStatus?: () => import('../../runtime/session-browser-status.ts').SessionBrowserStatusView | undefined
   /** PR3-A: the renderer-neutral notice sink (registration/refresh failures
    *  are background-reachable under a read-only TSP renderer). */
   readonly notify: (text: string, kind?: 'error' | 'info') => void
@@ -305,6 +308,8 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
      *  the internal command runner. This facade never caches, wraps or
      *  re-derives it; the PiTUI Session Workspace is its only consumer. */
     readonly sessionWorkspaceFacts: TuiCommandRunner['sessionWorkspaceFacts']
+    /** The Client-root read-only Session Browser status view, forwarded unchanged. */
+    readonly sessionBrowserStatus?: TuiCommandRunner['sessionBrowserStatus']
     /** Session Workspace PR3: the official read-only Host directory-browse
      *  port, forwarded unchanged. The PiTUI inline Add editor lists the Host
      *  home/levels through it; this facade never scans a Client directory. */
@@ -1559,6 +1564,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       ctx: deps.ctx,
       app: deps.app(),
       get sessionBrowserPresentation() { return deps.sessionBrowserPresentation?.() },
+      get sessionBrowserStatus() { return deps.sessionBrowserStatus?.() },
       diag: deps.diag,
       get currentSessionId() { return deps.ownership.currentSessionId() },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,
@@ -1616,6 +1622,9 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       sessionReader: deps.backend.sessionReader,
       sessionMarkdown: deps.backend.sessionMarkdown,
       sessionWorkspaceFacts: deps.backend.sessionWorkspaceFacts,
+      ...(deps.backend.sessionBrowserStatus === undefined
+        ? {}
+        : { sessionBrowserStatus: deps.backend.sessionBrowserStatus }),
       hostDirectoryBrowse: deps.backend.hostDirectoryBrowse,
       // M6-1 F8: the exact-Session policy port (read + write), forwarded
       // unchanged — the observation owner above is its read consumer.

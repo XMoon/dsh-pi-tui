@@ -393,6 +393,12 @@ const OTHER_HOST_SUBSCRIPTIONS: ReadonlyArray<readonly [string, string]> = [
   ['agent/status', 'src/runtime/direct/session-workspace-facts-direct.ts'],
   ['agent/created', 'src/runtime/direct/session-workspace-facts-direct.ts'],
   ['agent/disposed', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  // SB-2: the ONE root-lifetime status view is the second legitimate consumer
+  // of the same official Direct lifecycle events. It catches completion while
+  // no Browser is open; the per-open Activity observer above remains unchanged.
+  ['agent/status', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  ['agent/created', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  ['agent/disposed', 'src/runtime/direct/session-workspace-facts-direct.ts'],
   // The Direct Account adapter invalidates local observations immediately when
   // Cordis replaces the official Host binding; this is not a business Account event.
   ['internal/service', 'src/runtime/direct/config-direct.ts'],

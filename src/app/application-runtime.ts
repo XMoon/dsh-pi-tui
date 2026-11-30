@@ -377,6 +377,12 @@ export interface RemoteApplicationOverride {
    * kernel).
    */
   readonly inputRecall: import('../client/history/memory-recall.ts').InputMemoryRecall
+  /**
+   * Split-Client only (SB-2): the ONE process-lifetime, read-only Session Browser
+   * status view. Each surface revision borrows it; the root owns its lifetime and
+   * disposal. The runner binds its committed current Session through this seam.
+   */
+  readonly sessionBrowserStatus?: import('../runtime/session-browser-status.ts').SessionBrowserStatusView
   /** Split-Client only: the Client-root interaction delivery owner. */
   readonly interactionDelivery?: SplitClientInteractionDeliveryControl
   /**

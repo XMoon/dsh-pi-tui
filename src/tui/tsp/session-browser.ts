@@ -145,6 +145,7 @@ function workspaceModel(panel: SessionBrowserPanel) {
     rows: panel.snapshot.rows,
     activity: snapshot.activity,
     answerEligibility: snapshot.answerEligibility,
+    status: panel.snapshot.status?.rows,
     workspaces: snapshot.facts,
     workspaceBaselineProven: snapshot.baselineProven,
     scope: { kind: 'all' },
@@ -162,12 +163,21 @@ function eligibleBrowseRows(panel: SessionBrowserPanel): readonly SessionBrowser
     : undefined
   const activityById = new Map((activity ?? []).map(fact => [fact.sessionId, fact]))
   return snapshot.rows.filter(row =>
-    classifySessionBrowserRow(row, activityById.get(row.id), snapshot.workspace?.answerEligibility).browseEligible)
+    classifySessionBrowserRow(
+      row, activityById.get(row.id), snapshot.workspace?.answerEligibility,
+      snapshot.status?.rows.get(row.id), panel.request.subject.currentSessionId,
+    ).browseEligible)
 }
 
 function priorityWorkspaceId(panel: SessionBrowserPanel): string | undefined {
   const model = workspaceModel(panel)
   return model?.nextCreateWorkspaceId ?? model?.currentWorkspaceId
+}
+
+function defaultWorkspaceExpanded(panel: SessionBrowserPanel, workspaceId: string): boolean {
+  if (workspaceId === priorityWorkspaceId(panel)) return true
+  const group = workspaceGroups(panel).find(candidate => candidate.workspaceId === workspaceId)
+  return (group?.needs ?? 0) + (group?.working ?? 0) + (group?.unread ?? 0) > 0
 }
 
 function browseRows(panel: SessionBrowserPanel): readonly { readonly row: SessionBrowserRow; readonly depth: number }[] {
@@ -196,6 +206,7 @@ function workspaceGroups(panel: SessionBrowserPanel): readonly {
   readonly rows: readonly SessionBrowserRow[]
   readonly needs: number
   readonly working: number
+  readonly unread: number
 }[] {
   const model = workspaceModel(panel)
   if (model === undefined || !model.workspaceBaselineProven) return []
@@ -212,6 +223,7 @@ function workspaceGroups(panel: SessionBrowserPanel): readonly {
       rows,
       needs: group.ids.filter(id => model.rowsById.get(id)?.priority === 'needs').length,
       working: group.ids.filter(id => model.rowsById.get(id)?.priority === 'working').length,
+      unread: group.ids.filter(id => model.rowsById.get(id)?.priority === 'unread').length,
     }
   })
 }
@@ -467,12 +479,13 @@ function rowItem(
   return {
     id: `session:${row.id}`,
     label: sanitizeTerminalText(title),
-    // The search-excerpt branch keeps the SAME state label: a Host content
-    // match must never hide that the row needs migration.
+    // The search-excerpt branch keeps the SAME status and state labels: a Host
+    // content match must never hide why a row is active or that it needs migration.
     detail: result?.snippet === undefined
       ? detail
       : [
           `${row.workspace?.title ?? workspaceKey(row.cwd)} · ${row.workspace?.path ?? ''}`,
+          status,
           `Updated ${formatSessionAge(row.updatedAt)}`,
           migration,
           sanitizeTerminalText(result.snippet),
@@ -545,12 +558,13 @@ function workspaceItem(group: {
   readonly total?: number
   readonly needs?: number
   readonly working?: number
+  readonly unread?: number
   readonly expanded: boolean
   readonly current?: boolean
   readonly next?: boolean
 }): PickerItem {
-  const activity = (group.needs ?? 0) + (group.working ?? 0) > 0
-    ? ` · ${group.needs ?? 0} Needs · ${group.working ?? 0} Working`
+  const activity = (group.needs ?? 0) + (group.working ?? 0) + (group.unread ?? 0) > 0
+    ? ` · ${group.needs ?? 0} Needs · ${group.working ?? 0} Working · ${group.unread ?? 0} Unread`
     : ''
   return {
     id: group.id,
@@ -598,8 +612,9 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   const pathEntry = panel.directoryEntry
   const searching = !pathEntry && queryMode(panel)
   const searchResults = searching ? visibleSearchResults(panel) : []
+  const searchStatus = searching ? workspaceModel(panel)?.rowsById : undefined
   const rows: readonly PickerItem[] = pathEntry ? [] : searching
-    ? searchResults.map((result) => rowItem(result.row, undefined, result))
+    ? searchResults.map((result) => rowItem(result.row, undefined, result, searchStatus?.get(result.row.id)))
     : pickerLayerItems(panel)
   const selected = pathEntry ? undefined : panel.selectedItem ?? (panel.selected === undefined ? undefined : `session:${panel.selected}`)
   const currentId = panel.request.subject.currentSessionId
@@ -956,7 +971,7 @@ export class TspSessionBrowser {
         panel.selected = undefined
         if (intent.toggle) {
           const expanded = panel.expandedWorkspaces.get(intent.workspaceId)
-            ?? (intent.workspaceId === priorityWorkspaceId(panel) || (workspaceGroups(panel).find(group => group.workspaceId === intent.workspaceId)?.needs ?? 0) > 0 || (workspaceGroups(panel).find(group => group.workspaceId === intent.workspaceId)?.working ?? 0) > 0)
+            ?? defaultWorkspaceExpanded(panel, intent.workspaceId)
           if (!expanded) {
             if (!panel.historyLimits.has(intent.workspaceId)) {
               panel.historyLimits.set(intent.workspaceId, intent.workspaceId === priorityWorkspaceId(panel) ? 8 : 5)
@@ -973,7 +988,7 @@ export class TspSessionBrowser {
         panel.selected = undefined
         if (intent.reveal) {
           const expanded = panel.expandedWorkspaces.get(intent.workspaceId)
-            ?? (intent.workspaceId === priorityWorkspaceId(panel) || (workspaceGroups(panel).find(group => group.workspaceId === intent.workspaceId)?.needs ?? 0) > 0 || (workspaceGroups(panel).find(group => group.workspaceId === intent.workspaceId)?.working ?? 0) > 0)
+            ?? defaultWorkspaceExpanded(panel, intent.workspaceId)
           if (expanded) {
             const current = panel.historyLimits.get(intent.workspaceId)
               ?? (intent.workspaceId === priorityWorkspaceId(panel) ? 8 : 0)

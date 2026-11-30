@@ -97,6 +97,8 @@ export interface DirectBackendDeps {
   readonly shellCandidates: DirectShellCandidateReader
   /** The Host Session/Agent accessors the Direct session reader projects. */
   readonly liveResolvers: DirectSessionLiveResolvers
+  /** The ONE root-lifetime read-only Session Browser status view. */
+  readonly sessionBrowserStatus?: import('../session-browser-status.ts').SessionBrowserStatusView
 }
 
 /**
@@ -252,7 +254,7 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
       onProjectionChanged: listener => sessionReader.inspectorOnChanged(listener) ?? (() => {}),
       stat: (sessionId, signal) => sessionMarkdown.inspectorStat(sessionId, signal),
       observe: (sessionId, signal) => sessionMarkdown.inspectorObservation(sessionId, signal),
-    }),
+    }, deps.sessionBrowserStatus),
     // S5-PR4: the official Host Schedule domain, resolved per operation from
     // the SAME Host Context. Never a Client task store and never a
     // `runner.ctx.schedule` shortcut around this port.

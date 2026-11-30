@@ -324,6 +324,9 @@ export interface TuiCommandRunner {  ctx: Context
   app: TuiApp | undefined
   /** The native Session Browser presenter, when the mounted renderer supports it. */
   readonly sessionBrowserPresentation?: SessionBrowserPresentation
+  /** The Client-root read-only Session Browser status view, when the composition
+   *  installed one. Never a second Session owner or a Host fact store. */
+  readonly sessionBrowserStatus?: import('./runtime/session-browser-status.ts').SessionBrowserStatusView
   /** The runner's diagnostics channel (stderr + $DSH_HOME/logs). */
   diag: Diag
   /** The current session id. SYNC display/diagnostics ONLY — never an operation

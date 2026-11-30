@@ -15,6 +15,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   DirectSessionWorkspaceFacts,
+  createDirectSessionBrowserStatus,
   directRunningOf,
   type DirectFactsAgentLike,
   type DirectFactsContextLike,
@@ -76,6 +77,39 @@ function directHarness(options: {
     offCount: () => offCount,
   }
 }
+
+test('Direct Agent disposal revokes live proof without clearing a proved completion unread', () => {
+  const listeners = new Map<string, Array<(payload: unknown) => unknown>>()
+  const ctx = {
+    get: () => undefined,
+    on: (name: string, listener: (payload: unknown) => unknown) => {
+      const registered = listeners.get(name) ?? []
+      registered.push(listener)
+      listeners.set(name, registered)
+      return () => { listeners.set(name, registered.filter(entry => entry !== listener)) }
+    },
+  } as unknown as DirectFactsContextLike
+  const view = createDirectSessionBrowserStatus(ctx)
+  const emit = (name: string, agent: unknown): void => {
+    for (const listener of listeners.get(name) ?? []) listener({ agent })
+  }
+  const mainAgent = (status: string) => ({ id: 's1', status, session: { header: {} } })
+  emit('agent/created', mainAgent('running'))
+  emit('agent/status', mainAgent('idle'))
+  assert.equal(view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  emit('agent/disposed', mainAgent('idle'))
+  const after = view.getSnapshot().rows.get('s1')
+  assert.equal(after?.running, false, 'disposal revokes live running proof')
+  assert.equal(after?.completionUnread, true, 'disposal is not authoritative Session removal')
+  const childAgent = (status: string) => ({
+    id: 'child', status, session: { header: { parentSession: 's1' } },
+  })
+  emit('agent/created', childAgent('running'))
+  assert.equal(view.getSnapshot().rows.get('child')?.running, true)
+  emit('agent/disposed', childAgent('idle'))
+  assert.equal(view.getSnapshot().rows.has('child'), false, 'a disposed child is not retained after its positive is revoked')
+  view.dispose()
+})
 
 test('UA-08 Direct running comes from the exact live Agent status, never from the old live bit', async () => {
   const h = directHarness({

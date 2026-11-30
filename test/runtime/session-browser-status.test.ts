@@ -1,0 +1,234 @@
+/**
+ * SB-2 B2: the Client-root status view. It must catch a real running→idle while
+ * no Browser is open, keep the resulting bit across HMR/false revocations, and
+ * clear it only on a real commit, new running or authoritative removal.
+ * @module @xmoon76/dsh-pi-tui/session-browser-status.test
+ */
+
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  SessionBrowserStatusView,
+  provenDirectChildIds,
+  provenRunningChildCount,
+  type SessionBrowserStatusCurrentBinding,
+  type SessionBrowserStatusIdentity,
+  type SessionBrowserStatusListSnapshot,
+  type SessionBrowserStatusSource,
+} from '../../src/runtime/session-browser-status.ts'
+
+interface Harness {
+  readonly view: SessionBrowserStatusView
+  readonly emitStatus: (id: string, running: boolean, identity?: SessionBrowserStatusIdentity) => void
+  readonly emitAdded: (identity: SessionBrowserStatusIdentity, running?: boolean) => void
+  readonly emitRemoved: (id: string) => void
+  readonly emitRevoked: (id: string) => void
+  readonly setList: (snapshot: SessionBrowserStatusListSnapshot) => void
+  readonly replaceGeneration: (generation: unknown) => void
+  readonly bindCurrent: (binding: SessionBrowserStatusCurrentBinding) => { detach(): void }
+  readonly publicationCount: () => number
+  readonly off: () => void
+}
+
+function harness(initialGeneration: unknown = { id: 'g1' }): Harness {
+  let statusListener: ((id: string, running: boolean, identity?: SessionBrowserStatusIdentity) => void) | undefined
+  let addedListener: ((identity: SessionBrowserStatusIdentity, running?: boolean) => void) | undefined
+  let removedListener: ((id: string) => void) | undefined
+  let revokedListener: ((id: string) => void) | undefined
+  let listListener: (() => void) | undefined
+  let generationListener: (() => void) | undefined
+  let generation = initialGeneration
+  let list: SessionBrowserStatusListSnapshot = {
+    ready: false,
+    ids: [],
+    isMain: () => true,
+    runningOf: () => undefined,
+  }
+  const source: SessionBrowserStatusSource = {
+    generation: {
+      getSnapshot: () => generation,
+      subscribe: listener => { generationListener = listener; return () => { generationListener = undefined } },
+    },
+    initialGeneration,
+    list: {
+      getSnapshot: () => list,
+      subscribe: listener => { listListener = listener; return () => { listListener = undefined } },
+    },
+    events: {
+      onStatus: listener => { statusListener = listener; return () => { statusListener = undefined } },
+      onAdded: listener => { addedListener = listener; return () => { addedListener = undefined } },
+      onRemoved: listener => { removedListener = listener; return () => { removedListener = undefined } },
+      onRevoked: listener => { revokedListener = listener; return () => { revokedListener = undefined } },
+    },
+  }
+  const view = new SessionBrowserStatusView(source)
+  // Subscribe BEFORE the baseline: the root replaces per-open handles.
+  let published = 0
+  const off = view.subscribe(() => { published += 1 })
+  view.initialize()
+  return {
+    view,
+    emitStatus: (id, running, identity) => statusListener?.(id, running, identity),
+    emitAdded: (identity, running) => addedListener?.(identity, running),
+    emitRemoved: id => removedListener?.(id),
+    emitRevoked: id => revokedListener?.(id),
+    setList: snapshot => { list = snapshot; listListener?.() },
+    replaceGeneration: next => { generation = next; generationListener?.() },
+    bindCurrent: binding => view.bindCurrent(binding),
+    publicationCount: () => published,
+    off,
+  }
+}
+
+function main(id: string): SessionBrowserStatusIdentity {
+  return { sessionId: id, main: true }
+}
+
+test('only direct local children of a proven catalog count as running positives', () => {
+  const children = provenDirectChildIds([
+    { id: 'a', mode: 'one-shot' },
+    { id: 'b', mode: 'continuable' },
+    { id: 'external', mode: 'external' },
+    { id: 'a', mode: 'one-shot' },
+  ])
+  assert.deepEqual(children, ['a', 'b'])
+  const running = new Map([['a', true], ['b', false]])
+  assert.equal(provenRunningChildCount(children, id => running.get(id)), 1)
+  assert.equal(provenRunningChildCount(['b'], id => running.get(id)), 0)
+  assert.equal(provenRunningChildCount(['b', 'unknown'], () => undefined), undefined)
+  assert.equal(provenDirectChildIds(undefined), undefined)
+})
+
+test('running→idle of a non-current Session creates unread while no Browser is open', () => {
+  const h = harness()
+  h.emitStatus('s1', true, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
+  h.emitStatus('s1', false, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  h.emitStatus('s1', false, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+})
+
+test('current commit and a new running clear unread; selection does not', () => {
+  const h = harness()
+  let current: string | undefined
+  const lease = h.bindCurrent({ getSessionId: () => current, subscribe: () => () => {} })
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  current = 'other'
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  current = 's1'
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
+  lease.detach()
+})
+
+test('generation replacement revokes old positives but preserves proved unread', () => {
+  const h = harness()
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  h.emitStatus('child', true, { sessionId: 'child', main: false })
+  h.replaceGeneration({ id: 'g2' })
+  const snapshot = h.view.getSnapshot()
+  assert.equal(snapshot.rows.get('child')?.running, undefined)
+  assert.equal(snapshot.rows.get('s1')?.completionUnread, true)
+  // An old callback under the new generation cannot re-create a positive.
+  h.emitStatus('child', false, { sessionId: 'child', main: false })
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+})
+
+test('authoritative removal clears unread and teardown clears the root', () => {
+  const h = harness()
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  h.emitRemoved('s1')
+  assert.equal(h.view.getSnapshot().rows.has('s1'), false)
+  h.emitStatus('s2', true, main('s2'))
+  h.emitStatus('s2', false, main('s2'))
+  assert.equal(h.view.getSnapshot().rows.get('s2')?.completionUnread, true)
+  h.view.dispose()
+  assert.equal(h.view.getSnapshot().revision > 0, true)
+})
+
+test('live Agent disposal revokes running proof without clearing proved unread', () => {
+  const h = harness()
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  h.emitStatus('child', true, { sessionId: 'child', main: false })
+  h.emitRevoked('child')
+  assert.equal(h.view.getSnapshot().rows.has('child'), false, 'a disposed child is not retained')
+  h.emitStatus('quiet', true, main('quiet'))
+  h.emitRevoked('quiet')
+  assert.equal(h.view.getSnapshot().rows.has('quiet'), false, 'a disposed main without unread is not retained')
+  h.emitRevoked('s1')
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+})
+
+test('disposal synchronizes the committed current before deciding whether a row is retained', () => {
+  const h = harness()
+  let current: string | undefined
+  const lease = h.bindCurrent({ getSessionId: () => current, subscribe: () => () => {} })
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  // The owner commits current synchronously; its coalesced callback has not run.
+  current = 's1'
+  h.emitRevoked('s1')
+  assert.equal(h.view.getSnapshot().rows.has('s1'), false)
+  lease.detach()
+})
+
+test('an unchanged status still publishes a silent committed-current unread clear', () => {
+  const h = harness()
+  let current: string | undefined
+  const lease = h.bindCurrent({ getSessionId: () => current, subscribe: () => () => {} })
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  const before = h.publicationCount()
+  current = 's1'
+  h.emitStatus('s1', false, main('s1'))
+  assert.ok(h.publicationCount() > before, 'the current-derived change is published even when running is unchanged')
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
+  lease.detach()
+})
+
+test('a first trusted list baseline subscribes before its snapshot and never manufactures a completion edge', () => {
+  const h = harness()
+  const before = h.publicationCount()
+  h.setList({
+    ready: true,
+    ids: ['s1'],
+    isMain: () => true,
+    runningOf: id => id === 's1',
+  })
+  assert.ok(h.publicationCount() > before, 'the baseline publication reaches the root subscriber')
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.running, true)
+  h.setList({
+    ready: true,
+    ids: ['s1'],
+    isMain: () => true,
+    runningOf: () => false,
+  })
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
+})
+
+test('child status never becomes a main-Session unread bit', () => {
+  const h = harness()
+  h.emitStatus('child', true, { sessionId: 'child', main: false })
+  h.emitStatus('child', false, { sessionId: 'child', main: false })
+  assert.equal(h.view.getSnapshot().rows.get('child')?.completionUnread, false)
+})
+
+test('same-root current rebind does not clear stored unread', () => {
+  const h = harness()
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  const first = h.bindCurrent({ getSessionId: () => undefined, subscribe: () => () => {} })
+  const second = h.bindCurrent({ getSessionId: () => undefined, subscribe: () => () => {} })
+  first.detach()
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  second.detach()
+})

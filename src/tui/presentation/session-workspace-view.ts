@@ -28,6 +28,7 @@ import {
   type SessionBrowserPriority,
   type SessionBrowserRow,
 } from '../../app/command/session-browser-presentation.ts'
+import type { SessionBrowserStatusRow } from '../../runtime/session-browser-status.ts'
 import { sanitizedPhysicalLine } from './lines.ts'
 import type {
   FactState,
@@ -69,6 +70,12 @@ export interface SessionWorkspaceRowFact {
   readonly pending: SessionWorkspacePending
   /** The official Host running fact; `undefined` is "not proven", never idle. */
   readonly running: boolean | undefined
+  /** Proven current-generation DIRECT local child running count. */
+  readonly childRunning: number | undefined
+  /** Client-local unread of a real running→idle of a non-current Session. */
+  readonly completionUnread: boolean
+  /** True only for the committed current Session of the opening subject. */
+  readonly isCurrent: boolean
   /** True only for a row whose answerability THIS Client proved. */
   readonly answerable: boolean
   /** Why the pending fact is (or is not) `known`; independent of `running`. */
@@ -81,6 +88,7 @@ export const SESSION_PENDING_LABEL: Readonly<Record<SessionWorkspacePending, str
   question: 'Question',
   approval: 'Approval',
   'plan-review': 'Plan review',
+  'late-answer': 'Late answer',
   none: 'No pending',
   unknown: 'Pending unknown',
   unavailable: 'Pending unavailable',
@@ -96,12 +104,25 @@ export const SESSION_SOURCE_LABEL: Readonly<Record<FactState, string>> = {
   denied: 'denied',
 }
 
-/** The ONE compact row status: only positive, action-relevant facts. */
+/** The ONE verbose row status wording shared by Peek/Details and the panels. */
 export function workspaceRowStatusLabel(fact: SessionWorkspaceRowFact): string {
-  if (fact.priority === 'needs') return fact.running === true ? 'Needs attention · Working' : 'Needs attention'
-  if (fact.priority === 'working') return 'Working'
+  if (fact.priority === 'needs') {
+    const base = `Needs attention · ${SESSION_PENDING_LABEL[fact.pending]}`
+    return fact.running === true || (fact.childRunning ?? 0) > 0
+      ? `${base} · ${workspaceWorkingLabel(fact)}`
+      : base
+  }
+  if (fact.priority === 'working') return workspaceWorkingLabel(fact)
+  if (fact.priority === 'unread') return 'Completed · unread'
   if (fact.pending === 'unverified') return 'Pending · not actionable here'
   return ''
+}
+
+/** The ONE compact working wording: `0` is never printed as a positive fact. */
+export function workspaceWorkingLabel(fact: Pick<SessionWorkspaceRowFact, 'childRunning'>): string {
+  const count = fact.childRunning
+  if (count === undefined || count <= 0) return 'Working'
+  return `Working · ${count} running ${count === 1 ? 'child' : 'children'}`
 }
 
 /** One painted group and its ordered Session ids. Empty groups are omitted. */
@@ -111,6 +132,7 @@ export interface SessionWorkspaceGroupView {
   readonly title: string
   readonly path: string
   readonly ids: readonly string[]
+  readonly unread: number
 }
 
 /** Display title collisions by the shortest unique Host path tail. The ID is a
@@ -187,6 +209,8 @@ export interface SessionWorkspaceViewInput {
    *  this composition has NO official answer capability (Direct/TSP), so no
    *  row can ever be a proved need. */
   readonly answerEligibility: readonly SessionBrowserAnswerEligibility[] | undefined
+  /** The Client-root read-only status projection, keyed by Session id. */
+  readonly status?: ReadonlyMap<string, SessionBrowserStatusRow>
   /** The official Workspace facts in `follow` order. */
   readonly workspaces: readonly SessionWorkspaceFact[]
   /** Whether this open received a valid official Workspace baseline. */
@@ -222,7 +246,7 @@ export interface WorkspaceBrowserDisplayState {
 }
 
 export type WorkspaceBrowserRow =
-  | { readonly kind: 'folder'; readonly id: string; readonly workspaceId: string; readonly title: string; readonly path: string; readonly total: number; readonly needs: number; readonly working: number; readonly expanded: boolean; readonly current: boolean; readonly next: boolean }
+  | { readonly kind: 'folder'; readonly id: string; readonly workspaceId: string; readonly title: string; readonly path: string; readonly total: number; readonly needs: number; readonly working: number; readonly unread: number; readonly expanded: boolean; readonly current: boolean; readonly next: boolean }
   | { readonly kind: 'session'; readonly id: string; readonly workspaceId: string; readonly sessionId: string }
   | { readonly kind: 'showMore'; readonly id: string; readonly workspaceId: string; readonly remaining: number }
 
@@ -242,9 +266,10 @@ export function visibleWorkspaceBrowserRows(
     const facts = group.ids.map(id => model.rowsById.get(id)!)
     const needs = facts.filter(fact => fact.priority === 'needs').length
     const working = facts.filter(fact => fact.priority === 'working').length
+    const unread = facts.filter(fact => fact.priority === 'unread').length
     const current = group.workspaceId === model.currentWorkspaceId
     const next = group.workspaceId === model.nextCreateWorkspaceId
-    const defaultExpanded = current || next || needs + working > 0
+    const defaultExpanded = current || next || needs + working + unread > 0
     const expanded = display.expanded.get(group.workspaceId) ?? defaultExpanded
     const groupRows: WorkspaceBrowserRow[] = []
     rows.push({
@@ -256,6 +281,7 @@ export function visibleWorkspaceBrowserRows(
       total: group.ids.length,
       needs,
       working,
+      unread,
       expanded,
       current,
       next,
@@ -335,6 +361,7 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
   const roster = input.rows.filter(row => row.origin !== 'subagent')
   const activityById = new Map<string, SessionActivityFact>()
   for (const activity of input.activity ?? []) activityById.set(activity.sessionId, activity)
+  const statusById = input.status
   const currentWorkspaceId = currentWorkspaceOf(input.workspaces, input.currentSessionId)
   const rosterIndex = new Map<string, number>()
   roster.forEach((row, index) => { rosterIndex.set(row.id, index) })
@@ -345,7 +372,9 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
   const classified: SessionWorkspaceRowFact[] = []
   for (const row of roster) {
     const activity = activityById.get(row.id)
-    const classification = classifySessionBrowserRow(row, activity, input.answerEligibility)
+    const classification = classifySessionBrowserRow(
+      row, activity, input.answerEligibility, statusById?.get(row.id), input.currentSessionId,
+    )
     if (!classification.browseEligible) continue
     const fact: SessionWorkspaceRowFact = {
       sessionId: row.id,
@@ -353,6 +382,9 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
       group: classification.priority,
       pending: classification.pending,
       running: classification.running,
+      childRunning: classification.childRunning,
+      completionUnread: classification.completionUnread,
+      isCurrent: row.id === input.currentSessionId,
       answerable: classification.answerable,
       source: classification.source,
       membership: workspaceMembershipOf(input.workspaces, row.id, input.workspaceBaselineProven),
@@ -363,7 +395,7 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
 
   const updatedAt = new Map(roster.map(row => [row.id, row.updatedAt] as const))
   const orderOf = (left: SessionWorkspaceRowFact, right: SessionWorkspaceRowFact): number => {
-    const priority = ['needs', 'working', 'recent'] as const
+    const priority = ['needs', 'working', 'unread', 'recent'] as const
     const byPriority = priority.indexOf(left.priority) - priority.indexOf(right.priority)
     if (byPriority !== 0) return byPriority
     const byTime = updatedAt.get(right.sessionId)! - updatedAt.get(left.sessionId)!
@@ -378,10 +410,10 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
     const scoped = classified.filter(fact => inScope(fact, input.scope, currentWorkspaceId, input.workspaceBaselineProven))
     const groups: SessionWorkspaceGroupView[] = []
     const listIds: string[] = []
-    for (const kind of ['needs', 'working', 'recent'] as const) {
+    for (const kind of ['needs', 'working', 'unread', 'recent'] as const) {
       const ids = scoped.filter(fact => fact.priority === kind).sort(orderOf).map(fact => fact.sessionId)
       if (ids.length === 0) continue
-      groups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : 'Recent', path: '', ids })
+      groups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : kind === 'unread' ? 'Completed · unread' : 'Recent', path: '', ids, unread: kind === 'unread' ? ids.length : 0 })
       listIds.push(...ids)
     }
     return { groups, listIds, rowsById, outsideAttention: { kind: 'none' }, currentWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: input.workspaceBaselineProven }
@@ -391,10 +423,10 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
     const scoped = classified.filter(fact => inScope(fact, input.scope, currentWorkspaceId, false))
     const legacyGroups: SessionWorkspaceGroupView[] = []
     const legacyListIds: string[] = []
-    for (const kind of ['needs', 'working', 'recent'] as const) {
+    for (const kind of ['needs', 'working', 'unread', 'recent'] as const) {
       const ids = scoped.filter(fact => fact.priority === kind).sort(orderOf).map(fact => fact.sessionId)
       if (ids.length === 0) continue
-      legacyGroups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : 'Recent', path: '', ids })
+      legacyGroups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : kind === 'unread' ? 'Completed · unread' : 'Recent', path: '', ids, unread: kind === 'unread' ? ids.length : 0 })
       legacyListIds.push(...ids)
     }
     return { groups: legacyGroups, listIds: legacyListIds, rowsById, outsideAttention: { kind: 'none' }, currentWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: false }
@@ -412,12 +444,12 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
         .filter(fact => fact.membership.kind === 'assigned' && fact.membership.workspaceIds[0] === workspace.workspaceId)
         .sort(orderOf)
         .map(fact => fact.sessionId)
-      groups.push({ workspaceId: workspace.workspaceId, title: workspace.title, path: workspace.path, ids })
+      groups.push({ workspaceId: workspace.workspaceId, title: workspace.title, path: workspace.path, ids, unread: ids.filter(id => rowsById.get(id)?.priority === 'unread').length })
     }
     const ambiguous = classified.filter(fact => fact.membership.kind === 'ambiguous').sort(orderOf).map(fact => fact.sessionId)
     const unassigned = classified.filter(fact => fact.membership.kind === 'unassigned').sort(orderOf).map(fact => fact.sessionId)
-    if (ambiguous.length > 0) groups.push({ workspaceId: 'ambiguous', title: 'Membership ambiguous', path: '', ids: ambiguous })
-    if (unassigned.length > 0) groups.push({ workspaceId: 'unassigned', title: 'Unassigned', path: '', ids: unassigned })
+    if (ambiguous.length > 0) groups.push({ workspaceId: 'ambiguous', title: 'Membership ambiguous', path: '', ids: ambiguous, unread: ambiguous.filter(id => rowsById.get(id)?.priority === 'unread').length })
+    if (unassigned.length > 0) groups.push({ workspaceId: 'unassigned', title: 'Unassigned', path: '', ids: unassigned, unread: unassigned.filter(id => rowsById.get(id)?.priority === 'unread').length })
     const priorityWorkspaceId = currentWorkspaceId ?? input.nextCreateWorkspaceId
     if (priorityWorkspaceId !== undefined) {
       const priorityIndex = groups.findIndex(group => group.workspaceId === priorityWorkspaceId)

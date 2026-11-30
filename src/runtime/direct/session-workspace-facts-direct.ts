@@ -35,6 +35,7 @@ import type {
 import { detachSessionInspector, INSPECTOR_PROJECTION_KEYS } from '../session-inspector-projection.ts'
 import { safeErrorMessage } from '../process/errors.ts'
 import { SupersededReadError } from '../read-error.ts'
+import { SessionBrowserStatusView, provenDirectChildIds, provenRunningChildCount, type SessionBrowserStatusIdentity } from '../session-browser-status.ts'
 
 /** The minimal Host context surface this adapter needs (structural — never a
  *  package dependency; the services resolve from the running installation). */
@@ -114,8 +115,51 @@ export function directRunningOf(status: string | undefined): boolean | undefined
 }
 
 /** The narrow Agent identity carried by the official lifecycle events. */
-interface DirectFactsAgentEventLike {
-  readonly agent: { readonly id: unknown }
+/** The official live Agent the global Direct events carry. Parent absence is
+ *  the exact proof that the running Session is a main Session. */
+interface DirectStatusAgentLike {
+  readonly id: unknown
+  readonly status: string
+  readonly session: { readonly header: { readonly parentSession?: unknown } }
+}
+
+interface DirectActivityAgentEventLike {
+  readonly agent: DirectFactsAgentLike & {
+    readonly id: unknown
+    readonly session?: { readonly header?: { readonly parentSession?: unknown } }
+  }
+}
+
+function directIdentityOf(agent: DirectStatusAgentLike): SessionBrowserStatusIdentity {
+  return {
+    sessionId: String(agent.id),
+    main: agent.session?.header?.parentSession === undefined,
+  }
+}
+
+/** The ONE root-lifetime Direct status projection. Direct has no carrier
+ *  generation: the live Agent object lifecycle is the epoch. `agent/created`
+ *  may establish an initial live fact, but only `agent/status` owns an edge. */
+export function createDirectSessionBrowserStatus(ctx: DirectFactsContextLike): SessionBrowserStatusView {
+  const view = new SessionBrowserStatusView({
+    events: {
+      onStatus: listener => ctx.on('agent/status', (event) => {
+        const running = directRunningOf(event.agent.status)
+        if (running !== undefined) listener(String(event.agent.id), running, directIdentityOf(event.agent))
+        return undefined
+      }, { global: true }),
+      onAdded: listener => ctx.on('agent/created', (event) => {
+        listener(directIdentityOf(event.agent), directRunningOf(event.agent.status))
+        return undefined
+      }, { global: true }),
+      onRevoked: listener => ctx.on('agent/disposed', (event) => {
+        listener(String(event.agent.id))
+        return undefined
+      }, { global: true }),
+    },
+  })
+  view.initialize()
+  return view
 }
 
 /**
@@ -132,6 +176,8 @@ interface DirectFactsAgentEventLike {
 class DirectActivityObservation implements ActivityObservation {
   private readonly ctx: DirectFactsContextLike
   private readonly agentFor: (sessionId: string) => DirectFactsAgentLike | undefined
+  private readonly inspectorReads: DirectInspectorReads | undefined
+  private readonly statusView: SessionBrowserStatusView | undefined
   private readonly listeners = new Set<() => void>()
   private readonly offs: Array<() => void> = []
   private readonly abortCleanup: (() => void) | undefined
@@ -144,19 +190,43 @@ class DirectActivityObservation implements ActivityObservation {
     ctx: DirectFactsContextLike,
     agentFor: (sessionId: string) => DirectFactsAgentLike | undefined,
     signal: AbortSignal,
+    inspectorReads?: DirectInspectorReads,
+    statusView?: SessionBrowserStatusView,
   ) {
     this.ctx = ctx
     this.agentFor = agentFor
-    const invalidate = (event: DirectFactsAgentEventLike): undefined => {
-      this.invalidate(String(event.agent.id))
+    this.inspectorReads = inspectorReads
+    this.statusView = statusView
+    const invalidate = (event: DirectActivityAgentEventLike): undefined => {
+      const sessionId = String(event.agent.id)
+      const parent = event.agent.session?.header?.parentSession
+      this.invalidate(sessionId)
+      if (typeof parent === 'string') this.invalidate(parent)
       return undefined
     }
     this.offs.push(ctx.on('agent/status', invalidate, { global: true }))
     this.offs.push(ctx.on('agent/created', invalidate, { global: true }))
     this.offs.push(ctx.on('agent/disposed', invalidate, { global: true }))
+    if (inspectorReads?.onProjectionChanged !== undefined) {
+      this.offs.push(inspectorReads.onProjectionChanged((sessionId, key) => {
+        if (key === 'subagentCatalog') this.invalidate(sessionId)
+      }))
+    }
     const onAbort = (): void => { this.dispose() }
     signal.addEventListener('abort', onAbort, { once: true })
     this.abortCleanup = () => { signal.removeEventListener('abort', onAbort) }
+  }
+
+  private runningChildrenOf(sessionId: string): number | undefined {
+    const reads = this.inspectorReads
+    if (reads?.liveSession === undefined || reads.snapshot === undefined || this.statusView === undefined) return undefined
+    const session = reads.liveSession(sessionId)
+    if (session === undefined) return undefined
+    const values = reads.snapshot(session, ['subagentCatalog'])?.values
+    if (values === undefined || !Object.prototype.hasOwnProperty.call(values, 'subagentCatalog')) return undefined
+    const childIds = provenDirectChildIds(values.subagentCatalog)
+    if (childIds === undefined) return undefined
+    return provenRunningChildCount(childIds, childId => this.statusView!.runningOf(childId))
   }
 
   private factOf(sessionId: string): SessionActivityFact {
@@ -164,6 +234,7 @@ class DirectActivityObservation implements ActivityObservation {
     return {
       sessionId,
       running: directRunningOf(agent?.status),
+      runningChildren: this.runningChildrenOf(sessionId),
       // Direct owns no cross-Session Gateway forwarded-event read, and its
       // in-process Question/Approval modal is not a fact source for another
       // Session. Recording `unknown` is the truthful answer; a guessed
@@ -183,7 +254,8 @@ class DirectActivityObservation implements ActivityObservation {
     const index = this.facts.findIndex(fact => fact.sessionId === sessionId)
     if (index < 0) return
     const next = this.factOf(sessionId)
-    if (next.running === this.facts[index].running) return
+    if (next.running === this.facts[index].running
+      && next.runningChildren === this.facts[index].runningChildren) return
     const facts = [...this.facts]
     facts[index] = next
     this.facts = facts
@@ -468,15 +540,18 @@ export class DirectSessionWorkspaceFacts implements SessionWorkspaceFactsPort {
   private readonly ctx: DirectFactsContextLike
   private readonly agentFor: (sessionId: string) => DirectFactsAgentLike | undefined
   private readonly inspectorReads: DirectInspectorReads | undefined
+  private readonly statusView: SessionBrowserStatusView | undefined
 
   constructor(
     ctx: DirectFactsContextLike,
     agentFor: (sessionId: string) => DirectFactsAgentLike | undefined,
     inspectorReads?: DirectInspectorReads,
+    statusView?: SessionBrowserStatusView,
   ) {
     this.ctx = ctx
     this.agentFor = agentFor
     this.inspectorReads = inspectorReads
+    this.statusView = statusView
   }
 
   async readActivity(
@@ -510,7 +585,7 @@ export class DirectSessionWorkspaceFacts implements SessionWorkspaceFactsPort {
     // fire a late abort listener, so opening the handle would subscribe for a
     // generation nobody can consume.
     signal.throwIfAborted()
-    return new DirectActivityObservation(this.ctx, this.agentFor, signal)
+    return new DirectActivityObservation(this.ctx, this.agentFor, signal, this.inspectorReads, this.statusView)
   }
 
   followWorkspaces(signal?: AbortSignal, mode: WorkspaceFollowMode = 'single-generation'): WorkspaceFactsHandle {

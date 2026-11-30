@@ -26,6 +26,7 @@ function folder(workspaceId: string, expanded: boolean): WorkspaceBrowserRow {
     total: 1,
     needs: 0,
     working: 0,
+    unread: 0,
     expanded,
     current: false,
     next: false,

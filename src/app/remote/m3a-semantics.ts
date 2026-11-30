@@ -148,6 +148,8 @@ export interface RemoteM3ASemanticsOptions {
   readonly delivery?: SplitClientInteractionDelivery
   /** Split-Client only: the surface revision token attached to `delivery`. */
   readonly surfaceRevision?: number
+  /** SB-2: the root-lifetime status view, borrowed by this adapter. */
+  readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
 }
@@ -306,6 +308,10 @@ export function createRemoteM3ASemantics(
   // the same method-bound `$on` seat, never a second transport and never a
   // duplicate durable status registry (the Session Manager remains the store).
   const sessionStatusEvents = remote.$on.bind(remote) as unknown as RemoteSessionStatusEventsLike
+    & {
+      (event: 'api-session/added', listener: (row: import('../../runtime/remote/session-reader-remote.ts').RemoteSessionListRow) => void): () => void
+      (event: 'api-session/removed', listener: (sessionId: string) => void): () => void
+    }
   const modelCatalog = new RemoteModelCatalog(
     remote.session,
     sessions,
@@ -330,11 +336,16 @@ export function createRemoteM3ASemantics(
     // The ONE forwarded status seat (recovery currentness only).
     events: {
       onSessionStatus: listener => sessionStatusEvents('api-session/status', listener),
+      ...(options.sessionBrowserStatus === undefined ? {} : {
+        onSessionAdded: listener => sessionStatusEvents('api-session/added', listener),
+        onSessionRemoved: listener => sessionStatusEvents('api-session/removed', listener),
+      }),
     },
     // The official reconnecting Gateway lifecycle: the SAME `$stream`
     // receiver and the captured same-installation carrier-error class.
     workspaceStream: runtime.workspaceStream,
     initialGeneration: runtime.initialGeneration,
+    ...(options.sessionBrowserStatus === undefined ? {} : { statusView: options.sessionBrowserStatus }),
   })
   let disposed = false
   return {
@@ -372,9 +383,8 @@ export function createRemoteM3ASemantics(
     jobObservation: new RemoteJobObservationPort(runtime.jobs),
     deliveredFileRead: new RemoteDeliveredFileReadPort(remote.workspaceFiles, generation),
     // M5-U-A: passive `session.state`/`session.projections` reads over the SAME
-    // generated namespace and the official `workspace.follow` stream. No second
-    // Client/Remote, no retain, no writer. Its adapter-lifetime discovery
-    // receipts own Client-store subscriptions, released with this adapter.
+    // generated namespace and the official `workspace.follow` stream. Its
+    // adapter lifetime owns only its own subscriptions and queued reads.
     sessionWorkspaceFacts,
     // S5-PR4: the official generated `schedule` namespace over the SAME
     // Client Remote and the SAME Connection generation; a missing namespace is

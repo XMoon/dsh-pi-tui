@@ -46,6 +46,12 @@ export interface SessionActivityFact {
   readonly sessionId: string
   /** The official Host fact; `undefined` is "not proven", never idle. */
   readonly running: boolean | undefined
+  /** Proven current-generation DIRECT local child running count. A positive
+   *  count is valid even when other children are unknown; `0` requires a proven
+   *  complete catalog of legal local children. `undefined` is unknown and is
+   *  never printed as `0 children` or `Idle`. The exact sample never enriches
+   *  this field: it stays reserved for the incremental Browser observation. */
+  readonly runningChildren?: number | undefined
   /** The Host's sampled Gateway pending kinds; `undefined` is an unreadable state. */
   readonly pendingKinds: readonly SessionPendingKind[] | undefined
   /** Timed `continued` Questions with no same-callId queued reply: the late-answer
