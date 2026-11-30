@@ -396,8 +396,8 @@ function processReceipts(tmpBase, parentRunId) {
   return readReceipts(tmpBase).filter(value => value.kind === 'process' && value.parentRunId === parentRunId)
 }
 
-function latestProcessReceipt(tmpBase, parentRunId) {
-  const all = processReceipts(tmpBase, parentRunId)
+function latestProcessReceipt(tmpBase, parentRunId, predicate = () => true) {
+  const all = processReceipts(tmpBase, parentRunId).filter(predicate)
   return all.length === 0 ? undefined : all.sort((left, right) => String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? '')))[0]
 }
 
@@ -1095,8 +1095,9 @@ async function waitProcessTerminal(tmpBase, parentRunId, timeoutMs) {
  */
 async function waitProcessSiblingCheckpoint(tmpBase, siblingRunId, kernel, target) {
   const sibling = await waitUntil(() => {
-    const current = latestProcessReceipt(tmpBase, siblingRunId)
-    if (processNote(current, 'process-probe-sibling-ready') === undefined) return undefined
+    const current = latestProcessReceipt(tmpBase, siblingRunId,
+      receipt => processNote(receipt, 'process-probe-sibling-ready') !== undefined)
+    if (current === undefined) return undefined
     const host = (current.hosts ?? [])[0]
     const client = (current.processClients ?? [])[0]
     if (host === undefined || client === undefined) return undefined
@@ -2324,7 +2325,9 @@ try {
       fail(`the sibling process Scene exit was not a normal completion: ${JSON.stringify(siblingExit)}`)
     }
     const siblingTerminal = await waitUntil(() => {
-      const current = latestProcessReceipt(tmpBase, siblingRunId)
+      const current = latestProcessReceipt(tmpBase, siblingRunId, receipt =>
+        processNote(receipt, 'process-probe-sibling-ready') !== undefined
+        && processNote(receipt, 'process-probe-sibling-released') !== undefined)
       return current?.phase === 'FINALIZED' ? current : undefined
     }, 'sibling process Scene FINALIZED', 120_000)
     const siblingProblems = checkProcessReceiptResources(siblingTerminal, kernel)
