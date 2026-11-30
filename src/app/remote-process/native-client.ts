@@ -2491,21 +2491,23 @@ class OwnedNativeSession implements NativeSession {
     const release = (): void => {
       if (released) return
       released = true
-      for (const off of offs) {
-        this.subscriptions.delete(off)
-        off()
-      }
+      for (const off of offs) off()
       reader.dispose()
       this.subscriptions.delete(release)
     }
     const terminal = (result: NativeFailureResult): void => {
-      if (released) return
+      if (released || this.closed || this.state.closed) {
+        release()
+        return
+      }
       release()
+      if (this.closed || this.state.closed) return
       try { listener(result) } catch (error) {
         this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(error) })
       }
     }
     const read = (): void => {
+      if (released || this.closed || this.state.closed) return
       const interrupted = this.recheck(this.state.initialGeneration)
       if (interrupted !== undefined) {
         terminal(interrupted)
@@ -2545,6 +2547,7 @@ class OwnedNativeSession implements NativeSession {
         },
         error => {
           reading = false
+          if (released || this.closed || this.state.closed) return
           const interruptedAfterRead = this.recheck(this.state.initialGeneration)
           if (interruptedAfterRead !== undefined) {
             terminal(interruptedAfterRead)
@@ -2571,7 +2574,7 @@ class OwnedNativeSession implements NativeSession {
     offs.push(this.state.sessions.list.subscribe(read))
     offs.push(jobs.state.subscribe(read))
     offs.push(this.state.generation.subscribe(() => {
-      if (released) return
+      if (released || this.closed || this.state.closed) return
       terminal(staleResult())
     }))
     this.subscriptions.add(release)

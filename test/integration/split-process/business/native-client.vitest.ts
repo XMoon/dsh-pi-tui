@@ -287,7 +287,7 @@ async function createSession(
 async function attach(
   scene: SplitProcessScene,
   host: SplitProcessHostHandle,
-  options: Pick<NativeAttachOptions, 'onQuestion' | 'onApproval'> = {},
+  options: Pick<NativeAttachOptions, 'onQuestion' | 'onApproval' | 'signal'> = {},
 ): Promise<NativeClient> {
   return await attachNativeClient({
     dshAnchor: scene.installation.anchor,
@@ -849,6 +849,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         releaseFirstList = () => resolve()
       })
       let pendingAttach: Promise<{ readonly kind: 'ok'; readonly value: NativeClient } | { readonly kind: 'error'; readonly error: unknown }> | undefined
+      const attachAbort = new AbortController()
       globalThis.fetch = async (input, init) => {
         let method: unknown
         if (typeof init?.body === 'string') {
@@ -867,7 +868,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
       try {
         mux = await installNativeMuxControl(nativeEntry, origin, { observeEndpoints: ['$events'] })
-        pendingAttach = attach(scene, host).then(
+        pendingAttach = attach(scene, host, { signal: attachAbort.signal }).then(
           value => ({ kind: 'ok' as const, value }),
           error => ({ kind: 'error' as const, error }),
         )
@@ -901,15 +902,20 @@ test('qualifies the installed Native Client business and interaction paths', { t
         }
       } finally {
         globalThis.fetch = originalFetch
-        releaseFirstList()
-        if (pendingAttach !== undefined) {
-          await settleWithin(pendingAttach.catch(() => undefined), 'startup rollover pending attach cleanup', 30_000)
-        }
         try {
-          mux?.releaseHeld()
-          mux?.dispose()
+          attachAbort.abort(new Error('startup rollover qualification cleanup'))
+          releaseFirstList()
+          if (pendingAttach !== undefined) {
+            const settled = await settleWithin(pendingAttach, 'startup rollover pending attach cleanup', 30_000)
+            if (settled.kind === 'ok') await settled.value.close()
+          }
         } finally {
-          await scene.stopHost(host)
+          try {
+            mux?.releaseHeld()
+            mux?.dispose()
+          } finally {
+            await scene.stopHost(host)
+          }
         }
       }
     }
@@ -1182,11 +1188,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect((await session.history({ maxMessages: 20 })).kind, 'old aggregate history must be stale').toBe('stale')
           expect((await session.configuration()).kind, 'old aggregate configuration must be stale').toBe('stale')
           const immediateViews: Array<NativeResult<NativeSessionView>> = []
-          let offImmediateViews = () => {}
-          offImmediateViews = session.subscribe(result => {
-            immediateViews.push(result)
-            if (result.kind === 'stale') offImmediateViews()
-          })
+          const offImmediateViews = session.subscribe(result => { immediateViews.push(result) })
           const immediateSubagents: Array<NativeResult<NativeSubagentSnapshot>> = []
           const offImmediateSubagents = session.observeSubagents(result => { immediateSubagents.push(result) })
           expect(immediateViews).toEqual([expect.objectContaining({ kind: 'stale', code: 'NATIVE_GENERATION_STALE' })])
@@ -2521,7 +2523,42 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(ok(await client.listSessions(), 'root read after subagent observer close').some(row => row.sessionId === sessionId)).toBe(true)
         offSecond()
         offSecond()
-        pass('subagent', { sessionId, toolCallId: call.data?.callId, child, catalog, childEnd, childMessage, inactive, closedWithObserver: true, activeJobStreamId: activeJobOpen.streamId })
+
+        const followOpensBeforeReentry = mux!.opens().filter(open => open.endpoint === 'session/follow').length
+        const reentrantSession = ok(await client.openSession(sessionId), 'reopen Session for observer close reentry')
+        const reentrantViews: Array<NativeResult<NativeSubagentSnapshot>> = []
+        let closeAdmitted = false
+        let callbacksAtCloseAdmission = 0
+        let reentrantClose: Promise<void> | undefined
+        const offStatus = client.subscribeStatus(result => {
+          if (closeAdmitted || result.kind !== 'ok' || result.value.transport === 'connected') return
+          closeAdmitted = true
+          reentrantClose = client!.close()
+          callbacksAtCloseAdmission = reentrantViews.length
+        })
+        const offReentrant = reentrantSession.observeSubagents(result => { reentrantViews.push(result) })
+        defined(await waitFor('reentrant-close initial Subagent observation', () => reentrantViews.at(-1),
+          result => result?.kind === 'ok'), 'reentrant-close initial Subagent observation')
+        const reentrantFollow = defined(await waitFor('reentrant-close exact follow opening', () => {
+          const freshOpens = mux?.opens().filter(open => open.endpoint === 'session/follow').slice(followOpensBeforeReentry) ?? []
+          return freshOpens.at(-1)
+        }, open => open !== undefined), 'reentrant-close exact follow opening')
+        const beforeReentrantLoss = ok(client.status(), 'status before observer close reentry')
+        const reentrantSocket = defined(mux.terminate(reentrantFollow.socket), 'observer close reentry exact socket')
+        expect(reentrantSocket).toBe(reentrantFollow.socket)
+        await waitFor('observer close reentry admitted from status loss', () => closeAdmitted,
+          value => value, 20_000)
+        assert(reentrantClose !== undefined)
+        await settleWithin(reentrantClose, 'observer close reentry settlement', 30_000)
+        expect(reentrantViews.length, 'Subagent observer must stay silent after close admission').toBe(callbacksAtCloseAdmission)
+        const reentrantClosedStatus = ok(client.status(), 'observer close reentry closed status')
+        expect(reentrantClosedStatus.transport).toBe('closed')
+        expect(reentrantClosedStatus.activeWrappers).toBe(0)
+        expect(reentrantClosedStatus.liveSockets).toBe(0)
+        expect(beforeReentrantLoss.transport).toBe('connected')
+        offStatus()
+        offReentrant()
+        pass('subagent', { sessionId, toolCallId: call.data?.callId, child, catalog, childEnd, childMessage, inactive, closedWithObserver: true, activeJobStreamId: activeJobOpen.streamId, reentrantCloseSilent: true, reentrantCloseStatus: reentrantClosedStatus })
       } finally {
         try {
           mux?.releaseHeld()
