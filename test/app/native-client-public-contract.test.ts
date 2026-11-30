@@ -57,6 +57,7 @@ const packageRoot = join(import.meta.dirname, '..', '..')
 
 type AssertAssignable<A, B> = A extends B ? true : never
 type AssertEqual<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never
+type UnknownOf<T> = Extract<T, { readonly kind: 'unknown' }>
 
 const _attachOptionsShape: AssertAssignable<NativeAttachOptions, {
   readonly dshAnchor: string
@@ -151,12 +152,52 @@ const _openUnknownRequestedShape: AssertAssignable<
   NativeOpenResult
 > = true
 const _mutationUnknownHasNoRequestedId: AssertEqual<
-  Extract<'requestedSessionId', keyof Extract<NativeMutationResult<unknown>, { readonly kind: 'unknown' }>>,
+  Extract<'requestedSessionId', keyof UnknownOf<NativeMutationResult<unknown>>>,
   never
 > = true
-const _commandUnknownShape: AssertAssignable<
-  { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly commandId: string },
-  NativeMutationResult<unknown>
+const _mutationUnknownHasNoCommandId: AssertEqual<
+  Extract<'commandId', keyof UnknownOf<NativeMutationResult<unknown>>>,
+  never
+> = true
+const _permissionUnknownExposesCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectPermissionPreset']>>> ? true : false,
+  true
+> = true
+const _permissionUnknownCommandIdType: AssertEqual<
+  UnknownOf<Awaited<ReturnType<NativeSession['selectPermissionPreset']>>>['commandId'],
+  string | undefined
+> = true
+const _planUnknownExposesCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectPlanMode']>>> ? true : false,
+  true
+> = true
+const _planUnknownCommandIdType: AssertEqual<
+  UnknownOf<Awaited<ReturnType<NativeSession['selectPlanMode']>>>['commandId'],
+  string | undefined
+> = true
+const _renameUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['rename']>>> ? true : false,
+  false
+> = true
+const _modelUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectModel']>>> ? true : false,
+  false
+> = true
+const _presetUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectPreset']>>> ? true : false,
+  false
+> = true
+const _workspaceUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeClient['createWorkspace']>>> ? true : false,
+  false
+> = true
+const _cancelUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['cancel']>>> ? true : false,
+  false
+> = true
+const _queueUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['updateQueue']>>> ? true : false,
+  false
 > = true
 const _catalogEntryRemoved: AssertEqual<'catalog' extends keyof NativeClient ? true : false, false> = true
 const _promptResolutionOptionsShape: AssertAssignable<NativePromptResolutionOptions, {
@@ -273,7 +314,17 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_createUnknownRequestedShape)
   assert.ok(_openUnknownRequestedShape)
   assert.ok(_mutationUnknownHasNoRequestedId)
-  assert.ok(_commandUnknownShape)
+  assert.ok(_mutationUnknownHasNoCommandId)
+  assert.ok(_permissionUnknownExposesCommandId)
+  assert.ok(_permissionUnknownCommandIdType)
+  assert.ok(_planUnknownExposesCommandId)
+  assert.ok(_planUnknownCommandIdType)
+  assert.ok(_renameUnknownHasNoCommandId)
+  assert.ok(_modelUnknownHasNoCommandId)
+  assert.ok(_presetUnknownHasNoCommandId)
+  assert.ok(_workspaceUnknownHasNoCommandId)
+  assert.ok(_cancelUnknownHasNoCommandId)
+  assert.ok(_queueUnknownHasNoCommandId)
   assert.ok(_catalogEntryRemoved)
   assert.ok(_promptResolutionOptionsShape)
   assert.ok(_promptResolutionResultShape)

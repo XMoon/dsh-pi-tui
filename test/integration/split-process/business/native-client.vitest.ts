@@ -101,6 +101,7 @@ type NativeResultLike<T> =
     readonly kind: 'not-dispatched' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'
     readonly code: string
     readonly message: string
+    readonly commandId?: string
   }
 
 function resultSummary(result: { readonly kind: string; readonly code?: string; readonly message?: string }): string {
@@ -1674,17 +1675,22 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const eventCut = (scene.sessionEvents(sessionId) ?? []).length
 
         let executions = 0
-        await withFetch(async (input, init) => {
+        let permissionHandlerCommandId: string | undefined
+        const permissionHandler = await withFetch(async (input, init) => {
           if (methodOf(init) === 'commands/execute') {
             executions += 1
             return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              permissionHandlerCommandId = payload.result?.value?.commandId
+              assert(typeof permissionHandlerCommandId === 'string' && permissionHandlerCommandId !== '')
               payload.result.value.result = { kind: 'error', text: 'canonical permission refusal' }
             })
           }
           return await originalFetch(input, init)
-        }, async () => {
-          expect(await session.selectPermissionPreset('read-only')).toMatchObject({ kind: 'unknown', code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN' })
-        })
+        }, async () => session.selectPermissionPreset('read-only'))
+        expect(permissionHandler).toMatchObject({ kind: 'unknown', code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN' })
+        assert(permissionHandler.kind === 'unknown')
+        assert(typeof permissionHandler.commandId === 'string' && permissionHandler.commandId !== '')
+        expect(permissionHandler.commandId).toBe(permissionHandlerCommandId)
         expect(executions).toBe(1)
         await scene.waitForSessionEvent(sessionId, eventCut,
           event => event.type === 'permission/preset' && event.data?.preset === 'read-only',
@@ -1707,17 +1713,22 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(executions, 'a noncanonical permission command must not dispatch').toBe(0)
 
         executions = 0
-        await withFetch(async (input, init) => {
+        let planHandlerCommandId: string | undefined
+        const planHandler = await withFetch(async (input, init) => {
           if (methodOf(init) === 'commands/execute') {
             executions += 1
             return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              planHandlerCommandId = payload.result?.value?.commandId
+              assert(typeof planHandlerCommandId === 'string' && planHandlerCommandId !== '')
               payload.result.value.result = { kind: 'error', text: 'canonical plan refusal' }
             })
           }
           return await originalFetch(input, init)
-        }, async () => {
-          expect(await session.selectPlanMode(true)).toMatchObject({ kind: 'unknown', code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN' })
-        })
+        }, async () => session.selectPlanMode(true))
+        expect(planHandler).toMatchObject({ kind: 'unknown', code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN' })
+        assert(planHandler.kind === 'unknown')
+        assert(typeof planHandler.commandId === 'string' && planHandler.commandId !== '')
+        expect(planHandler.commandId).toBe(planHandlerCommandId)
         expect(executions).toBe(1)
         await scene.waitForSessionEvent(sessionId, eventCut,
           event => event.type === 'plan/mode' && event.data?.active === true,
@@ -1741,6 +1752,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         executions = 0
         let projectionReads = 0
+        let postDispatch: NativeResultLike<NativePermissionSelection> | undefined
         await withFetch(async (input, init) => {
           const method = methodOf(init)
           if (method === 'commands/execute') {
@@ -1754,8 +1766,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
           if (method === 'session/projections') projectionReads += 1
           return await originalFetch(input, init)
         }, async () => {
-          expect(await session.selectPermissionPreset('workspace-write')).toMatchObject({ kind: 'unknown', code: 'session/agent-busy' })
+          postDispatch = await session.selectPermissionPreset('workspace-write')
+          expect(postDispatch).toMatchObject({ kind: 'unknown', code: 'session/agent-busy' })
         })
+        const postDispatchResult = defined(postDispatch, 'post-dispatch permission result')
+        assert(postDispatchResult.kind === 'unknown')
+        expect(postDispatchResult.commandId, 'an unproven command must not fabricate a command id').toBeUndefined()
         expect(executions, 'the post-dispatch wire error must not be replayed').toBe(1)
         expect(projectionReads, 'a command error must not be laundered through readback').toBe(0)
         await scene.waitForSessionEvent(sessionId, eventCut,
@@ -1766,27 +1782,41 @@ test('qualifies the installed Native Client business and interaction paths', { t
           rewrite: (payload: any) => void,
           operation: () => Promise<NativeResultLike<unknown>>,
           expected: Record<string, unknown>,
-        ): Promise<void> => {
+        ): Promise<string> => {
           let caseExecutions = 0
           let rewritten = false
+          let commandId: string | undefined
           await withFetch(async (input, init) => {
-            if (methodOf(init) === 'commands/execute') caseExecutions += 1
-            if (!rewritten && methodOf(init) === 'session/projections') {
+            const method = methodOf(init)
+            if (method === 'commands/execute') {
+              caseExecutions += 1
+              return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+                commandId = payload.result?.value?.commandId
+                assert(typeof commandId === 'string' && commandId !== '')
+              })
+            }
+            if (!rewritten && method === 'session/projections') {
               rewritten = true
               return await rewriteRemoteResponse(await originalFetch(input, init), rewrite)
             }
             return await originalFetch(input, init)
           }, async () => {
-            expect(await operation()).toMatchObject(expected)
+            const result = await operation()
+            expect(result).toMatchObject(expected)
+            assert(result.kind === 'unknown')
+            assert(typeof commandId === 'string' && commandId !== '')
+            expect(result.commandId, 'the readback unknown must retain the actual settled command id').toBe(commandId)
           })
           expect(caseExecutions, 'a readback failure must not cause a second business write').toBe(1)
           expect(rewritten).toBe(true)
+          assert(typeof commandId === 'string' && commandId !== '')
+          return commandId
         }
 
-        await readbackCase(payload => { delete payload.result.value.values.permissions },
+        const permissionReadbackCommandId = await readbackCase(payload => { delete payload.result.value.values.permissions },
           () => session.selectPermissionPreset('read-only'),
           { kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISSING' })
-        await readbackCase(payload => { delete payload.result.value.values.plan },
+        const planReadbackCommandId = await readbackCase(payload => { delete payload.result.value.values.plan },
           () => session.selectPlanMode(false),
           { kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISSING' })
 
@@ -1811,7 +1841,22 @@ test('qualifies the installed Native Client business and interaction paths', { t
           await closing
         })
         expect(closedExecutions).toBe(1)
-        pass('config-negative-readbacks', { canonicalPermissionError: true, permissionEffectObserved: true, noncanonicalPermissionBlocked: true, canonicalPlanError: true, planEffectObserved: true, noncanonicalPlanBlocked: true, postDispatchWireErrorUnknown: true, projectionsAfterCommandError: 0, missing: true, closed: true })
+        pass('config-negative-readbacks', {
+          canonicalPermissionError: true,
+          permissionEffectObserved: true,
+          noncanonicalPermissionBlocked: true,
+          canonicalPlanError: true,
+          planEffectObserved: true,
+          noncanonicalPlanBlocked: true,
+          postDispatchWireErrorUnknown: true,
+          projectionsAfterCommandError: 0,
+          missing: true,
+          closed: true,
+          permissionCommandId: permissionHandlerCommandId,
+          planCommandId: planHandlerCommandId,
+          readbackCommandIds: [permissionReadbackCommandId, planReadbackCommandId],
+          postDispatchCommandId: postDispatchResult.commandId ?? null,
+        })
       } finally {
         globalThis.fetch = originalFetch
         await client?.close()
@@ -2028,7 +2073,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
     // Create outcomes keep a real published identity, a definite pre-effect
     // rejection, and an unproven domain failure as distinct facts.
     {
-      const host = await scene.startHost({ scenario: 'foreground-tool' })
+      const host = await scene.startHost({ scenario: 'long-turn' })
       let client: NativeClient | undefined
       const originalFetch = globalThis.fetch
       try {
@@ -2037,6 +2082,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
         mkdirSync(workspacePath, { recursive: true, mode: 0o700 })
         const workspace = committed(await client.createWorkspace(workspacePath), 'create truth workspace')
         const workspaceId = workspace.workspace.workspaceId
+        const anchor = committed(await client.createSession({ workspaceId, agentPreset: 'standard' }), 'started anchor create')
+        const anchorSession = ok(await client.openSession(anchor.sessionId), 'started anchor open')
+        accepted(await anchorSession.prompt({ content: [{ type: 'text', text: 'ns1 published identity anchor' }] }), 'started anchor prompt')
+        await scene.waitForSessionEvent(anchor.sessionId, 0,
+          event => event.type === 'turn/start',
+          'started anchor turn')
 
         let createDispatches = 0
         let publishedId: string | undefined
@@ -2056,21 +2107,34 @@ test('qualifies the installed Native Client business and interaction paths', { t
             delete payload.result.value
           })
         }
-        const partial = await client.createSession({ workspaceId, agentPreset: 'standard' })
+        const partial = await client.createSession({
+          workspaceId,
+          sessionId: anchor.sessionId,
+          agentPreset: 'standard',
+        })
         expect(partial.kind, resultSummary(partial)).toBe('published-with-error')
         assert(partial.kind === 'published-with-error')
+        expect(partial.requestedSessionId).toBe(anchor.sessionId)
         expect(partial.sessionId).toBe(publishedId)
+        expect(partial.sessionId).not.toBe(anchor.sessionId)
         expect(partial.code).toBe('session/workspace-attach-failed')
-        expect(partial.requestedSessionId).toBeTypeOf('string')
         expect(createDispatches, 'a partial create must dispatch exactly once').toBe(1)
         const partialRoster = ok(await client.listSessions(), 'roster after partial publication')
         expect(partialRoster.some(row => row.sessionId === partial.sessionId)).toBe(true)
 
         createDispatches = 0
         let ambiguousId: string | undefined
+        let ambiguousRequestedId: string | undefined
         globalThis.fetch = async (input, init) => {
           if (methodOf(init) !== 'session/create') return await originalFetch(input, init)
           createDispatches += 1
+          if (typeof init?.body === 'string') {
+            const message = JSON.parse(init.body) as {
+              readonly payload?: { readonly args?: { readonly request?: { readonly sessionId?: unknown } } }
+            }
+            const requested = message.payload?.args?.request?.sessionId
+            if (typeof requested === 'string') ambiguousRequestedId = requested
+          }
           const response = await originalFetch(input, init)
           return await rewriteRemoteResponse(response, payload => {
             ambiguousId = payload.result?.value?.sessionId
@@ -2087,7 +2151,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const ambiguous = await client.createSession({ workspaceId, agentPreset: 'standard' })
         expect(ambiguous.kind, resultSummary(ambiguous)).toBe('unknown')
         assert(ambiguous.kind === 'unknown')
-        expect(ambiguous.requestedSessionId).toBeTypeOf('string')
+        assert(typeof ambiguousRequestedId === 'string' && ambiguousRequestedId !== '')
+        expect(ambiguous.requestedSessionId).toBe(ambiguousRequestedId)
+        expect(ambiguous).not.toHaveProperty('sessionId')
         expect(ambiguous.code).toBe('agent-preset/invalid')
         expect(createDispatches, 'an unproven create must not be retried').toBe(1)
         const ambiguousRoster = ok(await client.listSessions(), 'roster after ambiguous create')
@@ -2126,8 +2192,21 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const afterRejects = ok(await client.listSessions(), 'roster after missing-Workspace create')
         expect(afterRejects.map(row => row.sessionId)).toEqual(beforeRejects.map(row => row.sessionId))
         pass('create-truth', {
-          partial: { kind: partial.kind, sessionId: partial.sessionId, code: partial.code, dispatched: 1 },
-          ambiguous: { kind: ambiguous.kind, code: ambiguous.code, actualInRoster: ambiguousRoster.some(row => row.sessionId === ambiguousId) },
+          partial: {
+            kind: partial.kind,
+            requestedSessionId: partial.requestedSessionId,
+            sessionId: partial.sessionId,
+            distinctIdentity: partial.sessionId !== partial.requestedSessionId,
+            code: partial.code,
+            dispatched: 1,
+          },
+          ambiguous: {
+            kind: ambiguous.kind,
+            requestedSessionId: ambiguous.requestedSessionId,
+            publishedClaimAbsent: !('sessionId' in ambiguous),
+            code: ambiguous.code,
+            actualInRoster: ambiguousRoster.some(row => row.sessionId === ambiguousId),
+          },
           workspace: { kind: workspaceUnknown.kind, code: workspaceUnknown.code, listed: afterWorkspace.some(row => row.path === controlledWorkspacePath) },
           missingWorkspace: { kind: missing.kind, code: missing.code, noNewSession: afterRejects.length === beforeRejects.length },
         })

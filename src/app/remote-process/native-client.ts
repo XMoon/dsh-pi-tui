@@ -126,9 +126,9 @@ export type NativeUnknownRequestedFailure = NativeUnknownFailure & {
   readonly requestedSessionId: string
 }
 
-/** A settled command whose outcome cannot be confirmed. */
-export type NativeUnknownCommandFailure = NativeUnknownFailure & {
-  readonly commandId: string
+/** A permission/Plan unknown; commandId is known only after a settled execution. */
+export type NativeConfigurationUnknownFailure = NativeUnknownFailure & {
+  readonly commandId?: string
 }
 
 /** Actual read outcomes: no accepted, committed or unknown success claim. */
@@ -144,12 +144,19 @@ export type NativeReadResult<T> = { readonly kind: 'ok'; readonly value: T } | N
 export type NativeMutationFailure =
   | NativeRejectedFailure
   | NativeUnknownFailure
-  | NativeUnknownCommandFailure
   | NativeUnsupportedFailure
   | NativeUnavailableFailure
   | NativeStaleFailure
   | NativeClosedFailure
 export type NativeMutationResult<T> = { readonly kind: 'committed'; readonly value: T } | NativeMutationFailure
+
+/** A permission/Plan configuration mutation: only this family correlates a settled command. */
+export type NativeConfigurationMutationFailure =
+  | Exclude<NativeMutationFailure, NativeUnknownFailure>
+  | NativeConfigurationUnknownFailure
+export type NativeConfigurationMutationResult<T> =
+  | { readonly kind: 'committed'; readonly value: T }
+  | NativeConfigurationMutationFailure
 
 /** One official admission ACK; never a committed, stopped or terminal claim. */
 export type NativeAdmissionResult<T> = { readonly kind: 'accepted'; readonly value: T } | NativeMutationFailure
@@ -719,8 +726,8 @@ export interface NativeSession {
   configuration(): Promise<NativeReadResult<NativeSessionConfiguration>>
   selectModel(input: Omit<NativeModelSelection, 'reasoningEffort'> & { readonly reasoningEffort?: string }): Promise<NativeMutationResult<NativeModelSelection>>
   selectPreset(presetId: string): Promise<NativeMutationResult<string>>
-  selectPermissionPreset(presetId: string): Promise<NativeMutationResult<NativePermissionSelection>>
-  selectPlanMode(active: boolean): Promise<NativeMutationResult<NativePlanProjection>>
+  selectPermissionPreset(presetId: string): Promise<NativeConfigurationMutationResult<NativePermissionSelection>>
+  selectPlanMode(active: boolean): Promise<NativeConfigurationMutationResult<NativePlanProjection>>
   commands(): Promise<NativeReadResult<readonly NativeCommandDescriptor[]>>
   skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
   command(line: string): Promise<NativeMutationResult<NativeCommandExecution | { readonly matched: false }>>
@@ -983,7 +990,7 @@ function unknownResult(
 function unknownResult(
   failure: NativeFailure,
   extra: { readonly commandId: string },
-): NativeUnknownCommandFailure
+): NativeConfigurationUnknownFailure
 function unknownResult(
   failure: NativeFailure,
   extra?: { readonly requestedSessionId?: string; readonly commandId?: string },
@@ -2469,11 +2476,11 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
-  async selectPermissionPreset(presetId: string): Promise<NativeMutationResult<NativePermissionSelection>> {
+  async selectPermissionPreset(presetId: string): Promise<NativeConfigurationMutationResult<NativePermissionSelection>> {
     requireNonEmpty(presetId, 'presetId')
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeMutationResult<NativePermissionSelection>> => {
+    const operation = (async (): Promise<NativeConfigurationMutationResult<NativePermissionSelection>> => {
       const catalog = await settleRead(
         () => abortable(this.state.remote.permissionPresets.catalog(), admission.signal),
         admission.generation,
@@ -2533,10 +2540,10 @@ class OwnedNativeSession implements NativeSession {
     return await this.track(operation)
   }
 
-  async selectPlanMode(active: boolean): Promise<NativeMutationResult<NativePlanProjection>> {
+  async selectPlanMode(active: boolean): Promise<NativeConfigurationMutationResult<NativePlanProjection>> {
     const admission = this.admission()
     if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeMutationResult<NativePlanProjection>> => {
+    const operation = (async (): Promise<NativeConfigurationMutationResult<NativePlanProjection>> => {
       const command = await this.commandDefinition(admission, 'plan')
       const commandInterrupted = this.recheck(admission.generation)
       if (commandInterrupted !== undefined) return commandInterrupted
