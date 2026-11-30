@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 const ACCOUNT_GRANT = 'p3b-account-grant'
 const F7B_ACCOUNT_GRANT = 'f7b-account-token-sentinel-20261112'
@@ -79,9 +80,12 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
   const startedAt = Date.now()
   const authInitAt = []
   let closing = false
+  let closePromise
   let heldAuthorize
   let heldAuthorizeRelease
+  let authorizeAdmissionClosed = false
   const sockets = new Set()
+  const httpHandlers = new Set()
   const failures = []
   const facts = {
     authInitCount: 0,
@@ -110,14 +114,17 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
     clientVersionMismatchCount: 0,
     failureCount: 0,
     heldRequestActive: false,
+    heldRequestInterrupted: false,
+    handlerCount: 0,
     openSockets: 0,
     listenerClosed: false,
+    closeSettled: false,
   }
 
   const server = createServer((request, response) => {
     sockets.add(request.socket)
     request.socket.once('close', () => sockets.delete(request.socket))
-    void (async () => {
+    const handlerPromise = (async () => {
       const chunks = []
       for await (const chunk of request) chunks.push(chunk)
       const bodyText = Buffer.concat(chunks).toString('utf8')
@@ -152,8 +159,9 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
         facts.authInitCount += 1
         authInitAt.push(Date.now() - startedAt)
         facts.authInitAt = [...authInitAt]
+        attempt.authorizeUrl = `${origin}/dsh/authorize?state=${encodeURIComponent(state)}`
         reply(response, {
-          authorize_url: `${origin}/dsh/authorize?state=${encodeURIComponent(state)}`,
+          authorize_url: attempt.authorizeUrl,
           authorize_id: attempt.authorizeId,
           expires_in: 300,
         })
@@ -163,6 +171,11 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
         const state = url.searchParams.get('state')
         facts.authorizeStateLength = state?.length ?? null
         facts.authorizeCount += 1
+        if (authorizeAdmissionClosed) {
+          facts.heldRequestInterrupted = true
+          if (!response.destroyed) response.destroy()
+          return
+        }
         const attempt = attempts.get(state)
         if (attempt === undefined) {
           facts.authorizeStateUnknownCount += 1
@@ -189,7 +202,8 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
           browserBirth: held.browserBirth ?? null,
         })
         await new Promise(resolve => { heldAuthorizeRelease = resolve })
-        if (closing) {
+        if (closing || authorizeAdmissionClosed) {
+          facts.heldRequestInterrupted = true
           if (!response.destroyed) response.destroy()
           return
         }
@@ -321,11 +335,14 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
         return
       }
       response.writeHead(404, { 'cache-control': 'no-store' }).end()
-    })().catch(() => {
+    })()
+    const handler = handlerPromise.catch(() => {
       if (!closing) facts.failureCount += 1
       if (!response.headersSent) response.writeHead(500, { 'cache-control': 'no-store' }).end()
       else response.destroy()
     })
+    httpHandlers.add(handler)
+    void handler.finally(() => httpHandlers.delete(handler)).catch(() => undefined)
   })
 
   return {
@@ -346,9 +363,22 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
       assert(heldAuthorize === undefined, 'an authorize request is already held')
       heldAuthorize = { ...browserIdentity }
     },
-    releaseAuthorize() {
+    interruptHeldAuthorize() {
+      authorizeAdmissionClosed = true
       heldAuthorizeRelease?.()
       heldAuthorizeRelease = undefined
+      if (heldAuthorize?.response !== undefined && !heldAuthorize.response.destroyed) {
+        heldAuthorize.response.destroy()
+        facts.heldRequestInterrupted = true
+      }
+    },
+    matchesCurrentAuthorizeUrl(candidate) {
+      if (currentAttempt === undefined || typeof candidate !== 'string') return false
+      try {
+        return new URL(candidate).href === currentAttempt.authorizeUrl
+      } catch {
+        return false
+      }
     },
     async callback(kind, hostOrigin) {
       const callback = new URL('/oauth/callback', hostOrigin)
@@ -365,36 +395,50 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
       return await fetch(callback, { redirect: 'manual' })
     },
     async close() {
-      if (closing) return
+      if (closePromise !== undefined) return await closePromise
       closing = true
-      heldAuthorizeRelease?.()
-      heldAuthorizeRelease = undefined
-      if (heldAuthorize?.response !== undefined && !heldAuthorize.response.destroyed) heldAuthorize.response.destroy()
-      for (const socket of sockets) socket.destroy()
-      server.closeAllConnections()
-      if (server.listening) {
-        await new Promise((resolve, reject) => server.close(error => error === undefined ? resolve() : reject(error)))
-      }
-      facts.listenerClosed = !server.listening
-      facts.heldRequestActive = false
-      facts.openSockets = sockets.size
-      assert(facts.failureCount === 0, 'the controlled Account Platform rejected an owned request')
+      closePromise = (async () => {
+        heldAuthorizeRelease?.()
+        heldAuthorizeRelease = undefined
+        if (heldAuthorize?.response !== undefined && !heldAuthorize.response.destroyed) {
+          heldAuthorize.response.destroy()
+          facts.heldRequestInterrupted = true
+        }
+        for (const socket of sockets) socket.destroy()
+        server.closeAllConnections()
+        if (server.listening) {
+          await new Promise((resolve, reject) => server.close(error => error === undefined ? resolve() : reject(error)))
+        }
+        const handlers = [...httpHandlers]
+        await Promise.allSettled(handlers)
+        facts.listenerClosed = !server.listening
+        facts.heldRequestActive = false
+        facts.handlerCount = httpHandlers.size
+        facts.openSockets = sockets.size
+        facts.closeSettled = facts.listenerClosed && facts.openSockets === 0
+        assert(facts.closeSettled, 'the controlled Account Platform did not reach a joined terminal')
+        assert(facts.failureCount === 0, 'the controlled Account Platform rejected an owned request')
+      })()
+      return await closePromise
     },
   }
 }
 
-export function createAccountBrowser({ platform, captureKernelIdentity, onCheckpoint } = {}) {
+export function createAccountBrowser({ platform, captureKernelIdentity, browserProcessTerminal, onLaunchPending, onCheckpoint } = {}) {
   const facts = {
+    launchInvoked: false,
     launchPending: false,
     launchSettled: false,
     launchFailed: false,
     browserPid: null,
     browserBirth: null,
     browserClosed: false,
-    browserGone: null,
+    browserTerminal: 'open',
+    browserGone: false,
     navigationPending: false,
     navigationSettled: false,
     toolVersions: null,
+    operationsJoined: 0,
   }
   let inputs
   let launchPromise
@@ -403,6 +447,17 @@ export function createAccountBrowser({ platform, captureKernelIdentity, onCheckp
   let context
   let navigationPromise
   let closing = false
+  let closePromise
+  let admissionOpen = true
+  const operations = new Set()
+
+  function track(operation) {
+    if (!admissionOpen) throw new Error('the Browser resource admission is closed')
+    const promise = (async () => operation())()
+    operations.add(promise)
+    void promise.finally(() => operations.delete(promise)).catch(() => undefined)
+    return promise
+  }
 
   const publish = (point = 'account-browser-state') => onCheckpoint?.(point, {
     workerPid: process.pid,
@@ -416,8 +471,8 @@ export function createAccountBrowser({ platform, captureKernelIdentity, onCheckp
     inputs ??= browserInputs()
     facts.toolVersions = inputs.versions
     facts.launchPending = true
-    publish('account-browser-launch-pending')
-    launchPromise = (async () => {
+    facts.launchInvoked = true
+    launchPromise = track(async () => {
       try {
         browserServer = await inputs.playwright.chromium.launchServer({
           host: '127.0.0.1',
@@ -427,6 +482,8 @@ export function createAccountBrowser({ platform, captureKernelIdentity, onCheckp
         const child = browserServer.process()
         facts.browserPid = child.pid
         facts.browserBirth = captureKernelIdentity?.(child.pid) ?? null
+        assert(facts.browserBirth !== null, 'the Browser process has no captured kernel identity')
+        await onLaunchPending?.()
         facts.launchSettled = true
         facts.launchPending = false
         publish()
@@ -437,23 +494,20 @@ export function createAccountBrowser({ platform, captureKernelIdentity, onCheckp
         publish()
         throw error
       }
-    })()
+    })
+    publish('account-browser-launch-pending')
     return await launchPromise
   }
 
   const openPage = async () => {
     await ensureStarted()
-    browser = await inputs.playwright.chromium.connect(browserServer.wsEndpoint())
-    context = await browser.newContext({ viewport: { width: 1400, height: 900 } })
-    return await context.newPage()
+    return await track(async () => {
+      browser = await inputs.playwright.chromium.connect(browserServer.wsEndpoint())
+      context = await browser.newContext({ viewport: { width: 1400, height: 900 } })
+      return await context.newPage()
+    })
   }
 
-  const closePage = async () => {
-    if (context !== undefined) await context.close()
-    context = undefined
-    if (browser !== undefined) await browser.close()
-    browser = undefined
-  }
 
   return {
     async prepare() {
@@ -461,94 +515,120 @@ export function createAccountBrowser({ platform, captureKernelIdentity, onCheckp
       return facts
     },
     async completeOAuth(authorizeUrl, { holdRequest = false } = {}) {
-      const url = new URL(authorizeUrl)
-      assert(url.origin === platform.origin && url.pathname === '/dsh/authorize',
-        'the authorization URL is not the current Platform attempt')
-      if (holdRequest) platform.holdAuthorize({ browserPid: facts.browserPid, browserBirth: facts.browserBirth })
-      const page = await openPage()
-      facts.navigationPending = true
-      publish()
-      navigationPromise = page.goto(url.href, { waitUntil: 'load', timeout: 60_000 })
-      try {
-        const response = await navigationPromise
-        assert(response?.status() === 200,
-          `the Browser did not complete the Host callback redirect chain (status=${String(response?.status())}, path=${new URL(page.url()).pathname})`)
-        await page.waitForURL(url => new URL(url).pathname === '/dsh/authorized', { timeout: 30_000 })
-        await page.getByText('Authorization complete.', { exact: true }).waitFor({ timeout: 30_000 })
-        return true
-      } finally {
-        facts.navigationPending = false
-        facts.navigationSettled = true
+      return await track(async () => {
+        const url = new URL(authorizeUrl)
+        assert(url.origin === platform.origin && url.pathname === '/dsh/authorize'
+          && platform.matchesCurrentAuthorizeUrl(url.href),
+        'the Browser did not receive the exact current Platform attempt')
+        if (holdRequest) platform.holdAuthorize({ browserPid: facts.browserPid, browserBirth: facts.browserBirth })
+        const page = await openPage()
+        facts.navigationPending = true
         publish()
-      }
+        navigationPromise = page.goto(url.href, { waitUntil: 'load', timeout: 60_000 })
+        try {
+          const response = await navigationPromise
+          assert(response?.status() === 200, 'the Browser callback chain did not reach the authorized page')
+          await page.waitForURL(url => new URL(url).pathname === '/dsh/authorized', { timeout: 30_000 })
+          await page.getByText('Authorization complete.', { exact: true }).waitFor({ timeout: 30_000 })
+          return true
+        } catch {
+          throw new Error('the Browser authorization navigation did not settle successfully')
+        } finally {
+          facts.navigationPending = false
+          facts.navigationSettled = true
+          publish()
+        }
+      })
     },
     async readWebAccountMenu(authenticatedUrl) {
-      const url = new URL(authenticatedUrl)
-      assert(url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.pathname === '/',
-        'the Web Account URL is not the current loopback Host index')
-      const page = await openPage()
-      const response = await page.goto(url.href, { waitUntil: 'load', timeout: 60_000 })
-      assert(response?.status() === 200, 'the authenticated Host Web index did not load')
-      const control = await page.evaluate(spec => {
-        const candidates = [...document.querySelectorAll('button')].filter(node => {
-          const label = (node.getAttribute('aria-label') ?? '').trim()
-          const text = (node.textContent ?? '').replace(/\s+/gu, ' ').trim()
-          return (spec.aria !== undefined && label === spec.aria)
-            || (spec.text !== undefined && text === spec.text)
-        })
-        for (const node of candidates) {
-          const rect = node.getBoundingClientRect()
-          if (rect.width > 0 && rect.height >= 20) {
-            return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
-          }
+      return await track(async () => {
+        const url = new URL(authenticatedUrl)
+        assert(url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.pathname === '/',
+          'the Web Account URL is not the current loopback Host index')
+        const page = await openPage()
+        let response
+        try {
+          response = await page.goto(url.href, { waitUntil: 'load', timeout: 60_000 })
+        } catch {
+          throw new Error('the authenticated Host Web index did not load')
         }
-        return null
-      }, { aria: 'Account menu' })
-      const point = control ?? await page.evaluate(spec => {
-        const candidates = [...document.querySelectorAll('button')].filter(node =>
-          (node.textContent ?? '').replace(/\s+/gu, ' ').trim() === spec.text)
-        for (const node of candidates) {
-          const rect = node.getBoundingClientRect()
-          if (rect.width > 0 && rect.height >= 20) {
-            return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+        assert(response?.status() === 200, 'the authenticated Host Web index did not load')
+        const control = await page.evaluate(spec => {
+          const candidates = [...document.querySelectorAll('button')].filter(node => {
+            const label = (node.getAttribute('aria-label') ?? '').trim()
+            const text = (node.textContent ?? '').replace(/\s+/gu, ' ').trim()
+            return (spec.aria !== undefined && label === spec.aria)
+              || (spec.text !== undefined && text === spec.text)
+          })
+          for (const node of candidates) {
+            const rect = node.getBoundingClientRect()
+            if (rect.width > 0 && rect.height >= 20) {
+              return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+            }
           }
-        }
-        return null
-      }, { text: 'More' })
-      assert(point !== null, 'the Web shell has no Account menu control')
-      await page.mouse.click(point.x, point.y)
-      await page.getByText('Sign out').first().waitFor({ timeout: 30_000 })
-      return { signedOutVisible: true }
+          return null
+        }, { aria: 'Account menu' })
+        const point = control ?? await page.evaluate(spec => {
+          const candidates = [...document.querySelectorAll('button')].filter(node =>
+            (node.textContent ?? '').replace(/\s+/gu, ' ').trim() === spec.text)
+          for (const node of candidates) {
+            const rect = node.getBoundingClientRect()
+            if (rect.width > 0 && rect.height >= 20) {
+              return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+            }
+          }
+          return null
+        }, { text: 'More' })
+        assert(point !== null, 'the Web shell has no Account menu control')
+        await page.mouse.click(point.x, point.y)
+        await page.getByText('Sign out').first().waitFor({ timeout: 30_000 })
+        return { signedOutVisible: true }
+      })
     },
     observation() {
       return { ...facts, platform: platform.observation() }
     },
     async close() {
-      if (closing) return
+      if (closePromise !== undefined) return await closePromise
       closing = true
-      platform.releaseAuthorize()
-      if (launchPromise !== undefined) {
-        await launchPromise.catch(() => undefined)
+      admissionOpen = false
+      closePromise = (async () => {
+        platform.interruptHeldAuthorize()
+        const producers = [launchPromise, navigationPromise, ...operations].filter(promise => promise !== undefined)
+        await Promise.allSettled(producers)
+        facts.operationsJoined = producers.length
         launchPromise = undefined
-      }
-      if (navigationPromise !== undefined) {
-        await navigationPromise.catch(() => undefined)
         navigationPromise = undefined
-      }
-      await closePage().catch(() => undefined)
-      if (browserServer !== undefined) {
-        await browserServer.close()
-        browserServer = undefined
-      }
-      if (facts.browserPid !== null) {
-        facts.browserGone = captureKernelIdentity?.(facts.browserPid) === null
-      } else {
-        facts.browserGone = true
-      }
-      facts.browserClosed = true
-      facts.navigationPending = false
-      publish()
-      assert(facts.browserGone !== false, 'the BrowserServer process terminal state could not be proved')
+        if (browserServer !== undefined) {
+          assert(typeof browserProcessTerminal === 'function', 'the Browser has no kernel terminal observer')
+          const child = browserServer.process()
+          if (child.pid !== facts.browserPid) throw new Error('the BrowserServer process handle is not the captured Browser')
+          try {
+            child.kill('SIGKILL')
+          } catch (error) {
+            if (error?.code !== 'ESRCH') throw error
+          }
+          const deadline = Date.now() + 10_000
+          for (;;) {
+            const terminal = browserProcessTerminal(facts.browserPid, facts.browserBirth)
+            facts.browserTerminal = terminal
+            if (terminal === 'gone' || terminal === 'reused') break
+            if (Date.now() >= deadline) throw new Error(`the Browser process terminal state is ${terminal}`)
+            await sleep(50)
+          }
+          facts.browserGone = true
+          browserServer = undefined
+          context = undefined
+          browser = undefined
+        } else if (facts.browserPid === null) {
+          facts.browserTerminal = 'not-launched'
+          facts.browserGone = true
+        }
+        facts.browserClosed = true
+        facts.navigationPending = false
+        publish()
+      })()
+      return await closePromise
     },
   }
 }

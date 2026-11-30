@@ -23,6 +23,7 @@ import {
 
 const API_KEY_REF = 'DEEPSEEK_API_KEY'
 const API_KEY_SENTINEL = 'p3b-independent-api-key-reference'
+const ACCOUNT_GRANT_KEY = 'deepseek-account-platform/default'
 const ACCOUNT_OWNER = 'deepseek-account'
 const CATEGORY_LABELS = [
   'About', 'Host', 'Models', 'Account', 'Agent', 'Appearance',
@@ -61,6 +62,11 @@ function seedIndependentApiKey(scene: SplitProcessScene): void {
   writeFileSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 })
 }
 
+function accountGrantPresent(scene: SplitProcessScene): boolean {
+  const credentials = parseYaml(readFileSync(join(scene.installation.dshHome, '.credentials.yaml'), 'utf8')) as Record<string, any>
+  return credentials?.records?.[ACCOUNT_GRANT_KEY] !== undefined
+}
+
 function assertIndependentApiKeyRetained(scene: SplitProcessScene): void {
   const credentials = parseYaml(readFileSync(join(scene.installation.dshHome, '.credentials.yaml'), 'utf8')) as Record<string, any>
   expect(credentials?.refs?.[API_KEY_REF], 'the independent API-key reference was changed or removed').toBe(API_KEY_SENTINEL)
@@ -85,13 +91,11 @@ async function waitForFrame(
   timeoutMs = 60_000,
 ): Promise<string> {
   const started = Date.now()
-  let lastFrame = ''
   for (;;) {
     const frame = await client.text()
-    lastFrame = frame
     if (predicate(frame)) return frame
     if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: the expected Account frame was not painted; last frame=${JSON.stringify(lastFrame.slice(-1600))}`)
+      throw new Error(`${label}: the expected Account frame was not painted`)
     }
     await sleep(25)
   }
@@ -305,6 +309,7 @@ test('account authorization preserves host ownership across browser, reconnect a
 
   let clientA: SplitProcessClient | undefined
   let clientB: SplitProcessClient | undefined
+  let sessionId = ''
   try {
     seedIndependentApiKey(scene)
     host = await scene.startHost({ scenario: 'account-composition', browser: true })
@@ -326,9 +331,10 @@ test('account authorization preserves host ownership across browser, reconnect a
 
     // C1 — A live first watch and B0's disconnected Settings Account route.
     await submitCommand(clientA, '/new', 'A opens its Host Session')
-    await clientA.waitForSurfaceStatus(
+    const sessionStatus = await clientA.waitForSurfaceStatus(
       status => status.sessionOpen === true && typeof status.openSessionId === 'string',
       'A Host Session opened', 120_000)
+    sessionId = sessionStatus.openSessionId as string
     await openAccountPage(clientA, SIGNED_OUT, 'A initial Account watch')
     await waitForFrame(clientA, frame => frame.includes('Sign in'), 'A initial Sign in action')
 
@@ -379,12 +385,15 @@ test('account authorization preserves host ownership across browser, reconnect a
     await openAccountPage(clientA, WAITING_BROWSER, 'A reopens the live attempt')
     expect((await scene.accountObservation(host)).authInitCount, 'leaving/reopening the page restarted sign-in').toBe(1)
 
-    const cancelBeforeGap = (await scene.accountObservation(host)).cancelCount
+    await selectAccountAction(clientB, 'Cancel current attempt', 'B1 selects the current Cancel action')
+    const beforeGapFacts = await scene.accountObservation(host)
+    const cancelBeforeGap = beforeGapFacts.cancelCount
     const b1Before = await connectedStatus(clientB, 'B1')
     await holdHost()
     await oneCarrierSignal(clientB)
     await waitDisconnected(clientB, 'B1')
-    await waitForFrame(clientB, frame => frame.includes('Host state not current'), 'B1 invalidated attempt', 20_000)
+    const invalidatedFrame = await waitForFrame(clientB, frame => frame.includes('Host state not current'), 'B1 invalidated attempt', 20_000)
+    expect(invalidatedFrame.includes('> Cancel current attempt'), 'the retired Cancel remained executable').toBe(false)
     expect((await clientB.text()).includes('/dsh/authorize'), 'B1 kept a stale authorization URL').toBe(false)
     expect((await scene.accountObservation(host)).cancelCount, 'a stale Cancel dispatched during the carrier gap').toBe(cancelBeforeGap)
     await releaseHost()
@@ -401,9 +410,21 @@ test('account authorization preserves host ownership across browser, reconnect a
     // A leaves the page; the Host attempt stays live and is re-read by B1.
     expect((await scene.accountObservation(host)).authInitCount, 'the carrier gap restarted the Host attempt').toBe(1)
 
-    // C3 — the URL comes from B1's current painted frame; the Supervisor owns Chromium.
+    // C3 — the URL comes from the reconnected current Client; Chromium belongs to the Supervisor.
     const current = await scene.accountObservation(host)
-    const authorizeUrl = authorizeUrlFromFrame(await clientA.text(), current.currentStateLength)
+    const c3Status = await connectedStatus(clientB, 'B1 current OAuth source')
+    expect(c3Status.generationId, 'the OAuth URL source changed generation').toBe(b1After.generationId)
+    const currentFrame = await waitForFrame(clientB, frame => frame.includes(WAITING_BROWSER), 'B1 current OAuth frame', 30_000)
+    let authorizeUrl: string | undefined
+    try {
+      authorizeUrl = authorizeUrlFromFrame(currentFrame, current.currentStateLength)
+    } catch {
+      await clientB.press('Right')
+      await clientB.press('r')
+      const refreshed = await waitForFrame(clientB, frame => frame.includes(WAITING_BROWSER), 'B1 refreshed OAuth frame', 30_000)
+      authorizeUrl = authorizeUrlFromFrame(refreshed, current.currentStateLength)
+    }
+    expect(authorizeUrl, 'the current Client did not paint the exact authorization URL').toBeTypeOf('string')
     await scene.accountAction(host, { kind: 'prepare' })
     const holdRequest: true | undefined = process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'account-browser-request-active'
       ? true : undefined
@@ -420,17 +441,19 @@ test('account authorization preserves host ownership across browser, reconnect a
     const afterOAuth = await expectHostAlive(scene, host, 'after real Browser OAuth')
     expect(accountFacts(afterOAuth)).toEqual(owner)
 
-    // C4 — A's unused carrier signal cannot turn a current Sign out into a write.
+    // C4 — A's selected Sign out cannot survive carrier invalidation as a write.
     await waitForFrame(clientA, frame => frame.includes(SIGNED_IN), 'A stored Account')
     await waitForFrame(clientA, frame => frame.includes('M6 Account'), 'A detached profile readback')
     await selectAccountAction(clientA, 'Sign out…', 'A paints stored Sign out')
 
+    expect(accountGrantPresent(scene), 'the stored Account grant was absent before the carrier gap').toBe(true)
     const logoutBeforeGap = (await scene.accountObservation(host)).logoutCount
     const aBefore = await connectedStatus(clientA, 'A')
     await holdHost()
     await oneCarrierSignal(clientA)
     await waitDisconnected(clientA, 'A')
-    await waitForFrame(clientA, frame => frame.includes('Host state not current'), 'A stored Account invalidated', 20_000)
+    const invalidatedAccountFrame = await waitForFrame(clientA, frame => frame.includes('Host state not current'), 'A stored Account invalidated', 20_000)
+    expect(invalidatedAccountFrame.includes('> Sign out…'), 'the retired Sign out remained executable').toBe(false)
     expect((await clientA.text()).includes('Sign out confirmation'), 'a stale Sign out opened a confirmation').toBe(false)
     expect((await scene.accountObservation(host)).logoutCount, 'a stale Sign out revoked the grant').toBe(logoutBeforeGap)
     await releaseHost()
@@ -439,6 +462,7 @@ test('account authorization preserves host ownership across browser, reconnect a
     expect(aAfter.generationId).not.toBe(aBefore.generationId)
     await waitForFrame(clientA, frame => frame.includes(SIGNED_IN), 'A restored the stored grant without replay', 60_000)
     expect((await scene.accountObservation(host)).logoutCount, 'reconnect replayed Sign out').toBe(logoutBeforeGap)
+    expect(accountGrantPresent(scene), 'the stored Account grant did not survive reconnect').toBe(true)
 
     await clientA.press('End')
     await clientA.press('Up')
@@ -462,10 +486,19 @@ test('account authorization preserves host ownership across browser, reconnect a
     await waitForFrame(clientA, frame => frame.includes('Reasoning Effort') && frame.includes('Select [Enter]'), 'A inline effort focus', 15_000)
     await clientA.press('Enter')
     await leaveToComposer(clientA, 'A leaves committed model picker')
+    const taskBoundary = scene.sessionEvents(sessionId)?.length ?? 0
     await clientA.submit('P3B account running-task authority proof')
     await waitForObservation(scene, host,
       facts => facts.messageCount >= 1 && facts.heldRequestActive,
       'Platform received and held the deepseek-account model request')
+    const turnStart = await scene.waitForSessionEvent(sessionId, taskBoundary,
+      event => event.type === 'turn/start', 'the Account model prompt turn', 30_000)
+    const modelContext = await scene.waitForSessionEvent(sessionId, taskBoundary,
+      event => event.type === 'request/context'
+        && Number(event.seq) > Number(turnStart.seq)
+        && event.data?.provider === 'deepseek-account'
+        && event.data?.model === 'deepseek-flash',
+      'the held deepseek-account model request context', 30_000)
 
     await clientB.press('End')
     await clientB.press('Up')
@@ -514,6 +547,14 @@ test('account authorization preserves host ownership across browser, reconnect a
       'B1 confirmed the known-true risk')
     await clientB.press('Enter')
     await waitForFrame(clientB, frame => frame.includes(SIGNED_OUT), 'B1 sign-out settlement', 60_000)
+    const turnEnd = await scene.waitForSessionEvent(sessionId, taskBoundary,
+      event => event.type === 'turn/end'
+        && Number(event.seq) > Number(modelContext.seq)
+        && event.data?.reason?.kind === 'aborted'
+        && event.data?.reason?.reason?.kind === 'hook'
+        && event.data?.reason?.reason?.reason === 'deepseek-account/signed-out',
+      'the official held Account task terminal', 30_000)
+    expect(Number(turnEnd.seq), 'the held Account task did not terminal after sign-out').toBeGreaterThan(Number(modelContext.seq))
     const revoked = await waitForObservation(scene, host,
       facts => facts.messageClosed && !facts.heldRequestActive && facts.logoutCount === logoutBeforeGap + 1,
       'SSE close and one background revocation')
@@ -522,6 +563,7 @@ test('account authorization preserves host ownership across browser, reconnect a
     await waitForFrame(clientB, frame => frame.includes(SIGNED_OUT), 'B1 retained the shared sign-out', 10_000)
     await expectHostAlive(scene, host, 'after sign-out')
     assertIndependentApiKeyRetained(scene)
+    expect(accountGrantPresent(scene), 'the official sign-out left the Account grant stored').toBe(false)
 
     // C6 — two explicit failure-path attempts; reconnect and observation never retry.
     await selectAccountAction(clientB, 'Sign in', 'B1 explicit wrong-code Sign in')
@@ -534,6 +576,7 @@ test('account authorization preserves host ownership across browser, reconnect a
       'Platform rejected the wrong code after exact PKCE validation')
     const wrongCodeFrame = await waitForFrame(clientB, frame => frame.includes('Error code'), 'B1 wrong-code failure projection', 30_000)
     expect(wrongCodeFrame.includes(SIGNED_IN), 'a rejected code produced a stored Account grant').toBe(false)
+    expect(accountGrantPresent(scene), 'the wrong-code attempt created a stored grant').toBe(false)
     expect((await scene.accountObservation(host)).authInitCount, 'the failed attempt was replayed').toBe(2)
 
     // Enter on the current failed-attempt action starts one fresh, explicit attempt.
@@ -551,6 +594,7 @@ test('account authorization preserves host ownership across browser, reconnect a
     expect(finalFacts.logoutCount, 'the sign-out revocation was repeated').toBe(logoutBeforeGap + 1)
     expect(finalFacts.clientVersionMismatchCount, 'an Account request carried the wrong client version').toBe(0)
     expect(finalFacts.failureCount, 'the controlled Platform rejected an owned request').toBe(0)
+    expect(accountGrantPresent(scene), 'the exact Cancel left a stored grant').toBe(false)
     expect((await expectHostAlive(scene, host, 'final Host identity')).entries
       ?.find((entry: Record<string, any>) => entry?.id === ACCOUNT_OWNER)?.fiberUid).toBe(owner.fiberUid)
 

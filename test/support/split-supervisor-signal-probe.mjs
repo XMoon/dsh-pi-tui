@@ -1576,8 +1576,11 @@ try {
             fail(`${String(at)}: the checkpoint does not name the live probe-owned Worker`)
           }
           if (at === 'account-browser-launch-pending') {
-            if (facts.launchPending !== true || facts.launchSettled === true || facts.launchFailed === true) return undefined
+            if (facts.launchInvoked !== true || facts.launchPending !== true
+              || facts.launchSettled === true || facts.launchFailed === true) return undefined
           } else {
+            if (facts.launchInvoked !== true || facts.launchSettled !== true
+              || facts.browserTerminal !== 'open') return undefined
             if (facts.platform?.heldRequestActive !== true || facts.navigationPending !== true) return undefined
             if (typeof facts.browserPid !== 'number' || typeof facts.browserBirth !== 'string'
               || identityLiveness(kernel, facts.browserPid, facts.browserBirth) !== 'live') {
@@ -1907,10 +1910,12 @@ try {
           fail(`${String(at)}: the live checkpoint closed before the Worker SIGKILL`)
         }
         if (at === 'account-browser-launch-pending') {
-          if (facts.launchPending !== true || facts.launchSettled === true) {
+          if (facts.launchInvoked !== true || facts.launchPending !== true || facts.launchSettled === true) {
             fail('account-browser-launch-pending: the launch producer settled before the Worker SIGKILL')
           }
-        } else if (facts.platform?.heldRequestActive !== true || facts.navigationPending !== true
+        } else if (facts.launchInvoked !== true || facts.launchSettled !== true
+          || facts.browserTerminal !== 'open' || facts.platform?.heldRequestActive !== true
+          || facts.navigationPending !== true
           || identityLiveness(kernel, facts.browserPid, facts.browserBirth) !== 'live') {
           fail('account-browser-request-active: the live request or Browser closed before the Worker SIGKILL')
         }
@@ -2351,18 +2356,32 @@ try {
       : waitProcessTerminal(tmpBase, runId, Math.max(1, deadline - Date.now())))
   if (at === 'account-browser-launch-pending' || at === 'account-browser-request-active') {
     const facts = receipt.accountBrowser
+    const platform = receipt.accountPlatform
     const notes = (receipt.notes ?? []).map(note => note?.event)
-    if (facts?.browserClosed !== true || facts.browserGone === false
-      || facts.navigationPending !== false || facts.platform?.heldRequestActive !== false
-      || facts.platform?.listenerClosed !== true) {
-      fail(`${String(at)}: the Browser/Platform resources are not proven terminal`)
+    if (facts?.launchInvoked !== true || (!facts.launchSettled && !facts.launchFailed) || facts.browserClosed !== true
+      || facts.browserGone !== true || !['gone', 'reused', 'not-launched'].includes(facts.browserTerminal)
+      || facts.navigationPending !== false
+      || (facts.browserTerminal === 'not-launched'
+        ? facts.browserPid !== null
+        : typeof facts.browserPid !== 'number' || typeof facts.browserBirth !== 'string')) {
+      fail(`${String(at)}: the Browser launch/terminal facts are not proven`)
+    }
+    if (platform?.closeSettled !== true || platform.listenerClosed !== true
+      || platform.openSockets !== 0 || platform.heldRequestActive !== false
+      || !Number.isInteger(platform.handlerCount) || platform.handlerCount !== 0) {
+      fail(`${String(at)}: the Platform listener/handlers/sockets are not joined`)
     }
     if (!notes.includes('account-browser-closed') || !notes.includes('account-platform-closed')) {
       fail(`${String(at)}: the Supervisor did not record Browser and Platform closure`)
     }
-    if (at === 'account-browser-request-active'
-      && identityLiveness(kernel, facts.browserPid, facts.browserBirth) !== 'gone') {
-      fail('account-browser-request-active: the captured BrowserServer process is not gone')
+    if (facts.browserTerminal !== 'not-launched') {
+      const browserState = identityLiveness(kernel, facts.browserPid, facts.browserBirth)
+      if (browserState !== 'gone' && browserState !== 'foreign') {
+        fail(`${String(at)}: the captured BrowserServer process is ${browserState}`)
+      }
+    }
+    if (at === 'account-browser-request-active' && platform.heldRequestInterrupted !== true) {
+      fail('account-browser-request-active: the held authorize request was not interrupted')
     }
     if (receipt.accountHostHold !== null && receipt.accountHostHold !== undefined) {
       fail(`${String(at)}: the held Host was not released`)

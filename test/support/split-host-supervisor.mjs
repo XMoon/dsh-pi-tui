@@ -196,11 +196,16 @@ let readJsonFile
 let processC1Work
 let processC1WorkKind
 let processBrowserIntent = false
+let accountAdmissionOpen = true
 let accountBrowserModule
 let accountPlatform
 let accountPlatformPatchText
 let accountBrowser
 let accountHostHold
+let accountSettlementPromise
+let accountSettlementFailure
+let releaseAccountPostHost
+const accountPostHost = new Promise(resolve => { releaseAccountPostHost = resolve })
 const SUPERVISOR_DIR = fileURLToPath(new URL('.', import.meta.url))
 const PROCESS_PTY_OWNER = fileURLToPath(new URL('./split-process-pty-owner.mjs', import.meta.url))
 const PROCESS_HOST_SCENARIOS = new Set([
@@ -277,13 +282,9 @@ process.on('disconnect', () => {
   // preserveRoot only decides whether the diagnostic directory survives. It
   // never permits leaving an in-flight compensation (or a not-yet-started one)
   // without joining its real terminal.
-  const accountClose = closeAccountSceneResources('worker-ipc-disconnect')
-  const settle = (cleanupPromise !== undefined
+  const settle = cleanupPromise !== undefined
     ? cleanupPromise
-    : closeLifecycle('worker-ipc-disconnect')).then(async result => {
-      await accountClose
-      return result
-    })
+    : closeLifecycle('worker-ipc-disconnect')
   void settle.then(
     result => { process.exit(result.clean && !preserveRoot ? 0 : 1) },
     () => { process.exit(1) },
@@ -614,20 +615,57 @@ async function releaseAccountHostHold(reason) {
   appendNote('account-host-carrier-gap-released', { reason, pid: held.pid })
 }
 
-async function closeAccountSceneResources(reason) {
-  await releaseAccountHostHold(reason)
-  if (accountBrowser !== undefined) {
-    const browser = accountBrowser
-    accountBrowser = undefined
-    await browser.close()
-    appendNote('account-browser-closed', { reason })
+function accountBrowserProcessTerminal(pid, birth) {
+  if (!Number.isInteger(pid) || pid <= 0 || typeof birth !== 'string' || birth === '') return 'unproven'
+  let observation
+  try {
+    observation = readKernelProcess(pid)
+  } catch {
+    return 'unproven'
   }
-  if (accountPlatform !== undefined) {
-    const platform = accountPlatform
-    accountPlatform = undefined
-    await platform.close()
-    appendNote('account-platform-closed', { reason })
-  }
+  const liveness = classifyKernelLiveness(observation)
+  if (liveness.state === 'gone') return 'gone'
+  if (liveness.state !== 'alive') return 'unproven'
+  return serializeKernelIdentity(observation.identity) === birth ? 'live' : 'reused'
+}
+
+function settleAccountResources(reason) {
+  if (accountSettlementPromise !== undefined) return accountSettlementPromise
+  accountAdmissionOpen = false
+  accountSettlementPromise = (async () => {
+    let browser
+    try {
+      await releaseAccountHostHold(`account-settle:${reason}`)
+      if (accountBrowser !== undefined) {
+        browser = accountBrowser
+        await browser.close()
+        accountBrowser = undefined
+        writeReceipt({ accountBrowser: { ...(receipt.accountBrowser ?? {}), ...browser.observation() } })
+        appendNote('account-browser-closed', { reason: `account-settle:${reason}` })
+      }
+    } catch (error) {
+      accountSettlementFailure = accountSettlementFailure ?? error
+    }
+    await accountPostHost
+    try {
+      if (accountPlatform !== undefined) {
+        const platform = accountPlatform
+        await platform.close()
+        accountPlatform = undefined
+        writeReceipt({
+          accountPlatform: platform.observation(),
+          ...(browser === undefined ? {} : {
+            accountBrowser: { ...(receipt.accountBrowser ?? {}), ...browser.observation(), platform: platform.observation() },
+          }),
+        })
+        appendNote('account-platform-closed', { reason: `account-settle:${reason}` })
+      }
+    } catch (error) {
+      accountSettlementFailure = accountSettlementFailure ?? error
+    }
+    if (accountSettlementFailure !== undefined) throw accountSettlementFailure
+  })()
+  return accountSettlementPromise
 }
 
 function killOwnedHost(handle, signal) {
@@ -2559,42 +2597,58 @@ async function terminateHost(handle, reason) {
   return handle.exitResult
 }
 
-async function officialStopHost(handle = activeHost) {
+async function officialStopHost(handle = activeHost, { releasePostHost = true } = {}) {
   if (handle === undefined) throw new Error('STOP_HOST: no Host exists in this scene')
-  await assertCrossHomePreRelease(handle, 'STOP_HOST')
-  if (handle.exited) {
-    await assertHostGroupGone(handle, 'STOP_HOST')
-    const result = handle.exitResult ?? { code: handle.child.exitCode, signal: handle.child.signalCode }
-    if (result.code !== 0 || result.signal !== null) {
-      throw new Error(`STOP_HOST: Host had already exited abnormally: ${JSON.stringify(result)}`)
-    }
-    return result
-  }
-  if (handle.child.exitCode !== null || handle.child.signalCode !== null) {
-    const result = await waitForHostClose(handle, 'STOP_HOST pending close', KILL_GRACE_MS)
-    await assertHostGroupGone(handle, 'STOP_HOST')
-    if (result.code !== 0 || result.signal !== null) {
-      throw new Error(`STOP_HOST: official shutdown was abnormal: ${JSON.stringify(result)}`)
-    }
-    if (activeHost === handle) activeHost = undefined
-    syncHostReceipt()
-    return result
-  }
+  const accountSettlement = settleAccountResources('STOP_HOST')
+  let result
+  let stopError
   try {
-    handle.child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`)
-    const result = await waitForHostClose(handle, 'STOP_HOST', HOST_SHUTDOWN_GRACE_MS)
-    await assertHostGroupGone(handle, 'STOP_HOST')
-    if (activeHost === handle) activeHost = undefined
-    syncHostReceipt()
-    if (result.code !== 0 || result.signal !== null) {
-      throw new Error(`STOP_HOST: official shutdown was abnormal: ${JSON.stringify(result)}`)
+    await assertCrossHomePreRelease(handle, 'STOP_HOST')
+    if (handle.exited) {
+      await assertHostGroupGone(handle, 'STOP_HOST')
+      result = handle.exitResult ?? { code: handle.child.exitCode, signal: handle.child.signalCode }
+      if (result.code !== 0 || result.signal !== null) {
+        throw new Error(`STOP_HOST: Host had already exited abnormally: ${JSON.stringify(result)}`)
+      }
+    } else if (handle.child.exitCode !== null || handle.child.signalCode !== null) {
+      result = await waitForHostClose(handle, 'STOP_HOST pending close', KILL_GRACE_MS)
+      await assertHostGroupGone(handle, 'STOP_HOST')
+      if (result.code !== 0 || result.signal !== null) {
+        throw new Error(`STOP_HOST: official shutdown was abnormal: ${JSON.stringify(result)}`)
+      }
+      if (activeHost === handle) activeHost = undefined
+      syncHostReceipt()
+    } else {
+      try {
+        handle.child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`)
+        result = await waitForHostClose(handle, 'STOP_HOST', HOST_SHUTDOWN_GRACE_MS)
+        await assertHostGroupGone(handle, 'STOP_HOST')
+        if (activeHost === handle) activeHost = undefined
+        syncHostReceipt()
+        if (result.code !== 0 || result.signal !== null) {
+          throw new Error(`STOP_HOST: official shutdown was abnormal: ${JSON.stringify(result)}`)
+        }
+      } catch (error) {
+        await terminateHost(handle, 'STOP_HOST timeout').catch(() => undefined)
+        if (activeHost === handle) activeHost = undefined
+        throw error
+      }
     }
-    return result
   } catch (error) {
-    await terminateHost(handle, 'STOP_HOST timeout').catch(() => undefined)
-    if (activeHost === handle) activeHost = undefined
-    throw error
+    stopError = error
   }
+  if (releasePostHost) {
+    releaseAccountPostHost()
+    try {
+      await accountSettlement
+    } catch (error) {
+      stopError = stopError === undefined
+        ? error
+        : new AggregateError([stopError, error], 'STOP_HOST: Account resource settlement failed')
+    }
+  }
+  if (stopError !== undefined) throw stopError
+  return result
 }
 
 async function cleanupSceneRoot(reason) {
@@ -2777,6 +2831,20 @@ async function cleanup(reason, options = {}) {
   if (cleanupPromise !== undefined) return await cleanupPromise
   cleanupPromise = (async () => {
     let clean = true
+    let accountSettlementNoted = false
+    const accountSettlement = settleAccountResources(reason)
+    const settleAccounts = async () => {
+      releaseAccountPostHost()
+      try {
+        await accountSettlement
+      } catch (error) {
+        clean = false
+        if (!accountSettlementNoted) {
+          accountSettlementNoted = true
+          appendNote('account-resource-settlement-failed', { reason: boundedError(error) })
+        }
+      }
+    }
     // A synchronous real installer may still be running inside a bootstrap
     // handler. Removing its root or reporting a terminal phase while it writes
     // would be a false quiescence; wait for the real settlement first.
@@ -2784,10 +2852,10 @@ async function cleanup(reason, options = {}) {
       const installStarted = Date.now()
       while (installInProgress && Date.now() - installStarted < 600_000) await sleep(100)
       if (installInProgress) {
+        await settleAccounts()
         throw new Error(`${reason}: the profile install did not settle within 600000ms; the Scene is NOT_QUIESCED`)
       }
     }
-    await closeAccountSceneResources(reason)
     writeReceipt({
       phase: 'CLEANUP_STARTED',
       notes: [...(receipt?.notes ?? []), { event: 'cleanup-started', detail: { reason }, at: now() }],
@@ -2946,18 +3014,6 @@ async function cleanup(reason, options = {}) {
       } else {
         await reclaimClientFallbackHosts(`cleanup:${reason}:client`)
       }
-      try {
-        await releaseAccountHostHold(`cleanup:${reason}`)
-        if (accountBrowser !== undefined) {
-          const browser = accountBrowser
-          accountBrowser = undefined
-          await browser.close()
-          appendNote('account-browser-closed', { reason: `cleanup:${reason}` })
-        }
-      } catch (error) {
-        clean = false
-        appendNote('account-browser-cleanup-failed', { reason: boundedError(error) })
-      }
       for (const handle of [...hosts].reverse()) {
         try {
           // A leader whose OS process already exited is not a live target: its
@@ -2983,17 +3039,6 @@ async function cleanup(reason, options = {}) {
         }
       }
       activeHost = undefined
-      if (accountPlatform !== undefined) {
-        const platform = accountPlatform
-        accountPlatform = undefined
-        try {
-          await platform.close()
-          appendNote('account-platform-closed', { reason: `cleanup:${reason}` })
-        } catch (error) {
-          clean = false
-          appendNote('account-platform-cleanup-failed', { reason: boundedError(error) })
-        }
-      }
       if (scene !== undefined) {
         // Only the supervisor owns the scene root. A worker crash may leave a
         // tui-test Client behind; the official record files are re-read BEFORE
@@ -3061,6 +3106,7 @@ async function cleanup(reason, options = {}) {
             appendNote('cross-home-post-release-failed', { reason: boundedErrorText(error) })
           }
         }
+        await settleAccounts()
         const crossHomeFacts = scene.kind === 'process'
           ? qualificationClients.filter(handle => handle.crossHome !== undefined)
             .map(handle => ({ entryId: handle.entryId, ...publicCrossHomeFacts(handle) }))
@@ -3126,6 +3172,7 @@ async function cleanup(reason, options = {}) {
       receiptTerminal = true
     } catch (error) {
       clean = false
+      await settleAccounts()
       const crossHomeFacts = scene?.kind === 'process'
         ? qualificationClients.filter(handle => handle.crossHome !== undefined)
           .map(handle => ({ entryId: handle.entryId, ...publicCrossHomeFacts(handle) }))
@@ -5434,7 +5481,8 @@ async function handleHostStatus(message) {
 }
 
 function requireAccountSceneHost(message, label) {
-  if (scene?.kind !== 'process') throw new Error(`${label}: no process Scene`)
+  requireProcessScene(label)
+  if (!accountAdmissionOpen) throw new Error(`${label}: Account resource admission is closed`)
   const handle = activeHost
   if (handle === undefined || handle.hostId !== message.hostId) throw new Error(`${label}: unknown hostId`)
   if (handle.exited) throw new Error(`${label}: Host already exited`)
@@ -5443,11 +5491,16 @@ function requireAccountSceneHost(message, label) {
 }
 
 function accountBrowserOwner() {
+  if (!accountAdmissionOpen) throw new Error('ACCOUNT_BROWSER_ACTION: Account resource admission is closed')
   if (accountBrowser === undefined) {
     if (accountBrowserModule === undefined) throw new Error('ACCOUNT_BROWSER_ACTION: the Browser owner module is not loaded')
     accountBrowser = accountBrowserModule.createAccountBrowser({
       platform: accountPlatform,
       captureKernelIdentity: pid => workerKernelBirth(pid) ?? null,
+      browserProcessTerminal: accountBrowserProcessTerminal,
+      onLaunchPending: () => processProbeHold('account-browser-launch-pending', {
+        workerPid: receipt.worker?.pid,
+      }),
       onCheckpoint: (point, detail) => {
         appendNote(point, { ...detail, workerPid: receipt.worker?.pid, workerPpid: receipt.worker?.ppid, workerBirth: receipt.worker?.birth })
         writeReceipt({ accountBrowser: { ...(receipt.accountBrowser ?? {}), point, ...detail, ...accountBrowser?.observation(), workerPid: receipt.worker?.pid } })
@@ -5466,10 +5519,10 @@ async function handleAccountPlatformObservation(message) {
 
 async function handleAccountBrowserAction(message) {
   const handle = requireAccountSceneHost(message, 'ACCOUNT_BROWSER_ACTION')
+  if (!processBrowserIntent) throw new Error('ACCOUNT_BROWSER_ACTION: this Scene has no browser intent')
   const action = message.action
   if (action === null || typeof action !== 'object') throw new Error('ACCOUNT_BROWSER_ACTION: action must be an object')
   if (action.kind === 'prepare') {
-    if (!processBrowserIntent) throw new Error('ACCOUNT_BROWSER_ACTION: this Scene has no browser intent')
     return await accountBrowserOwner().prepare()
   }
   if (action.kind === 'complete-oauth') {
@@ -5478,12 +5531,14 @@ async function handleAccountBrowserAction(message) {
     if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') {
       throw new Error('ACCOUNT_BROWSER_ACTION: authorizeUrl must be a loopback HTTP URL')
     }
+    if (accountPlatform === undefined || !accountPlatform.matchesCurrentAuthorizeUrl(action.authorizeUrl)) {
+      throw new Error('ACCOUNT_BROWSER_ACTION: authorizeUrl is not the current Platform attempt')
+    }
     return {
       completed: await accountBrowserOwner().completeOAuth(action.authorizeUrl, { holdRequest: action.holdRequest === true }),
     }
   }
   if (action.kind === 'web-menu') {
-    if (!processBrowserIntent) throw new Error('ACCOUNT_BROWSER_ACTION: this Scene has no browser intent')
     const files = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
     const launch = JSON.parse(readFileSync(join(files.scopeDir, 'launch.json'), 'utf8'))
     const authenticated = new URL(launch.connectUrl)
@@ -11269,6 +11324,7 @@ async function auditPublicLaunchLedger(reason) {
 }
 
 async function handleFinalize(message) {
+  const accountSettlement = settleAccountResources('FINALIZE')
   if (scene?.kind === 'process') {
     const preconditions = []
     try {
@@ -11397,23 +11453,10 @@ async function handleFinalize(message) {
       hostStopError = hostStopError ?? error
     }
   }
-  // The Account carrier gap and Browser are released before the Host stop: a
-  // stopped Host cannot answer the browser callback or a held navigation.
-  try {
-    await releaseAccountHostHold('FINALIZE')
-    if (accountBrowser !== undefined) {
-      const browser = accountBrowser
-      accountBrowser = undefined
-      await browser.close()
-      appendNote('account-browser-closed', { reason: 'FINALIZE' })
-    }
-  } catch (error) {
-    hostStopError = hostStopError ?? error
-  }
   // A failed native Client close must not prevent the final Host reclaim.
   if (activeHost !== undefined) {
     try {
-      await officialStopHost(activeHost)
+      await officialStopHost(activeHost, { releasePostHost: false })
     } catch (error) {
       hostStopError = hostStopError ?? error
     }
@@ -11431,16 +11474,6 @@ async function handleFinalize(message) {
       } catch (error) {
         hostStopError = hostStopError ?? error
       }
-    }
-  }
-  if (accountPlatform !== undefined) {
-    const platform = accountPlatform
-    accountPlatform = undefined
-    try {
-      await platform.close()
-      appendNote('account-platform-closed', { reason: 'FINALIZE' })
-    } catch (error) {
-      hostStopError = hostStopError ?? error
     }
   }
   if (scene?.kind !== 'process' && message.clientsClosed !== true) {
@@ -11498,6 +11531,12 @@ async function handleFinalize(message) {
     } catch (error) {
       hostStopError = hostStopError ?? error
     }
+  }
+  releaseAccountPostHost()
+  try {
+    await accountSettlement
+  } catch (error) {
+    hostStopError = hostStopError ?? error
   }
   if (hostStopError !== undefined) throw hostStopError
   if (scene !== undefined) {

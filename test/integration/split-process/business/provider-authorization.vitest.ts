@@ -110,13 +110,11 @@ async function waitForFrame(
   timeoutMs = 120_000,
 ): Promise<string> {
   const started = Date.now()
-  let lastFrame = ''
   for (;;) {
     const frame = await client.text()
-    lastFrame = frame
     if (predicate(frame)) return frame
     if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: the expected surface state was not painted; last frame=${JSON.stringify(lastFrame.slice(-1200))}`)
+      throw new Error(`${label}: the expected surface state was not painted`)
     }
     await sleep(25)
   }

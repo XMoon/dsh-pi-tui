@@ -62,6 +62,12 @@ interface SplitSmokeSessionsModule {
 const profileModule = await import(
   pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'split-smoke-profile.mjs')).href
 ) as SplitProcessProfileModule
+interface SplitAccountBrowserModule {
+  assertAccountBrowserInput(): void
+}
+const accountBrowserModule = await import(
+  pathToFileURL(join(SUPPORT_DIR, 'split-process-account-browser.mjs')).href
+) as SplitAccountBrowserModule
 const sessionsModule = await import(
   pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'split-smoke-sessions.mjs')).href
 ) as SplitSmokeSessionsModule
@@ -2017,6 +2023,7 @@ async function createScene(options: { browser?: true } = {}): Promise<ProcessSce
   const tarball = requireCandidateTarball()
   const candidate = profileModule.inspectImmutableSplitCandidate(tarball)
   const parentRunId = process.env.SPLIT_VITEST_RUN_ID
+  if (options.browser === true) accountBrowserModule.assertAccountBrowserInput()
   const runId = `split-process-${randomUUID()}`
   const supervisor = new SupervisorClient({ runId })
   try {
