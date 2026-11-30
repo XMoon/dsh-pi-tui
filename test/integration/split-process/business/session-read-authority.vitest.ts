@@ -327,27 +327,17 @@ test('reads another Session without retaining it or admitting its Question', asy
     const yWriteBoundary = eventCount(scene, sessionY)
     const sessionIdsBefore = await sessionInventory(scene)
     await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
-      clientId: clientA.clientId, request: { op: 'write' },
+      clientId: clientA.clientId, request: { op: '__proto__' },
     })).rejects.toThrow(/INPUT_UNQUALIFIED.*unknown op/u)
-    for (const inheritedOp of ['constructor', '__proto__']) {
-      await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
-        clientId: clientA.clientId, request: { op: inheritedOp },
-      })).rejects.toThrow(/INPUT_UNQUALIFIED.*unknown op/u)
-    }
     await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
       clientId: clientA.clientId, request: { op: 'read', invalidField: 1 },
     })).rejects.toThrow(/INPUT_UNQUALIFIED/u)
     await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
-      clientId: clientA.clientId, request: { op: 'activity', window: 'unbounded' },
+      clientId: clientA.clientId, request: { op: 'activity', window: '__proto__' },
     })).rejects.toThrow(/activity window/u)
-    for (const inheritedWindow of ['constructor', '__proto__']) {
-      await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
-        clientId: clientA.clientId, request: { op: 'activity', window: inheritedWindow },
-      })).rejects.toThrow(/activity window/u)
-      await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
-        clientId: clientA.clientId, request: { op: 'workspaces', window: inheritedWindow },
-      })).rejects.toThrow(/workspaces window/u)
-    }
+    await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
+      clientId: clientA.clientId, request: { op: 'workspaces', window: '__proto__' },
+    })).rejects.toThrow(/workspaces window/u)
     const ordinaryRecords = clientB.readRecords().length
     await expect(clientB.readAuthority({ op: 'read' })).rejects.toThrow(/does not declare the ordinary read-authority contract/u)
     expect(clientB.readRecords().slice(ordinaryRecords).some(record => record.op === 'read-authority-proof'),

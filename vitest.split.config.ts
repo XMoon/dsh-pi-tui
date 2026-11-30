@@ -4,8 +4,8 @@ import { defineConfig } from 'vitest/config'
  * Split-process Vitest discovery and isolation.
  *
  * The config is the ONE project-selection authority for the split-process
- * Pilot and the split-upgrade suite. Every project carries its own explicit
- * include, worker count and isolation settings; the root deliberately has no
+ * business/optional suites and the split-upgrade suite. Every project carries
+ * its own explicit include, worker count and isolation settings; the root has no
  * wildcard include. The package.json entry scripts always pass an explicit
  * `--project`; invoking Vitest without `--project` is not a repository entry
  * point and runs every configured project, including opt-in native projects
@@ -17,23 +17,6 @@ import { defineConfig } from 'vitest/config'
 export default defineConfig({
   test: {
     projects: [
-      {
-        test: {
-          name: 'split-process',
-          include: [
-            'test/integration/split-multi-client.vitest.ts',
-            'test/integration/split-terminal-engine.vitest.ts',
-          ],
-          environment: 'node',
-          pool: 'forks',
-          maxWorkers: 1,
-          fileParallelism: false,
-          retry: 0,
-          testTimeout: 600_000,
-          hookTimeout: 120_000,
-          teardownTimeout: 60_000,
-        },
-      },
       {
         test: {
           name: 'split-process-business',

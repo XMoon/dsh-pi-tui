@@ -440,6 +440,140 @@ async function answerApproval(
 // the complete pre-arrival hold / selection / no-answer control. Not duplicated
 // here; ordinary first-winner and late-editor-key proof stays with its own owner.
 
+test('settles one ordinary shared Question and leaves the loser late key in its editor', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const hostBefore = await hostIdentity(scene, host)
+    const aLabel = clientLabel('ordinary-question-a')
+    const bLabel = clientLabel('ordinary-question-b')
+    const clientA = await scene.startClient({ label: aLabel, ...clientDirectories(scene, aLabel) })
+    const sessionX = await openEmptySession(scene, clientA, 'ordinary Question A')
+    const clientB = await scene.startClient({
+      label: bLabel, ...clientDirectories(scene, bLabel), sessionId: sessionX,
+    })
+    for (const [client, label] of [[clientA, 'A'], [clientB, 'B']] as const) {
+      const attached = await client.waitForSurfaceStatus(
+        record => record.sessionOpen === true && record.openSessionId === sessionX
+          && record.transport === 'connected' && record.surfaceMounted === true,
+        `ordinary Question ${label}: attached before the trigger`,
+      )
+      expect(attached.openSessionId).toBe(sessionX)
+    }
+
+    const triggerPrompt = 'ordinary shared question seed'
+    const eventIndex = await submitAuthoredPrompt(scene, clientA, sessionX, triggerPrompt, 'ordinary Question trigger')
+    const call = await scene.waitForSessionEvent(sessionX, eventIndex,
+      event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
+      'ordinary Question: real Host tool/call')
+    const callId = call.data?.callId
+    expect(callId, 'ordinary Question: callId identity').toBeTypeOf('string')
+    expect(callId, 'ordinary Question: callId is empty').not.toBe('')
+    const workIndex = workEvents(host).length
+    await waitForWork(host, event => event.kind === 'question-request' && event.sessionId === sessionX,
+      'ordinary Question: pending Host request')
+    for (const [client, label] of [[clientA, 'A'], [clientB, 'B']] as const) {
+      const frame = await waitFrame(client, 'Continue the C1 test?', `ordinary Question ${label}: modal offer`)
+      expect(frame).toContain('[1] Proceed')
+    }
+    expect(durableEvents(scene, sessionX).slice(eventIndex).some(event =>
+      event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId),
+    'ordinary Question: pending call already has a result').toBe(false)
+
+    await answerQuestion(scene, host, clientA, sessionX, callId as string, workIndex, eventIndex,
+      'ordinary Question answer')
+    await scene.waitForSessionEvent(sessionX, eventIndex,
+      event => event.type === 'assistant/message' && Array.isArray(event.data?.message?.content)
+        && event.data.message.content.some((part: Record<string, any>) =>
+          typeof part?.text === 'string' && part.text.includes('question answered')),
+      'ordinary Question: durable answer from the real workload')
+    await waitFrame(clientA, 'question answered', 'ordinary Question: A reads the settled answer')
+    await waitFrame(clientB, 'question answered', 'ordinary Question: B reads the settled answer')
+    await waitFrameGone(clientB, '[1] Proceed', 'ordinary Question: loser modal withdrawn')
+    await waitForEmptyComposer(clientB, 'ordinary Question: loser composer positive control')
+    const settledB = await clientB.waitForSurfaceStatus(
+      record => record.sessionOpen === true && record.openSessionId === sessionX
+        && record.transport === 'connected' && record.surfaceMounted === true,
+      'ordinary Question: loser remains mounted after settlement',
+    )
+    expect(settledB.openSessionId).toBe(sessionX)
+
+    const lateBoundary = durableEvents(scene, sessionX).length
+    await clientB.type('2')
+    await clientB.type('-late-editor')
+    await waitForComposerDraft(clientB, '2-late-editor', 'ordinary Question: late option stayed in the editor')
+    await clientB.press('Ctrl+E', 'Ctrl+U')
+    await waitForEmptyComposer(clientB, 'ordinary Question: late editor text cleared')
+    await expectHostIdentityKept(scene, host, hostBefore, 'ordinary Question before B exit')
+    await exitClientNormally(clientB, 'ordinary Question B')
+    expect((await clientA.state()).exited, 'ordinary Question: A exited with B').toBe(false)
+    const attachedA = await clientA.waitForSurfaceStatus(
+      record => record.sessionOpen === true && record.openSessionId === sessionX
+        && record.transport === 'connected' && record.surfaceMounted === true,
+      'ordinary Question: A remains attached after B exit',
+    )
+    expect(attachedA.openSessionId).toBe(sessionX)
+    await expectHostIdentityKept(scene, host, hostBefore, 'ordinary Question after B exit')
+
+    const followUpPrompt = 'ordinary shared question follow-up'
+    const followUpBoundary = await submitAuthoredPrompt(scene, clientA, sessionX, followUpPrompt,
+      'ordinary Question follow-up')
+    const followUp = await scene.waitForSessionEvent(sessionX, followUpBoundary,
+      event => event.type === 'user/message' && event.data?.source?.kind === 'user'
+        && Array.isArray(event.data?.content)
+        && event.data.content.some((part: Record<string, any>) => part?.text === followUpPrompt),
+      'ordinary Question: durable human follow-up')
+    const followUpSeq = followUp.seq
+    expect(followUpSeq, 'ordinary Question: follow-up sequence').toBeTypeOf('number')
+    const turnStart = durableEvents(scene, sessionX)
+      .filter(event => event.type === 'turn/start' && typeof event.seq === 'number' && event.seq < followUpSeq!)
+      .at(-1)
+    expect(turnStart, 'ordinary Question: follow-up turn/start').toBeDefined()
+    const followUpTurn = turnStart!.data?.turn
+    expect(followUpTurn, 'ordinary Question: follow-up turn identity').toBeTypeOf('number')
+    await scene.waitForSessionEvent(sessionX, followUpBoundary,
+      event => event.type === 'turn/end' && event.data?.turn === followUpTurn
+        && event.data?.reason?.kind === 'completed',
+      'ordinary Question: follow-up completed turn/end')
+    await scene.waitForSessionEvent(sessionX, followUpBoundary,
+      event => event.type === 'assistant/message' && event.data?.turn === followUpTurn
+        && Array.isArray(event.data?.message?.content)
+        && event.data.message.content.some((part: Record<string, any>) =>
+          typeof part?.text === 'string' && part.text.includes('question answered')),
+      'ordinary Question: fresh answer in the follow-up Turn')
+    await expectHostIdentityKept(scene, host, hostBefore, 'ordinary Question after follow-up')
+
+    const finalEvents = durableEvents(scene, sessionX)
+    expect(finalEvents.filter(event => event.type === 'tool/call' && event.data?.name === 'ask_user_question'),
+      'ordinary Question: more than one tool/call').toHaveLength(1)
+    expect(finalEvents.filter(event =>
+      event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId),
+    'ordinary Question: more than one exact result').toHaveLength(1)
+    expect(finalEvents.slice(lateBoundary).some(event => event.type === 'tool/call' || event.type === 'tool/result'),
+      'ordinary Question: late key produced tool activity').toBe(false)
+    expect(workEvents(host).filter(event => event.kind === 'question-settled' && event.sessionId === sessionX),
+      'ordinary Question: more than one settlement').toHaveLength(1)
+    for (const prompt of [triggerPrompt, followUpPrompt]) {
+      expect(finalEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user'
+        && Array.isArray(event.data?.content)
+        && event.data.content.some((part: Record<string, any>) => part?.text === prompt)),
+      `ordinary Question: durable occurrence for ${prompt}`).toHaveLength(1)
+    }
+    expect(finalEvents.some(event => event.type === 'user/message'
+      && Array.isArray(event.data?.content)
+      && event.data.content.some((part: Record<string, any>) => part?.text === '2-late-editor')),
+    'ordinary Question: late editor text became durable input').toBe(false)
+    await exitClientNormally(clientA, 'ordinary Question A')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'ordinary shared Question')
+  }
+})
+
 test('reoffers the same Question after navigating away without answering', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
