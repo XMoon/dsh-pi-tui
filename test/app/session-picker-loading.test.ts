@@ -836,7 +836,8 @@ test('Enter on the current Session row returns without starting a switch', async
 
   await h.runSessions()
   await waitUntil(() => h.view().includes('otherrow'))
-  assert.ok(h.view().includes('● currentr'), 'the captured current Session carries the marker')
+  assert.ok(h.view().includes('currentr') && h.view().includes('[current]'),
+    'the captured current Session carries the title-first identity and the [current] chip')
   assert.ok(h.view().includes('Return [Enter]'), 'the current row advertises its real Return verb')
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
