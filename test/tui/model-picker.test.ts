@@ -345,6 +345,9 @@ interface HarnessOptions {
   /** Terminal size (defaults to 80×24). */
   columns?: number
   rows?: number
+  /** The presentation currentness predicate (the production PiTui adapter
+   *  forwards the command's `request.isCurrent`). */
+  isCurrent?: () => boolean
 }
 
 interface Harness {
@@ -377,6 +380,7 @@ async function openPicker(options: HarnessOptions): Promise<Harness> {
       return options.apply === undefined ? options.outcome ?? 'committed' : options.apply(selection)
     },
     requestRender: () => app.requestRender(),
+    ...(options.isCurrent === undefined ? {} : { isCurrent: options.isCurrent }),
     close: () => { closeCount += 1; closer() },
     runOwned: <T>(label: string, task: () => T | Promise<T>, ownedOptions: Omit<OwnedTaskOptions<T>, 'diag' | 'sessionId'>) => {
       runOwned(label, task, { ...ownedOptions, diag })
@@ -838,14 +842,14 @@ test('an indeterminate write dismisses the overlay', async () => {
   h.app.stop()
 })
 
-test('a superseded write makes no close/open decision and repaints nothing', async () => {
+test('a mounted superseded write retires its own panel instead of stranding Selecting…', async () => {
   const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'plain' }, outcome: 'superseded' })
   h.vt.sendInput(ENTER)
   // The outcome settles through runOwned's promise reactions; one real frame
   // covers those microtasks and the renderer's bounded paint window.
   await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 0)
-  assert.ok(viewOf(h.vt).includes('Selecting'), `a superseded op must not repaint:\n${viewOf(h.vt)}`)
+  assert.equal(h.closeCount(), 1, 'a superseded op retires its exact panel')
+  assert.ok(!viewOf(h.vt).includes('Selecting'), `a superseded op must not strand Selecting…:\n${viewOf(h.vt)}`)
   h.app.stop()
 })
 
@@ -1009,6 +1013,97 @@ test('a mouse click submits a model with no effort in one action', async () => {
   clickVisibleText(h, 'Close [Esc]')
   await h.vt.waitForRender()
   assert.equal(h.closeCount(), 1)
+  h.app.stop()
+})
+
+test('a sessionless pending default save closes from its painted Close span only', async () => {
+  const pending = deferred<ModelApplyOutcome>()
+  const h = await openPicker({
+    directory: EFFORT_DIRECTORY,
+    current: { provider: 'p1', model: 'plain' },
+    sessionless: true,
+    fullscreen: true,
+    apply: () => pending.promise,
+  })
+  h.vt.sendInput(ENTER)
+  await h.vt.waitForRender()
+  assert.ok(viewOf(h.vt).includes('Selecting'), viewOf(h.vt))
+  assert.ok(viewOf(h.vt).includes('Close [Esc]'), viewOf(h.vt))
+  // Only the complete Close span is a target: the Selecting body is inert.
+  const bodyRow = rowOf(h.vt, 'Selecting')
+  sgrPress(h.vt, 5, bodyRow)
+  sgrRelease(h.vt, 5, bodyRow)
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 0, 'a body press during the pending save is inert')
+  clickVisibleText(h, 'Close [Esc]')
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 1, 'the painted Close span closes the pending presentation')
+  assert.equal(h.applied.length, 1, 'closing never dispatches another save')
+  h.app.stop()
+})
+
+test('the sessionless pending Close survives the 44x20 frame and completes by pointer only', async () => {
+  const pending = deferred<ModelApplyOutcome>()
+  const h = await openPicker({
+    directory: EFFORT_DIRECTORY,
+    current: { provider: 'p1', model: 'plain' },
+    sessionless: true,
+    fullscreen: true,
+    columns: 44,
+    rows: 20,
+    apply: () => pending.promise,
+  })
+  h.vt.sendInput(ENTER)
+  await h.vt.waitForRender()
+  const view = viewOf(h.vt)
+  assert.ok(view.includes('Selecting'), `the pending frame stays visible at 44x20:\n${view}`)
+  assert.ok(view.includes('Close [Esc]'), `the exit bar is not dropped or truncated:\n${view}`)
+  clickVisibleText(h, 'Close [Esc]')
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 1, 'the complete narrow Close span is a pointer target')
+  pending.resolve('rejected')
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 1, 'the late settlement never reopens or closes again')
+  h.app.stop()
+})
+
+test('the publication stale-retirement closes only a picker whose subject is no longer current', async () => {
+  let current = true
+  const h = await openPicker({
+    directory: EFFORT_DIRECTORY,
+    current: { provider: 'p1', model: 'plain' },
+    isCurrent: () => current,
+  })
+  h.app.retireStaleModelPicker()
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 0, 'a still-current panel is retained')
+  current = false
+  h.app.retireStaleModelPicker()
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 1, 'the exact stale panel is closed on the publication seam')
+  current = true
+  h.app.retireStaleModelPicker()
+  assert.equal(h.closeCount(), 1, 'the already closed panel is idempotent')
+  h.app.stop()
+})
+
+test('a stale closer from a replaced panel never closes its successor', async () => {
+  const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'plain' } })
+  const staleClose = h.close
+  const next = new ModelPicker({
+    subject: { sessionless: false },
+    apply: () => 'committed',
+    requestRender: () => h.app.requestRender(),
+    isCurrent: () => true,
+    close: () => {},
+    runOwned: () => {},
+  })
+  h.app.openModelPicker(next)
+  next.setDirectory({ directory: EIGHT_MODELS, current: { provider: 'p1', model: 'm0' } })
+  await h.vt.waitForRender()
+  staleClose()
+  await h.vt.waitForRender()
+  assert.ok(viewOf(h.vt).includes('Model 0'), `the successor must stay open:\n${viewOf(h.vt)}`)
   h.app.stop()
 })
 
@@ -2259,17 +2354,68 @@ test('an active effort-mode indeterminate commit dismisses the overlay', async (
   h.app.stop()
 })
 
-test('an active effort-mode superseded commit makes no close decision and does not repaint', async () => {
+test('an active effort-mode superseded commit retires its own panel', async () => {
   const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'sol' }, outcome: 'superseded' })
   h.vt.sendInput(ENTER)
   h.vt.sendInput(RIGHT)
   await h.vt.waitForRender()
   h.vt.sendInput(ENTER)
   // The resolved apply has no completion UI signal; this frame window lets its
-  // runOwned result handler finish before checking that it neither closes nor repaints.
+  // runOwned result handler finish before checking the exact retirement.
   await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 0)
-  assert.ok(viewOf(h.vt).includes('Selecting'), `a superseded op must not repaint:\n${viewOf(h.vt)}`)
+  assert.equal(h.closeCount(), 1)
+  assert.ok(!viewOf(h.vt).includes('Selecting'), `a superseded op must not repaint:\n${viewOf(h.vt)}`)
+  h.app.stop()
+})
+
+test('a sessionless pending default save keeps ONE real Close exit (keyboard)', async () => {
+  const pending = deferred<ModelApplyOutcome>()
+  const h = await openPicker({
+    directory: EFFORT_DIRECTORY,
+    current: { provider: 'p1', model: 'plain' },
+    sessionless: true,
+    apply: () => pending.promise,
+  })
+  h.vt.sendInput(ENTER) // the explicit Save-default route
+  await h.vt.waitForRender()
+  const view = viewOf(h.vt)
+  assert.deepEqual(h.applied, [{ provider: 'p1', model: 'plain' }], 'one dispatch only')
+  assert.ok(view.includes('Selecting'), `the pending save stays visible:\n${view}`)
+  assert.ok(view.includes('Close [Esc]'), `the sessionless pending save offers the existing Close action:\n${view}`)
+  // Every other pending selection/commit key stays inert.
+  h.vt.sendInput(ENTER)
+  h.vt.sendInput('\t')
+  h.vt.sendInput(RIGHT)
+  await h.vt.waitForRender()
+  assert.deepEqual(h.applied, [{ provider: 'p1', model: 'plain' }], 'no second commit from the pending frame')
+  h.vt.sendInput('\x1b')
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 1, 'one Esc closes the pending presentation')
+  // Closing is presentation dismissal, never a cancellation/retry.
+  pending.resolve('rejected')
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 1, 'a late settlement never reopens or closes anything')
+  h.app.stop()
+})
+
+test('a live pending model apply keeps its frozen no-commit/no-cancel bar', async () => {
+  const pending = deferred<ModelApplyOutcome>()
+  const h = await openPicker({
+    directory: EFFORT_DIRECTORY,
+    current: { provider: 'p1', model: 'plain' },
+    apply: () => pending.promise,
+  })
+  h.vt.sendInput(ENTER)
+  await h.vt.waitForRender()
+  assert.ok(viewOf(h.vt).includes('Selecting'), viewOf(h.vt))
+  assert.doesNotMatch(viewOf(h.vt), /Select \[Enter\]|Close \[Esc\]/u,
+    'a live Session apply offers no second commit or cancellation action')
+  h.vt.sendInput('\x1b')
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 0, 'Esc is inert while the live write is in flight')
+  pending.resolve('rejected')
+  await h.vt.waitForRender()
+  assert.equal(h.closeCount(), 0, 'a rejected live write keeps the picker usable')
   h.app.stop()
 })
 

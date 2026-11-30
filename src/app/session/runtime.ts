@@ -138,6 +138,10 @@ export interface SessionRuntimeSurface {
    * already-published Session.
    */
   retireStaleHistorySeat(): void
+  /** The same synchronous publication seam's Model-picker half: retire a
+   *  mounted PiTui `/model` panel whose captured subject is no longer current.
+   *  Presentation only, non-throwing, no write cancellation. */
+  retireStaleModelPicker(): void
   /** Report a failed switch (the runner owns the logger + diagnostics). */
   reportSwitchFailure(sessionId: string, message: string): void
   /**
@@ -652,6 +656,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     deps.surface.bindInputRecallScope(sessionId)
     deps.surface.beginInputHistoryScope(sessionId)
     deps.surface.retireStaleHistorySeat()
+    deps.surface.retireStaleModelPicker()
     return deps.owners.completionIdentity(childOwner)
   }
 
@@ -875,6 +880,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
                 // awaits, so the new owner's first editable frame never paints a
                 // stale History. State-only and non-throwing.
                 deps.surface.retireStaleHistorySeat()
+                // The same commit retires a stale PiTui /model panel whose
+                // captured Session scope is gone (presentation only).
+                deps.surface.retireStaleModelPicker()
                 // External review P2-B: the new owner IS published here, so the
                 // replaced subject's modal must already be out of the seat before
                 // the post-commit awaits below (retirement, quiesce, hydration).
@@ -1578,6 +1586,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
               // Phase 3B / B3-B: see the ordinary commit seam — retire a stale
               // History seat inside the same synchronous publication.
               deps.surface.retireStaleHistorySeat()
+              // Same synchronous publication seam: retire a stale PiTui
+              // /model panel (presentation only, no write cancellation).
+              deps.surface.retireStaleModelPicker()
               // External review P2-B: same publication commit, same rule.
               if (oldOwner !== undefined && oldOwner !== nextOwner) {
                 deps.surface.withdrawReplacedPresentation()

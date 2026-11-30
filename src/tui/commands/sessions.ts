@@ -30,6 +30,7 @@ import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { createWorkspaceNextIntentOwner } from '../../app/session/workspace-next-intent.ts'
 import { recoverableWorkspaceSelection } from '../../app/session/workspace-selection-recovery.ts'
 import { LifecycleError, WorkspaceSelectionError, type ResolvedWorkspaceSelection, type WorkspaceSelectionIntent, type WorkspaceNewConversationCapture } from '../../runtime/session-lifecycle-port.ts'
+import { ModelDefaultWritePendingError } from '../../app/command/model-default-write-barrier.ts'
 import {
   findSessionMatch,
   sanitizeTerminalText,
@@ -1197,6 +1198,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             try {
               await runner.awaitPendingDefaultWrite(signal)
             } catch (error) {
+              // The Remote bounded wait expired with a raw default write still
+              // pending: this is the ONE pre-dispatch create refusal, stated
+              // with its own wording (not a generic create failure and never
+              // an unknown create outcome). The raw write/intent stays owned.
+              if (error instanceof ModelDefaultWritePendingError) return { kind: 'error', text: error.message }
               // The lifetime signal aborted while waiting for the default write:
               // no create is dispatched (the old session stays current) and the
               // owned task settles the abort as a cancellation.

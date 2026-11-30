@@ -185,6 +185,21 @@ semantic operation directly for a live Session (see *Composer quick menu*).
 - Sessionless `/model` writes the Host global default and is awaited before a
   fresh create; a failed latest intent is walked back in the UI and is never
   seeded into create. The sessionless marker derives from that one intent tracker.
+- **Shared admission, both renderers.** While the Remote first-owner activation
+  is in flight — including its published-but-not-ready window — the Composer
+  model control and every full/quick entry refuse synchronously with one
+  `Preparing session…` notice: no pane is mounted, no directory is read and no
+  auto-open intent is queued. Typed `/model` keeps waiting for the exact
+  activation settlement. Only a proven `refused` activation may fall back to the
+  true sessionless default; an `unknown`/`published-error` settlement must not.
+  A sessionless apply is refused before any token/intent/write when that
+  transition/activation is already pending.
+- **One unsettled sessionless write per Remote runner.** While a sessionless
+  `Save default` raw write is unsettled, reopening may browse, but a second
+  `Save default` is refused with one visible pending notice before any
+  token/intent/dispatch; it neither retries nor changes the original intent.
+  Closing the sessionless panel is presentation dismissal, never cancellation.
+  Direct keeps its existing overlapping-write and fenced-correction contract.
 - No blind retry: an unknown post-dispatch outcome is reconciled by
   authoritative reread, never claimed as success.
 

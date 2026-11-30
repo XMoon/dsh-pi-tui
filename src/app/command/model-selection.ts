@@ -17,6 +17,15 @@ import { DefaultIntentTracker } from './model-default-intent.ts'
 import { DefaultWriteBarrier } from './model-default-write-barrier.ts'
 import { sameModelSelection, type ModelSelectionValue } from '../../domain/session/model-selection.ts'
 
+/**
+ * The Remote pre-create default-write wait budget: ONE total budget per
+ * `awaitPendingDefaultWrite` call, chosen HERE by the production Remote owner.
+ * It bounds only the local wait (and the not-yet-dispatched create it gates),
+ * never a Host RPC, HMR completion or the whole Preparing-session duration.
+ * Direct keeps its existing unbounded, abort-aware wait-all contract.
+ */
+const REMOTE_DEFAULT_WRITE_WAIT_BUDGET_MS = 10_000
+
 /** The TUI-only selection facade the footer and `/model` read. DSH 0.2.2 owns
  *  the Agent's durable selection (`AgentModel` + the `modelSelection`
  *  projection), so this shape is a presentation facade, NOT an installable
@@ -43,6 +52,9 @@ export interface ModelSelectionDeps<Selection extends ModelSelectionValue> {
   readonly currentOf: (agent: unknown) => Selection | undefined
   /** Write one live Agent's selection (the facade write path). */
   readonly setCurrentOf: (agent: unknown, next: Selection | undefined) => void
+  /** Whether the production Remote owner applies the bounded pre-create
+   *  default-write wait. Direct leaves this absent. */
+  readonly boundedDefaultWriteWait?: boolean
 }
 
 /** The model-selection owner as the rest of the application consumes it. */
@@ -63,6 +75,9 @@ export interface ModelSelectionOwner<Selection extends ModelSelectionValue> {
   currentMarker(): { readonly selection: Selection; readonly status: 'pending' | 'unresolved' } | undefined
   /** Track one in-flight sessionless default write. */
   trackDefaultWrite(write: Promise<unknown>): void
+  /** TRUE while ANY raw sessionless default write is still unsettled (the
+   *  Remote duplicate-apply admission reads only this narrow fact). */
+  defaultWritePending(): boolean
   /** Wait for every in-flight sessionless default write. */
   awaitPendingDefaultWrite(signal?: AbortSignal): Promise<void>
   /** The persisted default selection (the sessionless base). Clears the
@@ -173,7 +188,10 @@ export function createModelSelectionOwner<Selection extends ModelSelectionValue>
 
   const trackDefaultWrite = (write: Promise<unknown>): void => { defaultWriteBarrier.track(write) }
 
-  const awaitPendingDefaultWrite = (signal?: AbortSignal): Promise<void> => defaultWriteBarrier.wait(signal)
+  const awaitPendingDefaultWrite = (signal?: AbortSignal): Promise<void> => defaultWriteBarrier.wait(
+    signal,
+    deps.boundedDefaultWriteWait === true ? REMOTE_DEFAULT_WRITE_WAIT_BUDGET_MS : undefined,
+  )
 
   /** The in-flight Session model selection the footer reports as
    *  `selecting`; the display itself always follows the authoritative
@@ -224,6 +242,7 @@ export function createModelSelectionOwner<Selection extends ModelSelectionValue>
     setPending: setModelSelectionPending,
     currentMarker: currentModelSelectionMarker,
     trackDefaultWrite,
+    defaultWritePending: () => defaultWriteBarrier.pending,
     awaitPendingDefaultWrite,
     currentDefault: () => {
       const value = deps.currentDefault()

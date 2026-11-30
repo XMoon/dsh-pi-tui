@@ -94,6 +94,11 @@ export interface ModelPickerDeps {
   apply(selection: ModelSelectionDto): Promise<ModelApplyOutcome> | ModelApplyOutcome
   /** Request a frame so a hydration/effort/Team change renders. */
   requestRender(): void
+  /** The command's narrow subject/operation currentness predicate. The picker
+   *  uses it ONLY to retire itself when its captured subject is gone; it never
+   *  becomes a second scope authority. Optional for narrow component fixtures;
+   *  the production PiTui presentation always forwards it. */
+  isCurrent?(): boolean
   /** Close the whole overlay (settled model commit, or the model view's Esc). */
   close(): void
   /** The owned-task entry (runOwned shape, diag pre-wired by the runner): the
@@ -498,7 +503,14 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
   handleInput(data: string): void {
     if (this.disposed) return
     this.invalidateGestures()
-    if (this.selecting) return
+    if (this.selecting) {
+      // A sessionless global-default save is already dispatched and cannot be
+      // cancelled. Its pending panel is still a PRESENTATION: one Esc closes
+      // it (without first walking back to Effort) while every selection/Tab/
+      // Enter stays inert. A live Session apply keeps the old frozen rule.
+      if (this.deps.subject.sessionless && matchesKey(data, 'escape')) this.deps.close()
+      return
+    }
     // A refresh removed the effort-bound model: consume the triggering key.
     if (this.swallowNextKey) {
       this.swallowNextKey = false
@@ -597,7 +609,16 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
       isCancellation: () => this.disposed,
       onResult: (outcome) => {
         if (this.disposed) return
-        if (outcome === 'superseded') return
+        if (outcome === 'superseded') {
+          // The operation no longer owns this surface (its captured subject or
+          // operation token moved). Retire THIS exact panel through its own
+          // handle: leaving `Selecting…` mounted would strand a dead picker on
+          // keys/pointer. It never closes a successor (the presentation
+          // closer is slot-identity guarded) and never fabricates an outcome.
+          this.selecting = false
+          this.deps.close()
+          return
+        }
         this.selecting = false
         if (outcome === 'rejected' || outcome === 'cancelled' || outcome === 'unsupported') {
           this.leaveEffortMode()
@@ -795,6 +816,17 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
     this.unsubscribeTeam?.()
   }
 
+  /** Presentation-only stale retirement: the owner/generation this panel was
+   *  opened on is gone, so close THIS exact panel (the command's closer is
+   *  slot-identity guarded). State-only, non-throwing, idempotent; it never
+   *  cancels an admitted write and never touches a successor. */
+  retireIfStale(): void {
+    if (this.disposed) return
+    if (this.deps.isCurrent?.() !== false) return
+    this.selecting = false
+    this.deps.close()
+  }
+
   private invalidateGestures(): void {
     this.gestureGeneration += 1
     this.pressed = undefined
@@ -836,7 +868,12 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
     })
     const escape = (text: string): ModelBarSegment => ({ text, priority: 100, actionId: 'escape', ink: 'primary' })
 
-    if (this.selecting) return []
+    if (this.selecting) {
+      // The sessionless default save's pending panel keeps ONE real exit: the
+      // existing Close action. A live Session apply keeps its frozen bar (the
+      // Host request owns the settlement and offers no cancellation).
+      return this.deps.subject.sessionless ? [escape('Close [Esc]')] : []
+    }
     if (this.swallowNextKey) {
       return [escape(this.interactionMode.kind === 'models' ? 'Close [Esc]' : 'Back [Esc]')]
     }

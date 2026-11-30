@@ -91,6 +91,8 @@ function openCommand(options: {
     setModelSelectionPending: () => {},
     trackDefaultWrite: () => {},
     settleIntent: () => {},
+    sessionTransitionPending: () => false,
+    backendKind: 'direct' as const,
     config: {},
   }
   let captured: ModelPickerRequest | undefined

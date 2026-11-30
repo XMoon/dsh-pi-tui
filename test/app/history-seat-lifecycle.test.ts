@@ -283,6 +283,7 @@ function buildSessionFixture(life: TestLifecycle, options: {
     // The real publication-commit retirement, with an in-commit observation:
     // the focus seat AFTER the app retired, still inside the synchronous
     // publishOwner section (before any post-commit await).
+    retireStaleModelPicker: () => {},
     retireStaleHistorySeat: () => {
       app.retireStaleHistorySeat()
       publicationRetires.push({

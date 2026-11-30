@@ -6213,6 +6213,205 @@ test('normal public Remote launch joins the first prompt while the model-directo
   }
 })
 
+test('a held Remote activation refuses the model UI entry, waits the typed model, then opens only the live picker', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-model-admission-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let officialCreateDispatches = 0
+  let directoryReads = 0
+  let defaultSaves = 0
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (presentation, aggregate) => {
+        // Hold the activation's LIVE catalog read: the owner is published at C,
+        // hydrate may settle, but readiness (and therefore the first-activation
+        // pending fact) is still unsettled. This is the post-C not-ready window.
+        const commandSource = presentation.commandSource as {
+          readCommands(sessionId: string, signal?: AbortSignal): Promise<unknown>
+        }
+        const origRead = commandSource.readCommands
+        let heldOnce = false
+        commandSource.readCommands = async function patchedRead(this: unknown, sessionId: string, signal?: AbortSignal) {
+          if (!heldOnce) {
+            heldOnce = true
+            catalogEntered.open()
+            await catalogRelease.promise
+          }
+          return origRead.call(this, sessionId, signal)
+        }
+        life.defer(() => { commandSource.readCommands = origRead })
+
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          officialCreateDispatches += 1
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origLoadDirectory = models.loadDirectory
+        models.loadDirectory = async function patchedModelDirectory(this: unknown, signal?: AbortSignal) {
+          directoryReads += 1
+          return origLoadDirectory.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoadDirectory })
+
+        const origSaveDefault = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSaveDefault(this: unknown, selection: never) {
+          defaultSaves += 1
+          return origSaveDefault.call(this, selection)
+        }
+        life.defer(() => { models.saveDefaultSelection = origSaveDefault })
+      },
+    })
+    await waitForGate(catalogEntered, 'the live catalog read is held (post-C not-ready)')
+    let actualId: string | undefined
+    await waitFor('the activation publishes one Session while readiness is held', () => {
+      const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+      if (created === undefined) return false
+      actualId = created
+      return true
+    }, 20_000)
+    const app = fixture.runnerApp() as unknown as {
+      setFullscreen(on: boolean): void
+      setDraft(text: string): void
+      submitDraft(): void
+    }
+    app.setFullscreen(true)
+    await fixture.vt.waitForRender()
+    await fixture.vt.waitForRender()
+    const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    const footerModelCell = (): { readonly column: number; readonly row: number } | undefined => {
+      const lines = fixture.vt.getViewport()
+      for (let row = lines.length - 1; row >= Math.max(0, lines.length - 6); row -= 1) {
+        const text = lines[row]!.replace(/\x1b\[[0-9;]*m/g, '')
+        const index = text.indexOf('smoke/smoke')
+        if (index >= 0) return { column: index + 2, row }
+      }
+      return undefined
+    }
+    await waitFor('the fullscreen footer paints the real model placement', () => footerModelCell() !== undefined, 20_000)
+    const readsBefore = directoryReads
+    const cell = footerModelCell()!
+    // The REAL pointer route: press + release on the painted footer model cell.
+    fixture.vt.sendInput(`\x1b[<0;${cell.column + 1};${cell.row + 1}M`)
+    fixture.vt.sendInput(`\x1b[<0;${cell.column + 1};${cell.row + 1}m`)
+    await waitFor('one visible preparing notice', () => plain().includes('Preparing session'), 20_000)
+    await fixture.vt.waitForRender()
+    assert.equal(plain().includes('Loading models'), false, 'the refused gesture opens no picker/loading panel')
+    assert.equal(directoryReads, readsBefore, 'the refused gesture starts no picker directory read')
+    assert.equal(defaultSaves, 0, 'the refused gesture dispatches no global-default save')
+    assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 1,
+      'the refused gesture creates no second Session')
+
+    // The typed /model binds to the EXACT in-flight activation: it waits, it
+    // does not open a sessionless Save-default panel behind the activation.
+    app.setDraft('/model')
+    app.submitDraft()
+    await fixture.vt.waitForRender()
+    assert.equal(defaultSaves, 0, 'the waiting typed /model dispatches no default save')
+    assert.equal(plain().includes('Loading models'), false, 'the waiting typed /model opens no panel')
+
+    catalogRelease.open()
+    await waitFor('the typed /model opens the live picker after the exact settlement', () =>
+      plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+    assert.equal(officialCreateDispatches, 1, 'exactly one official create across launch and typed /model')
+    assert.equal(defaultSaves, 0, 'the live picker never uses the private sessionless default RPC')
+    assert.ok(actualId !== undefined)
+
+    // A real model selection through the live picker: move to the non-default
+    // row and commit. It is one OFFICIAL Session model write, never a default.
+    fixture.vt.sendInput('\x1b[B') // ↓ to Alt Model
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await fixture.vt.waitForRender()
+    if (fixture.vt.getViewport().join('\n').includes('←→ effort')) fixture.vt.sendInput('\r')
+    await waitFor('the exact Session modelSelection is durable', () =>
+      hostEventTexts(host, actualId!, 'model/selection').some(value => value.includes('smoke-alt')), 20_000)
+    assert.equal(defaultSaves, 0, 'a live model selection never writes the global default')
+    assert.equal(hostEventTexts(host, actualId!, 'model/selection').length, 1, 'exactly one durable Session model selection')
+  } finally {
+    catalogRelease.open()
+  }
+})
+test('a typed /model waiting on an unknown activation settlement refuses instead of saving a sessionless default', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-model-unknown-settlement-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const createEntered = testGate()
+  const createRelease = testGate()
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let officialCreateDispatches = 0
+  let defaultSaves = 0
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          officialCreateDispatches += 1
+          createEntered.open()
+          await createRelease.promise
+          // A DISPATCHED create can never be classified as a proven pre-create
+          // refusal: the activation settlement is `unknown`, not `refused`.
+          throw new Error('controlled post-dispatch create failure')
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origSaveDefault = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSaveDefault(this: unknown, selection: never) {
+          defaultSaves += 1
+          return origSaveDefault.call(this, selection)
+        }
+        life.defer(() => { models.saveDefaultSelection = origSaveDefault })
+      },
+    })
+    await waitForGate(createEntered, 'activation create is held')
+    await waitFor('composer is painted while the activation is held', () =>
+      fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+    const editor = mountedEditor(fixture)
+    editor.setDraft('/model')
+    editor.submitDraft()
+    await fixture.vt.waitForRender()
+    assert.equal(defaultSaves, 0, 'the waiting typed /model dispatches no default save')
+
+    createRelease.open()
+    await waitFor('the unknown activation settlement is reported', () => {
+      const text = fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+      return text.includes('outcome is unconfirmed')
+    }, 20_000)
+    await fixture.vt.waitForRender()
+    const text = fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    assert.equal(defaultSaves, 0, 'an unknown create outcome NEVER degrades into a global-default Save')
+    assert.equal(text.includes('Loading models'), false, 'no sessionless model picker was opened')
+    assert.equal(text.includes('Save default'), false, 'the unknown settlement offers no Save-default path')
+    assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0,
+      'the controlled failure created no Session')
+    assert.equal(officialCreateDispatches, 1, 'exactly one dispatched create attempt, never retried')
+  } finally {
+    createRelease.open()
+  }
+})
+
 test('normal public Remote activation displays the real Host model before the first prompt', async (t) => {
   const life = testLifecycle(t)
   const presetId = 'rbs-2-effective-model-preset'

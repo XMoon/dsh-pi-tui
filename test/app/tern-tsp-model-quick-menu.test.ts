@@ -1276,6 +1276,14 @@ function commandOwner(options: {
    * surface or a private RPC — would not compile.
    */
   readonly port?: QuickPort,
+  /** The Remote first-owner activation pending fact (the shared admission). */
+  readonly activationPending?: () => boolean
+  /** The session transition pending fact (the sessionless opener refusal). */
+  readonly transitionPending?: () => boolean
+  /** The selected backend kind (Direct overlapping default writes). */
+  readonly backendKind?: 'direct' | 'remote'
+  /** The model default-write barrier's narrow pending fact. */
+  readonly defaultWritePending?: () => boolean
 }): OwnerProbe {
   const calls = {
     loads: 0,
@@ -1332,6 +1340,10 @@ function commandOwner(options: {
     defaultIntentRecord: undefined,
     trackDefaultWrite() {},
     settleIntent() {},
+    ...(options.activationPending === undefined ? {} : { isFirstActivationPending: options.activationPending }),
+    sessionTransitionPending: () => options.transitionPending?.() === true,
+    backendKind: options.backendKind ?? 'direct',
+    modelDefaultWritePending: () => options.defaultWritePending?.() === true,
   }
   const presentation: ModelPresentation = {
     open: (request) => { opened.push('full'); return options.presentation.open(request) },
@@ -1543,4 +1555,166 @@ test('the typed /model route never takes the quick presentation', async () => {
   const probe = commandOwner({ sessionless: false, presentation: recorder.presentation })
   await probe.commands.openModel('models')
   assert.deepEqual(probe.opened, ['full'], '/model keeps the original Catalogue + Details contract')
+})
+
+/* ===================== shared admission / duplicate default write ===================== */
+
+test('the shared /model admission refuses every entry while the Remote activation is pending', async () => {
+  const recorder = recordingPresenter()
+  const probe = commandOwner({
+    sessionless: true,
+    presentation: recorder.presentation,
+    activationPending: () => true,
+  })
+  // Both the registered/typed body and the TSP combined quick/full entry run
+  // THIS one handler: neither may mount a loading panel, read the directory or
+  // arm an intent while the activation is unsettled.
+  assert.deepEqual(await probe.commands.openModel('models'), { kind: 'success' })
+  assert.deepEqual(await probe.commands.openModelQuick(), { kind: 'success' })
+  assert.deepEqual(probe.opened, [], 'no presentation was opened')
+  assert.equal(probe.calls.loads, 0, 'no model-directory read was started')
+  assert.equal(probe.calls.notices.length, 2, 'exactly one notice per gesture, never a command-result duplicate')
+  assert.ok(probe.calls.notices.every(message => message.includes('Preparing session')), probe.calls.notices.join('\n'))
+})
+
+test('a sessionless transition refuses the opener while a live picker keeps its writer fence', async () => {
+  const blockedRecorder = recordingPresenter()
+  const blocked = commandOwner({
+    sessionless: true,
+    presentation: blockedRecorder.presentation,
+    transitionPending: () => true,
+  })
+  await blocked.commands.openModel('models')
+  assert.deepEqual(blocked.opened, [], 'no picker opens on a sessionless surface while a transition is in progress')
+  assert.equal(blocked.calls.loads, 0)
+
+  const liveRecorder = recordingPresenter()
+  const live = commandOwner({
+    sessionless: false,
+    presentation: liveRecorder.presentation,
+    transitionPending: () => true,
+  })
+  await live.commands.openModel('models')
+  assert.deepEqual(live.opened, ['full'],
+    'a live picker still opens: its model write is admitted (or refused) by the writer barrier')
+})
+
+test('a sessionless apply is refused before dispatch when a transition starts after the panel opened', async () => {
+  let transitionPending = false
+  let saves = 0
+  const port: QuickPort = {
+    available: () => true,
+    loadDirectory: async () => ({
+      default: { provider: 'p', model: 'one' },
+      routableProviders: ['p'],
+      groups: [],
+      failures: [],
+    }),
+    sessionSelection: () => undefined,
+    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
+    saveDefaultSelection: async () => {
+      saves += 1
+      return { kind: 'committed', value: undefined }
+    },
+  }
+  const recorder = recordingPresenter()
+  const probe = commandOwner({
+    sessionless: true,
+    presentation: recorder.presentation,
+    port,
+    transitionPending: () => transitionPending,
+  })
+  await probe.commands.openModel('models')
+  const request = recorder.lastRequest()
+  assert.ok(request)
+  // The panel was legally opened while sessionless; a transition now replaces
+  // that surface (still unpublished). The apply must refuse BEFORE the write.
+  transitionPending = true
+  assert.equal(await request!.apply({ provider: 'p', model: 'one' }), 'cancelled')
+  assert.equal(saves, 0, 'no default write was dispatched')
+  assert.equal(probe.calls.notices.length, 1)
+  assert.ok(probe.calls.notices[0]!.includes('Preparing session'), probe.calls.notices.join('\n'))
+})
+
+test('a second sessionless Remote apply is refused while the raw default write is unsettled', async () => {
+  let saves = 0
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const port: QuickPort = {
+    available: () => true,
+    loadDirectory: async () => ({
+      default: { provider: 'p', model: 'one' },
+      routableProviders: ['p'],
+      groups: [],
+      failures: [],
+    }),
+    sessionSelection: () => undefined,
+    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
+    saveDefaultSelection: async () => {
+      saves += 1
+      await held
+      return { kind: 'committed', value: undefined }
+    },
+  }
+  const recorder = recordingPresenter()
+  const probe = commandOwner({
+    sessionless: true,
+    presentation: recorder.presentation,
+    port,
+    backendKind: 'remote',
+    defaultWritePending: () => saves > 0,
+  })
+  await probe.commands.openModel('models')
+  const request = recorder.lastRequest()
+  assert.ok(request)
+  const first = request!.apply({ provider: 'p', model: 'one' })
+  // The first raw write is registered synchronously before any await: a second
+  // gesture must be refused BEFORE a new token/intent/marker/dispatch.
+  assert.equal(await request!.apply({ provider: 'p', model: 'two' }), 'cancelled')
+  assert.equal(saves, 1, 'no second raw default write was dispatched')
+  assert.deepEqual(probe.calls.notices, ['A model default save is still pending — wait for the Host to confirm it'])
+  release()
+  assert.equal(await first, 'committed', 'the admitted first write keeps its own settlement')
+})
+
+test('the Direct backend keeps its overlapping sessionless default writes', async () => {
+  let saves = 0
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const port: QuickPort = {
+    available: () => true,
+    loadDirectory: async () => ({
+      default: { provider: 'p', model: 'one' },
+      routableProviders: ['p'],
+      groups: [],
+      failures: [],
+    }),
+    sessionSelection: () => undefined,
+    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
+    saveDefaultSelection: async () => {
+      saves += 1
+      if (saves === 1) await held
+      return { kind: 'committed', value: undefined }
+    },
+  }
+  const recorder = recordingPresenter()
+  const probe = commandOwner({
+    sessionless: true,
+    presentation: recorder.presentation,
+    port,
+    backendKind: 'direct',
+    defaultWritePending: () => true,
+  })
+  await probe.commands.openModel('models')
+  const request = recorder.lastRequest()
+  assert.ok(request)
+  // Direct intentionally allows overlapping writes (the fenced correction owns
+  // their ordering); the Remote duplicate refusal must not leak here.
+  const first = request!.apply({ provider: 'p', model: 'one' })
+  assert.equal(await request!.apply({ provider: 'p', model: 'two' }), 'committed')
+  assert.equal(saves, 2)
+  release()
+  // The newer operation owns the display token, so the older settlement reports
+  // `superseded` presentation ownership — while both raw writes really settled.
+  assert.equal(await first, 'superseded')
 })

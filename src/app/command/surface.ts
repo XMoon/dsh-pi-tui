@@ -356,6 +356,9 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     ensureSession(): Promise<void>
     activateFirstSession?: TuiCommandRunner['activateFirstSession']
     supersedeFirstActivation?: TuiCommandRunner['supersedeFirstActivation']
+    /** Remote-only (read-only): the ONE first-owner activation is in flight
+     *  (including the published-but-not-ready window). Direct composes none. */
+    isFirstActivationPending?: TuiCommandRunner['isFirstActivationPending']
     onLiveCatalogApplied?(generation: number, connectionGeneration?: unknown): void
     awaitWorkspacePreflight?(): Promise<void>
     validateAutoWorkspace?(): Promise<boolean>
@@ -1583,6 +1586,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       ensureSession: () => deps.session.ensureSession(),
       ...(deps.session.activateFirstSession === undefined ? {} : { activateFirstSession: deps.session.activateFirstSession }),
       ...(deps.session.supersedeFirstActivation === undefined ? {} : { supersedeFirstActivation: deps.session.supersedeFirstActivation }),
+      ...(deps.session.isFirstActivationPending === undefined ? {} : { isFirstActivationPending: deps.session.isFirstActivationPending }),
       awaitWorkspacePreflight: deps.session.awaitWorkspacePreflight === undefined
         ? undefined
         : () => deps.session.awaitWorkspacePreflight!(),
@@ -1604,6 +1608,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get defaultIntentRecord() { return deps.model.defaultIntent.record },
       get defaultIntentOutcome() { return deps.model.defaultIntent.outcome },
       awaitPendingDefaultWrite: (signal) => deps.model.awaitPendingDefaultWrite(signal),
+      modelDefaultWritePending: () => deps.model.defaultWritePending(),
       trackDefaultWrite: (write) => deps.model.trackDefaultWrite(write),
       setModelSelectionPending: (selection, token, status) => deps.model.setPending(selection, token, status),
       reconcileDefaultIntent: (persisted) => deps.model.reconcileDefaultIntent(persisted),

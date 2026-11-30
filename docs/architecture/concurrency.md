@@ -375,8 +375,12 @@ delivery, steer, queue pull-back, `HostCommandPort` submission, shell submit)
 admit through the bound runtime and, once admitted, carry only the
 surface-lifetime fence — an admitted writer is never truncated by a waiting
 transition. Reading `transitionGate.busy` is therefore NOT a writer-admission
-mechanism at all: it has exactly ONE production reader, the attachment-intake
-UX fence (`sessionTransitionPending()`, `src/tui/commands/artifacts.ts`). Every semantic
+mechanism at all: it has exactly two production UX readers — the
+attachment-intake fence (`sessionTransitionPending()`,
+`src/tui/commands/artifacts.ts`) and the `/model` open/sessionless-apply
+admission (`src/tui/commands/models.ts`). Neither grants or refuses a write:
+the first refuses to START an intake read, the second refuses to OPEN a picker
+or ARM a sessionless default write. Every semantic
 writer — including the `HostCommandPort` submission — admits only through the
 bound runtime, and a `TransitionInProgressError` raised there is settled as a
 PROVEN pre-dispatch refusal (draft restored + the transition notice), never as
@@ -678,6 +682,16 @@ second Session after the first settled.
   global default is BEST-EFFORT Host state: a fencing correction
   that itself fails is warned and leaves the persisted default stale until the
   next save — it never becomes durable Session authority.
+- **Remote bounded pre-create wait.** The SAME barrier's Remote caller uses ONE
+  10-second total budget per `awaitPendingDefaultWrite` call (never per write,
+  never a Host RPC/HMR timeout). Expiry is a normal PRE-DISPATCH create refusal:
+  no Session is created, no workspace chooser opens, no sticky unknown is
+  recorded, and the raw write, barrier entry and default intent all stay owned
+  for their own settlement. The lifetime/navigation abort keeps its own
+  cancellation semantics and wins over a simultaneous expiry. Direct keeps its
+  existing abort-aware, unbounded wait-all. The barrier's real pending fact also
+  refuses a SECOND sessionless Remote apply before any token/intent/dispatch;
+  Direct keeps its overlapping-write contract.
 - Fresh create has NO blind retry: one Host dispatch, and a post-publication
   create error is never reported as "the Session was never created" — the
   requested/published identity is preserved for later reconciliation. `/new`
