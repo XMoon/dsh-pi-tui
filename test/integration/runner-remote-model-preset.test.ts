@@ -21,7 +21,7 @@ import test from 'node:test'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import { mountRemotePresentationHost, mountRemoteRunner } from '../app/runner-remote-presentation.test.ts'
+import { mountRemotePresentationHost, mountRemoteRunner } from '../support/runner-remote-presentation-fixture.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
 
 type Append = (type: string, data: unknown, options?: { surfaceOp?: 'append' }) => void

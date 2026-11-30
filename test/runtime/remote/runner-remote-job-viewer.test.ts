@@ -4,7 +4,7 @@
  * runner selection seam) driving the REAL `/tasks` Task Center → REAL Job row
  * → REAL Remote selected-Job OutputViewer + Stop over the SAME rc.2 Host/Client
  * graph the M3-4 presentation L6 harness
- * (`test/app/runner-remote-presentation.test.ts`, imported here — never a second
+ * (`test/support/runner-remote-presentation-fixture.ts`, imported here — never a second
  * graph) already proves.
  *
  * PRODUCTION PREREQUISITES REPRODUCED
@@ -52,7 +52,7 @@ import { JobId, type JobHandle, type JobOutcome } from '@deepseek-ai/dsh-jobs'
 import { RemoteJobObservationPort, type RemoteJobKillResult } from '../../../src/runtime/remote/job-observation-remote.ts'
 import { componentKeymap } from '../../../src/tui/keybindings/component-keymap.ts'
 import { formatHintKeys } from '../../../src/tui/keybindings/hints.ts'
-import { mountRemotePresentationHost, mountRemoteRunner } from '../../app/runner-remote-presentation.test.ts'
+import { mountRemotePresentationHost, mountRemoteRunner } from '../../support/runner-remote-presentation-fixture.ts'
 import { waitFor } from '../../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../../support/temp-lifecycle.ts'
 
