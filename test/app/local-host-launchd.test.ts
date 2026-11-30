@@ -188,7 +188,18 @@ interface FakeLaunchctl {
   readonly job: FakeJob
 }
 
-function fakeLaunchctl(fx: Fixture, initial: Partial<FakeJob> = {}): FakeLaunchctl {
+interface FakeLaunchctlOptions {
+  /** The real state launchd reports after it accepts a `bootstrap`. */
+  readonly afterBootstrap?: string
+  /** A rejected `bootstrap` whose same-label job is nonetheless loaded. */
+  readonly bootstrapFailure?: boolean
+}
+
+function fakeLaunchctl(
+  fx: Fixture,
+  initial: Partial<FakeJob> = {},
+  options: FakeLaunchctlOptions = {},
+): FakeLaunchctl {
   const job = fakeJobOf(fx, initial)
   const calls: string[][] = []
   const label = buildLaunchdLabel(fx.facts.scopeId)
@@ -200,8 +211,9 @@ function fakeLaunchctl(fx: Fixture, initial: Partial<FakeJob> = {}): FakeLaunchc
     }
     if (args[0] === 'bootstrap') {
       job.loaded = true
-      job.state = 'not running'
+      job.state = options.afterBootstrap ?? 'not running'
       delete job.pid
+      if (options.bootstrapFailure === true) return exited(5, '', 'Bootstrap failed: 5: Input/output error')
       return exited(0)
     }
     if (args[0] === 'kickstart') {
@@ -265,6 +277,25 @@ test('the rendered plist fixes the no-login/no-keepalive contract and the exact 
   assert.match(content, new RegExp(`<key>X-DshPiTuiScopeId</key>\\s*<string>${fx.facts.scopeId}</string>`, 'u'))
   assert.doesNotMatch(content, /X-DshPiTui(?:ProfileIdentity|InstallBuild)/u)
   assert.doesNotMatch(content, /daemonize|--daemon|\/bin\/sh|dsh-pi-tui daemon start/iu)
+})
+
+test('the fresh autostart opt-in requests launchd login startup and abnormal-exit restart only', t => {
+  const fx = fixture(t)
+  const defaultPlist = renderLaunchdPlist(fx.facts)
+  const optIn = renderLaunchdPlist(fx.facts, { autostart: true })
+  assert.match(optIn, /<key>RunAtLoad<\/key>\n\s*<true\/>/u)
+  assert.match(optIn, /<key>KeepAlive<\/key>\n\s*<dict>\n\s*<key>SuccessfulExit<\/key>\n\s*<false\/>\n\s*<\/dict>/u)
+  assert.equal(
+    optIn,
+    defaultPlist
+      .replace('<key>RunAtLoad</key>\n  <false/>', '<key>RunAtLoad</key>\n  <true/>')
+      .replace(
+        '<key>KeepAlive</key>\n  <false/>',
+        '<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>',
+      ),
+    'the opt-in changes exactly the two launchd policy keys: anchors, umask, stable entry and sinks stay identical',
+  )
+  assert.equal(renderLaunchdPlist(fx.facts, { autostart: false }), defaultPlist)
 })
 
 test('plist values are XML-escaped and control characters are refused', t => {
@@ -400,6 +431,9 @@ test('install writes one 0600 plist with the stable named entry and no bootstrap
   assert.equal(statSync(result.filePath).mode & 0o777, 0o600)
   assert.equal(readFileSync(result.filePath, 'utf8'), renderLaunchdPlist({ ...fx.facts, hostEntryPath: namedEntryOf(fx) }))
   assert.equal(resolveNamedLaunchdEntry(fx.facts), namedEntryOf(fx))
+  const logs = launchdLogPaths(fx.facts.scopeDir)
+  assert.equal(existsSync(logs.stdout), false, 'a plain install prepares no launchd log sink')
+  assert.equal(existsSync(logs.stderr), false)
   assert.deepEqual(launchctl.calls, [
     ['print', `gui/${String(UID)}`],
     ['print', `gui/${String(UID)}/${buildLaunchdLabel(fx.facts.scopeId)}`],
@@ -633,22 +667,76 @@ test('start reloads a loaded idle job from the edited on-disk plist before kicks
   assert.equal(readFileSync(installed.filePath, 'utf8'), edited, 'reloading never rewrites the user plist')
 })
 
-test('start refuses an unconfirmed PID-less loaded job without booting it out', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start submits one request for an already spawn-scheduled job without reloading or kickstarting it', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
   await installLaunchdUnit(fx.facts, deps)
+  // A loaded RunAtLoad job that launchd has accepted but has not spawned yet.
   launchctl.job.loaded = true
   launchctl.job.state = 'spawn scheduled'
   delete launchctl.job.pid
   const unit = ownedUnitOf(fx, deps)
   launchctl.calls.length = 0
+  await startLaunchdService(fx.facts, unit, deps)
+  assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]],
+    'a launchd-confirmed spawn request is left to the authenticated readiness wait')
+})
+
+test('start accepts a spawn-scheduled job reported right after its own bootstrap without kickstarting it', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+  const fx = fixture(t)
+  const launchctl = fakeLaunchctl(fx, { loaded: false }, { afterBootstrap: 'spawn scheduled' })
+  const deps = depsOf(fx, { launchctl: launchctl.run })
+  const installed = await installLaunchdUnit(fx.facts, deps)
+  const unit = ownedUnitOf(fx, deps)
+  launchctl.calls.length = 0
+  await startLaunchdService(fx.facts, unit, deps)
+  assert.deepEqual(launchctl.calls, [
+    ['print', `gui/${String(UID)}/${unit.label}`],
+    ['bootstrap', `gui/${String(UID)}`, installed.filePath],
+    ['print', `gui/${String(UID)}/${unit.label}`],
+  ], 'an accepted bootstrap must not be followed by a second destructive transition')
+})
+
+test('start accepts the same-source spawn-scheduled job that won a bootstrap race without kickstarting it', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+  const fx = fixture(t)
+  const launchctl = fakeLaunchctl(fx, { loaded: false }, { afterBootstrap: 'spawn scheduled', bootstrapFailure: true })
+  const deps = depsOf(fx, { launchctl: launchctl.run })
+  const installed = await installLaunchdUnit(fx.facts, deps)
+  const unit = ownedUnitOf(fx, deps)
+  launchctl.calls.length = 0
+  await startLaunchdService(fx.facts, unit, deps)
+  assert.deepEqual(launchctl.calls, [
+    ['print', `gui/${String(UID)}/${unit.label}`],
+    ['bootstrap', `gui/${String(UID)}`, installed.filePath],
+    ['print', `gui/${String(UID)}/${unit.label}`],
+  ], 'a concurrent same-source bootstrap is reused instead of being kickstarted again')
+})
+
+test('start refuses an unrecognizable loaded job state without touching the job', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+  const fx = fixture(t)
+  const base = fakeLaunchctl(fx, { loaded: false })
+  const deps = depsOf(fx, { launchctl: base.run })
+  await installLaunchdUnit(fx.facts, deps)
+  base.job.loaded = true
+  base.job.state = 'not running'
+  delete base.job.pid
+  const unit = ownedUnitOf(fx, deps)
+  // `launchctl print` answered but without the fixed state fact: the parser
+  // cannot classify it, so no transition may be committed.
+  const launchctl: LaunchctlRunner = async args => {
+    const result = await base.run(args)
+    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}` && result.kind === 'exited') {
+      return { ...result, stdout: result.stdout.replace(/\tstate = .*\n/u, '') }
+    }
+    return result
+  }
+  base.calls.length = 0
   await assert.rejects(
-    startLaunchdService(fx.facts, unit, deps),
+    startLaunchdService(fx.facts, unit, depsOf(fx, { launchctl })),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_START_FAILED',
   )
-  assert.equal(launchctl.calls.some(args => args[0] === 'bootout' || args[0] === 'bootstrap' || args[0] === 'kickstart'), false,
-    'a transition that is not provably idle is never touched')
+  assert.deepEqual(base.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'an unclassifiable job is never booted out or kickstarted')
 })
 
 test('start refuses a loaded job from a foreign source plist even with matching anchors', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {

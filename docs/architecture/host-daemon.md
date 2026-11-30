@@ -51,7 +51,9 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   be loaded by the real `gui/<uid>` launchd domain with this Profile's metadata,
   the three official profile environment anchors and a printed source file that
   is the canonical target of the exact plist path; it is started through
-  `bootstrap` (only when not loaded) and one `kickstart`. Managed start/restart
+  `bootstrap` (only when not loaded) plus, only while the loaded job stays
+  provably PID-less idle, one `kickstart`; an already submitted native start is
+  left to the authenticated readiness wait. Managed start/restart
   does not preflight the current CLI package root, Node or `dist` against the
   user's command: the manager executes the real definition and the authenticated
   Host proves the result. A manager error, an unloaded service, a foreign source
@@ -140,14 +142,27 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   manager call: a changed file or job is refused before bootstrap, kickstart,
   bootout or unlink. The default job is created with `RunAtLoad=false` and
   `KeepAlive=false`: installation never enables login startup and launchd never
-  auto-restarts the Host after a crash. The two private launchd logs are the
+  auto-restarts the Host after a crash. A FRESH definition installed with the
+  explicit `daemon install --autostart` opt-in instead carries
+  `RunAtLoad=true` and `KeepAlive={SuccessfulExit=false}`, so launchd — not the
+  product — owns the login-time start, the initial load-start, abnormal-exit
+  restart, throttling and any user override; the product never rewrites those
+  keys in an existing definition. The two private launchd logs are the
   DEFAULT sinks; a stopped/unloaded plist does not govern an independent Host.
-- **Explicit macOS installation and reuse.** `daemon install` writes only the
-  account-home LaunchAgent plist, atomically as 0600 and never overwriting an
-  existing file; it requires a queryable `gui/<uid>` domain and a same-label job
+- **Explicit macOS installation and reuse.** `daemon install` is the ONLY path
+  that writes this Profile's LaunchAgent service definition, atomically as 0600
+  and never overwriting an existing file; it requires a queryable `gui/<uid>`
+  domain and a same-label job
   that is not loaded from another source, and it never `bootstrap`s,
-  `kickstart`s, enables or restarts a job, creates the profile runtime scope or
-  migrates a running independent Host. A FRESH plist names the stable lexical
+  `kickstart`s, enables or restarts a job, or migrates a running independent
+  Host. Only a FRESH definition requested with `--autostart` prepares this
+  Profile's private runtime scope and the two default log sinks before the
+  definition is published, because the login-startup job cannot create them
+  itself; a plain install and every existing-definition reuse create no scope.
+  A fresh `--autostart` install is still install-only: it does not load or start
+  the Host now, and reusing an existing definition with the flag preserves its
+  bytes and adds one stderr note instead of changing its policy.
+  A FRESH plist names the stable lexical
   entry `<profileDir>/node_modules/@xmoon76/dsh-pi-tui/dist/local-host.mjs`,
   which survives an official profile package upgrade; the resolver proves that
   named entry resolves to the very same physical Host entry the official
@@ -159,10 +174,13 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   launchd configuration as written: a custom program that never becomes a real
   authenticated Host fails truthfully with no detached fallback, and no user
   runtime directive is defaulted or rewritten. A verified loaded-but-IDLE job
-  (no PID) is unloaded and re-bootstrapped from the CURRENT on-disk plist before
-  it is started, so an off-disk user edit is the definition launchd executes; a
-  `spawn scheduled` or otherwise unconfirmed transition is refused and a running
-  PID is never touched. `daemon install` never migrates or rewrites a plist.
+  (`not running`, no PID) is unloaded and re-bootstrapped from the CURRENT
+  on-disk plist before it is started, so an off-disk user edit is the definition
+  launchd executes. A real PID or launchd's own `spawn scheduled` transition is
+  already a submitted start request: it is left to the authenticated readiness
+  wait and never booted out, re-bootstrapped or kickstarted again, while any
+  other unconfirmed state is refused. `daemon install` never migrates or
+  rewrites a plist.
   `daemon uninstall` removes only that verified
   plist and, when the job is loaded from it, `bootout`s only that verified job
   whose process identity is proven by the authenticated Host record; a
@@ -170,8 +188,10 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   logs, Sessions, Workspace and credentials, and leaves a running independent
   Host untouched.
 - **Stop/log ownership.** An independent Host writes its private `host.log` and
-  has no periodic auto-restart (only an explicitly enabled manager restarts a
-  supervised Host; the default macOS LaunchAgent does not). Host stop remains
+  has no periodic auto-restart. A supervised Host restarts only per its own
+  configured native policy — the LaunchAgent's `KeepAlive` and the systemd
+  unit's `Restart` — which is independent of login enablement and of whether
+  this product generated the definition. Host stop remains
   the Host's own `runProfile` shutdown owner; the manager only sends the OS
   signal (`systemctl stop` or a verified `launchctl bootout`), and a Client
   exit/crash never stops the Host. A running/starting launchd job without an
@@ -250,7 +270,11 @@ service manager: every verified Host is `manager=process`, and `install` /
 this Profile's already installed, manager-verified unit through one native
 `systemctl --user enable|disable` call; they neither start/stop a Host nor
 create or rewrite a definition, and require an existing owned unit (exit 3
-otherwise). Neither POSIX platform requires a service manager for the basic daemon. On macOS the
+otherwise). Neither POSIX platform requires a service manager for the basic
+daemon. `daemon install --autostart` is a macOS-only option: on every other
+platform it is refused as unsupported (exit 3, empty stdout) before any scope,
+admin-seat or manager IO, and the Linux install-then-`enable` split remains the
+only systemd startup opt-in. On macOS the
 supported domain is the current user's `gui/<uid>` domain: system LaunchDaemons,
 `sudo`, login items and automatic `enable`/`disable` are not used. `--help`
 provides neither startup service.
@@ -268,7 +292,11 @@ compatible Host prints exactly five newline-terminated lines, in order:
 `profile=<sanitized name>`, `host=ready`, `compatibility=compatible`,
 `pid=<authenticated pid>` and `instance=<original 8-character prefix>`; it emits
 no other stdout. A successful `install` prints exactly `profile=<sanitized name>`
-and `unit=<verified unit/label>` and no other stdout. A successful Linux
+and `unit=<verified unit/label>` and no other stdout. An `install --autostart`
+prints those same two lines and never claims a startup state; when the definition
+already exists its bytes are preserved and stdout is unchanged, while one stderr
+note says the existing definition was preserved and the flag applies only to a new
+installation. A successful Linux
    `enable`/`disable` prints exactly `profile=<sanitized name>`,
    `unit=<verified name>` and `unit-file-state=<actual native state>` and no
    other stdout; a native exit 0 with legacy `static` is reported as `static`,
@@ -394,7 +422,11 @@ or load verification.
   profile anchors match and whose real PID is the authenticated Host is
   stopped only through `launchctl bootout` of that verified job, followed by the
   same bounded kernel-identity wait; a loaded job with no live Host is booted
-  out without any signal. The bounded wait then requires that recorded kernel identity to
+  out without any signal. A stop removes the current loaded job, not the
+  installed definition: the verified plist and its login/recovery policy are
+  retained, so a later GUI login or load — or an explicit `daemon start` — may
+  start the Host again, and the product never disables the user's own launchd
+  override. The bounded wait then requires that recorded kernel identity to
   become `gone`/`different`; `unknown` stays uncertainty and is never treated as
   stopped. On Windows an independent authenticated Host is stopped only through
   its exact per-instance native Event: the command opens the recorded PID with
@@ -457,8 +489,9 @@ or load verification.
   start a new one when the real command or target is broken; there is no
   rollback, retry, fallback or dry-run parser for user-owned directives, and the
   failure is reported through the existing committed/uncertain taxonomy.
-   An `install` only writes and verifies
-  this Profile's service definition; it never starts, stops, enables or migrates
+   An `install` writes and verifies this Profile's
+  service definition (plus the fresh `--autostart` scope/log preparation already
+  specified above); it never starts, stops, enables or migrates
   anything, so a running independent Host keeps its instance and stays
   `manager=process`. `uninstall` is idempotent when no service definition is
   installed; it stops only a running verified systemd unit whose `MainPID` is
@@ -520,8 +553,10 @@ or load verification.
   and exit 5 before any Host/service mutation; another Profile is unaffected. A
   normal Client cold start keeps its existing Host kernel-singleton semantics
   and takes no admin seat. On macOS `install`/`uninstall` take the same admin
-  seat before writing or removing the verified LaunchAgent plist; they do not
-  create the profile runtime scope.
+  seat before writing or removing the verified LaunchAgent plist; a plain
+  `install` and every `uninstall` create no profile runtime scope — the sole
+  exception is a fresh `install --autostart`, which creates the private scope
+  and the default log sinks before publishing that plist (see above).
 - **Running-work boundary.** `stop`/`restart` are explicit user Host control and
   can interrupt a running Session, accepted Turn, tool or pending Interaction;
   `uninstall` prints the same warning only when it actually stopped a running

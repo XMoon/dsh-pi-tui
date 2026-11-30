@@ -62,6 +62,7 @@ All commands below select the same Profile explicitly:
 | Restart with manager/identity checks | `dsh --profile pi-tui daemon restart` |
 | Inspect available Host logs | `dsh --profile pi-tui daemon logs` |
 | Install the optional user service definition (Linux/macOS only) | `dsh --profile pi-tui daemon install` |
+| Install a fresh macOS definition that also starts at login and recovers from a crash | `dsh --profile pi-tui daemon install --autostart` |
 | Enable the installed unit at login (Linux only; does not start the Host) | `dsh --profile pi-tui daemon enable` |
 | Disable the installed unit at login (Linux only; does not stop the Host) | `dsh --profile pi-tui daemon disable` |
 | Remove the owned user service definition (Linux/macOS only) | `dsh --profile pi-tui daemon uninstall` |
@@ -190,6 +191,29 @@ reported with the manager's actual `unit-file-state` (which may be `static`,
 meaning systemd established no login enablement). Installing the definition is not an
 implicit start, enable or restart, and does not migrate a live Host into a new
 manager.
+
+On macOS, add `--autostart` to a **fresh** install when you want launchd to
+start this Profile's Host at your next GUI login (or any later load of the job)
+and to restart it after an abnormal exit:
+
+~~~sh
+dsh --profile pi-tui daemon install --autostart
+~~~
+
+This does not start the Host now — run `daemon start` for that. The option is
+macOS-only: on Linux it is refused as unsupported, where the startup opt-in is
+`daemon install` followed by `daemon enable`; Windows has no service manager and
+offers no startup opt-in in this contract. It never changes
+an existing definition: for a plist that already exists the flag only prints a
+stderr note saying the existing definition was preserved, and the product never
+rewrites or repairs user launchd configuration. To change an existing
+definition, edit the plist yourself, or uninstall it and install it again with
+the option. `daemon stop` removes only the current loaded job: the plist and its
+login/recovery policy are kept, so a later login or an explicit `daemon start`
+can start the Host again. The product never runs `launchctl enable`/`disable`;
+your own launchd overrides (including a `Disabled` state) and system policy take
+precedence, macOS offers no guarantee that the Host is running before you log
+in, and interrupted work is neither replayed nor recovered.
 
 On Linux, a fresh unit carries `[Install] WantedBy=default.target` but stays
 disabled until `daemon enable`. Because the user manager normally activates

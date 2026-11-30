@@ -343,8 +343,8 @@ test('a fail-closed backend decision installs no interception and arms no handsh
 
 // ── daemon management grammar (M6-2C) ─────────────────────────────────────
 
-function daemonControl(ctx: Context): { kind: string; control?: { verb: string; lines?: number }; markCoordinatorMounted?: () => void } | undefined {
-  return ctx.get(TUI_DAEMON_STARTUP_SERVICE) as { kind: string; control?: { verb: string; lines?: number }; markCoordinatorMounted?: () => void } | undefined
+function daemonControl(ctx: Context): { kind: string; control?: { verb: string; lines?: number; autostart?: boolean }; markCoordinatorMounted?: () => void } | undefined {
+  return ctx.get(TUI_DAEMON_STARTUP_SERVICE) as { kind: string; control?: { verb: string; lines?: number; autostart?: boolean }; markCoordinatorMounted?: () => void } | undefined
 }
 
 test('daemon status publishes one control intent and opens no TUI', (t) => {
@@ -396,6 +396,29 @@ test('daemon logs without --lines uses the default line budget', (t) => {
   const { ctx } = mount(t, ['daemon', 'logs'])
   assert.equal(daemonControl(ctx)?.control?.verb, 'logs')
   assert.equal(daemonControl(ctx)?.control?.lines, undefined)
+})
+
+test('daemon install --autostart publishes the install-only autostart intent and opens no TUI', (t) => {
+  withEnv('direct', () => {
+    const { ctx, exitCodes } = mount(t, ['daemon', 'install', '--autostart'])
+    assert.equal(daemonControl(ctx)?.kind, 'control')
+    assert.equal(daemonControl(ctx)?.control?.verb, 'install')
+    assert.equal(daemonControl(ctx)?.control?.autostart, true)
+    assert.deepEqual(exitCodes, [])
+    assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined, 'a management command never publishes the Direct TUI')
+  })
+})
+
+test('daemon install without --autostart carries no autostart intent', (t) => {
+  const { ctx } = mount(t, ['daemon', 'install'])
+  assert.equal(daemonControl(ctx)?.control?.verb, 'install')
+  assert.equal(daemonControl(ctx)?.control?.autostart, undefined)
+})
+
+test('daemon status with --autostart exits 2 and publishes no service', (t) => {
+  const { ctx, exitCodes } = mount(t, ['daemon', 'status', '--autostart'])
+  assert.equal(daemonControl(ctx), undefined, 'only install accepts the login-startup opt-in')
+  assert.deepEqual(exitCodes, [2])
 })
 
 for (const bad of ['0', '1001', '-1', '1.5', 'abc', '']) {
