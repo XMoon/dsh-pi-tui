@@ -414,11 +414,19 @@ test('account authorization preserves host ownership across browser, reconnect a
     const current = await scene.accountObservation(host)
     const c3Status = await connectedStatus(clientB, 'B1 current OAuth source')
     expect(c3Status.generationId, 'the OAuth URL source changed generation').toBe(b1After.generationId)
-    const currentFrame = await waitForFrame(clientB, frame => frame.includes(WAITING_BROWSER), 'B1 current OAuth frame', 30_000)
+    await waitForFrame(clientB, frame => frame.includes(WAITING_BROWSER), 'B1 current OAuth frame', 30_000)
     let authorizeUrl: string | undefined
-    try {
-      authorizeUrl = authorizeUrlFromFrame(currentFrame, current.currentStateLength)
-    } catch {
+    const urlDeadline = Date.now() + 60_000
+    while (authorizeUrl === undefined && Date.now() < urlDeadline) {
+      const frame = await clientB.text()
+      try {
+        authorizeUrl = authorizeUrlFromFrame(frame, current.currentStateLength)
+      } catch {
+        // The live attempt can be painted before its authorization row is readable.
+        await sleep(200)
+      }
+    }
+    if (authorizeUrl === undefined) {
       await clientB.press('Right')
       await clientB.press('r')
       const refreshed = await waitForFrame(clientB, frame => frame.includes(WAITING_BROWSER), 'B1 refreshed OAuth frame', 30_000)
