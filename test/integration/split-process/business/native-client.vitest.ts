@@ -732,9 +732,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
           events => events.some(event => event.type === 'assistant/message' && eventText(event as unknown as SessionEvent).includes('foreground answer')))
         expect(watched.transientCount(), 'the real model stream reached the Native observer').toBeGreaterThan(0)
         expect(watched.failure()).toBeUndefined()
-        const presetBeforeLocked = ok(await created.session.configuration(), 'configuration before locked preset').agentPreset
-        expect(await created.session.selectPreset('minimal')).toMatchObject({ kind: 'rejected', code: 'agent-preset/locked' })
-        expect(ok(await created.session.configuration(), 'configuration after locked preset').agentPreset).toBe(presetBeforeLocked)
+        const presetBeforeLocked = ok(await sibling.configuration(), 'configuration before locked preset').agentPreset
+        expect(await sibling.selectPreset('minimal')).toMatchObject({ kind: 'rejected', code: 'agent-preset/locked' })
+        expect(ok(await sibling.configuration(), 'configuration after locked preset').agentPreset).toBe(presetBeforeLocked)
 
         const configured = await createSession(scene, first, 'config')
         const rosterBeforeDiscovery = ok(await first.listSessions(), 'Session roster before Workspace discovery')
