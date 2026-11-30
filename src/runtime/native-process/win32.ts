@@ -263,32 +263,19 @@ export function win32CurrentTokenSid(): string | undefined {
   }
 }
 
-/** Read one process identity through a freshly opened observation handle. */
-function readWin32KernelProcess(pid: number): KernelObservation {
+/** Read the current kernel identity of one pid through Win32. */
+export function readWin32KernelProcessObservation(pid: number): KernelObservation {
+  if (process.platform !== 'win32') return { kind: 'unknown', code: 'NATIVE_UNAVAILABLE' }
   const opened = openWin32Process(pid)
   if (opened.kind !== 'ok') return opened
-  const load = loadBridge()
-  if (!load.ok) {
-    closeWin32Handle(opened.capture.handle)
-    return { kind: 'unknown', code: load.code }
-  }
   try {
-    const code = load.bridge.waitForSingleObject(opened.capture.handle, 0)
-    if (code === WAIT_TIMEOUT) return { kind: 'alive', identity: opened.capture.identity }
-    if (code === WAIT_OBJECT_0) return { kind: 'gone' }
-    return { kind: 'unknown', code: 'READ_FAILED' }
+    return { kind: 'alive', identity: opened.capture.identity }
   } finally {
     closeWin32Handle(opened.capture.handle)
   }
 }
 
-/** Read the current kernel identity of one pid through Win32. */
-export function readWin32KernelProcessObservation(pid: number): KernelObservation {
-  if (process.platform !== 'win32') return { kind: 'unknown', code: 'NATIVE_UNAVAILABLE' }
-  return readWin32KernelProcess(pid)
-}
-
-/** Open a process handle for a destructive stop and return its exact identity. */
+/** Open a process handle and return its exact identity after one live observation. */
 export function openWin32Process(pid: number): Win32ProcessOpen {
   const load = loadBridge()
   if (!load.ok) return { kind: 'unknown', code: load.code }
