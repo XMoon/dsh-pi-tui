@@ -300,7 +300,7 @@ function readStartTicks(pid) {
   try {
     const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8')
     const tail = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/u)
-    return tail[19] ?? null
+    return tail[19]
   } catch (error) {
     return error?.code === 'ENOENT' ? null : undefined
   }
@@ -312,11 +312,6 @@ function hostProcessState(identity) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return 'unknown'
   if (typeof identity.kernelIdentity !== 'string' || !identity.kernelIdentity.startsWith('linux:')) return 'unknown'
   const expected = identity.kernelIdentity.slice('linux:'.length)
-  try {
-    process.kill(pid, 0)
-  } catch {
-    return 'gone'
-  }
   const ticks = readStartTicks(pid)
   if (ticks === undefined) return 'unknown'
   if (ticks === null) return 'gone'
@@ -358,16 +353,11 @@ export async function reclaimManagedService(input) {
     if (state === 'unknown') return preserve('MANAGED_HOST_IDENTITY_UNKNOWN')
   }
   if (current.managerState === 'unknown') return preserve('MANAGER_UNVERIFIABLE')
-  if (current.managerState === 'active') {
-    const verifiedIdentities = Array.isArray(input.verifiedHostIdentities) ? input.verifiedHostIdentities : []
-    const currentHost = verifiedIdentities.find(identity => identity?.pid === current.mainPid)
-    if (current.mainPid === null || currentHost === undefined || hostProcessState(currentHost) !== 'alive') {
-      return preserve('MANAGED_MAIN_PID_UNVERIFIED')
-    }
-  }
+  if (current.managerState === 'active') return preserve('MANAGED_MAIN_PID_UNVERIFIED')
   const manager = managerEnvironment(input.uid)
   if (manager === undefined) return preserve('SYSTEMD_RUNTIME_DIR_UNAVAILABLE')
-  if (current.managerState === 'active' || current.managerState === 'inactive') {
+  let beforeUnlink = current
+  if (current.managerState === 'inactive') {
     const stop = await runSystemctl(['stop', input.unitName], manager.env)
     if (!stop.ok) return preserve('SYSTEMD_STOP_FAILED')
     const afterStop = await inspectManagedService(input)
@@ -380,10 +370,7 @@ export async function reclaimManagedService(input) {
     if (afterStop.managerState === 'unknown') {
       return { clean: false, action: 'preserve', reason: 'MANAGER_UNVERIFIABLE', observation: afterStop }
     }
-  }
-  const beforeUnlink = await inspectManagedService(input)
-  if (beforeUnlink.file !== 'owned' || beforeUnlink.ownerVerified !== true || beforeUnlink.fileFacts === null) {
-    return { clean: false, action: 'preserve', reason: 'SERVICE_CHANGED_BEFORE_UNLINK', observation: beforeUnlink }
+    beforeUnlink = afterStop
   }
   if (recordedIdentity !== null && recordedIdentity !== undefined
     && (recordedIdentity.device !== beforeUnlink.fileFacts.device
