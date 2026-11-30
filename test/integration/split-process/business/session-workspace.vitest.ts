@@ -430,7 +430,8 @@ test('keeps Session Workspace read-only through activity refresh until a Session
     await leaveSearchToBrowse(clientA, 'A returns to browse for the grouped fact')
     await waitFramePredicate(clientA, frame => {
       const lines = frame.split('\n')
-      return sessionRow(frame, sessionX)?.includes('Needs attention') === true
+      return (sessionRow(frame, sessionX)?.includes('Needs attention · Question') === true
+        || sessionRow(frame, sessionX)?.includes('Needs: Question') === true)
         && sessionRow(frame, sessionY) !== undefined
         && lines.some(line => line.includes('▾') || line.includes('▸'))
         && !frame.includes('[1] Proceed')
@@ -651,7 +652,7 @@ test('paints a real running subagent as a parent Working count without a child r
   let primary: unknown
   try {
     const host = await scene.startHost({ scenario: 'child', holdChild: true })
-    const client = await scene.startClient({ label: 'child-count', ...clientDirectories(scene, 'child-count') })
+    const client = await scene.startClient({ label: 'child-count', ...clientDirectories(scene, 'child-count'), readAuthorityProof: true })
     const parent = await openEmptySession(scene, client, 'parent delegates real work')
     const parentCut = durableEvents(scene, parent).length
     await submitAuthoredPrompt(scene, client, parent, 'parent delegates', 'F1 parent prompt')
@@ -664,6 +665,15 @@ test('paints a real running subagent as a parent Working count without a child r
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'child-stream-held' && event.sessionId === childId,
       'official child stream is running')
+
+    // Authoritative Host fact at the held-child cut: the parent is idle while
+    // the real child remains running. A turn/end marker alone is insufficient.
+    const probe = await client.readAuthority({ op: 'read' })
+    const probed = await client.waitForRecord(record => record.m4b2s === 'qualification'
+      && record.op === 'read-authority-proof' && record.nonce === probe.nonce && record.phase === 'facts',
+    'official parent idle fact while the child is held')
+    const parentFact = (probed.facts ?? []).find((fact: WorkEvent) => fact?.sessionId === parent)
+    expect(parentFact?.running, 'the real parent Activity fact is idle').toBe(false)
 
     await openWorkspace(client, 'parent opens Workspace while its real child runs')
     await waitFramePredicate(client, frame => {

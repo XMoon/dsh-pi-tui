@@ -119,6 +119,19 @@ test('running→idle of a non-current Session creates unread while no Browser is
   assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
 })
 
+test('new running of a non-current Session clears its earned unread without a commit', () => {
+  const h = harness()
+  let current: string | undefined
+  const lease = h.bindCurrent({ getSessionId: () => current, subscribe: () => () => {} })
+  current = 'other'
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  h.emitStatus('s1', true, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
+  lease.detach()
+})
+
 test('current commit and a new running clear unread; selection does not', () => {
   const h = harness()
   let current: string | undefined
