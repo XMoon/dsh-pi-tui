@@ -587,14 +587,16 @@ function showMoreItem(group: { readonly workspaceId: string; readonly remaining:
 
 function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
   const model = workspaceModel(panel)
-  if (model === undefined || !model.workspaceBaselineProven) return eligibleBrowseRows(panel).map(row => rowItem(row, 0))
+  if (model === undefined || !model.workspaceBaselineProven) {
+    return eligibleBrowseRows(panel).map(row => rowItem(row, 0, undefined, model?.rowsById.get(row.id)))
+  }
   const display = {
     expanded: new Map([...panel.expandedWorkspaces].map(([id, value]) => [id, value] as const)),
     historyLimit: panel.historyLimits,
   }
   const projected = visibleWorkspaceBrowserRows(model, display, panel.selected, panel.request.subject.currentSessionId)
   return projected.flatMap((row): PickerItem[] => {
-    if (row.kind === 'folder') return [workspaceItem({ id: row.id, workspaceId: row.workspaceId, title: row.title, path: row.path, rows: [], total: row.total, needs: row.needs, working: row.working, expanded: row.expanded, current: row.current, next: row.next })]
+    if (row.kind === 'folder') return [workspaceItem({ id: row.id, workspaceId: row.workspaceId, title: row.title, path: row.path, rows: [], total: row.total, needs: row.needs, working: row.working, unread: row.unread, expanded: row.expanded, current: row.current, next: row.next })]
     if (row.kind === 'showMore') return [showMoreItem({ workspaceId: row.workspaceId, remaining: row.remaining })]
     if (row.kind === 'session') {
       const session = panel.snapshot.rows.find(candidate => candidate.id === row.sessionId)
@@ -605,7 +607,8 @@ function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
 }
 function pickerLayerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
   if (panel.snapshot.workspace?.baselineProven === true) return visibleBrowseItems(panel)
-  return eligibleBrowseRows(panel).map(row => rowItem(row, 0))
+  const statusById = workspaceModel(panel)?.rowsById
+  return eligibleBrowseRows(panel).map(row => rowItem(row, 0, undefined, statusById?.get(row.id)))
 }
 
 function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {

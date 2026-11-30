@@ -68,7 +68,7 @@ function classifyPending(
   const continued = attentionSourceState === 'known'
     && (attention === 'question' || attention === 'plan-review')
     && (continuedQuestionCallIds?.length ?? 0) > 0
-  if (continued) return { pending: 'late-answer', answerable: true }
+  if (continued && eligibility !== undefined) return { pending: 'late-answer', answerable: true }
   if (attention === 'none') {
     return { pending: attentionSourceState === 'known' ? 'none' : attentionSourceState, answerable: false }
   }
@@ -99,7 +99,9 @@ export function classifySessionBrowserRow(
   const answerable = live.answerable || derived.answerable
   const childRunning = exactActivity?.runningChildren
   const completionUnread = exactStatus?.completionUnread === true
-  const working = exactActivity?.running === true || exactStatus?.running === true || (childRunning ?? 0) > 0
+  // The accepted Activity sample is the single parent-running authority. The
+  // root view only supplies predecessor/unread and child positives.
+  const working = exactActivity?.running === true || (childRunning ?? 0) > 0
   const normal = row.origin !== 'subagent'
   return {
     priority: answerable ? 'needs' : working ? 'working' : completionUnread ? 'unread' : 'recent',

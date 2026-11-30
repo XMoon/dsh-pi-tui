@@ -110,6 +110,7 @@ export async function createRemoteApplicationRuntimeFromClient(
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
     ...(options.surfaceRevision === undefined ? {} : { surfaceRevision: options.surfaceRevision }),
+    ...(options.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: options.sessionBrowserStatus }),
     ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
   })
   let transportDisposed = false

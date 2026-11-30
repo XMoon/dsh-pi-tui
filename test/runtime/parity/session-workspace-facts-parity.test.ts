@@ -48,7 +48,7 @@ function directFacts(options: {
     get: (name: string) => (name === 'workspaceRegistry' ? { list: () => options.workspaces ?? [] } : undefined),
     on: () => () => true,
   } as unknown as DirectFactsContextLike
-  return new DirectSessionWorkspaceFacts(ctx, id => options.agents?.[id])
+  return new DirectSessionWorkspaceFacts(ctx, id => options.agents?.[id], id => options.agents?.[id])
 }
 
 function remoteFacts(options: {

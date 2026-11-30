@@ -73,6 +73,9 @@ interface StatusRow {
   main: boolean
   running: boolean | undefined
   completionUnread: boolean
+  /** Whether the current generation's official source admitted this id. A
+   *  preserved unread row without this proof cannot accept a status event. */
+  authorized: boolean
 }
 
 /** One observable root fact for one authorized Session id. */
@@ -176,15 +179,23 @@ export class SessionBrowserStatusView {
   /** Borrow the one committed-Session owner's live getter and invalidation. */
   bindCurrent(binding: SessionBrowserStatusCurrentBinding): SessionBrowserStatusCurrentLease {
     const token = Symbol('session-browser-status-current')
+    const replacing = this.currentLease !== undefined
+    const off = binding.subscribe(() => { if (this.currentLease === token) this.onCurrentChanged() })
     this.currentRead = binding.getSessionId
     this.currentLease = token
-    this.offs.push(binding.subscribe(() => { if (this.currentLease === token) this.onCurrentChanged() }))
-    if (this.currentLease === token) this.onCurrentChanged()
+    this.offs.push(off)
+    // A process-first binding may adopt an already committed Session. During an
+    // HMR replacement the new runner is initially tentative: keep the last
+    // committed id until its real commit/sessionless invalidation arrives.
+    if (!replacing && this.currentLease === token) this.onCurrentChanged()
     return {
       detach: (): void => {
         if (this.currentLease !== token) return
         this.currentLease = undefined
-        this.currentRead = undefined
+        this.currentRead = () => this.currentSessionId
+        const index = this.offs.indexOf(off)
+        if (index >= 0) this.offs.splice(index, 1)
+        off()
       },
     }
   }
@@ -203,7 +214,7 @@ export class SessionBrowserStatusView {
 
   isAuthorized(sessionId: string): boolean {
     this.synchronize()
-    return this.rows.has(sessionId)
+    return this.rows.get(sessionId)?.authorized === true
   }
 
   isMain(sessionId: string): boolean {
@@ -266,7 +277,7 @@ export class SessionBrowserStatusView {
       .map(([id]) => id)
     this.rows.clear()
     for (const id of provedUnread) {
-      this.rows.set(id, { main: true, running: undefined, completionUnread: true })
+      this.rows.set(id, { main: true, running: undefined, completionUnread: true, authorized: false })
     }
     this.baselineProven = false
     this.changed()
@@ -290,9 +301,8 @@ export class SessionBrowserStatusView {
   }
 
   private initialBaselineAllowed(): boolean {
-    if (this.source.generation === undefined) return true
-    return this.source.initialGeneration === undefined
-      || Object.is(this.capturedGeneration, this.source.initialGeneration)
+    if (this.source.generation === undefined || this.source.initialGeneration === undefined) return false
+    return Object.is(this.capturedGeneration, this.source.initialGeneration)
   }
 
   private onListChanged(): void {
@@ -314,12 +324,17 @@ export class SessionBrowserStatusView {
           main,
           running: initial ? snapshot.runningOf(id) : undefined,
           completionUnread: false,
+          authorized: true,
         })
         changed = true
         continue
       }
       if (row.main !== main) {
         row.main = main
+        changed = true
+      }
+      if (!row.authorized) {
+        row.authorized = true
         changed = true
       }
       // A later official list refresh never manufactures a running→idle edge.
@@ -345,11 +360,14 @@ export class SessionBrowserStatusView {
         main: identity.main,
         running,
         completionUnread: false,
+        authorized: true,
       })
       this.changed()
       return
     }
-    if (row.main !== identity.main || (running !== undefined && row.running !== running)) {
+    const authorized = row.authorized
+    row.authorized = true
+    if (row.main !== identity.main || (running !== undefined && row.running !== running) || !authorized) {
       row.main = identity.main
       if (running !== undefined) row.running = running
       this.changed()
@@ -382,6 +400,7 @@ export class SessionBrowserStatusView {
     // proof (including a child positive) but preserves an already-proved unread.
     if (row.main && row.completionUnread) {
       row.running = false
+      row.authorized = false
     } else {
       // Without unread there is no remaining proof worth retaining. Direct has
       // no authoritative list source that could later prune this row.
@@ -400,13 +419,18 @@ export class SessionBrowserStatusView {
         if (changed) this.changed()
         return
       }
-      row = { main: identity.main, running: undefined, completionUnread: false }
+      row = { main: identity.main, running: undefined, completionUnread: false, authorized: false }
       this.rows.set(sessionId, row)
       changed = true
     }
-    if (identity !== undefined && row.main !== identity.main) {
+    if (identity !== undefined && (!row.authorized || row.main !== identity.main)) {
       row.main = identity.main
+      row.authorized = true
       changed = true
+    }
+    if (!row.authorized) {
+      if (changed) this.changed()
+      return
     }
     if (row.running === running) {
       if (changed) this.changed()

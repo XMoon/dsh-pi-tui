@@ -1308,7 +1308,7 @@ test('a folder keeps Needs, Working and Recent priority in its Session rows', as
   const frame = panelFrame(h)
   const view = frame.join('\n')
   assert.ok(view.includes('Project · 33'), `official Workspace membership is the outer group:\n${view}`)
-  assert.match(view, /Needs row.*‣ Needs attention · Question/, `proved Needs stays in its folder and keeps its live type:\n${view}`)
+  assert.match(view, /Needs row.*‣ Needs: Question/, `proved Needs stays in its folder and keeps its live type:\n${view}`)
   assert.match(view, /Working row.*‣ Working/, `proved running row stays inside the Workspace:\n${view}`)
   const needsLine = lineIndexOf(frame, 'Needs row')
   const workingLine = lineIndexOf(frame, 'Working row')
@@ -4793,6 +4793,27 @@ test('H04B: two consecutive Show more pages each select their own first new row 
   assert.ok(second > first, `each page lands on its own first new history row: ${first} -> ${second}`)
   assert.deepEqual(h.resumes, [], 'Show more never resumes or opens a Session')
   assert.equal(h.closes, 0, 'Show more never closes the Browser')
+  h.dispose()
+})
+
+test('a narrow Working row keeps the compact child count before dropping it', async () => {
+  const h = harness({ columns: 44, rows: 24 })
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: 'Current session' }),
+    row(OTHER, 2_000, { title: 'W' }),
+  ] }))
+  h.handle.setActivityFacts({
+    listRevision: 1,
+    facts: [
+      fact(CURRENT, { running: false, attention: 'none', attentionSourceState: 'known' }),
+      fact(OTHER, { running: false, runningChildren: 2, attention: 'none', attentionSourceState: 'known' }),
+    ],
+    answerEligibility: [],
+  })
+  await h.paint()
+  const view = h.view()
+  assert.ok(view.includes('‣ Working · 2 children'), `the compact positive count is retained:\n${view}`)
+  assert.ok(!view.includes('2 running children'), 'the full phrase yields whole instead of being truncated')
   h.dispose()
 })
 

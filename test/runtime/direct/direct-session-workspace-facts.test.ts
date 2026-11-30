@@ -68,7 +68,7 @@ function directHarness(options: {
   return {
     ctx,
     agents,
-    facts: new DirectSessionWorkspaceFacts(ctx, id => agents[id]),
+    facts: new DirectSessionWorkspaceFacts(ctx, id => agents[id], id => agents[id]),
     setWorkspaceRows: next => { rows = next },
     emitDomainChange: domain => { for (const listener of listeners) listener({ domain }) },
     emitAgent: (event, id) => {
@@ -77,6 +77,28 @@ function directHarness(options: {
     offCount: () => offCount,
   }
 }
+
+test('Direct classifies main Sessions by official origin, not merely by lineage', () => {
+  const listeners = new Map<string, Array<(payload: unknown) => unknown>>()
+  const ctx = {
+    get: () => undefined,
+    on: (name: string, listener: (payload: unknown) => unknown) => {
+      const registered = listeners.get(name) ?? []
+      registered.push(listener)
+      listeners.set(name, registered)
+      return () => { listeners.set(name, registered.filter(entry => entry !== listener)) }
+    },
+  } as unknown as DirectFactsContextLike
+  const view = createDirectSessionBrowserStatus(ctx)
+  const created = (agent: unknown): void => {
+    for (const listener of listeners.get('agent/created') ?? []) listener({ agent })
+  }
+  created({ id: 'fork', status: 'running', session: { header: { parentSession: 'parent' } } })
+  created({ id: 'child', status: 'running', session: { header: { origin: 'subagent', parentSession: 'parent' } } })
+  assert.equal(view.getSnapshot().rows.get('fork')?.main, true, 'an ordinary fork with lineage remains a main Session')
+  assert.equal(view.getSnapshot().rows.get('child')?.main, false, 'only the official subagent origin marks a child')
+  view.dispose()
+})
 
 test('Direct Agent disposal revokes live proof without clearing a proved completion unread', () => {
   const listeners = new Map<string, Array<(payload: unknown) => unknown>>()
@@ -109,6 +131,33 @@ test('Direct Agent disposal revokes live proof without clearing a proved complet
   emit('agent/disposed', childAgent('idle'))
   assert.equal(view.getSnapshot().rows.has('child'), false, 'a disposed child is not retained after its positive is revoked')
   view.dispose()
+})
+
+test('Direct child running uses the exact registered child Agent and official catalog relation', () => {
+  const ctx = { get: () => undefined, on: () => () => {} } as unknown as DirectFactsContextLike
+  const parent = { id: 'parent', status: 'idle', session: { header: {} } }
+  const child = { id: 'child', status: 'running', session: { header: { origin: 'subagent', parentSession: 'parent' } } }
+  const reads: DirectInspectorReads = {
+    liveSession: id => id === 'parent' ? { id: 'parent' } : undefined,
+    snapshot: () => ({ asOfSeq: 1, values: { subagentCatalog: [{ id: 'child', mode: 'one-shot' }, { id: 'unknown', mode: 'continuable' }] } }),
+    onProjectionChanged: () => () => {},
+  }
+  const facts = new DirectSessionWorkspaceFacts(ctx, () => parent, id => id === 'child' ? child : undefined, reads)
+  const controller = new AbortController()
+  const observation = facts.observeActivity(controller.signal)
+  try {
+    observation.setRoster([row('parent')], 1, undefined)
+    const fact = observation.getSnapshot().facts[0]!
+    assert.equal(fact.running, false, 'child activity never becomes parent running')
+    assert.equal(fact.runningChildren, 1, 'a positive remains publishable beside an unknown sibling')
+    child.status = 'idle'
+    observation.setRoster([row('parent')], 2, undefined)
+    assert.equal(observation.getSnapshot().facts[0]?.runningChildren, undefined,
+      'an unknown legal child must prevent a fabricated zero')
+  } finally {
+    observation.dispose()
+    controller.abort()
+  }
 })
 
 test('UA-08 Direct running comes from the exact live Agent status, never from the old live bit', async () => {
@@ -400,7 +449,7 @@ function inspectorHarness(options: {
       throw new Error(`the Inspector fixture received an unexpected Host event "${name}"`)
     },
   } as unknown as DirectFactsContextLike
-  const facts = new DirectSessionWorkspaceFacts(ctx, () => undefined, reads)
+  const facts = new DirectSessionWorkspaceFacts(ctx, () => undefined, () => undefined, reads)
   return {
     facts,
     calls,

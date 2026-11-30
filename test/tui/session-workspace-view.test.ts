@@ -346,6 +346,36 @@ test('known quiet blanks are hidden while proved Needs/Working blanks remain act
   ], 'active exceptions bypass history quotas; the current blank is forced visible; ordinary history remains watermarked')
 })
 
+test('a root predecessor never outvotes the accepted parent Activity authority', () => {
+  const built = view({
+    rows: [row('session-parent', 3_000), row('session-child-parent', 2_000)],
+    activity: [
+      activity('session-parent', { running: false, attention: 'none', attentionSourceState: 'known' }),
+      activity('session-child-parent', { running: false, runningChildren: 2, attention: 'none', attentionSourceState: 'known' }),
+    ],
+    status: new Map([
+      ['session-parent', { sessionId: 'session-parent', main: true, running: true, completionUnread: false }],
+    ]),
+  })
+  assert.equal(built.rowsById.get('session-parent')?.priority, 'recent', 'a stale root true cannot relabel an accepted idle parent')
+  assert.equal(built.rowsById.get('session-child-parent')?.priority, 'working', 'only a proven child positive makes a parent Working')
+})
+
+test('an exact continued candidate without answer-capability presence is never a Needs row', () => {
+  const activityFact = activity('session-continued', {
+    running: false,
+    continuedQuestionCallIds: ['call-continued'],
+    attention: 'question',
+    attentionSourceState: 'known',
+  })
+  const without = view({ rows: [row('session-continued', 1_000)], activity: [activityFact] })
+  assert.equal(without.rowsById.get('session-continued')?.pending, 'unverified')
+  assert.equal(without.rowsById.get('session-continued')?.answerable, false)
+  const withCapability = view({ rows: [row('session-continued', 1_000)], activity: [activityFact], eligibility: [] })
+  assert.equal(withCapability.rowsById.get('session-continued')?.pending, 'late-answer')
+  assert.equal(withCapability.rowsById.get('session-continued')?.answerable, true)
+})
+
 test('Needs > Working > unread > recent, with child positives and a client-root unread bit', () => {
   const built = view({
     rows: [
@@ -365,6 +395,22 @@ test('Needs > Working > unread > recent, with child positives and a client-root 
   assert.equal(built.rowsById.get('working')?.running, false, 'a child positive never becomes parent running')
   assert.equal(built.rowsById.get('unread')?.completionUnread, true)
   assert.equal(built.rowsById.get('recent')?.priority, 'recent')
+})
+
+test('a manually collapsed folder counts a proved unread row as the only visible reminder', () => {
+  const built = view({
+    rows: [row('session-unread', 2_000)],
+    activity: [activity('session-unread', { running: false, attention: 'none', attentionSourceState: 'known' })],
+    status: new Map([
+      ['session-unread', { sessionId: 'session-unread', main: true, running: false, completionUnread: true }],
+    ]),
+    workspaces: [workspace('ws-a', ['session-unread'])],
+    proven: true,
+  })
+  const rows = visibleWorkspaceBrowserRows(built, { expanded: new Map([['ws-a', false]]), historyLimit: new Map() })
+  assert.equal(rows.length, 1)
+  if (rows[0]?.kind === 'folder') assert.equal(rows[0].unread, 1)
+  else assert.fail('the collapsed folder is the only painted row')
 })
 
 test('unread never widens a quiet blank or search eligibility', () => {

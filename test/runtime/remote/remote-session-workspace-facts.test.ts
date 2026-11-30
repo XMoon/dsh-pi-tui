@@ -20,6 +20,7 @@ import {
   type RemoteStreamItemLike,
   SESSION_FACTS_READ_CONCURRENCY,
   classifyReadFailure,
+  createRemoteSessionBrowserStatus,
   deriveAttention,
   readPending,
   readQuestionProjection,
@@ -710,6 +711,32 @@ async function waitForActivity(predicate: () => boolean, message: string): Promi
 function activityRow(id: string, updatedAt = 1): SessionSummary {
   return { id, updatedAt, live: false }
 }
+
+test('the root status source reads the official api-session/added summary DTO', () => {
+  const generation = { id: 'gen-add-dto' }
+  let added: ((summary: import('../../../src/runtime/remote/session-workspace-facts-remote.ts').RemoteSessionAddedSummary) => void) | undefined
+  const list = {
+    getSnapshot: () => ({ phase: 'pending' as const, ids: [], byId: {}, projectionsBySession: {} }),
+    subscribe: () => () => {},
+  }
+  const view = createRemoteSessionBrowserStatus({
+    sessions: { list } as unknown as RemoteSessionsReadSource,
+    connection: { generation: { getSnapshot: () => generation, subscribe: () => () => {} } },
+    initialGeneration: generation,
+    events: {
+      onSessionStatus: () => () => {},
+      onSessionAdded: listener => { added = listener; return () => { added = undefined } },
+      onSessionRemoved: () => () => {},
+    },
+  })
+  added?.({ sessionId: 'child', origin: 'subagent', agentAvailable: true, running: true })
+  assert.equal(view.runningOf('child'), true, 'official sessionId names the authorized child')
+  assert.equal(view.isMain('child'), false)
+  added?.({ sessionId: 'child', origin: 'subagent', agentAvailable: false, running: false })
+  assert.equal(view.runningOf('child'), false, 'an availability-loss summary revokes the positive')
+  assert.equal(view.getSnapshot().rows.get('child')?.completionUnread, false, 'revocation is not completion')
+  view.dispose()
+})
 
 test('a live parent catalog plus root child status proves Working without making the child a row', async () => {
   const parent = activityRow('parent', 10)

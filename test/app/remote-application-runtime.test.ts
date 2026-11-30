@@ -470,3 +470,16 @@ test('E. exactly one of each construction, split across the stage and the aggreg
       `the split Client module must not reference ${forbidden}`)
   }
 })
+
+test('the process-lifetime root status view reaches the Remote backend composition seam', async () => {
+  const fs = await import('node:fs')
+  const stage = fs.readFileSync(new URL('../../src/app/remote/application-stage.ts', import.meta.url), 'utf8')
+  const split = fs.readFileSync(new URL('../../src/app/remote/application-runtime.ts', import.meta.url), 'utf8')
+  // This is a graph-wiring regression for the exact omission that let a real
+  // split Client mount a root view while its per-open adapter stayed blind.
+  assert.match(stage, /sessionBrowserStatus\?:/, 'the shared stage accepts the borrowed root status view')
+  assert.match(stage, /createRemoteBackendRuntime\([\s\S]*?sessionBrowserStatus: input\.sessionBrowserStatus/,
+    'the shared stage forwards the SAME view into the backend runtime')
+  assert.match(split, /composeRemoteApplicationStage\([\s\S]*?sessionBrowserStatus: options\.sessionBrowserStatus/,
+    'the split Client forwards the SAME view into the shared stage')
+})

@@ -52,7 +52,7 @@ import type { HostDirectoryBrowseOutcome } from '../../runtime/host-directory-br
 import type { WorkspaceFactsFrame } from '../../runtime/session-workspace-facts-port.ts'
 import { RemotePromptSerializerProduction } from '../../runtime/remote/prompt-serializer-remote.ts'
 import { createRemoteSessionBrowserStatus } from '../../runtime/remote/session-workspace-facts-remote.ts'
-import type { RemoteSessionListRow } from '../../runtime/remote/session-reader-remote.ts'
+import type { RemoteSessionAddedSummary } from '../../runtime/remote/session-workspace-facts-remote.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
@@ -755,7 +755,7 @@ async function startSurfaceLocalClient(
    */
   const browserStatusEvents = domains.remote.$on.bind(domains.remote) as unknown as {
     (event: 'api-session/status', listener: (sessionId: string, running: boolean) => void): () => void
-    (event: 'api-session/added', listener: (row: RemoteSessionListRow) => void): () => void
+    (event: 'api-session/added', listener: (summary: RemoteSessionAddedSummary) => void): () => void
     (event: 'api-session/removed', listener: (sessionId: string) => void): () => void
   }
   const sessionBrowserStatus = createRemoteSessionBrowserStatus({

@@ -26,17 +26,19 @@ interface Harness {
   readonly setList: (snapshot: SessionBrowserStatusListSnapshot) => void
   readonly replaceGeneration: (generation: unknown) => void
   readonly bindCurrent: (binding: SessionBrowserStatusCurrentBinding) => { detach(): void }
+  readonly notifyCurrent: () => void
   readonly publicationCount: () => number
   readonly off: () => void
 }
 
-function harness(initialGeneration: unknown = { id: 'g1' }): Harness {
+function harness(initialGeneration: unknown = { id: 'g1' }, omitInitialGeneration = false): Harness {
   let statusListener: ((id: string, running: boolean, identity?: SessionBrowserStatusIdentity) => void) | undefined
   let addedListener: ((identity: SessionBrowserStatusIdentity, running?: boolean) => void) | undefined
   let removedListener: ((id: string) => void) | undefined
   let revokedListener: ((id: string) => void) | undefined
   let listListener: (() => void) | undefined
   let generationListener: (() => void) | undefined
+  let currentListener: (() => void) | undefined
   let generation = initialGeneration
   let list: SessionBrowserStatusListSnapshot = {
     ready: false,
@@ -49,7 +51,7 @@ function harness(initialGeneration: unknown = { id: 'g1' }): Harness {
       getSnapshot: () => generation,
       subscribe: listener => { generationListener = listener; return () => { generationListener = undefined } },
     },
-    initialGeneration,
+    initialGeneration: omitInitialGeneration ? undefined : initialGeneration,
     list: {
       getSnapshot: () => list,
       subscribe: listener => { listListener = listener; return () => { listListener = undefined } },
@@ -74,7 +76,15 @@ function harness(initialGeneration: unknown = { id: 'g1' }): Harness {
     emitRevoked: id => revokedListener?.(id),
     setList: snapshot => { list = snapshot; listListener?.() },
     replaceGeneration: next => { generation = next; generationListener?.() },
-    bindCurrent: binding => view.bindCurrent(binding),
+    bindCurrent: binding => view.bindCurrent({
+      getSessionId: binding.getSessionId,
+      subscribe: listener => {
+        currentListener = listener
+        const off = binding.subscribe(listener)
+        return () => { off(); if (currentListener === listener) currentListener = undefined }
+      },
+    }),
+    notifyCurrent: () => { currentListener?.() },
     publicationCount: () => published,
     off,
   }
@@ -193,6 +203,47 @@ test('an unchanged status still publishes a silent committed-current unread clea
   assert.ok(h.publicationCount() > before, 'the current-derived change is published even when running is unchanged')
   assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
   lease.detach()
+})
+
+test('an HMR rebind preserves the committed current through the tentative startup gap', () => {
+  const h = harness()
+  let current: string | undefined
+  const first = h.bindCurrent({ getSessionId: () => current, subscribe: () => () => {} })
+  current = 'old'
+  h.notifyCurrent()
+  h.emitStatus('s1', true, main('s1'))
+  h.emitStatus('s1', false, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true)
+
+  // The old lease detaches BEFORE the replacement runner has committed; the
+  // replacement getter is still tentative/undefined.
+  first.detach()
+  const second = h.bindCurrent({ getSessionId: () => current, subscribe: () => () => {} })
+  assert.equal(h.view.getSnapshot().currentSessionId, 'old', 'the last committed id survives the gap')
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, true, 'no tentative undefined commit clears unread')
+  first.detach()
+  assert.equal(h.view.getSnapshot().currentSessionId, 'old', 'a stale detach cannot revoke the newer lease')
+
+  // The real commit then clears the unread exactly once.
+  current = 's1'
+  h.notifyCurrent()
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.completionUnread, false)
+  second.detach()
+})
+
+test('a status event cannot authorize an id outside current official membership', () => {
+  const h = harness()
+  h.emitRemoved('s1')
+  h.emitStatus('s1', true)
+  assert.equal(h.view.getSnapshot().rows.has('s1'), false)
+  h.emitStatus('s1', true, main('s1'))
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.running, true)
+})
+
+test('without a proved initial generation a ready list cannot claim a running baseline', () => {
+  const h = harness({ id: 'g1' }, true)
+  h.setList({ ready: true, ids: ['s1'], isMain: () => true, runningOf: () => true })
+  assert.equal(h.view.getSnapshot().rows.get('s1')?.running, undefined)
 })
 
 test('a first trusted list baseline subscribes before its snapshot and never manufactures a completion edge', () => {

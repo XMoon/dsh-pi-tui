@@ -3317,22 +3317,20 @@ export class SessionWorkspacePanel implements Component {
     // The status group is reserved WHOLE at the right edge before the identity
     // is laid out: full key state > short id > title prefix > age > cwd. The
     // `Working` secondary segment is dropped whole first on a narrow row.
-    const primaryWidth = visibleWidth(status.primary)
-    // The assembled status group joins its secondary word with the real
-    // three-cell ` · ` separator, not a two-cell guess.
-    const secondaryWidth = status.secondary === undefined ? 0 : 3 + visibleWidth(status.secondary)
     const fixed = 2 + SESSION_TREE_INDENT + (current ? 2 : 0)
     const contentWidth = Math.max(1, width - fixed)
     const idWidth = visibleWidth(shortId)
     const minimumIdentity = idWidth + 2 + Math.min(visibleWidth(title ?? ''), MIN_TITLE_CELLS)
-    const useSecondary = status.secondary !== undefined
-      && primaryWidth + secondaryWidth + 2 + minimumIdentity <= contentWidth
-    let statusText = useSecondary
-      ? `${status.primary}${color.textMuted(' · ')}${status.secondary}`
-      : status.primary
-    if (status.compact !== undefined && visibleWidth(statusText) + 2 + minimumIdentity > contentWidth) {
-      statusText = status.compact
-    }
+    const full = status.secondary === undefined
+      ? status.primary
+      : `${status.primary}${color.textMuted(' · ')}${status.secondary}`
+    const candidates = [
+      full,
+      ...(status.compact === undefined || status.compact === full ? [] : [status.compact]),
+      ...(status.primary === full ? [] : [status.primary]),
+    ]
+    const statusFits = (text: string): boolean => visibleWidth(text) + 2 + minimumIdentity <= contentWidth
+    const statusText = candidates.find(statusFits) ?? status.primary
     const identityBudget = Math.max(0, contentWidth - visibleWidth(statusText) - 2)
     const identity = identityText(shortId, title, selected)
     let left = truncateToWidth(identity, identityBudget, '…', false)

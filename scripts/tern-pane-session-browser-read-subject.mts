@@ -491,6 +491,9 @@ const owner = createSessionBrowserReadOwner({
   sessionId: () => currentId,
   sessionWorkspaceFacts,
   sessionBrowserStatus,
+  // The controlled TSP composition HAS the existing answer-capability reader;
+  // the continued candidate below is therefore admitted with an empty live set.
+  forwardedAnswerEligibility: () => [],
   onAddDirectory: addDirectory,
   onResumeIntent: (intent) => note({ resumeIntent: intent }),
 })

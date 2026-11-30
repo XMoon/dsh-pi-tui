@@ -64,7 +64,7 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   ordinary history is watermarked, and the watermark is RENDERER-LOCAL to one
   Browser open. The shared default watermark is eight ordinary rows for the
   current Workspace (and a Host-confirmed next-create destination) and zero for
-  every other Workspace; a non-current Workspace with confirmed Needs/Working
+  every other Workspace; a non-current Workspace with confirmed Needs/Working/Completed unread
   starts expanded with those active rows and zero ordinary history; every other
   Workspace starts as its Folder row only. A real Folder with zero visible rows
   keeps its existing `+ New session` action. Explicit manual collapse hides EVERY

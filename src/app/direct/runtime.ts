@@ -292,7 +292,6 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
     queueAgentFor,
     shellCandidates: requestShellCandidates,
     liveResolvers,
-    sessionBrowserStatus,
   })
 
   const modelSelectionFacade: DirectModelSelectionFacade = {

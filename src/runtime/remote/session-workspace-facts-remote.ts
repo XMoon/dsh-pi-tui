@@ -141,8 +141,19 @@ export interface RemoteSessionStatusEventsLike {
   (event: 'api-session/status', listener: (sessionId: string, running: boolean) => void): () => void
 }
 
-function remoteStatusIdentity(row: RemoteSessionListRow): SessionBrowserStatusIdentity {
-  return { sessionId: row.id, main: row.origin !== 'subagent' }
+/** The official `api-session/added` summary DTO (`SessionSummary`): the Host
+ *  uses `sessionId`, not the Client list row's `id`, and carries live
+ *  availability/running bits. */
+export interface RemoteSessionAddedSummary {
+  readonly sessionId: string
+  readonly running?: boolean
+  readonly agentAvailable?: boolean
+  readonly origin?: 'subagent'
+  readonly parentSessionId?: string
+}
+
+function addedStatusIdentity(summary: RemoteSessionAddedSummary): SessionBrowserStatusIdentity {
+  return { sessionId: summary.sessionId, main: summary.origin !== 'subagent' }
 }
 
 /** The narrow one-source face the root status view consumes. */
@@ -175,7 +186,7 @@ export function createRemoteSessionBrowserStatus(source: RemoteSessionBrowserSta
     events: {
       onStatus: listener => source.events.onSessionStatus(listener),
       ...(source.events.onSessionAdded === undefined ? {} : {
-        onAdded: listener => source.events.onSessionAdded!((row) => listener(remoteStatusIdentity(row))),
+        onAdded: listener => source.events.onSessionAdded!((summary) => listener(addedStatusIdentity(summary), summary.running)),
       }),
       ...(source.events.onSessionRemoved === undefined ? {} : {
         onRemoved: listener => source.events.onSessionRemoved!(listener),
@@ -200,7 +211,7 @@ export interface RemoteSessionWorkspaceFactsSource {
    *  Manager remains the one list/projection store. */
   readonly events: {
     readonly onSessionStatus: (listener: (sessionId: string, running: boolean) => void) => () => void
-    readonly onSessionAdded?: (listener: (row: RemoteSessionListRow) => void) => () => void
+    readonly onSessionAdded?: (listener: (summary: RemoteSessionAddedSummary) => void) => () => void
     readonly onSessionRemoved?: (listener: (sessionId: string) => void) => () => void
   }
   /** The ONE Client-root status projection, when this adapter is assembled in a
@@ -829,6 +840,14 @@ class RemoteActivityObservation implements ActivityObservation {
           row.runningSource = 'list'
           changed = true
         }
+      }
+      // A catalog projection can arrive or disappear without changing list
+      // membership or running. Recompute the derived child count here so the
+      // affected parent publishes in the SAME per-open revision.
+      const childCount = this.runningChildrenOf(id)
+      if (childCount !== row.runningChildren) {
+        row.runningChildren = childCount
+        changed = true
       }
     }
     changed = this.reconcileBindings() || changed

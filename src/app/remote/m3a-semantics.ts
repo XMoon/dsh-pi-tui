@@ -309,7 +309,7 @@ export function createRemoteM3ASemantics(
   // duplicate durable status registry (the Session Manager remains the store).
   const sessionStatusEvents = remote.$on.bind(remote) as unknown as RemoteSessionStatusEventsLike
     & {
-      (event: 'api-session/added', listener: (row: import('../../runtime/remote/session-reader-remote.ts').RemoteSessionListRow) => void): () => void
+      (event: 'api-session/added', listener: (summary: import('../../runtime/remote/session-workspace-facts-remote.ts').RemoteSessionAddedSummary) => void): () => void
       (event: 'api-session/removed', listener: (sessionId: string) => void): () => void
     }
   const modelCatalog = new RemoteModelCatalog(
