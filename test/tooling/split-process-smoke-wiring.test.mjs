@@ -18,7 +18,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { dirname, join, sep } from 'node:path'
@@ -838,7 +838,7 @@ test('managed unit cleanup only matches this run\u2019s canonical owner and full
 
 test('cleanup actually stops and removes this run\u2019s unit and refuses foreign, unsafe and failed-stop cases', t => {
   const uid = process.getuid?.()
-  const mkRun = ({ stopStatus = 0, symlink = false, dangling = false, reloadStatus = 0, owner = 'local-host-manager-v1', scopeId, foreignFragment = false }) => {
+  const mkRun = ({ stopStatus = 0, symlink = false, dangling = false, reloadStatus = 0, disableStatus = 0, nativeRemovesLink = false, owner = 'local-host-manager-v1', scopeId, foreignFragment = false }) => {
     const root = testLifecycle(t).tempDir('m62b-cleanup-')
     const home = join(root, 'home'); mkdirSync(home, { mode: 0o700 })
     const unitDir = join(home, '.config', 'systemd', 'user'); mkdirSync(unitDir, { recursive: true, mode: 0o700 })
@@ -864,6 +864,10 @@ test('cleanup actually stops and removes this run\u2019s unit and refuses foreig
       calls.push(args.join(' '))
       if (args.includes('show')) return { status: 0, stdout: `LoadState=loaded\nActiveState=active\nFragmentPath=${source}\nDropInPaths=\n`, stderr: '' }
       if (args.includes('stop')) return { status: stopStatus, stdout: '', stderr: stopStatus === 0 ? '' : 'stop failed' }
+      if (args.includes('disable')) {
+        if (nativeRemovesLink) unlinkSync(unitPath)
+        return { status: disableStatus, stdout: '', stderr: disableStatus === 0 ? '' : 'disable failed' }
+      }
       if (args.includes('daemon-reload')) return { status: reloadStatus, stdout: '', stderr: reloadStatus === 0 ? '' : 'reload failed' }
       return { status: 0, stdout: '', stderr: '' }
     }
@@ -875,7 +879,17 @@ test('cleanup actually stops and removes this run\u2019s unit and refuses foreig
   assert.equal(ok.result.removed, true)
   assert.equal(existsSync(ok.unitPath), false)
   assert.ok(ok.calls.some(c => c.includes('stop')), 'cleanup must call systemctl stop')
+  assert.ok(ok.calls.some(c => c.includes('disable')), 'cleanup must ask systemd to disable this run-owned unit')
   assert.ok(ok.calls.some(c => c.includes('daemon-reload')), 'cleanup must daemon-reload after unlink')
+  // A native disable that already removed the named link is a valid cleanup: no
+  // second unlink and no redundant manager reload are needed.
+  const disabled = mkRun({ nativeRemovesLink: true })
+  assert.equal(disabled.result.removed, true)
+  assert.equal(disabled.calls.some(c => c.includes('daemon-reload')), false, 'native disable already reloaded')
+  const disableFail = mkRun({ disableStatus: 1 })
+  assert.equal(disableFail.result.removed, false)
+  assert.equal(disableFail.result.reason, 'disable-failed')
+  assert.equal(existsSync(disableFail.unitPath), true, 'a failed native disable keeps the run-owned definition')
   // A foreign scope or owner is left untouched.
   const foreignScope = mkRun({ scopeId: 'c'.repeat(64) })
   assert.equal(foreignScope.result.reason, 'foreign-scope')

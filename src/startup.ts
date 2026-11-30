@@ -374,7 +374,7 @@ export type PublicBackend = 'direct' | 'daemon'
 const BACKEND_ENV = 'DSH_PI_TUI_BACKEND'
 
 /** The public daemon management verbs (M6-2C). */
-export type DaemonControlVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'install' | 'uninstall'
+export type DaemonControlVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'install' | 'uninstall' | 'enable' | 'disable'
 
 /** One immutable daemon management intent parsed by the nested CLI grammar. */
 export interface DaemonControlIntent {
@@ -618,7 +618,7 @@ function tuiCommand(ctx: Context): Command {
   // never changes backend selection and never opens the TUI/Client.
   const daemon = withUsageExitCode(program.command('daemon').description('Manage the local daemon Host for this profile.'))
   daemon.action(() => {
-    daemon.error('error: a daemon command is required (status, start, stop, restart, logs, install or uninstall)')
+    daemon.error('error: a daemon command is required (status, start, stop, restart, logs, install, uninstall, enable or disable)')
   })
   const addControlVerb = (
     name: DaemonControlVerb,
@@ -655,6 +655,8 @@ function tuiCommand(ctx: Context): Command {
   })
   addControlVerb('install', 'install this profile service definition (systemd unit or launchd plist) without starting it')
   addControlVerb('uninstall', 'remove only this profile managed service definition')
+  addControlVerb('enable', 'enable this profile systemd unit at login (Linux only); does not start or stop the Host')
+  addControlVerb('disable', 'disable this profile systemd unit at login (Linux only); does not start or stop the Host')
   daemon.addHelpText('after', `
 Examples:
   dsh --profile pi-tui daemon status
@@ -664,6 +666,8 @@ Examples:
   dsh --profile pi-tui daemon logs --lines 200
   dsh --profile pi-tui daemon install
   dsh --profile pi-tui daemon uninstall
+  dsh --profile pi-tui daemon enable
+  dsh --profile pi-tui daemon disable
 `)
 
   // The headless Web CLI is nested under the same ONE command. It never selects

@@ -357,6 +357,25 @@ test('daemon status publishes one control intent and opens no TUI', (t) => {
   })
 })
 
+for (const verb of ['enable', 'disable'] as const) {
+  test(`daemon ${verb} publishes one control intent and opens no TUI`, (t) => {
+    withEnv('direct', () => {
+      const { ctx } = mount(t, ['daemon', verb])
+      assert.equal(daemonControl(ctx)?.kind, 'control')
+      assert.equal(daemonControl(ctx)?.control?.verb, verb)
+      assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined, 'a management command never publishes the Direct TUI')
+    })
+  })
+
+  test(`daemon ${verb} with an extra positional or session flag exits 2 and publishes no service`, (t) => {
+    for (const args of [['daemon', verb, 'extra'], ['--session', 'mysql', 'daemon', verb], ['daemon', verb, '--lines', '20']]) {
+      const { ctx, exitCodes } = mount(t, args)
+      assert.equal(daemonControl(ctx), undefined, `${args.join(' ')} must not publish a service`)
+      assert.deepEqual(exitCodes, [2])
+    }
+  })
+}
+
 for (const backend of ['daemon', 'wire-local', '']) {
   test(`daemon status ignores ENV ${JSON.stringify(backend)} and keeps the same control intent`, (t) => {
     withEnv(backend, () => {

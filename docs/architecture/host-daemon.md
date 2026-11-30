@@ -11,8 +11,7 @@ The basic daemon is an independent Host process. A public `daemon` cold start
 that finds no reusable authenticated Host brings one up without requiring any
 system service manager. Manager facts govern only OS supervision, never Host
 business services, the carrier or Session/Writer authority. Linux supports
-optional systemd user supervision;
-macOS supports an explicit user-level launchd LaunchAgent. Windows supports
+optional systemd user supervision with native enablement default-off; macOS supports an explicit user-level launchd LaunchAgent. Windows supports
 only the independent process; the supported platform domain, kernel seats,
 authenticated carrier and attachment lifetime are defined by
 [the Host transport contract](./host-client.md#split-process-local-host-transport).
@@ -29,7 +28,10 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   not a manager observation.
   A systemd `ActiveState=active` / `systemctl start` returning 0, or a launchd
   job whose `launchctl print` reports `state = running` / `kickstart` returning
-  0, is only a submitted request, never `Ready`.
+  0, is only a submitted request, never `Ready`. A native
+  `UnitFileState=enabled` is an install-state fact, not Host readiness, proof of
+  automatic startup or permission to stop the Host; `enable`/`disable` submit
+  one native request and do not start, stop or rewrite a definition.
 - **Windows is process-only.** Its Host seat follows the Host transport
   contract above; its separate admin seat and per-instance stop Event follow
   the management contract below.
@@ -95,7 +97,9 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   created atomically as 0600 with no-overwrite, uses only the actual
   Node/entry/official-anchor facts, stable-entry mapping and minimal official
   environment anchors needed to render and launch it, and carries no token,
-  Cookie, secret, one-shot backend selector or qualification injection. Unrelated
+  Cookie, secret, one-shot backend selector or qualification injection. A fresh default unit carries
+   `[Install] WantedBy=default.target`, but `install` never enables it: native
+   enablement stays default-off until an explicit `daemon enable`. Unrelated
   `dist` payload and retired build metadata are not install admission. It is
   never enabled, started, stopped or restarted. A fresh unit launches the stable
   LEXICAL Profile entry
@@ -227,7 +231,7 @@ bullet below) and never filters, parses or rewrites record content.
 
 ## Daemon management commands
 
-`dsh --profile pi-tui daemon status|start|stop|restart|logs|install|uninstall` is the ONE
+`dsh --profile pi-tui daemon status|start|stop|restart|logs|install|uninstall|enable|disable` is the ONE
 public management grammar. It is nested under the existing command, needs no
 interactive TTY, and operates on the official `profileContext` Profile alone: the
 `DSH_PI_TUI_BACKEND` environment value, the persisted `tui-startup.backend` value
@@ -241,8 +245,12 @@ OS supervision through the verified systemd user unit; macOS attributes it
 through an explicit user-level launchd LaunchAgent when this Profile has one
 installed, and otherwise manages the independent Host process. Windows has no
 service manager: every verified Host is `manager=process`, and `install` /
-`uninstall` are unsupported before any scope or manager work (exit 3). Neither
-POSIX platform requires a service manager for the basic daemon. On macOS the
+`uninstall` are unsupported before any scope or manager work (exit 3), as are
+`enable`/`disable` on every non-Linux platform. Linux `enable`/`disable` act on
+this Profile's already installed, manager-verified unit through one native
+`systemctl --user enable|disable` call; they neither start/stop a Host nor
+create or rewrite a definition, and require an existing owned unit (exit 3
+otherwise). Neither POSIX platform requires a service manager for the basic daemon. On macOS the
 supported domain is the current user's `gui/<uid>` domain: system LaunchDaemons,
 `sudo`, login items and automatic `enable`/`disable` are not used. `--help`
 provides neither startup service.
@@ -260,7 +268,12 @@ compatible Host prints exactly five newline-terminated lines, in order:
 `profile=<sanitized name>`, `host=ready`, `compatibility=compatible`,
 `pid=<authenticated pid>` and `instance=<original 8-character prefix>`; it emits
 no other stdout. A successful `install` prints exactly `profile=<sanitized name>`
-and `unit=<verified unit/label>` and no other stdout. `status`, a cold `start`
+and `unit=<verified unit/label>` and no other stdout. A successful Linux
+   `enable`/`disable` prints exactly `profile=<sanitized name>`,
+   `unit=<verified name>` and `unit-file-state=<actual native state>` and no
+   other stdout; a native exit 0 with legacy `static` is reported as `static`,
+   not as a claim of automatic startup, and Linger notices are stderr hints
+   only. `status`, a cold `start`
 and `restart` retain the full status block; `restart` prefixes it with
 `previous=` and prints the interruption notice. Warm `start` and `install` omit
 fields they did not query; scripts requiring full diagnostics run `status`. An
@@ -278,7 +291,11 @@ or load verification.
   run the official authenticated `/connect` handshake. Its stable `key=value`
   block carries `profile`, `manager`, `user-manager`, `host`, `unit`,
   `unit-state` and `compatibility` (plus a bounded `pid`/`instance` while one
-  is live). When the authenticated Host is `ready`, `status` also makes ONE
+  is live). On Linux the block also carries `unit-file-state=<native
+   UnitFileState>`, `not-found` when this Profile has no owned definition and
+   `unknown` when the query fails; native tokens such as `static`, `linked` and
+   `indirect` are preserved verbatim, never collapsed to a boolean or treated as
+   readiness. When the authenticated Host is `ready`, `status` also makes ONE
   read-only observation through the Owner-only `/api/pi-tui.acp-status` route
   and appends `acp=enabled|disabled|unavailable`; `acp-socket=<public local endpoint
   address>` is appended ONLY when that same Host's ACP controller proves
@@ -446,7 +463,7 @@ or load verification.
   `manager=process`. `uninstall` is idempotent when no service definition is
   installed; it stops only a running verified systemd unit whose `MainPID` is
   the live Host (or a unit with no live Host) and only a verified loaded
-  LaunchAgent, unlinks only this Profile's verified path, and reloads systemd.
+  LaunchAgent. On Linux it disables the owned unit natively before removal and unlinks/reloads only when that native disable left a definition in place; native disable is not a Host terminal proof. On macOS it unlinks only this Profile's verified path; any needed Linux reload follows the unlink.
   An existing same-scope definition is uninstallable without reinstalling the
   build that originally generated it.
   An `inactive`/unloaded unit or unloaded plist is unlink-only and leaves an
@@ -486,7 +503,7 @@ or load verification.
   an ordinary read. These diagnostic reads do not change private creation,
   writing or credential boundaries.
 - **Mutating verbs serialize per Profile, not globally.** `start`, `stop`,
-  `restart`, `install` and `uninstall` hold one short-lived profile-scoped admin
+  `restart`, `install`, `uninstall`, `enable` and `disable` hold one short-lived profile-scoped admin
   seat. Linux holds the abstract socket name
   (`\0dsh-pi-tui-admin-<scope prefix>`); macOS holds the existing Darwin `admin`
   `O_EXLOCK` seat file in the account-home seat chain beside the Host singleton

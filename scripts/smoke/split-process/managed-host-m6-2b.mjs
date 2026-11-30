@@ -167,12 +167,24 @@ export function stopAndRemoveManagedUnit(installation, trace = () => {}, deps = 
     const stop = run(['--user', '--no-pager', '--no-ask-password', 'stop', unit], runtimeDir)
     if (stop.status !== 0) return { removed: false, reason: 'stop-failed' }
   }
-  try { unlinkSync(unitPath) } catch (error) { if (error?.code !== 'ENOENT') return { removed: false, reason: 'unlink-failed' } }
-  // The unit FILE is gone, but the manager's loaded state is only refreshed once
-  // `daemon-reload` succeeds. Report a distinct failure if it does not, so a
-  // stale manager state is never reported as a completed cleanup.
-  const reload = run(['--user', '--no-pager', '--no-ask-password', 'daemon-reload'], runtimeDir)
-  if (reload.status !== 0) return { removed: false, fileRemoved: true, reason: 'reload-failed' }
+  // Native disable is this run's last OS-owned enablement action; it handles its
+  // own links and reload. A failed native call keeps the unit and surfaces the
+  // failure instead of finishing cleanup with an unnoticed enablement.
+  const disable = run(['--user', '--no-pager', '--no-ask-password', 'disable', unit], runtimeDir)
+  if (disable.status !== 0) return { removed: false, reason: 'disable-failed' }
+  let present = true
+  try { lstatSync(unitPath) } catch (error) {
+    if (error?.code === 'ENOENT') present = false
+    else return { removed: false, reason: 'unreadable-after-disable' }
+  }
+  if (present) {
+    try { unlinkSync(unitPath) } catch (error) { if (error?.code !== 'ENOENT') return { removed: false, reason: 'unlink-failed' } }
+    // The unit FILE is gone, but the manager's loaded state is only refreshed once
+    // `daemon-reload` succeeds. Report a distinct failure if it does not, so a
+    // stale manager state is never reported as a completed cleanup.
+    const reload = run(['--user', '--no-pager', '--no-ask-password', 'daemon-reload'], runtimeDir)
+    if (reload.status !== 0) return { removed: false, fileRemoved: true, reason: 'reload-failed' }
+  }
   trace('managed-host-unit-removed', { unit })
   return { removed: true }
 }
