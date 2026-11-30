@@ -118,14 +118,17 @@ export type NativeUnavailableFailure = { readonly kind: 'unavailable' } & Native
 export type NativeStaleFailure = { readonly kind: 'stale' } & NativeFailure
 export type NativeClosedFailure = { readonly kind: 'closed' } & NativeFailure
 
-/**
- * A dispatched write whose outcome could not be proven. Correlation metadata is
- * present only on the operation that genuinely knows the fact: a published or
- * requested Session id, or a settled command id.
- */
-export type NativeUnknownFailure = ({ readonly kind: 'unknown' } & NativeFailure) & {
-  readonly requestedSessionId?: string
-  readonly commandId?: string
+/** A dispatched write whose outcome could not be proven. */
+export type NativeUnknownFailure = { readonly kind: 'unknown' } & NativeFailure
+
+/** A create/open unknown that genuinely knows the requested Session id. */
+export type NativeUnknownRequestedFailure = NativeUnknownFailure & {
+  readonly requestedSessionId: string
+}
+
+/** A settled command whose outcome cannot be confirmed. */
+export type NativeUnknownCommandFailure = NativeUnknownFailure & {
+  readonly commandId: string
 }
 
 /** Actual read outcomes: no accepted, committed or unknown success claim. */
@@ -141,6 +144,7 @@ export type NativeReadResult<T> = { readonly kind: 'ok'; readonly value: T } | N
 export type NativeMutationFailure =
   | NativeRejectedFailure
   | NativeUnknownFailure
+  | NativeUnknownCommandFailure
   | NativeUnsupportedFailure
   | NativeUnavailableFailure
   | NativeStaleFailure
@@ -162,14 +166,14 @@ export type NativeCreateResult =
   | NativeRejectedFailure
   | NativeUnavailableFailure
   | NativeClosedFailure
-  | NativeUnknownFailure
+  | NativeUnknownRequestedFailure
 
 export type NativeOpenResult =
   | { readonly kind: 'ok'; readonly value: NativeSession }
   | NativeUnavailableFailure
   | NativeStaleFailure
   | NativeClosedFailure
-  | NativeUnknownFailure
+  | NativeUnknownRequestedFailure
 
 export type NativePromptFailure =
   | NativeNotDispatchedFailure
@@ -971,10 +975,19 @@ function rejectedResult(failure: NativeFailure): NativeRejectedFailure {
   return { kind: 'rejected', ...failure }
 }
 
-function unknownResult(failure: NativeFailure, extra?: {
-  readonly requestedSessionId?: string
-  readonly commandId?: string
-}): NativeUnknownFailure {
+function unknownResult(failure: NativeFailure): NativeUnknownFailure
+function unknownResult(
+  failure: NativeFailure,
+  extra: { readonly requestedSessionId: string },
+): NativeUnknownRequestedFailure
+function unknownResult(
+  failure: NativeFailure,
+  extra: { readonly commandId: string },
+): NativeUnknownCommandFailure
+function unknownResult(
+  failure: NativeFailure,
+  extra?: { readonly requestedSessionId?: string; readonly commandId?: string },
+): NativeUnknownFailure {
   return { kind: 'unknown', ...failure, ...extra }
 }
 

@@ -37,6 +37,7 @@ import type {
   NativeReadFailure,
   NativeReadResult,
   NativeSession,
+  NativeUnknownFailure,
   NativeSessionConfiguration,
   NativeSessionEvent,
   NativeSessionSummary,
@@ -128,6 +129,34 @@ const _admissionHasNoCommitted:
 const _createPartialIdRequired: AssertAssignable<
   Extract<NativeCreateResult, { readonly kind: 'published-with-error' }>,
   { readonly sessionId: string; readonly code: string; readonly message: string }
+> = true
+const _baseUnknownHasNoCorrelation: AssertEqual<
+  Extract<'requestedSessionId' | 'commandId', keyof NativeUnknownFailure>,
+  never
+> = true
+const _createUnknownRequiresRequestedId: AssertEqual<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string } extends NativeCreateResult ? true : false,
+  false
+> = true
+const _openUnknownRequiresRequestedId: AssertEqual<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string } extends NativeOpenResult ? true : false,
+  false
+> = true
+const _createUnknownRequestedShape: AssertAssignable<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly requestedSessionId: string },
+  NativeCreateResult
+> = true
+const _openUnknownRequestedShape: AssertAssignable<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly requestedSessionId: string },
+  NativeOpenResult
+> = true
+const _mutationUnknownHasNoRequestedId: AssertEqual<
+  Extract<'requestedSessionId', keyof Extract<NativeMutationResult<unknown>, { readonly kind: 'unknown' }>>,
+  never
+> = true
+const _commandUnknownShape: AssertAssignable<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly commandId: string },
+  NativeMutationResult<unknown>
 > = true
 const _catalogEntryRemoved: AssertEqual<'catalog' extends keyof NativeClient ? true : false, false> = true
 const _promptResolutionOptionsShape: AssertAssignable<NativePromptResolutionOptions, {
@@ -238,6 +267,13 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_mutationHasNoOk)
   assert.ok(_admissionHasNoCommitted)
   assert.ok(_createPartialIdRequired)
+  assert.ok(_baseUnknownHasNoCorrelation)
+  assert.ok(_createUnknownRequiresRequestedId)
+  assert.ok(_openUnknownRequiresRequestedId)
+  assert.ok(_createUnknownRequestedShape)
+  assert.ok(_openUnknownRequestedShape)
+  assert.ok(_mutationUnknownHasNoRequestedId)
+  assert.ok(_commandUnknownShape)
   assert.ok(_catalogEntryRemoved)
   assert.ok(_promptResolutionOptionsShape)
   assert.ok(_promptResolutionResultShape)
