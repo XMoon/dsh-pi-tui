@@ -49,7 +49,7 @@ import {
 import { RemoteTaskReader } from '../../runtime/remote/task-read-remote.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { observeSettled, runDetached, runOwned } from '../../runtime/process/tasks.ts'
-import { isRemoteBusinessRefusalCode } from '../../runtime/write-outcome.ts'
+import { GATEWAY_PRE_INVOCATION_CODES, isRemoteBusinessRefusalCode } from '../../runtime/write-outcome.ts'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import { createDiag, type Diag } from '../../runtime/process/diagnostics.ts'
 import {
@@ -993,6 +993,14 @@ async function settleWrite<T, U>(
   } catch {
     return unknownResult({ code: 'NATIVE_INVALID_RESPONSE', message: 'The official service returned an unusable response.' })
   }
+}
+
+function classifyConfigurationCommandFailure(error: unknown): RemoteWriteFailure {
+  const failure = classifyRemoteWriteFailure(error)
+  if (failure.kind !== 'rejected') return failure
+  return failure.error.code === 'gateway/bad-request' || GATEWAY_PRE_INVOCATION_CODES.has(failure.error.code)
+    ? failure
+    : { kind: 'indeterminate', error: failure.error }
 }
 
 function modelSelectionOf(value: unknown): NativeModelSelection {
@@ -2205,10 +2213,10 @@ class OwnedNativeSession implements NativeSession {
           this.state.generation,
           policyReadOf,
         )
-        if (policy.kind !== 'ok') return policy
+        if (policy.kind !== 'ok') return this.recheck(admission.generation) ?? policy
         return this.recheck(admission.generation) ?? { kind: 'ok', value: configurationOf(projections.value, policy.value) }
       } catch {
-        return unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session configuration is unusable.')
+        return this.recheck(admission.generation) ?? unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session configuration is unusable.')
       }
     })()
     return await this.track(operation)
@@ -2248,20 +2256,40 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
-  private async execute(line: string, signal: AbortSignal): Promise<NativeResult<NativeCommandExecution | { readonly matched: false }>> {
+  private async execute(
+    line: string,
+    admission: { readonly signal: AbortSignal; readonly generation: Generation },
+    classify: (error: unknown) => RemoteWriteFailure = classifyRemoteWriteFailure,
+    closedAsUnknown = true,
+  ): Promise<NativeResult<NativeCommandExecution | { readonly matched: false }>> {
+    const currentFailure = (): NativeFailureResult | undefined => {
+      const current = this.recheck(admission.generation)
+      if (current?.kind === 'closed' && closedAsUnknown) {
+        return unknownResult({ code: 'NATIVE_COMMAND_OUTCOME_UNKNOWN', message: 'The command outcome could not be determined after the Session handle closed.' })
+      }
+      return current
+    }
+    const interrupted = currentFailure()
+    if (interrupted !== undefined) return interrupted
     let result: RemoteResult<CommandExecution | undefined>
     try {
-      result = await this.state.remote.commands.execute(this.sessionId as SessionId, line, [], signal)
+      result = await this.state.remote.commands.execute(this.sessionId as SessionId, line, [], admission.signal)
     } catch (error) {
-      return unknownResult(failureOf(error, 'NATIVE_COMMAND_OUTCOME_UNKNOWN', 'The command outcome could not be determined.', false))
+      return currentFailure() ?? unknownResult(failureOf(error, 'NATIVE_COMMAND_OUTCOME_UNKNOWN', 'The command outcome could not be determined.', false))
     }
-    if (!result.ok) return nativeWriteFailure(classifyRemoteWriteFailure(result.error))
-    if (result.value === undefined) return { kind: 'committed', value: { matched: false } }
-    try {
-      return { kind: 'committed', value: commandExecutionOf(result.value) }
-    } catch {
-      return unknownResult({ code: 'NATIVE_INVALID_RESPONSE', message: 'The official command returned an unusable execution.' })
+    let settled: NativeResult<NativeCommandExecution | { readonly matched: false }>
+    if (!result.ok) {
+      settled = nativeWriteFailure(classify(result.error))
+    } else if (result.value === undefined) {
+      settled = { kind: 'committed', value: { matched: false } }
+    } else {
+      try {
+        settled = { kind: 'committed', value: commandExecutionOf(result.value) }
+      } catch {
+        settled = unknownResult({ code: 'NATIVE_INVALID_RESPONSE', message: 'The official command returned an unusable execution.' })
+      }
     }
+    return currentFailure() ?? settled
   }
 
   async command(line: string): Promise<NativeResult<NativeCommandExecution | { readonly matched: false }>> {
@@ -2269,7 +2297,7 @@ class OwnedNativeSession implements NativeSession {
     if (!line.startsWith('/')) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command line must start with a slash')
     const admission = this.admission()
     if ('kind' in admission) return admission
-    return await this.track(this.execute(line, admission.signal))
+    return await this.track(this.execute(line, admission))
   }
 
   private async commandDefinition(admission: {
@@ -2331,13 +2359,13 @@ class OwnedNativeSession implements NativeSession {
       if (command.value.definitionId !== '@deepseek-ai/dsh-permission-presets') {
         return unknownResult({ code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN', message: 'The permission command is not the official canonical command.' })
       }
-      const execution = await this.execute(`/permission ${presetId}`, admission.signal)
+      const execution = await this.execute(`/permission ${presetId}`, admission, classifyConfigurationCommandFailure, false)
       if (execution.kind !== 'committed') return execution as NativeResult<NativePermissionSelection>
       if ('matched' in execution.value) {
         return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNAVAILABLE', 'The official permission command is not registered.')
       }
       if (execution.value.result.kind === 'error') {
-        return rejectedResult({ code: 'NATIVE_PERMISSION_COMMAND_REJECTED', message: execution.value.result.text })
+        return unknownResult({ code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text })
       }
       const projections = await this.readConfigurationValues(admission)
       if (projections.kind !== 'ok') {
@@ -2375,13 +2403,13 @@ class OwnedNativeSession implements NativeSession {
       if (command.value.definitionId !== '@deepseek-ai/dsh-plan-mode') {
         return unknownResult({ code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN', message: 'The plan command is not the official canonical command.' })
       }
-      const execution = await this.execute(active ? '/plan' : '/plan off', admission.signal)
+      const execution = await this.execute(active ? '/plan' : '/plan off', admission, classifyConfigurationCommandFailure, false)
       if (execution.kind !== 'committed') return execution as NativeResult<NativePlanProjection>
       if ('matched' in execution.value) {
         return unsupportedResult('NATIVE_PLAN_COMMAND_UNAVAILABLE', 'The official plan command is not registered.')
       }
       if (execution.value.result.kind === 'error') {
-        return rejectedResult({ code: 'NATIVE_PLAN_COMMAND_REJECTED', message: execution.value.result.text })
+        return unknownResult({ code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text })
       }
       const projections = await this.readConfigurationValues(admission)
       if (projections.kind !== 'ok') {

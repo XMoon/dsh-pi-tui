@@ -1589,7 +1589,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
       try {
         client = await attach(scene, host)
-        const { session } = await createSession(scene, client, 'config-negative')
+        const { sessionId, session } = await createSession(scene, client, 'config-negative')
+        const eventCut = (scene.sessionEvents(sessionId) ?? []).length
 
         let executions = 0
         await withFetch(async (input, init) => {
@@ -1601,9 +1602,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
           }
           return await originalFetch(input, init)
         }, async () => {
-          expect(await session.selectPermissionPreset('read-only')).toMatchObject({ kind: 'rejected', code: 'NATIVE_PERMISSION_COMMAND_REJECTED' })
+          expect(await session.selectPermissionPreset('read-only')).toMatchObject({ kind: 'unknown', code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN' })
         })
         expect(executions).toBe(1)
+        await scene.waitForSessionEvent(sessionId, eventCut,
+          event => event.type === 'permission/preset' && event.data?.preset === 'read-only',
+          'permission effect before error result')
 
         executions = 0
         await withFetch(async (input, init) => {
@@ -1631,9 +1635,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
           }
           return await originalFetch(input, init)
         }, async () => {
-          expect(await session.selectPlanMode(true)).toMatchObject({ kind: 'rejected', code: 'NATIVE_PLAN_COMMAND_REJECTED' })
+          expect(await session.selectPlanMode(true)).toMatchObject({ kind: 'unknown', code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN' })
         })
         expect(executions).toBe(1)
+        await scene.waitForSessionEvent(sessionId, eventCut,
+          event => event.type === 'plan/mode' && event.data?.active === true,
+          'Plan effect before error result')
 
         executions = 0
         await withFetch(async (input, init) => {
@@ -1706,9 +1713,125 @@ test('qualifies the installed Native Client business and interaction paths', { t
           await closing
         })
         expect(closedExecutions).toBe(1)
-        pass('config-negative-readbacks', { canonicalPermissionError: true, noncanonicalPermissionBlocked: true, canonicalPlanError: true, noncanonicalPlanBlocked: true, missing: true, mismatch: true, closed: true })
+        pass('config-negative-readbacks', { canonicalPermissionError: true, permissionEffectObserved: true, noncanonicalPermissionBlocked: true, canonicalPlanError: true, planEffectObserved: true, noncanonicalPlanBlocked: true, missing: true, mismatch: true, closed: true })
       } finally {
         globalThis.fetch = originalFetch
+        await client?.close()
+        await scene.stopHost(host)
+      }
+    }
+
+    // Historical ACKs survive generation replacement while current commands/readbacks do not.
+    {
+      const host = await scene.startHost({ scenario: 'foreground-tool', reasoningEffort: true })
+      let client: NativeClient | undefined
+      let mux: NativeMuxControl | undefined
+      const originalFetch = globalThis.fetch
+      const releases: Array<() => void> = []
+      const holdMethods = (methods: readonly string[], expected: number): { readonly seen: Promise<void>; readonly release: () => void } => {
+        const gate = Promise.withResolvers<void>()
+        const seen = Promise.withResolvers<void>()
+        let held = 0
+        releases.push(gate.resolve)
+        globalThis.fetch = async (input, init) => {
+          const response = await originalFetch(input, init)
+          const method = methodOf(init)
+          if (method !== undefined && methods.includes(method)) {
+            held += 1
+            if (held === expected) seen.resolve()
+            await gate.promise
+          }
+          return response
+        }
+        return { seen: seen.promise, release: gate.resolve }
+      }
+      const replaceGeneration = async (label: string): Promise<void> => {
+        const socket = defined(await waitFor(`${label}: Native mux socket`, () => mux?.opens()[0]?.socket, value => value !== undefined), `${label}: Native mux socket`)
+        const before = ok(client!.status(), `${label}: status before replacement`)
+        mux!.terminate(socket)
+        await waitFor(`${label}: replacement generation`, () => {
+          const status = client!.status()
+          return status.kind === 'ok' && status.value.transport === 'connected' && status.value.generationId !== before.generationId
+        }, value => value)
+      }
+      try {
+        client = await attach(scene, host)
+        mux = await installNativeMuxControl(evidence.nativeEntry, host.ready.localHost.origin!)
+        const { sessionId, session } = await createSession(scene, client, 'ack-currentness')
+        await client.catalog()
+        const renameHold = holdMethods(['session/rename'], 1)
+        const renaming = session.rename('native historical title')
+        await settleWithin(renameHold.seen, 'rename ACK hold')
+        const modelHold = holdMethods(['session/selectModel'], 1)
+        const selectingModel = session.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low' })
+        await settleWithin(modelHold.seen, 'model ACK hold')
+        const presetHold = holdMethods(['agentPresets/select'], 1)
+        const selectingPreset = session.selectPreset('standard')
+        await settleWithin(presetHold.seen, 'preset ACK hold')
+        const permissionHold = holdMethods(['commands/execute'], 1)
+        const selectingPermission = session.selectPermissionPreset('read-only')
+        await settleWithin(permissionHold.seen, 'permission command hold')
+        const planHold = holdMethods(['commands/execute'], 1)
+        const selectingPlan = session.selectPlanMode(true)
+        await settleWithin(planHold.seen, 'Plan command hold')
+        const configurationHold = holdMethods(['piTuiSessionPolicy/read'], 1)
+        const readingConfiguration = session.configuration()
+        await settleWithin(configurationHold.seen, 'configuration policy hold')
+        await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'permission/preset' && event.data?.preset === 'read-only',
+          'permission effect before held command response')
+        await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'plan/mode' && event.data?.active === true,
+          'Plan effect before held command response')
+        await replaceGeneration('ACK/currentness')
+        for (const release of releases) release()
+        const [renamed, model, preset, permission, plan, configuration] = await Promise.all([
+          renaming, selectingModel, selectingPreset, selectingPermission, selectingPlan, readingConfiguration,
+        ])
+        expect(renamed.kind, resultSummary(renamed)).toBe('committed')
+        expect(renamed).toMatchObject({ kind: 'committed', value: { title: 'native historical title' } })
+        expect(model.kind, resultSummary(model)).toBe('committed')
+        expect(model).toMatchObject({ kind: 'committed', value: { provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low' } })
+        expect(preset.kind, resultSummary(preset)).toBe('committed')
+        expect(preset).toMatchObject({ kind: 'committed', value: 'standard' })
+        expect(permission.kind).toBe('stale')
+        expect(plan.kind).toBe('stale')
+        expect(configuration.kind).toBe('stale')
+
+        await client.close()
+        client = await attach(scene, host)
+        mux.dispose()
+        mux = await installNativeMuxControl(evidence.nativeEntry, host.ready.localHost.origin!)
+        const reopened = ok(await client.openSession(sessionId), 'reopen for projection currentness')
+        const projectionCut = (scene.sessionEvents(sessionId) ?? []).length
+        const permissionProjectionHold = holdMethods(['session/projections'], 1)
+        const restoringPermission = reopened.selectPermissionPreset('workspace-write')
+        await settleWithin(permissionProjectionHold.seen, 'permission projection hold')
+        const planProjectionHold = holdMethods(['session/projections'], 1)
+        const disablingPlan = reopened.selectPlanMode(false)
+        await settleWithin(planProjectionHold.seen, 'Plan projection hold')
+        await scene.waitForSessionEvent(sessionId, projectionCut,
+          event => event.type === 'permission/preset' && event.data?.preset === 'workspace-write',
+          'permission effect before held projection response')
+        await scene.waitForSessionEvent(sessionId, projectionCut,
+          event => event.type === 'plan/mode' && event.data?.active === false,
+          'Plan effect before held projection response')
+        await replaceGeneration('projection currentness')
+        permissionProjectionHold.release()
+        planProjectionHold.release()
+        const [permissionReadback, planReadback] = await Promise.all([restoringPermission, disablingPlan])
+        expect(permissionReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
+        expect(planReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
+        pass('ack-and-readback-currentness', {
+          historicalAcks: ['rename', 'selectModel', 'selectPreset'],
+          commandResults: [permission.kind, plan.kind],
+          configuration: configuration.kind,
+          projectionResults: [permissionReadback.kind, planReadback.kind],
+        })
+      } finally {
+        for (const release of releases) release()
+        globalThis.fetch = originalFetch
+        mux?.dispose()
         await client?.close()
         await scene.stopHost(host)
       }
