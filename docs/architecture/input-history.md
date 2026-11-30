@@ -451,7 +451,7 @@ authority (`src/client/history/memory-recall.ts`) created by
   exact Host cwd scope and makes ONE optional
   `piTuiHistorySearch/readBlankDirectoryRecall` flight. A `ready` answer binds a
   temporary Directory preference to the exact Session/cwd; `ready-empty` is a
-  valid preference but paints no recall cue. `not-eligible`, terminal failure or
+  valid preference. `not-eligible`, terminal failure or
   an absent older-Host method preserves the empty Session-only projection.
   `loading` uses the same bounded backoff; every late answer is fenced by the
   original carrier/owner/scope. The exact cwd/source capture remains leased
@@ -462,9 +462,7 @@ authority (`src/client/history/memory-recall.ts`) created by
   user input from this Client, another producer, or a started Turn revokes the
   preference and borrowed rows; an empty owner then receives the normal
   Session-only reseed. A local-only command is not Host acceptance and keeps the
-  preference. Both renderers show the quiet `↑↓ Directory history` placeholder
-  only for a non-empty borrowed projection and an empty draft, below their
-  existing viewer/plan/notice priorities.
+  preference. Borrowing does not change the Composer placeholder.
 - **Merge.** Current-scope local occurrences stay first in admission order. A
   seed row whose official `rpcId` equals a local occurrence's official request
   correlation is dropped (the local original text wins and appears once). The

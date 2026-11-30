@@ -18,7 +18,7 @@
 
 ### 改进
 
-- **Remote 空白 Session 可复用同目录输入历史**：Daemon 模式下，Host 证明当前普通 Session 尚未开始且没有已接受输入后，`↑`/`↓` 与 `Ctrl+R` 会临时使用同一 Host 工作目录的历史，编辑器以 `↑↓ Directory history` 标明来源；当前 Session 一旦接受任何输入就立即撤回归属。旧 Host、无法证明的空白状态与真正的空结果保持区分，Direct 模式不变。
+- **Remote 空白 Session 可复用同目录输入历史**：Daemon 模式下，Host 证明当前普通 Session 尚未开始且没有已接受输入后，`↑`/`↓` 与 `Ctrl+R` 会临时使用同一 Host 工作目录的历史；当前 Session 一旦接受任何输入就立即撤回归属。旧 Host、无法证明的空白状态与真正的空结果保持区分，Direct 模式不变。
 - **Job Workspace 新增自适应命令预览与完整鼠标交互**：在全屏 Job 详情页的 Output 视图中，已观察到的 Shell Job（`bash` / `pwsh`）默认在页头展示安全折行的多行 Command 预览（按剩余正文预算上限 60% 且至少保留 6 行 Output，超长命令以 `… N more rows` 省略；不随日志行数跳动；短屏自动回退为紧凑单行摘要），支持 `F2` 或点击 `Hide [F2]` / `Show [F2]` 在当前打开实例内显隐、`Copy Command` 一键复制原始命令字节，以及 `Tab` / `Expand [Tab]` 进入完整 Command 阅读页。同时补齐了搜索行（`Search [Enter]`、`Prev [Shift+N]`、`Next [N]`、`Edit`）与底栏（`Resume [End]`、实时 Find、`Copy Output [C]` 及状态相关的 `Esc` 动作）的完整鼠标点击交互，滚动固定区域不会误滚日志正文或打断原生文本拖选，Stop 仍保持键盘专用。
 - **默认 Transcript 展示改为 Compact**：未配置展示偏好的 Profile 默认折叠过程细节，保留对话与工作摘要；已明确设置的 Full / Compact / Focus 不变，旧 Focus 配置迁移与 `/focus off` 兼容语义不变。
 - **Subagent Viewer 历史浏览更稳定**：Daemon 模式下，子代理查看器在已无更早历史可加载时，于历史顶部继续向上滚动不会强制收起手动展开的 Activity 或 Thought；真实加载更早历史仍由官方窗口更新驱动，Direct 模式不变。

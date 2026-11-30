@@ -792,7 +792,7 @@ test('an in-flight pasted path blocks the browse without writing a row or losing
   }
 })
 
-test('borrowed Directory recall paints its cue, restores the browse draft on revoke and yields to accepted own input', async (t) => {
+test('borrowed Directory recall keeps the normal placeholder, restores the browse draft on revoke and yields to accepted own input', async (t) => {
   const life = testLifecycle(t)
   const home = life.tempDir('pi-tui-tsp-recall-directory-')
   const recall = createInputMemoryRecall()
@@ -809,10 +809,9 @@ test('borrowed Directory recall paints its cue, restores the browse draft on rev
       { sessionId: 'peer-session', messageId: 'peer-message', firstEventSeq: 1, text: borrowed },
     ], SESSION_ID, home)
     h.surface.display.reseedInputRecall()
-    await waitUntil('the visible TSP editor paints the Directory source cue', () =>
-      placeholder().includes('↑↓ Directory history'))
+    assert.equal(placeholder(), 'Message', 'borrowing keeps the normal TSP editor placeholder')
     assert.deepEqual(h.editor(), { text: '', cursor: 0 }, 'the borrowed seed does not overwrite the draft')
-    assert.equal(recall.source(), 'directory')
+    assert.deepEqual(recall.snapshot(), [borrowed])
 
     const priorDraft = 'browse before draft'
     await h.type(priorDraft)
@@ -830,21 +829,18 @@ test('borrowed Directory recall paints its cue, restores the browse draft on rev
       const editor = h.editor()
       return editor.text === priorDraft && editor.cursor === priorCursor
     })
-    await waitUntil('the Directory cue disappears with the revoked pool', () =>
-      !placeholder().includes('↑↓ Directory history'))
     assert.equal(recall.takeReseedNeeded(), true, 'the empty owner requests one Session-only reseed')
     assert.equal(recall.takeReseedNeeded(), false, 'the reseed request is consumed once')
 
-    // A non-empty draft outranks the quiet source cue. Clear it through the
-    // real composer port before exercising a fresh accepted-settlement borrow.
+    // Clear the restored draft through the real composer port before
+    // exercising a fresh accepted-settlement borrow.
     h.surface.composer.setDraft('')
     await waitUntil('the composer is empty before the fresh borrow', () => h.editor().text === '')
     recall.applyDirectory([
       { sessionId: 'peer-session', messageId: 'peer-message', firstEventSeq: 1, text: borrowed },
     ], SESSION_ID, home)
     h.surface.display.reseedInputRecall()
-    await waitUntil('the Directory cue returns for the fresh qualified borrow', () =>
-      placeholder().includes('↑↓ Directory history'))
+    assert.deepEqual(recall.snapshot(), [borrowed], 'the fresh borrow is installed before submission')
 
     // The real TSP Enter reaches the real SubmissionController. Its accepted
     // settlement must revoke the preference before recording the own occurrence.
@@ -852,12 +848,9 @@ test('borrowed Directory recall paints its cue, restores the browse draft on rev
     assert.deepEqual(h.acceptances, ['tsp-recall-request-1'], 'the real writer acceptance callback fired exactly once')
     await waitUntil('accepted own input removes the borrowed root projection', () =>
       recall.directoryPreference() === undefined
-      && recall.source() === 'own'
       && recall.snapshot().length === 1
       && recall.snapshot()[0] === own)
     assert.deepEqual(h.editor(), { text: '', cursor: 0 }, 'the accepted settlement clears the composer')
-    await waitUntil('the accepted own source removes the Directory cue', () =>
-      !placeholder().includes('↑↓ Directory history'))
     await h.key(UP)
     await waitUntil('the real TSP ↑ recalls the accepted own prompt', () => h.editor().text === own)
     assert.equal(recall.snapshot().includes(borrowed), false, 'the peer row never survives as own recall')

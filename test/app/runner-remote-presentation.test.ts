@@ -1288,7 +1288,6 @@ test('a blank Remote Session borrows same-directory peer history until its own p
     await waitFor('the real editor projects the peer Directory prompt', () =>
       editor.getInputHistory().length === 1 && editor.getInputHistory()[0] === peerPrompt, 20_000)
     assert.deepEqual([...recall.snapshot()], [peerPrompt], 'the root owns one borrowed projection, not a Session result')
-    assert.equal(recall.source(), 'directory')
     assert.deepEqual(recall.directoryPreference(), { sessionId: mainId, cwd: host.anchorDir })
     assertLegacyFileUntouched()
 
@@ -1316,8 +1315,7 @@ test('a blank Remote Session borrows same-directory peer history until its own p
     await fixture.vt.waitForRender()
     fixture.vt.sendInput('\r')
     await waitFor('Host acceptance revokes the borrow and retains the main own prompt', () =>
-      recall.source() === 'own'
-      && recall.directoryPreference() === undefined
+      recall.directoryPreference() === undefined
       && recall.snapshot().length === 1
       && recall.snapshot()[0] === mainPrompt
       && editor.getInputHistory().length === 1
@@ -1747,8 +1745,6 @@ test('a terminal unavailable blank-seed Inspector skips Directory recall and rel
     assert.equal(blankDirectoryReads, 0, 'terminal Inspector unavailability never starts the optional Directory read')
     assert.equal(recall.directoryPreference(), undefined, 'terminal Inspector unavailability installs no borrow preference')
     assert.deepEqual([...editor.getInputHistory()], [], 'the blank Session keeps an empty recall projection')
-    assert.ok(!fixture.vt.getViewport().join('\n').includes('↑↓ Directory history'),
-      'the real frame paints no Directory source cue')
   } finally {
     await fixture.dispose()
   }
@@ -1828,7 +1824,6 @@ test('a measured refold retires an installed borrow and reproofs only after ACK'
     await waitFor('the current ACK reproofs only the real borrow', () =>
       blankReads >= 2
       && recall.directoryPreference()?.sessionId === mainId
-      && recall.source() === 'directory'
       && editor.getInputHistory().length === 1
       && editor.getInputHistory()[0] === seedPrompt, 20_000)
   } finally {
@@ -1959,7 +1954,6 @@ test('a same-carrier recovery during pending borrow admission cannot revive a st
     await waitFor('the stale first answer returned', () => firstReturned, 10_000)
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.equal(recall.directoryPreference(), undefined, 'the stale pending ready never installs a preference')
-    assert.equal(recall.source(), 'own')
     assert.ok(recall.snapshot().includes(acceptedPrompt), 'the current seed owns the accepted input')
     assert.ok(!recall.snapshot().includes(seedPrompt), 'the stale Directory rows never enter the root')
     assert.ok(!editor.getInputHistory().includes(seedPrompt), 'the stale Directory rows never reach the editor')
@@ -2077,8 +2071,6 @@ test('a blank Session fails closed against a real old Host descriptor set withou
     assert.deepEqual([...recall.snapshot()], [], 'the missing route never creates borrowed rows')
     assert.deepEqual([...editor.getInputHistory()], [], 'the real editor never mirrors borrowed rows')
     assert.equal(recall.directoryPreference(), undefined, 'no Directory preference survives the missing route')
-    assert.equal(recall.source(), 'own')
-    assert.ok(!viewport().includes('↑↓ Directory history'), 'no borrowed-source cue is painted')
 
     fixture.vt.sendInput('\x12')
     await waitFor('a new Ctrl+R seat defaults to and paints the actual Session scope', () => {
