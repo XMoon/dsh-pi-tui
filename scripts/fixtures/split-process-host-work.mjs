@@ -4608,7 +4608,16 @@ export async function apply(ctx) {
         // The DeepSeek Account grant: seeded so the smoke can prove the generic
         // records list EXCLUDES it while the Account page owns it.
         key: credentialKey('deepseek-account-platform', 'default'),
-        record: { kind: 'grant', payload: { token: 'f7b-account-token-sentinel-20261112' } },
+        record: {
+          kind: 'grant',
+          payload: process.env.C1_ACCOUNT_ISSUER === undefined
+            ? { token: 'f7b-account-token-sentinel-20261112' }
+            : {
+                version: 1,
+                token: 'f7b-account-token-sentinel-20261112',
+                issuer: process.env.C1_ACCOUNT_ISSUER,
+              },
+        },
       },
     ]
     // The shared lane reuses ONE dshHome across cases: snapshot every seed key

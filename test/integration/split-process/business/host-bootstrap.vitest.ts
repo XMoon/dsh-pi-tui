@@ -118,6 +118,7 @@ test('admits the installed Host composition and refuses missing required owners'
     expect(ownerRows(ready, 'piTuiHostRuntime')).toEqual(['split-host-pi-tui-runtime'])
     expect(ownerRows(ready, 'workspaceRegistry')).toEqual(['workspace'])
     expect(ownerRows(ready, 'workspaceController')).toEqual(['workspace-controller'])
+    expect(ownerRows(ready, 'deepseekAccount')).toEqual(['deepseek-account'])
     expect(ownerRows(ready, 'performance')).toEqual(['pi-tui-performance-host'])
     expect(ownerRows(ready, 'visualTools')).toEqual(['pi-tui-visual-tools'])
     expect(ownerRows(ready, 'directoryPicker')).toHaveLength(1)
@@ -140,6 +141,7 @@ test('admits the installed Host composition and refuses missing required owners'
       'connection-disabled',
       'session-controller-disabled',
       'workspace-controller-disabled',
+      'deepseek-account-disabled',
     ] as const) {
       const [attempt] = await scene.startHostAttempts({ mode })
       expect(attempt, `the ${mode} attempt was not registered`).toBeDefined()

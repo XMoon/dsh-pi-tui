@@ -157,7 +157,7 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
     '- insert:',
     '    - id: split-process-host-work',
     `      name: '${pathToFileURL(fixturePath).href}'`,
-    `      inject: [llm, tools, jobs, subagents, agents, typertGateway, connection, skills${options.shellPolicyPatches === true ? ', settings' : ''}${options.fileProbe === true || options.imageProbe === true ? ', attachments' : ''}${options.imageProbe === true ? ', agentDefaultModel' : ''}${options.markdownProbe === true ? ', workingDirectory' : ''}${options.webSettingsProbe === true ? ', settings, credentials' : ''}${options.mcpManagerProbe === true ? ', mcpManager' : ''}]`,
+    `      inject: [llm, tools, jobs, subagents, agents, typertGateway, connection, skills${options.officialAuthorization === true ? ', authorization' : ''}${options.officialCredentials === true ? ', credentials' : ''}${options.shellPolicyPatches === true ? ', settings' : ''}${options.fileProbe === true || options.imageProbe === true ? ', attachments' : ''}${options.imageProbe === true ? ', agentDefaultModel' : ''}${options.markdownProbe === true ? ', workingDirectory' : ''}${options.webSettingsProbe === true ? ', settings, credentials' : ''}${options.mcpManagerProbe === true ? ', mcpManager' : ''}]`,
     ...(historyExtraPath === undefined ? [] : [
       '    - id: host-history-search-extra',
       `      name: '${pathToFileURL(historyExtraPath).href}'`,

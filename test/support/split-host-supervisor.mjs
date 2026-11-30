@@ -31,7 +31,7 @@ import { userInfo } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { waitForEntryClose } from './entry-close.mjs'
 
@@ -195,6 +195,12 @@ let exchangeCookie
 let readJsonFile
 let processC1Work
 let processC1WorkKind
+let processBrowserIntent = false
+let accountBrowserModule
+let accountPlatform
+let accountPlatformPatchText
+let accountBrowser
+let accountHostHold
 const SUPERVISOR_DIR = fileURLToPath(new URL('.', import.meta.url))
 const PROCESS_PTY_OWNER = fileURLToPath(new URL('./split-process-pty-owner.mjs', import.meta.url))
 const PROCESS_HOST_SCENARIOS = new Set([
@@ -205,6 +211,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'client-file-upload', 'host-command-attachments',
   'history-search', 'history-queue',
   'model-defaults', 'session-policy', 'session-policy-replay',
+  'f7a-authorization', 'f7b-credential-records', 'account-composition',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
@@ -270,9 +277,13 @@ process.on('disconnect', () => {
   // preserveRoot only decides whether the diagnostic directory survives. It
   // never permits leaving an in-flight compensation (or a not-yet-started one)
   // without joining its real terminal.
-  const settle = cleanupPromise !== undefined
+  const accountClose = closeAccountSceneResources('worker-ipc-disconnect')
+  const settle = (cleanupPromise !== undefined
     ? cleanupPromise
-    : closeLifecycle('worker-ipc-disconnect')
+    : closeLifecycle('worker-ipc-disconnect')).then(async result => {
+      await accountClose
+      return result
+    })
   void settle.then(
     result => { process.exit(result.clean && !preserveRoot ? 0 : 1) },
     () => { process.exit(1) },
@@ -584,6 +595,38 @@ function killProcessHost(handle, signal, reason) {
     if (error?.code !== 'ESRCH') {
       throw new Error(`${reason}: the owned Host group ${String(handle.child.pid)} could not be signalled (${String(error?.code ?? 'unknown')})`)
     }
+  }
+}
+
+async function releaseAccountHostHold(reason) {
+  if (accountHostHold === undefined) return
+  const held = accountHostHold
+  const observation = readKernelProcess(held.pid)
+  if (observation.kind === 'alive') {
+    if (serializeKernelIdentity(observation.identity) !== held.birth) {
+      throw new Error(`${reason}: the held Host birth changed before SIGCONT`)
+    }
+    process.kill(held.pid, 'SIGCONT')
+  } else if (observation.kind !== 'gone') {
+    throw new Error(`${reason}: the held Host kernel state is unknown`)
+  }
+  accountHostHold = undefined
+  appendNote('account-host-carrier-gap-released', { reason, pid: held.pid })
+}
+
+async function closeAccountSceneResources(reason) {
+  await releaseAccountHostHold(reason)
+  if (accountBrowser !== undefined) {
+    const browser = accountBrowser
+    accountBrowser = undefined
+    await browser.close()
+    appendNote('account-browser-closed', { reason })
+  }
+  if (accountPlatform !== undefined) {
+    const platform = accountPlatform
+    accountPlatform = undefined
+    await platform.close()
+    appendNote('account-platform-closed', { reason })
   }
 }
 
@@ -2744,6 +2787,7 @@ async function cleanup(reason, options = {}) {
         throw new Error(`${reason}: the profile install did not settle within 600000ms; the Scene is NOT_QUIESCED`)
       }
     }
+    await closeAccountSceneResources(reason)
     writeReceipt({
       phase: 'CLEANUP_STARTED',
       notes: [...(receipt?.notes ?? []), { event: 'cleanup-started', detail: { reason }, at: now() }],
@@ -2902,6 +2946,18 @@ async function cleanup(reason, options = {}) {
       } else {
         await reclaimClientFallbackHosts(`cleanup:${reason}:client`)
       }
+      try {
+        await releaseAccountHostHold(`cleanup:${reason}`)
+        if (accountBrowser !== undefined) {
+          const browser = accountBrowser
+          accountBrowser = undefined
+          await browser.close()
+          appendNote('account-browser-closed', { reason: `cleanup:${reason}` })
+        }
+      } catch (error) {
+        clean = false
+        appendNote('account-browser-cleanup-failed', { reason: boundedError(error) })
+      }
       for (const handle of [...hosts].reverse()) {
         try {
           // A leader whose OS process already exited is not a live target: its
@@ -2927,6 +2983,17 @@ async function cleanup(reason, options = {}) {
         }
       }
       activeHost = undefined
+      if (accountPlatform !== undefined) {
+        const platform = accountPlatform
+        accountPlatform = undefined
+        try {
+          await platform.close()
+          appendNote('account-platform-closed', { reason: `cleanup:${reason}` })
+        } catch (error) {
+          clean = false
+          appendNote('account-platform-cleanup-failed', { reason: boundedError(error) })
+        }
+      }
       if (scene !== undefined) {
         // Only the supervisor owns the scene root. A worker crash may leave a
         // tui-test Client behind; the official record files are re-read BEFORE
@@ -3907,6 +3974,14 @@ async function handleBootstrapProcess(message) {
     throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS requires the expected candidate SHA256')
   }
   const tmpBase = validateTmpBase(message.tmpBase)
+  if (message.browser !== undefined && message.browser !== true) {
+    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS browser intent must be omitted or true')
+  }
+  processBrowserIntent = message.browser === true
+  if (processBrowserIntent) {
+    accountBrowserModule = await import(pathToFileURL(join(SUPERVISOR_DIR, 'split-process-account-browser.mjs')).href)
+    accountBrowserModule.assertAccountBrowserInput()
+  }
   // The resource owner mirrors the Worker wrapper's canonical-input contract: a
   // symlink alias is refused BEFORE any receipt, root or install exists. The
   // historical validators keep resolving aliases for their other consumers.
@@ -4856,7 +4931,52 @@ async function handleStartHost(message) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST does not allow transitioning from ${String(hosts.at(-1)?.scenario)} to ${String(scenario)}`)
       }
     }
-    if (scenario !== undefined) {
+    const needsAccountPlatform = scenario === 'f7b-credential-records' || scenario === 'account-composition'
+    let accountPatchPath
+    if (needsAccountPlatform) {
+      if (accountBrowserModule === undefined) {
+        accountBrowserModule = await import(pathToFileURL(join(SUPERVISOR_DIR, 'split-process-account-browser.mjs')).href)
+      }
+      accountPlatform = accountBrowserModule.createAccountPlatform({
+        expectedDshVersion: processCandidate.targetDshVersion,
+        onCheckpoint: (point, detail) => {
+          appendNote(point, { ...detail, workerPid: receipt.worker?.pid, workerPpid: receipt.worker?.ppid, workerBirth: receipt.worker?.birth })
+          writeReceipt({
+            accountBrowser: {
+              ...(receipt.accountBrowser ?? {}),
+              point,
+              ...detail,
+              ...accountBrowser?.observation(),
+              workerPid: receipt.worker?.pid,
+            },
+          })
+        },
+      })
+      const platformOrigin = await accountPlatform.start()
+      env.C1_ACCOUNT_ISSUER = platformOrigin
+      accountPatchPath = join(workRoot, `${scenario}-platform.patch.yml`)
+      accountPlatformPatchText = [
+        '- id: deepseek-account',
+        '  config:',
+        `    platformOrigin: '${platformOrigin}'`,
+        `    inferenceOrigin: '${platformOrigin}'`,
+        `    harnessOrigin: '${platformOrigin}'`,
+        `    baseURL: '${platformOrigin}/anthropic'`,
+        '    allowLoopbackHttp: true',
+        '    requestTimeoutMs: 3000',
+        '    attemptTimeoutMs: 120000',
+        '    logoutMaxRetries: 0',
+        '- id: llm-deepseek-account',
+        '  config:',
+        `    baseURL: '${platformOrigin}/anthropic'`,
+        '    modelsTimeoutMs: 3000',
+        '- id: ui-settings-general',
+        '  config:',
+        "    welcomeNoticeVersion: '2026-09-28.1'",
+        '',
+      ].join('\n')
+    }
+    if (scenario !== undefined && scenario !== 'account-composition') {
       const fixtureKind = scenario === 'shell-execution' || scenario === 'shell-sandbox' || scenario === 'shell-lifecycle'
         ? 'shell-policy'
         : scenario === 'client-file-upload' || scenario === 'host-command-attachments'
@@ -4878,7 +4998,9 @@ async function handleStartHost(message) {
               ? { historyExtra: true }
               : fixtureKind === 'model-defaults'
                 ? { keepBaseDefaultModel: true }
-                : {}
+                : scenario === 'f7a-authorization' || scenario === 'f7b-credential-records'
+                  ? { officialAuthorization: true, officialCredentials: true }
+                  : {}
         processC1Work = writeC1WorkFixture(scene.installation.profileDir, scene.workDir, fixtureOptions)
         processC1WorkKind = fixtureKind
       }
@@ -4888,6 +5010,7 @@ async function handleStartHost(message) {
         : join(scene.workDir, `c1-workload-${workloadLabel}`)
       mkdirSync(workloadRoot, { recursive: true, mode: 0o700 })
       if (scenario === 'job') jobWorkRoot = workloadRoot
+      if (scenario === 'account-composition') env.C1_WORK_ROOT = workloadRoot
       const c1Selector = scenario === 'shell-execution' || scenario === 'shell-sandbox' || scenario === 'shell-lifecycle'
         ? 'f1-shell'
         : scenario === 'client-file-upload'
@@ -4903,7 +5026,13 @@ async function handleStartHost(message) {
                   : scenario === 'session-policy-replay'
                     ? 'session-policy-f8-replay'
                     : scenario
-      env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.patchPath
+      if (accountPatchPath === undefined) {
+        env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.patchPath
+      } else {
+        const basePatch = readFileSync(processC1Work.patchPath, 'utf8').trimEnd()
+        writeFileSync(accountPatchPath, `${basePatch}\n${accountPlatformPatchText}`, { mode: 0o600 })
+        env.SPLIT_PROCESS_EXTRA_PATCH = accountPatchPath
+      }
       env.C1_SCENARIO = c1Selector
       env.C1_WORK_ROOT = workloadRoot
       if (scenario === 'model-defaults') {
@@ -5028,6 +5157,11 @@ async function handleStartHost(message) {
         cancelAgentBarrierPath = join(workloadRoot, 'approval-cancel.release')
         env.C1_CANCEL_AGENT = cancelAgentBarrierPath
       }
+    }
+    if (accountPatchPath !== undefined && env.SPLIT_PROCESS_EXTRA_PATCH !== accountPatchPath) {
+      const basePatch = readFileSync(env.SPLIT_PROCESS_EXTRA_PATCH, 'utf8').trimEnd()
+      writeFileSync(accountPatchPath, `${basePatch}\n${accountPlatformPatchText}`, { mode: 0o600 })
+      env.SPLIT_PROCESS_EXTRA_PATCH = accountPatchPath
     }
   } else {
     source = message.source ?? 'profile'
@@ -5297,6 +5431,108 @@ async function handleHostStatus(message) {
   const handle = activeHost
   if (handle === undefined || handle.hostId !== message.hostId) throw new Error('HOST_STATUS: unknown hostId')
   return await queryHostStatus(handle)
+}
+
+function requireAccountSceneHost(message, label) {
+  if (scene?.kind !== 'process') throw new Error(`${label}: no process Scene`)
+  const handle = activeHost
+  if (handle === undefined || handle.hostId !== message.hostId) throw new Error(`${label}: unknown hostId`)
+  if (handle.exited) throw new Error(`${label}: Host already exited`)
+  if (accountPlatform === undefined) throw new Error(`${label}: this Host has no controlled Account Platform`)
+  return handle
+}
+
+function accountBrowserOwner() {
+  if (accountBrowser === undefined) {
+    if (accountBrowserModule === undefined) throw new Error('ACCOUNT_BROWSER_ACTION: the Browser owner module is not loaded')
+    accountBrowser = accountBrowserModule.createAccountBrowser({
+      platform: accountPlatform,
+      captureKernelIdentity: pid => workerKernelBirth(pid) ?? null,
+      onCheckpoint: (point, detail) => {
+        appendNote(point, { ...detail, workerPid: receipt.worker?.pid, workerPpid: receipt.worker?.ppid, workerBirth: receipt.worker?.birth })
+        writeReceipt({ accountBrowser: { ...(receipt.accountBrowser ?? {}), point, ...detail, ...accountBrowser?.observation(), workerPid: receipt.worker?.pid } })
+      },
+    })
+  }
+  return accountBrowser
+}
+
+async function handleAccountPlatformObservation(message) {
+  requireAccountSceneHost(message, 'ACCOUNT_PLATFORM_OBSERVATION')
+  const facts = accountPlatform.observation()
+  writeReceipt({ accountPlatform: facts })
+  return facts
+}
+
+async function handleAccountBrowserAction(message) {
+  const handle = requireAccountSceneHost(message, 'ACCOUNT_BROWSER_ACTION')
+  const action = message.action
+  if (action === null || typeof action !== 'object') throw new Error('ACCOUNT_BROWSER_ACTION: action must be an object')
+  if (action.kind === 'prepare') {
+    if (!processBrowserIntent) throw new Error('ACCOUNT_BROWSER_ACTION: this Scene has no browser intent')
+    return await accountBrowserOwner().prepare()
+  }
+  if (action.kind === 'complete-oauth') {
+    if (typeof action.authorizeUrl !== 'string') throw new Error('ACCOUNT_BROWSER_ACTION: authorizeUrl must be a string')
+    const url = new URL(action.authorizeUrl)
+    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') {
+      throw new Error('ACCOUNT_BROWSER_ACTION: authorizeUrl must be a loopback HTTP URL')
+    }
+    return {
+      completed: await accountBrowserOwner().completeOAuth(action.authorizeUrl, { holdRequest: action.holdRequest === true }),
+    }
+  }
+  if (action.kind === 'web-menu') {
+    if (!processBrowserIntent) throw new Error('ACCOUNT_BROWSER_ACTION: this Scene has no browser intent')
+    const files = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
+    const launch = JSON.parse(readFileSync(join(files.scopeDir, 'launch.json'), 'utf8'))
+    const authenticated = new URL(launch.connectUrl)
+    authenticated.pathname = '/'
+    authenticated.hash = ''
+    if (authenticated.origin !== handle.ready.localHost.origin) {
+      throw new Error('ACCOUNT_BROWSER_ACTION: Web launch material does not match the authenticated Host')
+    }
+    return await accountBrowserOwner().readWebAccountMenu(authenticated.href)
+  }
+  throw new Error(`ACCOUNT_BROWSER_ACTION: unsupported action ${JSON.stringify(action.kind)}`)
+}
+
+async function handleAccountCallback(message) {
+  const handle = requireAccountSceneHost(message, 'ACCOUNT_CALLBACK_CONTROL')
+  if (message.control !== 'wrong-state' && message.control !== 'wrong-code') {
+    throw new Error('ACCOUNT_CALLBACK_CONTROL: unsupported callback control')
+  }
+  const origin = handle.ready?.localHost?.origin
+  if (typeof origin !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/u.test(origin)) {
+    throw new Error('ACCOUNT_CALLBACK_CONTROL: the Host has no authenticated loopback origin')
+  }
+  const response = await accountPlatform.callback(message.control, origin)
+  return { control: message.control, status: response.status }
+}
+
+async function handleHoldAccountHost(message) {
+  const handle = requireAccountSceneHost(message, 'HOLD_ACCOUNT_HOST_FOR_CARRIER_GAP')
+  if (accountHostHold !== undefined) throw new Error('HOLD_ACCOUNT_HOST_FOR_CARRIER_GAP: a Host is already held')
+  assertProcessHostSignalOwnership(handle, 'HOLD_ACCOUNT_HOST_FOR_CARRIER_GAP')
+  process.kill(handle.child.pid, 'SIGSTOP')
+  accountHostHold = {
+    hostId: handle.hostId,
+    pid: handle.child.pid,
+    birth: handle.birth,
+  }
+  const facts = { ...accountHostHold, held: true }
+  appendNote('account-host-carrier-gap-held', facts)
+  writeReceipt({ accountHostHold: facts })
+  return facts
+}
+
+async function handleReleaseAccountHost(message) {
+  const handle = requireAccountSceneHost(message, 'RELEASE_ACCOUNT_HOST_CARRIER_GAP')
+  if (accountHostHold === undefined || accountHostHold.hostId !== handle.hostId) {
+    throw new Error('RELEASE_ACCOUNT_HOST_CARRIER_GAP: this Host is not held')
+  }
+  await releaseAccountHostHold('RELEASE_ACCOUNT_HOST_CARRIER_GAP')
+  writeReceipt({ accountHostHold: null })
 }
 
 async function handleUpgradeReleaseHeldTurn(message) {
@@ -11161,6 +11397,19 @@ async function handleFinalize(message) {
       hostStopError = hostStopError ?? error
     }
   }
+  // The Account carrier gap and Browser are released before the Host stop: a
+  // stopped Host cannot answer the browser callback or a held navigation.
+  try {
+    await releaseAccountHostHold('FINALIZE')
+    if (accountBrowser !== undefined) {
+      const browser = accountBrowser
+      accountBrowser = undefined
+      await browser.close()
+      appendNote('account-browser-closed', { reason: 'FINALIZE' })
+    }
+  } catch (error) {
+    hostStopError = hostStopError ?? error
+  }
   // A failed native Client close must not prevent the final Host reclaim.
   if (activeHost !== undefined) {
     try {
@@ -11182,6 +11431,16 @@ async function handleFinalize(message) {
       } catch (error) {
         hostStopError = hostStopError ?? error
       }
+    }
+  }
+  if (accountPlatform !== undefined) {
+    const platform = accountPlatform
+    accountPlatform = undefined
+    try {
+      await platform.close()
+      appendNote('account-platform-closed', { reason: 'FINALIZE' })
+    } catch (error) {
+      hostStopError = hostStopError ?? error
     }
   }
   if (scene?.kind !== 'process' && message.clientsClosed !== true) {
@@ -11375,6 +11634,7 @@ const HOST_ATTEMPT_MODES = new Set([
   'scratch-removal-failure',
   'early-exit',
   'stop-during-publication',
+  'deepseek-account-disabled',
 ])
 
 const QUALIFICATION_CLIENT_MODES = new Set([
@@ -11423,6 +11683,7 @@ const HOST_ATTEMPT_PATCHES = new Map([
   ['connection-disabled', '- id: split-host-connection\n  disabled: true\n'],
   ['session-controller-disabled', '- id: split-host-session-controller\n  disabled: true\n'],
   ['workspace-controller-disabled', '- id: workspace-controller\n  disabled: true\n'],
+  ['deepseek-account-disabled', '- id: deepseek-account\n  disabled: true\n'],
 ])
 
 /** The bounded set of secret/path fields never carried into a Worker fact. */
@@ -12721,6 +12982,9 @@ async function validateHostAttemptTerminal(handle, exit) {
   } else if (mode === 'workspace-controller-disabled') {
     expect(/expected exactly one active workspaceController owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
     expect(failure.services?.workspaceController !== true, 'the refused Host reported a live workspaceController service')
+  } else if (mode === 'deepseek-account-disabled') {
+    expect(/expected exactly one active deepseekAccount owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
+    expect(failure.services?.deepseekAccount !== true, 'the refused Host reported a live deepseekAccount service')
   } else if (mode === 'host-runtime-absent') {
     expect(/expected exactly one active piTuiHostRuntime owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
     const markers = entryStderrMarkers(handle)
@@ -14194,6 +14458,31 @@ async function dispatch(message) {
       case 'HOST_STATUS': {
         const payload = await handleHostStatus(message)
         if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACCOUNT_PLATFORM_OBSERVATION': {
+        const payload = await handleAccountPlatformObservation(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACCOUNT_BROWSER_ACTION': {
+        const payload = await handleAccountBrowserAction(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACCOUNT_CALLBACK_CONTROL': {
+        const payload = await handleAccountCallback(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'HOLD_ACCOUNT_HOST_FOR_CARRIER_GAP': {
+        const payload = await handleHoldAccountHost(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RELEASE_ACCOUNT_HOST_CARRIER_GAP': {
+        await handleReleaseAccountHost(message)
+        if (requestId !== undefined) reply(requestId, { released: true })
         break
       }
       case 'START_HOST_ATTEMPTS': {
