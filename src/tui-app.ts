@@ -25741,7 +25741,6 @@ export class TuiApp {
         // stack as a live settlement. The deferred record then carries only
         // the CLEAR that must wait for the re-presented screen.
         if (hold.remember) this.memoryRecall?.remember(hold.text, officialRequestId)
-        if (hostAccepted && hold.remember) this.memoryRecall?.takeReseedNeeded()
         this.deferredAcceptedSettle = { text: hold.text, remember: hold.remember }
       }
       return
@@ -25766,7 +25765,6 @@ export class TuiApp {
         this.restoreEditorRecall(true)
         this.refreshComposerPlaceholder()
       }
-      if (hostAccepted && hold.remember) this.memoryRecall?.takeReseedNeeded()
       this.clearSubmittedDraft()
       this.resetEditorMode()
     }

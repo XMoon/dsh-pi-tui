@@ -2331,22 +2331,26 @@ export function applyRunnerWithRuntime(
      */
     let recallSeedAbort: AbortController | undefined
     let recallSeedFlight = 0
+    /** One deferred reproof, consumed by the next seed admission. */
+    let recallReseedAfterFlight = false
     let recallSeedGenerationUnsubscribe: (() => void) | undefined
     let remoteDirectoryPreference: {
       readonly capture: ReturnType<typeof createRemoteHistoryOpenScope>
       readonly unsubscribeCapture: () => void
       readonly unsubscribePreference: () => void
     } | undefined
-    const retireRemoteDirectoryPreference = (): void => {
+    const retireRemoteDirectoryPreference = (reseat = true): void => {
       const lease = remoteDirectoryPreference
       if (lease === undefined) return
       remoteDirectoryPreference = undefined
+      const revoked = inputRecall?.revokeDirectory(false) === true
       lease.unsubscribePreference()
       lease.unsubscribeCapture()
       lease.capture.dispose()
+      if (revoked && reseat && !cleanedUp) surface.display.reseedInputRecall()
     }
-    const cancelRemoteRecallSeed = (): void => {
-      retireRemoteDirectoryPreference()
+    const cancelRemoteRecallSeed = (reseat = true): void => {
+      retireRemoteDirectoryPreference(reseat)
       recallSeedAbort?.abort()
       recallSeedAbort = undefined
     }
@@ -2382,6 +2386,9 @@ export function applyRunnerWithRuntime(
       if (inputRecall === undefined || port === undefined || sessionFacts === undefined
         || cleanedUp || lifecycleController.signal.aborted) return
       cancelRemoteRecallSeed()
+      // A deferred reproof from a refold or an in-flight acceptance is consumed
+      // by THIS admission, never scheduled again when the old flight settles.
+      recallReseedAfterFlight = false
       const flight = ++recallSeedFlight
       const ownerGeneration = ownership.generation()
       const carrier = recallCarrierOf(sessionId)
@@ -2389,12 +2396,17 @@ export function applyRunnerWithRuntime(
       const controller = new AbortController()
       recallSeedAbort = controller
       const signal = AbortSignal.any([controller.signal, lifecycleController.signal])
+      // The ORIGINAL Session seed keeps the existing same-scope merge contract:
+      // owner/carrier currentness only. Acceptance disqualifies only the OPTIONAL
+      // directory borrow below, never already-admitted Host history.
       const isOwnerCurrent = (): boolean => !cleanedUp
         && ownership.currentSessionId() === sessionId
         && ownership.generation() === ownerGeneration
-        && inputRecall.hostAcceptanceEpoch() === acceptedEpoch
         && Object.is(recallCarrierOf(sessionId).connection, carrier.connection)
         && Object.is(recallCarrierOf(sessionId).binding, carrier.binding)
+      const isBorrowCurrent = (): boolean => isOwnerCurrent()
+        && inputRecall.hostAcceptanceEpoch() === acceptedEpoch
+        && sessionFacts.mainViewRetained(sessionId)
       const isCurrent = (): boolean => isOwnerCurrent()
         && recallSeedAbort === controller
         && flight === recallSeedFlight
@@ -2415,10 +2427,10 @@ export function applyRunnerWithRuntime(
               }
               inputRecall.applySeed(answer.items, sessionId)
               surface.display.reseedInputRecall()
-              if (answer.items.length === 0 && port.readBlankDirectoryRecall !== undefined) {
+              if (answer.items.length === 0 && port.readBlankDirectoryRecall !== undefined && isBorrowCurrent()) {
                 directoryCapture = createRemoteHistoryOpenScope({
                   sessionId,
-                  isScopeCurrent: isOwnerCurrent,
+                  isScopeCurrent: isBorrowCurrent,
                   sessionFacts,
                   workspaceFacts: backend.sessionWorkspaceFacts,
                   workspaceIntent: undefined,
@@ -2437,7 +2449,11 @@ export function applyRunnerWithRuntime(
                     reject(signal.reason instanceof Error ? signal.reason : new Error('directory recall capture aborted'))
                   }
                   const settled = (): void => {
-                    if (!capture.directory().available && capture.isCurrent()) return
+                    const state = capture.directory()
+                    // Only `directory-checking` is a pending state. A terminal
+                    // unavailable reason must settle the wait, not hold the
+                    // flight and its observations until an unrelated abort.
+                    if (!state.available && state.reason === 'directory-checking' && capture.isCurrent()) return
                     cleanup()
                     resolve()
                   }
@@ -2463,11 +2479,11 @@ export function applyRunnerWithRuntime(
                       }
                     })
                     const unsubscribePreference = inputRecall.subscribe(() => {
-                      if (inputRecall.directoryPreference() === undefined) retireRemoteDirectoryPreference()
+                      if (inputRecall.directoryPreference() === undefined) retireRemoteDirectoryPreference(false)
                     })
                     remoteDirectoryPreference = { capture, unsubscribeCapture, unsubscribePreference }
                     directoryCapture = undefined
-                    if (!isOwnerCurrent() || !capture.isCurrent()) return
+                    if (!isCurrent() || !isBorrowCurrent() || !capture.isCurrent()) return
                     inputRecall.applyDirectory(directory.items, sessionId, cwd)
                     surface.display.reseedInputRecall()
                     return
@@ -2492,9 +2508,12 @@ export function applyRunnerWithRuntime(
           if (signal.aborted || error instanceof RemoteHistorySearchSupersededError) return
           diag.warn('remote session recall read failed', { session: sessionId, error: safeErrorMessage(error) })
         } finally {
+          const reproofNeeded = recallReseedAfterFlight && recallSeedAbort === controller
           if (recallSeedAbort === controller) recallSeedAbort = undefined
           unsubscribeDirectory?.()
           directoryCapture?.dispose()
+          if (reproofNeeded && !cleanedUp && ownership.currentSessionId() === sessionId
+            && ownership.generation() === ownerGeneration) scheduleRemoteRecallSeed(sessionId)
         }
       }, { diag, sessionId: () => sessionId })
     }
@@ -2537,6 +2556,7 @@ export function applyRunnerWithRuntime(
       herdrReporter?.setQualified(false)
       disposeRemoteInitRetry()
       cancelRemoteRecallSeed()
+      recallReseedAfterFlight = false
       // Keep the generation observer alive across owner/init replacement: it
       // IS the root's rollover signal. It is released only at the final
       // lifecycle abort, where the same disposal also runs.
@@ -2599,6 +2619,13 @@ export function applyRunnerWithRuntime(
             const refoldOwner = ownership.owner()
             const refoldGeneration = ownership.generation()
             if (cleanedUp || handle === undefined || sessionId === undefined || refoldOwner === undefined) return
+            // A recovery reconcile can reveal facts the early Session seed
+            // never saw, but only an INSTALLED borrow owns stale proof to
+            // retire. An initial/paging refold must not cancel the first seed.
+            if (remoteRefoldRequest.measure && remoteDirectoryPreference !== undefined) {
+              cancelRemoteRecallSeed()
+              recallReseedAfterFlight = true
+            }
             // The old window's working-fold proof is VOID: rehydrateFromWindow
             // re-seeds it from the NEW window's fold.
             invalidateWorkingFold()
@@ -2623,6 +2650,7 @@ export function applyRunnerWithRuntime(
                 && ownership.generation() === refoldGeneration) {
                 sessionRuntime.markLiveHydrateReady(refoldOwner, refoldGeneration, outcome.proof.generation)
                 backend.catalog.models.markSessionCurrent?.(sessionId)
+                if (recallReseedAfterFlight) scheduleRemoteRecallSeed(sessionId)
               }
               return
             }
@@ -2744,7 +2772,13 @@ export function applyRunnerWithRuntime(
         onDurableEvent: (id, event) => {
           if (id === sessionId && isAcceptedHostInput(event)) {
             if (inputRecall?.revokeDirectory() === true) surface.display.reseedInputRecall()
-            if (inputRecall?.takeReseedNeeded() === true) scheduleRemoteRecallSeed(sessionId)
+            if (inputRecall?.takeReseedNeeded() === true) {
+              // Do not cancel an original Host seed just because acceptance
+              // landed: it still owns legitimate older rows. Let it settle,
+              // then run exactly one replacement read with the new facts.
+              if (recallSeedAbort === undefined) scheduleRemoteRecallSeed(sessionId)
+              else recallReseedAfterFlight = true
+            }
           }
           // The discardable working fold advances FIRST: the SAME event's
           // matched compaction settle (inside routeSessionEvent) must observe

@@ -1775,8 +1775,7 @@ test('a peer acceptance during the held Directory read prevents the stale ready 
     }, new AbortController().signal)
     await waitFor('the peer acceptance advances the main Host-acceptance epoch', () =>
       recall.hostAcceptanceEpoch() === 1
-      && hostEventTexts(host, mainId, 'agent/inbox/spliced').some(value => value.includes(peerPrompt))
-      && recall.snapshot().includes(peerPrompt), 20_000)
+      && hostEventTexts(host, mainId, 'agent/inbox/spliced').some(value => value.includes(peerPrompt)), 20_000)
 
     releaseRead()
     await waitFor('the held stale answer returned to the old flight', () => returned, 10_000)
@@ -1786,6 +1785,8 @@ test('a peer acceptance during the held Directory read prevents the stale ready 
     assert.equal(recall.directoryPreference(), undefined, 'the stale ready cannot install a Directory preference')
     assert.equal(recall.snapshot().includes(seedPrompt), false, 'the stale ready cannot install borrowed rows')
     assert.equal(editor.getInputHistory().includes(seedPrompt), false, 'the editor never mirrors the stale borrow')
+    await waitFor('the deferred reproof admits the peer acceptance', () =>
+      recall.snapshot().includes(peerPrompt), 20_000)
 
     fixture.vt.sendInput(ownPrompt)
     await fixture.vt.waitForRender()
@@ -1909,6 +1910,176 @@ test('a local Host acceptance during the held Directory read fences the released
     assert.ok(rows.every(row => !JSON.stringify(row).includes(seedPrompt)), 'the stale Directory seed is not a Session result')
   } finally {
     releaseRead()
+    await fixture.dispose()
+  }
+})
+
+test('an original Session seed held across local acceptance merges old Host rows with own exactly once', async (t) => {
+  const life = testLifecycle(t)
+  const mainId = 'rbs-h1-held-original-seed'
+  const presetId = 'rbs-h1-held-original-seed-preset'
+  const oldPrompt = 'held-original prompt 1'
+  const ownPrompt = 'local own acceptance while the original seed is held'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  seedTurns(host.ctx.sessions.get(SessionId(mainId)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+  }, 1, 1, 'held-original')
+  let releaseSeed!: () => void
+  const seedGate = new Promise<void>(resolve => { releaseSeed = resolve })
+  life.defer(() => releaseSeed())
+  let seedReads = 0
+  let held = false
+  let heldAnswer: unknown
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: presentation => {
+      const port = presentation.historySearch as unknown as {
+        readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+      }
+      const realRead = port.readSessionRecall
+      port.readSessionRecall = async function heldOriginalSeed(request, signal) {
+        const answer = await realRead.call(this, request, signal)
+        if (request.sessionId !== mainId) return answer
+        seedReads += 1
+        if (!held) {
+          held = true
+          heldAnswer = answer
+          await seedGate
+        }
+        return answer
+      }
+      life.defer(() => { port.readSessionRecall = realRead })
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  try {
+    await waitFor('the original Session seed answer is held', () => held, 20_000)
+    assert.equal((heldAnswer as { kind?: string }).kind, 'ready')
+    assert.ok(JSON.stringify(heldAnswer).includes(oldPrompt), 'the held original answer contains the old Host row')
+    assert.deepEqual([...editor.getInputHistory()], [], 'the held original seed is not visible yet')
+
+    fixture.vt.sendInput(ownPrompt)
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitFor('local Host acceptance is remembered while the original seed remains held', () =>
+      recall.snapshot().length === 1
+      && recall.snapshot()[0] === ownPrompt
+      && hostEventTexts(host, mainId, 'agent/inbox/spliced').some(value => value.includes(ownPrompt)), 20_000)
+    assert.equal(seedReads, 1, 'acceptance does not cancel the already-admitted original Session seed')
+
+    releaseSeed()
+    await waitFor('the original seed merges and the deferred replacement read runs', () =>
+      seedReads >= 2
+      && recall.snapshot().includes(oldPrompt)
+      && recall.snapshot().includes(ownPrompt), 20_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual([...recall.snapshot()], [ownPrompt, oldPrompt],
+      'the original Host rows and local own occurrence merge once in newest-first order')
+    assert.deepEqual([...editor.getInputHistory()], [ownPrompt, oldPrompt],
+      'the real editor mirror has no duplicate own or old Host row')
+  } finally {
+    releaseSeed()
+    await fixture.dispose()
+  }
+})
+
+test('a terminal unavailable blank-seed Inspector skips Directory recall and releases its cwd subscription', async (t) => {
+  const life = testLifecycle(t)
+  const mainId = 'rbs-h1-terminal-inspector'
+  const presetId = 'rbs-h1-terminal-inspector-preset'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  let blankSeedObserved = false
+  let faultDelivered = false
+  let blankDirectoryReads = 0
+  let inspectorDisposes = 0
+  let latestMainSubscription: { released: boolean } | undefined
+  let historySubscription: { released: boolean } | undefined
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async (presentation, aggregate) => {
+      const mainSession = host.ctx.sessions.get(SessionId(mainId))
+      assert.ok(mainSession)
+      assert.equal(await host.ctx.sessions.flush(mainSession), true)
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+        readBlankDirectoryRecall(request: { readonly sessionId: string; readonly cwd: string }, signal: AbortSignal): Promise<unknown>
+      }
+      const realSeed = port.readSessionRecall
+      port.readSessionRecall = async function observedSeed(request, signal) {
+        const answer = await realSeed.call(this, request, signal)
+        const value = answer as { kind?: string; items?: readonly unknown[] }
+        if (request.sessionId === mainId && value.kind === 'ready' && value.items?.length === 0) blankSeedObserved = true
+        return answer
+      }
+      const realBlankRead = port.readBlankDirectoryRecall
+      port.readBlankDirectoryRecall = function countedBlankRead(request, signal) {
+        blankDirectoryReads += 1
+        return realBlankRead.call(this, request, signal)
+      }
+      const facts = presentation.sessionFacts
+      const realSubscribe = facts.subscribeWorkingDirectory
+      facts.subscribeWorkingDirectory = function observedWorkingDirectory(sessionId, listener) {
+        const unsubscribe = realSubscribe.call(this, sessionId, listener)
+        const entry = { released: false }
+        if (sessionId === mainId) latestMainSubscription = entry
+        return () => {
+          entry.released = true
+          unsubscribe?.()
+        }
+      }
+      const workspaceFacts = aggregate.selected.backend.sessionWorkspaceFacts
+      const realOpen = workspaceFacts.openInspector
+      if (realOpen === undefined) throw new Error('the real Remote workspace Inspector is unavailable')
+      workspaceFacts.openInspector = function terminalInspector(sessionId, onInvalidated) {
+        const inspector = realOpen.call(this, sessionId, onInvalidated)
+        if (sessionId !== mainId || !blankSeedObserved || faultDelivered) return inspector
+        faultDelivered = true
+        historySubscription = latestMainSubscription
+        return {
+          read: async () => ({ kind: 'unavailable' as const, message: 'terminal Inspector unavailable' }),
+          dispose: () => {
+            inspectorDisposes += 1
+            inspector.dispose()
+          },
+        }
+      }
+      life.defer(() => {
+        port.readSessionRecall = realSeed
+        port.readBlankDirectoryRecall = realBlankRead
+        facts.subscribeWorkingDirectory = realSubscribe
+        workspaceFacts.openInspector = realOpen
+      })
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  try {
+    await waitFor('the real blank Session seed is observed', () => blankSeedObserved, 20_000)
+    await waitFor('the terminal Inspector fault is delivered', () => faultDelivered, 20_000)
+    await waitFor('the terminal Inspector answer settles and releases the exact cwd subscription', () =>
+      inspectorDisposes === 1 && historySubscription?.released === true, 20_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(blankDirectoryReads, 0, 'terminal Inspector unavailability never starts the optional Directory read')
+    assert.equal(recall.directoryPreference(), undefined, 'terminal Inspector unavailability installs no borrow preference')
+    assert.deepEqual([...editor.getInputHistory()], [], 'the blank Session keeps an empty recall projection')
+    assert.ok(!fixture.vt.getViewport().join('\n').includes('↑↓ Directory history'),
+      'the real frame paints no Directory source cue')
+  } finally {
     await fixture.dispose()
   }
 })

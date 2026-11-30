@@ -1608,27 +1608,7 @@ export async function runHostHistorySearch(context) {
     await waitForComposerDraft(nClient, '', 'history H6 N sessionless composer', 120_000)
     const nSession = await openBlankSession(nClient, 'history H6 N /new', undefined)
     const nInitial = await assertBlankSessionPersistence(dshHome, nSession, directoryD, 'history H6 N initial')
-
-    // A real cold resume materializes the header-only Session in the Host's
-    // authoritative corpus before the Client seed starts. This is the same
-    // ordinary public Session id created above, not a synthetic blank fixture.
-    await scene.exitC1Client(nClient, 'history H6 N initial Client exit')
-    await scene.stopC1Host(h6Host.host)
-    h6Host = await scene.startC1Host('history-search', 'history blank-directory resumed host', {
-      DSH_HOME: h6Home,
-      DSH_PI_TUI_LOG: logF,
-      DSH_PI_TUI_LOG_LEVEL: 'debug',
-    })
-    host = h6Host
-    const resumedN = await scene.startC1Client('history H6 blank N cold resume', {
-      DSH_HOME: h6Home,
-      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
-    }, { cwd: directoryD })
-    nClient = resumedN.client
-    nClient.send(`/resume ${nSession}\r`)
-    await nClient.waitForScreen(nSession, 'history H6 N cold resume header', 120_000)
-    await clearResumeDraft(nClient, 'history H6 N cold resume draft')
-    await waitForComposerDraft(nClient, '', 'history H6 N cold resume composer', 120_000)
+    const nEditableBeforeRecall = ptyFrameWitness(nClient, await nClient.viewport(), ['session', '❯'])
     const nWitness = await blankDirectoryRecallSettled(nClient, requestPath, {
       sessionId: nSession, cwd: directoryD,
     }, 'history H6 N qualified directory witness')
@@ -1636,16 +1616,6 @@ export async function runHostHistorySearch(context) {
       `history H6 N: witness did not qualify the exact blank scope: ${JSON.stringify(blankWitnessEvidence(nWitness))}`)
     assert(JSON.stringify(nWitness.items.map(blankRecallIdentity)) === JSON.stringify(expectedD.map(blankRecallIdentity)),
       `history H6 N: directory witness changed order/identity or included E: ${JSON.stringify({ expectedD, actual: nWitness.items })}`)
-    await scene.exitC1Client(nClient, 'history H6 N coverage Client exit')
-    const nFinal = await scene.startC1Client('history H6 blank N final resume', {
-      DSH_HOME: h6Home,
-      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
-    }, { cwd: directoryD })
-    nClient = nFinal.client
-    nClient.send(`/resume ${nSession}\r`)
-    await nClient.waitForScreen(nSession, 'history H6 N final resume header', 120_000)
-    await clearResumeDraft(nClient, 'history H6 N final resume draft')
-    await waitForComposerDraft(nClient, '', 'history H6 N final resume composer', 120_000)
     await nClient.waitForScreen('↑↓ Directory history', 'history H6 N borrowed cue', 120_000)
     const nEditableFrame = ptyFrameWitness(nClient, await nClient.viewport(), ['↑↓ Directory history'])
     const nDirectoryResult = await restoreHistoryScope({
@@ -1734,44 +1704,7 @@ export async function runHostHistorySearch(context) {
       `history H6 M: /new did not publish a qualified blank scope: ${JSON.stringify(blankWitnessEvidence(mWitness))}`)
     assert(JSON.stringify(mWitness.items.map(blankRecallIdentity)) === JSON.stringify(expectedM.map(blankRecallIdentity)),
       `history H6 M: /new borrow changed order/identity or included E: ${JSON.stringify({ expectedM, actual: mWitness.items })}`)
-
-    // A real cold resume of the SAME new blank owner materializes its header in
-    // the authoritative corpus before the Client seed. It keeps /new as the
-    // publisher while removing a fresh Session's checkpoint race from the borrow.
-    await scene.exitC1Client(nClient, 'history H6 M first Client exit')
-    await scene.stopC1Host(h6Host.host)
-    h6Host = await scene.startC1Host('history-search', 'history blank-directory M resume host', {
-      DSH_HOME: h6Home,
-      DSH_PI_TUI_LOG: logF,
-      DSH_PI_TUI_LOG_LEVEL: 'debug',
-    })
-    host = h6Host
-    const mResumed = await scene.startC1Client('history H6 blank M cold resume', {
-      DSH_HOME: h6Home,
-      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
-    }, { cwd: directoryD })
-    nClient = mResumed.client
-    nClient.send(`/resume ${mSession}\r`)
-    await nClient.waitForScreen(mSession, 'history H6 M cold resume header', 120_000)
-    await clearResumeDraft(nClient, 'history H6 M cold resume draft')
-    await waitForComposerDraft(nClient, '', 'history H6 M cold resume composer', 120_000)
-    const mCoverage = await blankDirectoryRecallSettled(nClient, requestPath, {
-      sessionId: mSession, cwd: directoryD,
-    }, 'history H6 M cold coverage settled')
-    assert(mCoverage.kind === 'ready',
-      `history H6 M: cold coverage did not settle: ${JSON.stringify(blankWitnessEvidence(mCoverage))}`)
-    assert(JSON.stringify(mCoverage.items.map(blankRecallIdentity)) === JSON.stringify(expectedM.map(blankRecallIdentity)),
-      `history H6 M: cold coverage lost directory identity: ${JSON.stringify({ expectedM, actual: mCoverage.items })}`)
-    await scene.exitC1Client(nClient, 'history H6 M coverage Client exit')
-    const mFinal = await scene.startC1Client('history H6 blank M final resume', {
-      DSH_HOME: h6Home,
-      SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: requestPath,
-    }, { cwd: directoryD })
-    nClient = mFinal.client
-    nClient.send(`/resume ${mSession}\r`)
-    await nClient.waitForScreen(mSession, 'history H6 M final resume header', 120_000)
-    await clearResumeDraft(nClient, 'history H6 M final resume draft')
-    await waitForComposerDraft(nClient, '', 'history H6 M final resume composer', 120_000)
+    const mEditableBeforeRecall = ptyFrameWitness(nClient, await nClient.viewport(), ['session', '❯'])
     await nClient.waitForScreen('↑↓ Directory history', 'history H6 M borrowed cue', 120_000)
     const mDirectoryResult = await restoreHistoryScope({
       client: nClient, dshHome, sessionId: mSession, scope: '[Current Directory]',
@@ -1807,12 +1740,14 @@ export async function runHostHistorySearch(context) {
       candidateSha256: context.candidateSha256,
       hostPid: h6Host.ready.pid,
       hostInstanceId: h6Host.ready.localHost?.instanceId,
-      nClientPid: nFinal.ready.pid,
-      mClientPid: mFinal.ready.pid,
+      clientPid: nClientResult.ready.pid,
+      sameClient: nClient === nClientResult.client,
       directoryDDigest: sha256(directoryD),
       directoryEDigest: sha256(directoryE),
       frames: {
+        blankEditableBeforeRecall: { ...nEditableBeforeRecall, sessionId: nSession, counts: nInitial.counts },
         blankEditable: { ...nEditableFrame, sessionId: nSession, counts: nInitial.counts },
+        mEditableBeforeRecall: { ...mEditableBeforeRecall, sessionId: mSession, counts: mInitial.counts },
         ctrlRDirectory: { ...nDirectoryFrameWitness, sessionId: nSession, counts: nAfterRestore },
         acceptedSession: { ...nSessionFrameWitness, sessionId: nSession, counts: nAfterAcceptance },
       },

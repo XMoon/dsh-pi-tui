@@ -6394,7 +6394,6 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
         } else if (hostAccepted && options.inputRecall !== undefined) {
           composer.reseatRecallAfterReseed()
         }
-        if (hostAccepted && hold.remember) options.inputRecall?.takeReseedNeeded()
         composer.setDraft('')
       }
       render()

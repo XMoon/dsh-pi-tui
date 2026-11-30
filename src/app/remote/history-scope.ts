@@ -182,6 +182,7 @@ class RemoteHistoryScope implements RemoteHistoryOpenScope {
     if (openInspector === undefined) {
       // No official exact cut is available: refuse Directory, keep Session/All.
       this.directoryState = { available: false, reason: 'directory-unavailable' }
+      this.publish()
       return
     }
     const inspector = openInspector.call(this.deps.workspaceFacts, sessionId, (reason) => {

@@ -525,10 +525,11 @@ Client's JSONL files are neither read nor written.
   Session/cwd Directory preference opens Ctrl+R on `Current directory` and runs
   the same real Directory search; Session scope is never replaced by a synthetic
   empty page. If the proof arrives while an untouched Session-scoped seat is
-  open, the seat adopts Directory once. Any explicit query, scope, selection,
-  More or Retry intent makes the seat user-owned and suppresses that automatic
-  adoption. Sessionless `All` adoption and every manual scope control are
-  unchanged.
+  open, the seat adopts Directory once. Any explicit query, scope, selection
+  or Retry intent makes the seat user-owned and suppresses that automatic
+  adoption; a manual Directory scope is already user-owned from its admitted
+  scope action, so a later `More` needs no second intent flag. Sessionless `All`
+  adoption and every manual scope control are unchanged.
 - **Paging.** One page is at most 25 rows. `More` reads at most one further
   page, keeps the current rows/selection/scroll while in flight and appends only
   a same-generation continuation. In PiTui, the first explicit user navigation
