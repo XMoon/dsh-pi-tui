@@ -994,7 +994,10 @@ class RemoteActivityObservation implements ActivityObservation {
     if (inflight.get(work.sessionId)?.token === work.token) inflight.delete(work.sessionId)
     if (this.disposed) return
     const row = this.rows.get(work.sessionId)
-    if (row === work.row) {
+    if (row !== undefined) {
+      // The settled operation owns only its old physical slot/result. A removed
+      // and re-added id may have a NEW row with pending legal work; hand that
+      // intent to the existing admission pump without transferring old proof.
       if (work.kind === 'projection' && row.projectionPending) {
         this.removeQueued('projection', row.sessionId)
         this.queue.push({ kind: 'projection', sessionId: row.sessionId })

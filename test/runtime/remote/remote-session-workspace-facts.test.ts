@@ -850,6 +850,52 @@ test('a late response from a released binding cannot commit into a same-id rebou
   })
 })
 
+for (const kind of ['projection', 'state'] as const) {
+  test(`a removed/readded id hands pending ${kind} work from the old physical operation to the new row`, async () => {
+    const firstFaces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+    const secondFaces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
+    const gate = deferredActivity()
+    const h = harness({
+      listed: [activityRow('x')],
+      listedRunning: { x: true },
+      bindings: { x: firstFaces.binding },
+      projections: { x: { result: continuedQuestions } },
+      states: { x: { result: { running: true, pendingInput: [] } } },
+      ...(kind === 'projection'
+        ? { projectionGate: async () => { await gate.promise } }
+        : { stateGate: async () => { await gate.promise } }),
+    })
+    await withObservation(h, async (observation) => {
+      observation.setRoster([activityRow('x')], 1, undefined)
+      if (kind === 'state') h.setGeneration('gen-2')
+      const calls = kind === 'projection' ? h.projectionCalls : h.stateCalls
+      await waitForActivity(() => calls.length === 1, 'the old physical operation is held')
+
+      h.setListed([])
+      h.notifyList()
+      observation.setRoster([], 2, undefined)
+      assert.equal(observation.getSnapshot().facts.length, 0, 'removal retires the old row object')
+
+      h.setListed([activityRow('x')])
+      h.setBindingFor('x', secondFaces.binding)
+      h.notifyList()
+      observation.setRoster([activityRow('x')], 3, undefined)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      assert.equal(calls.length, 1, 'the cancelled promise still owns the physical slot')
+
+      gate.resolve()
+      await waitForActivity(() => calls.length === 2, 'the current row pending intent gets one fresh dispatch')
+      if (kind === 'projection') {
+        await waitForActivity(() => observation.getSnapshot().facts[0]?.attention === 'question', 'the new row exact proof lands')
+        assert.deepEqual(firstFaces.subscribers(), { questions: 0, inbox: 0 })
+        assert.deepEqual(secondFaces.subscribers(), { questions: 1, inbox: 1 })
+      } else {
+        await waitForActivity(() => observation.getSnapshot().facts[0]?.running === true, 'the new row state proof lands')
+      }
+    })
+  })
+}
+
 test('generation loss revokes positives and dispatches nothing; replacement recovers only a latest-known running row', async () => {
   const gate = deferredActivity()
   const h = harness({

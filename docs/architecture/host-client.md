@@ -1658,8 +1658,9 @@ workspace/question/approval store and keeps no cross-session cache.
   witness change or explicit refresh permits ONE targeted passive
   `session.projections` read. Only a response matching the live binding,
   Connection generation, operation and witness, with a `sequenced` envelope and
-  readable inbox, can prove a continued candidate. Unbound historical rows cause
-  zero Activity state/projection reads, retains, opens, receipts or timers.
+  readable inbox, can prove a continued candidate. Unbound historical rows
+  outside the bounded Running recovery below cause zero Activity
+  state/projection reads, retains, opens, receipts or timers.
   Ordinary open-request changes and unrelated inbox messages do not invalidate
   the continued cut. At most FOUR actual Activity unary requests are in flight;
   cancelled work keeps its physical slot until the original promise settles.

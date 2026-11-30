@@ -183,6 +183,9 @@ interface ControlledActivityObservation {
   publish(facts: readonly SessionActivityFact[], rosterRevision?: number): void
   /** Publish ONE whole-observation failure. */
   fail(message: string): void
+  /** Replace the live snapshot without delivering the source callback, modeling
+   *  the callback-order window between two independent official sources. */
+  replaceFactsSilently(facts: readonly SessionActivityFact[]): void
 }
 
 interface ControlledInspectorSource {
@@ -264,6 +267,12 @@ function factsSource(initial: readonly SessionActivityFact[] = [], withInspector
           facts = []
           revision += 1
           emit()
+        },
+        replaceFactsSilently(next: readonly SessionActivityFact[]): void {
+          if (disposed > 0) return
+          facts = next
+          error = undefined
+          revision += 1
         },
       }
       const handle: ActivityObservation = {
@@ -1569,6 +1578,52 @@ test('an eligibility loss drops the Needs row immediately without a roster read'
   h.facts.observations[0]!.publish([activityFact(CURRENT, { attention: 'none', attentionSourceState: 'known' })])
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Needs attention'), 'the re-measured row confirms no proved need')
+})
+
+test('the first shared publication after one source invalidation reads both live snapshots', async () => {
+  let live = true
+  const eligible: readonly SessionBrowserAnswerEligibility[] = [{ sessionId: CURRENT, kind: 'question', live: true }]
+  const snapshots: SessionBrowserReadSnapshot[] = []
+  const presentation: SessionBrowserPresentation = {
+    open: request => ({
+      isDisposed: () => false,
+      setSnapshot: snapshot => { snapshots.push(snapshot) },
+      close: () => { request.onClose() },
+    }),
+    notify: () => {},
+  }
+  const h = harness({
+    currentSessionId: CURRENT,
+    nativePresentation: presentation,
+    initialFacts: [activityFact(CURRENT, {
+      running: true,
+      pendingKinds: ['question'],
+      continuedQuestionCallIds: [],
+      attention: 'question',
+      attentionSourceState: 'known',
+    })],
+    eligibility: () => live ? eligible : [],
+  })
+  await h.runSessions('')
+  await waitUntil(() => snapshots.at(-1)?.rows[0]?.title === 'Current session'
+    && snapshots.at(-1)?.workspace?.answerEligibility?.length === 1
+    && snapshots.at(-1)?.workspace?.activity?.[0]?.running === true, 'the positive shared frame lands')
+  await new Promise<void>(resolve => setImmediate(resolve))
+
+  // Two independent official sources revoke synchronously. Deliver NEITHER
+  // callback; a later Workspace publication is the first shared frame.
+  live = false
+  h.facts.observations[0]!.replaceFactsSilently([activityFact(CURRENT)])
+  const before = snapshots.length
+  h.facts.handles[0]!.push({
+    type: 'upsert',
+    workspace: { workspaceId: 'workspace-current', path: '/ws', title: 'Workspace', sessionIds: [CURRENT] },
+  })
+  await waitUntil(() => snapshots.length > before, 'the independent Workspace source publishes')
+  const first = snapshots[before]!
+  assert.deepEqual(first.workspace?.answerEligibility, [], 'the first frame cannot reuse the cached root token')
+  assert.equal(first.workspace?.activity?.[0]?.running, undefined, 'the first frame cannot reuse the cached Working fact')
+  assert.equal(first.workspace?.activity?.[0]?.attention, 'unknown', 'the first frame cannot reuse the cached Need fact')
 })
 
 test('closing the workspace disposes the ONE Activity observation and publishes nothing', async () => {
