@@ -732,6 +732,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
           events => events.some(event => event.type === 'assistant/message' && eventText(event as unknown as SessionEvent).includes('foreground answer')))
         expect(watched.transientCount(), 'the real model stream reached the Native observer').toBeGreaterThan(0)
         expect(watched.failure()).toBeUndefined()
+        const presetBeforeLocked = ok(await created.session.configuration(), 'configuration before locked preset').agentPreset
+        expect(await created.session.selectPreset('minimal')).toMatchObject({ kind: 'rejected', code: 'agent-preset/locked' })
+        expect(ok(await created.session.configuration(), 'configuration after locked preset').agentPreset).toBe(presetBeforeLocked)
 
         const configured = await createSession(scene, first, 'config')
         const rosterBeforeDiscovery = ok(await first.listSessions(), 'Session roster before Workspace discovery')
@@ -782,6 +785,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const effortModel = catalog.models.groups.flatMap(group => group.models).find(model => model.id === 'c1')
         expect(effortModel?.reasoning?.defaultEffort).toBe('low')
         expect(effortModel?.reasoning?.efforts.map(effort => effort.id)).toContain('high')
+        const modelBeforeMissing = ok(await configured.session.configuration(), 'configuration before missing model').currentModel
+        expect(await configured.session.selectModel({ provider: 'c1-qualification', model: 'missing-model', reasoningEffort: 'low' }))
+          .toMatchObject({ kind: 'rejected', code: 'session/model-unavailable' })
+        expect(ok(await configured.session.configuration(), 'configuration after missing model').currentModel).toEqual(modelBeforeMissing)
         const originalFetch = globalThis.fetch
         let policyReads = 0
         globalThis.fetch = async (input, init) => {
@@ -921,6 +928,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           toolCallId: toolCall.data?.callId,
           toolResultSeq: seqOf(toolResult),
           catalog: { models: catalog.models.routableProviders, presets: catalog.presets.presets.map(preset => preset.id) },
+          genuineRefusals: { lockedPreset: 'agent-preset/locked', missingModel: 'session/model-unavailable' },
         })
         pass('workspace-discovery-and-selected-create', {
           initialWorkspaceCount: initialWorkspaces.length,
@@ -1872,10 +1880,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
       const host = await scene.startHost({ scenario: 'foreground-tool' })
       let client: NativeClient | undefined
       const originalFetch = globalThis.fetch
+      const gate = Promise.withResolvers<void>()
+      const releases: Array<() => void> = [gate.resolve]
+      let selecting: Promise<NativeResult<NativePermissionSelection>> | undefined
       try {
         client = await attach(scene, host)
         const { session } = await createSession(scene, client, 'discovery-close')
-        const gate = Promise.withResolvers<void>()
         const seen = Promise.withResolvers<void>()
         let executions = 0
         globalThis.fetch = async (input, init) => {
@@ -1888,7 +1898,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           }
           return response
         }
-        const selecting = session.selectPermissionPreset('read-only')
+        selecting = session.selectPermissionPreset('read-only')
         await settleWithin(seen.promise, 'held permission discovery')
         await session.close()
         gate.resolve()
@@ -1896,9 +1906,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(executions, 'an invalidated discovery must not dispatch a command').toBe(0)
         pass('pre-execute-discovery-invalidation', { executions })
       } finally {
+        for (const release of releases) release()
         globalThis.fetch = originalFetch
-        await client?.close()
-        await scene.stopHost(host)
+        if (selecting !== undefined) await Promise.allSettled([selecting])
+        try { await client?.close() } finally { await scene.stopHost(host) }
       }
     }
 
@@ -1907,10 +1918,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
       const host = await scene.startHost({ scenario: 'foreground-tool', reasoningEffort: true })
       let client: NativeClient | undefined
       const originalFetch = globalThis.fetch
+      const releases: Array<() => void> = []
+      const operations: Array<Promise<unknown>> = []
       let executions = 0
       const holdOne = async <T>(method: string, operation: () => Promise<T>): Promise<{ readonly result: Promise<T>; readonly release: () => void }> => {
         const gate = Promise.withResolvers<void>()
         const seen = Promise.withResolvers<void>()
+        releases.push(gate.resolve)
         let held = 0
         globalThis.fetch = async (input, init) => {
           const actual = methodOf(init)
@@ -1924,6 +1938,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           return response
         }
         const result = operation()
+        operations.push(result)
         await settleWithin(seen.promise, `held ${method}`)
         return { result, release: gate.resolve }
       }
@@ -1956,29 +1971,21 @@ test('qualifies the installed Native Client business and interaction paths', { t
         globalThis.fetch = async (input, init) => {
           if (methodOf(init) === 'session/rename') {
             droppedDispatches += 1
-            return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
-              payload.result.ok = false
-              payload.result.error = { code: 'gateway/internal', message: 'lost mutation ACK', details: {} }
-              delete payload.result.value
-            })
+            await originalFetch(input, init)
+            throw new Error('lost mutation ACK')
           }
           return await originalFetch(input, init)
         }
-        expect(await session.rename('dropped title')).toMatchObject({ kind: 'unknown', code: 'gateway/internal' })
+        expect((await session.rename('dropped title')).kind).toBe('unknown')
         expect(droppedDispatches, 'a dropped ACK must not be replayed').toBe(1)
         expect(ok(await session.configuration(), 'configuration after dropped ACK').title).toBe('dropped title')
 
         executions = 0
         globalThis.fetch = async (input, init) => {
           if (methodOf(init) === 'commands/execute') executions += 1
-          if (methodOf(init) === 'permissionPresets/catalog') {
-            return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
-              payload.result.value.options = (payload.result.value.options as Array<Record<string, unknown>>).filter(option => option.value !== 'read-only')
-            })
-          }
           return await originalFetch(input, init)
         }
-        expect(await session.selectPermissionPreset('read-only')).toMatchObject({ kind: 'rejected', code: 'NATIVE_PERMISSION_PRESET_UNKNOWN' })
+        expect(await session.selectPermissionPreset('not-a-preset')).toMatchObject({ kind: 'rejected', code: 'NATIVE_PERMISSION_PRESET_UNKNOWN' })
         expect(executions, 'a missing catalog identity must not dispatch').toBe(0)
 
         executions = 0
@@ -2004,9 +2011,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
           competingTargets: { permissionDispatches: 2, planDispatches: 2 },
         })
       } finally {
+        for (const release of releases) release()
         globalThis.fetch = originalFetch
-        await client?.close()
-        await scene.stopHost(host)
+        await Promise.allSettled(operations)
+        try { await client?.close() } finally { await scene.stopHost(host) }
       }
     }
 
@@ -2065,6 +2073,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
     {
       const host = await scene.startHost({ scenario: 'long-turn' })
       let client: NativeClient | undefined
+      const originalFetch = globalThis.fetch
+      const releases: Array<() => void> = []
+      const operations: Array<Promise<unknown>> = []
       try {
         client = await attach(scene, host)
         const { sessionId, session: initialSession } = await createSession(scene, client, 'queue')
@@ -2093,9 +2104,29 @@ test('qualifies the installed Native Client business and interaction paths', { t
           event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-step'
             && (event.data?.inserted ?? []).some((entry: Record<string, any>) => entry?.id === item.id),
           'steered occurrence')
-        const queuedPlan = committed(await session.selectPlanMode(true), 'queued Plan target')
+        const gate = Promise.withResolvers<void>()
+        const seen = Promise.withResolvers<void>()
+        releases.push(gate.resolve)
+        let held = 0
+        globalThis.fetch = async (input, init) => {
+          const method = methodOf(init)
+          const response = await originalFetch(input, init)
+          if (method === 'commands/execute' && held === 0) {
+            held += 1
+            seen.resolve()
+            await gate.promise
+          }
+          return response
+        }
+        const sibling = ok(await client.openSession(sessionId), 'open queued Plan sibling')
+        const oppositePendingA = session.selectPlanMode(false)
+        operations.push(oppositePendingA)
+        await settleWithin(seen.promise, 'held opposite pending Plan command')
+        const queuedPlan = committed(await sibling.selectPlanMode(true), 'queued opposite Plan target')
         expect(queuedPlan).toEqual({ active: false, pending: true })
-        const cancelledPlan = committed(await session.selectPlanMode(false), 'cancel opposite pending Plan target')
+        gate.resolve()
+        expect(await oppositePendingA).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISMATCH' })
+        const cancelledPlan = committed(await sibling.selectPlanMode(false), 'cancel opposite pending Plan target')
         expect(cancelledPlan).toEqual({ active: false, pending: false })
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const firstTerminal = await waitForPromptTerminal(scene, sessionId, first.requestId, 'held prompt')
@@ -2110,10 +2141,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(unresolved).toMatchObject({ kind: 'unknown', requestId: 'missing-request', code: 'NATIVE_PROMPT_NOT_OBSERVED' })
         const incomplete = await session.resolvePrompt(first.requestId, { maxMessages: 1, pageLimit: 1 })
         expect(incomplete).toMatchObject({ kind: 'unknown', requestId: first.requestId, code: 'NATIVE_PROMPT_HISTORY_INCOMPLETE' })
-        pass('queue-steer', { sessionId, itemId: item.id, inboxResolution, firstTerminal, queuedTerminal, firstResolution, queuedResolution, queuedPlan, cancelledPlan })
+        pass('queue-steer', { sessionId, itemId: item.id, inboxResolution, firstTerminal, queuedTerminal, firstResolution, queuedResolution, queuedPlan, oppositePendingMismatch: true, cancelledPlan })
       } finally {
-        await client?.close()
-        await scene.stopHost(host)
+        for (const release of releases) release()
+        globalThis.fetch = originalFetch
+        await Promise.allSettled(operations)
+        try { await client?.close() } finally { await scene.stopHost(host) }
       }
     }
     {
