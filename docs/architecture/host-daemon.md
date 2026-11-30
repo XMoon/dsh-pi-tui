@@ -266,11 +266,11 @@ service manager: every verified Host is `manager=process`, and `install` /
 this Profile's already installed, manager-verified unit through one native
 `systemctl --user enable|disable` call; they neither start/stop a Host nor
 create or rewrite a definition, and require an existing owned unit (exit 3
-otherwise). Neither POSIX platform requires a service manager for the basic daemon. `daemon install
---autostart` is a macOS-only option: on every other platform it is refused as
-unsupported (exit 3, empty stdout) before any scope, admin-seat or manager IO,
-and the Linux install-then-`enable` split remains the only systemd startup
-opt-in. On macOS the
+otherwise). Neither POSIX platform requires a service manager for the basic
+daemon. `daemon install --autostart` is a macOS-only option: on every other
+platform it is refused as unsupported (exit 3, empty stdout) before any scope,
+admin-seat or manager IO, and the Linux install-then-`enable` split remains the
+only systemd startup opt-in. On macOS the
 supported domain is the current user's `gui/<uid>` domain: system LaunchDaemons,
 `sudo`, login items and automatic `enable`/`disable` are not used. `--help`
 provides neither startup service.
@@ -548,8 +548,10 @@ or load verification.
   and exit 5 before any Host/service mutation; another Profile is unaffected. A
   normal Client cold start keeps its existing Host kernel-singleton semantics
   and takes no admin seat. On macOS `install`/`uninstall` take the same admin
-  seat before writing or removing the verified LaunchAgent plist; they do not
-  create the profile runtime scope.
+  seat before writing or removing the verified LaunchAgent plist; a plain
+  `install` and every `uninstall` create no profile runtime scope — the sole
+  exception is a fresh `install --autostart`, which creates the private scope
+  and the default log sinks before publishing that plist (see above).
 - **Running-work boundary.** `stop`/`restart` are explicit user Host control and
   can interrupt a running Session, accepted Turn, tool or pending Interaction;
   `uninstall` prints the same warning only when it actually stopped a running

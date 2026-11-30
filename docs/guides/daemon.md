@@ -200,7 +200,9 @@ and to restart it after an abnormal exit:
 dsh --profile pi-tui daemon install --autostart
 ~~~
 
-This does not start the Host now — run `daemon start` for that. It never changes
+This does not start the Host now — run `daemon start` for that. On Linux and
+Windows the option is refused as unsupported; use `daemon install`, plus
+`daemon enable` on Linux, to opt in to startup there. It never changes
 an existing definition: for a plist that already exists the flag only prints a
 stderr note saying the existing definition was preserved, and the product never
 rewrites or repairs user launchd configuration. To change an existing
