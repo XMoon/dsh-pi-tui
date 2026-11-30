@@ -6595,6 +6595,70 @@ test('F4: the compact Overview adds no fake facts for absent/null/zero cut data'
   assert.equal(sourceOnly.summaryGroups[0]!.head, 'Match · Metadata',
     'a source-only accepted hit still names its real source')
   assert.deepEqual(sourceOnly.summaryGroups[0]!.facts, [], 'no excerpt value is fabricated')
+
+  const mixed = buildSessionInspectorView({
+    row: row(OTHER, 2_000, { title: 'Other session' }),
+    fact: undefined,
+    inspector: {
+      sessionId: OTHER,
+      state: 'ready',
+      refreshing: false,
+      data: {
+        sessionId: OTHER,
+        asOfSeq: 4,
+        model: { provider: 'deepseek', model: 'deepseek-v4-pro' },
+        stats: { turns: 1, steps: 1, llmMs: 1, toolMs: 0 },
+      },
+    },
+    workspaces: [],
+    workspaceBaselineProven: true,
+    currentSessionId: CURRENT,
+    excerpt: { source: 'Both', snippet: 'accepted excerpt' },
+  })
+  assert.equal(mixed.summaryGroups[0]!.id, 'excerpt',
+    'mixed P0-P3 data keeps the accepted Match as the first compact group')
+  assert.ok(mixed.summaryGroups.findIndex(group => group.id === 'model-context') > 0)
+})
+
+test('F4: the accepted Search excerpt is P0 and survives a short compact grant', async () => {
+  const h = harness({ columns: 80, rows: 12, initialMode: 'search' })
+  const hit = row(OTHER, 2_000, { title: 'Other session' })
+  h.handle.setSnapshot(snapshot({
+    rows: [hit],
+    query: 'needle',
+    searchState: 'ready',
+    searchResults: [{ row: hit, source: 'Both', snippet: 'needle accepted excerpt with readable words' }],
+    inspector: {
+      sessionId: OTHER,
+      state: 'ready',
+      refreshing: false,
+      data: {
+        sessionId: OTHER,
+        asOfSeq: 1,
+        model: { provider: 'deepseek', model: 'deepseek-v4-pro' },
+        stats: { turns: 1, steps: 1, llmMs: 10, toolMs: 0 },
+        usage: { uncachedInputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2 },
+      },
+    },
+  }), 'needle')
+  await h.paint()
+  const frame = panelFrame(h)
+  const right = frame.map(line => line.slice(46)).join('\n')
+  assert.ok(right.includes('Match · Both'),
+    `the accepted source is the P0 compact fact and survives the short grant:\n${frame.join('\n')}`)
+  assert.ok(right.indexOf('Match · Both') < right.indexOf('Model & Context')
+    || !right.includes('Model & Context'),
+  `the Match group precedes the optional P1 groups:\n${frame.join('\n')}`)
+  // A 12-row grant only has room for the source head; one more grant shows the
+  // accepted excerpt before any optional P1-P3 fact.
+  h.vt.resize(80, 16)
+  await h.paint()
+  const taller = panelFrame(h).map(line => line.slice(46)).join('\n')
+  assert.ok(taller.includes('Matching content') || taller.includes('needle accepted excerpt'),
+    `the accepted excerpt is readable before optional facts:\n${panelFrame(h).join('\n')}`)
+  assert.ok(taller.indexOf('Matching content') < taller.indexOf('Model & Context')
+    || !taller.includes('Model & Context'),
+  `the excerpt group stays ahead of P1 when the grant grows:\n${panelFrame(h).join('\n')}`)
 })
 
 test('F4: the Sessionless chooser keeps Choose but never offers or opens the Inspector', async () => {

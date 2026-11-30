@@ -376,6 +376,18 @@ function summaryGroupsOf(
   row: SessionBrowserRow,
 ): SessionInspectorGroup[] {
   const groups: SessionInspectorGroup[] = []
+  // P0: the accepted Match source/excerpt leads the compact projection. A
+  // short body grant must preserve it before the optional P1-P3 facts.
+  if (input.excerpt !== undefined) {
+    groups.push({
+      id: 'excerpt',
+      head: `Match · ${input.excerpt.source}`,
+      facts: input.excerpt.snippet === undefined
+        ? []
+        : [{ label: 'Matching content', value: sanitizedPhysicalLine(input.excerpt.snippet) }],
+      prose: true,
+    })
+  }
   const modelFacts: SessionInspectorFact[] = []
   if (data?.model !== undefined) {
     modelFacts.push({ label: 'Model', value: `${sanitizedPhysicalLine(data.model.provider)}/${sanitizedPhysicalLine(data.model.model)}` })
@@ -418,16 +430,6 @@ function summaryGroupsOf(
   }
   if (usageFacts.length > 0) groups.push({ id: 'usage', head: 'Usage', facts: usageFacts })
 
-  if (input.excerpt !== undefined) {
-    groups.push({
-      id: 'excerpt',
-      head: `Match · ${input.excerpt.source}`,
-      facts: input.excerpt.snippet === undefined
-        ? []
-        : [{ label: 'Matching content', value: sanitizedPhysicalLine(input.excerpt.snippet) }],
-      prose: true,
-    })
-  }
   return groups
 }
 
