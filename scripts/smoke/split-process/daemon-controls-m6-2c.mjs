@@ -144,8 +144,9 @@ function setEnablement(installation, unit, verb, expectedState) {
   const result = runDaemon(installation, [verb])
   assert(result.status === 0, `daemon ${verb} failed: ${result.stderr.slice(-800)}`)
   const lines = result.stdout.split('\n').filter(line => line !== '')
-  assert.deepEqual(lines, [`profile=pi-tui`, `unit=${unit}`, `unit-file-state=${expectedState}`],
-    `daemon ${verb} must print the verified native state in three lines: ${result.stdout}`)
+  assert(lines.length === 3 && lines[0] === 'profile=pi-tui' && lines[1] === `unit=${unit}`
+    && lines[2] === `unit-file-state=${expectedState}`,
+  `daemon ${verb} must print the verified native state in three lines: ${result.stdout}`)
   const props = showUnitProps(unit)
   assert(props.UnitFileState === expectedState,
     `daemon ${verb} reported ${expectedState} but the manager reports ${String(props.UnitFileState)}`)
