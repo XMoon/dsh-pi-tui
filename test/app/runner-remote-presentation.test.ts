@@ -2319,11 +2319,12 @@ test('a same-carrier recovery during pending borrow admission cannot revive a st
   }
 })
 
-test('a current Client fails closed against an actual old Host descriptor set while Session recall still works', async (t) => {
+test('a blank Session fails closed against a real old Host descriptor set without borrowing', async (t) => {
   const life = testLifecycle(t)
-  const sessionId = 'rbs-h1-old-host-session'
+  const sourceId = 'rbs-h1-old-host-source'
+  const blankId = 'rbs-h1-old-host-blank'
   const presetId = 'rbs-h1-old-host-preset'
-  const seedPrompt = 'old host still returns real accepted Session history'
+  const sourcePrompt = 'old Host source row in the exact directory'
   let omittedBlankDescriptor = false
   const host = await mountRemotePresentationHost(life, presetId, {
     pluginManagerProfile: true,
@@ -2350,50 +2351,106 @@ test('a current Client fails closed against an actual old Host descriptor set wh
   assert.ok(host.ctx.typert.local.get('piTuiHistorySearch/readSessionRecall') !== undefined,
     'the three original history descriptors remain registered')
 
+  let blankAttempted = false
+  let blankSettled = false
+  let blankFailed = false
   const fixture = await mountRemoteRunner(life, {
     presetId,
-    resumeSessionId: sessionId,
+    resumeSessionId: blankId,
     host,
     productionSerializer: true,
-    beforeRunnerMount: async () => {
-      await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+    beforeRunnerMount: async presentation => {
+      const sourceAgent = await host.harness.create(SessionId(sourceId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
       await host.ctx.sessionController.prompt({
-        requestId: 'rbs-h1-old-host-seed-request' as never,
-        sessionId: SessionId(sessionId),
+        requestId: 'rbs-h1-old-host-source-request' as never,
+        sessionId: SessionId(sourceId),
         mode: 'queue',
-        content: [{ type: 'text', text: seedPrompt }] as never,
+        content: [{ type: 'text', text: sourcePrompt }] as never,
       }, new AbortController().signal)
-      await waitFor('the old-descriptor Host accepted a real prompt', () =>
-        hostEventTexts(host, sessionId, 'agent/inbox/spliced').some(value => value.includes(seedPrompt)), 20_000)
-      const session = host.ctx.sessions.get(SessionId(sessionId))
-      assert.ok(session)
-      assert.equal(await host.ctx.sessions.flush(session), true)
+      await waitFor('the old-descriptor Host accepted the source prompt', () =>
+        hostEventTexts(host, sourceId, 'agent/inbox/spliced').some(value => value.includes(sourcePrompt)), 20_000)
+      assert.equal(sourceAgent.session.header.cwd, host.anchorDir)
+      await host.harness.create(SessionId(blankId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      for (const sessionId of [sourceId, blankId]) {
+        const session = host.ctx.sessions.get(SessionId(sessionId))
+        assert.ok(session)
+        assert.equal(await host.ctx.sessions.flush(session), true)
+      }
       const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
         verifySources(): Promise<void>
       }
       await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readBlankDirectoryRecall(
+          request: { readonly sessionId: string; readonly cwd: string },
+          signal: AbortSignal,
+        ): Promise<unknown>
+        readSessionRecall(
+          request: { readonly sessionId: string },
+          signal: AbortSignal,
+        ): Promise<unknown>
+      }
+      const realBlankRead = port.readBlankDirectoryRecall
+      assert.equal(typeof realBlankRead, 'function')
+      port.readBlankDirectoryRecall = async function observedBlankRead(this: unknown, request, signal) {
+        if (request.sessionId !== blankId) return realBlankRead.call(this, request, signal)
+        blankAttempted = true
+        try {
+          return await realBlankRead.call(this, request, signal)
+        } catch (error) {
+          blankFailed = error instanceof Error
+          throw error
+        } finally {
+          blankSettled = true
+        }
+      }
     },
   })
   const editor = mountedEditor(fixture)
   const recall = fixture.override.inputRecall
   assert.ok(recall)
+  const viewport = (): string => fixture.vt.getViewport().join('\n')
+  const remoteView = (): {
+    scope: string
+    query: string
+    status: string
+    rows: readonly unknown[]
+  } | undefined => (editor as unknown as {
+    historyPanel?: { remote?: { view(): { scope: string; query: string; status: string; rows: readonly unknown[] } } }
+  }).historyPanel?.remote?.view()
   try {
-    await waitFor('the unchanged Session recall path still serves real accepted history', () =>
-      recall.snapshot().includes(seedPrompt), 20_000)
+    await waitFor('the real blank seed admitted the optional Directory read and it settled', () =>
+      blankAttempted && blankSettled && blankFailed, 20_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual([...recall.snapshot()], [], 'the missing route never creates borrowed rows')
+    assert.deepEqual([...editor.getInputHistory()], [], 'the real editor never mirrors borrowed rows')
+    assert.equal(recall.directoryPreference(), undefined, 'no Directory preference survives the missing route')
+    assert.equal(recall.source(), 'own')
+    assert.ok(!viewport().includes('↑↓ Directory history'), 'no borrowed-source cue is painted')
+
+    fixture.vt.sendInput('\x12')
+    await waitFor('a new Ctrl+R seat defaults to the actual Session scope', () => {
+      const view = remoteView()
+      return view?.scope === 'session' && view.status === 'ready'
+    }, 20_000)
+    assert.ok(viewport().includes('Current Session'), 'the painted seat names the Session default')
+    fixture.vt.sendInput('\t')
+    await waitFor('manual Directory scope is admitted on the same blank target', () =>
+      remoteView()?.scope === 'current', 20_000)
+    fixture.vt.sendInput(sourcePrompt)
+    await waitFor('manual Directory search returns the real same-directory row', () => {
+      const view = remoteView()
+      return view?.scope === 'current' && view.query === sourcePrompt && view.status === 'ready'
+        && view.rows.some(row => JSON.stringify(row).includes(sourcePrompt))
+    }, 20_000)
+
     const port = fixture.override.presentation.historySearch as unknown as {
-      readBlankDirectoryRecall(
-        request: { readonly sessionId: string; readonly cwd: string },
-        signal: AbortSignal,
-      ): Promise<unknown>
+      readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
     }
-    await assert.rejects(
-      port.readBlankDirectoryRecall({ sessionId, cwd: host.anchorDir }, new AbortController().signal),
-      /readBlankDirectoryRecall.*HTTP 404/,
-      'the genuine missing Host descriptor fails truthfully, never ready-empty',
-    )
-    assert.equal(recall.directoryPreference(), undefined, 'no borrow is installed without the descriptor')
-    assert.ok(!fixture.vt.getViewport().join('\n').includes('↑↓ Directory history'),
-      'the borrowed-source cue is not painted against the old descriptor set')
+    const sessionAnswer = await port.readSessionRecall({ sessionId: sourceId }, new AbortController().signal)
+    assert.equal((sessionAnswer as { kind?: string }).kind, 'ready')
+    assert.ok(JSON.stringify(sessionAnswer).includes(sourcePrompt),
+      'the unchanged Session recall method still retrieves the source Session own row')
   } finally {
     await fixture.dispose()
   }
