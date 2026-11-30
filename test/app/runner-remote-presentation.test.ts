@@ -2081,11 +2081,10 @@ test('a blank Session fails closed against a real old Host descriptor set withou
     assert.ok(!viewport().includes('↑↓ Directory history'), 'no borrowed-source cue is painted')
 
     fixture.vt.sendInput('\x12')
-    await waitFor('a new Ctrl+R seat defaults to the actual Session scope', () => {
+    await waitFor('a new Ctrl+R seat defaults to and paints the actual Session scope', () => {
       const view = remoteView()
-      return view?.scope === 'session' && view.status === 'ready'
+      return view?.scope === 'session' && view.status === 'ready' && viewport().includes('Current Session')
     }, 20_000)
-    assert.ok(viewport().includes('Current Session'), 'the painted seat names the Session default')
     fixture.vt.sendInput('\t')
     await waitFor('manual Directory scope is admitted on the same blank target', () =>
       remoteView()?.scope === 'current', 20_000)
