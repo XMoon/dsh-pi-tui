@@ -6412,6 +6412,74 @@ test('a typed /model waiting on an unknown activation settlement refuses instead
   }
 })
 
+test('a proven pre-dispatch activation refusal restores the sessionless Save-default capability', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-refused-fallback-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let creates = 0
+  let saves = 0
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    // No verified launch-cwd equivalence: the surface starts UNSELECTED, so the
+    // first input's activation refuses BEFORE any create (a proven `refused`).
+    launchWorkspace: { kind: 'unverified', reason: 'controlled pre-dispatch refusal' },
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as {
+        create(input: unknown): Promise<unknown>
+      }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        creates += 1
+        return origCreate.call(this, input)
+      }
+      life.defer(() => { sessions.create = origCreate })
+
+      const models = aggregate.selected.backend.catalog.models
+      const origSave = models.saveDefaultSelection
+      models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
+        saves += 1
+        return origSave.call(this, selection)
+      }
+      life.defer(() => { models.saveDefaultSelection = origSave })
+    },
+  })
+  const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+  const app = fixture.runnerApp() as unknown as {
+    setDraft(text: string): void
+    submitDraft(): void
+    getDraft(): string
+  }
+  await waitFor('the sessionless composer is mounted', () => plain().includes('❯'), 20_000)
+  const prompt = 'first prompt on an unselected surface'
+  app.setDraft(prompt)
+  app.submitDraft()
+  // The refused activation restores the draft and creates NOTHING; this is the
+  // pre-dispatch refusal shape (not an uncertain/published create).
+  await waitFor('the refused activation restores the draft', () => app.getDraft() === prompt, 20_000)
+  assert.equal(creates, 0, 'a pre-dispatch refusal dispatches no create')
+  assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0)
+  // The refused activation's ONE automatic Workspace chooser opens; close it
+  // through its own Esc ladder before exercising the explicit retry gesture.
+  await waitFor('the automatic Workspace chooser opened', () =>
+    plain().includes('No readable sessions') && plain().includes('Add directory'), 20_000)
+  fixture.vt.sendInput('\x1b')
+  await waitFor('the Workspace chooser closed', () =>
+    plain().includes('No readable sessions') === false && plain().includes('Add directory') === false, 20_000)
+  // A NEW explicit /model gesture on the genuinely sessionless surface must keep
+  // its legitimate Save-default capability (the refused-only fallback).
+  app.setDraft('/model')
+  app.submitDraft()
+  await waitFor('the sessionless model picker opens after the refusal', () =>
+    plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+  assert.equal(plain().includes('Preparing session'), false, 'no stale activation refusal blocks the retry')
+  fixture.vt.sendInput('\r')
+  await waitFor('the explicit Save default dispatches through the global-default owner', () => saves === 1, 20_000)
+  assert.equal(creates, 0, 'the sessionless default write creates no Session')
+})
+
 test('normal public Remote activation displays the real Host model before the first prompt', async (t) => {
   const life = testLifecycle(t)
   const presetId = 'rbs-2-effective-model-preset'

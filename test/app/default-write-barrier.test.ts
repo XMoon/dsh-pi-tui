@@ -103,16 +103,35 @@ test('the bounded wait refuses only the waiter: the raw entry and its write stay
 
 test('the bounded wait keeps ONE total budget across a newer write', async () => {
   const barrier = new DefaultWriteBarrier()
-  barrier.track(new Promise<void>(() => {})) // never settles
-  const started = performance.now()
-  const waiting = barrier.wait(undefined, 60)
-  // A newer write starts while the first snapshot is awaited: the loop must
-  // not restart the budget for it.
-  setTimeout(() => { barrier.track(new Promise<void>(() => {})) }, 20)
-  await assert.rejects(waiting, ModelDefaultWritePendingError)
-  const elapsed = performance.now() - started
-  assert.ok(elapsed < 140, `the deadline is one total budget, got ${elapsed.toFixed(0)}ms`)
-  assert.equal(barrier.size, 2, 'both raw writes remain owned after the waiter expires')
+  let releaseFirst!: () => void
+  const first = new Promise<void>((resolve) => { releaseFirst = resolve })
+  barrier.track(first)
+  // Record the timer delays the barrier actually requests. A per-write/per-loop
+  // budget reset would ask for the FULL budget again after the first write
+  // settled and the newer write was observed; the contract asks only for the
+  // remaining part of the ONE total budget.
+  const delays: number[] = []
+  const original = globalThis.setTimeout
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    const ms = args[1]
+    if (typeof ms === 'number' && ms >= 100) delays.push(ms)
+    return original(...args)
+  }) as typeof setTimeout
+  try {
+    const waiting = barrier.wait(undefined, 500)
+    // The newer write joins while the first snapshot is awaited; the first
+    // write then settles, so the loop MUST observe the newer one and re-arm
+    // only the remaining budget.
+    barrier.track(new Promise<void>(() => {}))
+    const release = original(() => { releaseFirst() }, 20)
+    await assert.rejects(waiting, ModelDefaultWritePendingError)
+    clearTimeout(release)
+    assert.ok(delays.length >= 2, `the loop re-armed its deadline, got ${JSON.stringify(delays)}`)
+    assert.ok(delays[1]! < delays[0]!, `the second wait is the REMAINING budget, not a reset: ${JSON.stringify(delays)}`)
+    assert.equal(barrier.size, 1, 'the never-settling raw write stays owned after the waiter expires')
+  } finally {
+    globalThis.setTimeout = original
+  }
 })
 
 test('a write that settles before the deadline resolves the bounded wait normally', async () => {
@@ -125,11 +144,20 @@ test('a write that settles before the deadline resolves the bounded wait normall
   assert.equal(barrier.size, 0)
 })
 
-test('an empty bounded wait returns immediately without starting a timer', async () => {
+test('an empty bounded wait starts NO timer at all', async () => {
   const barrier = new DefaultWriteBarrier()
-  const started = performance.now()
-  await barrier.wait(undefined, 10_000)
-  assert.ok(performance.now() - started < 250, 'an empty wait never waits for the production budget')
+  const original = globalThis.setTimeout
+  let timers = 0
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    timers += 1
+    return original(...args)
+  }) as typeof setTimeout
+  try {
+    await barrier.wait(undefined, 10_000)
+  } finally {
+    globalThis.setTimeout = original
+  }
+  assert.equal(timers, 0, 'an empty bounded wait never arms the production budget timer')
 })
 
 test('the lifetime abort wins over the bounded deadline', async () => {

@@ -872,7 +872,10 @@ write and never clears the pending tracker. The SAME Remote runner refuses a
 SECOND sessionless default apply while that raw write is unsettled, with one
 visible `A model default save is still pending…` notice; opening to browse stays
 allowed. A stale panel (owner/generation replaced) is retired synchronously at
-publication and never keeps keys, pointer or a late close claim.
+publication and never keeps keys, pointer or a late close claim; a
+same-generation port-superseded result also retires ONLY its own panel through
+the slot-identity closer, never a successor. The command itself emits no
+notice or repaint for a superseded result.
 
 The Fullscreen pointer contract follows the same last-painted-frame rule:
 complete visible Team `On`/`Off` tokens, Effort candidates and currently reachable
