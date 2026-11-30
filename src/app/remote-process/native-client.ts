@@ -82,8 +82,10 @@ import {
   type NativeSessionWindowProjection,
 } from './native-client-window.ts'
 import {
-  mapNativeSubagentActivity,
-  type NativeSubagentActivityOutcome,
+  prepareNativeSubagentActivity,
+  settleNativeSubagentActivity,
+  type NativeSubagentActivityDeps,
+  type PreparedNativeSubagentActivity,
 } from './native-client-subagents.ts'
 
 type SessionId = SessionReference['sessionId']
@@ -1242,12 +1244,12 @@ async function readRootHistory(
   validateHistoryOptions(options)
   if (state.closed) return closedResult()
   if (signal?.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The read was cancelled before dispatch.')
-  const captured = currentGeneration(state)
-  if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
   const known = state.sessions.subagentAddress(sessionId as SessionId)
   const listedChild = state.sessions.list.getSnapshot().byId[sessionId as SessionId]?.origin === 'subagent'
   const knownChild = known !== undefined || listedChild
   if (knownChild && !isInitialGenerationCurrent(state)) return staleResult()
+  const captured = currentGeneration(state)
+  if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
   if (knownChild && known === undefined) {
     return unavailableResult('NATIVE_SUBAGENT_ADDRESS_UNAVAILABLE', 'The native child has no current official direct-parent address.')
   }
@@ -2748,6 +2750,16 @@ class OwnedNativeSession implements NativeSession {
         read()
       }
     }
+    const activityDeps: NativeSubagentActivityDeps = {
+      roster: () => this.state.sessions.list.getSnapshot(),
+      parentEvidence: () => {
+        const snapshot = this.binding.session.getSnapshot()
+        return this.isCurrentBinding() && snapshot.openState === 'open' && !snapshot.removed
+      },
+      state: (childId, signal) => this.state.remote.session.state({ sessionId: childId as SessionId }, signal),
+      isCurrent: () => !released && !this.closed && !this.state.closed
+        && !observerSignal.aborted && this.recheck(captured) === undefined,
+    }
     const read = (): void => {
       if (released || this.closed || this.state.closed) return
       const interrupted = this.recheck(captured)
@@ -2761,7 +2773,7 @@ class OwnedNativeSession implements NativeSession {
         return
       }
       reading = true
-      const operation = (async (): Promise<NativeSubagentActivityOutcome | undefined> => {
+      const operation = (async (): Promise<PreparedNativeSubagentActivity | undefined> => {
         const value = await reader.readDescendants(this.sessionId, observerSignal)
         if (released || this.closed || this.state.closed || observerSignal.aborted) return undefined
         const interruptedAfterRead = this.recheck(captured)
@@ -2770,42 +2782,29 @@ class OwnedNativeSession implements NativeSession {
           return undefined
         }
         if (value === undefined) return undefined
-        return await mapNativeSubagentActivity(value, {
-          roster: () => this.state.sessions.list.getSnapshot(),
-          parentEvidence: () => {
-            const snapshot = this.binding.session.getSnapshot()
-            return this.isCurrentBinding() && snapshot.openState === 'open' && !snapshot.removed
-          },
-          state: (childId, signal) => this.state.remote.session.state({ sessionId: childId as SessionId }, signal),
-          isCurrent: () => !released && !this.closed && !this.state.closed
-            && !observerSignal.aborted && this.recheck(captured) === undefined,
-        }, observerSignal)
+        return await prepareNativeSubagentActivity(value, activityDeps, observerSignal)
       })().then(
-        outcome => {
+        prepared => {
           reading = false
           if (released || this.closed || this.state.closed) return
-          const interruptedAfterRead = this.recheck(captured)
-          if (interruptedAfterRead !== undefined) {
-            terminal(interruptedAfterRead)
+          if (prepared === undefined) {
+            const interrupted = this.recheck(captured)
+            if (interrupted !== undefined) terminal(interrupted)
+            else consumeTrailing()
             return
           }
-          if (outcome === undefined) {
-            consumeTrailing()
-            return
-          }
+          const outcome = settleNativeSubagentActivity(prepared, activityDeps, observerSignal)
           if (outcome.kind === 'abandoned') {
-            consumeTrailing()
+            const interrupted = this.recheck(captured)
+            if (interrupted !== undefined) terminal(interrupted)
+            else consumeTrailing()
             return
           }
           let result: NativeResult<NativeSubagentSnapshot>
-          if (outcome.kind !== 'ok') {
-            result = outcome
-          } else {
-            try {
-              result = { kind: 'ok', value: subagentSnapshotOf(outcome.value) }
-            } catch {
-              result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official subagent snapshot is unusable.')
-            }
+          try {
+            result = { kind: 'ok', value: subagentSnapshotOf(outcome.value) }
+          } catch {
+            result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official subagent snapshot is unusable.')
           }
           try { listener(result) } catch (error) {
             this.state.diag.error('native-client: Subagent listener failed', { error: safeErrorMessage(error) })

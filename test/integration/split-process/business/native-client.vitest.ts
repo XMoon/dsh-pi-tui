@@ -3202,19 +3202,42 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const childUser = await scene.waitForSessionEvent(child.id, 0,
           event => event.type === 'user/message' && eventText(event).includes('c1-child-task'),
           'child durable user event')
-        const parentUser = defined(durableEvents(scene, sessionId).find(event =>
-          event.type === 'user/message' && eventText(event) === 'native child parent'), 'parent durable user event')
-        const childRead = ok(await client.readSession(child.id, { maxMessages: 10 }), 'public child root read')
-        expect(childRead.records.some(entry => entry.type === 'event' && entry.event.seq === seqOf(childUser))).toBe(true)
-        expect(childRead.records.some(entry => entry.type === 'event' && entry.event.seq === seqOf(parentUser))).toBe(true)
-        expect(typeof childRead.cursor).toBe('number')
-        expect(typeof childRead.hasMore).toBe('boolean')
+        const childDurableHistory = durableEvents(scene, child.id)
+        expect((childDurableHistory[0] as unknown as { readonly isSeeded?: unknown } | undefined)?.isSeeded).toBe(false)
+        const childUsers = childDurableHistory.filter(event => event.type === 'user/message')
+        const newerChildUser = defined(childUsers.find(event => seqOf(event) > seqOf(childUser)), 'newer child-owned user event')
+        const newerMessageId = (newerChildUser.data as Record<string, any> | undefined)?.id
+        const childMessageId = (childUser.data as Record<string, any> | undefined)?.id
+        expect(typeof newerMessageId).toBe('string')
+        expect(typeof childMessageId).toBe('string')
+        expect(newerMessageId).not.toBe(childMessageId)
+        expect(seqOf(newerChildUser)).toBeGreaterThan(seqOf(childUser))
+        const fixedCut = seqOf(newerChildUser)
+        const childRead = ok(await client.readSession(child.id, { maxMessages: 1, throughSeq: fixedCut }), 'bounded public child root read')
+        const childReadEvent = defined(childRead.records.find(entry => entry.type === 'event'), 'bounded child event')
+        expect(childRead.records).toHaveLength(1)
+        expect(childReadEvent.type === 'event' && childReadEvent.event.seq).toBe(fixedCut)
+        expect(eventText(childReadEvent.type === 'event' ? childReadEvent.event as unknown as SessionEvent : undefined)).toBe(eventText(newerChildUser))
+        expect(childReadEvent.type === 'event' && (childReadEvent.event.data as Record<string, any>).id).toBe(newerMessageId)
+        expect(childRead.cursor).toBe(fixedCut)
+        expect(childRead.hasMore).toBe(true)
         const addressedRootPageAddress = childPageRequests.at(-1)?.address
         expect(addressedRootPageAddress).toEqual(childAddress)
-        if (childRead.hasMore) {
-          const older = ok(await client.readSession(child.id, { beforeSeq: childRead.cursor, maxMessages: 10 }), 'older public child page')
-          expect(older.records.length).toBeGreaterThan(0)
-        }
+        const older = ok(await client.readSession(child.id, {
+          maxMessages: 1,
+          beforeSeq: fixedCut,
+          throughSeq: fixedCut,
+        }), 'older bounded public child page')
+        const olderEvent = defined(older.records.find(entry => entry.type === 'event'), 'older child event')
+        expect(older.records).toHaveLength(1)
+        expect(olderEvent.type === 'event' && olderEvent.event.seq).toBe(seqOf(childUser))
+        expect(olderEvent.type === 'event' && olderEvent.event.seq < fixedCut).toBe(true)
+        expect(older.records.some(entry => entry.type === 'event' && entry.event.seq === fixedCut)).toBe(false)
+        expect(eventText(olderEvent.type === 'event' ? olderEvent.event as unknown as SessionEvent : undefined)).toContain('c1-child-task')
+        expect(olderEvent.type === 'event' && (olderEvent.event.data as Record<string, any>).id).toBe(childMessageId)
+        expect(JSON.stringify([...childRead.records, ...older.records]).includes('native child parent')).toBe(false)
+        expect(typeof older.cursor).toBe('number')
+        expect(typeof older.hasMore).toBe('boolean')
         const childOpened = ok(await client.openSession(child.id), 'open child history owner')
         childHandles.push(childOpened)
         const childSibling = ok(await client.openSession(child.id), 'open sibling child history owner')
@@ -3383,6 +3406,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
           addressedOwnedHistory: addressedOwnedPageAddress,
           childReadCursor: childRead.cursor,
           childReadHasMore: childRead.hasMore,
+          childSeeded: false,
+          olderChildPageSeq: olderEvent.type === 'event' ? olderEvent.event.seq : undefined,
           childStatusNotification: true,
           coldRead: coldRead.records.length,
           coldHistory: coldHistoryPage.records.length,
