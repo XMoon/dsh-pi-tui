@@ -11,8 +11,10 @@ production default; TSP keeps the experimental opt-in described in
   ordering authority. The shared read owner keeps the complete listed main
   roster, while Browse presents only eligible rows: `origin === 'subagent'` is
   excluded, and a known `blank === true` row is excluded unless its exact accepted
-  Activity sample proves Needs attention or Working. False and absent blank facts
-  remain ordinary rows.
+  Activity sample proves Needs attention or Working, OR it is the committed
+  current Session of the captured subject. A non-current quiet blank stays hidden
+  even when the Client-root status view reports completion-unread. False and
+  absent blank facts remain ordinary rows.
 - `SessionReader.projectionBatch(rows, signal)` enriches those rows with title
   and preset facts. A missing projection remains unknown; it is never filled
   from a local transcript or a second persistence reader.
@@ -45,7 +47,7 @@ production default; TSP keeps the experimental opt-in described in
   the per-open expansion state; a collapsed Folder contributes no child or
   Show more item at all, so a manual collapse also hides confirmed active rows.
 - The current Workspace starts expanded with eight ordinary rows; a
-  non-current Workspace with confirmed Needs/Working starts expanded with those
+  non-current Workspace with confirmed Needs/Working/Completed unread starts expanded with those
   active rows and no ordinary history; an inactive non-current Workspace starts
   as its Folder item only. Explicit expansion of a non-current Workspace starts
   at five ordinary rows, and `Show more` adds five more until exhausted. A
@@ -101,6 +103,12 @@ production default; TSP keeps the experimental opt-in described in
 - Browse rows show compact recent activity from `updatedAt`; Details shows full
   ISO Created/Updated timestamps. An absent `createdAt` is `Unknown`, never
   inferred from `updatedAt`.
+- Row status uses the SAME shared classification as PiTUI: Needs keeps its
+  proved Question/Approval/Plan review/Late answer type, Working includes a
+  positive direct-local-child count, and a non-current proved completion shows
+  `Completed · unread`. A child count is not a child row, a synthetic `byId`
+  running value or a total-child count. Status remains in the native row/detail
+  slot, never only in Preview, and introduces no action, badge layer or page.
 - `SessionSummary.formatStatus` is the Host-authoritative on-disk format state
   and is presented read-only: `Migration required` appears as one item after
   `Updated` in the row detail (kept on the content-search card branch) and in the

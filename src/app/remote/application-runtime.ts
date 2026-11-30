@@ -77,6 +77,8 @@ export interface SplitRemoteApplicationRuntimeOptions {
   readonly delivery?: SplitClientInteractionDelivery
   /** Split-Client only: the surface revision identity attached to `delivery`. */
   readonly surfaceRevision?: number
+  /** SB-2: the ONE Client-root read-only Session Browser status view. */
+  readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
 }
@@ -108,6 +110,7 @@ export async function createRemoteApplicationRuntimeFromClient(
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
     ...(options.surfaceRevision === undefined ? {} : { surfaceRevision: options.surfaceRevision }),
+    ...(options.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: options.sessionBrowserStatus }),
     ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
   })
   let transportDisposed = false

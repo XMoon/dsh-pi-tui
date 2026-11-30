@@ -56,6 +56,7 @@ import type {
   WorkspaceFactsFrame,
 } from '../../runtime/session-workspace-facts-port.ts'
 import type { SessionMarkdownReadResult } from '../../runtime/session-markdown-port.ts'
+import type { SessionBrowserStatusRow } from '../../runtime/session-browser-status.ts'
 import { isCancellation } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import {
@@ -71,7 +72,6 @@ import {
   buildSessionWorkspaceView,
   currentWorkspaceOf,
   visibleWorkspaceBrowserRows,
-  workspaceRowStatusLabel,
   type SessionWorkspacePriority,
   type SessionWorkspaceGroupView,
   type SessionWorkspaceRowFact,
@@ -196,6 +196,7 @@ const MIN_TITLE_CELLS = 8
 const GROUP_LABEL: Record<SessionWorkspacePriority, string> = {
   needs: 'Needs attention',
   working: 'Working',
+  unread: 'Completed · unread',
   recent: 'Recent',
 }
 
@@ -517,6 +518,7 @@ export class SessionWorkspacePanel implements Component {
 
   /** The official Activity sample of ONE accepted roster revision. */
   private activity: readonly SessionActivityFact[] | undefined
+  private status: ReadonlyMap<string, SessionBrowserStatusRow> | undefined
   private answerEligibility: readonly SessionBrowserAnswerEligibility[] | undefined
   private activityError: string | undefined
   /** The roster revision whose Activity sample was accepted OR failed last. */
@@ -765,6 +767,7 @@ export class SessionWorkspacePanel implements Component {
     // publication carries its exact current value, and a revocation must drop
     // a Needs row in THIS frame even when the Activity revision did not move.
     if (activitySnapshot !== undefined) this.answerEligibility = activitySnapshot.answerEligibility
+    this.status = snapshot.status?.rows
     this.snapshot = snapshot
     // An EMPTY seed is not a search: the bare `/sessions` command carries one
     // only because its command edge always passes a trimmed argument.
@@ -878,6 +881,7 @@ export class SessionWorkspacePanel implements Component {
     return buildSessionWorkspaceView({
       rows: this.snapshot.rows,
       activity: this.activity,
+      status: this.status,
       answerEligibility: this.answerEligibility,
       workspaces: this.workspaceFacts(),
       workspaceBaselineProven: this.workspaces.proven,
@@ -2508,6 +2512,7 @@ export class SessionWorkspacePanel implements Component {
       const countParts: ReadonlyArray<{ readonly text: string; readonly paint: (text: string) => string; readonly nonzero: boolean }> = [
         { text: `${entry.needs} Needs`, paint: entry.needs > 0 ? color.warning : color.textMuted, nonzero: entry.needs > 0 },
         { text: `${entry.working} Working`, paint: entry.working > 0 ? color.primary : color.textMuted, nonzero: entry.working > 0 },
+        { text: `${entry.unread} Unread`, paint: color.textMuted, nonzero: entry.unread > 0 },
       ]
       const paintCounts = (parts: readonly typeof countParts[number][]): string =>
         parts.map(part => part.paint(part.text)).join(color.textMuted(' · '))
@@ -3236,28 +3241,54 @@ export class SessionWorkspacePanel implements Component {
     }
   }
 
-  /** The ONE truthful status text of one classified row. */
-  private statusLabel(fact: SessionWorkspaceRowFact): string {
-    return workspaceRowStatusLabel(fact)
-  }
-
   /** The compact row's fixed status group. `workspaceRowStatusLabel` stays the
    *  ONE wording authority; only the verbose `Pending · not actionable here`
    *  phrase is shortened here. */
-  private browseStatusParts(fact: SessionWorkspaceRowFact): { readonly primary: string; readonly secondary?: string } | undefined {
-    const label = this.statusLabel(fact)
-    if (label === '') return undefined
-    if (label === 'Pending · not actionable here') {
-      return { primary: color.textDim('‣ Pending unverified') }
-    }
-    const [primaryWord = '', secondaryWord] = label.split(' · ')
+  private browseStatusParts(fact: SessionWorkspaceRowFact): {
+    readonly primary: string
+    readonly secondary?: string
+    readonly compact?: string
+  } | undefined {
     if (fact.priority === 'needs') {
+      const type = fact.pending === 'question' ? 'Question'
+        : fact.pending === 'approval' ? 'Approval'
+          : fact.pending === 'plan-review' ? 'Plan review'
+            : fact.pending === 'late-answer' ? 'Late answer'
+              : 'Unknown'
+      const working = fact.running === true || (fact.childRunning ?? 0) > 0
+      const secondary = working ? this.workingStatusText(fact.childRunning) : undefined
       return {
-        primary: color.warning(`‣ ${primaryWord}`),
-        ...(secondaryWord === undefined ? {} : { secondary: color.primary(secondaryWord) }),
+        primary: color.warning(`‣ Needs attention · ${type}`),
+        ...(secondary === undefined ? {} : { secondary: color.primary(secondary) }),
+        compact: color.warning(`‣ Needs: ${type}`),
       }
     }
-    return { primary: color.primary(`‣ ${label}`) }
+    if (fact.priority === 'working') {
+      const count = fact.childRunning ?? 0
+      return {
+        primary: color.primary('‣ Working'),
+        ...(count > 0 ? { secondary: color.primary(`${count} running ${count === 1 ? 'child' : 'children'}`) } : {}),
+        compact: color.primary(count > 0 ? `‣ Working · ${count} ${count === 1 ? 'child' : 'children'}` : '‣ Working'),
+      }
+    }
+    if (fact.priority === 'unread') {
+      return {
+        primary: color.textMuted('‣ Completed · unread'),
+        compact: color.textMuted('‣ Unread'),
+      }
+    }
+    if (fact.pending === 'unverified') {
+      return {
+        primary: color.textDim('‣ Pending unverified'),
+        compact: color.textDim('‣ Pending unverified'),
+      }
+    }
+    return undefined
+  }
+
+  private workingStatusText(childRunning: number | undefined): string {
+    const count = childRunning ?? 0
+    return count > 0 ? `Working · ${count} running ${count === 1 ? 'child' : 'children'}` : 'Working'
   }
 
   private browseRowLine(row: SessionBrowserRow, fact: SessionWorkspaceRowFact, selected: boolean, width: number): string {
@@ -3286,19 +3317,20 @@ export class SessionWorkspacePanel implements Component {
     // The status group is reserved WHOLE at the right edge before the identity
     // is laid out: full key state > short id > title prefix > age > cwd. The
     // `Working` secondary segment is dropped whole first on a narrow row.
-    const primaryWidth = visibleWidth(status.primary)
-    // The assembled status group joins its secondary word with the real
-    // three-cell ` · ` separator, not a two-cell guess.
-    const secondaryWidth = status.secondary === undefined ? 0 : 3 + visibleWidth(status.secondary)
     const fixed = 2 + SESSION_TREE_INDENT + (current ? 2 : 0)
     const contentWidth = Math.max(1, width - fixed)
     const idWidth = visibleWidth(shortId)
     const minimumIdentity = idWidth + 2 + Math.min(visibleWidth(title ?? ''), MIN_TITLE_CELLS)
-    const useSecondary = status.secondary !== undefined
-      && primaryWidth + secondaryWidth + 2 + minimumIdentity <= contentWidth
-    const statusText = useSecondary
-      ? `${status.primary}${color.textMuted(' · ')}${status.secondary}`
-      : status.primary
+    const full = status.secondary === undefined
+      ? status.primary
+      : `${status.primary}${color.textMuted(' · ')}${status.secondary}`
+    const candidates = [
+      full,
+      ...(status.compact === undefined || status.compact === full ? [] : [status.compact]),
+      ...(status.primary === full ? [] : [status.primary]),
+    ]
+    const statusFits = (text: string): boolean => visibleWidth(text) + 2 + minimumIdentity <= contentWidth
+    const statusText = candidates.find(statusFits) ?? status.primary
     const identityBudget = Math.max(0, contentWidth - visibleWidth(statusText) - 2)
     const identity = identityText(shortId, title, selected)
     let left = truncateToWidth(identity, identityBudget, '…', false)

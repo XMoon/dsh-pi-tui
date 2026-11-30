@@ -20,6 +20,7 @@ import {
   type RemoteStreamItemLike,
   SESSION_FACTS_READ_CONCURRENCY,
   classifyReadFailure,
+  createRemoteSessionBrowserStatus,
   deriveAttention,
   readPending,
   readQuestionProjection,
@@ -32,6 +33,7 @@ import type {
   RemoteSessionsReadSource,
 } from '../../../src/runtime/remote/session-reader-remote.ts'
 import { SupersededReadError } from '../../../src/runtime/read-error.ts'
+import type { SessionBrowserStatusView } from '../../../src/runtime/session-browser-status.ts'
 import type { SessionSummary } from '../../../src/runtime/session-reader-port.ts'
 import type { SessionPendingKind, WorkspaceFactsFrame } from '../../../src/runtime/session-workspace-facts-port.ts'
 import type { RemoteProjectionValues } from '../../../src/runtime/remote/session-reader-remote.ts'
@@ -252,7 +254,9 @@ function harness(options: {
   noGeneration?: boolean
   workspace?: RemoteWorkspaceNamespaceLike
   /** The shared projection store values (the scheduling hint source). */
-  projectionsBySession?: Readonly<Record<string, { readonly values: RemoteProjectionValues; readonly state: 'idle' }>>
+  projectionsBySession?: Readonly<Record<string, { readonly values: RemoteProjectionValues; readonly state: 'idle' | 'ready' }>>
+  /** The ONE root status projection, when exercising B1 child aggregation. */
+  statusView?: SessionBrowserStatusView
   events?: RemoteSessionWorkspaceFactsSource['events']
   workspaceStream?: RemoteSessionWorkspaceFactsSource['workspaceStream']
   initialGeneration?: RemoteSessionWorkspaceFactsSource['initialGeneration']
@@ -356,6 +360,7 @@ function harness(options: {
     },
     workspaceStream: options.workspaceStream ?? unconfiguredWorkspaceStream(),
     initialGeneration: options.initialGeneration ?? generation,
+    ...(options.statusView === undefined ? {} : { statusView: options.statusView }),
   }
   return {
     facts: new RemoteSessionWorkspaceFacts(source),
@@ -706,6 +711,61 @@ async function waitForActivity(predicate: () => boolean, message: string): Promi
 function activityRow(id: string, updatedAt = 1): SessionSummary {
   return { id, updatedAt, live: false }
 }
+
+test('the root status source reads the official api-session/added summary DTO', () => {
+  const generation = { id: 'gen-add-dto' }
+  let added: ((summary: import('../../../src/runtime/remote/session-workspace-facts-remote.ts').RemoteSessionAddedSummary) => void) | undefined
+  const list = {
+    getSnapshot: () => ({ phase: 'pending' as const, ids: [], byId: {}, projectionsBySession: {} }),
+    subscribe: () => () => {},
+  }
+  const view = createRemoteSessionBrowserStatus({
+    sessions: { list } as unknown as RemoteSessionsReadSource,
+    connection: { generation: { getSnapshot: () => generation, subscribe: () => () => {} } },
+    initialGeneration: generation,
+    events: {
+      onSessionStatus: () => () => {},
+      onSessionAdded: listener => { added = listener; return () => { added = undefined } },
+      onSessionRemoved: () => () => {},
+    },
+  })
+  added?.({ sessionId: 'child', origin: 'subagent', agentAvailable: true, running: true })
+  assert.equal(view.runningOf('child'), true, 'official sessionId names the authorized child')
+  assert.equal(view.isMain('child'), false)
+  added?.({ sessionId: 'child', origin: 'subagent', agentAvailable: false, running: false })
+  assert.equal(view.runningOf('child'), false, 'an availability-loss summary revokes the positive')
+  assert.equal(view.getSnapshot().rows.get('child')?.completionUnread, false, 'revocation is not completion')
+  view.dispose()
+})
+
+test('a live parent catalog in the normal idle store plus root child status proves Working without making the child a row', async () => {
+  const parent = activityRow('parent', 10)
+  const child: SessionSummary = { ...activityRow('child', 9), origin: 'subagent' }
+  const statusView = {
+    runningOf: (id: string) => id === 'child' ? true : false,
+    subscribe: () => () => {},
+  } as unknown as SessionBrowserStatusView
+  const h = harness({
+    listed: [parent, child],
+    listedRunning: { parent: false, child: false },
+    projectionsBySession: {
+      parent: {
+        state: 'idle',
+        values: { subagentCatalog: [{ id: 'child', mode: 'continuable' }, { id: 'external', mode: 'external' }] },
+      },
+    },
+    statusView,
+  })
+  await withObservation(h, async observation => {
+    observation.setRoster([parent], 1, undefined)
+    const fact = observation.getSnapshot().facts[0]!
+    assert.equal(fact.running, false, 'child running never writes back into parent running')
+    assert.equal(fact.runningChildren, 1)
+    assert.deepEqual(observation.getSnapshot().facts.map(entry => entry.sessionId), ['parent'], 'no child top-level row')
+    assert.deepEqual(h.stateCalls, [], 'no child state/retain read is added')
+    assert.deepEqual(h.projectionCalls, [], 'no cold child projection refresh is added')
+  })
+})
 
 const emptyQuestions = {
   kind: 'sequenced',

@@ -66,6 +66,42 @@ test('the Remote backend advertises exactly its implemented capabilities', () =>
     'PR-5/MAC-09 v2: the required CUA access port is the very adapter handed in')
 })
 
+test('the split Remote backend forwards the root answer-capability read unchanged', () => {
+  const eligible = [{ sessionId: 's1', kind: 'question' as const, live: true as const }]
+  const parts: RemoteBackendParts = {
+    subagent: {} as RemoteBackendParts['subagent'],
+    sessionReader: {} as RemoteBackendParts['sessionReader'],
+    pendingInputReader: {} as RemoteBackendParts['pendingInputReader'],
+    sessionWriter: {} as RemoteBackendParts['sessionWriter'],
+    sessionLifecycle: {} as RemoteBackendParts['sessionLifecycle'],
+    interaction: {} as RemoteBackendParts['interaction'],
+    catalog: {} as RemoteBackendParts['catalog'],
+    config: {} as RemoteBackendParts['config'],
+    hostFile: {} as RemoteBackendParts['hostFile'],
+    sessionArchive: {} as RemoteBackendParts['sessionArchive'],
+    sessionMarkdown: {} as RemoteBackendParts['sessionMarkdown'],
+    hostCommand: {} as RemoteBackendParts['hostCommand'],
+    pluginManager: {} as RemoteBackendParts['pluginManager'],
+    jobObservation: {} as RemoteBackendParts['jobObservation'],
+    hostUserShell: {} as RemoteBackendParts['hostUserShell'],
+    hostShellCompletion: {} as RemoteBackendParts['hostShellCompletion'],
+    deliveredFileRead: {} as RemoteBackendParts['deliveredFileRead'],
+    webAccess: {} as RemoteBackendParts['webAccess'],
+    acpAccess: {} as RemoteBackendParts['acpAccess'],
+    sessionWorkspaceFacts: {} as RemoteBackendParts['sessionWorkspaceFacts'],
+    schedule: {} as RemoteBackendParts['schedule'],
+    hostDirectoryBrowse: {} as RemoteBackendParts['hostDirectoryBrowse'],
+    sessionPolicy: {} as RemoteBackendParts['sessionPolicy'],
+    teamMode: {} as RemoteBackendParts['teamMode'],
+    teamBoard: {} as RemoteBackendParts['teamBoard'],
+    mcpServers: {} as RemoteBackendParts['mcpServers'],
+    cuaAccess: {} as RemoteBackendParts['cuaAccess'],
+    forwardedAnswerEligibility: () => eligible,
+  }
+  const backend = createRemoteBackend(parts) as typeof parts
+  assert.deepEqual(backend.forwardedAnswerEligibility?.(), eligible)
+})
+
 test('BackendKind accepts remote while Direct stays the production default', () => {
   const kind: BackendKind = 'remote'
   assert.equal(kind, 'remote')

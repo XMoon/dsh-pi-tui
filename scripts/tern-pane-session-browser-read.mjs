@@ -733,6 +733,50 @@ export default async function (h) {
   h.capture('session-browser-path-registered-1280x800',
     'After: Host registration closes path mode and returns to the same workspace Tree')
 
+  // ── SB-2 status coverage on the SAME real native Browser ──────────────────
+  writeFileSync(join(h.root, 'status-fixture'), '1')
+  const statusApplied = await waitFrame(h, (value) => value?.page === 'browse' && value?.layout === 'tree'
+    && String(itemById(value, 'session:session-long')?.detail).includes('Working · 2 running children')
+    && String(itemById(value, 'session:session-migration')?.detail).includes('Completed · unread')
+    && itemById(value, 'session:session-current') !== undefined, 'shared status facts in the native tree', 160)
+  frame = lastFrame(h)
+  h.check('a live parent catalog child, a proved non-current completion and the committed blank all reach the native tree',
+    statusApplied
+    && String(itemById(frame, 'session:session-long')?.detail).includes('Working · 2 running children')
+    && String(itemById(frame, 'session:session-migration')?.detail).includes('Completed · unread')
+    && itemById(frame, 'session:session-current') !== undefined,
+    JSON.stringify({ long: itemById(frame, 'session:session-long'), migration: itemById(frame, 'session:session-migration'),
+      current: itemById(frame, 'session:session-current') }))
+  h.capture('session-browser-status-tree-1280x800',
+    'Working child count, completed unread and the committed quiet blank in the real native tree')
+
+  await keyText(h, 'needle')
+  const statusSearch = await waitFrame(h, (value) => value?.layout === 'cards' && value?.query === 'needle'
+    && String(itemById(value, 'session:session-content')?.detail).includes('Late answer'), 'late-answer subtype in native Cards', 160)
+  h.check('an exact continued candidate is shown as Late answer, never a live Plan review',
+    statusSearch && String(itemById(lastFrame(h), 'session:session-content')?.detail).includes('Late answer'),
+    JSON.stringify({ content: itemById(lastFrame(h), 'session:session-content') }))
+  h.capture('session-browser-status-search-1280x800', 'Late answer in the real native global Cards')
+  await h.key('Escape', 700)
+  const statusTreeRestored = await waitFrame(h, (value) => value?.layout === 'tree' && value?.query === ''
+    && String(itemById(value, 'session:session-migration')?.detail).includes('Completed · unread'), 'status tree restored', 160)
+
+  await h.resize(400, 600)
+  const narrowStatus = await waitFrame(h, (value) => value?.layout === 'tree'
+    && String(itemById(value, 'session:session-long')?.detail).includes('Working · 2 running children')
+    && String(itemById(value, 'session:session-migration')?.detail).includes('Completed · unread')
+    && itemById(value, 'session:session-current') !== undefined, 'narrow status tree', 160)
+  const narrowStatusSnap = h.snapshot()
+  const narrowLongRow = h.classNodes(narrowStatusSnap, 'pk-row')
+    .find((node) => h.descendantsText(node).includes('long'))
+  h.check('400x600 keeps the core status types and child count in the real native rows',
+    statusTreeRestored && narrowStatus && narrowLongRow !== undefined
+    && containedXY(narrowStatusSnap.chains, narrowLongRow),
+    JSON.stringify({ frame: lastFrame(h)?.items, row: narrowLongRow === undefined ? 'missing' : h.descendantsText(narrowLongRow).slice(0, 80) }))
+  h.capture('session-browser-status-tree-400x600', 'Core status facts at the narrow native pane')
+  await h.resize(1280, 800)
+  await waitFrame(h, (value) => value?.layout === 'tree', 'status tree back at 1280x800')
+
   // ── retained Resume coverage: one real footer intent, pending, no switch ──
   const beforeResumeSnap = h.snapshot()
   const resumeButton = buttonFor(h, beforeResumeSnap, 'Resume')

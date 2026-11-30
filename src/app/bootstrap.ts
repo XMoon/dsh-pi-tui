@@ -1203,6 +1203,23 @@ export function applyRunnerWithRuntime(
      * keeps its scoped kernel and never receives one.
      */
     const inputRecall = override?.inputRecall
+    // SB-2: the ONE committed-Session authority is borrowed as a READ-ONLY
+    // binding. The root view owns its data across revisions/HMR; this revision
+    // only lends its getter and payload-less invalidation, and its detach is
+    // identity-fenced so an older revision cannot clear the newer binding.
+    const rootStatus = override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus
+    const statusCurrentLease = rootStatus?.bindCurrent({
+      getSessionId: () => ownership.currentSessionId(),
+      subscribe: listener => ownership.subscribeScopeInvalidation(listener),
+    })
+    if (statusCurrentLease !== undefined) {
+      lifecycleController.signal.addEventListener('abort', () => {
+        statusCurrentLease.detach()
+        // The Remote root owns its view across revisions and disposes it at the
+        // Client root. A Direct runtime's view dies with this runner.
+        if (override?.sessionBrowserStatus === undefined) rootStatus?.dispose()
+      }, { once: true })
+    }
     /**
      * Feature History PR2-C: the exact recall ROOT scope of this Client root —
      * the authenticated carrier identity (Connection generation + exact binding
@@ -3144,6 +3161,7 @@ export function applyRunnerWithRuntime(
       // surface getter.
       acpPresentation: () => surface.acpPresentation,
               sessionBrowserPresentation: () => surface.sessionBrowserPresentation,
+      sessionBrowserStatus: () => override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus,
       presetPresentation: () => surface.presetPresentation,
       // PR3-A: registration/refresh failures are background-reachable under a
       // read-only TSP renderer; the notice goes through the display seam.

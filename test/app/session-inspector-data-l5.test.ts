@@ -217,6 +217,7 @@ test('L5/L4: the exact Inspector read is cold, non-activating, retained-safe and
   const directFacts = new DirectSessionWorkspaceFacts(
     host.ctx,
     id => (host.ctx as any).agents.get(SessionId(id)),
+    id => (host.ctx as any).agents.get(SessionId(id)),
     {
       liveSession: id => directReader.inspectorLiveSession(id),
       snapshot: (session, keys) => directReader.inspectorSnapshot(session, keys),

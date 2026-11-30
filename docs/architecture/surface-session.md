@@ -51,20 +51,25 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   folders in Host follow order. The shared read owner keeps the complete official
   roster, but the visible Browse corpus excludes `origin === 'subagent'` rows and
   known quiet blank Sessions (`blank === true`) unless the exact accepted
-  Activity sample proves that row Needs attention or Working. `blank === false`
-  and an absent blank fact remain ordinary rows; selection, Current and title
-  enrichment never force a hidden row back into the list. Within each folder,
-  visible active priorities are Needs, Working, then ordinary history, each
-  ordered by official `updatedAt` with the previous order as the tie-break. Only
+  Activity sample proves that row Needs attention or Working, OR that row is the
+  committed current Session of the captured subject. `blank === false`
+  and an absent blank fact remain ordinary rows; a non-current quiet blank stays
+  hidden even when it has a Client-local completion-unread bit, and selection or
+  title enrichment never force a hidden row back into the list. Within each folder,
+  visible active priorities are Needs, Working, Completed unread, then ordinary
+  history, each ordered by official `updatedAt` with the previous order as the
+  tie-break. Working is the parent's official running OR a proven direct local
+  child running count; a positive count is shown whole and `0` is never painted
+  as a fact. Only
   ordinary history is watermarked, and the watermark is RENDERER-LOCAL to one
   Browser open. The shared default watermark is eight ordinary rows for the
   current Workspace (and a Host-confirmed next-create destination) and zero for
-  every other Workspace; a non-current Workspace with confirmed Needs/Working
+  every other Workspace; a non-current Workspace with confirmed Needs/Working/Completed unread
   starts expanded with those active rows and zero ordinary history; every other
   Workspace starts as its Folder row only. A real Folder with zero visible rows
   keeps its existing `+ New session` action. Explicit manual collapse hides EVERY
   child row, active and current ones included, and leaves the Folder row with
-  its trustworthy right-aligned `N Needs`/`M Working` counts; a non-zero count
+  its trustworthy right-aligned `N Needs`/`M Working`/`K Unread` counts; a non-zero count
   stays whole on a narrow row while zero counts yield first. `Enter`/`Right`
   restores the automatic view, `Left` collapses again. An expanded non-current
   Workspace starts at five ordinary rows (the current or a Host-confirmed
@@ -141,9 +146,10 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   folder row, its disclosure, `+ New session`, `Add directory` and `Show more`
   keep their own relative indent, and the flat search-result list keeps its old,
   unindented geometry. A Session row reserves its right-hand key-fact group
-  before secondary facts: `‣ Needs attention` (with a whole `Working` secondary
-  segment when it fits), `‣ Working`, or the neutral `‣ Pending unverified` for a
-  pending candidate without this Client's answerability. Ordinary history
+  before secondary facts: `‣ Needs attention · Question|Approval|Plan review|Late answer`
+  (with a whole `Working · N running child/children` secondary segment when it fits),
+  `‣ Working · N running child/children`, the neutral `‣ Completed · unread`, or
+  `‣ Pending unverified` for a pending candidate without this Client's answerability. Ordinary history
   carries no status marker, and age/cwd stay inline secondary facts. The status
   group uses the existing warning/primary/textDim role inks and is never cut
   mid-word: on a narrow row the Working secondary segment is dropped whole

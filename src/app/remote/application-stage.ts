@@ -88,6 +88,8 @@ export async function composeRemoteApplicationStage(input: {
   readonly signal?: AbortSignal
   readonly delivery?: SplitClientInteractionDelivery
   readonly surfaceRevision?: number
+  /** SB-2: the ONE process-lifetime root status view, forwarded unchanged. */
+  readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
   readonly onQualification?: (record: Record<string, unknown>) => void
 }): Promise<ComposedRemoteApplicationStage> {
   let backendRuntime: RemoteBackendRuntime | undefined
@@ -121,6 +123,7 @@ export async function composeRemoteApplicationStage(input: {
       ...(input.promptSerializer === undefined ? {} : { promptSerializer: input.promptSerializer }),
       ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
       ...(input.surfaceRevision === undefined ? {} : { surfaceRevision: input.surfaceRevision }),
+      ...(input.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: input.sessionBrowserStatus }),
       ...(input.onQualification === undefined ? {} : { onQualification: input.onQualification }),
     })
     // ONE owner registry shared by owners + retirement (never constructed

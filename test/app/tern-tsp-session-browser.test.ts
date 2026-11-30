@@ -984,8 +984,9 @@ test('native flat fallback filters quiet blanks and revokes Details/action/Inspe
     hasMore: false,
     listRevision: 3,
   })
-  await waitUntil('the filtered-empty native state', () => props(pane).empty === 'No visible sessions')
-  assert.equal(props(pane).state, 'ready', 'filtered-empty does not fabricate a Host empty/error state')
+  await waitUntil('the committed current blank stays visible while other blanks are filtered',
+    () => items(pane).map(entry => entry.id).join(',') === 'session:session-current')
+  assert.equal(props(pane).state, 'ready', 'the remaining current blank does not fabricate a Host empty/error state')
 })
 
 test('Current keyboard Enter closes the native Browser with no Resume intent', async (t) => {

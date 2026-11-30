@@ -60,6 +60,8 @@ export interface RemoteBackendRuntimeOptions {
   readonly delivery?: SplitClientInteractionDelivery
   /** Split-Client only: the surface revision identity attached to `delivery`. */
   readonly surfaceRevision?: number
+  /** SB-2: the ONE Client-root status view, borrowed by every revision. */
+  readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
   /** The ONE shared Client runtime source every adapter consumes: the M3-1
@@ -151,6 +153,7 @@ export async function createRemoteBackendRuntime(
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
       ...(options.surfaceRevision === undefined ? {} : { surfaceRevision: options.surfaceRevision }),
+      ...(options.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: options.sessionBrowserStatus }),
       ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
     })
     unwind.push(() => semantics.dispose())
@@ -196,6 +199,10 @@ export async function createRemoteBackendRuntime(
       backend: createRemoteBackend({
         ...semantics,
         config,
+        ...(options.delivery === undefined ? {} : {
+          forwardedAnswerEligibility: () => options.delivery!.currentEligibleRequests(),
+          subscribeForwardedAnswerEligibility: (listener: () => void) => options.delivery!.subscribeEligibility(listener),
+        }),
         sessionArchive,
         sessionMarkdown,
         hostUserShell: new RemoteHostUserShellPort(

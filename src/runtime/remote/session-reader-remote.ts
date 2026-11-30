@@ -44,6 +44,8 @@ export interface RemoteProjectionValues {
   readonly agentPreset?: unknown
   readonly userQuestions?: unknown
   readonly inbox?: unknown
+  /** Official durable parent→child catalog; activity is NEVER read from it. */
+  readonly subagentCatalog?: unknown
 }
 
 /** One listed Session's retained projection snapshot: the full shared store

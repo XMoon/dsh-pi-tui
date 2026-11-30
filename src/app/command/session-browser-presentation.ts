@@ -1,6 +1,7 @@
 /** Internal read-only Session Browser contract shared by the app read owner and TSP presenter. */
 import type { SessionSummary } from '../../runtime/session-reader-port.ts'
 import type { SessionActivityFact, SessionInspectorData, SessionWorkspaceFact } from '../../runtime/session-workspace-facts-port.ts'
+import type { SessionBrowserStatusRow, SessionBrowserStatusSnapshot } from '../../runtime/session-browser-status.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
 
 export interface SessionBrowserWorkspaceMetadata {
@@ -14,11 +15,12 @@ export type SessionBrowserRow = SessionSummary & {
   readonly workspace?: SessionBrowserWorkspaceMetadata
 }
 
-export type SessionBrowserPriority = 'needs' | 'working' | 'recent'
+export type SessionBrowserPriority = 'needs' | 'working' | 'unread' | 'recent'
 export type SessionBrowserPending =
   | 'question'
   | 'approval'
   | 'plan-review'
+  | 'late-answer'
   | 'none'
   | 'unknown'
   | 'unavailable'
@@ -28,7 +30,12 @@ export type SessionBrowserPending =
 export interface SessionBrowserRowClassification {
   readonly priority: SessionBrowserPriority
   readonly pending: SessionBrowserPending
+  /** The parent's own official running fact; never copied from a child. */
   readonly running: boolean | undefined
+  /** Proven DIRECT local child running count of a live parent; unknown when absent. */
+  readonly childRunning: number | undefined
+  /** Client-root unread bit for a real running→idle of a non-current Session. */
+  readonly completionUnread: boolean
   readonly answerable: boolean
   readonly source: SessionActivityFact['attentionSourceState']
   readonly browseEligible: boolean
@@ -61,7 +68,7 @@ function classifyPending(
   const continued = attentionSourceState === 'known'
     && (attention === 'question' || attention === 'plan-review')
     && (continuedQuestionCallIds?.length ?? 0) > 0
-  if (continued && eligibility !== undefined) return { pending: attention, answerable: true }
+  if (continued && eligibility !== undefined) return { pending: 'late-answer', answerable: true }
   if (attention === 'none') {
     return { pending: attentionSourceState === 'known' ? 'none' : attentionSourceState, answerable: false }
   }
@@ -81,21 +88,30 @@ export function classifySessionBrowserRow(
   row: Pick<SessionBrowserRow, 'id' | 'origin' | 'blank'>,
   activity: SessionActivityFact | undefined,
   eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
+  status?: SessionBrowserStatusRow | undefined,
+  currentSessionId?: string | undefined,
 ): SessionBrowserRowClassification {
   const exactActivity = activity?.sessionId === row.id ? activity : undefined
+  const exactStatus = status?.sessionId === row.id ? status : undefined
   const live = classifyLiveEligibility(row.id, eligibility)
   const derived = classifyPending(exactActivity, eligibility)
   const pending = live.answerable ? live.pending : derived.pending
   const answerable = live.answerable || derived.answerable
-  const working = exactActivity?.running === true
+  const childRunning = exactActivity?.runningChildren
+  const completionUnread = exactStatus?.completionUnread === true
+  // The accepted Activity sample is the single parent-running authority. The
+  // root view only supplies predecessor/unread and child positives.
+  const working = exactActivity?.running === true || (childRunning ?? 0) > 0
   const normal = row.origin !== 'subagent'
   return {
-    priority: answerable ? 'needs' : working ? 'working' : 'recent',
+    priority: answerable ? 'needs' : working ? 'working' : completionUnread ? 'unread' : 'recent',
     pending,
     running: exactActivity?.running,
+    childRunning,
+    completionUnread,
     answerable,
     source: exactActivity?.attentionSourceState ?? 'unknown',
-    browseEligible: normal && (row.blank !== true || answerable || working),
+    browseEligible: normal && (row.blank !== true || answerable || working || row.id === currentSessionId),
     searchEligible: normal && row.blank !== true,
   }
 }
@@ -172,6 +188,8 @@ export interface SessionBrowserReadSnapshot {
    *  batch, a search update or a repaint never does. The PiTUI Session
    *  Workspace keys its ONE Activity sample on this value. */
   readonly listRevision: number
+  /** The Client-root read-only status projection borrowed by this open. */
+  readonly status?: SessionBrowserStatusSnapshot
   /** The ONE selected-Session Inspector cut, absent when no Session target is
    *  selected (never a stats map for the whole roster). */
   readonly inspector?: SessionInspectorSnapshot

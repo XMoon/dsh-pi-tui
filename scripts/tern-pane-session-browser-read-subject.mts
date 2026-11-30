@@ -21,6 +21,7 @@ import type {
   WorkspaceFactsHandle,
 } from '../src/runtime/session-workspace-facts-port.ts'
 import { TspSessionBrowser } from '../src/tui/tsp/session-browser.ts'
+import { SessionBrowserStatusView } from '../src/runtime/session-browser-status.ts'
 
 const dir = process.env.TERN_PANE_DIR ?? '.'
 const note = (value: unknown): void => appendFileSync(`${dir}/events.jsonl`, `${JSON.stringify(value)}\n`)
@@ -50,6 +51,7 @@ const mainRows: SessionSummary[] = [
     createdAt: 1_000,
     cwd: '/workspace/project',
     live: true,
+    blank: true,
     preset: 'reviewer',
   },
   {
@@ -156,6 +158,8 @@ const read: SessionReader = {
  * activity source). `setSnapshot` on the panel therefore sees rows with no
  * Working/Needs fact, never a fabricated one.
  */
+const activityOverrides = new Map<string, Partial<SessionActivityFact>>()
+let activityFixtureListener: (() => void) | undefined
 const controlledActivityObservation = (): ActivityObservation => {
   let listener: (() => void) | undefined
   let roster: readonly SessionSummary[] = []
@@ -166,6 +170,7 @@ const controlledActivityObservation = (): ActivityObservation => {
     running: undefined,
     attention: 'unknown',
     attentionSourceState: 'unknown',
+    ...activityOverrides.get(row.id),
   }))
   return {
     setRoster(rows, nextRosterRevision) {
@@ -177,7 +182,11 @@ const controlledActivityObservation = (): ActivityObservation => {
     getSnapshot: () => ({ rosterRevision, revision, facts: factsOf() }),
     subscribe(next) {
       listener = next
-      return () => { if (listener === next) listener = undefined }
+      activityFixtureListener = next
+      return () => {
+        if (listener === next) listener = undefined
+        if (activityFixtureListener === next) activityFixtureListener = undefined
+      }
     },
     dispose() {
       listener = undefined
@@ -185,6 +194,41 @@ const controlledActivityObservation = (): ActivityObservation => {
     },
   }
 }
+
+let rootStatusListener: ((sessionId: string, running: boolean, identity?: { readonly sessionId: string; readonly main: boolean }) => void) | undefined
+const sessionBrowserStatus = new SessionBrowserStatusView({
+  events: {
+    onStatus: (listener) => {
+      rootStatusListener = listener
+      return () => { rootStatusListener = undefined }
+    },
+  },
+})
+sessionBrowserStatus.initialize()
+// A one-shot file trigger keeps the flow's original boot facts unchanged; after
+// the main journey the driver opens the real presenter's status coverage.
+const statusTrigger = setInterval(() => {
+  const path = `${dir}/status-fixture`
+  if (!existsSync(path)) return
+  unlinkSync(path)
+  activityOverrides.set(longId, {
+    running: false,
+    runningChildren: 2,
+    attention: 'none',
+    attentionSourceState: 'known',
+  })
+  activityOverrides.set(contentId, {
+    running: false,
+    continuedQuestionCallIds: ['call-late'],
+    attention: 'question',
+    attentionSourceState: 'known',
+  })
+  const identity = { sessionId: migrationId, main: true }
+  rootStatusListener?.(migrationId, true, identity)
+  rootStatusListener?.(migrationId, false, identity)
+  activityFixtureListener?.()
+  note({ statusFixture: true })
+}, 100)
 
 /**
  * The controlled exact Inspector cut of this fixture: PR3's visible statistics
@@ -446,6 +490,10 @@ const owner = createSessionBrowserReadOwner({
   diag,
   sessionId: () => currentId,
   sessionWorkspaceFacts,
+  sessionBrowserStatus,
+  // The controlled TSP composition HAS the existing answer-capability reader;
+  // the continued candidate below is therefore admitted with an empty live set.
+  forwardedAnswerEligibility: () => [],
   onAddDirectory: addDirectory,
   onResumeIntent: (intent) => note({ resumeIntent: intent }),
 })
@@ -490,6 +538,8 @@ try {
   note({ closed: true, submittedPaths })
   readHandle.close()
   owner.dispose()
+  clearInterval(statusTrigger)
+  sessionBrowserStatus.dispose()
   browser.retire()
   diag.dispose()
   await surface.close({ keep: false })

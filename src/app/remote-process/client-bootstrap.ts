@@ -51,6 +51,8 @@ import type { RemotePromptSerializer } from '../../runtime/remote/session-writer
 import type { HostDirectoryBrowseOutcome } from '../../runtime/host-directory-browse-port.ts'
 import type { WorkspaceFactsFrame } from '../../runtime/session-workspace-facts-port.ts'
 import { RemotePromptSerializerProduction } from '../../runtime/remote/prompt-serializer-remote.ts'
+import { createRemoteSessionBrowserStatus } from '../../runtime/remote/session-workspace-facts-remote.ts'
+import type { RemoteSessionAddedSummary } from '../../runtime/remote/session-workspace-facts-remote.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
@@ -745,6 +747,29 @@ async function startSurfaceLocalClient(
    */
   const inputRecall = createInputMemoryRecall()
 
+  /**
+   * SB-2 (PR2): the ONE process-lifetime root status view. It lives OUTSIDE the
+   * per-revision loop: an HMR replacement borrows the SAME object, while an
+   * actual Client process starts a fresh view. Its only sources are the already
+   * mounted official Session list, Connection generation and method-bound
+   * `api-session/*` events; it performs no RPC and owns no Session state.
+   */
+  const browserStatusEvents = domains.remote.$on.bind(domains.remote) as unknown as {
+    (event: 'api-session/status', listener: (sessionId: string, running: boolean) => void): () => void
+    (event: 'api-session/added', listener: (summary: RemoteSessionAddedSummary) => void): () => void
+    (event: 'api-session/removed', listener: (sessionId: string) => void): () => void
+  }
+  const sessionBrowserStatus = createRemoteSessionBrowserStatus({
+    sessions: domains.sessions,
+    connection: { generation: transport.connection.generation },
+    initialGeneration: domains.initialGeneration,
+    events: {
+      onSessionStatus: listener => browserStatusEvents('api-session/status', listener),
+      onSessionAdded: listener => browserStatusEvents('api-session/added', listener),
+      onSessionRemoved: listener => browserStatusEvents('api-session/removed', listener),
+    },
+  })
+
   let currentRevision: SurfaceRevision | undefined
   let revisionSequence = 0
   let disposed = false
@@ -902,6 +927,7 @@ async function startSurfaceLocalClient(
       clientUi: revision.ui,
       delivery,
       surfaceRevision: revision.id,
+      sessionBrowserStatus,
       ...(composition.onQualification === undefined ? {} : { onQualification: composition.onQualification }),
       ...(signal === undefined ? {} : { signal }),
       ...(promptSerializer === undefined ? {} : { promptSerializer }),
@@ -965,6 +991,8 @@ async function startSurfaceLocalClient(
       extensionService: revision.application.extensionService,
       // Feature History PR2-A: the SAME Client-root memory across revisions.
       inputRecall,
+      // SB-2: the SAME process-lifetime root status view across revisions.
+      sessionBrowserStatus,
       // Client-local only: the Plugin Manager controller's committed inventory
       // callback lands on THIS revision's live mount owner. A superseded or
       // disposed revision is ignored instead of publishing stale state.
@@ -1935,6 +1963,7 @@ async function startSurfaceLocalClient(
       try { await disposeRevision(partial) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     }
     try { delivery.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    try { sessionBrowserStatus.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     let primary = error instanceof Error ? error : new Error(String(error))
     for (const cleanupError of cleanupErrors) primary = mergeCause(primary, cleanupError)
     throw primary
@@ -2024,6 +2053,9 @@ async function startSurfaceLocalClient(
       // Domain graph, then the official transport (which aborts any remaining
       // forwarded invocation through its generation signal), then the root.
       try { delivery.dispose() } catch (error) { errors.push(error) }
+      // Root-only: a revision replacement re-borrows the status view; only this
+      // whole-Client teardown releases its subscriptions.
+      try { sessionBrowserStatus.dispose() } catch (error) { errors.push(error) }
       // Stop the official Gateway/Connection BEFORE the Session Client goes
       // away: while the pump is live its Agent resolver must stay mounted; the
       // transport disposal is what aborts any remaining delivery task.

@@ -1720,7 +1720,7 @@ test('a stale Activity revision never paints onto a newer accepted roster', asyn
     eligibility: () => [],
   })
   await h.runSessions('')
-  await waitUntil(() => h.view().includes('Needs attention'), 'the first revision facts paint')
+  await waitUntil(() => /‣ Needs/u.test(h.view()), 'the first revision facts paint')
   const observation = h.facts.observations[0]!
   const acceptedRevision = observation.rosters[0]!.rosterRevision
   // A superseded publication carries the OLDER roster revision and a fact that
@@ -1728,13 +1728,12 @@ test('a stale Activity revision never paints onto a newer accepted roster', asyn
   // current roster, so the accepted row keeps its proven need.
   observation.publish([activityFact(CURRENT, { attention: 'none', attentionSourceState: 'known' })], acceptedRevision - 1)
   await h.vt.waitForRender()
-  assert.ok(h.view().includes('Needs attention'),
-    `a stale revision revoked a current need:\n${h.view()}`)
+  assert.match(h.view(), /‣ Needs/u, `a stale revision revoked a current need:\n${h.view()}`)
   // The CURRENT revision's own publication applies truthfully.
   observation.publish([activityFact(CURRENT, { attention: 'none', attentionSourceState: 'known' })], acceptedRevision)
-  await waitUntil(() => !h.view().includes('Needs attention'), 'the current revision facts repaint')
+  await waitUntil(() => !/‣ Needs/u.test(h.view()), 'the current revision facts repaint')
   observation.publish([continued], acceptedRevision)
-  await waitUntil(() => h.view().includes('Needs attention'), 'the current revision re-proves the need')
+  await waitUntil(() => /‣ Needs/u.test(h.view()), 'the current revision re-proves the need')
 })
 
 test('a ready push arriving before the initial read result settles runs ONE one-shot acceptance', async () => {

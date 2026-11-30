@@ -39,6 +39,7 @@ import type {
   WorkspaceFactsHandle,
 } from '../../runtime/session-workspace-facts-port.ts'
 import { SupersededReadError } from '../../runtime/read-error.ts'
+import type { SessionBrowserStatusSnapshot, SessionBrowserStatusView } from '../../runtime/session-browser-status.ts'
 import type { SessionScope } from '../session/scope.ts'
 
 const FIRST_PROJECTION_BATCH = 20
@@ -140,6 +141,9 @@ interface ActiveRead {
   activityHandle: ActivityObservation | undefined
   activityUnsubscribe: (() => void) | undefined
   activitySnapshot: ActivityObservationSnapshot | undefined
+  /** The Client-root status view this open borrows; root lifetime is NOT per-open. */
+  statusSnapshot: SessionBrowserStatusSnapshot | undefined
+  statusUnsubscribe: (() => void) | undefined
   /** The push-driven official list subscription (Remote only). */
   listSubscription: (() => void) | undefined
   answerEligibility: readonly SessionBrowserAnswerEligibility[] | undefined
@@ -202,6 +206,9 @@ export interface SessionBrowserReadOwnerOptions {
   readonly diag: Diag
   readonly sessionId?: () => string | undefined
   readonly sessionWorkspaceFacts?: SessionWorkspaceFactsPort
+  /** The ONE Client-root status view, borrowed for this open. It outlives the
+   *  Browser and is never written or disposed by the read owner. */
+  readonly sessionBrowserStatus?: SessionBrowserStatusView
   readonly forwardedAnswerEligibility?: () => readonly SessionBrowserAnswerEligibility[]
   readonly subscribeForwardedAnswerEligibility?: (listener: () => void) => () => void
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
@@ -262,7 +269,10 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   const browseEligibleRows = (panel: ActiveRead): SessionBrowserRow[] => {
     const activityById = new Map((activityProvenanceOf(panel).activity ?? []).map(fact => [fact.sessionId, fact]))
     return panel.rosterRows.filter(row =>
-      classifySessionBrowserRow(row, activityById.get(row.id), panel.answerEligibility).browseEligible)
+      classifySessionBrowserRow(
+        row, activityById.get(row.id), panel.answerEligibility,
+        panel.statusSnapshot?.rows.get(row.id), panel.subject.currentSessionId,
+      ).browseEligible)
   }
 
   const workspaceSnapshotOf = (panel: ActiveRead): SessionBrowserWorkspaceSnapshot | undefined => {
@@ -290,6 +300,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     searchResults: panel.searchResults,
     hasMore: panel.hasMore,
     listRevision: panel.listRevision,
+    ...(panel.statusSnapshot === undefined ? {} : { status: panel.statusSnapshot }),
     ...(panel.inspectorSnapshot === undefined ? {} : { inspector: panel.inspectorSnapshot }),
     ...(workspaceSnapshotOf(panel) === undefined ? {} : { workspace: workspaceSnapshotOf(panel)! }),
     ...(panel.listError === undefined ? {} : { listError: panel.listError }),
@@ -313,12 +324,14 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     try {
       const previousActivity = activityProvenanceOf(panel)
       const previousEligibility = panel.answerEligibility
+      const previousStatusRevision = panel.statusSnapshot?.revision
       // Eligibility and Activity are independent official subscriptions. Their
       // callbacks can arrive in either order, so the shared boundary reads both
       // LIVE snapshots instead of relabelling either callback's cached cut.
       const readEligibility = options.forwardedAnswerEligibility
       panel.answerEligibility = readEligibility === undefined ? undefined : [...readEligibility()]
       panel.activitySnapshot = panel.activityHandle?.getSnapshot()
+      panel.statusSnapshot = options.sessionBrowserStatus?.getSnapshot()
       const currentActivity = activityProvenanceOf(panel)
       const activityChanged = previousActivity.activityRevision !== currentActivity.activityRevision
         || previousActivity.activityRosterRevision !== currentActivity.activityRosterRevision
@@ -331,11 +344,12 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
             return current === undefined || entry.sessionId !== current.sessionId
               || entry.kind !== current.kind || entry.subtype !== current.subtype || entry.live !== current.live
           })
+      const statusChanged = previousStatusRevision !== panel.statusSnapshot?.revision
       // The ONE publication boundary: an accepted roster/search state can never
       // carry an Inspector cut for a target it no longer admits. Reconcile BEFORE
       // snapshot construction so the first publication of the new state is clean.
       reconcileInspectorSelection(panel)
-      const effectiveInspectorOnly = inspectorOnly && !activityChanged && !eligibilityChanged
+      const effectiveInspectorOnly = inspectorOnly && !activityChanged && !eligibilityChanged && !statusChanged
       const snapshotOptions = initialQuery === undefined && !effectiveInspectorOnly ? undefined : {
         ...(initialQuery === undefined ? {} : { initialQuery }),
         ...(effectiveInspectorOnly ? { inspectorOnly: true } : {}),
@@ -641,6 +655,10 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     panel.activityHandle = undefined
     panel.activitySnapshot = undefined
     activityHandle?.dispose()
+    const statusUnsubscribe = panel.statusUnsubscribe
+    panel.statusUnsubscribe = undefined
+    statusUnsubscribe?.()
+    panel.statusSnapshot = undefined
     const listSubscription = panel.listSubscription
     panel.listSubscription = undefined
     listSubscription?.()
@@ -1027,6 +1045,11 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     // BEFORE the presenter is notified; the observation publishes its
     // provisional running facts synchronously inside this call.
     panel.activityHandle?.setRoster(panel.rosterRows, panel.listRevision, panel.subject.currentSessionId)
+    // Direct root unread has no list stream of its own. Prune ONLY after this
+    // acceptance boundary has committed the revision, selection reconciliation
+    // and Activity roster: the root's synchronous notification must observe the
+    // coherent new cut, not a half-accepted one.
+    options.sessionBrowserStatus?.acceptRoster(panel.rosterRows)
     return { listedRows, changed, metadataChanged }
   }
 
@@ -1475,6 +1498,8 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         activityHandle: undefined,
         activityUnsubscribe: undefined,
         activitySnapshot: undefined,
+        statusSnapshot: undefined,
+        statusUnsubscribe: undefined,
         listSubscription: undefined,
         answerEligibility: undefined,
         eligibilitySubscription: undefined,
@@ -1572,6 +1597,14 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       if (presentationHandle.isDisposed()) {
         retire(panel, false)
         return handle
+      }
+      const rootStatus = options.sessionBrowserStatus
+      if (rootStatus !== undefined) {
+        panel.statusSnapshot = rootStatus.getSnapshot()
+        panel.statusUnsubscribe = rootStatus.subscribe(() => {
+          if (panel.disposed || panel.controller.signal.aborted) return
+          if (panel.publicationDepth === 0) publish(panel)
+        })
       }
       publish(panel)
       if (!isActive(panel)) return handle

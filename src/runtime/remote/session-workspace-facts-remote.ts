@@ -41,6 +41,12 @@ import { isRemoteCancellation, remoteFailureCode } from './write-failure.ts'
 import { questionIntentSubtype } from '../interaction-port.ts'
 import { safeErrorMessage } from '../process/errors.ts'
 import { SupersededReadError } from '../read-error.ts'
+import {
+  SessionBrowserStatusView,
+  provenDirectChildIds,
+  provenRunningChildCount,
+  type SessionBrowserStatusIdentity,
+} from '../session-browser-status.ts'
 import type { SessionSummary } from '../session-reader-port.ts'
 import type {
   ActivityObservation,
@@ -64,6 +70,7 @@ import type {
   RemoteConnectionGenerationSource,
   RemoteProjectionValues,
   RemoteSessionBinding,
+  RemoteSessionListRow,
   RemoteSessionProjectionFace,
   RemoteSessionsReadSource,
 } from './session-reader-remote.ts'
@@ -134,6 +141,62 @@ export interface RemoteSessionStatusEventsLike {
   (event: 'api-session/status', listener: (sessionId: string, running: boolean) => void): () => void
 }
 
+/** The official `api-session/added` summary DTO (`SessionSummary`): the Host
+ *  uses `sessionId`, not the Client list row's `id`, and carries live
+ *  availability/running bits. */
+export interface RemoteSessionAddedSummary {
+  readonly sessionId: string
+  readonly running?: boolean
+  readonly agentAvailable?: boolean
+  readonly origin?: 'subagent'
+  readonly parentSessionId?: string
+}
+
+function addedStatusIdentity(summary: RemoteSessionAddedSummary): SessionBrowserStatusIdentity {
+  return { sessionId: summary.sessionId, main: summary.origin !== 'subagent' }
+}
+
+/** The narrow one-source face the root status view consumes. */
+export interface RemoteSessionBrowserStatusSource {
+  readonly sessions: RemoteSessionsReadSource
+  readonly connection: { readonly generation: RemoteConnectionGenerationSource }
+  readonly initialGeneration: RemoteConnectionGeneration | undefined
+  readonly events: RemoteSessionWorkspaceFactsSource['events']
+}
+
+/** The ONE process-lifetime Remote root status view. It subscribes to the SAME
+ *  method-bound official `$on` seat and the same list/generation the per-open
+ *  Activity observer uses; it starts no second stream and performs no read. */
+export function createRemoteSessionBrowserStatus(source: RemoteSessionBrowserStatusSource): SessionBrowserStatusView {
+  const view = new SessionBrowserStatusView({
+    generation: source.connection.generation,
+    initialGeneration: source.initialGeneration,
+    list: {
+      getSnapshot: () => {
+        const listed = source.sessions.list.getSnapshot()
+        return {
+          ready: listed.phase === 'ready',
+          ids: listed.ids,
+          isMain: id => listed.byId[id]?.origin !== 'subagent',
+          runningOf: id => listed.byId[id]?.running,
+        }
+      },
+      subscribe: listener => source.sessions.list.subscribe(listener),
+    },
+    events: {
+      onStatus: listener => source.events.onSessionStatus(listener),
+      ...(source.events.onSessionAdded === undefined ? {} : {
+        onAdded: listener => source.events.onSessionAdded!((summary) => listener(addedStatusIdentity(summary), summary.running)),
+      }),
+      ...(source.events.onSessionRemoved === undefined ? {} : {
+        onRemoved: listener => source.events.onSessionRemoved!(listener),
+      }),
+    },
+  })
+  view.initialize()
+  return view
+}
+
 /** The one-source runtime face this adapter consumes. */
 export interface RemoteSessionWorkspaceFactsSource {
   readonly sessions: RemoteSessionsReadSource
@@ -148,7 +211,12 @@ export interface RemoteSessionWorkspaceFactsSource {
    *  Manager remains the one list/projection store. */
   readonly events: {
     readonly onSessionStatus: (listener: (sessionId: string, running: boolean) => void) => () => void
+    readonly onSessionAdded?: (listener: (summary: RemoteSessionAddedSummary) => void) => () => void
+    readonly onSessionRemoved?: (listener: (sessionId: string) => void) => () => void
   }
+  /** The ONE Client-root status projection, when this adapter is assembled in a
+   *  real root composition. Fixtures without it report child count unknown. */
+  readonly statusView?: SessionBrowserStatusView
   /** The official reconnecting stream for `recovering` Workspace follows. */
   readonly workspaceStream: RemoteWorkspaceStreamSource
   /** The Client domain's FIRST established Connection generation (captured at
@@ -489,6 +557,7 @@ interface ActivityRow {
   epoch: number
   running: boolean | undefined
   runningSource: RunningSource | undefined
+  runningChildren: number | undefined
   listRunning: boolean
   attention: SessionActivityFact['attention']
   attentionSourceState: FactState
@@ -531,6 +600,7 @@ class RemoteActivityObservation implements ActivityObservation {
   private readonly session: RemoteSessionFactsRemotes['session']
   private readonly generation: RemoteConnectionGenerationSource
   private readonly initialGeneration: RemoteConnectionGeneration | undefined
+  private readonly statusView: SessionBrowserStatusView | undefined
   private readonly listeners = new Set<() => void>()
   private readonly offs: Array<() => void> = []
   private readonly rows = new Map<string, ActivityRow>()
@@ -552,12 +622,16 @@ class RemoteActivityObservation implements ActivityObservation {
     this.session = source.remote.session
     this.generation = source.connection.generation
     this.initialGeneration = source.initialGeneration
+    this.statusView = source.statusView
     this.capturedGeneration = this.generation.getSnapshot()
     // Subscribe before reading the current snapshots so a list/generation/status
     // change cannot fall into a subscribe-after-read gap.
     this.offs.push(this.sessions.list.subscribe(() => { this.onListChanged() }))
     this.offs.push(this.generation.subscribe(() => { this.onGenerationChanged() }))
     this.offs.push(source.events.onSessionStatus((sessionId, running) => { this.onStatus(sessionId, running) }))
+    if (source.statusView !== undefined) {
+      this.offs.push(source.statusView.subscribe(() => { this.onRootStatusChanged() }))
+    }
     const onAbort = (): void => { this.dispose() }
     signal.addEventListener('abort', onAbort, { once: true })
     this.offs.push(() => { signal.removeEventListener('abort', onAbort) })
@@ -658,6 +732,7 @@ class RemoteActivityObservation implements ActivityObservation {
       epoch: 0,
       running: initialBaseline ? listRunning : undefined,
       runningSource: initialBaseline ? 'list' : undefined,
+      runningChildren: this.runningChildrenOf(sessionId),
       listRunning,
       attention: 'unknown',
       attentionSourceState: 'unknown',
@@ -676,10 +751,55 @@ class RemoteActivityObservation implements ActivityObservation {
     }
   }
 
+  private runningChildrenOf(sessionId: string): number | undefined {
+    const statusView = this.statusView
+    if (statusView === undefined) return undefined
+    const listed = this.sessions.list.getSnapshot()
+    const projection = listed.projectionsBySession[sessionId]
+    // The official Client list snapshot stores real catalog values with
+    // state='idle'; 'ready' is only the explicit refresh load phase. Both carry
+    // authoritative projection values, so neither may hide a durable relation.
+    if (projection?.state !== 'idle' && projection?.state !== 'ready') return undefined
+    const values = projection.values as { readonly subagentCatalog?: unknown }
+    if (!Object.prototype.hasOwnProperty.call(values, 'subagentCatalog')) return undefined
+    const childIds = provenDirectChildIds(values.subagentCatalog)
+    if (childIds === undefined) return undefined
+    const authorized: string[] = []
+    let conflict = false
+    for (const childId of childIds) {
+      const child = listed.byId[childId]
+      if (child?.parentId !== undefined && child.parentId !== sessionId) {
+        conflict = true
+        continue
+      }
+      authorized.push(childId)
+    }
+    const count = provenRunningChildCount(authorized, id => statusView.runningOf(id))
+    return count === 0 && conflict ? undefined : count
+  }
+
+  private onRootStatusChanged(): void {
+    if (this.disposed) return
+    let changed = false
+    for (const id of this.rosterOrder) {
+      const row = this.rows.get(id)
+      if (row === undefined) continue
+      const count = this.runningChildrenOf(id)
+      if (count === row.runningChildren) continue
+      row.runningChildren = count
+      changed = true
+    }
+    if (changed) {
+      this.revision += 1
+      this.emit()
+    }
+  }
+
   private factOf(row: ActivityRow): SessionActivityFact {
     return {
       sessionId: row.sessionId,
       running: row.running,
+      runningChildren: this.runningChildrenOf(row.sessionId),
       pendingKinds: undefined,
       continuedQuestionCallIds: row.continuedQuestionCallIds,
       attention: row.attention,
@@ -723,6 +843,14 @@ class RemoteActivityObservation implements ActivityObservation {
           row.runningSource = 'list'
           changed = true
         }
+      }
+      // A catalog projection can arrive or disappear without changing list
+      // membership or running. Recompute the derived child count here so the
+      // affected parent publishes in the SAME per-open revision.
+      const childCount = this.runningChildrenOf(id)
+      if (childCount !== row.runningChildren) {
+        row.runningChildren = childCount
+        changed = true
       }
     }
     changed = this.reconcileBindings() || changed

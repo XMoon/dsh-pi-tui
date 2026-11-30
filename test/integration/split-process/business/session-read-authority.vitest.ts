@@ -116,6 +116,16 @@ async function waitFrame(client: SplitProcessClient, text: string, label: string
   }
 }
 
+async function waitFrameAny(client: SplitProcessClient, markers: readonly string[], label: string, timeoutMs = 120_000): Promise<string> {
+  const started = Date.now()
+  for (;;) {
+    const frame = await client.text()
+    if (markers.some(marker => frame.includes(marker))) return frame
+    if (Date.now() - started >= timeoutMs) throw new Error(`${label}: ${JSON.stringify(markers)} not painted`)
+    await sleep(25)
+  }
+}
+
 async function waitFrameGone(client: SplitProcessClient, text: string, label: string, timeoutMs = 120_000): Promise<void> {
   const started = Date.now()
   for (;;) {
@@ -540,7 +550,9 @@ test('reads another Session\'s Approval without retaining it and settles only af
     await submitKnown(clientA, '/sessions', 'A opens the Browser before Approval navigation')
     await waitFrame(clientA, 'Sessions ·', 'A Session Browser opened')
     await focusSearchResult(clientA, sessionX, 'A selects the Approval Session')
-    await waitFrame(clientA, 'Needs attention', 'the shared Browser classifies the Approval row')
+    await waitFrameAny(clientA,
+      ['Needs attention · Approval', 'Needs: Approval'],
+      'the shared Browser classifies the Approval row with its exact subtype')
     const browserRead = await readFacts(clientA, 'A reads while the Approval row is selected')
     expect(browserRead.openSessionId, 'opening the Browser moved A off Y').toBe(sessionY)
     expectNotRetained(browserRead, sessionX, 'Browser selection did not retain the Approval Session')
@@ -830,7 +842,9 @@ test('reads an unanswered continued Question after a clean Host restart without 
       'the committed current Session has no main-view binding').toBeGreaterThanOrEqual(1)
     expectNoNewHostEvents(scene, sessionX, openBoundary, 'explicit Open and exact candidate publication')
     await submitKnown(cold, '/sessions', 'cold reader reopens the Browser after binding')
-    await waitFrame(cold, 'Needs attention', 'the bound original continued row is visible in the Browser')
+    await waitFrameAny(cold,
+      ['Needs attention · Late answer', 'Needs: Late answer'],
+      'the bound original continued row is visible with its exact subtype')
     expect((await cold.text()).includes('[1] Proceed'), 'the continued row opened a foreground answer modal').toBe(false)
     await cold.press('Escape')
     await waitFrameGone(cold, 'Sessions ·', 'cold Browser closes after the positive control')

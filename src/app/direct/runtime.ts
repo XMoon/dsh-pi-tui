@@ -44,6 +44,8 @@ import type {
   DirectOwnerPoolLike,
 } from '../../runtime/direct/session-lifecycle-direct.ts'
 import { createDirectOwnerRegistry, type DirectOwnerRegistry } from './owner-registry.ts'
+import { createDirectSessionBrowserStatus } from '../../runtime/direct/session-workspace-facts-direct.ts'
+import type { SessionBrowserStatusView } from '../../runtime/session-browser-status.ts'
 import { createDirectOwnerRetirement } from './owner-retirement.ts'
 import type { SessionOwnerRef } from '../session/subject.ts'
 import type { SessionOwnerRetirement } from '../session/owner-access.ts'
@@ -117,6 +119,8 @@ export interface DirectApplicationRuntimeDeps {
 /** The Direct application runtime consumed by the runner. */
 export interface DirectApplicationRuntime {
   readonly backend: Backend
+  /** The ONE root-lifetime read-only Session Browser status view. */
+  readonly sessionBrowserStatus: SessionBrowserStatusView
   readonly modelSelections: DirectModelSelectionFacade
   /** Build one preset composition with the runtime's model-selection install. */
   readonly compose: (presetId?: string) => Promise<CompositionLike>
@@ -227,6 +231,12 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
   }
 
   const liveResolvers = host.resolvers
+  // Root-lifetime observation starts with the actual Direct runtime, before any
+  // Browser open. Its only currentness binding is lent by the runner below.
+  const sessionBrowserStatus = createDirectSessionBrowserStatus(
+    deps.ctx,
+    sessionId => liveResolvers.agentOf(sessionId as never),
+  )
 
   // The Direct owner pool is built and owned HERE (plan A2 §3.3): it keeps the
   // parked AgentHandle map and reads the ONE release ledger through the core's
@@ -307,6 +317,7 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
 
   return {
     backend,
+    sessionBrowserStatus,
     modelSelections: modelSelectionFacade,
     compose,
     agentFor,

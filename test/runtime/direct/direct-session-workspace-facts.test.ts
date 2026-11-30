@@ -15,6 +15,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   DirectSessionWorkspaceFacts,
+  createDirectSessionBrowserStatus,
   directRunningOf,
   type DirectFactsAgentLike,
   type DirectFactsContextLike,
@@ -67,7 +68,7 @@ function directHarness(options: {
   return {
     ctx,
     agents,
-    facts: new DirectSessionWorkspaceFacts(ctx, id => agents[id]),
+    facts: new DirectSessionWorkspaceFacts(ctx, id => agents[id], id => agents[id]),
     setWorkspaceRows: next => { rows = next },
     emitDomainChange: domain => { for (const listener of listeners) listener({ domain }) },
     emitAgent: (event, id) => {
@@ -76,6 +77,115 @@ function directHarness(options: {
     offCount: () => offCount,
   }
 }
+
+test('Direct root accepts only the exact registered Agent identity', () => {
+  const listeners = new Map<string, Array<(payload: unknown) => unknown>>()
+  const exact = { id: 's1', status: 'running', session: { header: {} } }
+  const stale = { id: 's1', status: 'running', session: { header: {} } }
+  const agents = new Map([[String(exact.id), exact]])
+  const ctx = {
+    get: () => undefined,
+    on: (name: string, listener: (payload: unknown) => unknown) => {
+      const registered = listeners.get(name) ?? []
+      registered.push(listener)
+      listeners.set(name, registered)
+      return () => { listeners.set(name, registered.filter(entry => entry !== listener)) }
+    },
+  } as unknown as DirectFactsContextLike
+  const view = createDirectSessionBrowserStatus(ctx, id => agents.get(id))
+  const emit = (name: string, agent: unknown): void => {
+    for (const listener of listeners.get(name) ?? []) listener({ agent })
+  }
+  emit('agent/created', stale)
+  assert.equal(view.getSnapshot().rows.has('s1'), false, 'a stale Agent object cannot authorize a row')
+  emit('agent/created', exact)
+  assert.equal(view.getSnapshot().rows.get('s1')?.running, true)
+  emit('agent/status', stale)
+  assert.equal(view.getSnapshot().rows.get('s1')?.running, true, 'a stale status cannot change live proof')
+  view.dispose()
+})
+
+test('Direct classifies main Sessions by official origin, not merely by lineage', () => {
+  const listeners = new Map<string, Array<(payload: unknown) => unknown>>()
+  const ctx = {
+    get: () => undefined,
+    on: (name: string, listener: (payload: unknown) => unknown) => {
+      const registered = listeners.get(name) ?? []
+      registered.push(listener)
+      listeners.set(name, registered)
+      return () => { listeners.set(name, registered.filter(entry => entry !== listener)) }
+    },
+  } as unknown as DirectFactsContextLike
+  const view = createDirectSessionBrowserStatus(ctx)
+  const created = (agent: unknown): void => {
+    for (const listener of listeners.get('agent/created') ?? []) listener({ agent })
+  }
+  created({ id: 'fork', status: 'running', session: { header: { parentSession: 'parent' } } })
+  created({ id: 'child', status: 'running', session: { header: { origin: 'subagent', parentSession: 'parent' } } })
+  assert.equal(view.getSnapshot().rows.get('fork')?.main, true, 'an ordinary fork with lineage remains a main Session')
+  assert.equal(view.getSnapshot().rows.get('child')?.main, false, 'only the official subagent origin marks a child')
+  view.dispose()
+})
+
+test('Direct Agent disposal revokes live proof without clearing a proved completion unread', () => {
+  const listeners = new Map<string, Array<(payload: unknown) => unknown>>()
+  const ctx = {
+    get: () => undefined,
+    on: (name: string, listener: (payload: unknown) => unknown) => {
+      const registered = listeners.get(name) ?? []
+      registered.push(listener)
+      listeners.set(name, registered)
+      return () => { listeners.set(name, registered.filter(entry => entry !== listener)) }
+    },
+  } as unknown as DirectFactsContextLike
+  const view = createDirectSessionBrowserStatus(ctx)
+  const emit = (name: string, agent: unknown): void => {
+    for (const listener of listeners.get(name) ?? []) listener({ agent })
+  }
+  const mainAgent = (status: string) => ({ id: 's1', status, session: { header: {} } })
+  emit('agent/created', mainAgent('running'))
+  emit('agent/status', mainAgent('idle'))
+  assert.equal(view.getSnapshot().rows.get('s1')?.completionUnread, true)
+  emit('agent/disposed', mainAgent('idle'))
+  const after = view.getSnapshot().rows.get('s1')
+  assert.equal(after?.running, false, 'disposal revokes live running proof')
+  assert.equal(after?.completionUnread, true, 'disposal is not authoritative Session removal')
+  const childAgent = (status: string) => ({
+    id: 'child', status, session: { header: { parentSession: 's1' } },
+  })
+  emit('agent/created', childAgent('running'))
+  assert.equal(view.getSnapshot().rows.get('child')?.running, true)
+  emit('agent/disposed', childAgent('idle'))
+  assert.equal(view.getSnapshot().rows.has('child'), false, 'a disposed child is not retained after its positive is revoked')
+  view.dispose()
+})
+
+test('Direct child running uses the exact registered child Agent and official catalog relation', () => {
+  const ctx = { get: () => undefined, on: () => () => {} } as unknown as DirectFactsContextLike
+  const parent = { id: 'parent', status: 'idle', session: { header: {} } }
+  const child = { id: 'child', status: 'running', session: { header: { origin: 'subagent', parentSession: 'parent' } } }
+  const reads: DirectInspectorReads = {
+    liveSession: id => id === 'parent' ? { id: 'parent' } : undefined,
+    snapshot: () => ({ asOfSeq: 1, values: { subagentCatalog: [{ id: 'child', mode: 'one-shot' }, { id: 'unknown', mode: 'continuable' }] } }),
+    onProjectionChanged: () => () => {},
+  }
+  const facts = new DirectSessionWorkspaceFacts(ctx, () => parent, id => id === 'child' ? child : undefined, reads)
+  const controller = new AbortController()
+  const observation = facts.observeActivity(controller.signal)
+  try {
+    observation.setRoster([row('parent')], 1, undefined)
+    const fact = observation.getSnapshot().facts[0]!
+    assert.equal(fact.running, false, 'child activity never becomes parent running')
+    assert.equal(fact.runningChildren, 1, 'a positive remains publishable beside an unknown sibling')
+    child.status = 'idle'
+    observation.setRoster([row('parent')], 2, undefined)
+    assert.equal(observation.getSnapshot().facts[0]?.runningChildren, undefined,
+      'an unknown legal child must prevent a fabricated zero')
+  } finally {
+    observation.dispose()
+    controller.abort()
+  }
+})
 
 test('UA-08 Direct running comes from the exact live Agent status, never from the old live bit', async () => {
   const h = directHarness({
@@ -366,7 +476,7 @@ function inspectorHarness(options: {
       throw new Error(`the Inspector fixture received an unexpected Host event "${name}"`)
     },
   } as unknown as DirectFactsContextLike
-  const facts = new DirectSessionWorkspaceFacts(ctx, () => undefined, reads)
+  const facts = new DirectSessionWorkspaceFacts(ctx, () => undefined, () => undefined, reads)
   return {
     facts,
     calls,

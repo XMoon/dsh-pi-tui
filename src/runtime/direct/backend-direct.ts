@@ -246,13 +246,18 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
     // and the official Workspace registry it already owns; it never fabricates
     // a cross-Session pending fact. PR2 injects the exact Inspector reads from
     // the two existing Direct read owners above.
-    new DirectSessionWorkspaceFacts(deps.ctx, deps.agentFor, {
-      liveSession: sessionId => sessionReader.inspectorLiveSession(sessionId),
-      snapshot: (session, keys) => sessionReader.inspectorSnapshot(session, keys),
-      onProjectionChanged: listener => sessionReader.inspectorOnChanged(listener) ?? (() => {}),
-      stat: (sessionId, signal) => sessionMarkdown.inspectorStat(sessionId, signal),
-      observe: (sessionId, signal) => sessionMarkdown.inspectorObservation(sessionId, signal),
-    }),
+    new DirectSessionWorkspaceFacts(
+      deps.ctx,
+      deps.agentFor as unknown as (sessionId: string) => import('./session-workspace-facts-direct.ts').DirectFactsAgentLike | undefined,
+      ((sessionId: string) => deps.liveResolvers.agentOf(sessionId as never)) as unknown as (sessionId: string) => import('./session-workspace-facts-direct.ts').DirectFactsAgentLike | undefined,
+      {
+        liveSession: sessionId => sessionReader.inspectorLiveSession(sessionId),
+        snapshot: (session, keys) => sessionReader.inspectorSnapshot(session, keys),
+        onProjectionChanged: listener => sessionReader.inspectorOnChanged(listener) ?? (() => {}),
+        stat: (sessionId, signal) => sessionMarkdown.inspectorStat(sessionId, signal),
+        observe: (sessionId, signal) => sessionMarkdown.inspectorObservation(sessionId, signal),
+      },
+    ),
     // S5-PR4: the official Host Schedule domain, resolved per operation from
     // the SAME Host Context. Never a Client task store and never a
     // `runner.ctx.schedule` shortcut around this port.

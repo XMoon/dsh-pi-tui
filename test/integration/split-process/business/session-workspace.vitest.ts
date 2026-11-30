@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -233,6 +233,11 @@ async function disposeScene(scene: SplitProcessScene, primary: unknown, label: s
   }
 }
 
+function releaseFile(path: string | undefined | null, label: string): void {
+  expect(path, `${label}: controlled release path`).toBeTypeOf('string')
+  writeFileSync(path!, 'release', { mode: 0o600 })
+}
+
 async function openEmptySession(scene: SplitProcessScene, client: SplitProcessClient, label: string): Promise<string> {
   const before = new Set(await scene.sessionIds())
   await client.submit('/new')
@@ -425,7 +430,8 @@ test('keeps Session Workspace read-only through activity refresh until a Session
     await leaveSearchToBrowse(clientA, 'A returns to browse for the grouped fact')
     await waitFramePredicate(clientA, frame => {
       const lines = frame.split('\n')
-      return sessionRow(frame, sessionX)?.includes('Needs attention') === true
+      return (sessionRow(frame, sessionX)?.includes('Needs attention · Question') === true
+        || sessionRow(frame, sessionX)?.includes('Needs: Question') === true)
         && sessionRow(frame, sessionY) !== undefined
         && lines.some(line => line.includes('▾') || line.includes('▸'))
         && !frame.includes('[1] Proceed')
@@ -581,5 +587,121 @@ test('opens Session Workspace from an empty editor but preserves a nonempty draf
     throw error
   } finally {
     await disposeScene(scene, primary, 'Workspace editor entry')
+  }
+})
+
+test('shows a real non-current completion unread and clears it after committed navigation', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'completion-unread-a', ...clientDirectories(scene, 'completion-unread-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'A keeps the current Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'A current seed')
+
+    const clientB = await scene.startClient({ label: 'completion-unread-b', ...clientDirectories(scene, 'completion-unread-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'B runs the sibling Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'B sibling seed')
+    await exitClientNormally(clientB, 'B sibling owner exits after a real turn')
+
+    // A observed X running→idle with NO Browser open: this is the B2 edge.
+    await openWorkspace(clientA, 'A opens the Workspace after the sibling completed')
+    await waitFramePredicate(clientA, frame => {
+      const row = sessionRow(frame, sessionX)
+      return row !== undefined && /unread/i.test(row)
+    }, 'the non-current completion is painted as unread', 60_000)
+
+    // Passive search selection and a Browser close must leave the earned bit.
+    await focusSearchResult(clientA, sessionX, 'A focuses the completed sibling without committing')
+    await leaveSearchToBrowse(clientA, 'A returns to browse without committing')
+    await clientA.press('Escape')
+    await waitFrameGone(clientA, 'Sessions ·', 'passive Browser close')
+    await openWorkspace(clientA, 'A reopens the Workspace after passive selection')
+    await waitFramePredicate(clientA, frame => {
+      const row = sessionRow(frame, sessionX)
+      return row !== undefined && /unread/i.test(row)
+    }, 'passive selection and close did not clear unread', 60_000)
+
+    // Committing X as current clears its Client-local reminder.
+    await focusSearchResult(clientA, sessionX, 'A selects the completed sibling')
+    await clientA.press('Enter')
+    await clientA.waitForSurfaceStatus(
+      record => record.sessionOpen === true && record.openSessionId === sessionX,
+      'A committed the completed sibling',
+    )
+    await openWorkspace(clientA, 'A reopens the Workspace after the committed switch')
+    await waitFramePredicate(clientA, frame => {
+      const row = sessionRow(frame, sessionX)
+      return row !== undefined && !/unread/i.test(row)
+    }, 'the committed current Session no longer paints an unread reminder', 60_000)
+    await clientA.press('Escape')
+    await waitFrameGone(clientA, 'Sessions ·', 'the reopened Workspace closed before exit')
+
+    await exitClientNormally(clientA, 'completion-unread A')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'non-current completion unread')
+  }
+})
+
+test('paints a real running subagent as a parent Working count without a child row', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'child', holdChild: true })
+    const client = await scene.startClient({ label: 'child-count', ...clientDirectories(scene, 'child-count'), readAuthorityProof: true })
+    const parent = await openEmptySession(scene, client, 'parent delegates real work')
+    const parentCut = durableEvents(scene, parent).length
+    await submitAuthoredPrompt(scene, client, parent, 'parent delegates', 'F1 parent prompt')
+    await scene.waitForSessionEvent(parent, parentCut,
+      event => event.type === 'turn/end', 'the delegating parent is idle while its child runs', 20_000)
+    const started = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'subagent-start', 'official subagent start')
+    const childId = String(started.childId)
+    expect(childId).not.toBe(parent)
+    await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'child-stream-held' && event.sessionId === childId,
+      'official child stream is running')
+
+    // Authoritative Host fact at the held-child cut: the parent is idle while
+    // the real child remains running. A turn/end marker alone is insufficient.
+    const probe = await client.readAuthority({ op: 'read' })
+    const probed = await client.waitForRecord(record => record.m4b2s === 'qualification'
+      && record.op === 'read-authority-proof' && record.nonce === probe.nonce && record.phase === 'facts',
+    'official parent idle fact while the child is held')
+    const parentFact = (probed.facts ?? []).find((fact: WorkEvent) => fact?.sessionId === parent)
+    expect(parentFact?.running, 'the real parent Activity fact is idle').toBe(false)
+
+    await openWorkspace(client, 'parent opens Workspace while its real child runs')
+    await waitFramePredicate(client, frame => {
+      const row = sessionRow(frame, parent)
+      return row !== undefined && /Working/.test(row) && /child/u.test(row)
+        && !frame.includes(shortSessionId(childId))
+    }, 'parent carries a real running-child count and no child top-level row', 60_000)
+
+    await client.press('Escape')
+    await waitFrameGone(client, 'Sessions ·', 'Workspace closed before Child release')
+    releaseFile(host.childReleasePath, 'F1 Child release')
+    await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'subagent-end' && event.childId === childId,
+      'official subagent end')
+    await openWorkspace(client, 'parent reopens Workspace after the real child ended')
+    await waitFramePredicate(client, frame => {
+      const row = sessionRow(frame, parent)
+      return row !== undefined && !/Working/.test(row) && !/child/u.test(row)
+        && !frame.includes(shortSessionId(childId))
+    }, 'the parent child count is withdrawn with the real child', 60_000)
+    await client.press('Escape')
+    await waitFrameGone(client, 'Sessions ·', 'Workspace closed after withdrawal')
+    await exitClientNormally(client, 'child-count parent')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'real running child count')
   }
 })
