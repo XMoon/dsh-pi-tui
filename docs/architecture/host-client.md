@@ -233,8 +233,11 @@ transport is supported on Linux, macOS and Windows for interactive Clients.
 On Windows the supported domain is native Windows 11 x64, an ordinary user and
 an ordinary local fixed-NTFS profile path; the same independent Host,
 management plane, official Web frontend and ACP ingress (the same profile-scoped
-local endpoint, a native Named Pipe) are available; `daemon install`/`uninstall`
-remain unsupported because no Windows service manager owns the Host. The kernel admission
+local endpoint, a native Named Pipe) are available. Plain `daemon install`
+remains unsupported because no Windows service manager owns the Host;
+`daemon install --autostart` may register one login-only Task Scheduler task and
+`daemon uninstall` removes it without stopping the independent Host. The task is
+never Host readiness or supervision. The kernel admission
 authority is platform-owned: Linux uses abstract AF_UNIX sockets for the Host
 Singleton and the qualification-only Client seat; macOS uses `O_EXLOCK`-held
 seat files, re-proved by inode and directory identity before Ready; Windows uses

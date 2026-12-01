@@ -101,6 +101,7 @@ interface Win32Bridge {
   readonly getFileAttributesW: (path: string) => number
   readonly getDriveTypeW: (root: string) => number
   readonly getVolumeInformationW: (root: string, name: Buffer | null, nameLen: number, serial: Buffer | null, maxComponent: Buffer | null, flags: Buffer | null, fsName: Buffer, fsNameLen: number) => boolean
+  readonly getSystemDirectoryW: (buffer: Buffer, size: number) => number
   readonly convertStringSecurityDescriptor: (sddl: string, revision: number, sdOut: Buffer, sizeOut: Buffer) => boolean
   readonly getSecurityDescriptorDacl: (sd: Win32Handle, presentOut: Buffer, daclOut: Buffer, defaultedOut: Buffer) => boolean
   readonly setSecurityInfo: (handle: Win32Handle, objectType: number, securityInfo: number, owner: Buffer | null, group: Buffer | null, dacl: Win32Handle | null, sacl: Buffer | null) => number
@@ -197,6 +198,7 @@ function loadBridge(): { readonly ok: true; readonly bridge: Win32Bridge } | { r
         getFileAttributesW: bind(context, kernel32, 'GetFileAttributesW', 'uint32', ['const char16_t *']) as unknown as Win32Bridge['getFileAttributesW'],
         getDriveTypeW: bind(context, kernel32, 'GetDriveTypeW', 'uint32', ['const char16_t *']) as unknown as Win32Bridge['getDriveTypeW'],
         getVolumeInformationW: bind(context, kernel32, 'GetVolumeInformationW', 'int', ['const char16_t *', 'void *', 'uint32', 'void *', 'void *', 'void *', 'void *', 'uint32']) as unknown as Win32Bridge['getVolumeInformationW'],
+        getSystemDirectoryW: bind(context, kernel32, 'GetSystemDirectoryW', 'uint32', ['void *', 'uint32']) as unknown as Win32Bridge['getSystemDirectoryW'],
         convertStringSecurityDescriptor: bind(context, advapi32, 'ConvertStringSecurityDescriptorToSecurityDescriptorW', 'int', ['const char16_t *', 'uint32', 'void *', 'void *']) as unknown as Win32Bridge['convertStringSecurityDescriptor'],
         getSecurityDescriptorDacl: bind(context, advapi32, 'GetSecurityDescriptorDacl', 'int', ['void *', 'void *', 'void *', 'void *']) as unknown as Win32Bridge['getSecurityDescriptorDacl'],
         setSecurityInfo: bind(context, advapi32, 'SetSecurityInfo', 'uint32', ['void *', 'int', 'uint32', 'void *', 'void *', 'void *', 'void *']) as unknown as Win32Bridge['setSecurityInfo'],
@@ -233,6 +235,17 @@ function filetimeFrom(buffer: Buffer, offset: number): string {
   const low = buffer.readUInt32LE(offset)
   const high = buffer.readUInt32LE(offset + 4)
   return ((BigInt(high) << 32n) | BigInt(low)).toString(10)
+}
+
+/** The real Windows system directory reported by kernel32, never an environment value. */
+export function win32SystemDirectory(): string | undefined {
+  const load = loadBridge()
+  if (!load.ok) return undefined
+  const buffer = Buffer.alloc(64 * 1024)
+  const length = load.bridge.getSystemDirectoryW(buffer, Math.floor(buffer.length / 2))
+  if (length === 0 || length >= Math.floor(buffer.length / 2)) return undefined
+  const value = buffer.toString('utf16le', 0, length * 2).replace(/\0.*$/u, '')
+  return value === '' ? undefined : value
 }
 
 /** The SID of the token's real user (TokenUser), never a username or environment value. */

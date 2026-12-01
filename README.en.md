@@ -121,13 +121,14 @@ dsh --profile pi-tui daemon logs --lines 200
 dsh --profile pi-tui daemon start
 dsh --profile pi-tui daemon stop
 dsh --profile pi-tui daemon restart
-dsh --profile pi-tui daemon install   # Linux / macOS only
-dsh --profile pi-tui daemon uninstall # Linux / macOS only
+dsh --profile pi-tui daemon install   # Linux / macOS
+dsh --profile pi-tui daemon install --autostart  # macOS login + recovery; Windows login-only
+dsh --profile pi-tui daemon uninstall # Linux / macOS; Windows login task
 ~~~
 
-On Windows the **current main line (not yet in the published 0.5.8 npm release)** supports the independent Host, the interactive Daemon Client, `status`, `start`, `stop`, `restart`, `logs`, the official Web frontend and the local ACP Named Pipe. `install`/`uninstall` remain unavailable. `/reload-client` is not available on Windows: it refuses before any reload starts and keeps the current Client/Session/draft; exit with `/exit` and relaunch to adopt an updated build. Windows `status` reports `manager=process` for an authenticated Host and `manager=unmanaged` with no Host; `unit=none`, and it never invokes systemd/launchd; `stop` enters the official shutdown through that instance's native stop Event.
+On Windows the **current main line (not yet in the published 0.5.8 npm release)** supports the independent Host, the interactive Daemon Client, `status`, `start`, `stop`, `restart`, `logs`, the official Web frontend and the local ACP Named Pipe. Plain `daemon install` remains unavailable; `daemon install --autostart` only registers one native Task Scheduler task that starts the Host at the current ordinary user's logon (no failure recovery), and `daemon uninstall` removes only that exact task without stopping the independent Host; `status`/`start`/`stop`/`restart`/`logs` never query Task Scheduler. `/reload-client` is not available on Windows: it refuses before any reload starts and keeps the current Client/Session/draft; exit with `/exit` and relaunch to adopt an updated build. Windows `status` reports `manager=process` for an authenticated Host and `manager=unmanaged` with no Host; `unit=none`, and it never invokes systemd/launchd; `stop` enters the official shutdown through that instance's native stop Event.
 
-`daemon install` only creates/verifies the optional Profile-scoped OS user service definition; it does **not** start, enable or migrate the Host. `daemon stop` and `restart` can interrupt in-flight Turns/Jobs across connected Clients. A manager reporting “running” is not proof of authenticated Host readiness.
+`daemon install` only creates/verifies the optional Profile-scoped OS user service definition or Windows login task; it does **not** start, enable or migrate the Host. The Windows task only starts the Host at logon and never recovers it after a failure. `daemon stop` and `restart` can interrupt in-flight Turns/Jobs across connected Clients. A manager reporting “running” is not proof of authenticated Host readiness.
 
 Within the **same DSH Runtime and Profile**, update the installed TUI bundle through official plugin management. The old Host may continue serving existing work; explicitly run `daemon restart` when you want its static code replaced (with an interruption). Same-Profile older service definitions do not require a routine uninstall first. **Changing DSH Runtime** is not a hot upgrade; stop, back up and cold start a supported pair. See the [Daemon guide](docs/guides/daemon.md).
 
