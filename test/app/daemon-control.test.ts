@@ -1370,20 +1370,19 @@ test('a genuinely unsupported platform exits 3 before touching the filesystem', 
   assert.equal(existsSync(fx.scope.dir), false, 'an unsupported platform must not create the scope')
 })
 
-test('win32 install and uninstall refuse before scope or manager IO', async t => {
+test('win32 plain install refuses before scope or manager IO and points to --autostart', async t => {
   const fx = fixture(t)
   const calls: string[][] = []
   const deps: DaemonControlDeps = {
     platform: 'win32',
     systemctl: async args => { calls.push([...args]); return exited(0) },
   }
-  for (const verb of ['install', 'uninstall'] as const) {
-    const result = await runDaemonControl({ verb }, fx.profile, deps)
-    assertCode(result, 3, /UNSUPPORTED_PLATFORM/u)
-    assert.equal(result.stdout, '')
-  }
-  assert.deepEqual(calls, [], 'a Windows install/uninstall must never probe a POSIX manager')
-  assert.equal(existsSync(fx.scope.dir), false, 'a refused Windows install/uninstall must not create the scope')
+  const result = await runDaemonControl({ verb: 'install' }, fx.profile, deps)
+  assertCode(result, 3, /UNSUPPORTED_PLATFORM/u)
+  assert.match(result.stderr, /--autostart/u)
+  assert.equal(result.stdout, '')
+  assert.deepEqual(calls, [], 'a Windows plain install must never probe a POSIX manager')
+  assert.equal(existsSync(fx.scope.dir), false, 'a refused Windows plain install must not create the scope')
 })
 
 // ── darwin (macOS): process-only management ─────────────────────────────────
@@ -1529,11 +1528,11 @@ test('darwin install --autostart refuses an unprepared log sink and publishes no
   assert.equal(existsSync(launchdPlistPathOf(fx)), false, 'an unprepared log input must never publish a broken definition')
 })
 
-test('daemon install --autostart is refused on Linux and Windows before any scope or manager IO', async t => {
+test('daemon install --autostart is refused on Linux before any scope or manager IO', async t => {
   const fx = fixture(t)
   const systemctlCalls: string[][] = []
   const launchctlCalls: string[][] = []
-  for (const platform of ['linux', 'win32'] as const) {
+  for (const platform of ['linux'] as const) {
     const result = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, {
       platform,
       uid: process.getuid?.() ?? 1000,

@@ -11,8 +11,10 @@ The basic daemon is an independent Host process. A public `daemon` cold start
 that finds no reusable authenticated Host brings one up without requiring any
 system service manager. Manager facts govern only OS supervision, never Host
 business services, the carrier or Session/Writer authority. Linux supports
-optional systemd user supervision with native enablement default-off; macOS supports an explicit user-level launchd LaunchAgent. Windows supports
-only the independent process; the supported platform domain, kernel seats,
+optional systemd user supervision with native enablement default-off; macOS supports an explicit user-level launchd LaunchAgent. Windows keeps
+the independent process and adds an explicit login-only Task Scheduler task;
+that task is not Host supervision and never restarts the Host after an abnormal
+exit. The supported platform domain, kernel seats,
 authenticated carrier and attachment lifetime are defined by
 [the Host transport contract](./host-client.md#split-process-local-host-transport).
 The [daemon management commands](#daemon-management-commands) own the platform
@@ -32,9 +34,13 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   `UnitFileState=enabled` is an install-state fact, not Host readiness, proof of
   automatic startup or permission to stop the Host; `enable`/`disable` submit
   one native request and do not start, stop or rewrite a definition.
-- **Windows is process-only.** Its Host seat follows the Host transport
-  contract above; its separate admin seat and per-instance stop Event follow
-  the management contract below.
+- **Windows is process-only, plus an explicit login-only task.** Its Host seat
+  follows the Host transport contract above; its separate admin seat and
+  per-instance stop Event follow the management contract below. The one native
+  Scheduled Task is only a logon-start request: it is never a
+  supervision/readiness authority, never creates `manager=task-scheduler`, and
+  never restarts a Host. `daemon install --autostart` registers it; no other
+  Windows management verb queries it.
 - **The installed service definition is the ONLY manager-IO admission.** A
   public cold start first authenticates and reuses a live Host. Only when it
   must start one does it inspect whether THIS Profile has an installed service
@@ -264,17 +270,21 @@ no Host unless `start`/`restart` asks for one. `status`, `start`, `stop`,
 OS supervision through the verified systemd user unit; macOS attributes it
 through an explicit user-level launchd LaunchAgent when this Profile has one
 installed, and otherwise manages the independent Host process. Windows has no
-service manager: every verified Host is `manager=process`, and `install` /
-`uninstall` are unsupported before any scope or manager work (exit 3), as are
-`enable`/`disable` on every non-Linux platform. Linux `enable`/`disable` act on
-this Profile's already installed, manager-verified unit through one native
-`systemctl --user enable|disable` call; they neither start/stop a Host nor
-create or rewrite a definition, and require an existing owned unit (exit 3
-otherwise). Neither POSIX platform requires a service manager for the basic
-daemon. `daemon install --autostart` is a macOS-only option: on every other
-platform it is refused as unsupported (exit 3, empty stdout) before any scope,
-admin-seat or manager IO, and the Linux install-then-`enable` split remains the
-only systemd startup opt-in. On macOS the
+service manager: every verified Host is `manager=process`; plain `install` is
+unsupported before any scope or manager work (exit 3), while
+`install --autostart` registers one explicit login-only Task Scheduler task and
+`uninstall` removes it. `enable`/`disable` remain unsupported on every non-Linux
+platform. The Windows login task is never queried by `status`/`start`/`stop`/
+`restart`/`logs`; only Task Scheduler owns that logon-start request. Linux
+`enable`/`disable` act on this Profile's already installed, manager-verified unit
+through one native `systemctl --user enable|disable` call; they neither
+start/stop a Host nor create or rewrite a definition, and require an existing
+owned unit (exit 3 otherwise). Neither POSIX platform requires a service manager
+for the basic daemon. `daemon install --autostart` is a fresh-definition option
+on macOS (launchd login + failure recovery) and Windows (login-only); on every
+other platform it is refused as unsupported (exit 3, empty stdout) before any
+scope, admin-seat or manager IO, and the Linux install-then-`enable` split
+remains the only systemd startup opt-in. On macOS the
 supported domain is the current user's `gui/<uid>` domain: system LaunchDaemons,
 `sudo`, login items and automatic `enable`/`disable` are not used. `--help`
 provides neither startup service.
@@ -292,11 +302,13 @@ compatible Host prints exactly five newline-terminated lines, in order:
 `profile=<sanitized name>`, `host=ready`, `compatibility=compatible`,
 `pid=<authenticated pid>` and `instance=<original 8-character prefix>`; it emits
 no other stdout. A successful `install` prints exactly `profile=<sanitized name>`
-and `unit=<verified unit/label>` and no other stdout. An `install --autostart`
-prints those same two lines and never claims a startup state; when the definition
-already exists its bytes are preserved and stdout is unchanged, while one stderr
-note says the existing definition was preserved and the flag applies only to a new
-installation. A successful Linux
+and `unit=<verified unit/label>` (Windows: `task=<full deterministic task
+name>`) and no other stdout. An `install --autostart` prints those same two
+lines and never claims a startup state; when the definition already exists its
+bytes/task are preserved and stdout is unchanged, while one stderr note says the
+existing definition was preserved and the flag applies only to a new
+installation. A Windows `uninstall` prints `profile=<sanitized name>` and
+`task=none`, whether the exact task existed or was removed. A successful Linux
    `enable`/`disable` prints exactly `profile=<sanitized name>`,
    `unit=<verified name>` and `unit-file-state=<actual native state>` and no
    other stdout; a native exit 0 with legacy `static` is reported as `static`,
@@ -352,9 +364,11 @@ or load verification.
   definition or manager query at all: `status` always reports
   `user-manager=not-checked`, `unit=none`, `unit-state=not-found`; an
   authenticated Host is `manager=process`, and no Host is `manager=unmanaged`.
-  It never invokes `systemctl` or `launchctl`; the ACP observation is the same
-  authenticated `GET /api/pi-tui.acp-status` read as on the other platforms, and
-  an enabled listener prints its local Named Pipe address. `manager`
+  It never invokes `systemctl` or `launchctl`, and it never queries the Windows
+  login task: that task is not a service definition and `unit`/`unit-state`
+  stay `none`/`not-found`. The ACP observation is the same authenticated
+  `GET /api/pi-tui.acp-status` read as on the other platforms, and an enabled
+  listener prints its local Named Pipe address. `manager`
   names the VERIFIED supervision attribution: `systemd` only when the loaded
   unit's `MainPID` equals the authenticated Host PID, `launchd` only when the
   printed job source/anchors match and its real PID equals the authenticated Host
@@ -489,11 +503,10 @@ or load verification.
   start a new one when the real command or target is broken; there is no
   rollback, retry, fallback or dry-run parser for user-owned directives, and the
   failure is reported through the existing committed/uncertain taxonomy.
-   An `install` writes and verifies this Profile's
-  service definition (plus the fresh `--autostart` scope/log preparation already
-  specified above); it never starts, stops, enables or migrates
-  anything, so a running independent Host keeps its instance and stays
-  `manager=process`. `uninstall` is idempotent when no service definition is
+   On Linux/macOS an `install` writes and verifies this Profile's service
+  definition (plus the fresh `--autostart` scope/log preparation already
+  specified above); it never starts, stops, enables or migrates anything, so a
+  running independent Host keeps its instance and stays `manager=process`. `uninstall` is idempotent when no service definition is
   installed; it stops only a running verified systemd unit whose `MainPID` is
   the live Host (or a unit with no live Host) and only a verified loaded
   LaunchAgent. On Linux it disables the owned unit natively before removal and unlinks/reloads only when that native disable left a definition in place; native disable is not a Host terminal proof. On macOS it unlinks only this Profile's verified path; any needed Linux reload follows the unlink.
@@ -502,7 +515,14 @@ or load verification.
   An `inactive`/unloaded unit or unloaded plist needs no Host stop: on Linux the
   native disable still runs before any remaining definition is removed; on macOS
   the verified plist is unlinked. An independent running Host is left untouched;
-  that successful result claims no interrupted Session. Login enablement and
+  that successful result claims no interrupted Session. On Windows,
+  `install --autostart` is the ONE accepted install (plain `install` is refused
+  before scope/seat) and `uninstall` removes only the exact owned Ready/Disabled
+  login task; an absent task is idempotent, a running/queued/unknown task exits
+  5, a foreign task or a different user's task exits 3, and no Host is read,
+  stopped or supervised. The login task is the only persistent definition; it
+  never becomes a manager attribution, and `status`/`start`/`stop`/`restart`/
+  `logs` never query Task Scheduler. Login enablement and
   `Restart=on-failure` are separate facts: disabling withdraws activation at the
   user manager's default target and does not change the unit's restart policy.
   For a symlink the unlink leaves its source target

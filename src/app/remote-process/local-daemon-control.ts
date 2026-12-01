@@ -86,6 +86,11 @@ import {
   type LaunchctlRunner,
   type OwnedLaunchdUnit,
 } from './local-host-launchd.ts'
+import {
+  createWindowsLoginTask,
+  inspectWindowsLoginTask,
+  uninstallWindowsLoginTask,
+} from './local-host-windows-login.ts'
 import { darwinAcpSocketPaths } from './local-acp-listener.ts'
 import { acpPipeAddress } from './local-acp-endpoint.ts'
 import { observeAuthenticatedLocalAcpStatus } from './local-acp-status.ts'
@@ -106,9 +111,11 @@ export interface DaemonControlIntent {
   /** `logs` only: 1..1000, already validated by the CLI action. */
   readonly lines?: number
   /**
-   * `install` only: a single FRESH-definition intent to let the macOS launchd
-   * LaunchAgent start the Host at login and restart it after a failure. It is
-   * not a start request and not a persisted preference.
+   * `install` only: a single FRESH-definition intent for the platform-specific
+   * login-startup mechanism. macOS launchd starts the Host at login and
+   * restarts it after a failure; Windows registers one login-only Scheduled
+   * Task that starts the Host at logon. It is not a start request and not a
+   * persisted preference.
    */
   readonly autostart?: boolean
 }
@@ -173,6 +180,9 @@ const LOG_SANITIZATION_NOTICE = 'dsh-pi-tui daemon: note: log output is best-eff
 
 /** The fixed running-work warning every mutating verb prints on success. */
 const RUNNING_WORK_NOTICE = 'dsh-pi-tui daemon: note: stopping or restarting the Host may interrupt a running Session, Job or Interaction; unsettled writes are not replayed automatically\n'
+
+/** The fixed note for an existing Windows login task that was preserved. */
+const WINDOWS_EXISTING_DEFINITION_NOTE = 'dsh-pi-tui daemon: note: existing definition preserved; --autostart applies only to a new installation\n'
 
 /** The admin seat prefix; the kernel releases the abstract name on process death. */
 const ADMIN_SEAT_PREFIX = '\0dsh-pi-tui-admin-'
@@ -1472,6 +1482,7 @@ async function runInstall(
   deps: DaemonControlDeps,
 ): Promise<DaemonControlResult> {
   const autostart = intent.autostart === true
+  if (platformOf(deps) === 'win32') return await runWindowsInstall(profile, deps)
   if (platformOf(deps) === 'darwin') return await runDarwinInstall(profile, deps, autostart)
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
@@ -1487,6 +1498,66 @@ async function runInstall(
     )
     const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
     return { code: 0, stdout: `profile=${profileName}\nunit=${installed.unitName}\n`, stderr: '' }
+  })
+}
+
+
+/** The Windows `install --autostart` handler: register the login-only task only. */
+async function runWindowsInstall(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
+  const inspected = inspectScope(profile, deps)
+  return await withAdminSeat(inspected, deps, async () => {
+    const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
+    const existing = await inspectWindowsLoginTask(inspected)
+    switch (existing.kind) {
+      case 'owned':
+        return { code: 0, stdout: `profile=${profileName}\ntask=${existing.taskName}\n`, stderr: WINDOWS_EXISTING_DEFINITION_NOTE }
+      case 'foreign':
+        throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the existing Windows login task is not owned by this profile')
+      case 'refused':
+        throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Windows login task cannot be managed in this user context')
+      case 'os-failure':
+        throw new DaemonControlError('MANAGER_OR_OS_FAILURE', existing.reason)
+      case 'absent':
+        break
+    }
+    assertNotAborted(deps.signal)
+    const created = await createWindowsLoginTask(inspected, profile)
+    switch (created.kind) {
+      case 'created':
+        return { code: 0, stdout: `profile=${profileName}\ntask=${created.taskName}\n`, stderr: '' }
+      case 'reused':
+        return { code: 0, stdout: `profile=${profileName}\ntask=${created.taskName}\n`, stderr: WINDOWS_EXISTING_DEFINITION_NOTE }
+      case 'foreign':
+        throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'a foreign Windows login task already exists')
+      case 'refused':
+        throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Windows login task cannot be created in this user context')
+      case 'uncertain':
+        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the Windows login task creation may already have been committed; check the native Task Scheduler for the exact task')
+      case 'os-failure':
+        throw new DaemonControlError('MANAGER_OR_OS_FAILURE', created.reason)
+    }
+  })
+}
+
+/** The Windows `uninstall` handler: remove only the login task; never the Host. */
+async function runWindowsUninstall(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
+  const inspected = inspectScope(profile, deps)
+  return await withAdminSeat(inspected, deps, async () => {
+    assertNotAborted(deps.signal)
+    const result = await uninstallWindowsLoginTask(inspected, profile)
+    const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
+    switch (result.kind) {
+      case 'absent':
+      case 'deleted':
+        return { code: 0, stdout: `profile=${profileName}\ntask=none\n`, stderr: '' }
+      case 'refused':
+        throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Windows login task is not owned by this profile')
+      case 'busy':
+      case 'uncertain':
+        throw new DaemonControlError('TRANSITION_UNCERTAIN', result.reason)
+      case 'os-failure':
+        throw new DaemonControlError('MANAGER_OR_OS_FAILURE', result.reason)
+    }
   })
 }
 
@@ -1602,6 +1673,7 @@ async function runUnitEnablement(
 
 /** The `uninstall` handler: remove this Profile's service definition only. */
 async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
+  if (platformOf(deps) === 'win32') return await runWindowsUninstall(profile, deps)
   if (platformOf(deps) === 'darwin') return await runDarwinUninstall(profile, deps)
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
@@ -1991,17 +2063,19 @@ export async function runDaemonControl(
 ): Promise<DaemonControlResult> {
   try {
     const platform = platformOf(deps)
-    // `--autostart` is a macOS launchd-only install intent. Refuse it on every
-    // other platform before any scope, admin seat or manager IO exists; the
-    // Linux install/enable split and the Windows refusal stay untouched.
-    if (intent.verb === 'install' && intent.autostart === true && platform !== 'darwin') {
+    // `--autostart` is a fresh macOS launchd or Windows login-task install
+    // intent. Linux and every other platform keep their existing early
+    // refusal before any scope, admin seat or manager IO exists. A plain
+    // Windows install remains unsupported because Windows has no service
+    // manager; the explicit login-only opt-in is the only install surface.
+    if (intent.verb === 'install' && intent.autostart === true && platform !== 'darwin' && platform !== 'win32') {
       throw new DaemonControlError(
         'UNSUPPORTED_PLATFORM',
-        'daemon install --autostart is supported on macOS only; use daemon install (and daemon enable on Linux)',
+        'daemon install --autostart is supported on macOS and Windows only; use daemon install (and daemon enable on Linux)',
       )
     }
-    if (platform === 'win32' && (intent.verb === 'install' || intent.verb === 'uninstall')) {
-      throw new DaemonControlError('UNSUPPORTED_PLATFORM', `daemon ${intent.verb} is not supported on Windows; there is no Windows service manager`)
+    if (platform === 'win32' && intent.verb === 'install' && intent.autostart !== true) {
+      throw new DaemonControlError('UNSUPPORTED_PLATFORM', 'Windows has no service manager; use daemon install --autostart to register the login-only task')
     }
     switch (intent.verb) {
       case 'status':

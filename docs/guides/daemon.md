@@ -5,10 +5,12 @@ Linux, macOS and native Windows 11 x64, a terminal Client that attaches to it.
 The Host can keep sessions and turns alive after the terminal Client
 disconnects. It is a **local** mode, not a remote-network login or a second
 session authority. On Windows the supported domain is an ordinary (non-elevated)
-user and an ordinary local fixed-NTFS profile path; service install/uninstall
-remain unavailable. The same independent Host, management commands and official
-Web frontend work as on Linux/macOS, and ACP uses the same profile-scoped local
-endpoint (a native Windows Named Pipe).
+user and an ordinary local fixed-NTFS profile path; plain
+`service install` remains unavailable, while explicit
+`daemon install --autostart` can register one login-only task that starts the
+Host at logon and never supervises or restarts it. The same independent Host,
+management commands and official Web frontend work as on Linux/macOS, and ACP
+uses the same profile-scoped local endpoint (a native Windows Named Pipe).
 
 ## Select a backend
 
@@ -61,11 +63,11 @@ All commands below select the same Profile explicitly:
 | Stop the verified Profile Host | `dsh --profile pi-tui daemon stop` |
 | Restart with manager/identity checks | `dsh --profile pi-tui daemon restart` |
 | Inspect available Host logs | `dsh --profile pi-tui daemon logs` |
-| Install the optional user service definition (Linux/macOS only) | `dsh --profile pi-tui daemon install` |
-| Install a fresh macOS definition that also starts at login and recovers from a crash | `dsh --profile pi-tui daemon install --autostart` |
+| Install the optional user service definition (Linux/macOS; Windows only with `--autostart`) | `dsh --profile pi-tui daemon install` |
+| Install a fresh login-start definition (macOS: login + crash recovery; Windows: login-only) | `dsh --profile pi-tui daemon install --autostart` |
 | Enable the installed unit at login (Linux only; does not start the Host) | `dsh --profile pi-tui daemon enable` |
 | Disable the installed unit at login (Linux only; does not stop the Host) | `dsh --profile pi-tui daemon disable` |
-| Remove the owned user service definition (Linux/macOS only) | `dsh --profile pi-tui daemon uninstall` |
+| Remove the owned user service definition (Linux/macOS) or the exact Windows login task | `dsh --profile pi-tui daemon uninstall` |
 
 `status` and `logs` are read-only observations: they neither create nor
 start a Host or service definition. A manager's “running” state alone is
@@ -95,8 +97,10 @@ When `start` reuses an authenticated compatible Host it prints exactly
 newline-terminated lines and nothing else. It reads no service definition,
 queries no manager, walks no build and performs no `ensure`, spawn or write. A
 successful `install` prints exactly `profile=<sanitized name>` and
-`unit=<verified unit/label>`; it does not read or authenticate a Host or perform
-a post-install manager query. Cold `start` and `restart` retain the full status
+`unit=<verified unit/label>` (Windows: `task=<full deterministic task name>`);
+it does not read or authenticate a Host or perform a post-install manager
+query. A Windows `uninstall` prints `profile=<sanitized name>` and `task=none`,
+whether the exact task existed or was removed. Cold `start` and `restart` retain the full status
 block; `restart` also prints `previous=` and the interruption notice. Run
 `daemon status` when you need full diagnostics.
 
@@ -106,9 +110,11 @@ status block for the independent process: an authenticated Host reports
 `unit=none`, no `systemctl`/`launchctl`; an authenticated Host reports its real
 `acp=enabled|disabled|unavailable` state, and an enabled listener prints its
 local Named Pipe address. Warm `start` keeps the five-line Host-only output
-above. `install` and
-`uninstall` exit 3 before any scope or manager work because Windows has no
-service manager in this contract.
+above. Plain `install` exits 3 before any scope or manager work because Windows
+has no service manager in this contract; `install --autostart` registers the one
+login-only task, and `uninstall` removes it without reading, stopping or
+supervising the Host. `status`, `start`, `stop`, `restart` and `logs` never query
+Task Scheduler and never report a task-derived manager state.
 
 `daemon logs` remains available when the Host is stopped, never became Ready,
 or its authentication material is unusable. It reads the Profile's fixed
@@ -183,9 +189,11 @@ profile details; do not publish them.
 Without a service definition, daemon mode can still use the independent
 Host process. `daemon install` is an **explicit** opt-in to profile-scoped
 supervision on Linux (verified systemd user unit) or macOS (user LaunchAgent);
-Windows has no service definition and refuses `install`/`uninstall`. `enable` and
-`disable` are Linux-only: they submit one native `systemctl --user` request for
-the already installed unit and refuse with exit 3 when none exists. They do not
+Windows has no supervision definition, but explicit
+`daemon install --autostart` registers one login-only Task Scheduler task that is
+not supervision. Plain `install` on Windows is refused. `enable` and `disable`
+are Linux-only: they submit one native `systemctl --user` request for the already
+installed unit and refuse with exit 3 when none exists. They do not
 start, stop or rewrite a Host or a service definition, and a native exit 0 is
 reported with the manager's actual `unit-file-state` (which may be `static`,
 meaning systemd established no login enablement). Installing the definition is not an
@@ -194,26 +202,34 @@ manager.
 
 On macOS, add `--autostart` to a **fresh** install when you want launchd to
 start this Profile's Host at your next GUI login (or any later load of the job)
-and to restart it after an abnormal exit:
+and to restart it after an abnormal exit. On Windows, the same explicit option
+registers one native login-only Task Scheduler task; it starts the Host at the
+tested user's next interactive logon but never restarts it after a failure:
 
 ~~~sh
 dsh --profile pi-tui daemon install --autostart
 ~~~
 
-This does not start the Host now — run `daemon start` for that. The option is
-macOS-only: on Linux it is refused as unsupported, where the startup opt-in is
-`daemon install` followed by `daemon enable`; Windows has no service manager and
-offers no startup opt-in in this contract. It never changes
-an existing definition: for a plist that already exists the flag only prints a
-stderr note saying the existing definition was preserved, and the product never
-rewrites or repairs user launchd configuration. To change an existing
-definition, edit the plist yourself, or uninstall it and install it again with
-the option. `daemon stop` removes only the current loaded job: the plist and its
+This does not start the Host now — run `daemon start` for that. On Linux the
+option is refused as unsupported, where the startup opt-in is `daemon install`
+followed by `daemon enable`. On Windows the task is a logon-start request only:
+it has no failure recovery, no boot-before-login, no admin/service account and no
+stored password; a running or queued task makes `daemon uninstall` exit 5 until
+its short action settles, and the task itself is not shown as Host readiness or
+as a manager in `daemon status`. It never changes an existing definition: for a
+plist or task that already exists the flag only prints a stderr note saying the
+existing definition was preserved, and the product never rewrites or repairs
+user launchd/task configuration. To change an existing definition, edit or
+remove it yourself, or uninstall it and install it again with the option.
+`daemon stop` removes only the current loaded Host/job: the plist/task and its
 login/recovery policy are kept, so a later login or an explicit `daemon start`
-can start the Host again. The product never runs `launchctl enable`/`disable`;
-your own launchd overrides (including a `Disabled` state) and system policy take
-precedence, macOS offers no guarantee that the Host is running before you log
-in, and interrupted work is neither replayed nor recovered.
+can start the Host again. On Windows, `daemon uninstall` removes only the exact
+owned login task and does **not** stop an independent running Host; stop the
+Host explicitly first if that is intended. The product never runs
+`launchctl enable`/`disable`; your own launchd overrides (including a
+`Disabled` state) and system policy take precedence. macOS offers no guarantee
+that the Host is running before you log in, and interrupted work is neither
+replayed nor recovered.
 
 On Linux, a fresh unit carries `[Install] WantedBy=default.target` but stays
 disabled until `daemon enable`. Because the user manager normally activates
@@ -227,7 +243,9 @@ version. `daemon disable` only withdraws login activation; it does not change
 `Restart=on-failure`, and a running Host keeps running until you explicitly stop
 it. `daemon uninstall` disables natively,
 removes the owned definition if systemd did not already do so, and confirms it
-is gone; sessions, credentials and the Profile are retained.
+is gone; sessions, credentials and the Profile are retained. On Windows,
+`daemon uninstall` removes only the exact owned login task and leaves an
+independent running Host untouched.
 
 The `daemon stop`, `restart` and `uninstall` operations can interrupt
 Host work. Check `daemon status` and the running sessions first.
