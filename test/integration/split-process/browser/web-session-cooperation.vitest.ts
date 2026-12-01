@@ -68,6 +68,34 @@ async function waitForC1(
   }
 }
 
+function readPromptEvidence(path: string): Array<Record<string, any>> {
+  if (!existsSync(path)) return []
+  return readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap(line => {
+    try {
+      return [JSON.parse(line)]
+    } catch {
+      return []
+    }
+  })
+}
+
+/** The model-request evidence appended after `after` lines. */
+async function waitForPromptEvidenceAfter(
+  path: string,
+  after: number,
+  predicate: (record: Record<string, any>) => boolean,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<Record<string, any>> {
+  const started = Date.now()
+  for (;;) {
+    const record = readPromptEvidence(path).slice(after).find(predicate)
+    if (record !== undefined) return record
+    if (Date.now() - started >= timeoutMs) throw new Error(`${label}: the fixture never recorded the matching model request`)
+    await sleep(50)
+  }
+}
+
 async function newTuiSession(
   client: SplitProcessClient,
   label: string,
@@ -394,6 +422,8 @@ test('browser and tui keep independent session views and two identical occurrenc
       'the TUI stayed on Session A', 120_000)
 
     const refMarker = `ref-${sameText}`
+    const promptEvidencePath = host.promptEvidencePath ?? join(scene.workDir, 'prompt-evidence.jsonl')
+    const referenceEvidenceBefore = readPromptEvidence(promptEvidencePath).length
     const reference = await scene.webAction(host, {
       kind: 'reference',
       sessionId: browserSession,
@@ -403,6 +433,15 @@ test('browser and tui keep independent session views and two identical occurrenc
     expect(reference.candidatesObserved, 'the official Session reference candidates were not observed').toBe(true)
     expect(reference.candidateSessionId, 'the Browser referenced another Session').toBe(tuiSession)
     expect(reference.inserted, 'the official Session reference was not inserted').toBe(true)
+    // The reference is model-facing only when the CURRENT request carries the
+    // official additional-context heading and the canonical session URI.
+    const referenceRequest = await waitForPromptEvidenceAfter(promptEvidencePath, referenceEvidenceBefore,
+      record => record.referencedSessions === true && record.canonicalSessionUri === true,
+      'the reference model request')
+    expect(referenceRequest.referencedSessions,
+      'the reference request carried no official Referenced sessions context').toBe(true)
+    expect(referenceRequest.canonicalSessionUri,
+      'the reference request carried no canonical session URI').toBe(true)
     const refUser = await scene.waitForSessionEvent(browserSession, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(refMarker),
       'the Browser reference user/message', 120_000)
