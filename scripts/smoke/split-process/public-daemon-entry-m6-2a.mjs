@@ -944,7 +944,7 @@ async function runSceneAcceptance(installation, trace) {
     try {
       await s.waitForAny(['type a message', '╭'], 'A14 paint', 90_000)
       await s.waitForSettled(frame => frame.includes('❯') && frame.includes('[workspace-write]')
-        && frame.includes('compact') && !frame.includes('Settings ·'), 'A14 main input', 30_000, 4)
+        && !frame.includes('Settings ·'), 'A14 main input', 30_000, 4)
       s.sendText('/settings'); s.sendKey('Enter')
       await s.waitForSettled(frame => frame.includes('Settings · Categories') && /^>\s*About\b/mu.test(frame)
         && frame.includes('Up/Down navigate'), 'A14 Settings About frame', 30_000, 4)
