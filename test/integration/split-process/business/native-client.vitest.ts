@@ -1454,6 +1454,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
         defined(await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'agent-created' && event.agentId === sessionId,
           'positive agent/created for the new Session'), 'positive agent/created')
+        const liveRoster = ok(await client.listSessions(), 'live roster after the positive control')
+        expect(defined(liveRoster.find(row => row.sessionId === sessionId), 'live Session row').agentAvailable,
+          'the official list must report the positive-control Agent as available').toBe(true)
         expect(coldAgentEvents(), 'the cold target must still have no agent/created event').toHaveLength(0)
         accepted(await session.prompt({ content: [{ type: 'text', text: 'native observed held turn' }] }), 'observed held prompt')
         await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
