@@ -221,6 +221,9 @@ export interface SplitProcessHostHandle {
   readonly webFault?: 'duplicate-modules' | null
   readonly webSettingsSentinelDigest?: string | null
   readonly webChangesNonce?: string | null
+  /** Supervisor-captured Host kernel birth, re-verified against the live PID. */
+  readonly hostBirth?: string | null
+  readonly hostStarttime?: string | number | null
   exited: boolean
   exitResult?: { code: number | null; signal: NodeJS.Signals | null }
 }
@@ -780,12 +783,12 @@ export type WebBrowserAction =
   | { readonly kind: 'changed-diff'; readonly sessionId: string; readonly seq: number }
   | { readonly kind: 'offline'; readonly marks?: { readonly failed: number; readonly console: number } }
   | { readonly kind: 'http-negatives' }
-  | { readonly kind: 'authenticated-control' }
   | { readonly kind: 'authenticated-source-negatives' }
   | { readonly kind: 'observation-marks' }
   | { readonly kind: 'observation' }
   | { readonly kind: 'body-text' }
   | { readonly kind: 'authenticated-api' }
+  | { readonly kind: 'authenticated-local-host' }
 
 /** The official generated workspace.create result of one qualification Peer. */
 export interface SplitProcessWorkspaceCreateFacts {
@@ -1650,6 +1653,8 @@ class ProcessScene implements SplitProcessScene {
       webFault: payload.webFault ?? null,
       webSettingsSentinelDigest: payload.webSettingsSentinelDigest ?? null,
       webChangesNonce: payload.webChangesNonce ?? null,
+      hostBirth: payload.hostBirth ?? null,
+      hostStarttime: payload.hostStarttime ?? null,
       exited: false,
     }
     return host

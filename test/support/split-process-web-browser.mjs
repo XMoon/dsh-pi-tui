@@ -942,6 +942,21 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
         { cookie, 'content-type': 'application/json' }, 'POST', '{}')
       return { status, cookiePresent: true }
     },
+    async 'authenticated-local-host'() {
+      const current = currentPage()
+      const result = await current.evaluate(async () => {
+        const response = await fetch('/api/pi-tui.local-host', { method: 'GET', cache: 'no-store' })
+        let body
+        try { body = await response.json() } catch { body = null }
+        return { status: response.status, body }
+      })
+      return {
+        status: result.status,
+        instanceId: result.body?.instanceId ?? null,
+        origin: result.body?.origin ?? null,
+        cookiePresent: true,
+      }
+    },
     async 'http-negatives'() {
       const access = hostBinding()
       const index = await httpStatus(`${access.origin}/`)
@@ -952,14 +967,6 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       const wrongHost = await httpStatus(`${access.origin}/`, { Host: 'wrong-host.example' })
       const wrongOrigin = await httpStatus(`${access.origin}/api`, { Origin: 'http://wrong-origin.example' })
       return { index, api, plugins, noCookiePost, wrongHost, wrongOrigin }
-    },
-    async 'authenticated-control'() {
-      const access = hostBinding()
-      const cookies = await context.cookies(access.origin)
-      const cookie = cookies.map(item => `${item.name}=${item.value}`).join('; ')
-      assert(cookie !== '', 'the authenticated Browser has no cookie for the control probe')
-      const status = await httpStatus(`${access.origin}/api/pi-tui.web-control`, { cookie })
-      return { status, cookiePresent: true }
     },
     async 'authenticated-source-negatives'() {
       const access = hostBinding()
@@ -988,7 +995,9 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       const handler = actions[name]
       assert(handler !== undefined, `WEB_BROWSER_ACTION: unsupported action ${JSON.stringify(name)}`)
       if (closePromise !== undefined) throw new Error('WEB_BROWSER_ACTION: the Web Browser page is closed')
-      return await handler(payload)
+      // The shared resource owner joins the whole action, not only its
+      // individual page/context producers.
+      return await browser.track(async () => await handler(payload))
     },
     context() {
       return context
@@ -999,8 +1008,14 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     async close({ abnormal = false } = {}) {
       if (closePromise === undefined) {
         closePromise = (async () => {
-          await closePageAndContext()
+          // The shared resource owner closes the real pages, contexts,
+          // connection and BrowserServer; the facade only clears its refs
+          // after that settlement.
           await browser.close({ abnormal })
+          page = undefined
+          context = undefined
+          facts.pageOpened = false
+          facts.shellReady = false
           publish('web-browser-closed', { abnormal })
           return { closed: true }
         })()

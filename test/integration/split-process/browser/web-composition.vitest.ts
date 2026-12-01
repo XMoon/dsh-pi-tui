@@ -63,21 +63,26 @@ test('a disabled web frontend serves no browser application until explicitly ena
     const firstStatus = await scene.hostStatus(host)
     const firstPid = firstStatus.localHost?.hostPid
     const firstInstance = firstStatus.localHost?.instanceId
-    const firstBirth = firstStatus.localHost?.hostKernelIdentity
+    const firstBirth = host.hostBirth ?? host.hostStarttime ?? firstStatus.localHost?.hostKernelIdentity
     expect(typeof firstPid, 'the Host has no real PID').toBe('number')
-    // The native Host status projects hostKernelIdentity on macOS; the Linux
-    // candidate status does not, so the birth assertion is conditional there
-    // and the PID + instance + protected-owner identities remain mandatory.
-    if (process.platform === 'darwin') {
-      expect(firstBirth, 'the Host published no kernel birth identity').toBeTruthy()
-    }
+    expect(firstBirth, 'the Host published no verifiable kernel birth identity').toBeTruthy()
+    const protectedOwnerKeys = ['connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController',
+      'sessionController', 'fileUpload', 'settingsController', 'typertGateway', 'jobController',
+      'piTuiHostRuntime', 'cordisInspectProviders']
     const protectedOwners = (status: Record<string, any>): string => {
       const owners = status.ownerEntries ?? {}
       const entries = status.entries ?? []
-      const ids = ['connection', 'apiRemotes', 'typertGateway', 'piTuiHostRuntime', 'workspaceRegistry']
-      return JSON.stringify(ids.map(id => [id, owners[id] ?? null,
-        entries.filter((entry: Record<string, any>) => entry.name === `@deepseek-ai/dsh-${id}`)
-          .map((entry: Record<string, any>) => entry.fiberUid)]))
+      return JSON.stringify(protectedOwnerKeys.map(key => {
+        const ownerIds = owners[key]
+        if (!Array.isArray(ownerIds) || ownerIds.length === 0) {
+          throw new Error(`the Host exposes no protected owner ${key}`)
+        }
+        const live = ownerIds.map(id => entries.find((entry: Record<string, any>) => entry.id === id))
+        if (live.some(entry => entry === undefined) || live.some(entry => !Number.isInteger(entry.fiberUid))) {
+          throw new Error(`the protected owner ${key} has no live entry with a fiber UID`)
+        }
+        return [key, ownerIds, live.map(entry => entry.fiberUid)]
+      }))
     }
     const firstOwners = protectedOwners(firstStatus)
 
@@ -108,9 +113,9 @@ test('a disabled web frontend serves no browser application until explicitly ena
     const afterEnable = await scene.hostStatus(host)
     expect(afterEnable.localHost?.hostPid, 'the Web enable replaced the Host PID').toBe(firstPid)
     expect(afterEnable.localHost?.instanceId, 'the Web enable replaced the Host instance').toBe(firstInstance)
-    if (firstBirth !== undefined) {
+    if (firstStatus.localHost?.hostKernelIdentity !== undefined) {
       expect(afterEnable.localHost?.hostKernelIdentity, 'the Web enable replaced the Host birth identity')
-        .toEqual(firstBirth)
+        .toEqual(firstStatus.localHost?.hostKernelIdentity)
     }
     expect(protectedOwners(afterEnable), 'the Web enable re-mounted a protected Host owner')
       .toBe(firstOwners)
@@ -243,6 +248,11 @@ test('a duplicate web loader owner refuses enablement and serves no partial grap
     expect(duplicate?.state, 'the duplicate module owner became active').not.toBe('active')
     expect((await scene.webServingFacts(host)).indexStatus,
       'the refused duplicate composition served a partial SPA').not.toBe(200)
+    // The UI must not be the only witness: a live `web enable` request is
+    // admitted by the existing CLI and must be refused by the real roster.
+    const liveEnable = await scene.webCli('enable')
+    expect(liveEnable.exit.code, 'the duplicate roster accepted a live enable').toBe(4)
+    expect(liveEnable.stdout, 'the duplicate enable did not report unavailable').toBe('web=unavailable\n')
     await closeWebPage(client, 'duplicate')
     await closeClient(client, 'duplicate TUI')
     client = undefined

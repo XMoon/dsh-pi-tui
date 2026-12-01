@@ -5592,6 +5592,8 @@ async function handleStartHost(message) {
     webFault: handle.webFault ?? null,
     webSettingsSentinelDigest: handle.webSettingsSentinelDigest ?? null,
     webChangesNonce: handle.webChangesNonce ?? null,
+    hostBirth: handle.birth ?? null,
+    hostStarttime: handle.starttime ?? null,
     buildId: handle.buildId,
     scopeId: expectedScopeId,
     pgid: hostPgid(handle),
@@ -5842,12 +5844,12 @@ const WEB_BROWSER_ACTION_FIELDS = new Map([
   ['changed-diff', new Set(['sessionId', 'seq'])],
   ['offline', new Set(['marks'])],
   ['http-negatives', new Set()],
-  ['authenticated-control', new Set()],
   ['authenticated-source-negatives', new Set()],
   ['observation-marks', new Set()],
   ['observation', new Set()],
   ['body-text', new Set()],
   ['authenticated-api', new Set()],
+  ['authenticated-local-host', new Set()],
 ])
 
 function sceneSessionExists(sessionId) {

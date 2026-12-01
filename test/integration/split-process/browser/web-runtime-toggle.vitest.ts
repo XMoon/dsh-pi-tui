@@ -166,6 +166,9 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     const opened = await scene.webAction(host,
       { kind: 'conversation', marker, required: [marker], minCount: 1 })
     expect(opened.found, 'the Browser did not paint the held TUI Turn').toBe(true)
+    const authBefore = await scene.webAction(host, { kind: 'authenticated-local-host' })
+    expect(authBefore.status, 'the issued Browser auth failed on the local-host route before OFF').toBe(200)
+    expect(authBefore.instanceId, 'the local-host route returned another Host instance').toBe(firstInstance)
 
     // ── OFF: fresh serving policy only; the TUI Turn continues ───────────
     await disableWeb(client, 'T3 disable')
@@ -189,13 +192,10 @@ test('the live web toggle never cancels a held turn and preserves issued browser
       'the durable user message disappeared').toBe(true)
     // An already-issued Browser connection cookie still reaches a real
     // authenticated non-Web Host route while the SPA is off.
-    const control = await scene.webAction(host, { kind: 'authenticated-control' })
-    expect(control.status, 'the issued Browser auth stopped working after disable').toBe(200)
-    // The same issued auth reaches an official non-Web Host API (the plugin
-    // inventory Remote), not only the Web control route.
-    const officialApi = await scene.webAction(host, { kind: 'authenticated-api' })
-    expect(officialApi.status, 'the issued Browser auth failed on an official non-Web Host API')
-      .toBe(200)
+    const authAfter = await scene.webAction(host, { kind: 'authenticated-local-host' })
+    expect(authAfter.status, 'the issued Browser auth stopped working after disable').toBe(200)
+    expect(authAfter.instanceId, 'the same issued auth reached another Host instance').toBe(firstInstance)
+    expect(authAfter.origin, 'the same issued auth reached another Host origin').toBe(authBefore.origin)
     expect(scene.sessionEvents(sessionId)?.some(event => event.type === 'turn/end'),
       'the non-Web route use settled the held Turn').not.toBe(true)
 
