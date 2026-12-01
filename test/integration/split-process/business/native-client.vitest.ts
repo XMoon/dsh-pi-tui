@@ -31,9 +31,14 @@ import type {
   NativePromptResolution,
   NativePromptResolutionResult,
   NativeSession,
+  NativeSessionConfiguration,
   NativeSessionEvent,
+  NativeSessionInfo,
+  NativeSessionPolicyRead,
+  NativeSessionState,
   NativeSessionSummary,
   NativeSessionView,
+  NativeSessionWaitResult,
   NativeSubagentSnapshot,
   NativeWorkspaceSummary,
 } from '../../../../src/app/remote-process/native-client.ts'
@@ -411,7 +416,12 @@ interface NativeMuxControl {
   arm(endpoint?: string): void
   releaseHeld(): void
   terminate(socket?: NativeMuxSocket): NativeMuxSocket | undefined
-  opens(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }[]
+  opens(): readonly {
+    readonly socket: NativeMuxSocket
+    readonly streamId: string
+    readonly endpoint: string
+    readonly payload?: Record<string, any>
+  }[]
   cancels(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }[]
   rows(): readonly { readonly socket: NativeMuxSocket; readonly streamId: string; readonly value: Record<string, any> }[]
   heldRecords(): readonly NativeMuxHeldFrame[]
@@ -433,7 +443,12 @@ async function installNativeMuxControl(
   const wrappers = new WeakMap<NativeMuxSocket, Map<(event: { readonly data?: unknown }) => void, (event: { readonly data?: unknown }) => void>>()
   const streams = new WeakMap<NativeMuxSocket, Map<string, string>>()
   const targetSockets = new Set<NativeMuxSocket>()
-  const opens: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }> = []
+  const opens: Array<{
+    readonly socket: NativeMuxSocket
+    readonly streamId: string
+    readonly endpoint: string
+    readonly payload?: Record<string, any>
+  }> = []
   const cancels: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string }> = []
   const rows: Array<{ readonly socket: NativeMuxSocket; readonly streamId: string; readonly value: Record<string, any> }> = []
   const held: Array<{ readonly record: NativeMuxHeldFrame; readonly deliver: () => void }> = []
@@ -465,7 +480,12 @@ async function installNativeMuxControl(
       const endpoints = streams.get(this) ?? new Map<string, string>()
       endpoints.set(frame.streamId, frame.endpoint)
       streams.set(this, endpoints)
-      opens.push({ socket: this, streamId: frame.streamId, endpoint: frame.endpoint })
+      opens.push({
+        socket: this,
+        streamId: frame.streamId,
+        endpoint: frame.endpoint,
+        ...typeof frame.payload === 'object' && frame.payload !== null ? { payload: frame.payload as Record<string, any> } : {},
+      })
       if (armed && holdNextStream && frame.endpoint === heldEndpoint && heldStreamId === undefined) {
         heldStreamId = frame.streamId
       }
@@ -494,8 +514,11 @@ async function installNativeMuxControl(
             && frame.value.type === 'baseline'
             && typeof frame.value.value === 'object' && frame.value.value !== null
             && Array.isArray(frame.value.value.items)
+          const snapshot = typeof frame.value === 'object' && frame.value !== null
+            && frame.value.type === 'snapshot'
+            && typeof frame.value.header === 'object' && frame.value.header !== null
           if (armed && endpoint !== undefined && endpoint === heldEndpoint
-            && (!holdNextStream || (frame.streamId === heldStreamId && baseline && !heldBaseline))) {
+            && (!holdNextStream || (frame.streamId === heldStreamId && (baseline || snapshot) && !heldBaseline))) {
             held.push({
               record: { socket: this, streamId: frame.streamId, endpoint, value: frame.value as Record<string, any> },
               deliver: () => { wrapper(event) },
@@ -606,6 +629,16 @@ test('qualifies the installed Native Client business and interaction paths', { t
     save()
   }
   let primary: unknown
+  let coldTarget: {
+    readonly sessionId: string
+    readonly configuredSessionId: string
+    readonly workspaceId: string
+    readonly workspacePath: string
+    readonly promptMarker: string
+    readonly createdTitle: string
+    readonly configuredTitle: string
+    readonly assistantSeqs: readonly number[]
+  } | undefined
   try {
     process.env.HOME = scene.installation.base.env.HOME
     process.env.DSH_HOME = scene.installation.dshHome
@@ -713,6 +746,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const created = await createSession(scene, first, 'basic')
         const sibling = ok(await first.openSession(created.sessionId), 'second same-id handle')
         expect(sibling).not.toBe(created.session)
+        expect(committed(await sibling.rename('native cold session'), 'cold title rename').title).toBe('native cold session')
         await created.session.close()
         expect(created.session.snapshot().kind).toBe('closed')
         expect(sibling.snapshot().kind).toBe('ok')
@@ -750,9 +784,17 @@ test('qualifies the installed Native Client business and interaction paths', { t
           events => events.some(event => event.type === 'assistant/message' && eventText(event as unknown as SessionEvent).includes('foreground answer')))
         expect(watched.transientCount(), 'the real model stream reached the Native observer').toBeGreaterThan(0)
         expect(watched.failure()).toBeUndefined()
-        const presetBeforeLocked = ok(await sibling.configuration(), 'configuration before locked preset').agentPreset
+        // A second ordinary prompt gives the cold idle wait two committed
+        // assistant records on one producer Session.
+        const secondPrompt = accepted(await sibling.prompt({ content: [{ type: 'text', text: 'native foreground second' }] }), 'second foreground prompt')
+        const secondTerminal = await waitForPromptTerminal(scene, created.sessionId, secondPrompt.requestId, 'second foreground prompt')
+        const assistantSeqs = durableEvents(scene, created.sessionId)
+          .filter(event => event.type === 'assistant/message' && eventText(event).includes('foreground answer'))
+          .map(seqOf)
+        expect(assistantSeqs.length, 'two committed assistant records are required for the idle wait window').toBeGreaterThanOrEqual(2)
+        const presetBeforeLocked = ok(await first.readConfiguration(created.sessionId), 'configuration before locked preset').agentPreset
         expect(await sibling.selectPreset('minimal')).toMatchObject({ kind: 'rejected', code: 'agent-preset/locked' })
-        expect(ok(await sibling.configuration(), 'configuration after locked preset').agentPreset).toBe(presetBeforeLocked)
+        expect(ok(await first.readConfiguration(created.sessionId), 'configuration after locked preset').agentPreset).toBe(presetBeforeLocked)
 
         const configured = await createSession(scene, first, 'config')
         const rosterBeforeDiscovery = ok(await first.listSessions(), 'Session roster before Workspace discovery')
@@ -846,15 +888,15 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(tuiOnlyCommand).toEqual({ matched: false })
         const command = committed(await configured.session.command('/plan'), 'command /plan')
         expect('matched' in command ? command.matched : command.result.kind).toBe('success')
-        await waitFor('plan active after /plan', async () => ok(await configured.session.configuration(), 'configuration').plan,
+        await waitFor('plan active after /plan', async () => ok(await first!.readConfiguration(configured.sessionId), 'configuration').plan,
           plan => plan?.active === true)
         const effortModel = models.groups.flatMap(group => group.models).find(model => model.id === 'c1')
         expect(effortModel?.reasoning?.defaultEffort).toBe('low')
         expect(effortModel?.reasoning?.efforts.map(effort => effort.id)).toContain('high')
-        const modelBeforeMissing = ok(await configured.session.configuration(), 'configuration before missing model').currentModel
+        const modelBeforeMissing = ok(await first.readConfiguration(configured.sessionId), 'configuration before missing model').currentModel
         expect(await configured.session.selectModel({ provider: 'c1-qualification', model: 'missing-model', reasoningEffort: 'low' }))
           .toMatchObject({ kind: 'rejected', code: 'session/model-unavailable' })
-        expect(ok(await configured.session.configuration(), 'configuration after missing model').currentModel).toEqual(modelBeforeMissing)
+        expect(ok(await first.readConfiguration(configured.sessionId), 'configuration after missing model').currentModel).toEqual(modelBeforeMissing)
         const originalFetch = globalThis.fetch
         let policyReads = 0
         globalThis.fetch = async (input, init) => {
@@ -895,11 +937,137 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(workspaceWrite.currentValue).toBe('workspace-write')
         expect(planOn.active).toBe(true)
         expect(planOff.active).toBe(false)
-        const configuredAfter = ok(await configured.session.configuration(), 'configuration after acknowledged mutations')
+        const configuredAfter = ok(await first.readConfiguration(configured.sessionId), 'configuration after acknowledged mutations')
         expect(configuredAfter.currentModel).toEqual(effortSelection)
         expect(configuredAfter.agentPreset).toBe('standard')
         expect(configuredAfter.permissions?.currentValue).toBe('workspace-write')
         expect(configuredAfter.plan?.active).toBe(false)
+
+        // Config and the live-only policy are independent exact reads.
+        {
+          const dispatch = originalFetch
+          const methods: string[] = []
+          globalThis.fetch = async (input, init) => {
+            const method = methodOf(init)
+            if (method !== undefined) methods.push(method)
+            return await dispatch(input, init)
+          }
+          let liveConfig: NativeResultLike<NativeSessionConfiguration>
+          let livePolicy: NativeResultLike<NativeSessionPolicyRead>
+          let configMethods: string[]
+          let policyMethods: string[]
+          try {
+            liveConfig = await first.readConfiguration(configured.sessionId)
+            configMethods = [...methods]
+            methods.length = 0
+            livePolicy = await first.readSessionPolicy(configured.sessionId)
+            policyMethods = [...methods]
+          } finally {
+            globalThis.fetch = dispatch
+          }
+          assert(liveConfig.kind === 'ok', resultSummary(liveConfig))
+          expect(configMethods.filter(method => method === 'session/projections').length).toBe(1)
+          expect(configMethods.filter(method => method === 'piTuiSessionPolicy/read').length).toBe(0)
+          assert(livePolicy.kind === 'ok', resultSummary(livePolicy))
+          expect(policyMethods.filter(method => method === 'piTuiSessionPolicy/read').length).toBe(1)
+          expect(policyMethods.filter(method => method === 'session/projections').length).toBe(0)
+          expect(livePolicy.value.kind).toBe('ready')
+          expect(livePolicy.value.sessionId).toBe(configured.sessionId)
+          expect([livePolicy.value.approval.state, livePolicy.value.sandbox.state]).toContain('ready')
+        }
+
+        // A lost policy reply must not erase an independent configuration success.
+        {
+          const dispatch = originalFetch
+          let policyDispatches = 0
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) !== 'piTuiSessionPolicy/read') return await dispatch(input, init)
+            policyDispatches += 1
+            await dispatch(input, init)
+            throw new Error('qualification: policy read delivery failed')
+          }
+          try {
+            const config = ok(await first.readConfiguration(configured.sessionId), 'configuration during policy delivery failure')
+            expect(config.title).toBe('native renamed session')
+            const policy = await first.readSessionPolicy(configured.sessionId)
+            expect(policy.kind, resultSummary(policy)).toBe('unavailable')
+            expect(policyDispatches, 'one policy read must not be retried').toBe(1)
+          } finally {
+            globalThis.fetch = dispatch
+          }
+        }
+
+        // An optional read method that is not mounted is unsupported, not a
+        // fabricated default and not a generic transport failure.
+        {
+          const dispatch = originalFetch
+          let rewritten = false
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) !== 'piTuiSessionPolicy/read') return await dispatch(input, init)
+            return await rewriteRemoteResponse(await dispatch(input, init), payload => {
+              rewritten = true
+              payload.result.ok = false
+              payload.result.error = {
+                code: 'gateway/invocation-unavailable',
+                message: 'the optional method is not mounted',
+                details: {},
+              }
+              delete payload.result.value
+            })
+          }
+          try {
+            const policy = await first.readSessionPolicy(configured.sessionId)
+            expect(rewritten).toBe(true)
+            expect(policy.kind, resultSummary(policy)).toBe('unsupported')
+            expect(policy.kind === 'unsupported' ? policy.code : undefined).toBe('gateway/invocation-unavailable')
+          } finally {
+            globalThis.fetch = dispatch
+          }
+        }
+
+        // A cache hint or an absent baseline is never the exact current value.
+        {
+          const dispatch = originalFetch
+          const controls = [
+            {
+              label: 'migration-required',
+              rewrite: (payload: any): void => {
+                payload.result.value = {
+                  kind: 'migration-required',
+                  values: { title: 'cached-but-not-current', agentPreset: 'cached-preset' },
+                }
+              },
+              code: 'NATIVE_PROJECTIONS_MIGRATION_REQUIRED',
+            },
+            {
+              label: 'absent',
+              rewrite: (payload: any): void => { payload.result.value = null },
+              code: 'NATIVE_PROJECTIONS_ABSENT',
+            },
+          ] as const
+          try {
+            for (const control of controls) {
+              let rewritten = false
+              let dispatches = 0
+              globalThis.fetch = async (input, init) => {
+                if (methodOf(init) !== 'session/projections') return await dispatch(input, init)
+                dispatches += 1
+                return await rewriteRemoteResponse(await dispatch(input, init), payload => {
+                  rewritten = true
+                  control.rewrite(payload)
+                })
+              }
+              const result = await first.readConfiguration(configured.sessionId)
+              expect(rewritten, `${control.label}: the rewrite seam must hit the real projection read`).toBe(true)
+              expect(dispatches, `${control.label}: one projection dispatch`).toBe(1)
+              expect(result.kind, `${control.label}: ${resultSummary(result)}`).toBe('unavailable')
+              expect(result.kind === 'unavailable' ? result.code : undefined).toBe(control.code)
+            }
+          } finally {
+            globalThis.fetch = dispatch
+          }
+        }
+
         await configured.session.close()
         expect((await configured.session.resolvePrompt('closed-session-request')).kind).toBe('closed')
         const file = ok(await sibling.readFile({ path: 'host-marker.txt' }), 'readFile')
@@ -925,6 +1093,21 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(terminalStatus.activeWrappers).toBe(0)
         expect(terminalStatus.liveSockets).toBe(0)
         expect(terminalStatus.pendingInteractions).toBe(0)
+        {
+          const closedFetch = globalThis.fetch
+          let closedDispatches = 0
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) !== undefined) closedDispatches += 1
+            return await closedFetch(input, init)
+          }
+          try {
+            expect((await clientToClose.readSessionState(created.sessionId)).kind).toBe('closed')
+            expect((await clientToClose.readSessionInfo(created.sessionId)).kind).toBe('closed')
+            expect(closedDispatches, 'a closed root must not dispatch a passive read').toBe(0)
+          } finally {
+            globalThis.fetch = closedFetch
+          }
+        }
         const hostPort = Number(new URL(host.ready.localHost.origin ?? JSON.parse(originalRecord).origin).port)
         const startupAbort = new AbortController()
         const cancelledAttach = attachNativeClient({
@@ -976,6 +1159,16 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(reattached.identity.instanceId).toBe(identity.instanceId)
         const reread = ok(await second.readSession(created.sessionId, { maxMessages: 20 }), 'reattach cold read')
         expect(reread.records.some(entry => entry.type === 'event' && entry.event.type === 'user/message')).toBe(true)
+        coldTarget = {
+          sessionId: created.sessionId,
+          configuredSessionId: configured.sessionId,
+          workspaceId: created.workspaceId,
+          workspacePath: created.workspacePath,
+          promptMarker: 'native foreground tool',
+          createdTitle: 'native cold session',
+          configuredTitle: 'native renamed session',
+          assistantSeqs,
+        }
         watched.release()
         await sibling.close()
         pass('attach-status-realm-close-reattach', {
@@ -1112,12 +1305,163 @@ test('qualifies the installed Native Client business and interaction paths', { t
       try {
         mux = await installNativeMuxControl(nativeEntry, origin, { holdEndpoint: 'session/follow', observeEndpoints: ['session/follow'] })
         client = await attach(scene, host)
+        const cold = defined(coldTarget, 'basic producer Session facts')
+        const coldAgentEvents = (): Record<string, any>[] => fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
+          .filter(event => event.kind === 'agent-created' && event.agentId === cold.sessionId)
+        expect(coldAgentEvents(), 'the persisted cold Session must not have a live Agent yet').toHaveLength(0)
+
+        // Passive reads never open, retain or activate the cold Session.
+        const coldRoster = ok(await client.listSessions(), 'cold raw Session roster')
+        const coldRow = defined(coldRoster.find(row => row.sessionId === cold.sessionId), 'cold Session row')
+        expect(coldRow.agentAvailable).toBe(false)
+        expect(coldRow.cwd).toBe(cold.workspacePath)
+        expect(coldRow.title, 'the persisted listing keeps the committed title hint').toBe(cold.createdTitle)
+        const coldConfiguredRow = defined(coldRoster.find(row => row.sessionId === cold.configuredSessionId), 'cold configured Session row')
+        expect(coldConfiguredRow.agentAvailable).toBe(false)
+
+        const coldSearch = ok(await client.searchSessions(cold.promptMarker), 'cold Session content search')
+        expect(coldSearch.items).toContainEqual(expect.objectContaining({ sessionId: cold.sessionId }))
+        expect(coldSearch.items.find(item => item.sessionId === cold.sessionId)?.snippet).toContain(cold.promptMarker)
+        expect(coldSearch.items.length).toBeLessThanOrEqual(20)
+        const coldSearchMiss = ok(await client.searchSessions(`no-such-native-marker-${Date.now()}`), 'cold Session search miss')
+        expect(coldSearchMiss.items).toEqual([])
+        expect(coldSearchMiss.hasMore).toBe(false)
+
+        const coldInfo = ok(await client.readSessionInfo(cold.sessionId), 'cold one-shot Session info')
+        expect(coldInfo.sessionId).toBe(cold.sessionId)
+        expect(coldInfo.cwd).toBe(cold.workspacePath)
+        expect(coldInfo.isSeeded).toBe(false)
+        expect(coldInfo.origin).toBeUndefined()
+        expect(coldInfo.createdAt).toBeGreaterThan(0)
+
+        const coldState = ok(await client.readSessionState(cold.sessionId), 'cold Session state')
+        expect(coldState.active).toBe(false)
+        expect(coldState.running).toBe(false)
+        expect(coldState.queue).toBeNull()
+        expect(coldState.pendingInput).toEqual([])
+        expect(Number.isSafeInteger(coldState.cursor)).toBe(true)
+
+        const coldHistory = ok(await client.readSession(cold.sessionId, { maxMessages: 20 }), 'cold root history')
+        expect(coldHistory.records.some(entry => entry.type === 'event'
+          && entry.event.type === 'user/message'
+          && eventText(entry.event as unknown as SessionEvent) === cold.promptMarker)).toBe(true)
+        const coldHistorySeqs = coldHistory.records.filter(entry => entry.type === 'event').map(entry => entry.event.seq)
+        for (const assistantSeq of cold.assistantSeqs) expect(coldHistorySeqs).toContain(assistantSeq)
+
+        const coldConfiguration = ok(await client.readConfiguration(cold.configuredSessionId), 'cold Session configuration')
+        expect(coldConfiguration.title).toBe(cold.configuredTitle)
+        expect(coldConfiguration.agentPreset).toBe('standard')
+        expect(coldConfiguration.currentModel).toMatchObject({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'high' })
+
+        const coldPolicy = await client.readSessionPolicy(cold.sessionId)
+        expect(coldPolicy.kind, resultSummary(coldPolicy)).toBe('unavailable')
+        expect(coldPolicy.kind === 'unavailable' ? coldPolicy.code : undefined).toBe('NATIVE_SESSION_NOT_LIVE')
+
+        const coldIdle = ok(await client.waitSession(cold.sessionId, { timeoutMs: 1500, maxMessages: 1, afterSeq: -1 }), 'cold idle wait')
+        expect(coldIdle.reason).toBe('idle')
+        expect(coldIdle.state.active).toBe(false)
+        expect(coldIdle.state.running).toBe(false)
+        expect(coldIdle.state.queue).toBeNull()
+        expect(coldIdle.output.truncated).toBe(true)
+        expect(coldIdle.output.records.filter(entry => entry.type === 'event').map(entry => entry.event.seq))
+          .toEqual([cold.assistantSeqs.at(-1)])
+        const coldTail = ok(await client.waitSession(cold.sessionId, { maxMessages: 5, afterSeq: cold.assistantSeqs.at(-1) }), 'cold idle wait after the last assistant')
+        expect(coldTail.reason).toBe('idle')
+        expect(coldTail.output.records).toEqual([])
+        expect(coldTail.output.truncated).toBe(false)
+        const invalidWait = await client.waitSession(cold.sessionId, { maxMessages: 0 })
+        expect(invalidWait.kind, resultSummary(invalidWait)).toBe('rejected')
+        expect(invalidWait.kind === 'rejected' ? invalidWait.code : undefined).toBe('gateway/bad-request')
+        await expect(client.searchSessions('   ')).rejects.toMatchObject({ code: 'NATIVE_CLIENT_INVALID_INPUT' })
+
+        // The one-shot header is a real official follow opening: observe the
+        // opening request, hold the real snapshot, then require a same-stream
+        // cancellation after the header returns.
+        {
+          mux.arm('session/follow')
+          const headerOpens = mux.opens().filter(open => open.endpoint === 'session/follow').length
+          let held: NativeMuxHeldFrame | undefined
+          let headerResult: NativeResultLike<NativeSessionInfo> | undefined
+          try {
+            const pendingHeader = client.readSessionInfo(cold.sessionId)
+            held = defined(await waitFor('cold header opening held', () => mux!.heldRecords().find(record =>
+              record.value.type === 'snapshot' && record.value.header?.id === cold.sessionId), record => record !== undefined, 20_000), 'held cold header snapshot')
+            const headerOpen = defined(mux.opens().find(open => open.socket === held!.socket
+              && open.streamId === held!.streamId && open.endpoint === 'session/follow'), 'cold header follow open')
+            expect((headerOpen.payload as any)?.args?.request).toMatchObject({
+              address: { kind: 'session', sessionId: cold.sessionId },
+              activate: false,
+              maxMessages: 1,
+            })
+            mux.releaseHeld()
+            headerResult = await settleWithin(pendingHeader, 'cold header settlement', 30_000)
+          } finally {
+            mux.releaseHeld()
+          }
+          const settledHeader = defined(headerResult, 'cold header result')
+          expect(settledHeader.kind, resultSummary(settledHeader)).toBe('ok')
+          if (settledHeader.kind === 'ok') expect(settledHeader.value).toEqual(coldInfo)
+          expect(mux.opens().filter(open => open.endpoint === 'session/follow').length).toBe(headerOpens + 1)
+          expect(mux.cancels().some(cancel => cancel.endpoint === 'session/follow'
+            && cancel.socket === held?.socket && cancel.streamId === held?.streamId), 'header follow must cancel its own stream after return').toBe(true)
+        }
+
+        // Caller cancellation after the real opening must release the stream
+        // without closing the root or claiming a fabricated result.
+        {
+          mux.arm('session/follow')
+          const abort = new AbortController()
+          let held: NativeMuxHeldFrame | undefined
+          let cancelled: NativeResultLike<NativeSessionInfo> | undefined
+          try {
+            const pendingHeader = client.readSessionInfo(cold.sessionId, { signal: abort.signal })
+            held = defined(await waitFor('caller-aborted header opening held', () => mux!.heldRecords().find(record =>
+              record.value.type === 'snapshot' && record.value.header?.id === cold.sessionId), record => record !== undefined, 20_000), 'caller-aborted header snapshot')
+            abort.abort(new Error('qualification: caller aborted header'))
+            mux.releaseHeld()
+            cancelled = await settleWithin(pendingHeader, 'caller-aborted header settlement', 30_000)
+          } finally {
+            mux.releaseHeld()
+          }
+          const settledCancelled = defined(cancelled, 'caller-aborted header result')
+          expect(settledCancelled.kind, resultSummary(settledCancelled)).toBe('unavailable')
+          expect(settledCancelled.kind === 'unavailable' ? settledCancelled.code : undefined).toBe('NATIVE_READ_CANCELLED')
+          expect(mux.cancels().some(cancel => cancel.endpoint === 'session/follow'
+            && cancel.socket === held?.socket && cancel.streamId === held?.streamId), 'caller cancellation must cancel the held header stream').toBe(true)
+          expect(ok(await client.listSessions(), 'root stays live after header cancellation').some(row => row.sessionId === cold.sessionId)).toBe(true)
+        }
+
+        const coldRosterAfter = ok(await client.listSessions(), 'cold raw roster after passive reads')
+        expect(defined(coldRosterAfter.find(row => row.sessionId === cold.sessionId), 'cold row after reads').agentAvailable).toBe(false)
+        expect(ok(await client.readConfiguration(cold.configuredSessionId), 'configuration after header release').title).toBe(cold.configuredTitle)
+        expect(coldAgentEvents(), 'passive reads must not activate the cold Session').toHaveLength(0)
+        pass('cold-passive-discovery', {
+          sessionId: cold.sessionId,
+          configuredSessionId: cold.configuredSessionId,
+          searchItems: coldSearch.items.length,
+          info: coldInfo,
+          state: coldState,
+          waitReason: coldIdle.reason,
+          waitRecords: coldIdle.output.records.length,
+          idleTruncated: coldIdle.output.truncated,
+          tailTruncated: coldTail.output.truncated,
+          policy: coldPolicy.kind,
+          agentCreatedBeforeReads: 0,
+        })
+
         ok(await client.listSessions(), 'initial raw Session roster')
         const { sessionId, session, workspaceId: observationWorkspaceId } = await createSession(scene, client, 'observation')
+        defined(await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'agent-created' && event.agentId === sessionId,
+          'positive agent/created for the new Session'), 'positive agent/created')
+        expect(coldAgentEvents(), 'the cold target must still have no agent/created event').toHaveLength(0)
         accepted(await session.prompt({ content: [{ type: 'text', text: 'native observed held turn' }] }), 'observed held prompt')
         await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
           'observed held Native turn')
+        const coldRosterFinal = ok(await client.listSessions(), 'cold roster after the positive control')
+        expect(defined(coldRosterFinal.find(row => row.sessionId === cold.sessionId), 'final cold row').agentAvailable).toBe(false)
+        expect(coldAgentEvents(), 'the active new Session must not produce a cold-target event').toHaveLength(0)
         const views: Array<NativeResultLike<NativeSessionView>> = []
         const off = session.subscribe(result => { views.push(result) })
         const initial = defined(await waitFor('initial Native Session cut', () => views.at(-1),
@@ -1369,7 +1713,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect((await session.cancel()).kind, 'old aggregate cancel must be stale').toBe('stale')
           expect((await session.history({ maxMessages: 20 })).kind, 'old aggregate history must be stale').toBe('stale')
           expect((await session.resolvePrompt('stale-request')).kind, 'old aggregate prompt resolution must be stale').toBe('stale')
-          expect((await session.configuration()).kind, 'old aggregate configuration must be stale').toBe('stale')
           const immediateViews: Array<NativeResultLike<NativeSessionView>> = []
           const offImmediateViews = session.subscribe(result => { immediateViews.push(result) })
           const immediateSubagents: Array<NativeResultLike<NativeSubagentSnapshot>> = []
@@ -1390,6 +1733,11 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(subagentViews.slice(subagentBoundary)).toHaveLength(staleSubagentCount)
         expect(dispatched.some(method => ['session/prompt', 'session/cancel', 'session/page', 'session/projections'].includes(method)),
           `stale aggregate dispatched new work: ${JSON.stringify(dispatched)}`).toBe(false)
+        // The retired owned configuration entry has no stale arm to assert:
+        // the old aggregate stays terminal while a root configuration read on
+        // the replacement generation is independently current.
+        expect(ok(await client!.readConfiguration(sessionId), 'replacement-generation root configuration').title)
+          .toBe('native sibling title')
         offSubagents()
         const hostAfterDrop = await scene.hostStatus(host)
         expect(hostAfterDrop.localHost.instanceId).toBe(host.ready.localHost.instanceId)
@@ -1922,9 +2270,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const planHold = holdMethods(['commands/execute'], 1)
         const selectingPlan = session.selectPlanMode(true)
         await settleWithin(planHold.seen, 'Plan command hold')
-        const configurationHold = holdMethods(['piTuiSessionPolicy/read'], 1)
-        const readingConfiguration = session.configuration()
-        await settleWithin(configurationHold.seen, 'configuration policy hold')
+        const configurationHold = holdMethods(['session/projections'], 1)
+        const readingConfiguration = client.readConfiguration(sessionId)
+        await settleWithin(configurationHold.seen, 'configuration projection hold')
         await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'permission/preset' && event.data?.preset === 'read-only',
           'permission effect before held command response')
@@ -1987,6 +2335,21 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(staleCatalog.kind, resultSummary(staleCatalog)).toBe('stale')
         const currentCatalog = ok(await client.modelCatalog(), 'independent catalog on the current generation')
         expect(currentCatalog.groups.some(group => group.id === 'c1-qualification')).toBe(true)
+
+        // A pre-aborted caller signal must not dispatch the passive read.
+        const preAborted = new AbortController()
+        preAborted.abort(new Error('qualification: pre-aborted root read'))
+        const preAbortFollows = mux.opens().filter(open => open.endpoint === 'session/follow').length
+        const preAbortedInfo = await client.readSessionInfo(sessionId, { signal: preAborted.signal })
+        expect(preAbortedInfo.kind, resultSummary(preAbortedInfo)).toBe('not-dispatched')
+        expect(mux.opens().filter(open => open.endpoint === 'session/follow').length).toBe(preAbortFollows)
+
+        // The held unary configuration read above is the representative
+        // generation-fenced root read; a new-generation header read proves the
+        // same admission serves a fresh root read without another per-method
+        // hold (the accepted plan explicitly avoids that matrix).
+        const currentHeader = ok(await client.readSessionInfo(sessionId), 'header on the replacement generation')
+        expect(currentHeader.sessionId).toBe(sessionId)
         pass('ack-and-readback-currentness', {
           historicalAcks: ['rename', 'selectModel', 'selectPreset'],
           commandResults: [permission.kind, plan.kind],
@@ -2255,19 +2618,19 @@ test('qualifies the installed Native Client business and interaction paths', { t
         committed(await sibling.rename('B title'), 'later rename B')
         renameA.release()
         expect(committed(await renameA.result, 'original rename A')).toMatchObject({ title: 'A title' })
-        expect(ok(await session.configuration(), 'configuration after rename B').title).toBe('B title')
+        expect(ok(await client.readConfiguration(sessionId), 'configuration after rename B').title).toBe('B title')
 
         const modelA = await holdOne('session/selectModel', () => session.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low' }))
         committed(await sibling.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'high' }), 'later model B')
         modelA.release()
         expect(committed(await modelA.result, 'original model A')).toMatchObject({ reasoningEffort: 'low' })
-        expect(ok(await session.configuration(), 'configuration after model B').currentModel).toMatchObject({ reasoningEffort: 'high' })
+        expect(ok(await client.readConfiguration(sessionId), 'configuration after model B').currentModel).toMatchObject({ reasoningEffort: 'high' })
 
         const presetA = await holdOne('agentPresets/select', () => session.selectPreset('minimal'))
         committed(await sibling.selectPreset('ptc'), 'later preset B')
         presetA.release()
         expect(committed(await presetA.result, 'original preset A')).toBe('minimal')
-        expect(ok(await session.configuration(), 'configuration after preset B').agentPreset).toBe('ptc')
+        expect(ok(await client.readConfiguration(sessionId), 'configuration after preset B').agentPreset).toBe('ptc')
 
         executions = 0
         let droppedDispatches = 0
@@ -2281,7 +2644,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         }
         expect((await session.rename('dropped title')).kind).toBe('unknown')
         expect(droppedDispatches, 'a dropped ACK must not be replayed').toBe(1)
-        expect(ok(await session.configuration(), 'configuration after dropped ACK').title).toBe('dropped title')
+        expect(ok(await client.readConfiguration(sessionId), 'configuration after dropped ACK').title).toBe('dropped title')
 
         executions = 0
         globalThis.fetch = async (input, init) => {
@@ -2361,6 +2724,54 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const prompt = accepted(await prompting, 'accepted-echo prompt')
         expect(prompt.requestId).toBe(requestId)
         await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'long-turn-held' && event.sessionId === sessionId, 'accepted-echo held turn')
+        const runningState = ok(await client.readSessionState(sessionId), 'running state before bounded wait')
+        expect(runningState.running).toBe(true)
+        const waitCursor = runningState.cursor
+        const boundedWait = ok(await client.waitSession(sessionId, { timeoutMs: 1500, maxMessages: 1, afterSeq: -1 }), 'bounded running wait')
+        expect(boundedWait.reason).toBe('timeout')
+        expect(boundedWait.state.active).toBe(true)
+        expect(boundedWait.state.running).toBe(true)
+        expect(boundedWait.state.cursor).toBe(waitCursor)
+        expect(boundedWait.output.records.length).toBeLessThanOrEqual(1)
+        expect(typeof boundedWait.output.truncated).toBe('boolean')
+
+        const currentFetch = globalThis.fetch
+        const waitMethods: string[] = []
+        let waitDispatchSignal: AbortSignal | undefined
+        globalThis.fetch = async (input, init) => {
+          const method = methodOf(init)
+          if (method !== undefined) waitMethods.push(method)
+          if (method === 'session/wait') waitDispatchSignal = init?.signal ?? undefined
+          return await currentFetch(input, init)
+        }
+        const waitAbort = new AbortController()
+        let abortedWait: NativeResultLike<NativeSessionWaitResult> | undefined
+        try {
+          const pending = client.waitSession(sessionId, { timeoutMs: 30_000, maxMessages: 1, signal: waitAbort.signal })
+          await waitFor('long wait dispatch witness', () => waitDispatchSignal, value => value !== undefined, 15_000)
+          waitAbort.abort(new Error('qualification: caller aborted wait'))
+          abortedWait = await settleWithin(pending, 'caller-aborted wait settlement', 30_000)
+        } finally {
+          globalThis.fetch = currentFetch
+        }
+        const settledWait = defined(abortedWait, 'caller-aborted wait result')
+        expect(settledWait.kind, resultSummary(settledWait)).toBe('unavailable')
+        expect(settledWait.kind === 'unavailable' ? settledWait.code : undefined).toBe('NATIVE_READ_CANCELLED')
+        expect(waitDispatchSignal?.aborted, 'the official wait must carry the caller cancellation signal').toBe(true)
+        expect(waitMethods.filter(method => method === 'session/wait').length).toBe(1)
+        expect(waitMethods.some(method => method === 'session/cancel' || method === 'session/stop'),
+          'a wait cancellation must never cancel or stop the Agent').toBe(false)
+        const stillRunning = ok(await client.readSessionState(sessionId), 'state after caller-aborted wait')
+        expect(stillRunning.running).toBe(true)
+        pass('state-wait', {
+          sessionId,
+          waitCursor,
+          boundedReason: boundedWait.reason,
+          boundedRecords: boundedWait.output.records.length,
+          abortedWait: settledWait.kind,
+          waitDispatches: 1,
+          agentStillRunning: true,
+        })
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const terminal = await waitForPromptTerminal(scene, sessionId, requestId, 'accepted-echo prompt')
         pass('accepted-echo-resolution', { sessionId, requestId, pageCalls, terminal })
@@ -2385,6 +2796,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
         let session = initialSession
         const first = accepted(await session.prompt({ content: [{ type: 'text', text: 'native held turn' }] }), 'held prompt')
         await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'long-turn-held' && event.sessionId === sessionId, 'held Native turn')
+        const liveState = ok(await client.readSessionState(sessionId), 'live running Session state')
+        expect(liveState.active).toBe(true)
+        expect(liveState.running).toBe(true)
+        expect(liveState.queue).toEqual([])
         const queued = accepted(await session.prompt({ content: [{ type: 'text', text: 'native queued then steered' }] }), 'queued prompt')
         const queuedEvent = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-turn'
@@ -2392,6 +2807,11 @@ test('qualifies the installed Native Client business and interaction paths', { t
           'queued occurrence')
         const item = (queuedEvent.data?.inserted ?? []).find((entry: Record<string, any>) => entry?.source?.rpcId === queued.requestId) as Record<string, any>
         expect(item.id).toBeTypeOf('string')
+        const queuedState = ok(await client.readSessionState(sessionId), 'queued Session state')
+        const queuedItem = defined(queuedState.queue?.find(entry => entry.rpcId === queued.requestId), 'queued state item')
+        expect(queuedItem.id).toBe(String(item.id))
+        expect(queuedItem.placement).toBe('queued')
+        expect(JSON.stringify(queuedItem.content)).toContain('native queued then steered')
         await session.close()
         session = ok(await client.openSession(sessionId), 'reopen queued Session without pending echo')
         const inboxResolution = resolved(await session.resolvePrompt(queued.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve inbox-only queued prompt')
@@ -2407,6 +2827,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
           event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-step'
             && (event.data?.inserted ?? []).some((entry: Record<string, any>) => entry?.id === item.id),
           'steered occurrence')
+        const steeredState = ok(await client.readSessionState(sessionId), 'steered Session state')
+        expect(defined(steeredState.queue?.find(entry => entry.id === String(item.id)), 'steered state item').placement).toBe('steering')
         const gate = Promise.withResolvers<void>()
         const seen = Promise.withResolvers<void>()
         releases.push(gate.resolve)
@@ -3042,6 +3464,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const asked = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'approval/asked' && event.data?.callId === request.callId,
           'approval/asked')
+        const pendingState = ok(await client.readSessionState(sessionId), 'approval pending state')
+        expect(pendingState.pendingInput).toContain('approval')
+        expect(pendingState.running).toBe(true)
+        const inputWait = ok(await client.waitSession(sessionId, { timeoutMs: 5000 }), 'approval pending wait')
+        expect(inputWait.reason).toBe('input-required')
+        expect(inputWait.state.pendingInput).toContain('approval')
+        expect(request.signal?.aborted, 'the held approval callback must still own the request').not.toBe(true)
         decision.resolve('rejected')
         const decided = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'approval/decided' && event.data?.id === asked.data?.id,
@@ -3334,7 +3763,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const created = await createSession(scene, first, 'plan')
         const entered = committed(await created.session.command('/plan'), 'Plan /plan')
         expect('matched' in entered ? entered.matched : entered.result.kind).toBe('success')
-        await waitFor('Plan active readback', async () => ok(await created.session.configuration(), 'Plan configuration').plan,
+        await waitFor('Plan active readback', async () => ok(await first!.readConfiguration(created.sessionId), 'Plan configuration').plan,
           plan => plan?.active === true)
         const off = committed(await created.session.selectPlanMode(false), 'Plan off readback')
         expect(off.active).toBe(false)
@@ -3359,7 +3788,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           event => event.type === 'plan/mode' && event.data?.active === false,
           'Plan mode off after approval')
         expect(seqOf(modeOff)).toBeGreaterThan(seqOf(result))
-        await waitFor('Plan inactive projection', async () => ok(await created.session.configuration(), 'Plan final configuration').plan,
+        await waitFor('Plan inactive projection', async () => ok(await first!.readConfiguration(created.sessionId), 'Plan final configuration').plan,
           plan => plan?.active === false)
         pass('plan', { sessionId: created.sessionId, prompt: planPrompt, callId: request.callId, request, result, modeOff })
       } finally {
@@ -3599,6 +4028,19 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const coldRead = ok(await client.readSession(child.id), 'cold public child read')
         expect(coldRead.records.some(entry => entry.type === 'event' && entry.event.seq === seqOf(childMessage))).toBe(true)
         expect(childPageRequests.at(-1)?.address).toEqual(childAddress)
+        const childInfo = ok(await client.readSessionInfo(child.id), 'passive child header')
+        expect(childInfo.sessionId).toBe(child.id)
+        expect(childInfo.parentSessionId).toBe(sessionId)
+        expect(childInfo.origin).toBe('subagent')
+        expect(childInfo.delegationDepth).toBeGreaterThanOrEqual(1)
+        expect(childInfo.isSeeded).toBe(false)
+        const childHeaderOpen = defined(mux.opens().findLast(open => open.endpoint === 'session/follow'
+          && (open.payload as any)?.args?.request?.address?.kind === 'subagent'
+          && (open.payload as any)?.args?.request?.address?.childSessionId === child.id), 'child header follow open')
+        expect((childHeaderOpen.payload as any)?.args?.request).toMatchObject({
+          address: childAddress,
+          activate: false,
+        })
         const coldOpened = ok(await client.openSession(child.id), 'cold child history owner')
         childHandles.push(coldOpened)
         const coldSnapshot = ok(coldOpened.snapshot(), 'cold child snapshot')

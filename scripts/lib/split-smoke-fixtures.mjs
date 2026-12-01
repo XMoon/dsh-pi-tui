@@ -175,6 +175,15 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
       '    model: c1',
       '',
     ]),
+    // The official bounded content search is opt-in (`openAt: never` in the
+    // base bundle). The isolated business Host enables the REAL SQLite index
+    // on its first search so the installed official search path can be
+    // qualified; scenarios that never search open no index.
+    '- id: session-query-sqlite',
+    '  config:',
+    "    path: ':memory:'",
+    '    openAt: first-search',
+    '',
     ...(options.imageProbe === true ? [
       '- id: attachment-local',
       '  config:',

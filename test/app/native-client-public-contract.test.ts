@@ -16,6 +16,7 @@ import type {
   NativeAdmissionResult,
   NativeAttachOptions,
   NativeApprovalOutcome,
+  NativeCancellableReadResult,
   NativeClient,
   NativeClientStatus,
   NativeCreateResult,
@@ -35,13 +36,23 @@ import type {
   NativeQuestionItem,
   NativeQuestionRequest,
   NativeReadFailure,
+  NativeReadOptions,
   NativeReadResult,
+  NativeRootHistoryOptions,
   NativeSession,
-  NativeUnknownFailure,
   NativeSessionConfiguration,
   NativeSessionEvent,
+  NativeSessionEventEntry,
+  NativeSessionInfo,
+  NativeSessionPolicyRead,
+  NativeSessionQueuedItem,
+  NativeSessionSearchResult,
+  NativeSessionState,
   NativeSessionSummary,
+  NativeSessionWaitResult,
   NativeSkillDescriptor,
+  NativeUnknownFailure,
+  NativeWaitOptions,
   NativeWorkspaceSummary,
 } from '../../src/app/remote-process/native-client.ts'
 import { attachNativeClient, NATIVE_CLIENT_API_VERSION } from '../../src/app/remote-process/native-client.ts'
@@ -70,12 +81,18 @@ const _packageRootRemoved: AssertEqual<'packageRoot' extends keyof NativeAttachO
 const _clientShape: AssertAssignable<NativeClient, {
   status(): NativeReadResult<NativeClientStatus>
   subscribeStatus(listener: (result: NativeReadResult<NativeClientStatus>) => void): () => void
-  listSessions(): Promise<NativeReadResult<readonly NativeSessionSummary[]>>
+  listSessions(options?: NativeReadOptions): Promise<NativeCancellableReadResult<readonly NativeSessionSummary[]>>
+  searchSessions(query: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionSearchResult>>
+  readSessionInfo(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionInfo>>
+  readSessionState(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionState>>
+  waitSession(sessionId: string, options?: NativeWaitOptions): Promise<NativeCancellableReadResult<NativeSessionWaitResult>>
   listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
-  readSession(sessionId: string): Promise<NativeReadResult<unknown>>
+  readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<unknown>>
   createWorkspace(path: string): Promise<NativeMutationResult<unknown>>
   createSession(input?: { readonly workspaceId?: string; readonly sessionId?: string; readonly agentPreset?: string }): Promise<NativeCreateResult>
   openSession(sessionId: string): Promise<NativeOpenResult>
+  readConfiguration(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionConfiguration>>
+  readSessionPolicy(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionPolicyRead>>
   modelCatalog(): Promise<NativeReadResult<NativeModelCatalog>>
   listPresets(): Promise<NativeReadResult<NativePresetRoster>>
   permissionCatalog(): Promise<NativeReadResult<NativePermissionCatalog>>
@@ -90,7 +107,6 @@ const _sessionShape: AssertAssignable<NativeSession, {
   cancel(): Promise<NativeAdmissionResult<undefined>>
   updateQueue(itemId: string, action: { readonly kind: 'remove' }): Promise<NativeAdmissionResult<undefined>>
   rename(title: string): Promise<NativeMutationResult<{ readonly title: string; readonly seq: number }>>
-  configuration(): Promise<NativeReadResult<NativeSessionConfiguration>>
   selectModel(input: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }): Promise<NativeMutationResult<unknown>>
   selectPreset(presetId: string): Promise<NativeMutationResult<string>>
   selectPermissionPreset(presetId: string): Promise<NativeMutationResult<unknown>>
@@ -200,6 +216,67 @@ const _queueUnknownHasNoCommandId: AssertEqual<
   false
 > = true
 const _catalogEntryRemoved: AssertEqual<'catalog' extends keyof NativeClient ? true : false, false> = true
+const _sessionConfigurationRemoved: AssertEqual<'configuration' extends keyof NativeSession ? true : false, false> = true
+const _configurationHasNoPolicy: AssertEqual<'policy' extends keyof NativeSessionConfiguration ? true : false, false> = true
+const _policyIsReadyOnly: AssertEqual<NativeSessionPolicyRead['kind'], 'ready'> = true
+const _cancellableReadKinds: AssertEqual<NativeCancellableReadResult<string>['kind'],
+  'ok' | 'rejected' | 'unsupported' | 'unavailable' | 'stale' | 'closed' | 'not-dispatched'> = true
+const _plainReadHasNoNotDispatched:
+  AssertEqual<Extract<NativeReadResult<string>, { readonly kind: 'not-dispatched' }>, never> = true
+const _readOptionsShape: AssertAssignable<NativeReadOptions, { readonly signal?: AbortSignal }> = true
+const _waitOptionsShape: AssertAssignable<NativeWaitOptions, {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+  readonly afterSeq?: number
+  readonly maxMessages?: number
+}> = true
+const _rootHistoryOptionsShape: AssertAssignable<NativeRootHistoryOptions, {
+  readonly beforeSeq?: number
+  readonly throughSeq?: number
+  readonly maxMessages?: number
+  readonly signal?: AbortSignal
+}> = true
+const _summaryHasAgentAvailable: AssertAssignable<NativeSessionSummary, { readonly agentAvailable: boolean }> = true
+const _sessionInfoShape: AssertAssignable<NativeSessionInfo, {
+  readonly sessionId: string
+  readonly createdAt: number
+  readonly cwd?: string
+  readonly parentSessionId?: string
+  readonly isSeeded: boolean
+  readonly origin?: 'subagent'
+  readonly delegationDepth?: number
+  readonly agentPreset?: string
+}> = true
+const _searchShape: AssertAssignable<NativeSessionSearchResult, {
+  readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
+  readonly hasMore: boolean
+}> = true
+const _queuedItemShape: AssertAssignable<NativeSessionQueuedItem, {
+  readonly id: string
+  readonly placement: 'queued' | 'steering' | 'context'
+  readonly rpcId?: string
+  readonly content: readonly NativeJsonValue[]
+}> = true
+const _sessionStateShape: AssertAssignable<NativeSessionState, {
+  readonly cursor: number
+  readonly active: boolean
+  readonly running: boolean
+  readonly queue: readonly NativeSessionQueuedItem[] | null
+  readonly pendingInput: readonly ('approval' | 'question' | 'other')[]
+}> = true
+const _waitResultShape: AssertAssignable<NativeSessionWaitResult, {
+  readonly reason: 'idle' | 'input-required' | 'timeout'
+  readonly state: NativeSessionState
+  readonly output: { readonly records: readonly NativeSessionEventEntry[]; readonly truncated: boolean }
+}> = true
+const _configurationShape: AssertAssignable<NativeSessionConfiguration, {
+  readonly modelSelection?: { readonly lastUsed: unknown; readonly next: unknown }
+  readonly currentModel?: unknown
+  readonly agentPreset?: string | null
+  readonly title?: string | null
+  readonly permissions?: { readonly currentValue: string }
+  readonly plan?: { readonly active: boolean; readonly pending: boolean }
+}> = true
 const _promptResolutionOptionsShape: AssertAssignable<NativePromptResolutionOptions, {
   readonly maxMessages?: number
   readonly pageLimit?: number
@@ -326,6 +403,21 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_cancelUnknownHasNoCommandId)
   assert.ok(_queueUnknownHasNoCommandId)
   assert.ok(_catalogEntryRemoved)
+  assert.ok(_sessionConfigurationRemoved)
+  assert.ok(_configurationHasNoPolicy)
+  assert.ok(_policyIsReadyOnly)
+  assert.ok(_cancellableReadKinds)
+  assert.ok(_plainReadHasNoNotDispatched)
+  assert.ok(_readOptionsShape)
+  assert.ok(_waitOptionsShape)
+  assert.ok(_rootHistoryOptionsShape)
+  assert.ok(_summaryHasAgentAvailable)
+  assert.ok(_sessionInfoShape)
+  assert.ok(_searchShape)
+  assert.ok(_queuedItemShape)
+  assert.ok(_sessionStateShape)
+  assert.ok(_waitResultShape)
+  assert.ok(_configurationShape)
   assert.ok(_promptResolutionOptionsShape)
   assert.ok(_promptResolutionResultShape)
   assert.ok(_questionShape)
