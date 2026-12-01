@@ -291,14 +291,14 @@ export function createBrowserResource({
     /** Close one page early; it must never be reused afterwards. */
     async closePage(page) {
       if (page === undefined) return
+      await page.close()
       pages.delete(page)
-      if (!page.isClosed()) await page.close()
     },
     /** Close one context early; all its pages are covered by this close. */
     async closeContext(context) {
       if (context === undefined) return
-      contexts.delete(context)
       await context.close()
+      contexts.delete(context)
     },
     observation() {
       return { ...facts }
@@ -316,10 +316,17 @@ export function createBrowserResource({
         // birth terminal still owns the process proof.
         let producerJoinTimedOut = false
         if (abnormal && producers.length > 0) {
-          producerJoinTimedOut = await Promise.race([
-            Promise.allSettled(producers).then(() => false),
-            new Promise(resolve => setTimeout(() => resolve(true), BROWSER_CLOSE_TIMEOUT_MS)),
-          ])
+          let joinTimer
+          try {
+            producerJoinTimedOut = await Promise.race([
+              Promise.allSettled(producers).then(() => false),
+              new Promise(resolve => {
+                joinTimer = setTimeout(() => resolve(true), BROWSER_CLOSE_TIMEOUT_MS)
+              }),
+            ])
+          } finally {
+            clearTimeout(joinTimer)
+          }
         } else {
           await Promise.allSettled(producers)
         }
@@ -334,14 +341,17 @@ export function createBrowserResource({
         let forced = false
         for (const page of [...pages]) {
           if (forced) break
-          pages.delete(page)
-          if (page.isClosed()) continue
+          if (page.isClosed()) {
+            pages.delete(page)
+            continue
+          }
           forced = await closeResource(page, 'Browser page', abnormal, closePromises)
+          pages.delete(page)
         }
         for (const context of [...contexts]) {
           if (forced) break
-          contexts.delete(context)
           forced = await closeResource(context, 'Browser context', abnormal, closePromises)
+          contexts.delete(context)
         }
         if (!forced && connection !== undefined) {
           forced = await closeResource(connection, 'Browser connection', abnormal, closePromises)

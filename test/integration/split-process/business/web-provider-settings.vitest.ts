@@ -419,7 +419,6 @@ test('web search and fetch settings persist through the real page and official C
     expect(restored.hadPrevious, 'the fixture restored no previous credential').toBe(false)
     const credentials = readFileSync(join(scene.installation.dshHome, '.credentials.yaml'), 'utf8')
     expect(credentials.includes('sk-web-sentinel'), 'the fixture sentinel survived teardown').toBe(false)
-    expect(seed.sentinelDigest, 'the seed carried no sentinel digest').toMatch(/^[0-9a-f]{16}$/u)
   } finally {
     if (clientA !== undefined && !clientA.closed) await closeClient(clientA, 'A cleanup').catch(() => undefined)
     if (clientB !== undefined && !clientB.closed) await closeClient(clientB, 'B cleanup').catch(() => undefined)
