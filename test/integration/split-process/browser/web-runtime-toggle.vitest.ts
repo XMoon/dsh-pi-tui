@@ -221,13 +221,16 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     expect(tuiText, 'the TUI did not paint the released Turn answer').toContain('long-turn answer')
 
     // ── Final OFF leaves an ordinary Host and a terminal Browser ─────────
-    await disableWeb(client, 'T3 final disable')
-    await closeWebPage(client, 'T3 final disable')
+    // Keep the Client teardown and the final runtime disable out of one
+    // window: exit the TUI first, then use the real installed CLI.
+    await closeWebPage(client, 'T3 exit page')
+    await closeClient(client, 'T3 TUI')
+    client = undefined
+    const finalDisable = await scene.webCli('disable')
+    expect(finalDisable.stdout, 'the T3 final CLI disable').toBe('web=disabled\n')
     expect((await scene.webServingFacts(host)).indexStatus,
       'the final disable still served the SPA').not.toBe(200)
     expect(profileDigest(scene), 'the final toggle wrote the USER profile').toBe(beforeProfile)
-    await closeClient(client, 'T3 TUI')
-    client = undefined
     await scene.stopHost(host)
     host = undefined
   } finally {

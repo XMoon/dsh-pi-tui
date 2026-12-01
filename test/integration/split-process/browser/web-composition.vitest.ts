@@ -20,7 +20,6 @@ import {
 } from '../../../support/split-process-fixture.ts'
 import {
   closeWebPage,
-  disableWeb,
   enableWeb,
   expectServing,
   leaveToComposer,
@@ -255,12 +254,16 @@ test('a disabled web frontend serves no browser application until explicitly ena
     const second = await scene.webAction(host, { kind: 'new-session' })
     expect(typeof second.sessionId, 'the post-negative legal Browser action failed').toBe('string')
     expect(scene.sessionEvents(second.sessionId as string), 'the second Browser Session is not durable').toBeDefined()
-    // Close the TUI's Web page and stop the runtime before the Client exit so
-    // shutdown cannot start a new authenticated local transport refresh.
-    await disableWeb(client, 'TUI final disable')
-    await closeWebPage(client, 'TUI final disable')
+    // Keep the Client teardown and the runtime-level disable out of one
+    // window: exit the TUI first, then disable the same Host through the real
+    // installed CLI.
+    await closeWebPage(client, 'TUI exit page')
     await closeClient(client, 'TUI')
     client = undefined
+    const finalDisable = await scene.webCli('disable')
+    expect(finalDisable.stdout, 'the final CLI disable').toBe('web=disabled\n')
+    expect((await scene.webServingFacts(host)).indexStatus,
+      'the final disable still served the SPA').not.toBe(200)
     await scene.stopHost(host)
     host = undefined
   } finally {
