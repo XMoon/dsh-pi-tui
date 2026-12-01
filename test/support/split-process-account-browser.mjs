@@ -439,6 +439,7 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
     navigationPending: false,
     navigationSettled: false,
     closeConfirmationSettled: null,
+    browserForcedClose: false,
     toolVersions: null,
     operationsJoined: 0,
   }
@@ -678,6 +679,7 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
           forced = await closeBrowserResource(browserServer, 'BrowserServer', abnormal, closePromises)
         }
         if (forced) {
+          facts.browserForcedClose = true
           assert(browserServer !== undefined, 'the forced Browser terminal has no owned BrowserServer')
           assert(typeof browserProcessTerminal === 'function', 'the Browser has no kernel terminal observer')
           const child = browserServer.process()
@@ -713,6 +715,11 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
             clearTimeout(timer)
           }
           facts.closeConfirmationSettled = settled
+          // A forced process terminal alone does not prove that the acquired
+          // connection/context/server resources reached their own terminal.
+          if (!settled) {
+            throw new Error('the forced Browser close did not confirm the owned connection and server terminal')
+          }
         } else if (browserServer !== undefined) {
           await waitForBrowserTerminal()
           facts.closeConfirmationSettled = true
