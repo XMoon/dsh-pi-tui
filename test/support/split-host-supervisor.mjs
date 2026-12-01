@@ -5169,7 +5169,10 @@ async function handleStartHost(message) {
       }
       env.C1_SCENARIO = c1Selector
       env.C1_WORK_ROOT = workloadRoot
-      env.SPLIT_PROCESS_PROMPT_EVIDENCE = processC1Work.promptEvidencePath
+      // The C1 workload owns the same official model-request evidence sink the
+      // offline surface fixture created for the Scene. Keep that Scene input
+      // when the C1 fixture has no per-workload path of its own.
+      env.SPLIT_PROCESS_PROMPT_EVIDENCE = processC1Work.promptEvidencePath ?? env.SPLIT_PROCESS_PROMPT_EVIDENCE
       if (scenario === 'web-provider-settings') {
         // The fixture seeds the official rc.2 sections and stores the unique
         // non-functional credential through the official services. The endpoint
