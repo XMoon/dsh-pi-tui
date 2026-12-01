@@ -46,7 +46,7 @@ test('the installed web cli controls only the authenticated current host and exp
     expect(instanceRecords(scene), 'the isolated Profile began with a live Host record').toEqual([])
     const absent = await scene.webCli('status')
     expectFailure(absent, 'HOST_NOT_RUNNING', 3)
-    expect(absent.stderr, 'the absent refusal must name the documented recovery').toMatch(/daemon start/u)
+    expect(absent.facts.recoveryHint, 'the absent refusal must name the documented recovery').toBe(true)
     expect(instanceRecords(scene), 'web status started or published a Host').toEqual([])
     expect((await scene.webCli('status')).exit.code, 'a repeated absent status changed its verdict').toBe(3)
 

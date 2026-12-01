@@ -6148,28 +6148,40 @@ async function handleWebCli(message) {
     if (projection.stdout !== '' && verb !== 'open') {
       // status/enable/disable stdout is already the safe state line.
     }
+    if (stderr !== '') throw new Error('WEB_CLI_STDERR: a successful Web CLI call wrote stderr')
     return {
       verb,
       exit,
       stdout: projection.stdout,
-      stderr,
-      stderrEmpty: stderr === '',
+      stderr: '',
+      stderrEmpty: true,
       stderrCode: null,
       facts: projectionFacts,
       helperEntryId: handleResult.entryId,
     }
   }
-  const stderrLine = stderr.split('\n').find(line => line.trim() !== '') ?? ''
-  const codeMatch = /^dsh-pi-tui web: ([A-Z_]+): /u.exec(stderrLine)
-  const stderrCode = codeMatch?.[1] ?? null
+  // A failure is reported only as its documented product code, or as an empty
+  // stderr when the CLI already reported the refusal on its state stdout. Any
+  // other diagnostic shape is rejected in the owner; raw stderr never reaches
+  // the Worker, and the documented recovery hint is classified here.
+  const stderrLines = stderr.split('\n').map(line => line.trim()).filter(line => line !== '')
+  if (stderrLines.length > 1) {
+    throw new Error('WEB_CLI_STDERR: the Web CLI wrote more than one failure diagnostic')
+  }
+  const codeMatch = stderrLines.length === 0
+    ? null
+    : /^dsh-pi-tui web: ([A-Z_]+): (.+)$/u.exec(stderrLines[0])
+  if (stderrLines.length === 1 && codeMatch === null) {
+    throw new Error('WEB_CLI_STDERR: the Web CLI wrote an unrecognized failure diagnostic')
+  }
   return {
     verb,
     exit,
     stdout: projection.stdout,
-    stderr: stderrLine,
-    stderrEmpty: stderrLine === '',
-    stderrCode,
-    facts: projectionFacts,
+    stderr: '',
+    stderrEmpty: stderrLines.length === 0,
+    stderrCode: codeMatch?.[1] ?? null,
+    facts: { ...projectionFacts, recoveryHint: codeMatch === null ? false : /daemon start/u.test(codeMatch[2]) },
     helperEntryId: handleResult.entryId,
   }
 }
