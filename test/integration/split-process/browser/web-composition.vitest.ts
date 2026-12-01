@@ -26,7 +26,8 @@ import {
   selectRow,
   waitForFrame,
 } from '../../../support/split-process-web-ui.ts'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { join } from 'node:path'
 
 function clientDirectories(scene: SplitProcessScene, label: string): { cwd: string; home: string } {
@@ -44,6 +45,32 @@ async function closeClient(client: SplitProcessClient, label: string): Promise<v
   await client.exitGracefully()
   const exit = await client.close()
   expect(exit, `${label} normal exit`).toEqual({ code: 0, signal: null })
+}
+
+function readPromptEvidence(path: string): Array<Record<string, any>> {
+  if (!existsSync(path)) return []
+  return readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap(line => {
+    try {
+      return [JSON.parse(line)]
+    } catch {
+      return []
+    }
+  })
+}
+
+async function waitForPromptEvidence(
+  path: string,
+  predicate: (record: Record<string, any>) => boolean,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<Record<string, any>> {
+  const started = Date.now()
+  for (;;) {
+    const record = readPromptEvidence(path).find(predicate)
+    if (record !== undefined) return record
+    if (Date.now() - started >= timeoutMs) throw new Error(`${label}: no matching official model request`)
+    await sleep(50)
+  }
 }
 
 function rowStates(status: Record<string, any>, rows: Array<{ id: string }>): Map<string, string | undefined> {
@@ -103,6 +130,34 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect([401, 403], 'an unauthenticated POST of /api was admitted').toContain(offNegatives.noCookiePost)
 
     client = await scene.startClient({ label: 'web-comp', ...clientDirectories(scene, 'web-comp') })
+    // The OFF Host must still serve the real standard TUI Session, including
+    // the standard preset's present guidance on the official model request.
+    await leaveToComposer(client, 'OFF standard TUI')
+    await client.submit('/new')
+    const tuiStatus = await client.waitForSurfaceStatus(
+      status => status.sessionOpen === true && typeof status.openSessionId === 'string',
+      'the OFF TUI Session', 120_000)
+    const tuiSession = tuiStatus.openSessionId as string
+    await waitForFrame(client, frame => frame.includes(tuiSession) && /❯/u.test(frame),
+      'the OFF TUI composer', 60_000)
+    const standardMarker = `t2-off-standard-${Date.now().toString(36)}`
+    await client.type(standardMarker)
+    await client.press('Enter')
+    await scene.waitForSessionEvent(tuiSession, 0,
+      event => event.type === 'user/message' && JSON.stringify(event).includes(standardMarker),
+      'the OFF TUI user message', 120_000)
+    const offAnswer = await scene.waitForSessionEvent(tuiSession, 0,
+      event => event.type === 'assistant/message' && JSON.stringify(event).includes('stub answer'),
+      'the OFF TUI answer', 120_000)
+    expect(JSON.stringify(offAnswer), 'the OFF TUI answer').toContain('stub answer')
+    await waitForFrame(client, frame => frame.includes('stub answer'), 'the OFF TUI painted answer', 120_000)
+    const promptEvidencePath = host.promptEvidencePath ?? join(scene.workDir, 'prompt-evidence.jsonl')
+    const standardPrompt = await waitForPromptEvidence(promptEvidencePath,
+      record => record.presentTool === true && record.presentInstruction === true,
+      'the standard preset present guidance')
+    expect(standardPrompt.presentTool, 'the standard preset request omits the present tool').toBe(true)
+    expect(standardPrompt.presentInstruction, 'the standard preset request omits the present instruction').toBe(true)
+    expect(standardPrompt.toolNames, 'the official model request tools').toContain('present')
     await openWebPage(client, 'TUI')
     await expect(await client.text()).toMatch(/Serving\s+Disabled/u)
 
@@ -176,10 +231,10 @@ test('a disabled web frontend serves no browser application until explicitly ena
       'TUI resumed the Browser Session', 120_000)
     expect(resumed.openSessionId, 'the TUI opened another Session').toBe(sessionId)
     const tuiFrame = await waitForFrame(client,
-      frame => frame.includes(marker) || frame.includes('stub answer'),
+      frame => frame.includes(marker) && frame.includes('stub answer'),
       'TUI Browser Turn', 60_000)
-    expect(tuiFrame.includes(marker) || tuiFrame.includes('stub answer'),
-      'the TUI did not paint the Browser Turn').toBe(true)
+    expect(tuiFrame.includes(marker) && tuiFrame.includes('stub answer'),
+      'the TUI did not paint both the Browser marker and answer').toBe(true)
 
     // ── Source-policy negatives on the SAME live Host ─────────────────────
     const negatives = await scene.webAction(host, { kind: 'http-negatives' })
