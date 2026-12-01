@@ -185,7 +185,8 @@ const WIDE_RIGHT_MIN_CELLS = 34
  *  per row; below it every fact owns its own full-width label/value rows. */
 const WIDE_TWO_FACT_MIN_COLUMNS = 120
 /** One Inspector identity region (title/status/freshness/notice) plus at least
- *  one fact row. The split decision never depends on loading/error data. */
+ *  one real compact fact row. The split decision never depends on loading/error
+ *  data. */
 const INSPECTOR_SPLIT_MIN_BUDGET = 6
 /** The two plain cells that make a Session a CHILD of its Folder row. `> ` stays
  *  in the fixed tree gutter, so the bullet and the identity move together. */
@@ -364,7 +365,7 @@ function composeIdentity(
   cells: number,
   options: { readonly selected: boolean; readonly showId: boolean; readonly current: boolean },
 ): string {
-  const titled = title !== undefined && title !== ''
+  const titled = title !== undefined && title.trim() !== ''
   const split = identityCells(Math.max(0, cells), shortId, options.current, options.showId, titled)
   const chip = split.chip === 0 ? '' : color.textMuted(` ${CURRENT_CHIP_TEXT}`)
   if (!titled) {
@@ -386,7 +387,7 @@ function identityTitlePrefix(
   cells: number,
   current: boolean,
 ): string {
-  if (title === undefined || title === '') return shortId
+  if (title === undefined || title.trim() === '') return shortId
   const split = identityCells(Math.max(0, cells), shortId, current, false, true)
   return truncateToWidth(title, split.label, '…', false)
 }
@@ -3088,10 +3089,15 @@ export class SessionWorkspacePanel implements Component {
     const lines: InspectorReadingLine[] = []
     for (const group of groups) {
       if (lines.length >= bodyBudget) break
-      // A non-prose group head without one real value is an orphan; withhold it
-      // whole rather than paint a misleading section label. The prose Match
-      // head is itself the accepted source fact, so it may stand alone.
-      if (group.prose !== true && bodyBudget - lines.length < 2) break
+      // A non-prose group head without one real value is an orphan; withhold
+      // the heading rather than paint a misleading section label. When only a
+      // single row remains, paint its first real fact without the heading; the
+      // prose Match head is itself the accepted source fact and may stand alone.
+      if (group.prose !== true && bodyBudget - lines.length < 2) {
+        const first = this.inspectorFactLines(group.facts, group.id, width, twoPerRow)[0]
+        if (first !== undefined && lines.length < bodyBudget) lines.push(first)
+        break
+      }
       lines.push({
         text: color.textMuted(truncateToWidth(group.head, width, '…', false)),
         token: `${group.id}/@head`,
@@ -3414,6 +3420,10 @@ export class SessionWorkspacePanel implements Component {
     // keep more title cells: retry with the smallest truthful identity.
     const statusText = fitsWith(idCells + chipCells + minimumTitle)
       ?? fitsWith(idCells + chipCells + 1)
+      // Extreme combined current+collision+status grant: preserve the key
+      // status/current chip and a readable title; the complete ID remains in
+      // the existing F2/Details reading. Disambiguation yields before status.
+      ?? fitsWith(chipCells + 1)
     const identityBudget = statusText === undefined
       ? contentWidth
       : Math.max(0, contentWidth - visibleWidth(statusText) - 2)
@@ -3461,8 +3471,8 @@ export class SessionWorkspacePanel implements Component {
     const chipCells = current ? CURRENT_CHIP_CELLS : 0
     const minimumTitle = titled ? 1 : Math.min(visibleWidth(shortId), 1)
     const fixedIdentity = idCells + chipCells + minimumTitle
-    const sourceSegment = `  ${color.textDim(source)}${color.textMuted(' · ')}`
-    const sourceCells = visibleWidth(sourceSegment)
+    const sourcePrefix = `  ${color.textDim(source)}`
+    const sourceCells = visibleWidth(sourcePrefix)
     // The source word is a required accepted fact; a long title/excerpt yields
     // before it. Only an actual extreme-width impossibility drops the source.
     if (sourceCells + fixedIdentity > contentWidth) {
@@ -3471,18 +3481,12 @@ export class SessionWorkspacePanel implements Component {
         titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
       }
     }
-    // Reserve a readable excerpt when the row has room, but never at the cost
-    // of the whole source or the necessary collision id. The title yields into
-    // that reservation; when the grant is too tight the excerpt yields whole.
-    const excerptReserve = 8
-    const canReserveExcerpt = contentWidth >= sourceCells + fixedIdentity + 1 + 2 + excerptReserve
-    const identityBudget = contentWidth - sourceCells - (canReserveExcerpt ? 2 + excerptReserve : 0)
-    const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
-    const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
     if (result.snippet === undefined) {
-      // Metadata-only Search keeps the source word whole and adds age/cwd only
-      // from cells left after the real identity; a long title never erases the
-      // source to preserve its own unbounded text.
+      // Metadata-only Search never reserves a nonexistent excerpt. The source
+      // word is whole; age/cwd use only cells left after the real identity.
+      const identityBudget = contentWidth - sourceCells
+      const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+      const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
       const meta = [color.textMuted(formatSessionAge(row.updatedAt))]
       if (row.cwd !== undefined) meta.push(color.textDim(workspaceKey(row.cwd)))
       let extra = ''
@@ -3494,13 +3498,20 @@ export class SessionWorkspacePanel implements Component {
         room -= cost
       }
       return {
-        line: fit(`${marker}${identity}${sourceSegment}${extra}`, width),
+        line: fit(`${marker}${identity}${sourcePrefix}${extra}`, width),
         titlePrefix,
       }
     }
+    // Content Search reserves a readable excerpt when the row has room, but
+    // never at the cost of the source or the necessary collision id.
+    const excerptReserve = 8
+    const canReserveExcerpt = contentWidth >= sourceCells + fixedIdentity + 1 + 2 + excerptReserve
+    const identityBudget = contentWidth - sourceCells - (canReserveExcerpt ? 2 + excerptReserve : 0)
+    const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+    const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
     const snippet = sanitizedPhysicalLine(result.snippet)
     const excerptCells = Math.max(0, contentWidth - sourceCells - visibleWidth(identity) - 2)
-    let line = `${marker}${identity}${sourceSegment}`
+    let line = excerptCells > 0 ? `${marker}${identity}${sourcePrefix}${color.textMuted(' · ')}` : `${marker}${identity}${sourcePrefix}`
     if (excerptCells > 0) {
       line += color.textMuted(`…${truncateToWidth(snippet, excerptCells, '', false)}…`)
     }

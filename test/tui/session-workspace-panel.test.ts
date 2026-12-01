@@ -965,14 +965,19 @@ test('R1: a metadata-only hit keeps its full source beside a long title at 44 ce
   const line = panelFrame(h).find(candidate => candidate.includes('Metadata'))
   assert.ok(line !== undefined, `the source survives a long title:\n${h.view()}`)
   assert.ok(line.includes('A very'), `the title still paints a readable prefix:\n${line}`)
+  assert.ok(!line.trimEnd().endsWith('·'), `the metadata source has no dangling separator:\n${line}`)
   assert.ok(visibleWidth(line) <= 44, `the metadata row fits 44 cells: ${JSON.stringify(line)}`)
 })
 
 test('R1: a long current title never drops its complete Plan review status at 44 cells', async () => {
   const h = harness({ columns: 44, rows: 24 })
-  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: '修复流水线'.repeat(20) })] }))
+  const sharedTitle = '修复流水线'.repeat(20)
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: sharedTitle }),
+    row(OTHER, 2_000, { title: sharedTitle }),
+  ] }))
   h.handle.updateWorkspaces({ type: 'baseline', items: [
-    { workspaceId: 'ws-plan', path: '/ws/plan', title: 'Plan', sessionIds: [CURRENT] },
+    { workspaceId: 'ws-plan', path: '/ws/plan', title: 'Plan', sessionIds: [CURRENT, OTHER] },
   ] })
   h.handle.setActivityFacts({
     listRevision: 1,
@@ -991,6 +996,11 @@ test('R1: a long current title never drops its complete Plan review status at 44
   assert.ok(line.includes('Plan review'), `the complete key status survives the long title:\n${line}`)
   assert.ok(line.includes('修复'), `a readable title prefix survives the status:\n${line}`)
   assert.ok(visibleWidth(line) <= 44, `the status row fits 44 cells: ${JSON.stringify(line)}`)
+  // The collision ID yields at this extreme grant; the same target's full
+  // canonical identity remains in the existing Inspector.
+  h.vt.sendInput('\x1bOQ')
+  await h.paint()
+  assert.ok(h.view().includes(`ID ${CURRENT}`), `the exact current identity remains in F2:\n${h.view()}`)
 })
 
 test('wide search preview follows the selected hit with its source and Host excerpt', async () => {
@@ -1161,23 +1171,25 @@ test('a long cwd or Host snippet never squeezes the Session identity out of a ro
   }), 'needle')
   await h.paint()
   const searchView = h.view()
-  assert.ok(searchView.includes('Alpha ses…'), `a recognisable title prefix survives a long snippet:\n${searchView}`)
-  assert.ok(/Content · …a very l/.test(searchView), `the full source and excerpt prefix outrank age/cwd:\n${searchView}`)
+  assert.ok(searchView.includes('Alpha session'), `a recognisable title survives a long snippet:\n${searchView}`)
+  assert.ok(/Content · …a ver/.test(searchView), `the full source and excerpt prefix outrank age/cwd:\n${searchView}`)
   for (const line of h.vt.getViewport()) {
     assert.ok(visibleWidth(line) <= 44, `the search row fits 44 columns: ${JSON.stringify(line)}`)
   }
 })
 
-test('G03: an untitled or empty-title Session row paints its canonical short id as the identity', async () => {
+test('G03: an untitled, empty-title or whitespace-title Session row paints its canonical short id as the identity', async () => {
   const h = harness({ columns: 100, rows: 24 })
+  const whitespaceId = 'session-whitespace-session'
   h.handle.setSnapshot(snapshot({ rows: [
     row(CURRENT, 3_000, { title: 'Current session' }),
     row(OTHER, 2_000),
     row(THIRD, 1_000, { title: '' }),
+    row(whitespaceId, 500, { title: '  \u001b[31m  ' }),
   ] }))
   await h.paint()
   const frame = panelFrame(h)
-  for (const id of [OTHER, THIRD]) {
+  for (const id of [OTHER, THIRD, whitespaceId]) {
     const shortId = shortSessionId(id)
     const line = frame.find(candidate => candidate.slice(0, 64).includes(shortId))
     assert.ok(line !== undefined, `the untitled row paints its canonical short id:\n${frame.join('\n')}`)
@@ -6756,6 +6768,31 @@ test('F4: the accepted Search excerpt is P0 and survives a short compact grant',
   assert.ok(taller.indexOf('Matching content') < taller.indexOf('Model & Context')
     || !taller.includes('Model & Context'),
   `the excerpt group stays ahead of P1 when the grant grows:\n${panelFrame(h).join('\n')}`)
+})
+
+test('R2: a six-row compact grant paints one real non-prose fact without an orphan heading', async () => {
+  const h = harness({ columns: 80, rows: 12 })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(OTHER, 2_000, { title: 'Other session' })],
+    refreshError: 'refresh failed',
+    projectionError: 'projection failed',
+    inspector: {
+      sessionId: OTHER,
+      state: 'ready',
+      refreshing: false,
+      data: {
+        sessionId: OTHER,
+        asOfSeq: 1,
+        model: { provider: 'deepseek', model: 'deepseek-v4-pro' },
+      },
+    },
+  }))
+  await h.paint()
+  const frame = panelFrame(h)
+  const right = frame.map(line => line.slice(46)).join('\n')
+  assert.ok(right.includes('Overview'), `the split is admitted at the useful minimum:\n${frame.join('\n')}`)
+  assert.ok(right.includes('deepseek-v4-pro'), `one real fact paints in the only body row:\n${frame.join('\n')}`)
+  assert.ok(!right.includes('Model & Context'), `no orphan heading paints without room for its value:\n${frame.join('\n')}`)
 })
 
 test('F4: the Sessionless chooser keeps Choose but never offers or opens the Inspector', async () => {

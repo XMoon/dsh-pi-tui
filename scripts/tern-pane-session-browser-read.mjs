@@ -564,6 +564,22 @@ export default async function (h) {
   const longNode = sessionRow(h, longSnap, 'Needle long session title')
   if (longNode !== undefined) await h.click(longSnap.chains, longNode)
   await waitFrame(h, (value) => value?.selected === 'session:session-long', 'return to the long card for Details')
+  // Actual rendered compact bound: the selected long card's side preview must
+  // clamp the Host excerpt to at most three text lines. The full Details copy
+  // is asserted separately below, so this proves the compact/full split.
+  await h.sleep(300)
+  const longPreviewSnap = h.snapshot()
+  const excerptNode = longPreviewSnap.nodes.find((node) =>
+    String(node.text ?? '').startsWith('The Host-selected excerpt starts away from the matched text.'))
+  const excerptHeight = excerptNode === undefined ? undefined : rect(excerptNode)[3]
+  // This client renders a compact text line at ~19.5px; the accepted bound is
+  // three lines, so the rendered node must be between two and three lines high.
+  // The complete Details tail is asserted separately at the short pane.
+  h.check('the long card compact preview clamps the Host excerpt to at most three rendered lines',
+    excerptHeight !== undefined && excerptHeight >= 39 && excerptHeight <= 60,
+    JSON.stringify({ excerptHeight }))
+  h.capture('session-browser-compact-long-excerpt-1280x800',
+    'Long Host excerpt in the compact side preview: rendered bounded, not the full Details copy')
 
   for (const size of TREE_SIZES) {
     await h.resize(size.w, size.h)
@@ -694,6 +710,16 @@ export default async function (h) {
       ready && lastFrame(h)?.pickerKey === bootPickerKey && lastFrame(h)?.query === ''
       && (lastFrame(h)?.actions ?? []).length === 2,
       JSON.stringify({ title: lastFrame(h)?.title, actions: lastFrame(h)?.actions }))
+    if (size.name === '400x600') {
+      const pathSnap = h.snapshot()
+      const useDirectory = buttonFor(h, pathSnap, 'Use directory')
+      const cancel = buttonFor(h, pathSnap, 'Cancel')
+      h.check('400x600: path-mode Use directory and Cancel are pointer-contained',
+        useDirectory !== undefined && cancel !== undefined
+        && containedXY(pathSnap.chains, useDirectory) && containedXY(pathSnap.chains, cancel),
+        JSON.stringify({ useDirectory: useDirectory === undefined ? 'missing' : rect(useDirectory),
+          cancel: cancel === undefined ? 'missing' : rect(cancel) }))
+    }
     h.capture(`session-browser-path-mode-${size.name}`, `Host absolute-path mode at ${size.name}`)
   }
   await h.resize(1280, 800)

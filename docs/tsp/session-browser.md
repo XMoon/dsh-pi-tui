@@ -255,7 +255,7 @@ production default; TSP keeps the experimental opt-in described in
   buttons are omitted rather than painted disabled; the remaining actions keep
   their order and labels, and Add stays pointer-contained in the narrow client
   action bar. Show more keeps the existing disabled session actions. Resume keeps the `primary` action
-  designation in every state; it is enabled only for a listed, non-current
+  designation when offered; it is enabled only for a listed, non-current
   selection while no switch is pending. Loading, empty, unavailable, error, no
   selection, current-row and pending states keep it disabled with an explicit
   action reason. The client represents disabled Resume as `primary off`; the

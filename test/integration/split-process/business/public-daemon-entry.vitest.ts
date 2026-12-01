@@ -67,6 +67,13 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
 }
 
+function hasLeftRow(frame: string, text: string): boolean {
+  return frame.split('\n').some(line => {
+    const gutter = line.slice(0, 4)
+    return (gutter === '    ' || gutter === '>   ') && line.slice(4).startsWith(text)
+  })
+}
+
 async function clickFrameText(launch: PublicDaemonLaunch, text: string, label: string): Promise<void> {
   const frame = await waitForFrame(launch, text, label)
   const lines = frame.split('\n')
@@ -303,24 +310,28 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
     expect(browser.host?.instanceId, 'the Browser launch uses the same authenticated Host').toBe(hostIdentity)
     await waitForFrame(browser, '❯', 'RBS-1 resumed blank composer')
     const idsBeforeBrowse = [...await scene.sessionIds()].sort()
+    const blankEventsBeforeBrowse = scene.sessionEvents(firstBlankId)?.length ?? 0
     await browser.submit('/sessions')
-    const hiddenFrame = await waitForFrame(browser, 'New session · Current', 'RBS-1 Browser with quiet blanks')
-    expect(hiddenFrame).toContain('Started H')
-    expect(hiddenFrame).not.toContain('Quiet B')
-    expect(hiddenFrame).not.toContain('Quiet C')
-    expect(hiddenFrame).toContain('Sessions · 1')
-    expect(hiddenFrame, 'the proved Workspace New action carries Current').toContain('New session · Current')
+    const hiddenFrame = await waitForFrameMatch(browser,
+      frame => frame.includes('Sessions · 1') && hasLeftRow(frame, '+ New session [current]')
+        && hasLeftRow(frame, 'Started H') && !frame.includes('Quiet B') && !frame.includes('Quiet C'),
+      'RBS-1 Browser with quiet blanks')
+    expect(hiddenFrame, 'the PiTUI New row carries the single current chip').toContain('+ New session [current]')
+    expect(hiddenFrame, 'the native TSP label never appears in the PiTUI frame').not.toContain('New session · Current')
     const blankEventsBeforeClose = scene.sessionEvents(firstBlankId)?.length ?? 0
     await clickFrameText(browser, 'Close [Esc]', 'RBS-1 pointer Close')
     await waitForFrame(browser, '❯', 'RBS-1 Browser Close returns to composer')
     expect([...await scene.sessionIds()].sort(), 'opening and pointer-closing the Browser creates no Session').toEqual(idsBeforeBrowse)
     expect(scene.sessionEvents(firstBlankId)?.length ?? 0,
       'pointer Close writes no durable event to the actual blank Session').toBe(blankEventsBeforeClose)
+    expect(scene.sessionEvents(firstBlankId)?.length ?? 0,
+      'opening the Browser itself wrote no durable event').toBe(blankEventsBeforeBrowse)
 
     await browser.submit('/sessions')
-    await waitForFrame(browser, 'New session · Current', 'RBS-1 Browser before pointer New')
-    await clickFrameText(browser, 'New session · Current', 'RBS-1 pointer New')
-    await waitForFrame(browser, '❯', 'RBS-1 pointer New returns to composer')
+    await waitForFrameMatch(browser,
+      frame => hasLeftRow(frame, '+ New session [current]'), 'RBS-1 Browser before pointer New')
+    await clickFrameText(browser, '+ New session [current]', 'RBS-1 pointer New')
+    await waitForFrame(browser, 'Quiet B', 'RBS-1 pointer New returns to the actual reused Session')
     expect([...await scene.sessionIds()].sort(), 'actual same-id reuse creates no additional Session').toEqual(idsBeforeBrowse)
 
     await browser.submit('/sessions')
@@ -340,13 +351,15 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'RBS-1 reused blank first answer')
     const pushedFrame = await waitForFrameMatch(browser,
-      frame => frame.includes('Sessions · 2') && frame.includes('Quiet B')
-        && frame.includes('[current]') && !frame.includes('New session · Current')
+      frame => frame.includes('Sessions · 2') && hasLeftRow(frame, 'Quiet B [current]')
+        && hasLeftRow(frame, '+ New session') && !hasLeftRow(frame, '+ New session [current]')
         && !frame.includes('Quiet C'),
       'RBS-1 official blank-false push moves Current to the started blank row')
-    expect(pushedFrame).toContain('Started H')
-    expect(pushedFrame, 'the New action no longer claims Current after the peer turn')
-      .not.toContain('New session · Current')
+    expect(pushedFrame, 'the previously started row stays listed').toContain('Started H')
+    expect(pushedFrame, 'the PiTUI New row no longer claims Current after the peer turn')
+      .not.toContain('+ New session [current]')
+    expect(pushedFrame, 'the actual started row carries the single current chip')
+      .toContain('Quiet B [current]')
     expect([...await scene.sessionIds()].sort(), 'the first real prompt creates no additional Session').toEqual(idsBeforeBrowse)
     await clickFrameText(browser, 'Close [Esc]', 'RBS-1 pointer Close after official push')
     await waitForFrame(browser, '❯', 'RBS-1 composer after pushed Browser Close')
