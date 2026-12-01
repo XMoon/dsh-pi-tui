@@ -30,6 +30,7 @@ import {
   inspectInstalledProfileScope,
   LocalScopeError,
   LOCAL_PROTOCOL,
+  materializeBuild,
   parseProcessStat,
   parseProcessStatStarttime,
   processSeatPath,
@@ -51,6 +52,7 @@ import {
   type DarwinKernelProcessIdentity,
   type KernelObservation,
   type KernelProcessIdentity,
+  type Win32KernelProcessIdentity,
 } from '../../src/runtime/native-process/identity.ts'
 import {
   assertClientHostCompatible,
@@ -290,6 +292,37 @@ test('read-only scope inspection creates no run directory and preserves the offi
     assert.equal(scope.dir, inspected.dir)
     assert.equal(lstatSync(scope.dir).mode & 0o777, 0o700)
     assert.equal(existsSync(scope.dir), true)
+  } finally {
+    cleanup(value.root)
+  }
+})
+
+test('read-only identity survives a dangling payload link while strict build materialization refuses before directory creation', t => {
+  const value = fixture(t)
+  try {
+    symlinkSync(join(value.root, 'missing-target.mjs'), join(value.packageRoot, 'dist', 'broken.mjs'))
+    const identity = inspectInstalledProfileScope({
+      dshHome: value.home,
+      profileDir: value.profile,
+      packageRoot: value.packageRoot,
+      dshVersion: '0.2.1-rc.4',
+    })
+    assert.match(identity.scopeId, /^[0-9a-f]{64}$/u)
+    assert.equal(existsSync(join(value.home, 'run')), false)
+    assert.throws(
+      () => materializeBuild(identity, value.packageRoot),
+      error => error instanceof LocalScopeError && error.code === 'SCOPE_DIRECTORY_UNSAFE',
+    )
+    assert.throws(
+      () => scopeFromInstalledProfile({
+        dshHome: value.home,
+        profileDir: value.profile,
+        packageRoot: value.packageRoot,
+        dshVersion: '0.2.1-rc.4',
+      }),
+      error => error instanceof LocalScopeError && error.code === 'SCOPE_DIRECTORY_UNSAFE',
+    )
+    assert.equal(existsSync(join(value.home, 'run')), false, 'strict failure must not create the run directory')
   } finally {
     cleanup(value.root)
   }
@@ -622,24 +655,45 @@ test('an existing 0755/0775 run chain is accepted without chmodding and new comp
   }
 })
 
-test('an official DSH home outside the current uid is accepted for read-only inspection', LINUX_ONLY, t => {
-  const rootInfo = lstatSync('/tmp')
-  if (rootInfo.uid === process.getuid?.()) {
-    t.skip('no root-owned system directory is available')
+test('foreign-owned official homes and profiles are accepted for read-only POSIX inspection', { skip: process.platform === 'win32' ? 'POSIX scope inspection requires Linux or macOS' : false }, t => {
+  const foreignDirectory = process.platform === 'linux' ? '/tmp' : '/System'
+  const foreignInfo = lstatSync(foreignDirectory)
+  const uid = process.getuid?.()
+  assert.equal(typeof uid, 'number', 'this suite requires a POSIX uid')
+  if (!foreignInfo.isDirectory() || foreignInfo.uid === uid) {
+    t.skip('no foreign-owned system directory is available')
     return
   }
   const value = fixture(t)
   try {
-    // The read-only inspection judges accessibility/type, not ownership: a
-    // root-owned official DSH home (a system install layout) is a legal input.
+    // Read-only scope inspection judges accessibility/type, not ownership. The
+    // ordinary Profile path is not the private run or seat directory.
     const inspected = inspectInstalledProfileScope({
-      dshHome: '/tmp',
-      profileDir: value.profile,
+      dshHome: process.platform === 'linux' ? foreignDirectory : value.home,
+      profileDir: process.platform === 'linux' ? value.profile : foreignDirectory,
       packageRoot: value.packageRoot,
       dshVersion: '0.2.1-rc.4',
     })
-    assert.equal(inspected.dshHome, realpathSync('/tmp'))
+    const canonicalProfile = realpathSync(process.platform === 'linux' ? value.profile : foreignDirectory)
+    const expectedScopeId = createHash('sha256')
+      .update(`dsh-pi-tui/local-scope/1\0${String(uid)}\0${canonicalProfile}`)
+      .digest('hex')
+    assert.equal(inspected.profileRealpath, canonicalProfile)
+    assert.equal(inspected.scopeId, expectedScopeId)
+    assert.equal(inspected.dshHome, realpathSync(process.platform === 'linux' ? foreignDirectory : value.home))
     assert.equal(existsSync(join(inspected.dir)), false, 'read-only inspection must create nothing')
+    if (process.platform === 'darwin') {
+      assert.throws(
+        () => inspectInstalledProfileScope({
+          dshHome: foreignDirectory,
+          profileDir: value.profile,
+          packageRoot: value.packageRoot,
+          dshVersion: '0.2.1-rc.4',
+        }),
+        (error: unknown) => error instanceof LocalScopeError && error.code === 'SCOPE_DIRECTORY_UNSAFE',
+        'the Darwin DSH home still owns the private run chain',
+      )
+    }
   } finally {
     cleanup(value.root)
   }
@@ -818,7 +872,7 @@ test('a real unreaped child zombie is dead and the kernel Host seat is claimable
         'the real zombie was classified alive',
       )
       // The zombie holds no socket: the one kernel Host seat is free for a new Host.
-      const seat = await bindProcessSeat(scope.hostSocketName, 'HOST_ALREADY_OWNED')
+      const seat = await bindProcessSeat(scope.hostSocketName!, 'HOST_ALREADY_OWNED')
       await seat.close()
     } finally {
       holder.kill('SIGKILL')
@@ -1465,6 +1519,96 @@ test('the schema 1 publication builder keeps the frozen key order', t => {
   } finally {
     cleanup(value.root)
   }
+})
+
+test('the schema 3 publication carries the exact Windows identity', t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    const identity: Win32KernelProcessIdentity = {
+      platform: 'win32',
+      pid: process.pid,
+      ownerSid: 'S-1-5-21-2700234447-2327860756-1933734059-1009',
+      creationFiletime: '134401342315540557',
+    }
+    const record = buildHostInstanceRecord({
+      scopeId: scope.scopeId,
+      profileRealpath: scope.profileRealpath,
+      instanceId: randomUUID(),
+      hostPid: process.pid,
+      origin: 'http://127.0.0.1:41001',
+      protocol: LOCAL_PROTOCOL as typeof LOCAL_PROTOCOL,
+      bundleVersion: scope.bundleVersion,
+      dshVersion: scope.dshVersion,
+      buildId: scope.buildId,
+    }, { schema: 3, hostKernelIdentity: identity })
+    assert.deepEqual(JSON.parse(JSON.stringify(record)).hostKernelIdentity, identity)
+    if (record.schema !== 3) throw new Error('the schema 3 builder returned another schema')
+    assert.equal(sameLocalInstanceRecord(record, { ...record, hostKernelIdentity: { ...identity } }), true)
+    assert.equal(sameLocalInstanceRecord(record, {
+      ...record,
+      hostKernelIdentity: { ...identity, creationFiletime: '134401342315540558' },
+    }), false)
+  } finally {
+    cleanup(value.root)
+  }
+})
+
+test('the schema 3 registry rejects wrong fields, overflow and foreign identities', t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    const valid = {
+      schema: 3,
+      scopeId: scope.scopeId,
+      profileRealpath: scope.profileRealpath,
+      instanceId: randomUUID(),
+      hostPid: process.pid,
+      hostKernelIdentity: {
+        platform: 'win32',
+        pid: process.pid,
+        ownerSid: 'S-1-5-21-2700234447-2327860756-1933734059-1009',
+        creationFiletime: '134401342315540557',
+      },
+      origin: 'http://127.0.0.1:41001',
+      protocol: LOCAL_PROTOCOL,
+      bundleVersion: scope.bundleVersion,
+      dshVersion: scope.dshVersion,
+      buildId: scope.buildId,
+    }
+    const write = (record: Record<string, unknown>): void => {
+      writeFileSync(join(scope.dir, 'instance.json'), `${JSON.stringify(record)}\n`, { mode: 0o600 })
+    }
+    write(valid)
+    assert.equal(readLocalRecord(scope)?.schema, 3)
+    const cases: [string, Record<string, unknown>][] = [
+      ['unknown field', { ...valid, extra: 1 }],
+      ['wrong platform', { ...valid, hostKernelIdentity: { ...valid.hostKernelIdentity, platform: 'darwin' } }],
+      ['wrong owner SID', { ...valid, hostKernelIdentity: { ...valid.hostKernelIdentity, ownerSid: 'not-a-sid' } }],
+      ['uint64 overflow', { ...valid, hostKernelIdentity: { ...valid.hostKernelIdentity, creationFiletime: '18446744073709551616' } }],
+      ['pid mismatch', { ...valid, hostKernelIdentity: { ...valid.hostKernelIdentity, pid: process.pid + 1 } }],
+    ]
+    for (const [label, record] of cases) {
+      write(record)
+      assert.throws(() => readLocalRecord(scope), (error: unknown) => error instanceof LocalScopeError && error.code === 'LOCAL_FILE_UNSAFE', label)
+    }
+  } finally {
+    cleanup(value.root)
+  }
+})
+
+test('sameKernelProcess distinguishes Win32 SID and creation FILETIME exactly', () => {
+  const identity: Win32KernelProcessIdentity = {
+    platform: 'win32',
+    pid: 1234,
+    ownerSid: 'S-1-5-21-2700234447-2327860756-1933734059-1009',
+    creationFiletime: '134401342315540557',
+  }
+  assert.equal(sameKernelProcess(identity, { kind: 'alive', identity }), 'same')
+  assert.equal(sameKernelProcess(identity, { kind: 'alive', identity: { ...identity, ownerSid: 'S-1-5-21-1-2-3-1009' } }), 'different')
+  assert.equal(sameKernelProcess(identity, { kind: 'alive', identity: { ...identity, creationFiletime: '134401342315540558' } }), 'different')
+  assert.equal(sameKernelProcess(identity, { kind: 'gone' }), 'gone')
+  assert.equal(sameKernelProcess(identity, { kind: 'unknown', code: 'ACCESS_DENIED' }), 'unknown')
 })
 
 test('the schema 1 registry persists the frozen key order', { skip: process.platform !== 'linux' ? 'Linux schema 1 is the frozen Linux-only bytes contract' : false }, t => {

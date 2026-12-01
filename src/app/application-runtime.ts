@@ -155,6 +155,8 @@ export interface RemoteApplicationSources {
   readonly liveIngress: RemoteLiveIngressFactory
   /** The official Session-scoped facts (sessionStatus/plan/running). */
   readonly sessionFacts: RemoteSessionFactsSource
+  /** The narrow private Host accepted-history read over this connection. */
+  readonly historySearch: unknown
   /** The branch-specific command authority read (PR4). */
   readonly commandSource: RemoteCommandSourceFace
   /** The M3-5 PR2 Task Center read source (descendant catalog + Job roster). */
@@ -364,6 +366,23 @@ export interface RemoteApplicationOverride {
   readonly selected: SelectedApplicationRuntime
   readonly presentation: RemoteApplicationSources
   readonly extensionService: PiTuiExtensionService
+  /**
+   * Feature History PR2-A: the ONE process-lifetime input-recall memory of the
+   * Split Client root (`startSurfaceLocalClient`). The SAME object is borrowed
+   * by every surface revision and injected into the selected renderer (PiTui
+   * editor mirror or TSP composer snapshot); a replacement revision re-borrows
+   * it instead of creating a mount-local one. It is a plain process-local
+   * capability — never a Host service, a wire object or a public declaration —
+   * and the Direct composition never supplies it (Direct keeps its scoped
+   * kernel).
+   */
+  readonly inputRecall: import('../client/history/memory-recall.ts').InputMemoryRecall
+  /**
+   * Split-Client only (SB-2): the ONE process-lifetime, read-only Session Browser
+   * status view. Each surface revision borrows it; the root owns its lifetime and
+   * disposal. The runner binds its committed current Session through this seam.
+   */
+  readonly sessionBrowserStatus?: import('../runtime/session-browser-status.ts').SessionBrowserStatusView
   /** Split-Client only: the Client-root interaction delivery owner. */
   readonly interactionDelivery?: SplitClientInteractionDeliveryControl
   /**
@@ -399,6 +418,17 @@ export interface RemoteApplicationOverride {
    * teardown reuses the SAME owner — never a second exit controller.
    */
   readonly releaseTransport?: () => Promise<void>
+}
+
+/** The process-private OSC 7577 owner shared by the Client entry and bootstrap. */
+export interface ProgramResumeClientHandle {
+  readonly capability?: import('../client/program-resume/target.ts').ProgramResumeCapability
+  readonly withdrawal?: import('../client/program-resume/target.ts').ProgramResumeWithdrawal
+  attach(reporter: import('../client/program-resume/reporter.ts').ProgramResumeReporter): void
+  /** An accepted reload targets a build without the v1 Client handoff. */
+  unsupportedReloadAccepted(): void
+  /** The exact capability a compatible replacement Client may receive. */
+  forReexec(): import('../client/program-resume/target.ts').ProgramResumeCapability | undefined
 }
 
 /**
@@ -488,6 +518,13 @@ export interface RunnerStartupSettlement {
    */
   presencePeerScope?: object
   /**
+   * Split-Client only: the process-local OSC 7577 owner the Client entry
+   * captured from its private supervisor handoff. Direct proves its own
+   * capability from the official profile/launch snapshot and leaves this
+   * absent. It is never a Host service, wire object or public declaration.
+   */
+  programResume?: ProgramResumeClientHandle
+  /**
    * M4 PR4: the split Client's ONE process-owned manual-reload request. It
    * returns the process preflight's synchronous decision; the caller
    * (the `/reload-client` command handler) has already made the Client-local
@@ -495,6 +532,15 @@ export interface RunnerStartupSettlement {
    * every composition without a Client OS entry.
    */
   requestClientReload?(): ClientReloadRequestResult
+  /**
+   * Split-Client only (RBS-2): whether THIS surface mount is an eligible normal
+   * public daemon launch (decoded public launch envelope, not an expected-Host
+   * reexec/replacement, initial physical surface mount). Explicit CLI session
+   * launch intents (`--session`, `-c`) and exact session ids are still excluded
+   * inside `bootstrap.ts`. Absent on Direct, qualification/peer surfaces,
+   * reexecs and same-process surface replacements.
+   */
+  readonly normalPublicLaunch?: boolean
 }
 
 /** The neutral Session-scoped facts face. */
@@ -521,6 +567,12 @@ export interface RemoteSessionFactsSource {
    *  retained binding (PR4 §3.3; unknown-shaped — the composer narrows it;
    * an absent capability reads undefined, never a window-fold substitute). */
   sessionStatsProjection(sessionId: string): unknown
+  /** Subscribe the exact retained binding's `workingDirectory` face (the
+   *  per-open History scope uses it for synchronous invalidation). Undefined
+   *  when the Session has no retained binding. */
+  subscribeWorkingDirectory(sessionId: string, listener: () => void): (() => void) | undefined
+  /** The exact retained binding's current `workingDirectory` face value. */
+  workingDirectory(sessionId: string): string | undefined
 }
 
 /** The internal application runtime-selection seam input: which core to adopt

@@ -30,6 +30,9 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { bundleVersion } from '../../src/client/launcher/version.ts'
 
+const ACP_STARTUP_PREFERENCE_GENERATION: object = {}
+const WEB_AUTHORITY_GENERATION: object = {}
+
 const startedApps = new Set<TuiApp>()
 afterEach(() => {
   for (const app of [...startedApps]) {
@@ -147,6 +150,22 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
    *  was already written (never a setTimeout guess at the frame throttle). */
   const catalogReadWrites: number[] = []
   const credentialListWrites: number[] = []
+  /** The current Web DTO; both the cached read and the explicit fresh read
+   *  answer from the SAME fake official store, with one stable authority. */
+  const readWebFacts = (): Record<string, unknown> => ({
+    searchProvider: 'deepseek-official',
+    fetchProvider: 'http',
+    providerSelection: {
+      search: { baseId: 'deepseek-official', userSet: false, userId: undefined },
+      fetch: { baseId: 'http', userSet: false, userId: undefined },
+    },
+    api: { searchBilling: 'auto', fetchBilling: 'auto', count: 10, sendOriginalQuestion: true },
+    advanced: {},
+    credential: configuredRefs.has('DEEPSEEK_API_KEY')
+      ? { configured: true, source: 'file' }
+      : { configured: false },
+    authority: { generation: WEB_AUTHORITY_GENERATION, webRevision: 4, apiRevision: 8 },
+  })
   const base: Record<string, unknown> = {
     ctx,
     app,
@@ -204,20 +223,20 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
       configReadiness: () => 'ready',
       visualTools: {
         read: () => ({ enabled: true, revision: 1, userOverridden: false, applied: true }),
-        setEnabled: async (_enabled: boolean, _revision: number) => {},
+        setEnabled: async (_enabled: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       webStartupPreference: {
         read: () => ({ autoStart: false, revision: 1, userOverridden: false }),
-        setAutoStart: async (_value: boolean, _revision: number) => {},
+        setAutoStart: async (_value: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       backendStartupPreference: {
         read: () => ({ backend: 'direct' as const, revision: 1, userOverridden: false }),
         readFresh: async () => ({ backend: 'direct' as const, revision: 1, userOverridden: false }),
-        setBackend: async (_value: 'direct' | 'daemon', _revision: number) => {},
+        setBackend: async (_value: 'direct' | 'daemon', _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       acpStartupPreference: {
-        read: () => ({ autoStart: false, revision: 1, userOverridden: false }),
-        setAutoStart: async (_value: boolean, _revision: number) => {},
+        read: () => ({ autoStart: false, revision: 1, userOverridden: false, generation: ACP_STARTUP_PREFERENCE_GENERATION }),
+        setAutoStart: async (_value: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       footerCustomItems: { rawForPersistence: () => ({ kind: 'available', value: undefined }) },
       permissions: { presetNames: () => [], defaultPreset: () => undefined },
@@ -249,19 +268,9 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
       // C2-R4: the Tools Web page is mountable for the credential deeplink case.
       web: {
         available: () => true,
-        read: async () => ({
-          searchProvider: 'deepseek-official',
-          fetchProvider: 'http',
-          providerSelection: {
-            search: { baseId: 'deepseek-official', userSet: false, userId: undefined },
-            fetch: { baseId: 'http', userSet: false, userId: undefined },
-          },
-          api: { searchBilling: 'auto', fetchBilling: 'auto', count: 10, sendOriginalQuestion: true },
-          advanced: {},
-          credential: configuredRefs.has('DEEPSEEK_API_KEY')
-            ? { configured: true, source: 'file' }
-            : { configured: false },
-        }),
+        read: async () => readWebFacts(),
+        readFresh: async () => readWebFacts(),
+        isObservationCurrent: () => true,
       },
       providers: {
         available: () => true,
@@ -642,6 +651,70 @@ test('mouse: a painted provider row opens its detail, the category rail switches
   assert.match(h.rows()[0]!, /Settings · Categories/u)
   assert.match(h.view(), /^> Models/mu, 'the rail selects the Models category')
   assert.match(h.view(), /Models & Credentials/u)
+  h.close()
+})
+
+test('the 200-column auth rail/content boundaries keep their owners across pointer, gutter and resize', async () => {
+  const h = open(200, 40)
+  await h.vt.waitForRender()
+  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login')
+  await waitForFrame(h.view, frame => frame.includes('Acme Gateway'), () => h.vt.waitForRender(), 'the Models list must paint before the 200-column journey')
+  // The widened direct projection: 30-cell rail, 2-cell gutter, content from x=32.
+  const headerRow = rowOf(h, 'Categories (10)')
+  assert.equal(colOf(h, headerRow, 'Categories (10)'), 0, 'the rail starts at x=0')
+  assert.equal(colOf(h, headerRow, '[Models]'), 32, 'the focused Models content column starts after the widened rail + gutter')
+
+  // A real content-row click selects the provider detail inside its real cells.
+  const providerRow = rowOf(h, 'Acme Gateway')
+  const providerCol = colOf(h, providerRow, 'Acme Gateway')
+  assert.ok(providerCol >= 32, 'the provider identity paints inside the content column')
+  await click(h, providerRow, providerCol + 1)
+  await waitForFrame(h.view, frame => /Provider · Acme Gateway/u.test(frame), () => h.vt.waitForRender(), 'the provider row opens its detail')
+
+  // The provider detail's visible body Back is a real pointer route to the
+  // Models list (the page's own ladder, no root shortcut).
+  const providersRow = rowOf(h, '← Providers')
+  await click(h, providersRow, colOf(h, providersRow, '← Providers') + 1)
+  await waitForFrame(h.view, frame => /Models & Credentials/u.test(frame), () => h.vt.waitForRender(), 'the visible Back returns to the Models list')
+  assert.match(h.rows()[0]!, /Settings · Models/u)
+
+  // The widened rail cell x=25 (the old content origin) selects Account; the
+  // 2-cell gutter cells 30/31 belong to no owner.
+  const accountRow = railEntryRow(h, 'Account')
+  await click(h, accountRow, 25)
+  await waitForFrame(h.view, frame => /^> Account/mu.test(frame) && /DeepSeek Account/u.test(frame), () => h.vt.waitForRender(), 'the widened rail cell selects Account')
+  for (const x of [30, 31] as const) {
+    await click(h, accountRow, x)
+    assert.match(h.rows()[0]!, /Settings · Categories/u, 'a gutter click never takes the keyboard')
+    assert.match(h.view(), /^> Account/mu, 'a gutter click never changes the selection')
+  }
+
+  // A held Enter/Right focus press is refused by a resize; the repainted hint
+  // still focuses the SAME Account page through the existing Enter ladder.
+  const hintRow = h.rows().length - 1
+  const hint = h.rows()[hintRow]!.indexOf('Enter/Right focus')
+  assert.ok(hint >= 0, `the rail bar paints its real forward hint:\n${h.rows()[hintRow]}`)
+  press(h, hintRow, hint + 2)
+  h.vt.resize(160, 40)
+  release(h, hintRow, hint + 2)
+  await h.vt.waitForRender()
+  assert.match(h.rows()[0]!, /Settings · Categories/u, 'the straddling release never takes the keyboard')
+  h.vt.resize(200, 40)
+  await h.vt.waitForRender()
+  const freshHint = h.rows()[h.rows().length - 1]!.indexOf('Enter/Right focus')
+  assert.ok(freshHint >= 0)
+  await click(h, h.rows().length - 1, freshHint + 15)
+  await waitForFrame(h.view, frame => /Settings · Account/u.test(frame), () => h.vt.waitForRender(), 'the fresh painted hint focuses the Account page')
+
+  // The Account page's own visible Back returns to the rail without closing.
+  const accountBackRow = rowOf(h, '← Settings')
+  await click(h, accountBackRow, colOf(h, accountBackRow, '← Settings') + 1)
+  await waitForFrame(h.view, frame => /Settings · Categories/u.test(frame), () => h.vt.waitForRender(), 'the Account Back returns to the rail')
+  const closeRow = h.rows().length - 1
+  const closeIndex = h.rows()[closeRow]!.indexOf('Close [Esc]')
+  assert.ok(closeIndex >= 0)
+  await click(h, closeRow, closeIndex + 2)
+  assert.doesNotMatch(h.view(), /Settings ·/u, 'the painted Close exits the ONE Settings lease')
   h.close()
 })
 
@@ -1201,9 +1274,9 @@ test('the category rail paints the real Models and Account pages while the keybo
   await h.vt.waitForRender()
   assert.match(h.view(), /dsh-pi-tui/u, 'the About home is the first frame')
 
-  // Down to Models (via General): the right column shows the REAL Models page at once.
-  await key(h, '\u001b[B') // About -> General
-  await key(h, '\u001b[B') // General -> Models
+  // Down to Models (via Host): the right column shows the REAL Models page at once.
+  await key(h, '\u001b[B') // About -> Host
+  await key(h, '\u001b[B') // Host -> Models
   assert.match(h.view(), /Models & Credentials/u, 'the rail shows the real Models page')
   assert.match(h.rows()[0]!, /Settings · Categories/u, 'the keyboard stays on the rail')
 
@@ -1220,8 +1293,8 @@ test('Enter on the rail hands the keyboard to the SAME Account page without runn
   await h.vt.waitForRender()
   ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
   await h.vt.waitForRender()
-  await key(h, '\u001b[B') // About -> General
-  await key(h, '\u001b[B') // General -> Models
+  await key(h, '\u001b[B') // About -> Host
+  await key(h, '\u001b[B') // Host -> Models
   await key(h, '\u001b[B') // Models -> Account
   assert.match(h.view(), /DeepSeek Account/u, 'the Account page is already on screen')
   const before = h.view()
@@ -1386,8 +1459,8 @@ test('a narrow rail selection never creates the invisible Account page, and Ente
   assert.match(h.rows()[0]!, /Settings · Categories/u, 'the narrow rail owns the list')
 
   // Browsing the invisible Account category must not start a Host watch.
-  await key(h, '\u001b[B') // About -> General
-  await key(h, '\u001b[B') // General -> Models
+  await key(h, '\u001b[B') // About -> Host
+  await key(h, '\u001b[B') // Host -> Models
   await key(h, '\u001b[B') // Models -> Account
   assert.equal(h.calls.filter(call => call === 'account:watch').length, 0,
     'browsing an invisible category never starts the Account watch')
@@ -1408,8 +1481,8 @@ test('the wide rail previews the real page with exactly ONE watch, and the focus
   await h.vt.waitForRender()
   ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
   await h.vt.waitForRender()
-  await key(h, '\u001b[B') // About -> General
-  await key(h, '\u001b[B') // General -> Models
+  await key(h, '\u001b[B') // About -> Host
+  await key(h, '\u001b[B') // Host -> Models
   await key(h, '\u001b[B') // Models -> Account
   assert.match(h.view(), /DeepSeek Account/u, 'the rail previews the real Account page')
   assert.equal(h.calls.filter(call => call === 'account:watch').length, 1,
@@ -1429,8 +1502,8 @@ test('a content press released on the rail does not select the category', async 
   ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
   await h.vt.waitForRender()
   const accountRow = railEntryRow(h, 'Account')
-  await key(h, '\u001b[B') // About -> General
-  await key(h, '\u001b[B') // General -> Models
+  await key(h, '\u001b[B') // About -> Host
+  await key(h, '\u001b[B') // Host -> Models
   await key(h, '\u001b[B') // Models -> Account
   const contentRow = rowOf(h, 'Status')
   // A press in the CONTENT, released on the RAIL: the rail must not act on it.
@@ -1452,8 +1525,8 @@ test('a narrow rail selection is mounted when the terminal grows and the content
   await h.vt.waitForRender()
   // The narrow first frame is the About content: Esc returns to the list.
   await key(h, '\u001b')
-  await key(h, '\u001b[B') // About -> General
-  await key(h, '\u001b[B') // General -> Models
+  await key(h, '\u001b[B') // About -> Host
+  await key(h, '\u001b[B') // Host -> Models
   await key(h, '\u001b[B') // Models -> Account
   assert.match(h.view(), /^> Account/mu, 'the narrow rail selected the Account category')
   assert.equal(h.calls.filter(call => call === 'account:watch').length, 0,
@@ -1475,8 +1548,8 @@ test('the Models page is mounted the same way when the terminal grows', async ()
   ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
   await h.vt.waitForRender()
   await key(h, '\u001b')
-  await key(h, '\u001b[B') // About -> General
-  await key(h, '\u001b[B') // General -> Models
+  await key(h, '\u001b[B') // About -> Host
+  await key(h, '\u001b[B') // Host -> Models
   assert.match(h.view(), /^> Models/mu, 'the narrow rail selected the Models category')
   h.vt.resize(120, 40)
   await h.vt.waitForRender()

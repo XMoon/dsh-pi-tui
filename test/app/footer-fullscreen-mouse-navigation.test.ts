@@ -351,7 +351,7 @@ async function startHarness(options: {
     commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'host' as const, complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
+    hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     interaction: {
       questions: {
         onRequest: () => true, subscribe: () => undefined, snapshot: () => undefined,
@@ -467,7 +467,7 @@ async function startHarness(options: {
       hostFile: runnerBase.hostFile,
       webAccess: runnerBase.webAccess,
       acpAccess: runnerBase.acpAccess,
-      hostShellCompletion: { pathAuthority: 'host' as const, complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
+      hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     },
     session: {
       ensureSession: () => runnerBase.ensureSession(),
@@ -667,7 +667,8 @@ test('an armed exit hint removes the compact Footer hits and restores them after
     h.vt.sendInput('\x04')
     await h.vt.waitForRender()
     assert.ok(screen(h.vt).includes('Press Ctrl+D again to exit'), 'the hint must be re-armed for the natural-expiry probe')
-    await waitFor(() => !screen(h.vt).includes('Press Ctrl+D again to exit'), h.vt)
+    // Allow the production 3-second confirmation window to expire and repaint.
+    await waitFor(() => !screen(h.vt).includes('Press Ctrl+D again to exit'), h.vt, 5_000)
     await h.vt.waitForRender()
     const restored = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
     assert.ok(restored, `the compact model placement must return after natural expiry:\n${screen(h.vt)}`)

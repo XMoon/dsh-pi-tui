@@ -617,6 +617,13 @@ async function settingsKey(ui: UiHarness, data: string): Promise<void> {
   await ui.vt.waitForRender()
 }
 
+const SUBAGENT_BROWSE_LABEL: Readonly<Record<string, string>> = {
+  'Maximum recursion depth': 'Maximum depth',
+  'Subagent parallelism limit': 'Parallelism',
+  Enabled: 'Enabled',
+  'Allowed models': 'Allowed models',
+}
+
 async function openSubagentSettings(ui: UiHarness): Promise<void> {
   ui.invoke('settings')
   await ui.vt.waitForRender()
@@ -629,17 +636,21 @@ async function openSubagentSettings(ui: UiHarness): Promise<void> {
   await settingsKey(ui, '\r')
   await waitForFrame(
     () => ui.vt.getViewport().join('\n'),
-    frame => /Settings · Agent · Subagent settings/u.test(frame) && /Limits · Ready/u.test(frame) && /Model selection · Ready/u.test(frame),
+    frame => /Settings · Agent · Subagent settings/u.test(frame) && /> Maximum depth/u.test(frame) && /Model selection/u.test(frame),
     () => ui.vt.waitForRender(),
-    'the production Subagent page must finish its authoritative refresh',
+    'the production Subagent Detail tenant must finish its authoritative refresh',
   )
 }
 
 async function selectSubagentField(ui: UiHarness, label: string): Promise<void> {
-  for (let step = 0; step < 4 && !ui.vt.getViewport().some(line => line.includes(`> ${label}`)); step += 1) {
-    await settingsKey(ui, '\x1b[B')
+  const short = SUBAGENT_BROWSE_LABEL[label] ?? label
+  for (const direction of ['\x1b[B', '\x1b[A'] as const) {
+    for (let step = 0; step < 4 && !ui.vt.getViewport().some(line => line.includes(`> ${short}`)); step += 1) {
+      await settingsKey(ui, direction)
+    }
+    if (ui.vt.getViewport().some(line => line.includes(`> ${short}`))) break
   }
-  assert.ok(ui.vt.getViewport().some(line => line.includes(`> ${label}`)), `field ${label} must be selected:\n${ui.vt.getViewport().join('\n')}`)
+  assert.ok(ui.vt.getViewport().some(line => line.includes(`> ${short}`)), `field ${label} must be selected:\n${ui.vt.getViewport().join('\n')}`)
 }
 
 async function stageSubagentNumber(ui: UiHarness, label: string, value: string): Promise<void> {
@@ -649,7 +660,25 @@ async function stageSubagentNumber(ui: UiHarness, label: string, value: string):
   await settingsKey(ui, '\x15')
   await settingsKey(ui, value)
   await settingsKey(ui, '\r')
+  await ui.vt.waitForRender()
 }
+
+async function toggleSubagentEnabled(ui: UiHarness): Promise<void> {
+  await selectSubagentField(ui, 'Enabled')
+  await settingsKey(ui, '\r')
+  await ui.vt.waitForRender()
+}
+
+async function resetSubagentField(ui: UiHarness, label: string): Promise<void> {
+  await selectSubagentField(ui, label)
+  await settingsKey(ui, '?')
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Reset to inherited…/u.test(frame),
+    () => ui.vt.waitForRender(), `the ${label} Advanced must paint its complete reset action`)
+  await clickPainted(ui, 'Reset to inherited…')
+  await ui.vt.waitForRender()
+}
+
+let lastUiPointerCell: { readonly row: number; readonly column: number; readonly at: number } | undefined
 
 async function clickPainted(ui: UiHarness, text: string, rowHint?: number): Promise<void> {
   const lines = ui.vt.getViewport().map(stripTerminalSequences)
@@ -659,23 +688,16 @@ async function clickPainted(ui: UiHarness, text: string, rowHint?: number): Prom
   const offset = line.indexOf(text)
   assert.ok(offset >= 0, `painted cell ${JSON.stringify(text)} must exist on row ${row}: ${line}`)
   const column = visibleWidth(line.slice(0, offset))
+  // The fork treats a second press on the SAME cell inside its multi-click
+  // window as a double-click and withholds the click; two REAL gestures on the
+  // same control wait that window out.
+  if (lastUiPointerCell !== undefined && lastUiPointerCell.row === row && lastUiPointerCell.column === column) {
+    const remaining = 600 - (Date.now() - lastUiPointerCell.at)
+    if (remaining > 0) await new Promise<void>(resolve => setTimeout(resolve, remaining))
+  }
+  lastUiPointerCell = { row, column, at: Date.now() }
   ui.vt.sendInput(`\x1b[<0;${column + 1};${row + 1}M`)
   if (row !== lines.length - 1) await ui.vt.waitForRender()
-  ui.vt.sendInput(`\x1b[<0;${column + 1};${row + 1}m`)
-  await ui.vt.waitForRender()
-}
-
-async function clickSubagentFieldAction(ui: UiHarness, field: string, action: string): Promise<void> {
-  const lines = ui.vt.getViewport().map(stripTerminalSequences)
-  const fieldRow = lines.findIndex(line => line.includes(field))
-  assert.ok(fieldRow >= 0, `field row ${field} must be painted:\n${lines.join('\n')}`)
-  const detail = lines[fieldRow + 1]!
-  const actionColumn = detail.lastIndexOf(action)
-  assert.ok(actionColumn >= 0, `${action} must be painted beside ${field}: ${detail}`)
-  const row = fieldRow + 1
-  const column = visibleWidth(detail.slice(0, actionColumn))
-  ui.vt.sendInput(`\x1b[<0;${column + 1};${row + 1}M`)
-  await ui.vt.waitForRender()
   ui.vt.sendInput(`\x1b[<0;${column + 1};${row + 1}m`)
   await ui.vt.waitForRender()
 }
@@ -720,7 +742,7 @@ test('Subagent settings Save persists both namespaces and only new top-level Ses
   const declaresRoutes = (agent: unknown): boolean => {
     const schema = ctx.tools.schemas(agent as never).find(candidate => candidate.name === 'subagent')
     const properties = (schema?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties
-    return properties?.provider !== undefined && properties.model !== undefined
+    return properties?.provider !== undefined && properties?.model !== undefined
   }
   const before = await createSession('subagent-settings-before')
   assert.deepEqual(sampledPolicy(before.agent), route)
@@ -731,8 +753,7 @@ test('Subagent settings Save persists both namespaces and only new top-level Ses
   await openSubagentSettings(ui)
   const limitsOpened = readySection(port.subagentLimits.read())
   const selectionOpened = readySection(port.subagentModelSelection.read())
-  await selectSubagentField(ui, 'Enabled')
-  await settingsKey(ui, '\r')
+  await toggleSubagentEnabled(ui)
   await stageSubagentNumber(ui, 'Maximum recursion depth', '0')
   await stageSubagentNumber(ui, 'Subagent parallelism limit', '2')
   assert.equal(recorder.calls.length, 0, 'staging through real keyboard input writes neither namespace')
@@ -741,7 +762,7 @@ test('Subagent settings Save persists both namespaces and only new top-level Ses
   await settingsKey(ui, 's')
   await waitForFrame(
     () => ui.vt.getViewport().join('\n'),
-    frame => /Limits: Verified/u.test(frame) && /Selection: Verified/u.test(frame),
+    frame => /Limits: Saved/u.test(frame) && /Selection: Saved/u.test(frame),
     () => ui.vt.waitForRender(), 'both independent namespace writes must verify',
   )
   assert.deepEqual(recorder.calls, [
@@ -762,12 +783,14 @@ test('Subagent settings Save persists both namespaces and only new top-level Ses
   assert.deepEqual(sampledPolicy(before.agent), route, 'the existing Session retains its durable policy')
   assert.equal(declaresRoutes(after.agent), true, 'the tool schema stays static in the current official preset')
 
-  await selectSubagentField(ui, 'Enabled')
-  await settingsKey(ui, '\r')
+  await toggleSubagentEnabled(ui)
   assert.equal(readySection(port.subagentModelSelection.read()).effective.enabled, false)
   await settingsKey(ui, 's')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Selection: Verified/u.test(frame),
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Selection: Saved/u.test(frame),
     () => ui.vt.waitForRender(), 'the re-enable Save must verify')
+  assert.deepEqual(recorder.calls.at(-1), {
+    ns: 'subagent-model-selection-settings', ops: [{ op: 'set', path: ['enabled'], value: true }], revision: selectionOpened.revision + 1,
+  })
   assert.deepEqual(readySection(port.subagentModelSelection.read()).effective, { enabled: true, allowedModels: route })
   const reEnabled = await createSession('subagent-settings-reenabled')
   assert.deepEqual(sampledPolicy(reEnabled.agent), route)
@@ -802,28 +825,30 @@ test('a Root pointer journey stages both namespaces, saves to Host, and discards
   await selectSettingsCategory(ui.vt, 'Agent')
   await settingsKey(ui, '\r')
   await clickPainted(ui, 'Subagent settings')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits · Ready/u.test(frame) && /Model selection · Ready/u.test(frame),
-    () => ui.vt.waitForRender(), 'a painted Root row click opens the real embedded page')
+  assert.doesNotMatch(ui.vt.getViewport().join('\n'), /> Maximum depth/u, 'a row click only SELECTS')
+  await clickPainted(ui, 'Open…')
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Settings · Agent · Subagent settings/u.test(frame) && /> Maximum depth/u.test(frame),
+    () => ui.vt.waitForRender(), 'the painted Detail Open entry opens the real tenant')
 
-  // Pointer-open the numeric input, type its value, then use the painted Apply
-  // action. Reset is a separate operation on the sibling capacity field.
-  await clickPainted(ui, 'Maximum recursion depth')
+  // Pointer-open the numeric input, type its value, then use the painted Stage.
+  // Reset is a separate Advanced operation on the sibling capacity field.
+  await clickPainted(ui, 'Maximum depth')
+  await clickPainted(ui, 'Edit [Enter]', ui.vt.getViewport().length - 1)
   await settingsKey(ui, '\x15')
   await settingsKey(ui, '0')
-  await clickPainted(ui, 'Apply [Enter]')
-  await clickSubagentFieldAction(ui, 'Subagent parallelism limit', 'Reset')
-  await clickSubagentFieldAction(ui, 'Allowed models', 'Manage…')
+  await clickPainted(ui, 'Stage [Enter]', ui.vt.getViewport().length - 1)
+  await resetSubagentField(ui, 'Subagent parallelism limit')
+  await clickPainted(ui, 'Allowed models')
+  await clickPainted(ui, 'Manage [Enter]', ui.vt.getViewport().length - 1)
   await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Fast/u.test(frame),
     () => ui.vt.waitForRender(), 'the current provider directory is painted')
-  await clickPainted(ui, 'Search [/]', ui.vt.getViewport().length - 1)
-  await settingsKey(ui, 'fast')
-  await clickPainted(ui, 'Done [Enter]', ui.vt.getViewport().length - 1)
-  assert.match(ui.vt.getViewport().join('\n'), /Fast/u, 'pointer-opened Search filters the painted directory')
+  assert.match(ui.vt.getViewport().join('\n'), /Fast/u, 'the current provider directory is painted')
   await clickPainted(ui, 'Fast')
+  await clickPainted(ui, 'Remove route [Enter]', ui.vt.getViewport().length - 1)
   assert.equal(calls.length, 0, 'Root and directory clicks stage only; neither section mutates before Save')
-  await clickPainted(ui, 'Back [Esc]')
-  await clickPainted(ui, 'Save [S]')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Verified/u.test(frame) && /Selection: Verified/u.test(frame),
+  await clickPainted(ui, 'Back [Esc]', ui.vt.getViewport().length - 1)
+  await clickPainted(ui, 'Save [S]', ui.vt.getViewport().length - 1)
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Saved/u.test(frame) && /Selection: Saved/u.test(frame),
     () => ui.vt.waitForRender(), 'the painted Root Save settles both official sections')
 
   assert.deepEqual(calls, [
@@ -841,17 +866,18 @@ test('a Root pointer journey stages both namespaces, saves to Host, and discards
   assert.deepEqual(plane.userConfig('subagent-model-selection-settings'), { enabled: false, allowedModels: [] })
 
   // Pointer-only exit: a second numeric edit is kept dirty until Back opens the
-  // painted question, and only the explicit Discard returns to the Agent rows.
-  await clickPainted(ui, 'Maximum recursion depth')
+  // painted question, and only the explicit discard returns to the Agent rows.
+  await clickPainted(ui, 'Maximum depth')
+  await clickPainted(ui, 'Edit [Enter]', ui.vt.getViewport().length - 1)
   await settingsKey(ui, '\x15')
   await settingsKey(ui, '1')
-  await clickPainted(ui, 'Apply [Enter]')
-  await clickPainted(ui, 'Back [Esc]')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Discard unsaved changes\? y\/N/u.test(frame),
+  await clickPainted(ui, 'Stage [Enter]', ui.vt.getViewport().length - 1)
+  await clickPainted(ui, 'Back [Esc]', ui.vt.getViewport().length - 1)
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Discard and leave loses staged values\./u.test(frame),
     () => ui.vt.waitForRender(), 'Back exposes the dirty decision')
-  await clickPainted(ui, 'Discard [Y]')
+  await clickPainted(ui, 'Discard and leave [D]', ui.vt.getViewport().length - 1)
   assert.match(ui.vt.getViewport().join('\n'), /Settings · Agent · Rows/u)
-  assert.equal(calls.length, 2, 'Discard does not issue another official mutation')
+  assert.equal(calls.length, 2, 'discard does not issue another official mutation')
   assert.deepEqual(plane.userConfig('subagent'), { maxDepth: 0, maxActiveSubagents: 8 })
 })
 
@@ -876,12 +902,11 @@ test('a Root pointer Save keeps an official partial result visible and lets the 
   life.defer(() => ui.dispose())
   await openSubagentSettings(ui)
 
-  await selectSubagentField(ui, 'Enabled')
-  await settingsKey(ui, '\r')
+  await toggleSubagentEnabled(ui)
   await stageSubagentNumber(ui, 'Maximum recursion depth', '0')
-  assert.equal(calls.length, 0, 'pointer Save remains the first Host mutation')
-  await clickPainted(ui, 'Save [S]')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Outcome unconfirmed/u.test(frame) && /Selection: Verified/u.test(frame),
+  assert.equal(calls.length, 0, 'the painted Save remains the first Host mutation')
+  await clickPainted(ui, 'Save [S]', ui.vt.getViewport().length - 1)
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Could not confirm save/u.test(frame) && /Selection: Saved/u.test(frame),
     () => ui.vt.waitForRender(), 'the Root bar must show each official section result independently')
   assert.deepEqual(calls, [
     { ns: 'subagent', ops: [{ op: 'set', path: ['maxDepth'], value: 0 }], revision: openedLimits.revision },
@@ -893,15 +918,15 @@ test('a Root pointer Save keeps an official partial result visible and lets the 
   assert.deepEqual(readySection(port.subagentLimits.read()).effective, { maxDepth: 4, maxActiveSubagents: 8 })
   assert.deepEqual(readySection(port.subagentModelSelection.read()).effective, { enabled: true, allowedModels: route })
 
-  await clickPainted(ui, 'Refresh [R]')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Discard unsaved changes\? y\/N/u.test(frame),
+  await clickPainted(ui, 'Refresh [R]', ui.vt.getViewport().length - 1)
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Refresh discards unsaved edits\./u.test(frame),
     () => ui.vt.waitForRender(), 'Refresh from a partial Save requests explicit draft discard')
   // The second action is on the same cell; wait past PiTui's 500ms double-click window so it is a deliberate confirmation.
   await new Promise<void>(resolve => setTimeout(resolve, 550))
-  await clickPainted(ui, 'Discard [Y]')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits · Ready/u.test(frame) && /Model selection · Ready/u.test(frame),
+  await clickPainted(ui, 'Refresh [R]', ui.vt.getViewport().length - 1)
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Maximum depth\s+4/u.test(frame) && !/Could not confirm save/u.test(frame),
     () => ui.vt.waitForRender(), 'the painted Refresh action re-reads both official sections')
-  await clickPainted(ui, 'Back [Esc]')
+  await clickPainted(ui, 'Back [Esc]', ui.vt.getViewport().length - 1)
   assert.match(ui.vt.getViewport().join('\n'), /Settings · Agent · Rows/u, 'Back exits to the Agent rows after refresh')
   assert.equal(calls.length, 2, 'discard and refresh never replay either official mutation')
   assert.equal(plane.userConfig('subagent'), undefined)
@@ -928,12 +953,11 @@ test('Subagent Reset sends official unset at the captured revision and verifies 
   await openSubagentSettings(ui)
   const opened = readySection(port.subagentModelSelection.read())
   assert.deepEqual(opened.overridden, { enabled: true, allowedModels: true })
-  await selectSubagentField(ui, 'Allowed models')
-  await settingsKey(ui, 'x')
+  await resetSubagentField(ui, 'Allowed models')
   assert.equal(calls.length, 0, 'Reset stages an operation rather than committing it')
   assert.deepEqual(readySection(port.subagentModelSelection.read()).effective.allowedModels, [{ provider: 'saved', model: 'unlisted' }])
   await settingsKey(ui, 's')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Selection: Verified/u.test(frame),
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Selection: Saved/u.test(frame),
     () => ui.vt.waitForRender(), 'an accepted unset with authoritative readback must verify')
   assert.deepEqual(calls, [{ ns: 'subagent-model-selection-settings', ops: [{ op: 'unset', path: ['allowedModels'] }], revision: opened.revision }])
   const readback = readySection(port.subagentModelSelection.read())
@@ -945,10 +969,9 @@ test('Subagent Reset sends official unset at the captured revision and verifies 
   assert.deepEqual(readySection(port.subagentLimits.read()).effective, { maxDepth: 5, maxActiveSubagents: 2 })
 
   const limitsOpened = readySection(port.subagentLimits.read())
-  await selectSubagentField(ui, 'Maximum recursion depth')
-  await settingsKey(ui, 'x')
+  await resetSubagentField(ui, 'Maximum recursion depth')
   await settingsKey(ui, 's')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Verified/u.test(frame),
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Saved/u.test(frame),
     () => ui.vt.waitForRender(), 'the limit Reset must verify through the same page')
   assert.deepEqual(calls[1], { ns: 'subagent', ops: [{ op: 'unset', path: ['maxDepth'] }], revision: limitsOpened.revision })
   assert.deepEqual(readySection(port.subagentLimits.read()).effective, { maxDepth: 3, maxActiveSubagents: 2 }, 'Reset preserves the sibling capacity override')
@@ -957,12 +980,12 @@ test('Subagent Reset sends official unset at the captured revision and verifies 
 
   const countBeforeInvalid = calls.length
   await stageSubagentNumber(ui, 'Subagent parallelism limit', '0')
-  await settingsKey(ui, 's')
-  assert.match(ui.vt.getViewport().join('\n'), /safe integer from 1/u)
+  assert.match(ui.vt.getViewport().join('\n'), /Enter a safe integer from 1 to/u)
   assert.equal(calls.length, countBeforeInvalid, 'capacity zero cannot cross the official mutation boundary')
+  await settingsKey(ui, '\x1b')
   await stageSubagentNumber(ui, 'Subagent parallelism limit', String(Number.MAX_SAFE_INTEGER))
   await settingsKey(ui, 's')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Verified/u.test(frame),
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Saved/u.test(frame),
     () => ui.vt.waitForRender(), 'a safe capacity endpoint must verify')
   assert.equal(readySection(port.subagentLimits.read()).effective.maxActiveSubagents, Number.MAX_SAFE_INTEGER)
 })
@@ -1020,20 +1043,18 @@ test('a stale Limits namespace does not block a current Selection Save from the 
   await openSubagentSettings(ui)
   const openedSelection = readySection(port.subagentModelSelection.read())
   await stageSubagentNumber(ui, 'Maximum recursion depth', '2')
-  await selectSubagentField(ui, 'Enabled')
-  await settingsKey(ui, '\r')
-  assert.match(ui.vt.getViewport().join('\n'), /Limits: Unsaved/u)
-  assert.match(ui.vt.getViewport().join('\n'), /Selection: Unsaved/u)
+  await toggleSubagentEnabled(ui)
+  assert.match(ui.vt.getViewport().join('\n'), /2 unsaved changes · Limits 1 · Model selection 1/u)
 
   const newer = readySection(otherEditor.subagentLimits.read())
   assert.deepEqual(await otherEditor.subagentLimits.mutate({ maxDepth: { kind: 'set', value: 4 } }, newer.revision, newer.generation), { kind: 'accepted' })
   ui.app.requestRender()
   await waitForFrame(() => ui.vt.getViewport().join('\n'),
-    frame => /Limits · Last-known · read-only/u.test(frame) && /Selection: Unsaved/u.test(frame) && /Save \[S\]/u.test(frame),
+    frame => /Limits\s+Last-known · read-only/u.test(frame) && /Save \[S\]/u.test(frame),
     () => ui.vt.waitForRender(), 'a stale sibling must keep the current dirty namespace Save reachable')
   await settingsKey(ui, 's')
   await waitForFrame(() => ui.vt.getViewport().join('\n'),
-    frame => /Limits: Not saved/u.test(frame) && /Selection: Verified/u.test(frame),
+    frame => /Limits: Could not save/u.test(frame) && /Selection: Saved/u.test(frame),
     () => ui.vt.waitForRender(), 'the current Selection namespace settles independently')
 
   assert.deepEqual(calls.slice(1), [{
@@ -1066,19 +1087,18 @@ test('a stale Limits namespace does not hide the current Selection Save from the
   await openSubagentSettings(ui)
   const openedSelection = readySection(port.subagentModelSelection.read())
   await stageSubagentNumber(ui, 'Maximum recursion depth', '2')
-  await clickPainted(ui, 'Enabled')
-  assert.match(ui.vt.getViewport().join('\n'), /Limits: Unsaved/u)
-  assert.match(ui.vt.getViewport().join('\n'), /Selection: Unsaved/u)
+  await toggleSubagentEnabled(ui)
+  assert.match(ui.vt.getViewport().join('\n'), /2 unsaved changes · Limits 1 · Model selection 1/u)
 
   const newer = readySection(otherEditor.subagentLimits.read())
   assert.deepEqual(await otherEditor.subagentLimits.mutate({ maxDepth: { kind: 'set', value: 4 } }, newer.revision, newer.generation), { kind: 'accepted' })
   ui.app.requestRender()
   await waitForFrame(() => ui.vt.getViewport().join('\n'),
-    frame => /Limits · Last-known · read-only/u.test(frame) && /Save \[S\]/u.test(frame),
+    frame => /Limits\s+Last-known · read-only/u.test(frame) && /Save \[S\]/u.test(frame),
     () => ui.vt.waitForRender(), 'the Root bar must keep the independently committable Save span')
-  await clickPainted(ui, 'Save [S]')
+  await clickPainted(ui, 'Save [S]', ui.vt.getViewport().length - 1)
   await waitForFrame(() => ui.vt.getViewport().join('\n'),
-    frame => /Limits: Not saved/u.test(frame) && /Selection: Verified/u.test(frame),
+    frame => /Limits: Could not save/u.test(frame) && /Selection: Saved/u.test(frame),
     () => ui.vt.waitForRender(), 'the pointer Save must settle the current Selection namespace')
 
   assert.deepEqual(calls.slice(1), [{
@@ -1110,13 +1130,18 @@ test('a Subagent profile write blocked by a temporary home overlay stays unverif
   assert.equal(opened.effective.maxDepth, 4)
   await stageSubagentNumber(ui, 'Maximum recursion depth', '0')
   await settingsKey(ui, 's')
-  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Outcome unconfirmed/u.test(frame),
+  await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Limits: Could not confirm save/u.test(frame),
     () => ui.vt.waitForRender(), 'the official overlay refusal must never paint Verified')
   assert.deepEqual(calls, [{ ns: 'subagent', ops: [{ op: 'set', path: ['maxDepth'], value: 0 }], revision: opened.revision }])
   assert.equal(readySection(port.subagentLimits.read()).effective.maxDepth, 4)
   assert.equal(plane.userConfig('subagent'), undefined, 'the ConfigEditor refusal did not create a profile override')
-  assert.match(ui.vt.getViewport().join('\n'), /home patch or command-line overlay/u)
-  assert.doesNotMatch(ui.vt.getViewport().join('\n'), /Limits: Verified/u)
+  const frame = ui.vt.getViewport()
+  const detailsHeader = frame.find(line => line.includes('[Details]'))
+  assert.ok(detailsHeader !== undefined, 'the wide frame keeps the Details column')
+  const detailStart = detailsHeader.indexOf('[Details]')
+  const detailRegion = frame.map(line => line.slice(detailStart)).join(' ').replace(/\s+/gu, ' ')
+  assert.match(detailRegion, /is overridden by a home patch or command-line/u)
+  assert.doesNotMatch(ui.vt.getViewport().join('\n'), /Limits: Saved/u)
 })
 
 test('a real Settings Confirm drives the Host registry and the next model request', async t => {
@@ -1167,10 +1192,12 @@ test('a real Settings Confirm drives the Host registry and the next model reques
   ui.vt.sendInput('\r')
   await waitForFrame(
     () => ui.vt.getViewport().join('\n'),
-    frame => /Status\s+Verified/.test(frame),
+    frame => /\bSaved\b/.test(frame),
     () => ui.vt.waitForRender(),
     'the Settings Confirm Off must settle as Verified',
   )
+  assert.doesNotMatch(ui.vt.getViewport().join('\n'), /Status\s+Saved/u,
+    'the Root scalar paints the short feedback without the Status label')
 
   // The UI decision reached the real Host configuration and registry.
   assert.equal(port.visualTools.read()?.enabled, false)
@@ -1198,10 +1225,12 @@ test('a real Settings Confirm drives the Host registry and the next model reques
   ui.vt.sendInput('\r')
   await waitForFrame(
     () => ui.vt.getViewport().join('\n'),
-    frame => /Status\s+Verified/.test(frame) && /On\b/.test(frame),
+    frame => /\bSaved\b/.test(frame) && /On\b/.test(frame),
     () => ui.vt.waitForRender(),
     'the Settings Confirm On must settle as Verified',
   )
+  assert.doesNotMatch(ui.vt.getViewport().join('\n'), /Status\s+Saved/u,
+    'the Root scalar paints the short feedback without the Status label')
   assert.equal(port.visualTools.read()?.enabled, true)
   assert.equal(port.visualTools.read()?.applied, true)
   assert.notEqual(ctx.tools.get(CHART_TOOL_NAME), undefined)
@@ -1249,34 +1278,34 @@ test('Root pointer journeys save the real Agent-loop and Shell-execution pages t
   const ui = mountSettingsUi(port)
   life.defer(() => ui.dispose())
 
-  // ── Agent loop: Root row click -> field click -> painted Apply -> Save ────
+  // ── Agent loop: explicit Rows entry -> the SAME Detail tenant -> one Confirm
   ui.invoke('settings')
   await ui.vt.waitForRender()
   await selectSettingsCategory(ui.vt, 'Agent')
   await settingsKey(ui, '\r')
-  for (let step = 0; step < 8 && !/> Agent loop/u.test(ui.vt.getViewport().join('\n')); step += 1) {
+  for (let step = 0; step < 8 && !/> Parallel tool calls/u.test(ui.vt.getViewport().join('\n')); step += 1) {
     await settingsKey(ui, '\x1b[B')
   }
-  await clickUiPainted(ui, 'Agent loop')
+  const selectedFrame = ui.vt.getViewport().join('\n')
+  assert.match(selectedFrame, /> Parallel tool calls/u, 'the Rows selection reaches the single value')
+  assert.doesNotMatch(selectedFrame, /Current value/u, 'selecting the row alone never mounts the tenant')
+  // The painted Rows forward hint IS the explicit entry (one press+release).
+  await clickUiPainted(ui, 'Enter change')
   await waitForFrame(
     () => ui.vt.getViewport().join('\n'),
-    frame => /Settings · Agent · Agent loop/u.test(frame) && /Parallel tool calls\s+1/u.test(frame),
-    () => ui.vt.waitForRender(), 'the real Root opens the Agent-loop page',
+    frame => /Settings · Agent · Parallel tool calls/u.test(frame) && /Value:\s*1/u.test(frame),
+    () => ui.vt.waitForRender(), 'the tenant opens its raw Input inside the SAME Detail pane',
   )
   const loopOpened = readySection(port.agentLoopSettings.read())
-  await clickUiPainted(ui, 'Parallel tool calls')
-  assert.match(ui.vt.getViewport().join('\n'), /Edit Parallel tool calls/u)
   await settingsKey(ui, '\x15')
   await settingsKey(ui, '3')
-  await clickUiPainted(ui, 'Apply [Enter]')
-  assert.match(ui.vt.getViewport().join('\n'), /Parallel tool calls\s+3/u)
-  assert.equal(recorder.calls.length, 0, 'staging through the Root writes nothing')
-  await clickUiPainted(ui, 'Save [S]')
+  await clickUiPainted(ui, 'Confirm [Enter]')
   await waitForFrame(
     () => ui.vt.getViewport().join('\n'),
-    frame => /Status: Verified/u.test(frame),
-    () => ui.vt.waitForRender(), 'the real Host write verifies',
+    frame => /\bSaved\b/u.test(frame) && /Current value\s+3/u.test(frame),
+    () => ui.vt.waitForRender(), 'ONE Confirm verifies against the real Host readback',
   )
+  assert.equal(recorder.calls.length, 1, 'ONE Confirm is exactly ONE official mutation')
   assert.deepEqual(recorder.calls.at(-1), {
     ns: 'agent-loop',
     ops: [{ op: 'set', path: ['maxParallelToolCalls'], value: 3 }],
@@ -1285,22 +1314,38 @@ test('Root pointer journeys save the real Agent-loop and Shell-execution pages t
   assert.equal(readySection(port.agentLoopSettings.read()).effective.maxParallelToolCalls, 3)
   assert.equal(ctx.agentLoop.config.maxParallelToolCalls.get(), 3,
     'the official Host the next Agent step reads is the saved value')
+  // Back returns to the SAME Rows selection with the fresh authoritative row.
+  await clickUiPainted(ui, 'Back [Esc]')
+  await waitForFrame(
+    () => ui.vt.getViewport().join('\n'),
+    frame => /Settings · Agent · Rows/u.test(frame) && /Parallel tool calls\s+3/u.test(frame),
+    () => ui.vt.waitForRender(), 'the Row follows the official readback',
+  )
+  assert.equal(recorder.calls.length, 1, 'leaving never writes again')
 
-  // Dirty Discard: the Root's visible question answers from the SAME page.
-  await clickUiPainted(ui, 'Parallel tool calls')
+  // A raw Input owns its keys: the parent region key is refused, Cancel drops
+  // the draft with ZERO writes and the clean tenant leaves on its own Esc.
+  await settingsKey(ui, '\r')
+  await waitForFrame(
+    () => ui.vt.getViewport().join('\n'),
+    frame => /Value:\s*3/u.test(frame),
+    () => ui.vt.waitForRender(), 'the fresh Change re-enters the Input',
+  )
   await settingsKey(ui, '\x15')
   await settingsKey(ui, '4')
-  await clickUiPainted(ui, 'Apply [Enter]')
-  await clickUiPainted(ui, 'Back [Esc]')
-  assert.match(ui.vt.getViewport().join('\n'), /Discard unsaved changes\? y\/N/u)
-  await clickUiPainted(ui, 'Keep [Esc]')
-  assert.match(ui.vt.getViewport().join('\n'), /Parallel tool calls\s+4/u)
-  await clickUiPainted(ui, 'Back [Esc]')
-  await clickUiPainted(ui, 'Discard [Y]')
-  assert.match(ui.vt.getViewport().join('\n'), /Settings · Agent · Rows/u)
+  await settingsKey(ui, '\t')
+  assert.match(ui.vt.getViewport().join('\n'), /Value:\s*4/u, 'the parent Tab never leaves a raw Input')
+  assert.equal(recorder.calls.length, 1, 'parent navigation never dispatched a write')
+  await settingsKey(ui, '\x1b') // Cancel the Input
+  await settingsKey(ui, '\x1b') // clean Back -> the SAME Rows
+  await waitForFrame(
+    () => ui.vt.getViewport().join('\n'),
+    frame => /Settings · Agent · Rows/u.test(frame),
+    () => ui.vt.waitForRender(), 'a cancelled draft never reaches the Host',
+  )
   assert.equal(recorder.calls.length, 1, 'the discarded draft never reached the Host')
 
-  // ── Shell execution: both caps in ONE official mutation ───────────────────
+  // ── Shell execution: the grouped Detail tenant, ONE official batch ────────
   await ui.vt.sendInput('\x1b') // Agent rows -> the category rail
   await ui.vt.waitForRender()
   await ui.vt.sendInput('\x1b[H') // the rail walk is absolute from About
@@ -1310,27 +1355,66 @@ test('Root pointer journeys save the real Agent-loop and Shell-execution pages t
   for (let step = 0; step < 8 && !/> Shell execution/u.test(ui.vt.getViewport().join('\n')); step += 1) {
     await settingsKey(ui, '\x1b[B')
   }
-  await clickUiPainted(ui, 'Shell execution')
+  const shellFrame = (): string => ui.vt.getViewport().join('\n')
+  // Selecting the row is NOT a mount; the painted `Open…` body entry IS.
+  await clickUiPainted(ui, '> Shell execution')
+  assert.doesNotMatch(shellFrame(), /Command timeout/u, 'a row click only selects the row')
+  assert.match(shellFrame(), /Open…/u, 'the Detail preview paints its explicit OPEN entry')
+  assert.equal(recorder.calls.length, 1, 'selecting the row never writes and never mounts the group')
+  await clickUiPainted(ui, 'Open…')
   await waitForFrame(
-    () => ui.vt.getViewport().join('\n'),
-    frame => /Settings · Tools · Shell execution/u.test(frame) && /Command timeout \(ms\)\s+60000/u.test(frame),
-    () => ui.vt.waitForRender(), 'the real Root opens the Shell-execution page',
+    () => shellFrame(),
+    frame => /Settings · Tools · Shell execution/u.test(frame) && /Command timeout\s+60 s/u.test(frame),
+    () => ui.vt.waitForRender(), 'the real Root opens the grouped Shell tenant',
   )
   const shellOpened = readySection(port.shellExecutionSettings.read())
-  await clickUiPainted(ui, 'Command timeout (ms)')
+  // A field click only SELECTS; the explicit Edit opens the raw Input.
+  await clickUiPainted(ui, 'Command timeout')
+  assert.doesNotMatch(shellFrame(), /Value:|Edit Command timeout/u, 'a field click never starts the editor')
+  await clickUiPainted(ui, 'Edit [Enter]')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /Edit Command timeout \(ms\)/u.test(frame) && /Stage \[Enter\]/u.test(frame),
+    () => ui.vt.waitForRender(), 'the explicit Edit opens the field Input',
+  )
   await settingsKey(ui, '\x15')
   await settingsKey(ui, '45000')
-  await clickUiPainted(ui, 'Apply [Enter]')
-  await clickUiPainted(ui, 'Output cap per stream (bytes)')
+  await clickUiPainted(ui, 'Stage [Enter]')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /Command timeout\s+45 s/u.test(frame) && /1 unsaved change/u.test(frame),
+    () => ui.vt.waitForRender(), 'Stage only stages the local draft',
+  )
+  assert.equal(recorder.calls.length, 1, 'Stage never dispatches an official mutation')
+  assert.equal(readySection(port.shellExecutionSettings.read()).effective.timeoutMs, 60_000,
+    'the Host still serves the old timeout')
+  // The second field gets its OWN explicit Edit -> Stage.
+  await clickUiPainted(ui, 'Output cap per stream')
+  await clickUiPainted(ui, 'Edit [Enter]')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /Edit Output cap per stream \(bytes\)/u.test(frame),
+    () => ui.vt.waitForRender(), 'the second field opens its own editor',
+  )
   await settingsKey(ui, '\x15')
   await settingsKey(ui, '128000')
-  await clickUiPainted(ui, 'Apply [Enter]')
+  await clickUiPainted(ui, 'Stage [Enter]')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /2 unsaved changes/u.test(frame) && /Command timeout\s+45 s/u.test(frame)
+      && /Output cap per stream\s+128 kB/u.test(frame),
+    () => ui.vt.waitForRender(), 'both local drafts stay in the same group',
+  )
+  assert.equal(recorder.calls.length, 1, 'two local Stages still write nothing')
+  assert.equal(readySection(port.shellExecutionSettings.read()).effective.maxOutputBytes, 64_000,
+    'the second cap has not moved either')
   await clickUiPainted(ui, 'Save [S]')
   await waitForFrame(
-    () => ui.vt.getViewport().join('\n'),
-    frame => /Status: Verified/u.test(frame),
-    () => ui.vt.waitForRender(), 'the two-cap official write verifies',
+    () => shellFrame(),
+    frame => /\bSaved\b/u.test(frame),
+    () => ui.vt.waitForRender(), 'ONE Save verifies the grouped batch',
   )
+  assert.equal(recorder.calls.length, 2)
   assert.deepEqual(recorder.calls.at(-1), {
     ns: 'bash-sandbox',
     ops: [
@@ -1345,9 +1429,76 @@ test('Root pointer journeys save the real Agent-loop and Shell-execution pages t
   const liveShell = ctx.shell as unknown as { config: { timeoutMs: { get(): number }; maxOutputBytes: { get(): number } } }
   assert.equal(liveShell.config.timeoutMs.get(), 45_000)
   assert.equal(liveShell.config.maxOutputBytes.get(), 128_000)
+  assert.match(shellFrame(), /Settings · Tools · Shell execution/u, 'Save stays in the SAME group')
+
+  // ── second batch: set ONE cap and officially unset the other ─────────────
+  const second = readySection(port.shellExecutionSettings.read())
+  await clickUiPainted(ui, 'Command timeout')
+  await clickUiPainted(ui, 'Edit [Enter]')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /Edit Command timeout \(ms\)/u.test(frame),
+    () => ui.vt.waitForRender(), 'the fresh Edit re-opens the field',
+  )
+  await settingsKey(ui, '\x15')
+  await settingsKey(ui, '5000')
+  await clickUiPainted(ui, 'Stage [Enter]')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /Command timeout\s+5 s/u.test(frame),
+    () => ui.vt.waitForRender(), 'the next timeout is staged locally',
+  )
+  await clickUiPainted(ui, 'Output cap per stream')
+  await clickUiPainted(ui, 'Details…')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /Reset to inherited…/u.test(frame) && new RegExp(`Inherited\\s+${second.inherited.maxOutputBytes} bytes`, 'u').test(frame),
+    () => ui.vt.waitForRender(), 'the selected field Advanced paints the REAL inherited value',
+  )
+  await clickUiPainted(ui, 'Reset to inherited…')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /Reset staged/u.test(frame) && /2 unsaved changes/u.test(frame),
+    () => ui.vt.waitForRender(), 'the official unset is STAGED, never written immediately',
+  )
+  assert.equal(recorder.calls.length, 2, 'no official write before the explicit Save')
+  assert.deepEqual(readySection(port.shellExecutionSettings.read()).effective, {
+    executor: 'bash', timeoutMs: 45_000, maxOutputBytes: 128_000,
+  }, 'the Host section really keeps the previous batch until Save')
+  await clickUiPainted(ui, 'Save [S]')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /\bSaved\b/u.test(frame),
+    () => ui.vt.waitForRender(), 'the mixed set + official unset batch verifies',
+  )
+  assert.equal(recorder.calls.length, 3)
+  assert.deepEqual(recorder.calls.at(-1), {
+    ns: 'bash-sandbox',
+    ops: [
+      { op: 'set', path: ['timeoutMs'], value: 5_000 },
+      { op: 'unset', path: ['maxOutputBytes'] },
+    ],
+    revision: second.revision,
+  })
+  const afterReset = readySection(port.shellExecutionSettings.read()).effective
+  assert.deepEqual(afterReset, {
+    executor: 'bash', timeoutMs: 5_000, maxOutputBytes: second.inherited.maxOutputBytes,
+  }, 'the readback is the REAL inherited cap, never a guessed default')
+  assert.equal(liveShell.config.timeoutMs.get(), 5_000)
+  assert.equal(liveShell.config.maxOutputBytes.get(), second.inherited.maxOutputBytes)
+  const inheritedCap = second.inherited.maxOutputBytes % 1000 === 0
+    ? `${second.inherited.maxOutputBytes / 1000} kB`
+    : `${second.inherited.maxOutputBytes} bytes`
+  await clickUiPainted(ui, 'Back [Esc]')
+  await waitForFrame(
+    () => shellFrame(),
+    frame => /Settings · Tools · Rows/u.test(frame) && new RegExp(`> Shell execution\\s+5 s · ${inheritedCap}`, 'u').test(frame)
+      && new RegExp(`Value\\s+5 s · ${inheritedCap}`, 'u').test(frame),
+    () => ui.vt.waitForRender(), 'the Rows summary and its Detail preview follow the official readback',
+  )
 })
 
-test('Root-level Reset on the real Agent-loop page sends the official unset and reads the Host back', async t => {
+test('the scoped Details Reset on the real Agent-loop tenant sends the official unset and reads the Host back', async t => {
   const life = testLifecycle(t)
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
@@ -1362,21 +1513,36 @@ test('Root-level Reset on the real Agent-loop page sends the official unset and 
   await ui.vt.waitForRender()
   await selectSettingsCategory(ui.vt, 'Agent')
   await settingsKey(ui, '\r')
-  for (let step = 0; step < 8 && !/> Agent loop/u.test(ui.vt.getViewport().join('\n')); step += 1) {
+  for (let step = 0; step < 8 && !/> Parallel tool calls/u.test(ui.vt.getViewport().join('\n')); step += 1) {
     await settingsKey(ui, '\x1b[B')
   }
-  await clickUiPainted(ui, 'Agent loop')
+  assert.match(ui.vt.getViewport().join('\n'), /Parallel tool calls\s+5/u,
+    'the row states the authoritative USER override')
+  // The scoped `?` is the Details command: it opens Advanced WITHOUT passing
+  // through the raw Input, so the Reset journey never becomes an edit detour.
+  await settingsKey(ui, '?')
   await waitForFrame(
     () => ui.vt.getViewport().join('\n'),
-    frame => /Parallel tool calls\s+5/u.test(frame) && /Comparison: Differs from base/u.test(frame),
-    () => ui.vt.waitForRender(), 'the USER override is the current Agent-loop value',
+    frame => /Effective\s+5/u.test(frame) && /Inherited\s+1/u.test(frame) && /Differs from base/u.test(frame),
+    () => ui.vt.waitForRender(), 'the scoped Details opens the Advanced disclosure in place',
   )
-  await clickUiPainted(ui, '[Reset]')
-  assert.match(ui.vt.getViewport().join('\n'), /Reset staged/u)
-  await clickUiPainted(ui, 'Save [S]')
+  assert.doesNotMatch(ui.vt.getViewport().join('\n'), /Value:\s/u, 'Advanced shares the SAME pane')
+  // Cancel the confirmation first: zero writes, back on Advanced.
+  await clickUiPainted(ui, 'Reset to inherited…')
   await waitForFrame(
     () => ui.vt.getViewport().join('\n'),
-    frame => /Status: Verified/u.test(frame) && /Parallel tool calls\s+1/u.test(frame),
+    frame => /The Host readback decides the value\./u.test(frame) && /Confirm \[Enter\]/u.test(frame),
+    () => ui.vt.waitForRender(), 'the confirmation paints its necessary risk copy',
+  )
+  await settingsKey(ui, '\x1b')
+  assert.match(ui.vt.getViewport().join('\n'), /Effective\s+5/u, 'Cancel returns to Advanced')
+  assert.equal(recorder.calls.length, 0, 'opening or cancelling the confirmation never writes')
+  // The real official unset, then the same-generation readback.
+  await settingsKey(ui, 'x')
+  await clickUiPainted(ui, 'Confirm [Enter]')
+  await waitForFrame(
+    () => ui.vt.getViewport().join('\n'),
+    frame => /\bSaved\b/u.test(frame) && /Current value\s+1/u.test(frame),
     () => ui.vt.waitForRender(), 'Reset reads back the inherited bundle value',
   )
   assert.deepEqual(recorder.calls.at(-1)?.ops, [{ op: 'unset', path: ['maxParallelToolCalls'] }],
@@ -1384,4 +1550,23 @@ test('Root-level Reset on the real Agent-loop page sends the official unset and 
   const readback = readySection(port.agentLoopSettings.read())
   assert.equal(readback.effective.maxParallelToolCalls, 1)
   assert.equal(ctx.agentLoop.config.maxParallelToolCalls.get(), 1)
+  // An explicit Reset is an INTENT even when effective == inherited: the next
+  // confirmation dispatches the official unset again.
+  const beforeRepeat = recorder.calls.length
+  await settingsKey(ui, '?')
+  await waitForFrame(
+    () => ui.vt.getViewport().join('\n'),
+    frame => /Matches base/u.test(frame),
+    () => ui.vt.waitForRender(), 'the equal-inherited state is stated truthfully',
+  )
+  await settingsKey(ui, 'x')
+  await clickUiPainted(ui, 'Confirm [Enter]')
+  await waitForFrame(
+    () => ui.vt.getViewport().join('\n'),
+    frame => /\bSaved\b/u.test(frame),
+    () => ui.vt.waitForRender(), 'the repeated explicit Reset verifies',
+  )
+  assert.equal(recorder.calls.length, beforeRepeat + 1, 'the repeated intent really dispatched once')
+  assert.deepEqual(recorder.calls.at(-1)?.ops, [{ op: 'unset', path: ['maxParallelToolCalls'] }],
+    'effective == inherited still sends the official unset')
 })

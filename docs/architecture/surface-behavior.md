@@ -39,7 +39,13 @@ idle and never keeps a second Host-running cache.
 `running`, the Remote `SessionSnapshot.running === true`) or a live application
 admission that cannot be called idle (an in-flight submission holding the
 composer, a running user shell). A pending submission without a Session is
-`working`; a live owner without an observable status, a missing Remote
+`working`; background first-owner activation on a normal Remote launch does not
+create a Turn or mark the surface `working`, and immediate controls (`/exit`,
+`/quit`, `/reload-client`), explicit browse/new/resume navigation, and
+global/Client-local controls bypass activation waiting (including while
+post-publication readiness is settling), whereas session-dependent controls
+(`/model`, `/preset`, `/queue`, `/fork`, `/rewind`) bind to the activation
+settlement. A live owner without an observable status, a missing Remote
 `running` bit or a rolled Connection/binding generation is `unknown`. The
 `CommandSurface.sessionRunning ?? false` projection, the transcript `Working`
 row and any cached busy flag are never the authority.
@@ -56,9 +62,9 @@ reminder that leaving aborts the shell and that Agent idle does not prove the
 shell finished (Owner decision: remind, do not remove the exit options).
 `Current work: stopped.` is never derived from the Agent waiter alone while a
 shell runs, and a confirmation made before the shell started refreshes the same
-family with the reminder before it can act. The keyboard's busy Ctrl+C remains
-the existing cancel path, which aborts the shell and the exact live Session
-turn together.
+family with the reminder before it can act. With no editable draft, busy
+Ctrl+C uses the existing cancel path, which aborts the shell and the exact
+live Session turn together.
 
 **Daemon Stop terminal proof.** `Stop current work and disconnect` captures the
 Session scope and the exact Remote transport identity once, re-validates both
@@ -117,18 +123,20 @@ interactions) and never claims a stop before the control plane's own proof. A
 Host Question/Approval preempts it with zero management writes, exactly like the
 PR1 choice.
 
-**Keyboard rule.** The default effective exit key keeps its same-key 1.5-second
-confirmation and the Ctrl+C clear-draft / Ctrl+D forward-delete editor behavior.
-While the exact current Session is `working`, the DEFAULT physical Ctrl+C is a
-single Busy Cancel through the existing interrupt path (no exit confirmation, no
-draft clear); while `unknown` it refuses to arm the exit and states that the
-running state cannot be verified; while `idle` it keeps the existing
-clear-then-double-press exit. A user remap of the exit action, a leader
-completion, or a remap of the interrupt action onto Ctrl+C keeps its own
-semantics — only the builtin physical Ctrl+C carries the busy exception. TSP
-applies the same rule to its bound raw keys (idle Ctrl+C and empty-draft Ctrl+D
-need the same-key second press), while its pre-bind Ctrl+C remains an emergency
-exit.
+**Keyboard rule.** Effective exit keys use same-key 3-second confirmation.
+Default physical Ctrl+C first clears an editable non-empty draft (including
+PiTui's shell-mode prefix even with an empty body). While the exact current
+Session is `working` or `unknown`, that clear neither cancels work nor arms an
+exit; while `idle`, it keeps the historical clear-then-confirm behavior.
+Without an editable draft, `working` performs one existing interrupt-path
+cancel, `unknown` refuses to arm and states that the running state cannot be
+verified, and `idle` uses the same-key double press. A held submission is not
+an editable draft; its pre-acceptance document remains intact. Higher input
+owners keep their existing precedence, and a forwarded TSP Session Search
+cancel does not edit the hidden draft. Default Ctrl+D keeps its existing
+editor/exit behavior; Esc, explicit user remaps and leader completions keep
+their own semantics. TSP applies this rule to its bound raw keys, while its
+pre-bind Ctrl+C remains an emergency exit.
 
 **Compatible cross-build connection.** A Daemon/Split Client that authenticates
 a Host under the same protocol and DSH runtime but a different PiTui build
@@ -477,26 +485,50 @@ SAME paused Task Browser (lease ownership: [overlay-focus.md](./overlay-focus.md
   independent.
 - The Action Bar / `planChrome` budgets rows in fixed priority; every Host
   string crosses the display boundary before theme styling.
-- A shell Job with an observed non-empty label gains a Command page in the same
-  workspace/screen/observer. `Tab` toggles Output ↔ Command in both directions,
-  `Esc` returns to Output, `v` is inert. Both bodies are mounted once and made
-  mutually invisible, so each keeps its own follow/viewport/anchor/query and its
-  own Find. `C`/`c` copy only when Find does not own the keys.
-- Command copy uses the original label bytes verbatim; Output copy uses the
-  captured snapshot text. Selection copy is `label.slice(start, end)`. Copy
-  only proves emission, never an OS-clipboard receipt; the raw-text policy is
-  owned by [terminal-output.md](./terminal-output.md).
-- **The pinned Action Bar is the workspace's ONE pointer action row.** Only its
-  complete visible `Verb [Esc]` segment is a target (a truncated or dropped
-  segment publishes none); a same-cell release replays the CURRENT Esc outcome
-  through the panel's own key dispatch — `Leave find`, `Output`, or `Back` — so a
-  Find-open bar can never close the lease in one click and the Command page
-  returns to Output without releasing the observation. The Header's
-  Command/Copy affordances remain the only other pointer targets; the Stop verb
-  stays keyboard-only. A press records the LIVE terminal grant and the painted
-  frame geometry; a resize before the next paint, or a repaint at another
-  grant/chrome layout, revokes the gesture, so an old physical cell never
-  replays the previous Esc outcome.
+- A shell Job (`bash`/`pwsh`) with an observed non-empty label gains both an
+  adaptive passive multi-line Command Preview on the Output page and a dedicated
+  Command page in the same workspace/screen/observer. `Tab` toggles Output ↔
+  Command in both directions, `Esc` returns from Command to Output, `F2`
+  toggles the Output Command Preview's per-open collapsed intent (never
+  persisted, never inherited by a new Job, and never overwritten by automatic
+  short-screen degradation), and `v` is inert. Both bodies are mounted once and
+  made mutually invisible, so each keeps its own follow/viewport/anchor/query
+  and its own Find. `c` copies only when Find does not own the keys.
+- On the Output page, the passive Command Preview renders safe undecorated
+  visual rows from the SAME `JobCommandDocument` that owns the Command page
+  (no third ScrollView, Reader, or parser). When the Output page is eligible,
+  not collapsed, `rows >= 12`, both summary and tab rows are granted, and
+  `cap = max(0, min(floor(0.60 * B), B - 6)) >= 2` (where `B` is the remaining
+  body grant after fixed chrome), the preview claims `P = min(N, cap)` rows
+  (showing `cap - 1` rows plus `… <remaining> more rows` when `N > cap`),
+  leaving at least 6 rows for Output; log length never participates in the
+  height formula. Below those thresholds the Output header falls back to a
+  single-line `Command` summary with an explicit `Expand` affordance when it
+  fits. When collapsed, `P = 0` and the heading shows `Show`.
+- Command copy (`Copy Command` on the Output preview heading, `Copy All [C]` on
+  the Command page, or `c` on Command) uses the original observed label bytes
+  verbatim — never the preview or painted text; Output copy (`Copy Output [C]`
+  or `c` on Output) uses the captured retained snapshot text. Command drag
+  selection is `label.slice(start, end)`. Copy only proves emission, never an
+  OS-clipboard receipt; the raw-text policy is owned by
+  [terminal-output.md](./terminal-output.md).
+- **Pointer actions converge on the same semantic handlers.** Complete painted
+  spans on the fixed chrome are pointer targets: Header `Copy Command`,
+  `Expand [Tab]`/`Expand`, `Hide [F2]`/`Show [F2]` (or `Hide`/`Show` when the
+  key is preempted by a higher-priority Host Exit or active leader prefix),
+  Command `Copy All [C]` (moved to the Action Bar only when the heading has no
+  grant or cannot fit it), and the other page's complete tab; SearchRow
+  `Search [Enter]` in EDIT and `Prev [Shift+N]` / `Next [N]` (only when
+  `total > 0`) / `Edit` in NAVIGATE; Action Bar `Resume [End]` (Output paused,
+  non-EDIT), the live Find hint, `Copy Output [C]`, and the trailing
+  `Leave find [Esc]` / `Output [Esc]` / `Back [Esc]`. While Find is active,
+  Command Preview actions, the other page's tab, Copy and Stop are hidden/inert.
+  The passive preview body, overflow marker, padding, facts, browsing hints and
+  the `s stop` hint stay inert — **Stop remains keyboard-only**. A press
+  captures the live terminal grant, painted chrome boxes, viewport positions
+  and semantic state; a resize, repaint geometry change, viewport scroll,
+  mode/query/label change, or terminal blur revokes the gesture, and rapid
+  same-cell multi-clicks execute only on the first click (`clickCount === 1`).
 
 Authority: `TuiApp.openJobInspector` + `JobInspectorPanel` (`planChrome`,
 `deriveJobInspectorView`), `JobOutputScrollView`, `JobOutputSearch`,
@@ -512,123 +544,232 @@ The current, sole owning contract for this behavior is
 [Session Workspace behavior](./surface-session.md). This heading retains existing entry links; do not
 maintain a second copy of the behavior here.
 
+## Agent preset picker (`/preset`)
+
+The PiTui bare `/preset` is ONE root-owned capturing overlay with TWO pages: a
+Catalog and a Details reader. BOTH pages carry the same explicit business
+actions. The shared Host/Config write semantics and the state vocabulary are
+owned by [TSP preset selection](../tsp/preset-selection.md); this section owns
+the PiTui interaction contract. The TSP-native picker keeps its own two-zone
+UI and read-only Details; only the shared `Set default` business effect below is
+common.
+
+- **Authority.** `src/tui/commands/models.ts` owns the one roster read and the
+  `Use`/`Set default` writers; the panel holds only local page/focus/scroll
+  state. `Use next` (sessionless) stages `runner.pendingPreset` and creates no
+  Session; `Use session` (a still-blank live Session) commits through the Host
+  transition gate and its `agent-preset/selected` authority. The Catalog writes
+  the filtered visible selected raw ID; Details writes the ID it is bound to.
+  A started Session keeps the existing bare `/preset` refusal with no selectable
+  UI. The typed `/preset status`, `/preset default [<id>]` and `/preset <id>`
+  verbs keep their existing command results; typed `default` and every picker
+  share the one default writer.
+- **Flat focus ring.** ONE page-local `focusTarget` (`list`/`reader`,
+  `use`, `set-default`, or Error `retry`) replaces any parallel zone/action
+  state. Catalog Ready is `list → Use → Set default → list`; Details Ready is
+  `reader → Use → Set default → reader`. `Tab`/`Shift+Tab` move directly to the
+  concrete action; arrows never switch business actions. `Close`/`Back` stay on
+  their real `Esc` device and never enter the ring. A disabled/dropped/unpainted
+  action is excluded; a changed row, resize or unavailable action returns the
+  focus to the page base rather than silently retargeting a later Enter.
+- **Catalog.** Built-in then Custom groups, name/id/description search, complete
+  `name (id)` labels and atomic `[current]` / `[next session]` / `[default]` /
+  `[draft]` / `[unavailable]` chips. The pinned Action Bar carries
+  `Use next` or `Use session`, `Set default`, an inert `Tab actions` keyboard
+  hint (while the list has focus and an enabled action is painted), and
+  `Close [Esc]` last. A focused action replaces the hint with `Verb [Enter]`.
+  Browsing, searching and opening Details never write; the first pointer click
+  on a different row only selects, and activation requires the row already
+  selected (keyboard `Enter` or a second click).
+- **Details** is ONE read-only Markdown reader (complete Name/ID/Type/Scope,
+  committed relationships, a broken row's failure reason, the complete
+  description and — for a shipped preset only — the official Mode guide) with
+  the SAME pinned Action Bar: `Use next/Use session`, `Set default`, an inert
+  `Enter actions` hint while the reader has focus, and `Back [Esc]` last.
+  Reader `Enter` only moves focus to the first enabled painted action (zero
+  write); a subsequent Action `Enter` is the explicit write. `Tab` never moves
+  the reader scroll. `Esc` or the painted Back span returns to the Catalog with
+  the query, selection and list window intact.
+- **Pending / refusal.** Entering Pending preserves the page and the bound row,
+  redraws the bar as `Close [Esc]` only, and states `Applying preset…` /
+  `Saving default…`; `Esc` closes and never cancels the admitted writer. A
+  rejected/locked Use returns the SAME page Ready with focus on its base: the
+  Catalog keeps its complete error viewport, Details puts the complete sanitized
+  reason at the top of the same reader (`detailsScroll=0`). No implicit retry
+  and no second write.
+- **Set default (shared with dsh-web).** The writer validates through the
+  roster, writes the Config default, and only after that write is CONFIRMED
+  re-reads the Host-authoritative effective default. It attempts ONE switch of
+  the exact Session captured at operation start only when that effective id
+  still equals the requested id, the Session is still the current,
+  still-proven blank one, and no newer Use/default operation won; a newer
+  effective default from another Client or Host policy wins and this operation
+  does not switch the Session. It never creates a Session, never switches a
+  started Session, never rewrites the run-local pending preset, and never
+  retries or rolls back after a confirmed Config save. The result separates
+  `applied` / `applied-unrefreshed` / `uncertain` / `overridden` /
+  `not-applicable` / `skipped-stale` / `failed` from a Config `unconfirmed`;
+  only a proven pre-dispatch refusal may be reported as not switched. An
+  ownership-only supersession after the Host selection was already dispatched
+  is uncertain/no-retry, not a proven non-switch. A committed switch whose
+  post-commit catalog refresh failed, and an ambiguous Host settlement, stay
+  explicit and are never reworded as a non-switch; a raising Config write
+  remains UNCONFIRMED.
+- **Loading / Error / Retry.** The overlay mounts immediately in Loading and the
+  command's single read owner hydrates it in place. A failed read paints the real
+  reason with `Retry` + `Close`, and Retry re-enters Loading through that same
+  owner (one read in flight). An empty roster is the readable
+  `No agent presets configured.` state — never a silent first-row fallback.
+- **Lifecycle.** Every `/preset` invocation retires the previous panel; the one
+  logical overlay is remounted across a fullscreen switch/resize without losing
+  local state. A late read or settlement that no longer owns the surface commits
+  no frame and never reopens a closed panel. `Close`/`Esc` dismiss the panel but
+  never cancel an admitted Host/Config write; rejected/locked writes keep the
+  ready page with the real reason, an indeterminate write dismisses without an
+  implicit retry, and a raising default write is reported UNCONFIRMED — never
+  as a proven rollback.
+
 ## Web frontend control (`/web`)
 
 `/web` is ONE local, sessionless Client command that controls the Split Host's
 official Web frontend. It never creates a Session, submits a prompt, starts a
-second Host, changes the default backend or disconnects the TUI; on the Direct
-backend it answers `Web frontend controls are available only in a Split Client.`
-and opens nothing. The menu is a SHORT operation list, never a second Settings
-workspace: the default PiTui presentation is one `app.openSettings` overlay, and
-the experimental TSP renderer presents one native `ui.picker` plus ONE read-only
-Details Reading. Both consume the SAME application-level presentation request,
-so the action vocabulary cannot fork between renderers.
+second Host, changes the default backend or disconnects the TUI. It owns every
+read and write of the frontend and holds no Web state of its own: it reads the
+status through the semantic WebAccessPort, performs each explicit action on the
+Host's own service, and re-reads the authoritative state. There is no polling.
 
-The menu reads the Host's current state on entry and offers exactly what that
-state admits:
+The command has TWO renderers and ONE business authority:
 
-| Host state | Menu actions | What an action really does |
-|---|---|---|
-| `disabled` | Enable Web, Details | the Host's own `setEnabled(true)` |
-| `enabled` | Open Browser, Copy Link, Disable Web, Details | official authenticated URL for the explicit opener/clipboard, or `setEnabled(false)` |
-| `changing` | Details (no write) | nothing concurrent is submitted |
-| `unavailable` | Details (the reason is shown) | no implicit recovery or retry |
-| connection unreadable | the explicit unavailable statement, esc | no guessed Off, no write |
+- **PiTui**: a TYPED DEEP LINK into the ONE Settings workspace's
+  `Host · Web UI` page — the SAME screen lease, no overlay, no second Settings
+  surface. The page mounts on its first really-painted frame and the command
+  resolves only after that mount settled; a real failure closes the lease and
+  is the command's error, never a silent Rows fallback. The page's own
+  presentation contract (runtime vs next-launch authority, actions, confirm,
+  generation binding, `Esc` ladder) is owned by
+  [surface-settings.md](./surface-settings.md#web-ui-page-host); this section
+  owns only the command semantics. Direct shows the page with
+  `Unavailable · Split Host only` and no runtime action; it no longer refuses
+  the entry.
+- **TSP**: the existing native picker plus ONE read-only Details Reading over
+  the same application-level presentation request, so the action vocabulary
+  cannot fork between renderers. On a Direct backend that renderer keeps its
+  `Web frontend controls are available only in a Split Client.` receipt.
 
-Every operation is committed by the command, never by the presenter: one Host
-call, then ONE authoritative status re-read whose result is what the menu
-re-projects. Pointer activation of the short menu is the `SettingsList`
-component's own mouse contract and is delivered by the fullscreen/alt-screen
+Every operation is committed by the command, never by a presenter: one Host
+call, then ONE authoritative status re-read whose result is what the surface
+re-projects. Pointer activation is delivered by the fullscreen/alt-screen
 surface (the host enables terminal mouse reporting only there); the regular
-screen deliberately keeps the terminal's native selection behavior and has no
-overlay pointer capture, and this menu adds no custom mouse routing or fork
-divergence. A dismissal retires the menu only and never undoes a Host-accepted
-change. Open Browser issues the Client-local platform opener and only ever
-states `Opening browser…`; the authenticated URL contains the Host's official
-launch token and never enters a notice, the transcript, the Details page, a
-diagnostic or a trace. Copy Link reports only the clipboard's boolean
-acknowledgement (`Link copied` or `Clipboard unavailable`). Details is read-only
-and states the loopback Host, the current state, the frontend-only meaning of
-enable/disable, the next-launch lifetime of the preference and that the page
-opens the Web home where the user chooses a session — there is no TUI→browser
-session navigation or deep-link synthesis.
+screen deliberately keeps the terminal's native selection behavior. A
+dismissal retires the surface only and never undoes a Host-accepted change.
 
-The `Start Web automatically` row in `/settings → General` is a different
-fact with a different lifetime: it persists a PROFILE preference
-(`pi-tui-web-preferences.autoStart`, default Off, options On/Off) for the NEXT
-Split Host launch, read by the Host cold boot before Ready. Saving it never
-changes the current Host's FINAL Web state, the row never reports the current
-Web frontend state, and `/web` remains the immediate control. Saving any
-Settings value recomposes the Host profile, so the Web rows are briefly
-unloaded and re-mounted by the Host's own repair through the official
+The explicit actions are the same on both renderers. `Open in browser` asks for
+the official authenticated URL exactly once per action and hands it to the
+Client-local opener; it only ever claims `Browser open requested`, never that a
+browser page opened. `Copy access link` asks for it exactly once and reports
+only the clipboard's boolean acknowledgement (`Link copied` or `Clipboard
+unavailable`). The URL carries the Host's official launch token and never
+enters a notice, the transcript, a painted cell, a diagnostic or a trace; it is
+never cached or written to a file. `Enable Web` / `Disable Web` are the Host's
+own `setEnabled` switch: a confirmation is required before disabling, and
+disabling is the same frontend serving switch described below — it never
+revokes a Browser cookie, an existing Browser page, a Bearer token or a live
+Browser WebSocket. The listener stays `127.0.0.1`-only, and the first release
+formally supports only the trusted same-machine user (no LAN, public proxy or
+SSH tunnel guarantee).
+
+A user decision is bound to the Host it was DISPLAYED under. Every action is
+qualified by a CURRENT Host observation; a Connection generation change
+revokes the visible actions, the URL request and the pointer targets and
+re-reads before a new action is offered. A dispatched write is never cancelled
+by leaving the surface, never replayed, and never attributed from a later read:
+a lost receipt, a Host change during the request or an unperformable read-back
+is `Outcome unconfirmed` — never `Not changed`.
+
+The next-Split-Host-start preference (`pi-tui-web-preferences.autoStart`,
+default Off) is a DIFFERENT fact with a different lifetime: it is edited inside
+the same `Host · Web UI` page's `Next Host Start` section, is read only by the
+Host cold boot before Ready, and saving it never changes the current Host's
+final Web state. There is no standalone Settings row for it. Saving any Settings
+value recomposes the Host profile, so the Web rows are briefly unloaded and
+re-mounted by the Host's own repair through the official
 `app-boot/config-reload`; the final state is preserved, a browser connection may
 drop and reconnect during that window, and the preference still applies only to
 the next launch. A non-current configuration backend offers no confirmable
 candidate, and the authoritative re-read confirms only the persisted
 preference.
 
-The local ACP v1 listener is exposed through TWO independent Settings rows that
-never share one authority. `ACP Server` stays in `/settings → Tools` and is the
-RUNTIME row: its value is the LIVE listener state read from the Host's
-private `piTuiAcpAccess` service (`On`/`Off`; a bind/close in flight is
-`Changing…` and offers no candidate; an unreadable/`unavailable`/non-Split
-Host is `Unavailable`, and a Direct backend states `Unavailable — Split Host
-only`). Confirming On/Off sends exactly ONE `setEnabled`, then re-reads the
-authoritative listener state; only an agreeing re-read is `Verified`, a
-rejected or unreadable outcome is classified from a fresh read and never
-replayed. `Start ACP automatically` lives in `/settings → General` (the SAME row
-id and preference authority as before the migration) and is the PERSISTED row
-(`pi-tui-acp-preferences.autoStart`, default `Off (default)`, options On/Off,
-revision-checked user patch) that applies to the NEXT Split Host start; saving
-it never changes the current listener, and its Detail states that explicitly.
-On Direct the runtime row is a truthful Unavailable while the persisted
-preference stays editable for the Split Host the user may later start.
+The local ACP v1 listener and its next-start preference are edited in ONE
+place: `/settings → Host → ACP access`. That page owns the runtime state (the
+LIVE listener read through the Host's private `piTuiAcpAccess` service, one
+explicit `setEnabled`, one authoritative read-back) and the persisted
+`pi-tui-acp-preferences.autoStart` preference (default `Off (default)`, a
+revision-checked user patch that applies only to the NEXT Split Host start).
+The two authorities are never merged, saving the preference never changes the
+current listener, and a runtime toggle never writes it. On Direct the page
+states `Unavailable · Split Host only` and still offers the editable preference
+for the Split Host the user may start later. The page contract (phases, first
+focus, risk confirmation, Esc ladder, short/narrow behavior) is owned by
+[surface-settings.md](./surface-settings.md#acp-access-page-host); this document
+owns only the command entry and its TSP-native sibling.
 
 ## ACP quick control (`/acp`)
 
-`/acp` is ONE local, sessionless Client command that controls the Split Host's
-local ACP v1 Unix-socket listener. It never creates a Session or Agent, submits
-a prompt, opens a browser or a Host, changes the default backend or disconnects
-the TUI; on the Direct backend it answers
-`ACP server controls are available only in a Split Client.` and opens nothing.
-The menu is a SHORT operation list, never a second Settings workspace: the
-default PiTui presentation is one `app.openSettings` overlay, and the TSP
-renderer presents one native `ui.picker` plus ONE read-only Details Reading.
-Both consume the SAME application-level presentation request, so the action
-vocabulary cannot fork between renderers.
+`/acp` is ONE local, sessionless Client command that opens the Client's ACP
+listener control. It never creates a Session or Agent, submits a prompt, opens
+a browser or a Host, changes the default backend or disconnects the TUI. On the
+PiTui renderer it is a TYPED SETTINGS DEEPLINK: the command takes the SAME
+Settings workspace lease and mounts `Settings · Host · ACP access` on its first
+really-painted frame (Direct included). There is no PiTui overlay, no second
+settings screen and no silent Rows-level fallback: a mount failure closes the
+lease and is the command's real error. The TSP renderer keeps its ONE native
+`ui.picker` plus ONE read-only Details Reading over the ORIGINAL
+`AcpAccessRequest` presentation request. The two renderers do NOT share a
+presenter or an action vocabulary: the PiTui page adds Copy, the next-start
+preference and the risk confirmation, while the TSP picker keeps its own frozen
+status/enable/disable/Details actions. Their common authority is the ONE
+`AcpAccessPort` Host controller, and neither entry reaches a Host service
+directly.
 
-The menu reads the Host's current listener state on entry through the existing
-private `piTuiAcpAccess` port and offers exactly what that state admits:
+On the page the Host state admits exactly:
 
-| Host state | Menu actions | What an action really does |
+| Host state | Page actions | What an action really does |
 |---|---|---|
-| `disabled` | Enable ACP, Details | the Host's own `setEnabled(true)` |
-| `enabled` | Disable ACP, Details | the Host's own `setEnabled(false)` |
-| `changing` | Details (no write) | nothing concurrent is submitted |
-| `unavailable` | Details (the reason is shown) | no implicit recovery or retry |
-| connection unreadable | the explicit unavailable statement, esc | no guessed Off, no write |
+| `disabled` | Enable ACP, Copy client command, Refresh | the Host's own `setEnabled(true)` after ONE live preflight |
+| `enabled` | Copy client command, Disable ACP…, Refresh | the confirmation's own `setEnabled(false)` after ONE live preflight |
+| `changing` | Copy client command, Refresh (no write) | nothing concurrent is submitted |
+| `unavailable` | Copy client command, Refresh (the reason is shown) | no implicit recovery or retry |
+| connection unreadable / Direct | Copy (when the Profile is proven), Refresh | no guessed Off, no runtime write |
 
-Every operation is committed by the command, never by the presenter: one Host
-call, then ONE authoritative status re-read whose result is what the menu
-re-projects. The command binds the mutation to the Connection generation that
-produced the visible state, so an old menu cannot write to a newly connected
-Host; a refused write is stated once and never retried automatically. A
-dismissal retires the menu only and never undoes a Host-accepted change.
+Every runtime operation is committed by the page's command owner, never by a
+presenter or a cached projection: a current observation, one live preflight,
+at most ONE `setEnabled` and one authoritative re-read. The mutation is bound to
+the Connection generation that produced the visible state, so an old observation
+cannot write to a newly connected Host; a state that already reached the target
+(or is changing/unavailable) dispatches zero writes and states `Not changed`; a
+dispatched request whose receipt is lost is `Outcome unconfirmed` and is never
+retried automatically. Leaving the page or closing the workspace never undoes a
+Host-accepted change and never re-enables the listener.
 
-Details is read-only and states that the host is the local Split Host for the
-same OS user with no TCP/HTTP, the current state, that enable/disable serves or
-retires this Host's listener, that `Start ACP automatically` in
-`/settings → General` applies on the next Host start, and that closing an ACP
-View only detaches it. No socket path, credential, cookie or private bind name
-enters the menu or Details; headless endpoint discovery stays `daemon status`.
+`Copy client command` is the ONE Client-local action: it copies the official
+`dsh --profile <proven-profile> acp stdio` command with POSIX-safe quoting from
+the Profile identity this composition proved, and it requests no Host socket,
+token or process. It also works while the listener is disabled, where the page
+states the listener must be enabled before a client can connect.
 
-`/acp` and `/settings → Tools → ACP Server` share the same Host controller but
-remain independent entries: `/acp` is the immediate quick control and the
-Settings row stays the runtime control inside Settings. The persisted
-`pi-tui-acp-preferences.autoStart` preference remains a DIFFERENT authority
-(`/settings → General → Start ACP automatically`) and is never written by
-`/acp`. The TUI command never calls the daemon status HTTP route, and the daemon
-status command never opens a TUI.
+The page's `Client Setup` section carries the durable connection statement the
+retired PiTui Details overlay used to own (local Split Host, same OS user, no
+TCP/HTTP, closing an ACP View only detaches it). No socket path, credential,
+cookie or private bind name is painted or copied; headless endpoint discovery
+stays `daemon status`, and the TSP Details Reading keeps its own native text.
+
+`/acp` and `/settings → Host → ACP access` are the SAME surface on PiTui. The
+persisted `pi-tui-acp-preferences.autoStart` preference is a DIFFERENT
+authority edited inside that same page and is never written by the runtime
+toggle. The TUI command never calls the daemon status HTTP route, and the daemon
+status command never opens a TUI. The public headless `dsh --profile …
+acp status|enable|disable` CLI remains a separate entry over the same Host
+controller, not a TUI path.
 
 ## Save Location
 
@@ -673,6 +814,19 @@ The overlay requests the `88×28` wide step and subtracts those four fixed rows
 from the list's row grant, so the list keeps more rows than the old narrow step
 and no control row is clipped at `min(terminal, 88×28)`.
 
+A Remote first-owner activation — including the published-but-not-ready window —
+is NOT a stable sessionless surface. While it is in flight, every Footer/TSP UI
+entry refuses synchronously with one `Preparing session…` notice: no panel, no
+directory read, no queued auto-open. The typed `/model`/`/preset` keep waiting
+for the exact activation settlement. Only a PROVEN `refused` activation may fall
+back to the true sessionless default capability for `/model`; `/preset` keeps
+its own policy. An `unknown` or
+`published-error` settlement must not, because a global-default save cannot
+stand in for an uncertain create. A session transition that is replacing a
+sessionless surface — including an accepted `/new` still in its pre-gate
+Workspace preflight, before the transition gate starts — refuses the same UI
+entry, and a sessionless apply is refused before any token/intent/write.
+
 Keyboard is a three-zone state machine over the SAME component:
 
 - **Models** (initial): `↑/↓/PageUp/PageDown` and typing stay the list's;
@@ -710,6 +864,21 @@ the seat safely without claiming the write landed, and a `stale` authority
 (superseded Session / lost Connection) retires it automatically; a transiently
 `unavailable` readback stays `Checking…` but remains exitable.
 
+**Pending model writes and sessionless dismissal.** Pending Team writes offer no
+second commit, and a LIVE in-flight model apply offers no second commit or
+cancellation action. A SESSIONLESS model-default save is different: its panel is
+presentation over an already-dispatched raw write, so the full panel keeps its
+existing `Close [Esc]` — keyboard and the complete painted Fullscreen span
+only — to dismiss the panel. Closing never cancels, aborts or retries the Host
+write and never clears the pending tracker. The SAME Remote runner refuses a
+SECOND sessionless default apply while that raw write is unsettled, with one
+visible `A model default save is still pending…` notice; opening to browse stays
+allowed. A stale panel (owner/generation replaced) is retired synchronously at
+publication and never keeps keys, pointer or a late close claim; a
+same-generation port-superseded result also retires ONLY its own panel through
+the slot-identity closer, never a successor. The command itself emits no
+notice or repaint for a superseded result.
+
 The Fullscreen pointer contract follows the same last-painted-frame rule:
 complete visible Team `On`/`Off` tokens, Effort candidates and currently reachable
 Action Bar spans are hittable. The bar replays the existing keyboard handlers:
@@ -717,7 +886,9 @@ Models offers `Effort [Enter]` or `Select [Enter]` for a valid selected route an
 `Close [Esc]`; Effort offers `Select [Enter]` and `Back [Esc]`; Team offers
 `Toggle [Enter]`, a failed write's `Retry [Enter]`, or an unknown outcome's
 read-only `Recheck [R]`, plus `Back [Esc]`. Pending Team writes offer no second
-commit, and an in-flight model apply offers no commit or cancellation action.
+commit, a LIVE in-flight model apply offers no commit or cancellation action,
+and a sessionless pending default save keeps only its one `Close [Esc]`
+dismissal (see above).
 Loading, error and non-model rows never offer model selection or a catalog Retry.
 When the list or Effort strip is not granted by a short row budget, its hidden
 model/Effort commit action is not offered; a visible Team row keeps only its own

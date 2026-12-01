@@ -26,6 +26,7 @@ function folder(workspaceId: string, expanded: boolean): WorkspaceBrowserRow {
     total: 1,
     needs: 0,
     working: 0,
+    unread: 0,
     expanded,
     current: false,
     next: false,
@@ -55,6 +56,7 @@ test('an expanded official Folder grows its first-child New row and keeps every 
     kind: 'newSession',
     id: 'action:new-session:ws-a',
     workspaceId: 'ws-a',
+    current: false,
   })
   // Every shared row keeps its own id and order; only PiTUI rows are added.
   const shared = rows.filter(row => row.kind === 'folder' || row.kind === 'session' || row.kind === 'showMore')
@@ -111,4 +113,33 @@ test('the adapter is a pure wrapper around the shared visible rows', () => {
   // The TSP Native Picker consumes the shared Folder/Session/Show-more rows;
   // this adapter adds no PiTUI kind to that shared union.
   assert.deepEqual(rows.map(row => row.kind), ['addDirectory', 'folder', 'showMore'])
+})
+
+test('only the proved hidden-current Workspace marks its EXISTING New row', () => {
+  const base: WorkspaceBrowserRow[] = [folder('ws-a', true), folder('ws-b', true)]
+  const rows = projectPiTuiWorkspaceTree(base, official('ws-a', 'ws-b'), {
+    mode: 'browse',
+    canAddDirectory: false,
+    canNewSession: true,
+    currentQuietBlankWorkspaceId: 'ws-b',
+  })
+  assert.deepEqual(rows.filter(row => row.kind === 'newSession').map(row => ({
+    workspaceId: row.kind === 'newSession' ? row.workspaceId : undefined,
+    current: row.kind === 'newSession' ? row.current : undefined,
+    id: row.id,
+  })), [
+    { workspaceId: 'ws-a', current: false, id: 'action:new-session:ws-a' },
+    { workspaceId: 'ws-b', current: true, id: 'action:new-session:ws-b' },
+  ])
+  // The marker adds no second row and no hidden Session id.
+  assert.equal(rows.filter(row => row.kind === 'newSession').length, 2)
+  assert.ok(rows.every(row => row.kind !== 'session'))
+  // A collapsed Workspace has no visible New row, so its marker cannot exist.
+  const collapsed = projectPiTuiWorkspaceTree([folder('ws-b', false)], official('ws-b'), {
+    mode: 'browse',
+    canAddDirectory: false,
+    canNewSession: true,
+    currentQuietBlankWorkspaceId: 'ws-b',
+  })
+  assert.equal(collapsed.filter(row => row.kind === 'newSession').length, 0)
 })

@@ -1,6 +1,7 @@
 /** Internal read-only Session Browser contract shared by the app read owner and TSP presenter. */
 import type { SessionSummary } from '../../runtime/session-reader-port.ts'
-import type { SessionActivityFact, SessionWorkspaceFact } from '../../runtime/session-workspace-facts-port.ts'
+import type { SessionActivityFact, SessionInspectorData, SessionWorkspaceFact } from '../../runtime/session-workspace-facts-port.ts'
+import type { SessionBrowserStatusRow, SessionBrowserStatusSnapshot } from '../../runtime/session-browser-status.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
 
 export interface SessionBrowserWorkspaceMetadata {
@@ -12,6 +13,106 @@ export interface SessionBrowserWorkspaceMetadata {
 export type SessionBrowserRow = SessionSummary & {
   readonly title?: string
   readonly workspace?: SessionBrowserWorkspaceMetadata
+}
+
+export type SessionBrowserPriority = 'needs' | 'working' | 'unread' | 'recent'
+export type SessionBrowserPending =
+  | 'question'
+  | 'approval'
+  | 'plan-review'
+  | 'late-answer'
+  | 'none'
+  | 'unknown'
+  | 'unavailable'
+  | 'denied'
+  | 'unverified'
+
+export interface SessionBrowserRowClassification {
+  readonly priority: SessionBrowserPriority
+  readonly pending: SessionBrowserPending
+  /** The parent's own official running fact; never copied from a child. */
+  readonly running: boolean | undefined
+  /** Proven DIRECT local child running count of a live parent; unknown when absent. */
+  readonly childRunning: number | undefined
+  /** Client-root unread bit for a real running→idle of a non-current Session. */
+  readonly completionUnread: boolean
+  readonly answerable: boolean
+  readonly source: SessionActivityFact['attentionSourceState']
+  readonly browseEligible: boolean
+  readonly searchEligible: boolean
+}
+
+/** Whether the Client-root eligibility proves THIS Client may answer the
+ * pending candidate the Host reported for `sessionId`. */
+function classifyLiveEligibility(
+  sessionId: string,
+  eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
+): { readonly pending: SessionBrowserPending; readonly answerable: boolean } {
+  const live = eligibility?.filter(entry => entry.live && entry.sessionId === sessionId) ?? []
+  if (live.some(entry => entry.kind === 'approval')) return { pending: 'approval', answerable: true }
+  const questions = live.filter(entry => entry.kind === 'question')
+  if (questions.length === 0) return { pending: 'unknown', answerable: false }
+  const pending = questions.every(entry => entry.subtype === 'plan-review') ? 'plan-review' : 'question'
+  return { pending, answerable: true }
+}
+
+function classifyPending(
+  activity: SessionActivityFact | undefined,
+  eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
+): { readonly pending: SessionBrowserPending; readonly answerable: boolean } {
+  if (activity === undefined) return { pending: 'unknown', answerable: false }
+  const { attention, attentionSourceState, continuedQuestionCallIds } = activity
+  // A continued candidate is the only Activity-derived answerability. Its exact
+  // cut proves no same-call queued reply; the existing interaction owner still
+  // re-authorizes the actual answer after navigation.
+  const continued = attentionSourceState === 'known'
+    && (attention === 'question' || attention === 'plan-review')
+    && (continuedQuestionCallIds?.length ?? 0) > 0
+  if (continued && eligibility !== undefined) return { pending: 'late-answer', answerable: true }
+  if (attention === 'none') {
+    return { pending: attentionSourceState === 'known' ? 'none' : attentionSourceState, answerable: false }
+  }
+  if (attention === 'unknown') {
+    return { pending: attentionSourceState === 'known' ? 'unknown' : attentionSourceState, answerable: false }
+  }
+  return { pending: 'unverified', answerable: false }
+}
+
+/** The ONE pure Session Browser admission/classification policy.
+ *
+ * `activity` must be the exact accepted sample for this row and roster
+ * revision. Search deliberately does not use Activity: every known blank is
+ * excluded from an ordinary query, while Browse retains a proved Needs/Working
+ * row as a real active-session exception. */
+export function classifySessionBrowserRow(
+  row: Pick<SessionBrowserRow, 'id' | 'origin' | 'blank'>,
+  activity: SessionActivityFact | undefined,
+  eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
+  status?: SessionBrowserStatusRow | undefined,
+): SessionBrowserRowClassification {
+  const exactActivity = activity?.sessionId === row.id ? activity : undefined
+  const exactStatus = status?.sessionId === row.id ? status : undefined
+  const live = classifyLiveEligibility(row.id, eligibility)
+  const derived = classifyPending(exactActivity, eligibility)
+  const pending = live.answerable ? live.pending : derived.pending
+  const answerable = live.answerable || derived.answerable
+  const childRunning = exactActivity?.runningChildren
+  const completionUnread = exactStatus?.completionUnread === true
+  // The accepted Activity sample is the single parent-running authority. The
+  // root view only supplies predecessor/unread and child positives.
+  const working = exactActivity?.running === true || (childRunning ?? 0) > 0
+  const normal = row.origin !== 'subagent'
+  return {
+    priority: answerable ? 'needs' : working ? 'working' : completionUnread ? 'unread' : 'recent',
+    pending,
+    running: exactActivity?.running,
+    childRunning,
+    completionUnread,
+    answerable,
+    source: exactActivity?.attentionSourceState ?? 'unknown',
+    browseEligible: normal && (row.blank !== true || answerable || working),
+    searchEligible: normal && row.blank !== true,
+  }
 }
 
 export type SessionBrowserListState = 'loading' | 'ready' | 'empty' | 'unavailable' | 'error'
@@ -32,6 +133,9 @@ export interface SessionBrowserSearchResult {
 export interface SessionBrowserAnswerEligibility {
   readonly sessionId: string
   readonly kind: 'question' | 'approval'
+  /** Present only when the invocation's own non-empty question batch is wholly
+   *  plan-review. It adds no label, payload or answer authority. */
+  readonly subtype?: 'plan-review'
   readonly live: true
 }
 
@@ -49,6 +153,26 @@ export interface SessionBrowserWorkspaceSnapshot {
   readonly activityError?: string
 }
 
+/** The renderer's ONE real painted typed Session selection, with the actual
+ *  Browse/Search mode that painted it. There is one selection, never a second
+ *  store: the owner uses the provenance ONLY to validate that a Search target
+ *  is still an accepted result (a Browse target is validated against the main
+ *  roster). A query string alone cannot prove the mode: PiTUI keeps its query
+ *  when Esc returns to Browse. */
+export interface SessionInspectorSelection {
+  readonly sessionId: string
+  readonly origin: 'browse' | 'search'
+}
+
+/** The ONE selected-Session Inspector state of an open renderer. A presenter
+ *  must match `sessionId` against the CURRENT typed selection before presenting
+ *  it; an old exact cut is `refreshing` rather than a current-live claim. The
+ *  data is display-only: it never supplies write, Resume or lifecycle authority. */
+export type SessionInspectorSnapshot =
+  | { readonly sessionId: string; readonly state: 'loading' }
+  | { readonly sessionId: string; readonly state: 'ready'; readonly data: SessionInspectorData; readonly refreshing: boolean }
+  | { readonly sessionId: string; readonly state: 'unavailable' | 'denied' | 'migration-required' | 'error'; readonly message: string }
+
 /** Detached state produced only by SessionReader.list/projectionBatch/search. */
 export interface SessionBrowserReadSnapshot {
   readonly listState: SessionBrowserListState
@@ -63,6 +187,11 @@ export interface SessionBrowserReadSnapshot {
    *  batch, a search update or a repaint never does. The PiTUI Session
    *  Workspace keys its ONE Activity sample on this value. */
   readonly listRevision: number
+  /** The Client-root read-only status projection borrowed by this open. */
+  readonly status?: SessionBrowserStatusSnapshot
+  /** The ONE selected-Session Inspector cut, absent when no Session target is
+   *  selected (never a stats map for the whole roster). */
+  readonly inspector?: SessionInspectorSnapshot
   readonly workspace?: SessionBrowserWorkspaceSnapshot
   readonly listError?: string
   readonly projectionError?: string
@@ -101,6 +230,13 @@ export type SessionBrowserNewSessionSettlement =
   | { readonly kind: 'not-committed' }
   | { readonly kind: 'cancelled' }
 
+export interface SessionBrowserAddDirectoryOptions {
+  /** True only when invoked from the sessionless `Choose workspace` chooser's
+   *  explicit Verify gesture (equivalent to explicit Use); ordinary Browser
+   *  Add leaves this unset/false and never creates a Session. */
+  readonly activateOnSuccess?: boolean
+}
+
 export interface SessionBrowserPanelRequest {
   readonly subject: SessionBrowserSubject
   readonly initialDirectoryChooser?: boolean
@@ -110,19 +246,36 @@ export interface SessionBrowserPanelRequest {
   readonly onResumeIntent: (intent: SessionBrowserResumeIntent) => void
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onNewSession?: (workspaceId: string, settle?: (outcome: SessionBrowserNewSessionSettlement) => void) => void
-  readonly onAddDirectory?: (path: string, settle: (outcome: SessionBrowserDirectorySettlement) => void) => void
+  readonly onAddDirectory?: (
+    path: string,
+    settle: (outcome: SessionBrowserDirectorySettlement) => void,
+    options?: SessionBrowserAddDirectoryOptions,
+  ) => void
   /** Session Workspace PR3: the ONE read-only Host directory browse seam.
    *  Present ONLY when the composing renderer really supports the inline Host
    *  completion; an absent callback is not wrapped into a fake reader. The
    *  TSP native presentation never receives it. */
   readonly onListDirectory?: HostDirectoryBrowsePort['list']
+  /** The renderer's ONE real typed selection report, emitted from a committed
+   *  frame's painted rows only, with Browse/Search provenance. The SAME admitted
+   *  id stays reported while its read-only Inspector identity page is painted;
+   *  `undefined` clears. Optional solely for presenters/fixtures without the
+   *  seam; both production renderers forward it. */
+  readonly onInspectorSelection?: (selection: SessionInspectorSelection | undefined) => void
   readonly onClose: () => void
 }
 
 export interface SessionBrowserPanelHandle {
   isDisposed(): boolean
-  /** Ordinary snapshots update results; only this one-shot option may seed editor text. */
-  setSnapshot(snapshot: SessionBrowserReadSnapshot, options?: { readonly initialQuery?: string }): void
+  /** Ordinary snapshots update results; only this one-shot option may seed
+   *  editor text. `inspectorOnly` marks a publication whose ONLY changed field
+   *  is the selected-Session Inspector data: a presenter with a visible consumer
+   *  repaints presentation-only (no semantic target/action revision); a presenter
+   *  with nothing visibly affected need not render. */
+  setSnapshot(snapshot: SessionBrowserReadSnapshot, options?: {
+    readonly initialQuery?: string
+    readonly inspectorOnly?: boolean
+  }): void
   close(): void
 }
 

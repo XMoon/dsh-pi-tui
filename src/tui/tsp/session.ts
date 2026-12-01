@@ -53,6 +53,7 @@ import {
 import type { WorkflowMemberView, WorkflowRunId, WorkflowRunStatus } from '../../domain/transcript/workflow-projection.ts'
 import { TSP_WORKFLOW_BROWSE_ACTION } from './workflow-actions.ts'
 import { createHistoryRecallScope } from '../../client/history/recall-scope.ts'
+import type { InputMemoryRecall } from '../../client/history/memory-recall.ts'
 import type {
   DisplayDockNotice,
   DisplayStatusFacts,
@@ -122,12 +123,13 @@ import { runSyncDisposalSteps } from '../../runtime/process/disposal.ts'
 import type { TaskPanelItem } from '../../app/surface/task-presentation.ts'
 import type { PendingInputPresentation, PendingTailRow, QueueItem } from '../../app/surface/pending-presentation.ts'
 import { projectTranscriptStructure } from '../transcript/structure.ts'
-import { consecutiveTurnGroup, focusProjectionTurnOf, projectFocus, type FocusProjectedBlock } from '../transcript/focus-projection.ts'
+import { focusMaterializedMessages, focusProjectionTurnOf, projectFocus, type FocusProjectedBlock } from '../transcript/focus-projection.ts'
 import { FocusTimingStore } from '../transcript/focus-timing.ts'
 import type { DisplayState } from '../../domain/display/preset.ts'
 import type { ToolPresenter } from '../transcript/tool-presentation.ts'
 import type { TranscriptMessage, TranscriptToolMessage, TurnActivity } from '../../domain/transcript/types.ts'
-import { isSurfacedInteractionTool } from '../../domain/transcript/semantics.ts'
+import { isPtcImageContext } from '../../domain/transcript/context-semantics.ts'
+import { isSurfacedInteractionTool, transcriptTurnOf } from '../../domain/transcript/semantics.ts'
 import type { TranscriptWindowState } from '../../domain/transcript/window.ts'
 import type { TodoItem, TranscriptSearchPresentation } from '../../tui-app.ts'
 import type { StreamingToolPreview } from '../../app/surface/streaming-tool-preparing.ts'
@@ -273,8 +275,9 @@ export interface TspInputHandlers {
   exit(): void
   /**
    * M6 UX PR1: the LIVE authoritative activity fact for the raw exit keys.
-   * Ctrl+C cancels once while `working`, refuses to arm while `unknown`, and
-   * keeps the same-key double press while `idle`. Optional: a mount without it
+   * Ctrl+C clears an editable draft first; without one it cancels once while
+   * `working`, refuses to arm while `unknown`, and keeps the same-key double
+   * press while `idle`. Optional: a mount without it
    * keeps the historical cancel-only Ctrl+C; the empty-draft Ctrl+D always
    * keeps the product same-key double press.
    */
@@ -478,6 +481,13 @@ export interface TspRendererOptions {
    * action. Absent = no queue-open key (the Dock shows `Manage` only).
    */
   readonly queueOpenKeys?: () => readonly string[]
+  /**
+   * Feature History PR2-A: the Split/Daemon Client root's process-lifetime
+   * input-recall memory. When present the composer's ↑/↓ reads THAT snapshot
+   * and this mount creates no scope kernel; absent (Direct) keeps the existing
+   * mount-private kernel unchanged.
+   */
+  readonly inputRecall?: InputMemoryRecall
   /**
    * PR-B1: the presentation bridge over the REGISTERED tool definitions (the
    * SAME bridge the PiTui renderer consumes). It is consulted ONLY to decide
@@ -966,8 +976,18 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
    * through the existing display seam. I-A added no visible recall surface;
    * TSP I-B made the composer's ↑/↓ read exactly this projection — the composer
    * owns only the short-lived browse position and the draft it replaced.
+   * Feature History PR2-A: absent when the Split Client injected its process
+   * memory — that backend has no leased occurrences, settlements or reseeds to
+   * reconcile, so it owns no kernel at all.
    */
-  const historyRecall = createHistoryRecallScope()
+  const historyRecall = options.inputRecall === undefined ? createHistoryRecallScope() : undefined
+  /**
+   * Feature History PR2-A: the SELECTED recall authority's newest-first
+   * projection. The Split Client's process memory is the owner across mounts
+   * (a same-PID HMR replacement reads the SAME object); Direct keeps this
+   * mount's kernel. Exactly one of the two exists.
+   */
+  const recallSnapshot = (): readonly string[] => options.inputRecall?.snapshot() ?? historyRecall!.snapshot()
   /**
    * PR2: the live submission attempt freezing the composer, or undefined.
    * Set ONLY by the application's `holdSubmission` (through the composer
@@ -993,9 +1013,10 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     },
     notify: (text, kind) => display.notify(text, kind),
   }, {
-    // The recall read is the mount's own kernel snapshot — no second history
+    // The recall read is the SELECTED authority's snapshot — the Split
+    // Client's process memory or this mount's own kernel. No second history
     // source, no file handle, no Session filter invented here.
-    entries: () => historyRecall.snapshot(),
+    entries: () => recallSnapshot(),
     // The SAME two application admissions a submission consults, read off the
     // CURRENT bound handlers (never a boot-time capture) and only when the
     // composer is about to replace a live draft with a recalled row. A refusal
@@ -1496,6 +1517,23 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
    *  close times only; no mirror stats authority or second window owner. */
   let lastWindowState: (TranscriptWindowState & { firstTurn?: number; lastTurn?: number; hasNewer?: boolean }) | undefined
   let lastTurnActivities: ReadonlyMap<number, TurnActivity> | undefined
+  /**
+   * The ONE derived collapsed-Focus visibility index of the CURRENT committed
+   * transcript publication. It is a disposable memo over the shared
+   * `projectFocus` result for search ancestry, never a second disclosure
+   * authority: it is rebuilt when the publication epoch or the authoritative
+   * activity map changes, so a row that mutates in place (or a late
+   * continuation that reflows a command) can never keep a stale verdict.
+   */
+  let collapsedFocusVisible: {
+    readonly publication: number
+    readonly activities: ReadonlyMap<number, TurnActivity>
+    readonly visible: ReadonlySet<TranscriptMessage>
+    readonly materialized: ReadonlySet<TranscriptMessage>
+  } | undefined
+  /** Increments on every committed transcript publication (a dropped stale
+   * frame does not count). The visibility memo above is keyed by it. */
+  let transcriptPublicationEpoch = 0
   /** The ONE renderer-local Focus Turn disclosure owner set. Separate
    *  occurrence node keys are derived from the projected owner object; the
    *  semantic open decision remains the turn number. */
@@ -2368,6 +2406,13 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
         if (message.content !== undefined) pushBodyImages(message.content)
         return
       }
+      if (message.kind === 'system') {
+        // PTC image-bearing injected Context is a media-carrying row exactly
+        // like the three message roles; a text-only Context carries no
+        // content and is never read.
+        if (isPtcImageContext(message)) pushBodyImages(message.content)
+        return
+      }
       if (message.kind !== 'tool') return
       for (const block of toolRowImageBlocks(message)) push(block.attachment)
       for (const child of message.subCalls ?? []) {
@@ -3142,16 +3187,38 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // target never needed (Finding 5). The ancestry test is the projection's own
     // collapsed-Focus disposition — the SAME authority that decides what the
     // Thought hides — never a second classifier.
-    if ('turn' in message && focusRootHides(message)) focusTurns.add(message.turn)
+    const turn = transcriptTurnOf(message)
+    if (turn !== undefined && focusRootHides(message)) focusTurns.add(turn)
     // Work spans / clusters that really CONTAIN the message in this projection.
     // The membership authority is the SAME canonical structure the mapper uses:
     // a snapshot-only Context cluster nested INSIDE a Work span makes its members
     // belong to BOTH ancestors, so the walk covers `span.parts` (not only direct
     // message parts) and the top-level cluster blocks.
     const structure = projectTranscriptStructure(lastMessages)
+    // In Focus, a canonical Work emitted raw by a fail-open region has no
+    // materialized header: it must not mint a temporary Work grant. Derive the
+    // materialized owners from the SAME expanded projection the mapper uses.
+    const focusMaterializedWorkOwners = options.displayState?.preset === 'focus'
+      && lastTurnActivities !== undefined
+      ? new Set<TranscriptMessage>()
+      : undefined
+    if (focusMaterializedWorkOwners !== undefined && lastTurnActivities !== undefined) {
+      // The ACTUAL current root scope: the manual roots plus the root this
+      // navigation really needs. A root the search does not grant is not part
+      // of the projection, so a raw-visible post-fence row cannot borrow its
+      // canonical Work. Conversely, a root granted for a hidden target makes
+      // the real Work headers materialize and those owners are granted below.
+      const focusScope = new Set(expandedFocusTurns)
+      for (const grantedTurn of focusTurns) focusScope.add(grantedTurn)
+      for (const block of projectFocus(lastMessages, lastTurnActivities, focusScope, true)) {
+        if (block.kind === 'work') focusMaterializedWorkOwners.add(block.span.owner)
+      }
+    }
     for (const block of structure) {
       if (block.kind === 'work') {
         if (!workSpanContains(block.span, message)) continue
+        if (focusMaterializedWorkOwners !== undefined
+          && !focusMaterializedWorkOwners.has(block.span.owner)) continue
         workOwners.add(block.span.owner)
         continue
       }
@@ -3225,25 +3292,29 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     if (options.displayState?.preset !== 'focus') return false
     const activities = lastTurnActivities
     if (activities === undefined) return false
-    const turn = focusProjectionTurnOf(message)
-    if (turn === undefined) return false
-    // ONE turn's own group, never the whole loaded history: the probe asks about
-    // a single row, so projecting every other turn's Thought is pure waste (and
-    // it ran on every query keystroke). `consecutiveTurnGroup` is the SAME
-    // segmentation `projectFocus` walks, so the slice cannot disagree with it.
-    const start = lastMessages.indexOf(message)
-    if (start < 0) return false
-    let groupStart = start
-    while (groupStart > 0 && focusProjectionTurnOf(lastMessages[groupStart - 1]!) === turn) groupStart -= 1
-    const group = consecutiveTurnGroup(lastMessages, groupStart, turn)
-    const visible = new Set<TranscriptMessage>()
-    for (const block of projectFocus(group, activities, EMPTY_PROBE_TURNS, true)) {
-      if (block.kind === 'message') visible.add(block.message)
-      else if (block.kind === 'work') {
-        for (const part of block.span.parts) if (part.kind === 'message') visible.add(part.message)
+    // A turn-less control row is never hidden by a Thought root: it is
+    // standalone evidence (or a visible bridge member), so it needs no grant.
+    if (focusProjectionTurnOf(message) === undefined) return false
+    // ONE derived visibility index per committed publication: the SAME shared
+    // projection the mapper consumes, looked up in O(1) per query. A local
+    // per-row group slice would disagree with the region policy as soon as a
+    // command bridges two runs of one Turn.
+    let visibleIndex = collapsedFocusVisible
+    if (visibleIndex === undefined
+      || visibleIndex.publication !== transcriptPublicationEpoch
+      || visibleIndex.activities !== activities) {
+      const visible = new Set<TranscriptMessage>()
+      for (const block of projectFocus(lastMessages, activities, EMPTY_PROBE_TURNS, true)) {
+        if (block.kind === 'message') visible.add(block.message)
       }
+      // A hidden row is recoverable only when the ACTUAL expanded projection can
+      // materialize it; a suppressed pending/final row stays source-only and
+      // must not mint a temporary root grant.
+      const materialized = focusMaterializedMessages(lastMessages, activities)
+      visibleIndex = { publication: transcriptPublicationEpoch, activities, visible, materialized }
+      collapsedFocusVisible = visibleIndex
     }
-    return !visible.has(message)
+    return !visibleIndex.visible.has(message) && visibleIndex.materialized.has(message)
   }
   const EMPTY_PROBE_TURNS: ReadonlySet<number> = new Set()
 
@@ -3576,9 +3647,14 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
         continue
       }
       if (block.kind === 'message') {
+        // Only SEMANTIC Thought descendants reset with the root: a persistent
+        // row that is merely physically nested below it (command, user,
+        // surfaced Context, attention diagnostic, committed answer) keeps its
+        // own disclosure. The projection's canonical `containerPath` — not the
+        // physical owner mark alone — is that ancestry.
         const rootOwner = block.focusPresentationOwner
         const turn = rootOwner === undefined ? undefined : focusRootTurnByOwner.get(rootOwner)
-        if (turn !== undefined) collectFocusInnerMessage(block.message, turn)
+        if (turn !== undefined && block.containerPath !== undefined) collectFocusInnerMessage(block.message, turn)
         continue
       }
       const key = `${scopePrefix}work-${scopeKeys.keyFor(block.span.owner)}`
@@ -4037,6 +4113,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // the RETIRED source is dropped (it reads the old fold — its rows can
     // never lift the Loading state).
     if (retiredSource !== undefined && source === retiredSource) return
+    transcriptPublicationEpoch += 1
     // TSP-7 Welcome D: the eligibility travels with THIS commit only. A frame
     // the fence already rejected carries none, and an ABSENT argument is never
     // an invitation — it leaves the formal state alone (the initial state is
@@ -4348,6 +4425,15 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // transcript — the Loading frame shows NO native status row, so an old
       // permission/cwd/usage fact can never sit beside the incoming subject.
       presentedStatus = undefined
+      // The outgoing subject's LEGACY Dock facts retire with it: the Loading
+      // frame must not paint the previous Session's title, todo summary or
+      // compaction label. They are renderer-local projections of the retired
+      // owner; the incoming subject's own `commitStatusFacts` re-populates
+      // them, and the hydrate-tail `resetSessionFacts()` (a same-subject
+      // clear) keeps those new values.
+      statusFacts.sessionTitle = undefined
+      statusFacts.todos = undefined
+      statusFacts.compactionPhase = undefined
       // PR-C (external review r3): the outgoing subject's busy lifetime dies
       // with it — the incoming subject's first busy edge mints a fresh Stop
       // identity even though the serial is renderer-local.
@@ -4406,8 +4492,26 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // either down. Only the editor's positional recall browse is invalidated,
       // because its indices point at the replaced projection. Pure state.
       if (disposed) return
+      // Feature History PR2-A: the Split Client has no scoped kernel to reseed
+      // and no external recall import entry — the process memory is written by
+      // real admitted inputs alone. The composer seat stays untouched.
+      if (historyRecall === undefined) return
       composer.reseatRecallAfterReseed()
       historyRecall.reset(entries, owner, writeIds)
+    },
+    reseedInputRecall() {
+      // The application's root recall memory already committed the merged
+      // projection; reseat only the composer's local browse indices (the live
+      // `entries` getter reads the same authority on demand). Pure state.
+      if (disposed) return
+      if (historyRecall === undefined) composer.reseatRecallAfterReseed()
+    },
+    resetInputRecallScope() {
+      // A real carrier/Session scope change invalidates the composer's
+      // positional recall browse before a new seed exists. The live entries
+      // getter already reads the cleared root; no second memory is created.
+      if (disposed) return
+      composer.invalidateRecallNavigation()
     },
     beginInputHistoryScope(owner) {
       // TSP I-A: the formal Session publication the application already owns.
@@ -4422,7 +4526,9 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // TSP I-E: a newly published Owner retires the card before any older
       // subject's rows could be restored into the incoming one.
       historySearch?.retire()
-      historyRecall.begin(owner)
+      // Feature History PR2-A: the process memory is NOT a Session scope, so a
+      // publication keeps the same list — only the browse positions above die.
+      historyRecall?.begin(owner)
     },
     settleScopeInput(settlement) {
       // TSP I-A: the row owner's synchronous append/skip report, in append
@@ -4431,7 +4537,9 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // reading is the projection of the moment, and a settlement only updates
       // the ledger the NEXT reseed reconciles with.
       if (disposed) return
-      historyRecall.settle(settlement)
+      // Feature History PR2-A: the Split Client writer reports no occurrence
+      // into a process memory (there is no scope ledger to reconcile).
+      historyRecall?.settle(settlement)
     },
     setSearchResult() {
       // Search chrome is PiTui-only (input-gated); nothing to present.
@@ -4526,12 +4634,12 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
   type RawExitIdentity = 'interrupt' | 'exit'
   /**
    * M6 UX PR1: the ONE armed raw exit key (Ctrl+C while idle / Ctrl+D on an
-   * empty draft). Only the SAME key inside the 1.5 s window confirms; any
+   * empty draft). Only the SAME key inside the 3 s window confirms; any
    * other key disarms, and an expired arm is simply replaced.
    */
   let lastExitKey: { readonly identity: RawExitIdentity; readonly at: number } | undefined
   /** M6 UX PR1: the raw exit-key confirmation window (same as PiTui's). */
-  const RAW_EXIT_CONFIRM_WINDOW_MS = 1500
+  const RAW_EXIT_CONFIRM_WINDOW_MS = 3000
   let inputBound = false
   /** The bound application input handlers (B1: editor-local + lifecycle). */
   let boundHandlers: TspInputHandlers | undefined
@@ -4798,9 +4906,15 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // Session, the draft restored), so accepting such a line into the recall
     // would advertise a submission that cannot run. The submission itself
     // still takes its ORIGINAL path either way.
-    const scopeToken = serializedDraft.startsWith('!') || !handlers.shouldRememberInput(serializedDraft)
-      ? undefined
-      : historyRecall.rememberAccepted(serializedDraft)
+    const eligible = !serializedDraft.startsWith('!') && handlers.shouldRememberInput(serializedDraft)
+    let scopeToken: number | undefined
+    if (eligible) {
+      // Feature History PR2-A: the Split Client's process memory has no leased
+      // occurrence to settle later — the accepted legacy gesture is committed
+      // here, once, and carries no token into the write owner.
+      if (options.inputRecall === undefined) scopeToken = historyRecall!.rememberAccepted(serializedDraft)
+      else options.inputRecall.remember(serializedDraft)
+    }
     composer.setDraft('')
     handlers.submit(serializedDraft, gesture, scopeToken)
   }
@@ -4836,8 +4950,8 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
   }
 
   /**
-   * PR-C (TSP-7): the Stop click — the EXISTING cancel intent, exactly like
-   * Ctrl+C. It re-checks the busy fact at click time (a one-frame-old painted
+   * PR-C (TSP-7): the Stop click — the EXISTING cancel intent, like Escape.
+   * It re-checks the busy fact at click time (a one-frame-old painted
    * button must never cancel a NEW session's run) and never reads or writes
    * the draft.
    */
@@ -5564,8 +5678,10 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // must reach the original interrupt/cancel owner exactly once. The card
     // retires itself first so no stale query survives the interrupt, and the
     // key then falls through the ladder unchanged.
+    let forwardedSearchCancel = false
     if (transcriptSearch?.isOpen() === true) {
       if (transcriptSearch.handleKey(key)) return false
+      forwardedSearchCancel = true
     }
     // 4. `Alt+Q` (PR3-B B3 §3.8): the inspection entry for parked continued
     //    Questions — only with no modal and outside the hydration window (the
@@ -5584,25 +5700,34 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     //    unconditional exit. Interrupting a live Agent must not kill the
     //    TUI. The composer's exit-empty (below) is the only exit gesture.
     if (key.ctrl === true && key.name === 'c') {
-      // Ctrl+C always belongs to the original cancel owner; the local menu
-      // expansion is revoked without consuming the intent.
+      // Remember whether a menu owned this gesture before retiring it. The
+      // underlying draft is not that menu's input.
+      const menuOwnedKey = modelQuick?.isOpen() === true || permissionMenuOpen
+      // Revoke the local menu expansion without consuming the intent.
       if (closePermissionMenu()) render()
       // TSP-7 PR-G: the same for the quick menu — its interaction identity goes
       // first (with the frame that shows it), and the cancel intent still
       // reaches its original owner unchanged.
       retireQuickMenu()
-      // TSP I-C/I-D: the same rule for the candidate list — the popup retires
-      // FIRST and the cancel intent still reaches its original owner exactly
-      // once. An open list never turns Ctrl+C into a no-op. The frame is owed
+      // TSP I-C/I-D: retire the candidate list before applying the draft/exit
+      // ladder exactly once. An open list never turns Ctrl+C into a no-op.
+      // The frame is owed
       // only when a list actually went away (the Permission menu's own shape).
       if (completion.retire()) render()
-      // M6 UX PR1: the DEFAULT Ctrl+C is the ONE busy-cancel key. Working:
-      // cancel ONCE through the existing application path, never arm an exit.
-      // Unknown: refuse to arm and state the unobservable fact. Idle: keep the
-      // same-key 1.5 s double-press exit (no immediate cancel).
       const activity = handlers.sessionActivity?.()
-      // A mount without the live fact keeps the historical cancel-only Ctrl+C
-      // (never an unconfirmed exit); the production composition always binds it.
+      // Only the editable base composer may clear its draft. A forwarded
+      // Search cancel or a higher presenter must not edit a hidden draft;
+      // hydration and a held submission also keep their document intact.
+      // Without the live activity fact retain the legacy cancel-only route.
+      if (activity !== undefined && !forwardedSearchCancel && !menuOwnedKey
+        && composerActionsAdmitted() && !historyHoldsComposerSeat()
+        && webPicker?.isOpen() !== true && acpPicker?.isOpen() !== true
+        && !composerHeld() && composer.state().text !== '') {
+        composer.clearDraftStateOnly()
+        lastExitKey = activity === 'idle' ? { identity: 'interrupt', at } : undefined
+        render()
+        return false
+      }
       if (activity === 'working' || activity === undefined) {
         lastExitKey = undefined
         handlers.cancel()
@@ -5611,16 +5736,6 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       if (activity === 'unknown') {
         lastExitKey = undefined
         display.notify("The current session's running state cannot be verified.", 'error')
-        return false
-      }
-      // Inspect the CURRENT draft BEFORE confirming: a late paste/clipboard
-      // insert may have filled it after the first press. PiTui's ladder clears
-      // the live draft and re-arms; the same-key window never exits over text
-      // that arrived between the presses.
-      if (composer.state().text !== '') {
-        composer.clearDraftStateOnly()
-        render()
-        lastExitKey = { identity: 'interrupt', at }
         return false
       }
       if (armOrConfirmRawExit('interrupt', at)) {
@@ -5939,6 +6054,13 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
                 for (const owner of focusThinkingOwnersByTurn.get(turn) ?? []) expandedThinkingOwners.delete(owner)
                 for (const rootKey of focusToolRootsByTurn.get(turn) ?? []) expandedToolKeys.delete(rootKey)
               }
+              // The actual root scope changed. Re-derive the temporary grants
+              // for the SAME navigation epoch only when the user has not
+              // suppressed them; never reset suppression or write manual sets.
+              if (searchGrants !== undefined && searchGrantSuppressedEpoch !== searchNavigationEpoch) {
+                searchGrants = deriveSearchGrants()
+                searchGrantsEpoch = searchNavigationEpoch
+              }
               if (rebuildLastMain()) render()
             }
             return false
@@ -6181,7 +6303,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // The empty-draft Ctrl+D exit is ORDER-dependent (the reducer decides it
     // against the live draft): the gesture ALWAYS waits for the bind and is
     // re-decided in arrival order there. It is not a final emergency exit —
-    // only the pre-bind Ctrl+C is. Holding it also means the same-key 1.5 s
+    // only the pre-bind Ctrl+C is. Holding it also means the same-key 3 s
     // confirmation (not one key) is required after the bind.
     // While the fence is up the composer accepts NO key: the draft (and any
     // submit) would belong to a subject the surface is replacing. Dropped, not
@@ -6251,14 +6373,22 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       }
       render()
     },
-    settleSubmission: (attemptId, result) => {
+    settleSubmission: (attemptId, result, officialRequestId, hostAccepted = true) => {
       const hold = heldSubmission
       if (hold === undefined || hold.attemptId !== attemptId) return
       heldSubmission = undefined
       if (result === 'accepted') {
+        if (hostAccepted) options.inputRecall?.revokeDirectory()
         // The accepted occurrence is what the ↑ recall records. Order: the
         // recall occurrence (the document is still available), then the clear.
-        if (hold.remember) historyRecall.rememberAccepted(hold.text)
+        // Feature History PR2-A: the Split Client's process memory is committed
+        // in this same accepted stack — exactly once, never on refusal/unknown.
+        if (hold.remember) {
+          if (options.inputRecall === undefined) historyRecall!.rememberAccepted(hold.text)
+          else options.inputRecall.remember(hold.text, officialRequestId)
+        } else if (hostAccepted && options.inputRecall !== undefined) {
+          composer.reseatRecallAfterReseed()
+        }
         composer.setDraft('')
       }
       render()
@@ -6408,8 +6538,17 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     },
     // TSP I-A: the mount kernel's own headless diagnostics, passed through with
     // no consumer in production code (see `TspRenderer`).
-    scopeFactCountForTest: () => historyRecall.scopeFactCountForTest(),
-    reconcileStepsForTest: () => historyRecall.reconcileStepsForTest(),
+    // Feature History PR2-A: these are Direct-kernel diagnostics only. The
+    // Split Client recall memory has no scope facts or reconcile to report, so
+    // a misuse fails loudly instead of fabricating numbers.
+    scopeFactCountForTest: () => {
+      if (historyRecall === undefined) throw new Error('the Split Client recall memory has no Direct scope facts to report')
+      return historyRecall.scopeFactCountForTest()
+    },
+    reconcileStepsForTest: () => {
+      if (historyRecall === undefined) throw new Error('the Split Client recall memory has no Direct scope reconcile to report')
+      return historyRecall.reconcileStepsForTest()
+    },
     installCommandCompletions: (installation) => {
       // A disposed mount installs nothing and never re-acquires anything: the
       // surface withdraws this installer with the renderer, and a late catalog

@@ -146,6 +146,9 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly acpPresentation?: () => AcpAccessPresentation | undefined
   /** Native Session Browser presenter, read live; absent on unsupported renderers. */
   readonly sessionBrowserPresentation?: () => SessionBrowserPresentation | undefined
+  /** The Client-root status view, read live; absent in fixtures/compositions
+   *  that never installed one. Never disposed or written by this surface. */
+  readonly sessionBrowserStatus?: () => import('../../runtime/session-browser-status.ts').SessionBrowserStatusView | undefined
   /** PR3-A: the renderer-neutral notice sink (registration/refresh failures
    *  are background-reachable under a read-only TSP renderer). */
   readonly notify: (text: string, kind?: 'error' | 'info') => void
@@ -298,10 +301,15 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly backend: {
     readonly kind: BackendKind
     readonly sessionReader: TuiCommandRunner['sessionReader']
+    /** Session Workspace PR2: the SAME official committed-Markdown read port
+     *  `/transcript` uses, forwarded unchanged for the read-only Reader. */
+    readonly sessionMarkdown: TuiCommandRunner['sessionMarkdown']
     /** M5-U-C: the official Host Workspace facts port, forwarded unchanged to
      *  the internal command runner. This facade never caches, wraps or
      *  re-derives it; the PiTUI Session Workspace is its only consumer. */
     readonly sessionWorkspaceFacts: TuiCommandRunner['sessionWorkspaceFacts']
+    /** The Client-root read-only Session Browser status view, forwarded unchanged. */
+    readonly sessionBrowserStatus?: TuiCommandRunner['sessionBrowserStatus']
     /** Session Workspace PR3: the official read-only Host directory-browse
      *  port, forwarded unchanged. The PiTUI inline Add editor lists the Host
      *  home/levels through it; this facade never scans a Client directory. */
@@ -346,6 +354,16 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     readonly workspaceNextIntent?: TuiCommandRunner['workspaceNextIntent']
     readonly cwd?: string
     ensureSession(): Promise<void>
+    activateFirstSession?: TuiCommandRunner['activateFirstSession']
+    supersedeFirstActivation?: TuiCommandRunner['supersedeFirstActivation']
+    /** Remote-only (read-only): the ONE first-owner activation is in flight
+     *  (including the published-but-not-ready window). Direct composes none. */
+    isFirstActivationPending?: TuiCommandRunner['isFirstActivationPending']
+    /** The COMPLETE navigation-pending UX observation (accepted intents,
+     *  queued/executing transitions and the in-transition barrier). Forwarded
+     *  unchanged from the ownership core; never a writer admission. */
+    navigationPending?: TuiCommandRunner['sessionNavigationPending']
+    onLiveCatalogApplied?(generation: number, connectionGeneration?: unknown): void
     awaitWorkspacePreflight?(): Promise<void>
     validateAutoWorkspace?(): Promise<boolean>
     withWriter: CommandSessionRuntime['withWriter']
@@ -358,6 +376,7 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     /** Whether a captured navigation identity still owns the visible surface. */
     isNavigationCurrent: ApplicationSessionRuntime['isNavigationCurrent']
     transitionTo: TuiCommandRunner['transitionTo']
+    transitionToActualId?: TuiCommandRunner['transitionToActualId']
   }
   /** The status owner seams the runner delegates to. */
   readonly status: {
@@ -473,7 +492,7 @@ export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgen
   refreshLiveCatalog(agent: ExactAgent): Promise<void>
   /** Refresh the live owner's catalog by SESSION id (the Remote branch:
    *  the coordinator target wraps the id; no Direct Agent is resolved). */
-  refreshLiveCatalogById(sessionId: string): Promise<void>
+  refreshLiveCatalogById(sessionId: string): Promise<CatalogRefreshOutcome | undefined>
   /** Is a slash name advertised by the CURRENT completion list? */
   wasAdvertisedClaim(name: string): boolean
   /** Does the CURRENT effective host catalog claim this line? (The
@@ -971,15 +990,15 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
   const refreshLiveCatalogById = async (
     sessionId: string,
     source: CatalogRefreshSource = 'live-session',
-  ): Promise<void> => {
+  ): Promise<CatalogRefreshOutcome | undefined> => {
     const refresh = catalogRefreshRequest
-    if (refresh === undefined) return
+    if (refresh === undefined) return undefined
     // The by-id owner refresh is the Live Session START/SWITCH/STARTUP entry;
     // it is explicitly owner-initiated, so a failed private invalidation stream
     // is re-established here as well. Passive `skills/change` invalidations go
     // through the coalescing gate below and never re-arm.
     deps.catalog.skills.rearmSkillsChange?.()
-    await refresh({
+    return await refresh({
       source,
       target: { kind: 'agent', key: deps.ownership.generation() },
       agent: remoteCatalogTargetOf(sessionId),
@@ -1329,17 +1348,33 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         ...(deps.remoteCommandSource === undefined ? {} : {
           captureTargetIdentity: () => {
             const sessionId = deps.ownership.currentSessionId()
-            return sessionId === undefined ? undefined : deps.remoteCommandSource!.captureTransportToken(sessionId)
+            if (sessionId === undefined) return undefined
+            const connectionGeneration = deps.remoteCommandSource!.connectionGeneration()
+            if (connectionGeneration === undefined) return undefined
+            return {
+              transportToken: deps.remoteCommandSource!.captureTransportToken(sessionId),
+              connectionGeneration,
+            }
           },
           isTargetCurrent: (identity: unknown) => {
             const sessionId = deps.ownership.currentSessionId()
-            return sessionId !== undefined
-              && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, identity)
+            const captured = identity as { readonly transportToken?: unknown; readonly connectionGeneration?: unknown } | undefined
+            if (sessionId === undefined || captured?.connectionGeneration === undefined) return false
+            return Object.is(deps.remoteCommandSource!.connectionGeneration(), captured.connectionGeneration)
+              && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, captured.transportToken)
+          },
+          onCommitted: (target, identity) => {
+            if (target.kind !== 'agent') return
+            const captured = identity as { readonly connectionGeneration?: unknown } | undefined
+            if (captured?.connectionGeneration === undefined) return
+            deps.session.onLiveCatalogApplied?.(target.key, captured.connectionGeneration)
           },
         }),
         installSnapshot: (next) => installed.installSnapshot(next),
         enterCatalogTransition: () => installed.enterTransition(),
       }, deps.signal, deps.diag)
+      // Single authoritative exit for ALL catalog refreshes (startup, switch,
+      // /reload, reconnect, and passive skills/change invalidations).
       catalogRefreshRequest = (request) => catalogCoordinator!.refresh(request)
       subscribeSkillsChangeEvents()
       // M3-6 PR2 §13.3.3: the Remote-only Connection-generation
@@ -1459,13 +1494,15 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           : (deps.remoteFacts?.running(sessionId) ?? false),
         sessionRouting: (sessionId) => {
           if (deps.backend.kind !== 'direct') {
-            // §3.2: provider/model from the modelSelection projection, cwd
-            // from the official session row — never the Client cwd as if it
-            // were the Host session cwd.
+            // Provider/model use the SAME effective-selection port as the
+            // picker/status: a legal empty Session follows the current Host
+            // default, while an absent/malformed/pre-hydration projection stays
+            // unknown. Cwd remains the exact Session's own status fact.
+            const selection = deps.backend.catalog.models.sessionSelection(sessionId)
             const facts = deps.remoteFacts?.sessionStatus(sessionId)
             return {
-              provider: facts?.model?.provider,
-              model: facts?.model?.model,
+              provider: selection?.provider,
+              model: selection?.model,
               cwd: facts?.cwd ?? '',
             }
           }
@@ -1534,6 +1571,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       ctx: deps.ctx,
       app: deps.app(),
       get sessionBrowserPresentation() { return deps.sessionBrowserPresentation?.() },
+      get sessionBrowserStatus() { return deps.sessionBrowserStatus?.() },
       diag: deps.diag,
       get currentSessionId() { return deps.ownership.currentSessionId() },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,
@@ -1550,6 +1588,10 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       setTerminalProgressMode: (mode) => deps.surface.setTerminalProgressMode(mode),
       workspaceNextIntent: deps.session.workspaceNextIntent,
       ensureSession: () => deps.session.ensureSession(),
+      ...(deps.session.activateFirstSession === undefined ? {} : { activateFirstSession: deps.session.activateFirstSession }),
+      ...(deps.session.supersedeFirstActivation === undefined ? {} : { supersedeFirstActivation: deps.session.supersedeFirstActivation }),
+      ...(deps.session.isFirstActivationPending === undefined ? {} : { isFirstActivationPending: deps.session.isFirstActivationPending }),
+      ...(deps.session.navigationPending === undefined ? {} : { sessionNavigationPending: deps.session.navigationPending }),
       awaitWorkspacePreflight: deps.session.awaitWorkspacePreflight === undefined
         ? undefined
         : () => deps.session.awaitWorkspacePreflight!(),
@@ -1571,6 +1613,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get defaultIntentRecord() { return deps.model.defaultIntent.record },
       get defaultIntentOutcome() { return deps.model.defaultIntent.outcome },
       awaitPendingDefaultWrite: (signal) => deps.model.awaitPendingDefaultWrite(signal),
+      modelDefaultWritePending: () => deps.model.defaultWritePending(),
       trackDefaultWrite: (write) => deps.model.trackDefaultWrite(write),
       setModelSelectionPending: (selection, token, status) => deps.model.setPending(selection, token, status),
       reconcileDefaultIntent: (persisted) => deps.model.reconcileDefaultIntent(persisted),
@@ -1587,7 +1630,11 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // the title batches, the context measurement and the export read go
       // through the port, never ctx directly.
       sessionReader: deps.backend.sessionReader,
+      sessionMarkdown: deps.backend.sessionMarkdown,
       sessionWorkspaceFacts: deps.backend.sessionWorkspaceFacts,
+      ...(deps.backend.sessionBrowserStatus === undefined
+        ? {}
+        : { sessionBrowserStatus: deps.backend.sessionBrowserStatus }),
       hostDirectoryBrowse: deps.backend.hostDirectoryBrowse,
       // M6-1 F8: the exact-Session policy port (read + write), forwarded
       // unchanged — the observation owner above is its read consumer.
@@ -1645,8 +1692,8 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // layer owns every read/write through this ONE port; the presenters never
       // reach the Host.
       webAccess: deps.backend.webAccess,
-      // PO-1B: the Split-Client local ACP listener control for the Settings
-      // `ACP Server` runtime row.
+      // PO-1B / PR-B: the Split-Client local ACP listener control for the
+      // `Settings → Host → ACP access` page (and the TSP native picker).
       acpAccess: deps.backend.acpAccess,
       // FR3: the ONE official Host MCP manager port for the Settings page.
       mcpServers: deps.backend.mcpServers,
@@ -1775,6 +1822,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         return result
       },
       transitionTo: (steps) => deps.session.transitionTo(steps),
+      ...(deps.session.transitionToActualId === undefined ? {} : { transitionToActualId: deps.session.transitionToActualId }),
       currentPreset: deps.presets.current,
       sessionBlank: deps.presets.blank,
       // PR D2: the command surface's generic refresh is UI-only (a

@@ -41,6 +41,7 @@ import { runOwned } from '../../src/runtime/process/tasks.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { FileHistorySearchSource } from '../../src/client/history/search.ts'
 import { historyFilePath } from '../../src/client/history/store.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
@@ -216,15 +217,28 @@ test('submits editor content to the onSubmit event', async () => {
   assert.deepEqual(submitted, ['hello'])
 })
 
-test('ctrl+c twice within the window exits (pi parity)', async () => {
+test('same-key Ctrl+C confirms after two seconds but not after the three-second window', async (t) => {
   const surface = startApp()
   await surface.vt.waitForRender()
-  surface.vt.sendInput('\x03') // empty editor: first press only arms the chord
+  let elapsed = 0
+  const realNow = Date.now.bind(Date)
+  t.mock.method(Date, 'now', () => realNow() + elapsed)
+  surface.vt.sendInput('\x03')
   await surface.vt.waitForRender()
-  assert.equal(surface.exits, 0, 'a single Ctrl+C must not exit')
-  surface.vt.sendInput('\x03') // within the confirmation window: exit
+  assert.equal(surface.exits, 0, 'a single Ctrl+C only arms')
+  elapsed += 2_000
+  surface.vt.sendInput('\x03')
   await surface.vt.waitForRender()
-  assert.equal(surface.exits, 1)
+  assert.equal(surface.exits, 1, 'two seconds remains within the default window')
+  surface.vt.sendInput('\x03')
+  await surface.vt.waitForRender()
+  elapsed += 3_100
+  surface.vt.sendInput('\x03')
+  await surface.vt.waitForRender()
+  assert.equal(surface.exits, 1, 'the expired press only re-arms')
+  surface.vt.sendInput('\x03')
+  await surface.vt.waitForRender()
+  assert.equal(surface.exits, 2, 'the fresh arm still confirms')
 })
 
 test('ctrl+d requires same-key confirmation and ignores kitty repeat/release', async () => {
@@ -6490,6 +6504,246 @@ test('PR2/F5: a settlement while stopped completes the hold; start() leaves no s
   }
 })
 
+test('PR2-A: the process recall commits an accepted-while-stopped input exactly once and never a refusal', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    app.setDraft('stopped accepted input')
+    app.holdSubmission('attempt-a')
+    app.stop()
+    // The Host acceptance lands while the surface is stopped: the LOGICAL
+    // process-memory commit is not a physical effect, so it happens now.
+    app.settleSubmission('attempt-a', 'accepted')
+    assert.deepEqual([...recall.snapshot()], ['stopped accepted input'],
+      'the accepted-while-stopped input is recalled from the process memory immediately')
+    app.start()
+    await vt.waitForRender()
+    assert.deepEqual([...recall.snapshot()], ['stopped accepted input'],
+      'the re-presentation mirrors the snapshot and never records the input twice')
+    assert.equal(app.getDraft(), '', 'the deferred accepted clear ran once')
+
+    // A refusal while stopped records nothing and keeps its retained draft.
+    app.setDraft('stopped refused input')
+    app.holdSubmission('attempt-b')
+    app.stop()
+    app.settleSubmission('attempt-b', 'not-accepted')
+    app.start()
+    await vt.waitForRender()
+    assert.deepEqual([...recall.snapshot()], ['stopped accepted input'], 'a refusal is never recalled')
+    assert.equal(app.getDraft(), 'stopped refused input', 'the refused draft stays live')
+
+    // A late settlement of the already-retired attempt cannot record again.
+    app.settleSubmission('attempt-a', 'accepted')
+    assert.deepEqual([...recall.snapshot()], ['stopped accepted input'],
+      'a retired attempt never records a second occurrence')
+
+    // The real ↑ sink reads the process memory through the editor mirror.
+    app.setDraft('')
+    vt.sendInput('\x1b[A')
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'stopped accepted input', '↑ recalls the process memory')
+  } finally {
+    app.stop()
+  }
+})
+
+test('PR2-C: the Host seed and an official rpcId merge through the real editor mirror and reseat', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  const scope = { carrier: { connection: {}, binding: {} }, sessionId: 'session-a' }
+  recall.bindScope(scope)
+  recall.applySeed([
+    { messageId: 'host-1', rpcId: 'rpc-1', text: 'Host newest' },
+    { messageId: 'host-2', text: 'Host older' },
+  ], 'session-a')
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    assert.deepEqual([...app.getInputHistory()], ['Host newest', 'Host older'],
+      'the mount mirrors the current Host-seeded scope')
+
+    // The REAL accepted settlement carries the official rpcId: the matching
+    // Host row is replaced by the local original text, once.
+    app.setDraft('Local original')
+    app.holdSubmission('attempt-seed')
+    app.settleSubmission('attempt-seed', 'accepted', 'rpc-1')
+    assert.deepEqual([...recall.snapshot()], ['Local original', 'Host older'])
+    assert.deepEqual([...app.getInputHistory()], ['Local original', 'Host older'])
+    assert.equal(app.getDraft(), '', 'the accepted settlement cleared the draft once')
+
+    // The REAL ↑ sink must consume the rebuilt mirror BEFORE any later seed:
+    // the local original is newest, then the older Host row. The replaced Host
+    // projection must not survive in the editor and duplicate itself.
+    vt.sendInput('\x1b[A')
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'Local original', 'the accepted local original is the first ↑')
+    vt.sendInput('\x1b[A')
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'Host older',
+      'the replaced Host projection is gone; the next ↑ is the older Host row')
+    app.setDraft('')
+
+    // A late async same-scope seed re-projects the authority into the real
+    // ↑ sink; no Client file and no duplicated Host row is involved.
+    recall.applySeed([
+      { messageId: 'host-1', rpcId: 'rpc-1', text: 'Host newest' },
+      { messageId: 'host-2', text: 'Host older' },
+      { messageId: 'host-3', text: 'Host after reseed' },
+    ], 'session-a')
+    app.reseedInputRecall()
+    await vt.waitForRender()
+    vt.sendInput('\x1b[A')
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'Local original', 'the local accepted occurrence is the newest')
+    vt.sendInput('\x1b[A')
+    await vt.waitForRender()
+    vt.sendInput('\x1b[A')
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'Host after reseed',
+      'repeated ↑ reaches the newly seeded Host row: the reseat rebuilt the real editor mirror')
+  } finally {
+    app.stop()
+  }
+})
+
+test('borrowed Directory recall keeps the composer quiet and revocation restores the exact browse draft', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'session-a' })
+  recall.applyDirectory([
+    { sessionId: 'peer', messageId: 'm1', firstEventSeq: 1, text: 'borrowed prompt' },
+  ], 'session-a', '/repo/host')
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    await vt.waitForRender()
+    assert.ok(!vt.getViewport().join('\n').includes('↑↓ Directory history'), 'borrowing does not change the Composer placeholder')
+    app.setDraft('prior draft')
+    assert.deepEqual([...app.getInputHistory()], ['borrowed prompt'], 'the mount mirrors the borrowed projection')
+    vt.sendInput('\x1b[H')
+    await vt.waitForRender()
+    vt.sendInput('\x1b[A')
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'borrowed prompt', 'the real ↑ sink recalls the borrowed row')
+
+    recall.revokeDirectory()
+    app.reseedInputRecall()
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'prior draft', 'same-owner source revocation restores the pre-browse draft')
+    assert.equal(recall.takeReseedNeeded(), true, 'an empty owner requests the Session-only reseed after borrowed input disappears')
+    assert.equal(recall.takeReseedNeeded(), false, 'the request is consumed once')
+  } finally {
+    app.stop()
+  }
+})
+
+test('a local-command acceptance keeps blank proof while a true Host acceptance revokes it', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'session-a' })
+  recall.applyDirectory([], 'session-a', '/repo/host')
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    app.setDraft('/local')
+    app.holdSubmission('local-command')
+    app.settleSubmission('local-command', 'accepted', undefined, false)
+    assert.deepEqual(recall.directoryPreference(), { sessionId: 'session-a', cwd: '/repo/host' },
+      'the local command handover is not Host acceptance')
+
+    app.setDraft('true Host input')
+    app.holdSubmission('host-input')
+    app.settleSubmission('host-input', 'accepted')
+    assert.equal(recall.directoryPreference(), undefined, 'true Host acceptance revokes the blank preference')
+    assert.deepEqual([...recall.snapshot()], ['true Host input', '/local'])
+  } finally {
+    app.stop()
+  }
+})
+
+test('PR2-C: a legacy recorded input evicts an older root candidate from the editor ↑ sink too', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'session-a' })
+  // The bounded candidate window is full: 99 identical display rows plus one
+  // older distinct B. The visible projection is [A, B], but the editor must
+  // never keep an independently unshifted B after the root evicts it.
+  recall.applySeed([
+    ...Array.from({ length: 99 }, (_value, index) => ({
+      messageId: `a-${String(index)}`,
+      text: 'A',
+    })),
+    { messageId: 'b', text: 'B' },
+  ], 'session-a')
+  const submitted: string[] = []
+  const app = new TuiApp(vt, {
+    onSubmit: (text) => { submitted.push(text) },
+    onExit: () => {},
+  }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    assert.deepEqual([...app.getInputHistory()], ['A', 'B'],
+      'the bounded root starts with the visible A/B projection')
+    // A REAL legacy Enter (not the accepted-hold settlement): the root records C
+    // without an official rpcId and evicts the oldest candidate B.
+    vt.sendInput('C')
+    await vt.waitForRender()
+    vt.sendInput('\r')
+    await vt.waitForRender()
+    assert.deepEqual(submitted, ['C'])
+    assert.deepEqual([...app.getInputHistory()], ['C', 'A'],
+      'the root window evicted B when the 101st candidate arrived')
+    const recalled: string[] = []
+    for (let index = 0; index < 3; index += 1) {
+      vt.sendInput('\x1b[A')
+      await vt.waitForRender()
+      recalled.push(app.getDraft())
+    }
+    assert.equal(recalled[0], 'C', 'the real ↑ sink starts at the new legacy input')
+    assert.equal(recalled[1], 'A', 'the next ↑ reaches the remaining root row')
+    assert.notEqual(recalled[2], 'B',
+      'the editor mirror was rebuilt from the root, so the evicted B is unreachable')
+  } finally {
+    app.stop()
+  }
+})
+
+test('PR2-A: a legacy steer draft is recalled once and an empty queue sweep records nothing', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const recall = createInputMemoryRecall()
+  const steered: string[] = []
+  const app = new TuiApp(vt, {
+    onSubmit: () => {},
+    onExit: () => {},
+    onSteer: (text) => { steered.push(text) },
+  }, { inputRecall: recall })
+  app.start()
+  startedApps.add(app)
+  try {
+    app.setDraft('steer this recall draft')
+    vt.sendInput('\x13')
+    await vt.waitForRender()
+    assert.deepEqual(steered, ['steer this recall draft'], 'the legacy steer dispatch is unchanged')
+    assert.deepEqual([...recall.snapshot()], ['steer this recall draft'],
+      'a real non-empty steer draft is a recalled user input')
+    assert.equal(app.getDraft(), '', 'the steer clear is unchanged')
+    // An EMPTY steer sweeps the queue and delivers no draft: nothing to record.
+    vt.sendInput('\x13')
+    await vt.waitForRender()
+    assert.deepEqual([...recall.snapshot()], ['steer this recall draft'],
+      'an empty queue sweep never fabricates a recall entry')
+  } finally {
+    app.stop()
+  }
+})
+
 test('PR2/R5-1: a deferred restore parked by a stop window is replayed at the restart', async () => {
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
@@ -6572,9 +6826,16 @@ test('PR2/F5: a rejection while stopped unlocks the composer on start()', async 
   }
 })
 
-test('PR2/RFL008: Ctrl+C during a hold cancels activity without clearing the submitted draft', async () => {
+test('working Ctrl+C during a hold cancels activity without clearing the submitted draft', async () => {
   const vt = new VirtualTerminal(100, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  let cancels = 0
+  let exits = 0
+  const app = new TuiApp(vt, {
+    onSubmit: () => {},
+    onExit: () => { exits += 1 },
+    onCancel: () => { cancels += 1 },
+    sessionActivity: () => 'working',
+  })
   app.start()
   startedApps.add(app)
   try {
@@ -6585,6 +6846,8 @@ test('PR2/RFL008: Ctrl+C during a hold cancels activity without clearing the sub
     await vt.waitForRender()
     assert.equal(app.getDraft(), 'held through ctrl+c',
       'the pre-acceptance document survives Ctrl+C (cancel-activity only)')
+    assert.equal(cancels, 1)
+    assert.equal(exits, 0)
     app.settleSubmission('attempt-ctrlc', 'accepted')
     await vt.waitForRender()
     assert.equal(app.getDraft(), '', 'the acceptance still clears the document')
@@ -6751,33 +7014,40 @@ function startAppWithActivity(activity: () => ExitActivity): {
   }
 }
 
-test('ctrl+c while working cancels ONCE and never arms an exit or clears the draft', async () => {
+test('working Ctrl+C clears an editable draft before the next press cancels', async () => {
   const surface = startAppWithActivity(() => 'working')
   await surface.vt.waitForRender()
   surface.app.setDraft('working draft')
   await surface.vt.waitForRender()
   surface.vt.sendInput('\x03')
   await surface.vt.waitForRender()
-  assert.equal(surface.cancels, 1, 'a busy Ctrl+C takes the existing cancel path exactly once')
-  assert.equal(surface.exits, 0, 'a busy Ctrl+C never requests the exit intent')
-  assert.equal(surface.app.getDraft(), 'working draft', 'a busy cancel preserves the draft')
-  // A repeated press is a NEW cancel, still never an exit confirmation.
+  assert.equal(surface.cancels, 0, 'clearing the draft must not interrupt the running turn')
+  assert.equal(surface.exits, 0)
+  assert.equal(surface.app.getDraft(), '', 'the first press cleared the draft')
+  assert.ok(!surface.vt.getViewport().join('\n').includes('Press Ctrl+C again to exit'))
   surface.vt.sendInput('\x03')
   await surface.vt.waitForRender()
-  assert.equal(surface.cancels, 2, 'each busy press re-cancels the live work')
+  assert.equal(surface.cancels, 1, 'the empty-draft press takes the existing cancel path once')
   assert.equal(surface.exits, 0)
 })
 
-test('ctrl+c while unknown refuses to arm the exit and says the state is unobservable', async () => {
+test('unknown Ctrl+C clears a draft, then refuses to exit or cancel when empty', async () => {
   const surface = startAppWithActivity(() => 'unknown')
   await surface.vt.waitForRender()
+  surface.app.setDraft('unsubmitted draft')
+  await surface.vt.waitForRender()
+  surface.vt.sendInput('\x03')
+  await surface.vt.waitForRender()
+  assert.equal(surface.app.getDraft(), '')
+  assert.equal(surface.cancels, 0)
+  assert.equal(surface.exits, 0)
+  assert.ok(!surface.vt.getViewport().join('\n').includes('Press Ctrl+C again to exit'))
   surface.vt.sendInput('\x03')
   await surface.vt.waitForRender()
   assert.equal(surface.cancels, 0, 'unknown is not treated as busy')
   assert.equal(surface.exits, 0, 'unknown is never treated as idle')
   assert.match(surface.vt.getViewport().join('\n'), /running state cannot be verified/,
     'the refusal is visible')
-  // A second press within the window still must not exit.
   surface.vt.sendInput('\x03')
   await surface.vt.waitForRender()
   assert.equal(surface.exits, 0, 'a repeated unknown Ctrl+C still cannot exit')
@@ -6812,17 +7082,19 @@ test('an idle arm cannot be used after the session becomes busy', async () => {
   assert.equal(surface.exits, 0, 'a stale idle arm can never confirm a busy exit')
 })
 
-test('a busy cancel never arms the following idle double press by itself', async () => {
+test('clearing a busy draft never arms the following idle double press', async () => {
   let activity: ExitActivity = 'working'
   const surface = startAppWithActivity(() => activity)
   await surface.vt.waitForRender()
-  surface.vt.sendInput('\x03') // busy: cancel
+  surface.app.setDraft('working draft')
+  surface.vt.sendInput('\x03') // busy: clear only
   await surface.vt.waitForRender()
-  assert.equal(surface.cancels, 1)
+  assert.equal(surface.app.getDraft(), '')
+  assert.equal(surface.cancels, 0)
   activity = 'idle'
   surface.vt.sendInput('\x03') // idle: first real arm
   await surface.vt.waitForRender()
-  assert.equal(surface.exits, 0, 'the busy cancel did not count as an idle arm')
+  assert.equal(surface.exits, 0, 'the draft clear did not count as an idle arm')
   surface.vt.sendInput('\x03')
   await surface.vt.waitForRender()
   assert.equal(surface.exits, 1)

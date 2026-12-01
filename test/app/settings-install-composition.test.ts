@@ -27,9 +27,22 @@ import {
   createProfileDaemonAdmin,
   profileDaemonAdminRun,
   resolveDirectDaemonAdminProfile,
+  type ProfileDaemonAdminVerb,
 } from '../../src/app/remote-process/local-profile-daemon-admin.ts'
-import type { DaemonControlDeps, DaemonControlProfile } from '../../src/app/remote-process/local-daemon-control.ts'
+import type { DaemonControlDeps, DaemonControlProfile, DaemonControlResult } from '../../src/app/remote-process/local-daemon-control.ts'
 import { inspectInstalledProfileScope } from '../../src/app/remote-process/local-scope.ts'
+import {
+  buildUnitName,
+  collectUnitFacts,
+  inspectOwnedProfileUnit,
+  type SystemctlResult,
+} from '../../src/app/remote-process/local-host-manager.ts'
+import {
+  buildLaunchdLabel,
+  inspectOwnedLaunchdUnit,
+  launchdPlistName,
+  type LaunchctlResult,
+} from '../../src/app/remote-process/local-host-launchd.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 /** A faithful revision-tracked in-memory `SettingsServiceLike` (describe/mutate). */
@@ -51,30 +64,36 @@ function settingsService(initial: { backend: string }, revision = 1) {
   }
 }
 
-const PANEL_SNAPSHOT: any = {
-  configReadiness: 'ready',
-  capturedAt: 0,
-  rows: [{
-    id: 'startup-backend',
-    category: 'general',
-    label: 'Backend',
-    summary: 'Direct',
-    value: 'Direct',
-    scope: 'DSH Host profile · next cold launch',
-    freshness: 'ready',
-    description: 'Which backend a new launch runs',
-    edit: {
-      field: 'startup-backend',
-      primary: 'persisted',
-      runtime: 'Applies on next launch; current TUI/Host remains unchanged',
-      persisted: 'Direct',
-      revision: 1,
-      options: [
-        { value: 'Direct', label: 'Direct', available: true, current: true },
-        { value: 'Daemon', label: 'Daemon', available: true, current: false },
-      ],
-    },
-  }],
+/** The panel's painted Backend row. The edit's generation MUST be the SAME Host
+ *  settings-authority object the real Direct port reads (the service identity),
+ *  otherwise the generation-addressed Change entry correctly refuses it. */
+function panelSnapshot(generation: object): any {
+  return {
+    configReadiness: 'ready',
+    capturedAt: 0,
+    rows: [{
+      id: 'startup-backend',
+      category: 'general',
+      label: 'Backend',
+      summary: 'Direct',
+      value: 'Direct',
+      scope: 'DSH Host profile · next cold launch',
+      freshness: 'ready',
+      description: 'Which backend a new launch runs',
+      edit: {
+        field: 'startup-backend',
+        primary: 'persisted',
+        runtime: 'Applies on next launch; current TUI/Host remains unchanged',
+        persisted: 'Direct',
+        revision: 1,
+        generation,
+        options: [
+          { value: 'Direct', label: 'Direct', available: true, current: true },
+          { value: 'Daemon', label: 'Daemon', available: true, current: false },
+        ],
+      },
+    }],
+  }
 }
 
 function host(services: Record<string, unknown>): HostContextLike {
@@ -93,6 +112,7 @@ function buildComposition(t: test.TestContext, mode: 'capture' | 'panel' = 'capt
   mkdirSync(join(packageRoot, 'dist'), { recursive: true })
   writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.7' }))
   writeFileSync(join(packageRoot, 'dist', 'local-client.mjs'), 'export {}\n')
+  writeFileSync(join(packageRoot, 'dist', 'local-host.mjs'), 'process.exit(0)\n')
   mkdirSync(join(root, 'anchor', 'node_modules', '@deepseek-ai', 'dsh'), { recursive: true })
   writeFileSync(join(root, 'anchor', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
   mkdirSync(join(dir, 'node_modules', '@xmoon76'), { recursive: true })
@@ -100,13 +120,92 @@ function buildComposition(t: test.TestContext, mode: 'capture' | 'panel' = 'capt
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'profile-a' }))
   const profile = resolveDirectDaemonAdminProfile({ name: 'profile-a', dir, home: root, installAnchor: join(root, 'anchor', 'node_modules', '@deepseek-ai', 'dsh', 'package.json') })!
   const expected = inspectInstalledProfileScope({ dshHome: profile.home, profileDir: profile.dir, packageRoot: profile.packageRoot, dshVersion: profile.dshVersion })
-  const observed: Array<{ verb: string; scopeId: string; profileRealpath: string }> = []
-  const mkDeps = (): DaemonControlDeps => ({
-    platform, ...(platform === 'darwin' ? { darwinAccountHome: accountHome } : {}),
-    readRecord: (scope) => { observed.push({ verb: 'install', scopeId: scope.scopeId, profileRealpath: scope.profileRealpath }); return undefined },
-    inspectProcess: () => 'dead',
+  const unitDir = join(accountHome, '.config', 'systemd', 'user')
+  const unitName = buildUnitName(profile.name, expected.scopeId)
+  const unitPath = join(unitDir, unitName)
+  const label = buildLaunchdLabel(expected.scopeId)
+  const definitionPath = platform === 'linux'
+    ? unitPath
+    : join(accountHome, 'Library', 'LaunchAgents', launchdPlistName(expected.scopeId))
+  const uid = process.getuid?.() ?? 1000
+  const managerCalls: string[][] = []
+  let loaded = false
+  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    managerCalls.push([...args])
+    if (args.includes('UnitPath')) return { kind: 'exited', code: 0, stdout: unitDir, stderr: '' }
+    if (args.includes('daemon-reload')) {
+      loaded = true
+      return { kind: 'exited', code: 0, stdout: '', stderr: '' }
+    }
+    if (args.includes('show')) {
+      return {
+        kind: 'exited',
+        code: 0,
+        stdout: [
+          `LoadState=${loaded ? 'loaded' : 'not-found'}`,
+          'ActiveState=inactive',
+          `FragmentPath=${loaded ? unitPath : ''}`,
+          'DropInPaths=',
+          'MainPID=0',
+          'UnitFileState=disabled',
+          '',
+        ].join('\n'),
+        stderr: '',
+      }
+    }
+    throw new Error(`unexpected systemctl call: ${JSON.stringify(args)}`)
+  }
+  const launchctl = async (args: readonly string[]): Promise<LaunchctlResult> => {
+    managerCalls.push([...args])
+    if (args[0] === 'print' && args[1] === `gui/${String(uid)}`) {
+      return { kind: 'exited', code: 0, stdout: '', stderr: '' }
+    }
+    if (args[0] === 'print' && args[1] === `gui/${String(uid)}/${label}`) {
+      return { kind: 'exited', code: 113, stdout: '', stderr: '' }
+    }
+    throw new Error(`unexpected launchctl call: ${JSON.stringify(args)}`)
+  }
+  let recordReads = 0
+  let authentications = 0
+  const deps: DaemonControlDeps = {
+    platform,
+    ...(platform === 'linux' ? { unitDir, systemctl } : {}),
+    ...(platform === 'darwin' ? { darwinAccountHome: accountHome, launchctl } : {}),
+    readRecord: () => { recordReads += 1; return undefined },
+    inspectProcess: () => { throw new Error('install must not inspect a Host process') },
+    authenticate: async () => { authentications += 1; throw new Error('install must not authenticate a Host') },
+  }
+  const observed: Array<{ verb: ProfileDaemonAdminVerb; profile: DaemonControlProfile; result?: DaemonControlResult }> = []
+  const admin = createProfileDaemonAdmin(profile, {
+    run: async verb => {
+      const entry: { verb: ProfileDaemonAdminVerb; profile: DaemonControlProfile; result?: DaemonControlResult } = { verb, profile }
+      observed.push(entry)
+      const result = await profileDaemonAdminRun(profile, deps)(verb)
+      entry.result = result
+      return result
+    },
   })
-  const admin = createProfileDaemonAdmin(profile, { run: verb => profileDaemonAdminRun(profile, mkDeps())(verb) })
+  const verifiedDefinition = (): { name: string; path: string; content: string } | undefined => {
+    if (platform === 'linux') {
+      const definition = inspectOwnedProfileUnit(expected, profile.name, unitDir)
+      return definition.kind === 'owned'
+        ? { name: definition.unitName, path: definition.filePath, content: definition.content }
+        : undefined
+    }
+    const facts = {
+      ...collectUnitFacts({
+        scope: expected,
+        hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
+        dshAnchor: profile.installAnchor,
+        profile: profile.name,
+      }),
+      scopeDir: expected.dir,
+    }
+    const definition = inspectOwnedLaunchdUnit(facts, { accountHome })
+    return definition.kind === 'owned'
+      ? { name: definition.unit.label, path: definition.unit.filePath, content: definition.unit.content }
+      : undefined
+  }
   const service = settingsService({ backend: 'direct' }, 1)
   const config = new DirectConfigPort(host({ settings: service }), undefined, () => undefined)
   let capturedCommit: ((req: unknown) => Promise<unknown>) | undefined
@@ -119,7 +218,7 @@ function buildComposition(t: test.TestContext, mode: 'capture' | 'panel' = 'capt
         // The production panel class with the SAME options `settings.ts`
         // produced: `onBackendServiceInstall` is passed through unchanged (only
         // `onCommit` needs the panel's settle adapter, exactly like TuiApp).
-        livePanel = new SettingsWorkspacePanel({ readSnapshot: () => PANEL_SNAPSHOT }, {
+        livePanel = new SettingsWorkspacePanel({ readSnapshot: () => panelSnapshot(service) }, {
           rows: () => 60,
           columns: () => 120,
           requestRender: () => {},
@@ -169,36 +268,84 @@ function buildComposition(t: test.TestContext, mode: 'capture' | 'panel' = 'capt
   return {
     capturedCommit: () => capturedCommit!,
     capturedInstall: () => capturedInstall!,
+    state: () => config.backendStartupPreference.read(),
     observed,
     expected,
+    profile,
+    platform,
+    unitName,
+    label,
+    definitionPath,
+    verifiedDefinition,
+    managerCalls,
+    hostReads: () => ({ recordReads, authentications }),
     transitions,
     panel: () => livePanel,
     mutations: () => service.mutateCount(),
   }
 }
 
-test('the Settings verified direct→daemon confirmation drives the production install sink with the bound Profile identity', async t => {
+test('the Settings verified direct→daemon confirmation installs one verified definition for the bound Profile', async t => {
   const c = buildComposition(t)
   assert.ok(c.capturedCommit() !== undefined && c.capturedInstall() !== undefined, 'the production Settings handlers are captured')
-  const outcome = (await c.capturedCommit()({ field: 'startup-backend', value: 'Daemon', revision: 1 })) as any
+  const decision = c.state()
+  assert.ok(decision !== undefined && decision.generation !== undefined)
+  const outcome = (await c.capturedCommit()({
+    field: 'startup-backend', value: 'Daemon', revision: decision.revision, generation: decision.generation,
+  })) as any
   assert.equal(outcome.outcome, 'verified', 'the official DirectConfigPort confirmed the save')
   assert.deepEqual(outcome.followUp, { kind: 'daemon-service-install', installable: true }, 'the verified direct→daemon save offers the service install')
   const installResult = await new Promise<{ ok: boolean; detail?: string }>(resolve => c.capturedInstall()(resolve))
-  assert.ok(c.observed.length >= 1, `the install reached the real control plane (got ${JSON.stringify(c.observed)}, result ${JSON.stringify(installResult)})`)
-  for (const entry of c.observed) {
-    assert.equal(entry.scopeId, c.expected.scopeId, 'the install drove the bound Profile identity')
-    assert.equal(entry.profileRealpath, c.expected.profileRealpath, 'the install targeted the bound Profile directory')
+  assert.deepEqual(installResult, { ok: true }, 'the production confirmation accepts the real control-plane result')
+  assert.equal(c.observed.length, 1, 'exactly one install reaches the production admin boundary')
+  const observed = c.observed[0]!
+  assert.equal(observed.verb, 'install')
+  assert.equal(observed.profile, c.profile, 'the admin boundary receives the actual bound Profile')
+  assert.ok(observed.result !== undefined)
+  assert.equal(observed.result.code, 0, observed.result.stderr)
+  assert.equal(observed.result.stderr, '')
+  assert.deepEqual(c.hostReads(), { recordReads: 0, authentications: 0 }, 'install never reads or authenticates a Host')
+  const definition = c.verifiedDefinition()
+  assert.ok(definition !== undefined, 'the native adapter wrote a definition accepted by the real inspector')
+  assert.equal(definition.path, c.definitionPath)
+  assert.ok(definition.content.includes(c.expected.scopeId), 'the verified definition carries the full bound ScopeId')
+  assert.equal(observed.result.stdout, `profile=${c.profile.name}\nunit=${definition.name}\n`)
+
+  const uid = process.getuid?.() ?? 1000
+  if (c.platform === 'linux') {
+    const showUnit = [
+      '--user', '--no-pager', '--no-ask-password', 'show',
+      '-p', 'LoadState', '-p', 'ActiveState', '-p', 'FragmentPath',
+      '-p', 'MainPID', '-p', 'UnitFileState', c.unitName,
+    ]
+    assert.deepEqual(c.managerCalls, [
+      ['--user', '--no-pager', '--no-ask-password', 'show', '-p', 'UnitPath', '--value'],
+      showUnit,
+      ['--user', '--no-pager', '--no-ask-password', 'daemon-reload'],
+      showUnit,
+    ])
+  } else {
+    assert.deepEqual(c.managerCalls, [
+      ['print', `gui/${String(uid)}`],
+      ['print', `gui/${String(uid)}/${c.label}`],
+    ])
   }
 })
 
-test('the safe Not-now path through the real Settings route performs zero manager IO', async t => {
+test('the safe Not-now path through the real Settings route performs zero manager or definition action', async t => {
   const c = buildComposition(t)
-  const outcome = (await c.capturedCommit()({ field: 'startup-backend', value: 'Daemon', revision: 1 })) as any
+  const decision = c.state()
+  assert.ok(decision !== undefined && decision.generation !== undefined)
+  const outcome = (await c.capturedCommit()({
+    field: 'startup-backend', value: 'Daemon', revision: decision.revision, generation: decision.generation,
+  })) as any
   assert.equal(outcome.outcome, 'verified', 'the save is verified and the follow-up is offered')
-  // The user chooses `Not now` (or Esc): the production install handler is NEVER
-  // invoked, so the real admin sink sees zero manager IO — the real reachable
-  // route, not a void-created port.
-  assert.equal(c.observed.length, 0, 'Not now reaches no manager IO through the real route')
+  // The user chooses `Not now` (or Esc): the production install handler is never
+  // invoked, so neither the native manager nor a definition writer is reached.
+  assert.deepEqual(c.observed, [])
+  assert.deepEqual(c.managerCalls, [])
+  assert.equal(c.verifiedDefinition(), undefined)
+  assert.deepEqual(c.hostReads(), { recordReads: 0, authentications: 0 })
 })
 
 // ── N2: the REAL panel input -> production command handler -> admin sink ─────
@@ -225,25 +372,35 @@ async function driveToFollowUp(panel: SettingsWorkspacePanel): Promise<void> {
   panel.render(120)
 }
 
-test('the REAL Settings panel input drives the production install sink exactly once (N2)', async t => {
+test('the real Settings panel confirmation installs exactly one verified definition', async t => {
   const c = buildComposition(t, 'panel')
   const panel = c.panel()
   assert.ok(panel !== undefined, 'the production SettingsWorkspacePanel was mounted')
   await driveToFollowUp(panel)
   // Tab moves the focus to `Install service`; Enter is the ONE confirmation.
   // The install only reaches the sink when the panel's painted risk+action
-  // grant is true (a refused grant is proven by the short-viewport test), so
-  // the assertion below is the EFFECT, not a callback count.
+  // grant is true (a refused grant is proven by the short-viewport test).
   pressPanel(panel, '\t')
   pressPanel(panel, '\r')
   await settleTick()
+  await settleTick()
   assert.equal(c.observed.length, 1, `exactly one install reached the real control plane: ${JSON.stringify(c.observed)}`)
-  assert.equal(c.observed[0]!.verb, 'install')
-  assert.equal(c.observed[0]!.scopeId, c.expected.scopeId, 'the sink drove the bound Profile identity')
-  assert.equal(c.observed[0]!.profileRealpath, c.expected.profileRealpath)
+  const observed = c.observed[0]!
+  assert.equal(observed.verb, 'install')
+  assert.equal(observed.profile, c.profile)
+  assert.ok(observed.result !== undefined)
+  assert.equal(observed.result.code, 0, observed.result.stderr)
+  const definition = c.verifiedDefinition()
+  assert.ok(definition !== undefined, 'the confirmed panel action produced one real verified definition')
+  assert.equal(definition.path, c.definitionPath)
+  assert.ok(definition.content.includes(c.expected.scopeId))
+  assert.equal(observed.result.stdout, `profile=${c.profile.name}\nunit=${definition.name}\n`)
+  assert.equal(c.managerCalls.length, c.platform === 'linux' ? 4 : 2, 'one confirmation performs one native install sequence')
+  assert.equal(c.managerCalls.filter(args => args.includes('daemon-reload')).length, c.platform === 'linux' ? 1 : 0)
+  assert.deepEqual(c.hostReads(), { recordReads: 0, authentications: 0 })
 })
 
-test('the REAL panel `Not now` performs zero install IO and no extra settings write (N2)', async t => {
+test('the real panel `Not now` performs zero install or manager action and no extra settings write', async t => {
   const c = buildComposition(t, 'panel')
   const panel = c.panel()
   assert.ok(panel !== undefined)
@@ -251,6 +408,8 @@ test('the REAL panel `Not now` performs zero install IO and no extra settings wr
   const writesBefore = c.mutations()
   pressPanel(panel, '\r') // Enter on the default `Not now`
   await settleTick()
-  assert.deepEqual(c.observed, [], 'Not now reaches no manager IO')
+  assert.deepEqual(c.observed, [], 'Not now never reaches the admin run boundary')
+  assert.deepEqual(c.managerCalls, [], 'Not now never queries the native manager')
+  assert.equal(c.verifiedDefinition(), undefined, 'Not now never writes a service definition')
   assert.equal(c.mutations(), writesBefore, 'Not now performs no additional settings write')
 })

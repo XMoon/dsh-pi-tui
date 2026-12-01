@@ -196,7 +196,7 @@ export interface HostFoundationProof {
   readonly scheduleReconnectCatalog?: boolean
   /** The probe deleted the task it created and re-read the catalog without it.
    *  A qualification Host profile is durable and shared by later scenarios, so a
-   *  leftover ACTIVE task would corrupt their liveness observation. */
+   *  leftover task would leak probe state into their catalogs. */
   readonly scheduleDeleted?: true
   readonly cleaned: true
 }
@@ -662,9 +662,8 @@ async function proveSchedule(
   }
 
   // The probe runs inside a durable Host profile that later qualification
-  // scenarios share: an ACTIVE task left behind would make their Host-liveness
-  // observation legitimately BLOCKED (`schedule-active`). Delete the task the
-  // probe created and prove the catalog no longer lists it.
+  // scenarios share. Delete the task the probe created and prove the catalog no
+  // longer lists it, so later scenarios do not inherit probe state.
   const deleted = await remote.schedule.edit({ id: entry.id, action: 'delete' })
   if (deleted.ok !== true) {
     throw new Error(`host foundation probe: schedule/edit(delete) did not return ok: ${JSON.stringify(deleted)}`)

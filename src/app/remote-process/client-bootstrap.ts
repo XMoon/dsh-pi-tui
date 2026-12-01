@@ -32,6 +32,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../extensions.ts'
+import { createInputMemoryRecall } from '../../client/history/memory-recall.ts'
 import type { RemoteApplicationOverride, RemotePromptPresenceCapability } from '../application-runtime.ts'
 import { Config as TuiConfigSchema } from '../config/schema.ts'
 import {
@@ -48,14 +49,24 @@ import { mergeCause } from '../remote/dispose-cause.ts'
 import type { RemoteBackendFetch } from '../remote/runtime.ts'
 import type { RemotePromptSerializer } from '../../runtime/remote/session-writer-remote.ts'
 import type { HostDirectoryBrowseOutcome } from '../../runtime/host-directory-browse-port.ts'
+import type { WorkspaceFactsFrame } from '../../runtime/session-workspace-facts-port.ts'
 import { RemotePromptSerializerProduction } from '../../runtime/remote/prompt-serializer-remote.ts'
+import { createRemoteSessionBrowserStatus } from '../../runtime/remote/session-workspace-facts-remote.ts'
+import type { RemoteSessionAddedSummary } from '../../runtime/remote/session-workspace-facts-remote.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import type { LocalInstanceRecord } from './local-discovery.ts'
+import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
 import type { LocalClientTransport } from './local-transport.ts'
 import type { ProfileDaemonAdmin } from './local-profile-daemon-admin.ts'
 import type { SplitClientInteractionDeliveryOwner } from './client-interaction-delivery.ts'
+import {
+  parseHistoryBlankDirectoryRecallRequest,
+  parseHistoryReadTextRequest,
+  parseHistorySessionRecallRequest,
+  parseHistorySearchRequest,
+} from '../../runtime/remote/pi-tui-history-search-contract.ts'
 
 export type {
   MountedRemoteClientDomainPrerequisites,
@@ -79,7 +90,7 @@ export interface LocalClientStartupFacts {
  *  discriminates the ONE kernel identity material; no field is borrowed from
  *  the other platform's representation. */
 interface LocalClientHostFactsShared {
-  readonly schema: 1 | 2
+  readonly schema: 1 | 2 | 3
   readonly scopeId: string
   readonly instanceId: string
   readonly hostPid: number
@@ -93,6 +104,7 @@ interface LocalClientHostFactsShared {
 export type LocalClientHostFacts =
   | (LocalClientHostFactsShared & { readonly schema: 1; readonly hostStarttime: string })
   | (LocalClientHostFactsShared & { readonly schema: 2; readonly hostKernelIdentity: import('../../runtime/native-process/identity.ts').DarwinKernelProcessIdentity })
+  | (LocalClientHostFactsShared & { readonly schema: 3; readonly hostKernelIdentity: import('../../runtime/native-process/identity.ts').Win32KernelProcessIdentity })
 
 /** A status snapshot built from the official Connection at call time. */
 export interface LocalClientStatus {
@@ -282,6 +294,15 @@ export interface LocalClientHandle {
   dispose(): Promise<void>
 }
 
+/** The ONE split-Client Host shell dialect projection: the AUTHENTICATED Host
+ *  publication schema decides the Host shell's literal grammar. Schema 3 is the
+ *  Windows Host (PowerShell); schema 1/2 keep the POSIX Bash grammar. The Client
+ *  OS never participates, and a missing authenticated publication has no
+ *  dialect at all. */
+export function hostShellPathLiteralDialectOf(host: Pick<LocalInstanceRecord, 'schema'>): HostShellPathLiteralDialect {
+  return host.schema === 3 ? 'powershell' : 'bash'
+}
+
 /** Project the authenticated record without the profile path. */
 function hostFacts(record: LocalInstanceRecord): LocalClientHostFacts {
   const shared = {
@@ -297,7 +318,9 @@ function hostFacts(record: LocalInstanceRecord): LocalClientHostFacts {
   }
   return record.schema === 1
     ? { ...shared, schema: 1, hostStarttime: record.hostStarttime }
-    : { ...shared, schema: 2, hostKernelIdentity: record.hostKernelIdentity }
+    : record.schema === 2
+      ? { ...shared, schema: 2, hostKernelIdentity: record.hostKernelIdentity }
+      : { ...shared, schema: 3, hostKernelIdentity: record.hostKernelIdentity }
 }
 
 /** The exact Host startup facts object (never the Host-only readiness seam). */
@@ -713,6 +736,39 @@ async function startSurfaceLocalClient(
   }
   const domains = composition.domains
   const delivery = composition.interactionDelivery
+  /**
+   * Feature History PR2-A/PR2-C: the ONE process-lifetime input-recall memory
+   * of this Client root. It lives OUTSIDE the per-revision loop: a same-PID HMR
+   * replacement re-borrows this SAME object (never a fresh mount-local one, and
+   * never disposed by the revision cleanup), while a new OS process naturally
+   * starts empty. It holds plain display strings plus the minimal local/Host
+   * provenance of the current carrier+Session scope; no Client file, cwd,
+   * durable cache or mirrored Host index.
+   */
+  const inputRecall = createInputMemoryRecall()
+
+  /**
+   * SB-2 (PR2): the ONE process-lifetime root status view. It lives OUTSIDE the
+   * per-revision loop: an HMR replacement borrows the SAME object, while an
+   * actual Client process starts a fresh view. Its only sources are the already
+   * mounted official Session list, Connection generation and method-bound
+   * `api-session/*` events; it performs no RPC and owns no Session state.
+   */
+  const browserStatusEvents = domains.remote.$on.bind(domains.remote) as unknown as {
+    (event: 'api-session/status', listener: (sessionId: string, running: boolean) => void): () => void
+    (event: 'api-session/added', listener: (summary: RemoteSessionAddedSummary) => void): () => void
+    (event: 'api-session/removed', listener: (sessionId: string) => void): () => void
+  }
+  const sessionBrowserStatus = createRemoteSessionBrowserStatus({
+    sessions: domains.sessions,
+    connection: { generation: transport.connection.generation },
+    initialGeneration: domains.initialGeneration,
+    events: {
+      onSessionStatus: listener => browserStatusEvents('api-session/status', listener),
+      onSessionAdded: listener => browserStatusEvents('api-session/added', listener),
+      onSessionRemoved: listener => browserStatusEvents('api-session/removed', listener),
+    },
+  })
 
   let currentRevision: SurfaceRevision | undefined
   let revisionSequence = 0
@@ -866,9 +922,12 @@ async function startSurfaceLocalClient(
       domains,
       fetch: authenticatedFetch,
       trustedHostOrigin: host.origin,
+      // The AUTHENTICATED Host publication's schema is the ONLY dialect source.
+      hostShellPathLiteralDialect: hostShellPathLiteralDialectOf(host),
       clientUi: revision.ui,
       delivery,
       surfaceRevision: revision.id,
+      sessionBrowserStatus,
       ...(composition.onQualification === undefined ? {} : { onQualification: composition.onQualification }),
       ...(signal === undefined ? {} : { signal }),
       ...(promptSerializer === undefined ? {} : { promptSerializer }),
@@ -930,6 +989,10 @@ async function startSurfaceLocalClient(
       selected: revision.application.selected,
       presentation: revision.application.presentation,
       extensionService: revision.application.extensionService,
+      // Feature History PR2-A: the SAME Client-root memory across revisions.
+      inputRecall,
+      // SB-2: the SAME process-lifetime root status view across revisions.
+      sessionBrowserStatus,
       // Client-local only: the Plugin Manager controller's committed inventory
       // callback lands on THIS revision's live mount owner. A superseded or
       // disposed revision is ignored instead of publishing stale state.
@@ -1280,6 +1343,7 @@ async function startSurfaceLocalClient(
             readonly path?: unknown
             readonly abort?: unknown
             readonly namespace?: unknown
+            readonly mode?: unknown
           }
           nonce = request.nonce
           const backend = currentRevision?.application?.selected.backend
@@ -1348,37 +1412,214 @@ async function startSurfaceLocalClient(
             return
           }
           if (request.op === 'workspaces') {
-            const handle = backend.sessionWorkspaceFacts.followWorkspaces()
+            // The explicit one-shot probe keeps the historical default; a
+            // requested `recovering` mode consumes the official reconnecting
+            // stream lifecycle (physical carrier replacement + fresh baseline)
+            // and mirrors the Browser owner's ONE-legal-rebind rule after a
+            // terminal failure: the failed handle's generation is gone, so a
+            // generation change that already landed since it opened (or the
+            // NEXT one) may establish ONE new logical handle.
+            const mode = request.mode === 'recovering' ? 'recovering' as const : 'single-generation' as const
             const windowMs = typeof request.windowMs === 'number' ? request.windowMs : 30_000
             const maxFrames = typeof request.maxFrames === 'number' ? request.maxFrames : Number.POSITIVE_INFINITY
-            const deadline = setTimeout(() => { handle.dispose() }, windowMs)
-            emit({ phase: 'workspaces-open', windowMs, maxFrames })
-            try {
-              let frames = 0
-              for await (const frame of handle) {
-                frames += 1
-                switch (frame.type) {
-                  case 'baseline':
-                  case 'replace':
-                    emit({ phase: 'workspaces-frame', type: frame.type, items: frame.items })
-                    break
-                  case 'upsert':
-                    emit({ phase: 'workspaces-frame', type: frame.type, workspace: frame.workspace })
-                    break
-                  case 'remove':
-                    emit({ phase: 'workspaces-frame', type: frame.type, workspaceId: frame.workspaceId })
-                    break
-                  case 'order':
-                    emit({ phase: 'workspaces-frame', type: frame.type, workspaceIds: frame.workspaceIds })
-                    break
-                }
-                if (frames >= maxFrames) break
+            const deadlineAt = Date.now() + windowMs
+            const generation = domains.connection.generation
+            let handle = backend.sessionWorkspaceFacts.followWorkspaces(undefined, mode)
+            const expiry = setTimeout(() => { handle.dispose() }, windowMs)
+            let frames = 0
+            let frameSeq = 0
+            let failed: string | undefined
+            // The LOGICAL handle sequence: a replacement constructed below is
+            // the only increment, so evidence can distinguish one-handle
+            // carrier recovery from a new logical handle.
+            let logicalHandle = 1
+            /** The first generation DIFFERENT from the failed handle's opening
+             *  one; a change already present resolves immediately. */
+            const waitForNewGeneration = async (baseline: unknown): Promise<boolean> => {
+              const current = generation.getSnapshot()
+              if (current !== undefined && !Object.is(current, baseline)) return true
+              return await new Promise<boolean>((resolve) => {
+                let off: (() => void) | undefined
+                const timer = setTimeout(() => { off?.(); resolve(false) }, Math.max(0, deadlineAt - Date.now()))
+                off = generation.subscribe(() => {
+                  const next = generation.getSnapshot()
+                  if (next === undefined || Object.is(next, baseline)) return
+                  clearTimeout(timer)
+                  off?.()
+                  resolve(true)
+                })
+              })
+            }
+            const emitFrame = (frame: WorkspaceFactsFrame): void => {
+              frames += 1
+              frameSeq += 1
+              switch (frame.type) {
+                case 'invalidated':
+                  emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, reason: frame.reason })
+                  break
+                case 'baseline':
+                case 'replace':
+                  emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, items: frame.items })
+                  break
+                case 'upsert':
+                  emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, workspace: frame.workspace })
+                  break
+                case 'remove':
+                  emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, workspaceId: frame.workspaceId })
+                  break
+                case 'order':
+                  emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, workspaceIds: frame.workspaceIds })
+                  break
               }
-              emit({ phase: 'workspaces-ended' })
+            }
+            emit({ phase: 'workspaces-open', handle: logicalHandle, mode, windowMs, maxFrames })
+            try {
+              consume: for (;;) {
+                try {
+                  for await (const frame of handle) {
+                    emitFrame(frame)
+                    if (frames >= maxFrames || Date.now() >= deadlineAt) break consume
+                  }
+                  break
+                } catch (error) {
+                  if (mode !== 'recovering') {
+                    failed = error instanceof Error ? error.message : String(error)
+                    break
+                  }
+                  // The failure belongs to the Connection that owned the real
+                  // physical attempt: only a defined live generation DIFFERENT
+                  // from it is a legal replacement trigger. Emit the actual
+                  // terminal provenance BEFORE any replacement decision.
+                  const attempted = handle.attemptedGeneration?.()
+                  const liveAtFailure = generation.getSnapshot()
+                  const startedWaiting = Date.now()
+                  const replacedInTime = await waitForNewGeneration(attempted)
+                  emit({
+                    phase: 'workspaces-terminal',
+                    handle: logicalHandle,
+                    errorClass: error instanceof Error ? (error.constructor?.name ?? 'Error') : typeof error,
+                    errorName: error instanceof Error ? error.name : undefined,
+                    errorCode: typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : undefined,
+                    message: String(error instanceof Error ? error.message : error).slice(0, 240),
+                    attemptKnown: attempted !== undefined,
+                    liveDefined: liveAtFailure !== undefined,
+                    attemptIsLive: attempted !== undefined && liveAtFailure !== undefined && Object.is(attempted, liveAtFailure),
+                    waitedMs: Date.now() - startedWaiting,
+                    replacedInTime,
+                    frames,
+                    deadlineReached: Date.now() >= deadlineAt,
+                  })
+                  if (!replacedInTime) {
+                    failed = error instanceof Error ? error.message : String(error)
+                    break
+                  }
+                  if (frames >= maxFrames || Date.now() >= deadlineAt) break
+                  // The failed logical handle is settled BEFORE the ONE legal
+                  // replacement is constructed (no duplicate physical streams).
+                  handle.dispose()
+                  logicalHandle += 1
+                  emit({ phase: 'workspaces-handle', handle: logicalHandle })
+                  handle = backend.sessionWorkspaceFacts.followWorkspaces(undefined, 'recovering')
+                }
+              }
             } finally {
-              clearTimeout(deadline)
+              clearTimeout(expiry)
               handle.dispose()
             }
+            if (failed === undefined) emit({ phase: 'workspaces-ended' })
+            else emit({ phase: 'workspaces-failed', error: failed })
+            return
+          }
+          if (request.op === 'activity') {
+            // Session Workspace PR1 qualification: drive the PRODUCTION
+            // incremental Activity observation over the REAL generated Client
+            // faces and count the ACTUAL unary requests it issues (peak
+            // in-flight and totals per endpoint). This is a test-only probe —
+            // the production adapter owns the same scheduling internally.
+            const rows = await backend.sessionReader.list(undefined)
+            if (rows === undefined) throw new Error('activity probe: the Host Session list is unavailable')
+            const windowMs = typeof request.windowMs === 'number' ? request.windowMs : 5_000
+            const target = domains.remote.session as unknown as {
+              state: (...args: never[]) => unknown
+              projections: (...args: never[]) => unknown
+            }
+            // The generated namespace installs each method as a GETTER
+            // (`configurable: true`), so a plain assignment throws. The probe
+            // swaps the descriptors and restores the ORIGINAL descriptors.
+            const stateDescriptor = Object.getOwnPropertyDescriptor(target, 'state')
+            const projectionsDescriptor = Object.getOwnPropertyDescriptor(target, 'projections')
+            const originalState = target.state
+            const originalProjections = target.projections
+            const counters = {
+              state: 0,
+              projections: 0,
+              inFlight: 0,
+              peak: 0,
+              targets: { state: [] as string[], projections: [] as string[] },
+            }
+            const counted = (name: 'state' | 'projections', original: (...args: never[]) => unknown) =>
+              async (...args: never[]): Promise<unknown> => {
+                counters[name] += 1
+                const target = (args[0] as { readonly sessionId?: unknown } | undefined)?.sessionId
+                if (typeof target === 'string') counters.targets[name].push(target)
+                counters.inFlight += 1
+                counters.peak = Math.max(counters.peak, counters.inFlight)
+                try {
+                  return await original.apply(target, args)
+                } finally {
+                  counters.inFlight -= 1
+                }
+              }
+            const observation = backend.sessionWorkspaceFacts.observeActivity(new AbortController().signal)
+            const snapshots: unknown[] = []
+            const record = (): void => {
+              const snapshot = observation.getSnapshot()
+              snapshots.push({
+                rosterRevision: snapshot.rosterRevision,
+                revision: snapshot.revision,
+                facts: snapshot.facts.map(fact => ({
+                  sessionId: fact.sessionId,
+                  running: fact.running,
+                  pendingKinds: fact.pendingKinds,
+                  continuedQuestionCallIds: fact.continuedQuestionCallIds,
+                  attention: fact.attention,
+                  attentionSourceState: fact.attentionSourceState,
+                })),
+                ...(snapshot.error === undefined ? {} : { error: snapshot.error }),
+                counters: { ...counters },
+              })
+              emit({ phase: 'activity-snapshot', revision: snapshot.revision, rosterRevision: snapshot.rosterRevision })
+            }
+            const unsubscribe = observation.subscribe(record)
+            Object.defineProperty(target, 'state', {
+              configurable: true,
+              enumerable: true,
+              value: counted('state', originalState),
+            })
+            Object.defineProperty(target, 'projections', {
+              configurable: true,
+              enumerable: true,
+              value: counted('projections', originalProjections),
+            })
+            try {
+              // The qualification probe composes no root interaction delivery,
+              // so only the current Session is a legal running-recovery target.
+              const probeStatus = status()
+              observation.setRoster(rows, 1, probeStatus.openSessionId ?? undefined)
+              await new Promise<void>(resolve => setTimeout(resolve, windowMs))
+              record()
+            } finally {
+              unsubscribe()
+              observation.dispose()
+              if (stateDescriptor !== undefined) Object.defineProperty(target, 'state', stateDescriptor)
+              if (projectionsDescriptor !== undefined) Object.defineProperty(target, 'projections', projectionsDescriptor)
+            }
+            emit({
+              phase: 'activity-result',
+              rows: rows.length,
+              counters: { ...counters },
+              snapshots,
+            })
             return
           }
           if (request.op === 'directory-browse') {
@@ -1515,9 +1756,16 @@ async function startSurfaceLocalClient(
             // probe records the official refusal instead of claiming the guard.
             const web = backend.config.web
             const attempts: { readonly attempt: string; readonly rejected: boolean; readonly message?: string }[] = []
-            const attempt = async (label: string, operation: () => Promise<void>): Promise<void> => {
+            const attempt = async (label: string, operation: () => Promise<unknown>): Promise<void> => {
               try {
-                await operation()
+                const outcome = await operation()
+                const typed = typeof outcome === 'object' && outcome !== null
+                  ? outcome as { readonly kind?: unknown; readonly reason?: unknown }
+                  : undefined
+                if (typed?.kind === 'rejected' || typed?.kind === 'conflict') {
+                  attempts.push({ attempt: label, rejected: true, message: String(typed.reason ?? '') })
+                  return
+                }
                 attempts.push({ attempt: label, rejected: false })
               } catch (error) {
                 attempts.push({
@@ -1527,11 +1775,19 @@ async function startSurfaceLocalClient(
                 })
               }
             }
+            // Every typed write is bound to the ORIGINAL read capture. The
+            // mounted port refuses invalid input before consulting it, and the
+            // custom-route guard re-proves it at the actual dispatch boundary.
+            let capture = await web.readFresh()
+            if (capture === undefined) {
+              emit({ phase: 'failed', error: 'the mounted Remote ConfigPort could not read a Web capture' })
+              return
+            }
             {
-              await attempt('invalid-search-provider', () => web.setSearchProvider('legacy-custom-search' as never))
-              await attempt('invalid-fetch-provider', () => web.setFetchProvider('legacy-custom-fetch' as never))
-              await attempt('count-zero', () => web.setSearchApiCount(0))
-              await attempt('count-51', () => web.setSearchApiCount(51))
+              await attempt('invalid-search-provider', () => web.setSearchProvider('legacy-custom-search' as never, capture!))
+              await attempt('invalid-fetch-provider', () => web.setFetchProvider('legacy-custom-fetch' as never, capture!))
+              await attempt('count-zero', () => web.setSearchApiCount(0, capture!))
+              await attempt('count-51', () => web.setSearchApiCount(51, capture!))
             }
             const settings = officialSettingsFace()
             let customRouteSeeded = false
@@ -1548,16 +1804,17 @@ async function startSurfaceLocalClient(
                 for (let attempt = 0; attempt < 40; attempt += 1) {
                   const facts = await web.read()
                   visible = facts?.fetchProvider === 'legacy-custom-fetch'
-                  if (visible) break
+                  if (visible) {
+                    capture = facts
+                    break
+                  }
                   await new Promise(resolve => setTimeout(resolve, 50))
                 }
                 if (visible) {
-                  try {
-                    await web.setFetchProvider('http')
-                    customRouteRefusal = { rejected: false }
-                  } catch (error) {
-                    customRouteRefusal = { rejected: true, message: error instanceof Error ? error.message : String(error) }
-                  }
+                  const outcome = await web.setFetchProvider('http', capture!)
+                  customRouteRefusal = outcome.kind === 'rejected'
+                    ? { rejected: true, message: outcome.reason }
+                    : { rejected: false }
                 } else {
                   customRouteRefusal = { rejected: false, message: 'the mounted port never observed the seeded custom route' }
                 }
@@ -1587,6 +1844,104 @@ async function startSurfaceLocalClient(
       }, { diag: readAuthorityDiag })
     })
   }
+  // Host accepted-input history search qualification input: exercise the
+  // private `piTuiHistorySearch` methods on the REAL mounted Client namespace.
+  // The request is a small JSON operation file under the isolated qualification
+  // work root, and every answer is one structured telemetry record. This is an
+  // observation seam only: it creates no Client Context, mounts nothing and
+  // never reads a Host file directly.
+  const historySearchRequestPath = process.env.SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST
+  if (historySearchRequestPath !== undefined && historySearchRequestPath !== '') {
+    const historySearchDiag = composition.diag
+    if (historySearchDiag === undefined) {
+      throw new Error('local client entry: the history-search qualification requires the Client diagnostics sink')
+    }
+    process.on('SIGUSR2', () => {
+      runDetached('history-search qualification', async () => {
+        let nonce: unknown
+        const emit = (record: Record<string, unknown>): void => {
+          composition.onQualification?.({
+            op: 'history-search-proof',
+            ...(nonce === undefined ? {} : { nonce }),
+            ...record,
+          })
+        }
+        try {
+          const request = JSON.parse(readFileSync(historySearchRequestPath, 'utf8')) as Record<string, unknown>
+          nonce = request.nonce
+          const { nonce: _nonce, op, ...input } = request
+          if (op === 'search') {
+            const exact = parseHistorySearchRequest(input)
+            const result = await domains.remote.piTuiHistorySearch.search(exact)
+            if (!result.ok) {
+              emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the history-search request' })
+              return
+            }
+            emit({ phase: 'result', answer: result.value })
+            return
+          }
+          if (op === 'readText') {
+            const exact = parseHistoryReadTextRequest(input)
+            const result = await domains.remote.piTuiHistorySearch.readText(exact)
+            if (!result.ok) {
+              emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the history-read request' })
+              return
+            }
+            emit({ phase: 'result', answer: result.value })
+            return
+          }
+          if (op === 'readBlankDirectoryRecall') {
+            const exact = parseHistoryBlankDirectoryRecallRequest(input)
+            const result = await domains.remote.piTuiHistorySearch.readBlankDirectoryRecall(exact)
+            if (!result.ok) {
+              emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the blank-directory recall request' })
+              return
+            }
+            emit({ phase: 'result', answer: result.value })
+            return
+          }
+          if (op === 'readSessionRecall') {
+            const { abort, ...recallInput } = input
+            const exact = parseHistorySessionRecallRequest(recallInput)
+            if (abort === true) {
+              // Qualification-only cancellation control: the REAL generated
+              // namespace method observed against an already-aborted signal.
+              const controller = new AbortController()
+              controller.abort(new Error('history session recall qualification abort'))
+              try {
+                await domains.remote.piTuiHistorySearch.readSessionRecall(exact, controller.signal)
+              } catch (error) {
+                emit({
+                  phase: 'failed',
+                  errorCode: 'aborted',
+                  error: error instanceof Error ? error.message : String(error),
+                })
+                return
+              }
+              emit({ phase: 'failed', error: 'an aborted session-recall read unexpectedly resolved' })
+              return
+            }
+            const result = await domains.remote.piTuiHistorySearch.readSessionRecall(exact)
+            if (!result.ok) {
+              emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the session-recall request' })
+              return
+            }
+            emit({ phase: 'result', answer: result.value })
+            return
+          }
+          throw new Error(`history-search probe: unsupported op ${JSON.stringify(op)}`)
+        } catch (error) {
+          emit({
+            phase: 'failed',
+            error: error instanceof Error ? error.message : String(error),
+            ...(typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string'
+              ? { errorCode: (error as { code: string }).code }
+              : {}),
+          })
+        }
+      }, { diag: historySearchDiag })
+    })
+  }
   // T34 qualification input: close the writer's pre-dispatch admission while
   // the serializer barrier holds the write; the surface stays mounted so the
   // restored draft is observable. Registered ONCE for the process.
@@ -1608,6 +1963,7 @@ async function startSurfaceLocalClient(
       try { await disposeRevision(partial) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     }
     try { delivery.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    try { sessionBrowserStatus.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     let primary = error instanceof Error ? error : new Error(String(error))
     for (const cleanupError of cleanupErrors) primary = mergeCause(primary, cleanupError)
     throw primary
@@ -1697,6 +2053,9 @@ async function startSurfaceLocalClient(
       // Domain graph, then the official transport (which aborts any remaining
       // forwarded invocation through its generation signal), then the root.
       try { delivery.dispose() } catch (error) { errors.push(error) }
+      // Root-only: a revision replacement re-borrows the status view; only this
+      // whole-Client teardown releases its subscriptions.
+      try { sessionBrowserStatus.dispose() } catch (error) { errors.push(error) }
       // Stop the official Gateway/Connection BEFORE the Session Client goes
       // away: while the pump is live its Agent resolver must stay mounted; the
       // transport disposal is what aborts any remaining delivery task.

@@ -17,6 +17,7 @@
  * the private `piTuiCredentialRecords` Host service (stored record metadata)
  * the private `piTuiSessionPolicy` Host service (exact-Session policy)
  * the private `piTuiDefaultModel` Host service (sessionless default model)
+ * the private `piTuiHistorySearch` Host service (accepted-input history search)
  * ```
  *
  * The row publishes the data-free `piTuiHostReady` gate only after the
@@ -56,6 +57,7 @@ import {
 import { PiTuiWebAccessHostService } from './features/web-access.ts'
 import { PiTuiAcpAccessHostService } from './features/acp-access.ts'
 import { PiTuiHostUserShellService } from './features/host-user-shell.ts'
+import type { HostShellServiceLike } from '../../runtime/host-shell-capability.ts'
 import {
   PiTuiSkillsHostService,
   type AgentPresetRegistryLike,
@@ -94,6 +96,17 @@ import {
 import { PI_TUI_SESSION_POLICY_NAMESPACE } from '../../runtime/remote/pi-tui-session-policy-contract.ts'
 import { PI_TUI_DEFAULT_MODEL_NAMESPACE } from '../../runtime/remote/pi-tui-default-model-contract.ts'
 import { PI_TUI_PROMPT_PRESENCE_NAMESPACE } from '../../runtime/remote/pi-tui-prompt-presence-contract.ts'
+import { PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../runtime/remote/pi-tui-history-search-contract.ts'
+import {
+  PiTuiHistorySearchHostService,
+  type HistorySearchPersistenceLike,
+  type HistorySearchLiveSessionLike,
+  type HistorySearchProfileContextLike,
+  type HistorySearchQueryLike,
+  type HistorySearchSessionsLike,
+  type HistoryTurnBoundaryLike,
+} from './features/history-search.ts'
+import { captureHistoryRevisionAuthority } from './features/history-search-revision-authority.ts'
 
 /** Stable Cordis plugin name (the Loader row id in the Host-only overlay). */
 export const name = 'pi-tui-host-runtime'
@@ -132,6 +145,7 @@ export const PI_TUI_HOST_READY_SERVICE = 'piTuiHostReady'
 /** The narrow structural view of the authoritative Host Agent registry. */
 interface AgentRegistryLike {
   get(sessionId: string): unknown
+  turnBoundaryOf?(session: unknown): HistoryTurnBoundaryLike | undefined
 }
 
 /** The canonical live preference references the prompt sections read. Every
@@ -260,6 +274,14 @@ export async function apply(ctx: Context, _config: TuiConfigValue): Promise<void
         subprocess: () => ctx.reflect.get('subprocess') as import('./features/host-user-shell.ts').SubprocessServiceLike | undefined,
         pathCompletion: createHostShellPathCompletionBridge(),
         shellPolicy: () => preferences.localShellSandbox.get() === 'sandbox' ? 'sandbox' : 'bypass',
+        // The live official local shell capability and the official profile
+        // install anchor are resolved lazily per attempt; a Host without them
+        // still starts and answers a truthful unavailable.
+        shell: () => ctx.reflect.get('shell') as HostShellServiceLike | undefined,
+        installAnchor: () => {
+          const profileContext = ctx.reflect.get('profileContext') as { readonly installAnchor?: unknown } | undefined
+          return typeof profileContext?.installAnchor === 'string' ? profileContext.installAnchor : undefined
+        },
         workspaces: () => ctx.reflect.get('workspaceRegistry') as WorkspaceRegistryPort | undefined,
       })
     })
@@ -334,6 +356,32 @@ export async function apply(ctx: Context, _config: TuiConfigValue): Promise<void
     })
     fibers.push(promptPresenceFiber)
     await promptPresenceFiber
+    // The Host accepted-input history search: ONE private child fiber inside
+    // the built-in runtime. Its index bootstrap is owned by the service and
+    // never blocks Host readiness; the exact binding is still asserted before
+    // piTuiHostReady is published. The official persistence/query/profile
+    // services are resolved PER CALL, so a Host without them still becomes
+    // Ready and reports the history index as a definite `unavailable`.
+    const historySearchFiber = ctx.inject(PiTuiHistorySearchHostService.inject, pluginCtx => {
+      new PiTuiHistorySearchHostService(pluginCtx, {
+        profileContext: () => ctx.reflect.get('profileContext') as HistorySearchProfileContextLike | undefined,
+        sessionPersistence: () => ctx.reflect.get('sessionPersistence') as HistorySearchPersistenceLike | undefined,
+        sessionQuery: () => ctx.reflect.get('sessionQuery') as HistorySearchQueryLike | undefined,
+        sessions: () => ctx.reflect.get('sessions') as HistorySearchSessionsLike | undefined,
+        turnBoundaryOf: (session: HistorySearchLiveSessionLike) => {
+          const agents = ctx.reflect.get('agents') as AgentRegistryLike | undefined
+          const agent = agents?.get(String(session.id)) as { readonly session?: unknown } | undefined
+          if (agent?.session !== session) return undefined
+          return agents?.turnBoundaryOf?.(session)
+        },
+        // The SAME consumer Context resolves the official persistence service
+        // these closures read; the authority capture proves that exact runtime
+        // binding and package identity before any durable proof is reused.
+        revisionAuthority: (persistence, signal) => captureHistoryRevisionAuthority(ctx, persistence, signal),
+      })
+    })
+    fibers.push(historySearchFiber)
+    await historySearchFiber
     assertPrivateBinding(ctx, 'piTuiFileReferences', PI_TUI_FILE_REFERENCES_NAMESPACE)
     assertPrivateBinding(ctx, 'piTuiTerminalProgress', PI_TUI_TERMINAL_PROGRESS_NAMESPACE)
     assertPrivateBinding(ctx, 'piTuiWebAccess', PI_TUI_WEB_ACCESS_NAMESPACE)
@@ -345,6 +393,7 @@ export async function apply(ctx: Context, _config: TuiConfigValue): Promise<void
     assertPrivateBinding(ctx, PI_TUI_SESSION_POLICY_NAMESPACE, PI_TUI_SESSION_POLICY_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_DEFAULT_MODEL_NAMESPACE, PI_TUI_DEFAULT_MODEL_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_PROMPT_PRESENCE_NAMESPACE, PI_TUI_PROMPT_PRESENCE_NAMESPACE)
+    assertPrivateBinding(ctx, PI_TUI_HISTORY_SEARCH_NAMESPACE, PI_TUI_HISTORY_SEARCH_NAMESPACE)
     // M6 PR-C C3: install the SAME per-Agent TUI prompt policy the Direct
     // branch installs, on every Host Agent (and every later one). The sampler
     // reads the presence service's current fold through the SAME canonical

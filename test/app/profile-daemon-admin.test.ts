@@ -22,6 +22,17 @@ import {
 } from '../../src/app/remote-process/local-profile-daemon-admin.ts'
 import type { DaemonControlDeps, DaemonControlProfile, DaemonControlResult } from '../../src/app/remote-process/local-daemon-control.ts'
 import { inspectInstalledProfileScope, darwinHostProfileSeatDir } from '../../src/app/remote-process/local-scope.ts'
+import {
+  buildUnitName,
+  collectUnitFacts,
+  inspectOwnedProfileUnit,
+  type SystemctlResult,
+} from '../../src/app/remote-process/local-host-manager.ts'
+import {
+  buildLaunchdLabel,
+  inspectOwnedLaunchdUnit,
+  type LaunchctlResult,
+} from '../../src/app/remote-process/local-host-launchd.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 const PROFILE_A: DaemonControlProfile = {
@@ -83,6 +94,7 @@ test('the PRODUCTION run seam passes the bound Profile into the real control pla
     mkdirSync(join(packageRoot, 'dist'), { recursive: true })
     writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.7' }))
     writeFileSync(join(packageRoot, 'dist', 'local-client.mjs'), 'export {}\n')
+    writeFileSync(join(packageRoot, 'dist', 'local-host.mjs'), 'process.exit(0)\n')
     mkdirSync(join(root, 'anchor', 'node_modules', '@deepseek-ai', 'dsh'), { recursive: true })
     writeFileSync(join(root, 'anchor', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
     const installed = join(dir, 'node_modules', '@xmoon76')
@@ -187,13 +199,13 @@ test('the run seam reaches the existing control plane with the bound Profile and
   mkdirSync(profile.dir, { recursive: true })
   mkdirSync(join(root, 'anchor'), { recursive: true })
   writeFileSync(join(root, 'anchor', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
-  const run = profileDaemonAdminRun(profile, { platform: 'win32' })
+  const run = profileDaemonAdminRun(profile, { platform: 'aix' })
   const result = await run('install')
   assert.equal(result.code, 3, 'the stable unsupported-platform class is preserved')
   assert.match(result.stderr, /UNSUPPORTED_PLATFORM/u, 'the stable reason reaches the caller unchanged')
 })
 
-test('the run seam does NOT pass an already-aborted caller signal as its own cancellation', async t => {
+test('the run seam keeps an unsupported platform refusal without taking a caller signal', async t => {
   const life = testLifecycle(t)
   const root = life.tempDir('m62c-abort-')
   const profile = {
@@ -209,7 +221,7 @@ test('the run seam does NOT pass an already-aborted caller signal as its own can
   writeFileSync(join(root, 'anchor', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
   // The controller owns the admin lifetime: the surface abort signal must not
   // cancel an already-committed Host stop, so the run seam takes no signal.
-  const run = profileDaemonAdminRun(profile, { platform: 'win32' })
+  const run = profileDaemonAdminRun(profile, { platform: 'aix' })
   const result = await run('stop')
   assert.equal(result.code, 3)
   assert.match(result.stderr, /UNSUPPORTED_PLATFORM/u)
@@ -270,6 +282,7 @@ function directProfileFixture(root: string, packageName: string): {
   mkdirSync(join(packageRoot, 'dist'), { recursive: true })
   writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: packageName, version: '0.5.7' }))
   writeFileSync(join(packageRoot, 'dist', 'local-client.mjs'), 'export {}\n')
+  writeFileSync(join(packageRoot, 'dist', 'local-host.mjs'), 'process.exit(0)\n')
   mkdirSync(anchorDir, { recursive: true })
   writeFileSync(join(anchorDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
   // The npm store layout: the profile's node_modules holds a symlink to the
@@ -284,19 +297,14 @@ function directProfileFixture(root: string, packageName: string): {
   }
 }
 
-test('the composition-bound admin port reaches the real control plane for install and stop with the bound Profile identity', async t => {
-  // NARROW manager-seam evidence (not the UI decision layer): the SAME Direct
-  // resolver + port binding the composition uses (`resolveDirectDaemonAdminProfile`
-  // → `createProfileDaemonAdmin(profile, { run: profileDaemonAdminRun(profile) })`),
-  // driven by the install and stop verbs. `readRecord` observes the REAL
-  // profile-scoped record the control plane derives, so a wrong binding cannot
-  // pass. The OS lanes (Linux systemd / macOS launchd) are the OS post-proof
-  // that this same `runDaemonControl` performs the real install/stop. The UI
-  // DECISION chain (Settings confirmation / Exit choice) → this sink is Path 1/2
-  // of the F1 closure (real composition), not proven here.
+test('the composition-bound admin port installs a verified definition and preserves stop record observation for the bound Profile', async t => {
+  // The SAME Direct resolver and production admin binding used by the
+  // composition drive the real control plane. Install evidence is the native
+  // adapter's verified definition; stop keeps its original registry observation.
   const life = testLifecycle(t)
   const accountHome = life.tempDir('f1-acct-')
   const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+  const unitDir = join(accountHome, '.config', 'systemd', 'user')
   const installed = (name: string): DaemonControlProfile => {
     const root = life.tempDir(`f1-${name}-`)
     const packageRoot = join(root, 'packages', 'bundle')
@@ -304,6 +312,7 @@ test('the composition-bound admin port reaches the real control plane for instal
     mkdirSync(join(packageRoot, 'dist'), { recursive: true })
     writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.7' }))
     writeFileSync(join(packageRoot, 'dist', 'local-client.mjs'), 'export {}\n')
+    writeFileSync(join(packageRoot, 'dist', 'local-host.mjs'), 'process.exit(0)\n')
     mkdirSync(join(root, 'anchor', 'node_modules', '@deepseek-ai', 'dsh'), { recursive: true })
     writeFileSync(join(root, 'anchor', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
     mkdirSync(join(dir, 'node_modules', '@xmoon76'), { recursive: true })
@@ -312,33 +321,133 @@ test('the composition-bound admin port reaches the real control plane for instal
     return resolveDirectDaemonAdminProfile({ name, dir, home: root, installAnchor: join(root, 'anchor', 'node_modules', '@deepseek-ai', 'dsh', 'package.json') })!
   }
   const profile = installed('profile-a')
-  const observed: Array<{ verb: string; scopeId: string; profileRealpath: string }> = []
-  let lastVerb = ''
-  // The composition-bound port: the EXACT production binding.
-  const admin = createProfileDaemonAdmin(profile, {
-    run: verb => profileDaemonAdminRun(profile, {
-      platform,
-      ...(platform === 'darwin' ? { darwinAccountHome: accountHome } : {}),
-      readRecord: (scope) => {
-        observed.push({ verb: lastVerb, scopeId: scope.scopeId, profileRealpath: scope.profileRealpath })
-        return undefined
-      },
-      inspectProcess: () => 'dead',
-    })(verb),
-  })
   const expected = inspectInstalledProfileScope({ dshHome: profile.home, profileDir: profile.dir, packageRoot: profile.packageRoot, dshVersion: profile.dshVersion })
-  if (platform === 'darwin') mkdirSync(darwinHostProfileSeatDir(expected.scopeId, accountHome), { recursive: true })
-  // DECISION → SINK (install): the Settings follow-up's explicit confirm.
-  lastVerb = 'install'
-  await admin.run('install')
-  // DECISION → SINK (stop): the exit's post-TTY admin stop.
-  lastVerb = 'stop'
-  await admin.run('stop')
-  // The real control plane derived the bound Profile's OWN scope for both verbs.
-  assert.ok(observed.length >= 2, `both verbs reached the real control plane (got ${JSON.stringify(observed)})`)
-  for (const entry of observed) {
-    assert.equal(entry.scopeId, expected.scopeId, `${entry.verb} reached the sink with the bound profile identity`)
-    assert.equal(entry.profileRealpath, expected.profileRealpath, `${entry.verb} read the bound profile directory`)
+  const unitName = buildUnitName(profile.name, expected.scopeId)
+  const unitPath = join(unitDir, unitName)
+  const label = buildLaunchdLabel(expected.scopeId)
+  const uid = process.getuid?.() ?? 1000
+  const managerCalls: string[][] = []
+  let loaded = false
+  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    managerCalls.push([...args])
+    if (args.includes('UnitPath')) return { kind: 'exited', code: 0, stdout: unitDir, stderr: '' }
+    if (args.includes('daemon-reload')) {
+      loaded = true
+      return { kind: 'exited', code: 0, stdout: '', stderr: '' }
+    }
+    if (args.includes('show')) {
+      return {
+        kind: 'exited',
+        code: 0,
+        stdout: [
+          `LoadState=${loaded ? 'loaded' : 'not-found'}`,
+          'ActiveState=inactive',
+          `FragmentPath=${loaded ? unitPath : ''}`,
+          'DropInPaths=',
+          'MainPID=0',
+          'UnitFileState=disabled',
+          '',
+        ].join('\n'),
+        stderr: '',
+      }
+    }
+    throw new Error(`unexpected systemctl call: ${JSON.stringify(args)}`)
   }
-  assert.deepEqual([...new Set(observed.map(e => e.verb))].sort(), ['install', 'stop'], 'both the install and stop decisions reached the sink')
+  const launchctl = async (args: readonly string[]): Promise<LaunchctlResult> => {
+    managerCalls.push([...args])
+    if (args[0] === 'print' && args[1] === `gui/${String(uid)}`) {
+      return { kind: 'exited', code: 0, stdout: '', stderr: '' }
+    }
+    if (args[0] === 'print' && args[1] === `gui/${String(uid)}/${label}`) {
+      return { kind: 'exited', code: 113, stdout: '', stderr: '' }
+    }
+    throw new Error(`unexpected launchctl call: ${JSON.stringify(args)}`)
+  }
+  const recordObserved: Array<{ scopeId: string; profileRealpath: string }> = []
+  let recordReads = 0
+  let authentications = 0
+  const deps: DaemonControlDeps = {
+    platform,
+    ...(platform === 'linux' ? { unitDir, systemctl } : {}),
+    ...(platform === 'darwin' ? { darwinAccountHome: accountHome, launchctl } : {}),
+    readRecord: scope => {
+      recordReads += 1
+      recordObserved.push({ scopeId: scope.scopeId, profileRealpath: scope.profileRealpath })
+      return undefined
+    },
+    inspectProcess: () => { throw new Error('install/stop without a record must not inspect a Host process') },
+    authenticate: async () => { authentications += 1; throw new Error('install must never authenticate a Host') },
+  }
+  const runs: Array<{ verb: ProfileDaemonAdminVerb; profile: DaemonControlProfile }> = []
+  const admin = createProfileDaemonAdmin(profile, {
+    run: async verb => {
+      runs.push({ verb, profile })
+      return await profileDaemonAdminRun(profile, deps)(verb)
+    },
+  })
+  if (platform === 'darwin') mkdirSync(darwinHostProfileSeatDir(expected.scopeId, accountHome), { recursive: true })
+
+  const installResult = await admin.run('install')
+  assert.equal(installResult.code, 0, installResult.stderr)
+  assert.equal(installResult.stderr, '')
+  assert.equal(recordReads, 0, 'install never reads the Host registry')
+  assert.equal(authentications, 0, 'install never authenticates a Host')
+  const showUnit = [
+    '--user', '--no-pager', '--no-ask-password', 'show',
+    '-p', 'LoadState', '-p', 'ActiveState', '-p', 'FragmentPath',
+    '-p', 'MainPID', '-p', 'UnitFileState', unitName,
+  ]
+  assert.deepEqual(managerCalls, platform === 'linux' ? [
+    ['--user', '--no-pager', '--no-ask-password', 'show', '-p', 'UnitPath', '--value'],
+    showUnit,
+    ['--user', '--no-pager', '--no-ask-password', 'daemon-reload'],
+    showUnit,
+  ] : [
+    ['print', `gui/${String(uid)}`],
+    ['print', `gui/${String(uid)}/${label}`],
+  ], 'install uses only the bounded native adapter sequence')
+
+  let definitionName: string
+  let definitionPath: string
+  let definitionContent: string
+  if (platform === 'linux') {
+    const definition = inspectOwnedProfileUnit(expected, profile.name, unitDir)
+    assert.ok(definition.kind === 'owned', 'the real unit inspector verifies owner and full ScopeId')
+    definitionName = definition.unitName
+    definitionPath = definition.filePath
+    definitionContent = definition.content
+    assert.equal(definitionPath, unitPath)
+    assert.ok(definitionContent.split('\n').includes(`X-DshPiTuiScopeId=${expected.scopeId}`))
+  } else {
+    const facts = {
+      ...collectUnitFacts({
+        scope: expected,
+        hostEntryPath: join(profile.packageRoot, 'dist', 'local-host.mjs'),
+        dshAnchor: profile.installAnchor,
+        profile: profile.name,
+      }),
+      scopeDir: expected.dir,
+    }
+    const definition = inspectOwnedLaunchdUnit(facts, { accountHome })
+    assert.ok(definition.kind === 'owned', 'the real plist inspector verifies Label, owner and full ScopeId')
+    definitionName = definition.unit.label
+    definitionPath = definition.unit.filePath
+    definitionContent = definition.unit.content
+    assert.equal(definitionPath, join(accountHome, 'Library', 'LaunchAgents', `${label}.plist`))
+    assert.ok(definitionContent.includes(expected.scopeId))
+  }
+  assert.equal(installResult.stdout, `profile=${profile.name}\nunit=${definitionName}\n`)
+
+  const stopResult = await admin.run('stop')
+  assert.equal(stopResult.code, 0, stopResult.stderr)
+  assert.deepEqual(runs.map(run => ({ verb: run.verb, name: run.profile.name, dir: run.profile.dir })), [
+    { verb: 'install', name: profile.name, dir: profile.dir },
+    { verb: 'stop', name: profile.name, dir: profile.dir },
+  ], 'the production admin boundary records the actual verb and bound Profile')
+  assert.equal(recordReads, 2, 'stop keeps its original pre/post record observation')
+  assert.deepEqual(recordObserved, [
+    { scopeId: expected.scopeId, profileRealpath: expected.profileRealpath },
+    { scopeId: expected.scopeId, profileRealpath: expected.profileRealpath },
+  ], 'stop observes only the bound Profile scope')
+  assert.equal(authentications, 0)
 })

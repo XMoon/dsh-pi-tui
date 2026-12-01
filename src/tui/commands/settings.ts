@@ -44,17 +44,16 @@ import { runDetached, runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { color } from '../theme/runtime.ts'
 import { themeDisplayName as themeDisplayNameOf } from '../pickers/theme-menu.ts'
-import { allowlistSummary } from '../pickers/subagent-model-menu.ts'
 import { SubagentSettingsController } from '../../app/command/subagent-settings.ts'
 import { SubagentSettingsPage } from '../panels/subagent-settings-page.ts'
-import { HostNumericSettingsController, type HostNumericSettingsPort } from '../../app/command/host-numeric-settings.ts'
+import { HostNumericSettingsController, type HostNumericSettingsField, type HostNumericSettingsPort } from '../../app/command/host-numeric-settings.ts'
 import { HostNumericSettingsPage } from '../panels/host-numeric-settings-page.ts'
+import { formatShellSettingValue } from '../presentation/settings-values.ts'
 import { resolveThemeSelection, themePickerRows } from '../../app/surface/theme-selection.ts'
 import { commitPersistedSetting, readPersistedSetting, resolvePersistedSettingOwner, type PersistedSettingCommitOutcome, type PersistedSettingRecord } from '../../app/client-extensions/persisted-setting.ts'
 import { normalizePersistedTheme } from '../../domain/display/theme-selection.ts'
-import { serializeTuiSettingsMutation, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderSettings, type WebStartupPreferenceState, type BackendStartupPreferenceState, type PublicBackendValue, type AcpStartupPreferenceState, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings } from '../../runtime/config-port.ts'
-import type { AcpAccessStatus } from '../../runtime/acp-access-port.ts'
-import { isWebApiBilling } from '../../domain/web-provider-settings.ts'
+import { serializeTuiSettingsMutation, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type BackendStartupPreferenceState, type PublicBackendValue, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings } from '../../runtime/config-port.ts'
+import { webBillingEligibilityReason, webProviderSelectRefusal } from '../../domain/web-provider-settings.ts'
 import {
   WEB_FETCH_PROVIDER_CANDIDATES,
   WEB_SEARCH_PROVIDER_CANDIDATES,
@@ -64,15 +63,16 @@ import {
   webAdvancedOverrideFields,
   webBillingLabel,
   type WebCommitResult,
-  type WebProviderCommitIntent,
   type WebSettingRowId,
-  type WebSettingsCommitRequest,
+  type WebSettingsDecision,
   type WebSettingsFacts,
 } from '../panels/web-settings-page.ts'
 import { ModelsWorkspacePage, type ModelsInitialView, type ModelsWorkspaceSource } from '../panels/models-workspace-page.ts'
 import { McpServersPage } from '../panels/mcp-servers-page.ts'
 import { McpServersController } from '../../app/command/mcp-servers.ts'
 import { ComputerUseSettingsPage, COMPUTER_USE_PAGE_TITLE } from '../panels/computer-use-settings-page.ts'
+import { WebUiSettingsPage } from '../panels/web-ui-settings-page.ts'
+import { AcpAccessSettingsPage } from '../panels/acp-access-settings-page.ts'
 import { CuaAccessSettingsController } from '../../app/command/cua-access-settings.ts'
 import { AccountWorkspacePage, type AccountInitialView } from '../panels/account-workspace-page.ts'
 import { CredentialWorkflow, type AuthDestination } from '../../app/command/credential-workflow.ts'
@@ -107,6 +107,7 @@ type SettingsCommandRunner = Pick<
   | 'applyFooterSettings'
   | 'acpAccess'
   | 'backendKind'
+  | 'webAccess'
   | 'captureLiveSessionScope'
   | 'catalog'
   | 'clientCommands'
@@ -251,6 +252,23 @@ export interface SettingsCommandRegistrars {
    * create/switch) and lands on the Plugin List with the keyboard on it.
    */
   openPluginsWorkspace(): CommandResult
+  /**
+   * PR-A `/web`: the ONE PiTui deep link into `Settings · Host · Web UI`. It
+   * takes the SAME Settings workspace lease, mounts the page on its first
+   * really-painted frame and resolves only after that mount settled — a
+   * failure closes the lease and is the command's real error, never a silent
+   * navigation to the Rows level or a second overlay.
+   */
+  openWebUiWorkspace(): Promise<CommandResult>
+  /**
+   * PR-B `/acp`: the ONE PiTui deep link into `Settings · Host · ACP access`.
+   * It takes the SAME Settings workspace lease, mounts the page on its first
+   * really-painted frame and resolves only after that mount settled — a
+   * failure closes the lease and is the command's real error, never a silent
+   * navigation to the Rows level or a second overlay. Direct and Remote both
+   * land on the truthful page.
+   */
+  openAcpAccessWorkspace(): Promise<CommandResult>
 }
 
 /**
@@ -422,12 +440,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
   const MCP_SERVERS_ROW_LABEL = 'MCP servers'
   const COMPUTER_USE_ROW_SUMMARY = 'Permissions · applications · PTC'
   const MCP_SERVERS_ROW_SUMMARY = 'Inspect · probe · restart'
-  /** The ACP listener runtime row's fixed description (one string so the async
-   *  `refreshRow` repaint and the initial paint stay identical). */
-  const ACP_RUNTIME_DESCRIPTION = 'Enable or disable the local ACP v1 Unix socket listener on THIS Split Host. '
-    + 'This toggles the running Host only; it never changes the persisted auto-start preference and never starts, '
-    + 'stops or reconfigures any Session, Agent or other Host service. Off removes the socket and disconnects any '
-    + 'connected ACP peer; On re-binds the same socket through the same safety checks.'
   /** The SAME official candidate identities the Web page renders and the ONE
    *  commit entry accepts (one source, so the page and the writer can never
    *  disagree). */
@@ -456,7 +468,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
    */
   const readWebSettings = async (): Promise<{ settings: WebProviderSettings | undefined; fresh: boolean }> => {
     const serial = ++webReadSerial
-    const promise = (async (): Promise<WebProviderSettings | undefined> => await runner.config.web.read())()
+    const promise = (async (): Promise<WebProviderSettings | undefined> => await runner.config.web.readFresh())()
     webReadInFlight = { serial, promise }
     let settings: WebProviderSettings | undefined
     let failure: string | undefined
@@ -511,242 +523,33 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     return await readWebSettings()
   }
 
-  // ── PO-1B: the ACP listener RUNTIME row (async Host read) ───────────────
-  //
-  // The row's value is the LIVE listener state, read from the Host through the
-  // `acpAccess` port. It is the same async pattern as the Web provider page: a
-  // serial numbers the LATEST read so an earlier settlement can never overwrite
-  // a newer observation, the committed fact repaints whichever panel generation
-  // owns the surface, and every read is (re)started on workspace open / `r` so a
-  // reopened workspace never sits on a pre-read snapshot.
-  let acpRuntimeStatus: AcpAccessStatus | undefined
-  /** The Connection generation the CURRENT `acpRuntimeStatus` was read under. A
-   *  cached observation is only current while this identity still matches the
-   *  live Host generation — `configReadiness()==='ready'` alone cannot prove a
-   *  reconnected Host B is the one that produced an earlier Host A state. */
-  let acpRuntimeGeneration: unknown
-  let acpRuntimeFailure: string | undefined
-  let acpRuntimeReadSerial = 0
-  let acpRuntimeReadSettled = false
-
-  const readAcpRuntimeStatus = async (): Promise<{ status: AcpAccessStatus | undefined; fresh: boolean }> => {
-    const serial = ++acpRuntimeReadSerial
-    // The generation is captured BEFORE dispatch; the port's own fence turns a
-    // read that races a generation change into a failure, and this captured
-    // identity is what the settled fact is bound to.
-    const generation = acpCurrentGeneration()
-    const promise = (async (): Promise<AcpAccessStatus | undefined> => await runner.acpAccess.getStatus())()
-    let status: AcpAccessStatus | undefined
-    let failure: string | undefined
-    try {
-      status = await promise
-    } catch (error) {
-      failure = safeErrorMessage(error)
-    }
-    const fresh = serial === acpRuntimeReadSerial
-    if (fresh) {
-      // A resolved read (including an `unavailable` status) REPLACES the value;
-      // a thrown failure is UNKNOWN and drops it. The generation binds the fact.
-      acpRuntimeStatus = failure === undefined ? status : undefined
-      acpRuntimeGeneration = generation
-      acpRuntimeFailure = failure
-      acpRuntimeReadSettled = true
-      activeSettingsWorkspace?.refreshAcpRuntimeRow()
-    }
-    return { status: failure === undefined ? status : undefined, fresh }
-  }
-
-  /**
-   * The CURRENT Host generation identity, read through the port's observation
-   * capability. A structural runner double that does not model the Split-Host
-   * generation reports `undefined` (treated as Direct-like: no cross-Host risk).
-   */
-  const acpCurrentGeneration = (): unknown =>
-    typeof runner.acpAccess?.currentGeneration === 'function' ? runner.acpAccess.currentGeneration() : undefined
-
-  /**
-   * Whether the cached ACP observation still belongs to the CURRENT Host
-   * generation. A generation change (Host A → Host B) revokes both the cached
-   * state AND any user selection derived from it, before any new Confirm.
-   */
-  const acpRuntimeGenerationCurrent = (): boolean =>
-    Object.is(acpRuntimeGeneration, acpCurrentGeneration())
-
-  /** Enter the pending state synchronously so no snapshot presents a stale value. */
-  const beginAcpRuntimeRead = (): void => {
-    acpRuntimeStatus = undefined
-    acpRuntimeGeneration = undefined
-    acpRuntimeFailure = undefined
-    acpRuntimeReadSettled = false
-  }
-
-  /** Start ONE authoritative ACP listener read; the settled fact repaints the row. */
-  const startAcpRuntimeRead = (): void => {
-    beginAcpRuntimeRead()
-    activeSettingsWorkspace?.refreshAcpRuntimeRow()
-    detach('acp listener status read', async () => {
-      await readAcpRuntimeStatus()
-    }, { notify: false })
-  }
-
-  /**
-   * The currentness of the ACP listener observation. The Direct process owns no
-   * Split-Host listener (`unavailable`); a Remote whose configuration plane is
-   * reconnecting (`stale`) or gone (`unavailable`) must NOT keep presenting a
-   * cached On/Off as the current Host fact.
-   */
-  const acpReadiness = (): 'ready' | 'stale' | 'unavailable' =>
-    runner.backendKind === 'direct' ? 'unavailable' : runner.config.configReadiness()
-
-  /** The row's human summary for the CURRENT listener state. */
-  const acpRuntimeSummaryOf = (): string => {
-    if (runner.backendKind === 'direct') return 'Unavailable — Split Host only'
-    const readiness = acpReadiness()
-    // A non-current Host never presents a cached On/Off as the current fact.
-    if (readiness === 'stale') return 'Checking…'
-    if (readiness === 'unavailable') return 'Unavailable'
-    if (acpRuntimeFailure !== undefined) return 'Unavailable'
-    if (!acpRuntimeReadSettled) return 'Loading…'
-    // A settled fact from a PRIOR Host generation is not a current fact.
-    if (!acpRuntimeGenerationCurrent()) return 'Checking…'
-    const status = acpRuntimeStatus
-    if (status === undefined) return 'Unavailable'
-    switch (status.state) {
-      case 'enabled': return 'On'
-      case 'disabled': return 'Off'
-      case 'changing': return 'Changing…'
-      case 'unavailable': return 'Unavailable'
-    }
-  }
-
-  /** The live runtime fact painted as the Detail `Runtime` line. */
-  const acpRuntimeFactOf = (): string => {
-    if (runner.backendKind === 'direct') return 'unavailable (Split Host only)'
-    const readiness = acpReadiness()
-    if (readiness === 'stale') return 'the Host is not current (reconnecting); the last ACP state is not shown as current'
-    if (readiness === 'unavailable') return 'the Host is unavailable'
-    if (acpRuntimeFailure !== undefined) return 'status could not be read'
-    if (!acpRuntimeReadSettled) return 'checking…'
-    if (!acpRuntimeGenerationCurrent()) return 'the Host changed; re-checking the current ACP state…'
-    const status = acpRuntimeStatus
-    if (status === undefined) return 'unavailable'
-    switch (status.state) {
-      case 'enabled': return 'Listening on this Host'
-      case 'disabled': return 'Not listening'
-      case 'changing': return 'Applying a change…'
-      case 'unavailable': return `unavailable (${status.reason})`
-    }
-  }
-
-  const acpRuntimeFreshnessOf = (): SettingsWorkspaceFreshness => {
-    if (runner.backendKind === 'direct') return 'unavailable'
-    const readiness = acpReadiness()
-    if (readiness === 'stale') return 'last-known'
-    if (readiness === 'unavailable') return 'unavailable'
-    if (acpRuntimeFailure !== undefined) return 'read-error'
-    if (!acpRuntimeReadSettled) return 'runtime'
-    if (!acpRuntimeGenerationCurrent()) return 'last-known'
-    const status = acpRuntimeStatus
-    if (status === undefined || status.state === 'unavailable') return 'unavailable'
-    if (status.state === 'changing') return 'runtime'
-    return 'ready'
-  }
-
-  /** A settled On/Off on a CURRENT Host is the only confirmable state; a stale/
-   *  unavailable Host, `changing`, or an unread authority offers NO candidate so
-   *  Confirm is impossible. */
-  const acpRuntimeEditOf = (): SettingsWorkspaceEdit => {
-    const status = acpRuntimeStatus
-    const confirmable = acpReadiness() === 'ready'
-      && acpRuntimeReadSettled
-      && acpRuntimeGenerationCurrent()
-      && acpRuntimeFailure === undefined
-      && (status?.state === 'enabled' || status?.state === 'disabled')
-    return {
-      field: 'acp-runtime',
-      primary: 'runtime',
-      options: confirmable
-        ? [
-            { value: 'On', label: 'On', available: true, current: status?.state === 'enabled' },
-            { value: 'Off', label: 'Off', available: true, current: status?.state === 'disabled' },
-          ]
-        : [],
-      runtime: acpRuntimeFactOf(),
-      persisted: 'Not applicable · runtime control',
-    }
-  }
-
-  // ── PO-1B: the ACP STARTUP preference row (persisted, next launch) ───────
-  const acpAutostartSummaryOf = (state: AcpStartupPreferenceState | undefined): string => {
-    if (state === undefined) return 'Unavailable'
-    // `Off (default)` marks the schema default the USER layer does not declare.
-    if (state.autoStart) return 'On'
-    return state.userOverridden ? 'Off' : 'Off (default)'
-  }
-
-  const acpAutostartEditOf = (
-    state: AcpStartupPreferenceState | undefined,
-    readiness: 'ready' | 'stale' | 'unavailable',
-  ): SettingsWorkspaceEdit => {
-    const editable = state !== undefined && readiness === 'ready'
-    return {
-      field: 'acp-autostart',
-      primary: 'persisted',
-      ...(state === undefined ? {} : { revision: state.revision }),
-      options: editable
-        ? [
-            { value: 'On', label: 'On', available: true, current: state.autoStart },
-            { value: 'Off', label: 'Off', available: true, current: !state.autoStart },
-          ]
-        : [],
-      runtime: 'applies on the next Split Host start; the current ACP listener is unchanged',
-      persisted: acpAutostartSummaryOf(state),
-    }
-  }
-
-  const acpAutostartFreshnessOf = (
-    state: AcpStartupPreferenceState | undefined,
-    readiness: 'ready' | 'stale' | 'unavailable',
-  ): SettingsWorkspaceFreshness => state === undefined
-    ? 'unavailable'
-    : readiness === 'ready' ? 'ready' : 'last-known'
-
   const acpAutostartValueOf = (value: string): boolean | undefined =>
     value === 'On' ? true : value === 'Off' ? false : undefined
 
-  const verifyCommittedAcpAutostart = (expected: boolean): SettingsWorkspaceCommitOutcome => {
+  /** A known-accepted write earns Verified ONLY from a CURRENT readback that
+   *  still belongs to the SAME Host generation the decision was made under.
+   *  Accepted-but-unreadable, a different generation or a disagreeing value is
+   *  Unverified: the mutation may have committed, so it is neither a refusal
+   *  nor a verification claim. */
+  const verifyCommittedAcpAutostart = (
+    expected: boolean,
+    generation: object,
+  ): SettingsWorkspaceCommitOutcome => {
     const readiness = runner.config.configReadiness()
     if (readiness !== 'ready') {
-      return { outcome: 'unverified', reason: `the configuration is ${readiness}; the committed preference could not be re-read` }
+      return { outcome: 'unverified', reason: `The configuration is ${readiness}; the save could not be checked.` }
     }
     const state = runner.config.acpStartupPreference.read()
-    if (state === undefined) {
-      return { outcome: 'unverified', reason: 'the committed ACP startup preference could not be re-read' }
+    if (state === undefined || state.generation === undefined || !Object.is(state.generation, generation)) {
+      return { outcome: 'unverified', reason: 'Could not check the original Host after saving.' }
     }
     if (state.autoStart !== expected) {
       return {
-        outcome: 'not-saved',
-        reason: `the write reported success, but the authoritative preference reads ${state.autoStart ? 'On' : 'Off'}`,
+        outcome: 'unverified',
+        reason: `The Host now reads ${state.autoStart ? 'On' : 'Off'}.`,
       }
     }
     return { outcome: 'verified' }
-  }
-
-  const classifyRejectedAcpAutostart = (
-    base: boolean,
-    failureReason: string,
-  ): SettingsWorkspaceCommitOutcome => {
-    const state = runner.config.configReadiness() === 'ready'
-      ? runner.config.acpStartupPreference.read()
-      : undefined
-    if (state === undefined) {
-      return { outcome: 'indeterminate', reason: `${failureReason}; the authoritative preference could not be re-read` }
-    }
-    if (state.autoStart === base) return { outcome: 'not-saved', reason: failureReason }
-    return {
-      outcome: 'indeterminate',
-      reason: `${failureReason}; the authority no longer reads the value this request started from, so its outcome cannot be attributed`,
-    }
   }
 
   /** Commit the next-launch preference through the official revision-checked
@@ -754,6 +557,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
   const commitAcpAutostart = async (
     value: string,
     revision: number | undefined,
+    generation: object | undefined,
   ): Promise<SettingsWorkspaceCommitOutcome> => {
     const autoStart = acpAutostartValueOf(value)
     if (autoStart === undefined) {
@@ -761,6 +565,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     }
     if (revision === undefined) {
       return { outcome: 'not-saved', reason: 'the Host setting exposed no revision this choice could be based on' }
+    }
+    if (generation === undefined) {
+      return { outcome: 'not-saved', reason: 'the Host setting exposed no current authority generation this choice could be based on' }
     }
     const readiness = runner.config.configReadiness()
     if (readiness !== 'ready') {
@@ -770,68 +577,26 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     if (base === undefined) {
       return { outcome: 'not-saved', reason: 'the Host ACP startup preference is unavailable; nothing was changed' }
     }
+    // The decision fences are proved AGAIN against the live observation before
+    // the port is entered; the port then carries the captured generation through
+    // its own serialized queue to the dispatch boundary.
+    if (!Object.is(base.generation, generation) || base.revision !== revision) {
+      return { outcome: 'not-saved', reason: 'the Host settings authority changed since this choice was read; nothing was changed' }
+    }
+    let outcome: SectionMutationOutcome
     try {
-      await runner.config.acpStartupPreference.setAutoStart(autoStart, revision)
+      outcome = await runner.config.acpStartupPreference.setAutoStart(autoStart, revision, generation)
     } catch (error) {
-      return classifyRejectedAcpAutostart(base.autoStart, safeErrorMessage(error))
+      // The adapter contract returns a typed settlement; an unexpected throw is
+      // an unattributable outcome, never a refusal derived from a later value.
+      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
     }
-    return verifyCommittedAcpAutostart(autoStart)
-  }
-
-  /** Commit the live listener toggle. It reads the authority BEFORE dispatch,
-   *  sends exactly ONE `setEnabled`, and reuses the authoritative reread for the
-   *  verdict. A rejected/dispatched-but-unreadable write is classified from a
-   *  fresh read and never replayed. */
-  const commitAcpRuntime = async (value: string): Promise<SettingsWorkspaceCommitOutcome> => {
-    const target = value === 'On' ? true : value === 'Off' ? false : undefined
-    if (target === undefined) return { outcome: 'not-saved', reason: `"${value}" is not an ACP listener candidate` }
-    const targetState = target ? 'enabled' : 'disabled'
-    const isDirect = runner.backendKind === 'direct'
-    // Bind the user's choice to the Host generation it was DISPLAYED under. A
-    // reconnected Host B must never receive a write derived from Host A's state.
-    const choiceGeneration = acpRuntimeGeneration
-    const dispatchGeneration = acpCurrentGeneration()
-    if (!isDirect && !Object.is(choiceGeneration, dispatchGeneration)) {
-      return { outcome: 'not-saved', reason: 'the Host changed since this setting was read; the change was not sent' }
+    switch (outcome.kind) {
+      case 'accepted': return verifyCommittedAcpAutostart(autoStart, generation)
+      case 'rejected': return { outcome: 'not-saved', reason: outcome.reason }
+      case 'conflict': return { outcome: 'not-saved', reason: outcome.reason }
+      case 'outcome-unconfirmed': return { outcome: 'indeterminate', reason: outcome.reason }
     }
-    const sameGeneration = (): boolean => Object.is(dispatchGeneration, acpCurrentGeneration())
-    const pre = await readAcpRuntimeStatus()
-    if (!sameGeneration()) {
-      return { outcome: 'not-saved', reason: 'the Host changed while reading the ACP state; the change was not sent' }
-    }
-    if (!pre.fresh || pre.status === undefined) {
-      return { outcome: 'indeterminate', reason: 'the authoritative ACP listener state could not be read' }
-    }
-    const before = pre.status
-    if (before.state === 'changing') return { outcome: 'not-saved', reason: 'an ACP listener transition is already in progress' }
-    if (before.state === 'unavailable') return { outcome: 'not-saved', reason: 'the ACP listener is unavailable' }
-    if (before.state === targetState) return { outcome: 'verified' }
-    try {
-      // Pass the expected generation so the port refuses to dispatch to a Host
-      // that changed after the user's choice was made (no cross-Host write).
-      await runner.acpAccess.setEnabled(target, dispatchGeneration)
-    } catch (error) {
-      if (!sameGeneration()) {
-        return { outcome: 'indeterminate', reason: `${safeErrorMessage(error)}; the Host changed during the write, so its outcome cannot be attributed` }
-      }
-      const after = await readAcpRuntimeStatus()
-      if (!sameGeneration() || !after.fresh || after.status === undefined) {
-        return { outcome: 'indeterminate', reason: `${safeErrorMessage(error)}; the authoritative ACP listener state could not be re-read` }
-      }
-      if (after.status.state === targetState) {
-        return { outcome: 'indeterminate', reason: `${safeErrorMessage(error)}; the listener now reports ${after.status.state}, so this outcome cannot be attributed` }
-      }
-      return { outcome: 'not-saved', reason: safeErrorMessage(error) }
-    }
-    if (!sameGeneration()) {
-      return { outcome: 'indeterminate', reason: 'the Host changed during the write; its outcome cannot be attributed' }
-    }
-    const settled = await readAcpRuntimeStatus()
-    if (!sameGeneration() || !settled.fresh || settled.status === undefined) {
-      return { outcome: 'indeterminate', reason: 'the write was dispatched but the ACP listener state could not be re-read for this Host' }
-    }
-    if (settled.status.state === targetState) return { outcome: 'verified' }
-    return { outcome: 'not-saved', reason: `the write reported success, but the ACP listener reads ${settled.status.state}` }
   }
 
   const webSettingsAvailable = (): boolean => runner.config.web.available()
@@ -841,13 +606,40 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
    *  candidate and no credential action while the backend is not current — the
    *  commit entry would refuse every one of them at its turn, so offering them
    *  would be a false affordance. */
-  const webWritableRefusal = (): string | undefined => {
+  /** Which of the TWO namespace observations a write actually depends on. */
+  type WebWriteTarget = 'both' | 'web' | 'api'
+  const webDecisionTarget = (request: WebSettingsDecision): WebWriteTarget =>
+    request.kind === 'provider-select' || request.kind === 'provider-restore'
+      ? 'web'
+      : request.kind === 'set-search-billing' || request.kind === 'set-fetch-billing'
+        ? 'both'
+        : 'api'
+  const webRowTarget = (rowId: WebSettingRowId): WebWriteTarget =>
+    rowId === 'web-search-provider' || rowId === 'web-fetch-provider'
+      ? 'web'
+      : rowId === 'web-search-billing' || rowId === 'web-fetch-billing'
+        ? 'both'
+        : rowId === 'web-search-count' || rowId === 'web-send-original-question'
+          ? 'api'
+          : 'both'
+
+  const webWritableRefusal = (rowId?: WebSettingRowId): string | undefined => {
     if (!webSettingsAvailable()) return 'the Host Web provider settings are not available on this backend'
     const readiness = runner.config.configReadiness()
-    if (readiness === 'ready') return undefined
-    return readiness === 'stale'
-      ? 'the configuration is not current (reconnecting): Web settings are read-only until it reconnects'
-      : 'the configuration backend is unavailable: Web settings are read-only'
+    if (readiness !== 'ready') {
+      return readiness === 'stale'
+        ? 'the configuration is not current (reconnecting): Web settings are read-only until it reconnects'
+        : 'the configuration backend is unavailable: Web settings are read-only'
+    }
+    const target = rowId === undefined ? 'both' : webRowTarget(rowId)
+    if (webSettings !== undefined && !runner.config.web.isObservationCurrent(webSettings, target)) {
+      return target === 'web'
+        ? 'the Host Web provider settings changed since they were read; refresh before saving'
+        : target === 'api'
+          ? 'the Host DeepSeek API settings changed since they were read; refresh before saving'
+          : 'the Host Web settings changed since they were read; refresh before saving'
+    }
+    return undefined
   }
 
   /** The LATEST authority facts the Web page renders. A pending read is
@@ -871,26 +663,12 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     id: string | undefined,
   ): string | undefined => id === undefined ? undefined : (values.find(entry => entry.id === id)?.label ?? id)
 
-  /** The SETTLED Host value only (never a transient word): this is what a
-   *  choice row positions itself on and what a failed write reverts to. */
-  const webSettledValue = (id: WebSettingRowId): string | undefined => {
-    if (webSettings === undefined) return undefined
-    switch (id) {
-      case 'web-search-count': return String(webSettings.api.count)
-      case 'web-send-original-question': return webSettings.api.sendOriginalQuestion ? 'on' : 'off'
-      case 'web-search-billing': return webBillingLabel(webSettings.api.searchBilling)
-      case 'web-fetch-billing': return webBillingLabel(webSettings.api.fetchBilling)
-      case 'web-search-advanced': return webAdvancedFactsText(webSettings.advanced, 'search')
-      case 'web-fetch-advanced': return webAdvancedFactsText(webSettings.advanced, 'fetch')
-    }
-  }
-
   /** The launcher row's facts. The Settings workspace snapshot is SYNCHRONOUS
    *  and the command reads the Host BEFORE the workspace leases the screen, so
    *  the first frame already carries authoritative values; a missing or failed
    *  read is stated, never defaulted. */
   const webWorkspaceRowFacts = (): { summary: string; freshness: SettingsWorkspaceFreshness; description: string } => {
-    const description = 'Host Web settings for the base profile, not an Optional Bundle. Search: with no explicit provider the Host routes AUTOMATICALLY (DSH rc.5; older Host versions may decide differently) — DeepSeek model routes prefer DeepSeek server-side search (no per-search charge), while other models and requests outside a model route prefer the DeepSeek Search API (billed separately per call; a Messages plan does not guarantee coverage), an explicit provider always overrides the automatic routing, and the Host may pick another single usable provider or fail when no preferred provider is usable. Fetch: the official Host base configures HTTP (no billed API); DeepSeek Fetch API is the opt-in, separately billed alternative; other bundles never change these settings. Share Original Question is on by default: it sends up to 128 characters of the human question as ori_question (never the full history or system prompt). Each Search/Fetch API billing mode (Automatic/Account/API key) is one explicit choice; the YAML-only Search/Fetch endpoint overrides are read-only facts here and, when set, own their capability over the billing choice. Old baseURL/apiKeyEnv/apiKey keys no longer control Search/Fetch. The key stays in the official credential reference and is never shown. Enter opens the Web Search / Fetch page in this same workspace: each value is written only by its own explicit Confirm and reads Verified only after the Host write and authoritative read-back agree.'
+    const description = 'Host Web settings for the base profile, not an Optional Bundle. Search: with no explicit provider the Host routes AUTOMATICALLY (DSH rc.5; older Host versions may decide differently) — DeepSeek model routes prefer DeepSeek server-side search (no per-search charge), while other models and requests outside a model route prefer the DeepSeek Search API (billed separately per call; a Messages plan does not guarantee coverage), an explicit provider always overrides the automatic routing, and the Host may pick another single usable provider or fail when no preferred provider is usable. Fetch: the official Host base configures HTTP (no billed API); DeepSeek Fetch API is the opt-in, separately billed alternative; other bundles never change these settings. Share Original Question is on by default: it sends up to 128 characters of the human question as ori_question (never the full history or system prompt). Each Search/Fetch API billing mode (Automatic/Account/API key) is one explicit choice; the YAML-only Search/Fetch endpoint overrides are read-only facts here and, when set, own their capability over the billing choice. Old baseURL/apiKeyEnv/apiKey keys no longer control Search/Fetch. The key stays in the official credential reference and is never shown. Enter opens the Web Search / Fetch page in this same workspace: each value is written only by its own explicit Confirm and reads Saved only after the Host write and authoritative read-back agree.'
     if (!webSettingsAvailable()) {
       return { summary: 'Unavailable', freshness: 'unavailable', description: `${description} Not supported on this backend.` }
     }
@@ -902,10 +680,13 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         ? { summary: 'Unavailable', freshness: 'unavailable', description }
         : { summary: 'Loading…', freshness: 'runtime', description }
     }
+    const current = runner.config.web.isObservationCurrent(webSettings, 'both')
     return {
       summary: `Search: ${providerLabel(WEB_SEARCH_PROVIDER_VALUES, webSettings.searchProvider) ?? 'Automatic'} · Fetch: ${providerLabel(WEB_FETCH_PROVIDER_VALUES, webSettings.fetchProvider) ?? 'Automatic'}`,
-      freshness: 'ready',
-      description,
+      freshness: current ? 'ready' : 'last-known',
+      description: current
+        ? description
+        : `${description} The Host Web settings changed since this read; refresh to review.`,
     }
   }
 
@@ -921,79 +702,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     return run
   }
 
-  /** The exact ConfigPort operation one choice row means (undefined = the value
-   *  is not one this UI writes, so the row is restored unchanged). The override
-   *  rows are read-only facts: they never carry a write. */
-  const webWriteFor = (id: WebSettingRowId, value: string): (() => Promise<void>) | undefined => {
-    switch (id) {
-      case 'web-search-provider':
-      case 'web-fetch-provider':
-        // The provider rows commit through the typed intent path; this
-        // value-only mapping must never become a second provider writer.
-        return undefined
-      case 'web-search-count': {
-        const count = Number(value)
-        return Number.isInteger(count) && count >= 1 && count <= 50
-          ? () => runner.config.web.setSearchApiCount(count)
-          : undefined
-      }
-      case 'web-send-original-question':
-        return value !== 'on' && value !== 'off'
-          ? undefined
-          : () => runner.config.web.setSendOriginalQuestion(value === 'on')
-      case 'web-search-billing':
-        return isWebApiBilling(value) ? () => runner.config.web.setSearchBilling(value) : undefined
-      case 'web-fetch-billing':
-        return isWebApiBilling(value) ? () => runner.config.web.setFetchBilling(value) : undefined
-      case 'web-search-advanced':
-      case 'web-fetch-advanced':
-        // Read-only YAML-only facts: no write path exists for them here.
-        return undefined
-    }
-  }
-
-  /** The RAW identity one requested value means, or undefined when this UI never
-   *  writes it. Providers accept their official id OR their display label (the
-   *  page submits ids, an already-stored label still names the same route); the
-   *  write itself only ever uses the official id. Billing rows accept only the
-   *  official closed enum. */
-  const webRequestedIdentity = (id: WebSettingRowId, requested: string): string | undefined => {
-    switch (id) {
-      case 'web-search-provider':
-      case 'web-fetch-provider':
-        return undefined
-      case 'web-search-count': {
-        const count = Number(requested)
-        return Number.isInteger(count) && count >= 1 && count <= 50 ? String(count) : undefined
-      }
-      case 'web-send-original-question':
-        return requested === 'on' || requested === 'off' ? requested : undefined
-      case 'web-search-billing':
-      case 'web-fetch-billing':
-        return isWebApiBilling(requested) ? requested : undefined
-      case 'web-search-advanced':
-      case 'web-fetch-advanced':
-        return undefined
-    }
-  }
-
-  /** The RAW identity the LATEST authoritative settings hold (never a display
-   *  label): the write verdict compares THIS against the requested identity, so
-   *  a canonical form / a winning external writer is a readable difference. The
-   *  billing rows report the raw billing mode; the read-only override rows
-   *  report their facts string (no write exists, so the identity is
-   *  display-only). */
-  const webCommittedIdentity = (settings: WebProviderSettings, id: WebSettingRowId): string | undefined => {
-    switch (id) {
-      case 'web-search-count': return String(settings.api.count)
-      case 'web-send-original-question': return settings.api.sendOriginalQuestion ? 'on' : 'off'
-      case 'web-search-billing': return settings.api.searchBilling
-      case 'web-fetch-billing': return settings.api.fetchBilling
-      case 'web-search-advanced': return webAdvancedFactsText(settings.advanced, 'search')
-      case 'web-fetch-advanced': return webAdvancedFactsText(settings.advanced, 'fetch')
-    }
-  }
-
   /** A read issued AFTER a dispatched write, judged by the NEWEST settlement:
    *  a superseded snapshot never decides the verdict. */
   const settleWebReadAfterWrite = async (): Promise<void> => {
@@ -1005,30 +713,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     }
   }
 
-  /**
-   * The ONE Web commit entry (C2-R4 §5): every writable row confirms through
-   * this function, so there is exactly ONE FIFO, ONE latest-read fence and ONE
-   * settlement vocabulary:
-   *
-   *  - (1) the caller already decided the exact field + value;
-   *  - (2) the intent joins the command-owned chain;
-   *  - (3) its turn re-proves readiness/availability and takes the NEWEST
-   *    committed read as the base — a snapshot a later read superseded is never
-   *    a commit base;
-   *  - (4) the candidate / custom-provider / value / override guard runs with
-   *    ZERO Host writes on refusal;
-   *  - (5) the ONE official setter is dispatched;
-   *  - (6) a fresh read-back decides `verified` / `not-saved` / `outcome-unknown`;
-   *  - (7) the result is returned to whichever presentation still exists.
-   *
-   * An already-current request writes NOTHING and is `verified` from the real
-   * authority (browsing/confirming the current value is not a mutation).
-   */
-  /** The provider capability one provider row addresses (undefined for every
-   *  other row, which keeps its plain value request). */
-  const providerCapability = (id: WebSettingRowId): 'search' | 'fetch' | undefined =>
-    id === 'web-search-provider' ? 'search' : id === 'web-fetch-provider' ? 'fetch' : undefined
-
   /** One provider's display identity (the raw Automatic state is a fact, not a
    *  missing read). */
   const webProviderDisplay = (capability: 'search' | 'fetch', id: string | undefined): string => {
@@ -1036,160 +720,157 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     return providerLabel(capability === 'search' ? WEB_SEARCH_PROVIDER_VALUES : WEB_FETCH_PROVIDER_VALUES, id) ?? id
   }
 
-  /** The latest Host facts one provider decision needs, from the SAME read. */
-  const webProviderSnapshot = (
-    settings: WebProviderSettings,
-    capability: 'search' | 'fetch',
-  ): { readonly baseId: string | undefined; readonly userSet: boolean; readonly userId: string | undefined; readonly effective: string | undefined } => ({
-    ...(capability === 'search' ? settings.providerSelection.search : settings.providerSelection.fetch),
-    effective: capability === 'search' ? settings.searchProvider : settings.fetchProvider,
-  })
-
-  /**
-   * ONE typed provider commit. The page already decided the OFFICIAL semantic
-   * (`select` -> set, `restore` -> unset) against the SAME Host read; this
-   * queue-head re-read only proves that the gesture still describes the Host:
-   *
-   * - a deployment (`base`) change invalidates the page-time decision for BOTH
-   *   actions (`Not saved`, zero writes) — the deployment default the user saw
-   *   is not the one that now applies;
-   * - a USER-layer change invalidates a RESET gesture only (an explicit set
-   *   intentionally replaces the USER value), so the stale "clear" can never
-   *   erase a value another writer just stored;
-   * - `Verified` for a reset is the fresh effective value equal to the fresh
-   *   deployment `baseId` (the official Host may keep an explicit USER value
-   *   equal to the base while the same section carries another override; that
-   *   is the official rc.5 reset behaviour and is NOT reported as a failed
-   *   write). An explicit set is only Verified when the fresh USER own-field
-   *   really carries the requested id — never from an inherited effective value.
-   */
-  const commitWebProviderIntent = async (
-    id: 'web-search-provider' | 'web-fetch-provider',
-    capability: 'search' | 'fetch',
-    intent: WebProviderCommitIntent,
-    base: WebProviderSettings,
-  ): Promise<WebCommitResult> => {
-    const observed = intent.observed
-    const fresh = webProviderSnapshot(base, capability)
-    if (fresh.baseId !== observed.baseId) {
-      return {
-        kind: 'not-saved',
-        reason: 'the Host deployment selection changed since the page read it; nothing was written',
-      }
-    }
-    if (intent.kind === 'provider-restore') {
-      if (fresh.userSet !== observed.userSet || fresh.userId !== observed.userId) {
-        return {
-          kind: 'not-saved',
-          reason: 'the Host USER selection changed since the page read it; nothing was written',
-          ...fresh.effective === undefined ? {} : { actual: webProviderDisplay(capability, fresh.effective) },
-        }
-      }
-      if (!fresh.userSet) {
-        if (fresh.effective === fresh.baseId) {
-          return { kind: 'verified', actual: webProviderDisplay(capability, fresh.effective) }
-        }
-        return {
-          kind: 'not-saved',
-          reason: `the USER selection is already absent, but the Host reads "${webProviderDisplay(capability, fresh.effective)}" instead of "${webProviderDisplay(capability, fresh.baseId)}"`,
-          ...fresh.effective === undefined ? {} : { actual: webProviderDisplay(capability, fresh.effective) },
-        }
-      }
-      try {
-        await (capability === 'search' ? runner.config.web.restoreSearchProvider() : runner.config.web.restoreFetchProvider())
-      } catch (error) {
-        const reason = safeErrorMessage(error)
-        await settleWebReadAfterWrite()
-        if (webSettings === undefined) return { kind: 'outcome-unknown', reason }
-        const after = webProviderSnapshot(webSettings, capability)
-        if (after.effective === after.baseId) {
-          return {
-            kind: 'outcome-unknown',
-            reason: `${reason}; the Host now reads "${webProviderDisplay(capability, after.effective)}" as the deployment default, so the rejection cannot be attributed`,
-          }
-        }
-        return { kind: 'not-saved', reason, actual: webProviderDisplay(capability, after.effective) }
-      }
-      await settleWebReadAfterWrite()
-      if (webSettings === undefined) {
-        return { kind: 'outcome-unknown', reason: 'the Host reset could not be verified: the Web settings could not be read back' }
-      }
-      const after = webProviderSnapshot(webSettings, capability)
-      if (after.effective === after.baseId) {
-        return { kind: 'verified', actual: webProviderDisplay(capability, after.effective) }
-      }
-      return {
-        kind: 'not-saved',
-        reason: `the Host keeps "${webProviderDisplay(capability, after.effective)}" instead of the deployment default "${webProviderDisplay(capability, after.baseId)}"`,
-        actual: webProviderDisplay(capability, after.effective),
-      }
-    }
-    // Explicit selection: the official setter, NEVER the base-substitution.
-    let write: (() => Promise<void>) | undefined
-    if (capability === 'search') {
-      const target = WEB_SEARCH_PROVIDER_VALUES.find(candidate => candidate.id === intent.id)
-      if (target !== undefined) write = () => runner.config.web.setSearchProvider(target.id)
-    } else {
-      const target = WEB_FETCH_PROVIDER_VALUES.find(candidate => candidate.id === intent.id)
-      if (target !== undefined) write = () => runner.config.web.setFetchProvider(target.id)
-    }
-    if (write === undefined) {
-      return { kind: 'not-saved', reason: `"${intent.id}" is not an official provider this page writes` }
-    }
-    // A CUSTOM effective route is displayed verbatim and is NEVER overwritten
-    // here: zero writes, explicit cause. Only a fresh authority can change that.
-    if (fresh.effective !== undefined
-      && !(capability === 'search' ? WEB_SEARCH_PROVIDER_VALUES : WEB_FETCH_PROVIDER_VALUES)
-        .some(candidate => candidate.id === fresh.effective)) {
-      return {
-        kind: 'not-saved',
-        reason: `the configured provider is a custom route (${fresh.effective}); only the official candidates are selectable here`,
-      }
-    }
-    // The USER layer really carrying the requested id satisfies the intent with
-    // zero writes; an inherited effective value does NOT (the page's explicit
-    // pin intent must reach the official setter).
-    if (fresh.effective === intent.id && fresh.userSet && fresh.userId === intent.id) {
-      return { kind: 'verified', actual: intent.id }
-    }
-    try {
-      await write()
-    } catch (error) {
-      const reason = safeErrorMessage(error)
-      await settleWebReadAfterWrite()
-      if (webSettings === undefined) return { kind: 'outcome-unknown', reason }
-      const after = webProviderSnapshot(webSettings, capability)
-      if (after.effective !== intent.id) {
-        return { kind: 'not-saved', reason, actual: webProviderDisplay(capability, after.effective) }
-      }
-      return {
-        kind: 'outcome-unknown',
-        reason: `${reason}; the Host now reads the submitted value, so the rejection cannot be attributed`,
-      }
-    }
-    await settleWebReadAfterWrite()
-    if (webSettings === undefined) {
-      return { kind: 'outcome-unknown', reason: 'the Host write could not be verified: the Web settings could not be read back' }
-    }
-    const after = webProviderSnapshot(webSettings, capability)
-    if (after.effective === intent.id && after.userSet && after.userId === intent.id) {
-      return { kind: 'verified', actual: intent.id }
-    }
-    if (after.effective === intent.id) {
-      return {
-        kind: 'not-saved',
-        reason: `the Host reads "${webProviderDisplay(capability, after.effective)}" only as an inherited value; the requested USER selection was not stored`,
-        actual: intent.id,
-      }
-    }
-    return {
-      kind: 'not-saved',
-      reason: `the Host keeps "${webProviderDisplay(capability, after.effective)}" instead of the submitted value`,
-      actual: webProviderDisplay(capability, after.effective),
+  /** The raw committed identity one decision's verification compares against. */
+  const webDecisionActual = (settings: WebProviderSettings, request: WebSettingsDecision): string => {
+    switch (request.rowId) {
+      case 'web-search-provider': return webProviderDisplay('search', settings.searchProvider)
+      case 'web-fetch-provider': return webProviderDisplay('fetch', settings.fetchProvider)
+      case 'web-search-count': return String(settings.api.count)
+      case 'web-send-original-question': return settings.api.sendOriginalQuestion ? 'on' : 'off'
+      case 'web-search-billing': return settings.api.searchBilling
+      case 'web-fetch-billing': return settings.api.fetchBilling
     }
   }
 
-  const commitWebIntent = async (id: WebSettingRowId, requested: WebSettingsCommitRequest): Promise<WebCommitResult> =>
+  /** The FIFO admission re-proof. It NEVER takes the newest revision as a new
+   *  authorization: the capture's generation, target revision and semantic
+   *  facts must still hold, otherwise the decision is refused with zero
+   *  writes. */
+  const webAdmissionFailure = (request: WebSettingsDecision, base: WebProviderSettings): string | undefined => {
+    if (!Object.is(base.authority.generation, request.capture.authority.generation)) {
+      return 'the Host authority changed since the page read it; nothing was written'
+    }
+    switch (request.kind) {
+      case 'provider-select':
+      case 'provider-restore': {
+        if (base.authority.webRevision !== request.capture.authority.webRevision) {
+          return 'the Host Web settings section changed since the page read it; nothing was written'
+        }
+        const capability = request.rowId === 'web-search-provider' ? 'search' : 'fetch'
+        const current = base.providerSelection[capability]
+        const captured = request.capture.providerSelection[capability]
+        const currentEffective = capability === 'search' ? base.searchProvider : base.fetchProvider
+        const capturedEffective = capability === 'search' ? request.capture.searchProvider : request.capture.fetchProvider
+        if (current.baseId !== captured.baseId || current.userSet !== captured.userSet
+          || current.userId !== captured.userId || currentEffective !== capturedEffective) {
+          return 'the Host Web selection changed since the page read it; nothing was written'
+        }
+        if (request.kind === 'provider-select') {
+          const refusal = webProviderSelectRefusal(capability, currentEffective)
+          if (refusal !== undefined) return refusal
+        }
+        return undefined
+      }
+      case 'set-count':
+      case 'set-original-question':
+        return base.authority.apiRevision === request.capture.authority.apiRevision
+          ? undefined
+          : 'the Host Web API settings section changed since the page read it; nothing was written'
+      case 'set-search-billing':
+      case 'set-fetch-billing': {
+        if (base.authority.apiRevision !== request.capture.authority.apiRevision
+          || base.authority.webRevision !== request.capture.authority.webRevision) {
+          return 'the Host Web settings section changed since the page read it; nothing was written'
+        }
+        const capability = request.kind === 'set-search-billing' ? 'search' : 'fetch'
+        return webBillingEligibilityReason(
+          capability,
+          capability === 'search' ? base.searchProvider : base.fetchProvider,
+          webAdvancedOverrideFields(base.advanced, capability).map(entry => entry.field),
+        )
+      }
+    }
+  }
+
+  /** ONE typed decision → the existing ConfigPort operation. The original
+   *  capture travels with every call; the adapter re-proves it at its actual
+   *  dispatch boundary. */
+  const dispatchWebDecision = async (
+    request: WebSettingsDecision,
+  ): Promise<WebProviderMutationOutcome> => {
+    const capture = request.capture
+    switch (request.kind) {
+      case 'provider-select':
+        return request.rowId === 'web-search-provider'
+          ? await runner.config.web.setSearchProvider(request.id as 'deepseek-official' | 'deepseek-search-api', capture)
+          : await runner.config.web.setFetchProvider(request.id as 'http' | 'deepseek-fetch-api', capture)
+      case 'provider-restore':
+        return request.rowId === 'web-search-provider'
+          ? await runner.config.web.restoreSearchProvider(capture)
+          : await runner.config.web.restoreFetchProvider(capture)
+      case 'set-count':
+        return await runner.config.web.setSearchApiCount(request.count, capture)
+      case 'set-original-question':
+        return await runner.config.web.setSendOriginalQuestion(request.enabled, capture)
+      case 'set-search-billing':
+        return await runner.config.web.setSearchBilling(request.mode, capture)
+      case 'set-fetch-billing':
+        return await runner.config.web.setFetchBilling(request.mode, capture)
+    }
+  }
+
+  /** The accepted-write verification: ONLY a trusted fresh read STARTED after
+   *  the terminal receipt may earn `Saved`, and only when it still belongs to
+   *  the captured generation and proves the requested raw value/action. An
+   *  accepted write whose readback is unavailable, different or superseded is
+   *  `unverified` — never `not-saved`. */
+  const verifyWebDecision = (
+    request: WebSettingsDecision,
+    capture: WebProviderSettings,
+    after: WebProviderSettings,
+  ): WebCommitResult => {
+    if (!Object.is(after.authority.generation, capture.authority.generation)) {
+      return {
+        kind: 'unverified',
+        reason: 'the Host authority changed after the write; the saved value could not be checked',
+        authority: after.authority,
+      }
+    }
+    switch (request.kind) {
+      case 'provider-select': {
+        const capability = request.rowId === 'web-search-provider' ? 'search' : 'fetch'
+        const selection = after.providerSelection[capability]
+        const effective = capability === 'search' ? after.searchProvider : after.fetchProvider
+        return effective === request.id && selection.userSet && selection.userId === request.id
+          ? { kind: 'verified', actual: webDecisionActual(after, request), authority: after.authority }
+          : {
+              kind: 'unverified',
+              reason: `the Host readback does not confirm the requested ${capability} USER selection`,
+              authority: after.authority,
+            }
+      }
+      case 'provider-restore': {
+        const capability = request.rowId === 'web-search-provider' ? 'search' : 'fetch'
+        const selection = after.providerSelection[capability]
+        const effective = capability === 'search' ? after.searchProvider : after.fetchProvider
+        return effective === selection.baseId
+          ? { kind: 'verified', actual: webDecisionActual(after, request), authority: after.authority }
+          : {
+              kind: 'unverified',
+              reason: `the Host readback keeps "${webProviderDisplay(capability, effective)}" instead of the deployment default`,
+              authority: after.authority,
+            }
+      }
+      case 'set-count':
+        return after.api.count === request.count
+          ? { kind: 'verified', actual: String(after.api.count), authority: after.authority }
+          : { kind: 'unverified', reason: `the Host readback keeps "${String(after.api.count)}"`, authority: after.authority }
+      case 'set-original-question':
+        return after.api.sendOriginalQuestion === request.enabled
+          ? { kind: 'verified', actual: after.api.sendOriginalQuestion ? 'on' : 'off', authority: after.authority }
+          : { kind: 'unverified', reason: `the Host readback keeps "${after.api.sendOriginalQuestion ? 'on' : 'off'}"`, authority: after.authority }
+      case 'set-search-billing':
+        return after.api.searchBilling === request.mode
+          ? { kind: 'verified', actual: after.api.searchBilling, authority: after.authority }
+          : { kind: 'unverified', reason: `the Host readback keeps "${after.api.searchBilling}"`, authority: after.authority }
+      case 'set-fetch-billing':
+        return after.api.fetchBilling === request.mode
+          ? { kind: 'verified', actual: after.api.fetchBilling, authority: after.authority }
+          : { kind: 'unverified', reason: `the Host readback keeps "${after.api.fetchBilling}"`, authority: after.authority }
+    }
+  }
+
+  const commitWebIntent = async (request: WebSettingsDecision): Promise<WebCommitResult> =>
     queueWebOperation(async (): Promise<WebCommitResult> => {
       if (!webSettingsAvailable()) {
         return { kind: 'not-saved', reason: 'the Host Web provider settings are unavailable on this backend' }
@@ -1199,96 +880,90 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         return { kind: 'not-saved', reason: `the configuration is ${readiness}; the Web setting was not changed` }
       }
       await awaitWebSettled()
-      // (3) the queue head takes a FRESH official snapshot. A completed read —
-      // even the newest one — can predate an EXTERNAL Host settings writer, so
-      // the custom-provider / already-current / legality decisions below must
-      // never be based on a cached snapshot: that stale base could pass the
-      // custom-route guard and overwrite a provider id another writer just set.
+      // The queue head takes a FRESH official snapshot; the capture is then
+      // re-proven against it. A newer revision is NEVER adopted as a new
+      // authorization.
       await settleWebReadAfterWrite()
       const base = webSettings
       if (base === undefined) {
         return { kind: 'not-saved', reason: 'the current Web settings could not be read' }
       }
-      // The two provider rows commit through the TYPED intent (the page decided
-      // restore vs explicit select from the same read); every other row keeps
-      // its plain value request.
-      const capability = providerCapability(id)
-      if (capability !== undefined) {
-        if (typeof requested === 'string') {
-          return { kind: 'not-saved', reason: `"${requested}" is not a supported provider intent` }
-        }
-        return commitWebProviderIntent(id as 'web-search-provider' | 'web-fetch-provider', capability, requested, base)
-      }
-      if (typeof requested !== 'string') {
-        return { kind: 'not-saved', reason: 'a provider intent can only address the two provider rows' }
-      }
-      const requestedIdentity = webRequestedIdentity(id, requested)
-      if (requestedIdentity === undefined) {
-        return { kind: 'not-saved', reason: `"${requested}" is not a value this page writes` }
-      }
-      // A non-empty YAML-only override owns its capability's endpoint/credential
-      // configuration, and only the EXPLICITLY selected official API admits its
-      // Billing row. Both gates run BEFORE the already-current (zero-write
-      // Verified) shortcut: a stale Billing confirm queued while the route was
-      // writable must still be REFUSED (never Verified) after another Host
-      // writer moved the route, with zero writes either way.
-      if (id === 'web-search-billing' || id === 'web-fetch-billing') {
-        const capability = id === 'web-search-billing' ? 'search' : 'fetch'
-        const providerSelected = capability === 'search'
-          ? base.searchProvider === 'deepseek-search-api'
-          : base.fetchProvider === 'deepseek-fetch-api'
-        // Only the explicitly selected official API consumes its billing mode
-        // (the official Client's product policy). An AUTOMATIC route may still
-        // execute the Search API for other models' requests, so the stored
-        // Billing stays a Host setting — but this page refuses to edit it here.
-        if (!providerSelected) {
-          return {
-            kind: 'not-saved',
-            reason: capability === 'search'
-              ? 'the DeepSeek Search API Billing is editable here only while that API is the explicitly selected provider; Automatic routes at request time'
-              : 'the Fetch route is not the DeepSeek Fetch API; Fetch Billing applies only to that API',
-          }
-        }
-        const overrides = webAdvancedOverrideFields(base.advanced, capability)
-        if (overrides.length > 0) {
-          return {
-            kind: 'not-saved',
-            reason: `the ${capability} API is overridden by Host YAML (${overrides.map(entry => entry.field).join(' and ')}); the billing choice cannot be written here`,
-          }
-        }
-      }
-      if (webCommittedIdentity(base, id) === requestedIdentity) {
-        return { kind: 'verified', actual: requestedIdentity }
-      }
-      const write = webWriteFor(id, requested)
-      if (write === undefined) {
-        return { kind: 'not-saved', reason: `"${requested}" is not a value this page writes` }
-      }
-      try {
-        await write()
-      } catch (error) {
-        const reason = safeErrorMessage(error)
-        // A REJECTED write is attributed from a FRESH read: an authority that no
-        // longer carries the requested identity refutes it; an authority that
-        // now carries it cannot attribute the rejection, and a rejected write is
-        // never Verified.
-        await settleWebReadAfterWrite()
-        const rejectedActual = webSettings === undefined ? undefined : webCommittedIdentity(webSettings, id)
-        if (rejectedActual === undefined) return { kind: 'outcome-unknown', reason }
-        if (rejectedActual !== requestedIdentity) return { kind: 'not-saved', reason, actual: rejectedActual }
+      if (!runner.config.web.isObservationCurrent(base, webDecisionTarget(request))) {
         return {
-          kind: 'outcome-unknown',
-          reason: `${reason}; the Host now reads the submitted value, so the rejection cannot be attributed`,
+          kind: 'not-saved',
+          reason: 'the Host Web settings changed since they were read; refresh before saving',
+          actual: webDecisionActual(base, request),
         }
       }
-      await settleWebReadAfterWrite()
-      const actual = webSettings === undefined ? undefined : webCommittedIdentity(webSettings, id)
-      if (actual === undefined) {
-        return { kind: 'outcome-unknown', reason: 'the Host write could not be verified: the Web settings could not be read back' }
+      const admission = webAdmissionFailure(request, base)
+      if (admission !== undefined) {
+        return { kind: 'not-saved', reason: admission, actual: webDecisionActual(base, request) }
       }
-      if (actual === requestedIdentity) return { kind: 'verified', actual }
-      const keeps = webSettledValue(id) ?? actual
-      return { kind: 'not-saved', reason: `the Host keeps "${keeps}" instead of the submitted value`, actual }
+      let outcome: WebProviderMutationOutcome
+      try {
+        outcome = await dispatchWebDecision(request)
+      } catch (error) {
+        // The adapter contract returns typed settlements; an unexpected throw
+        // is an unattributable outcome, never a refusal derived from a value.
+        outcome = { kind: 'outcome-unconfirmed', reason: safeErrorMessage(error) }
+      }
+      // After ANY actual adapter settlement (including no-changes, conflict,
+      // rejection, unknown and throw) the command owner takes ONE fresh
+      // postterminal observation with the existing serial read owner. The
+      // classification stays independent of that fact; the fresh facts only
+      // update what the surface can truthfully show and diagnose.
+      await settleWebReadAfterWrite()
+      const after = webSettings
+      const actual = after !== undefined ? webDecisionActual(after, request) : undefined
+      let result: WebCommitResult
+      switch (outcome.kind) {
+        case 'no-changes':
+          // A validated no-op is not a save. Its actual is the fresh
+          // observation when available (else the admission fact), while its
+          // RECEIPT is bound to the admission observation so a replacement
+          // after the no-op retires it.
+          result = {
+            kind: 'no-changes',
+            actual: after !== undefined ? webDecisionActual(after, request) : webDecisionActual(base, request),
+            authority: base.authority,
+          }
+          break
+        case 'rejected':
+        case 'conflict':
+          result = { kind: 'not-saved', reason: outcome.reason, ...actual === undefined ? {} : { actual } }
+          break
+        case 'outcome-unconfirmed':
+          result = { kind: 'outcome-unconfirmed', reason: outcome.reason }
+          break
+        case 'accepted':
+          result = after === undefined
+            ? { kind: 'unverified', reason: 'the Host readback after the write was unavailable' }
+            : !runner.config.web.isObservationCurrent(after, webDecisionTarget(request))
+              ? {
+                  kind: 'unverified',
+                  reason: 'the Host Web observation changed after the write; the saved value could not be attributed',
+                  authority: after.authority,
+                }
+              : verifyWebDecision(request, request.capture, after)
+          break
+      }
+      // The write OWNER records the safe field/outcome/reason even if the page
+      // was disposed by the time the terminal settlement arrived. This is the
+      // diagnostic, never a second user-facing error; no authority object,
+      // credential, token or secret enters it.
+      const reason = 'reason' in result ? result.reason : undefined
+      const diagnostic = {
+        row: request.rowId,
+        field: request.kind,
+        outcome: result.kind,
+        ...reason === undefined ? {} : { reason },
+      }
+      if (result.kind === 'verified' || result.kind === 'no-changes') {
+        runner.diag.debug('settings web write', diagnostic)
+      } else {
+        runner.diag.warn('settings web write', diagnostic)
+      }
+      return result
     })
 
   /** The ONE Settings workspace open path: the lease is taken SYNCHRONOUSLY
@@ -1297,12 +972,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
    *  settles. A newer/closed generation never receives the result. The repaint is
    *  ROW-scoped: the Web authority changed, so the TUI settings document is never
    *  read a second time (one guarded document read per surface). */
-  let activeSettingsWorkspace: { readonly token: object; readonly refreshWebRow: () => void; readonly refreshAcpRuntimeRow: () => void; readonly invalidateAcpChoice: () => void } | undefined
-  /** The MOUNTED Web Search / Fetch page (C2-R4). It is created by the root's
-   *  explicit activation, dies with the workspace, and is never a second
-   *  settings authority: a fact settlement repaints the root, whose frame
-   *  re-renders the page from the LATEST command-owned read. */
-  let activeWebPage: WebSettingsPage | undefined
+  let activeSettingsWorkspace: { readonly token: object; readonly refreshWebRow: () => void } | undefined
   /** FR4: the ONE open MCP page's controller (a Settings refresh re-reads it). */
   let activeMcpController: McpServersController | undefined
 
@@ -1366,7 +1036,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // The panel snapshots its source in its CONSTRUCTOR, so the pending state
     // must be in place before the lease is taken.
     if (webSettingsAvailable()) beginWebSettingsRead()
-    beginAcpRuntimeRead()
     // M6-1 F8: the initial session-policy read starts only after this
     // workspace's lease was granted. The panel's FIRST snapshot (constructor,
     // inside the granted open) already starts the observation's controlled
@@ -1394,6 +1063,12 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         currentSessionStats: (scope, signal) => runner.currentSessionStats(scope, signal),
         readSessionStatus: (sessionId) => runner.sessionReader.sessionStatus(sessionId),
         sessionStatusFailed: (sessionId) => runner.sessionReader.sessionStatusFailed?.(sessionId) === true,
+        ...(runner.backendKind === 'remote' ? {
+          loadModelDirectory: () => runner.catalog.models.loadDirectory(runner.signal),
+          readEffectiveModel: (sessionId: string) => runner.catalog.models.sessionSelection(sessionId),
+          displayModelEffort: (selection: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }) =>
+            runner.catalog.models.displayEffort?.(selection),
+        } : {}),
         forceContextMeasurementResult: () => runner.forceContextMeasurementResult(),
         versionFacts: { tui: bundleVersion(), dsh: dshVersion() },
         subscribeSessionScopeInvalidation: (listener) => runner.subscribeSessionScopeInvalidation(listener),
@@ -1409,10 +1084,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
      *  runtime-facts re-read seam (never a second observation state). Released
      *  with the workspace lease. */
     let disposePolicyWatch: (() => void) | undefined
-    /** PO-1B: the ACP listener observation lease. A Connection generation change
-     *  revokes the previous Host's ACP state/selection and re-reads the new Host
-     *  before any new Confirm; released with the workspace. */
-    let disposeAcpGenerationWatch: (() => void) | undefined
     // C2-R2: the per-open VERIFIED fullscreen intent. A Fullscreen confirm that
     // really stored its preference records the target here; the post-close
     // hand-off applies the LAST verified choice of THIS open only. It is not a
@@ -1444,7 +1115,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         },
         onRefresh: () => {
           startWebSettingsRead()
-          startAcpRuntimeRead()
           startPolicyRead(true)
           // R8-E PR-4: an explicit refresh re-reads the Host per-package Config
           // mirror for the persisted extension rows of THIS open.
@@ -1494,7 +1164,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         },
         createModelsPage,
         createAccountPage,
-        createHostNumericSettingsPage: (kind, done, onAuthoritativeChange) => {
+        createHostNumericSettingsPage: (kind, done, onAuthoritativeChange, entry) => {
           const requestRender = (): void => { if (!app.isDisposed()) app.requestRender() }
           const runOwnedTask = (label: string, task: () => Promise<void>): void => {
             runOwned(label, task, { diag: runner.diag, sessionId: () => runner.currentSessionId })
@@ -1512,18 +1182,22 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
               controller,
               fields,
               spec: {
-                title: 'Agent loop',
+                title: 'Parallel tool calls',
+                commitMode: 'single',
+                // SUX-01: the single-value Detail tenant paints ONE current
+                // value, its effect sentence and the Advanced disclosure; the
+                // staged Apply/Save form below belongs to the Shell route only.
                 sourceHeading: source => source.kind === 'ready'
                   ? `Host profile · effective settings · revision ${source.revision}`
                   : `Host profile · ${source.kind === 'unavailable' ? 'Unavailable' : 'Unreadable'}`,
-                help: [
-                  'The effective value is the current official agent-loop setting; Differs from base compares it with the inherited base.',
-                  'The next Agent step samples the new parallel cap. Tool calls already dispatched are never rewritten.',
-                  'Reset stages the official unset operation and then shows the Host readback; the USER patch may keep the inherited value.',
-                ],
+                help: [],
+                effect: 'Applies to the next Agent step.',
+                dispatched: 'Already dispatched calls are unchanged.',
+                scope: 'Host profile · every agent on this Host',
               },
               requestRender,
               done,
+              entryIntent: entry === 'details' ? 'details' : 'change',
             })
           }
           const shell = runner.config.shellExecutionSettings
@@ -1532,16 +1206,18 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             const value = Number(text)
             return Number.isFinite(value) && value > 0
           }
-          const fields = [
+          const fields: readonly HostNumericSettingsField<ShellExecutionSettings>[] = [
             {
               key: 'timeoutMs' as const,
               label: 'Command timeout (ms)',
+              unit: 'ms',
               validate: positiveFiniteText,
               invalidHint: 'Enter a positive finite number.',
             },
             {
               key: 'maxOutputBytes' as const,
               label: 'Output cap per stream (bytes)',
+              unit: 'bytes',
               validate: positiveFiniteText,
               invalidHint: 'Enter a positive finite number.',
             },
@@ -1566,14 +1242,18 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             fields,
             spec: {
               title: 'Shell execution',
+              commitMode: 'grouped',
               sourceHeading: source => source.kind === 'ready'
                 ? `Host model-tool executor · ${source.effective.executor === 'bash' ? 'POSIX Bash' : 'Windows PowerShell'}`
-                : 'Host model-tool executor · unavailable',
+                : source.kind === 'unavailable'
+                  ? 'Host model-tool executor · unavailable'
+                  : 'Host model-tool executor · unreadable',
               help: [
-                'These are the official model-tool shell caps of the Host-served executor. Both fields save as one revision-checked Host mutation.',
-                'New shell executions use the caps; a running subprocess keeps its current timeout. The ! / !! user-shell policy is separate.',
-                'Reset stages the official unset operation and then shows the Host readback; the USER patch may keep the inherited value.',
+                'The caps belong to the Host-served executor row; the Host chooses the executor, not this client.',
+                'This is not the ! / !! user-shell sandbox policy.',
               ],
+              effect: 'New shell executions use the caps; a running subprocess keeps its current timeout.',
+              scope: 'DSH Host profile · Host-served model-tool shell executor',
             },
             requestRender,
             done,
@@ -1589,7 +1269,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
               runOwned(label, task, { diag: runner.diag, sessionId: () => runner.currentSessionId })
             },
           })
-          const page = new SubagentSettingsPage({
+          // The page's constructor is the ONE controller.start(): a second
+          // start here would issue a duplicate authoritative read.
+          return new SubagentSettingsPage({
             controller,
             catalog: runner.catalog.models,
             requestRender: () => app.requestRender(),
@@ -1598,8 +1280,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
               runOwned(label, task, { diag: runner.diag, sessionId: () => runner.currentSessionId, ...options })
             },
           })
-          controller.start()
-          return page
         },
         // C2-R4: the ONE embedded Web Search / Fetch page, mounted in this same
         // workspace body on the Tools row's explicit activation. The page reads
@@ -1615,18 +1295,87 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             readFacts: webSettingsFacts,
             writableRefusal: webWritableRefusal,
             credentialAvailable: () => runner.config.credentials.available(),
-            commit: (id, requested) => commitWebIntent(id, requested),
+            commit: (request) => commitWebIntent(request),
             refresh: () => { startWebSettingsRead() },
             navigateToModels: initial => { navigateToModels(initial) },
             requestRender: () => { if (!app.isDisposed()) app.requestRender() },
             run: (label, task) => detach(label, task, { notify: false }),
-            done: () => {
-              if (activeWebPage === page) activeWebPage = undefined
-              done()
-            },
+            done,
           })
-          activeWebPage = page
           return page
+        },
+        // PR-A: the ONE `Host · Web UI` page. It paints the CURRENT Host
+        // runtime facts (through the semantic WebAccessPort) beside the
+        // persisted next-start preference, and writes each through its OWN
+        // existing owner: `runner.webAccess.setEnabled` and the revision-checked
+        // `web-autostart` field of `commitSettingsWorkspaceField`. The page
+        // starts its authoritative Host read on THIS factory call (the first
+        // frame that can really paint it), never while a snapshot is built.
+        createWebUiPage: (done) => {
+          const requestRender = (): void => { if (!app.isDisposed()) app.requestRender() }
+          return new WebUiSettingsPage({
+            backendKind: runner.backendKind === 'remote' ? 'remote' : 'direct',
+            readStatus: () => runner.webAccess.getStatus(),
+            setEnabled: (enabled, expectedGeneration) => runner.webAccess.setEnabled(enabled, expectedGeneration),
+            getAuthenticatedUrl: (expectedGeneration) => runner.webAccess.getAuthenticatedUrl(expectedGeneration),
+            // The Client-local opener/clipboard are the ONLY consumers of the
+            // authenticated URL; the Host never opens a browser. The opener is
+            // the app's OWN external-URL seam (the same one fullscreen link
+            // clicks use), so a composition without one reports a real failure.
+            openUrl: (url) => app.activateExternalUrl(url),
+            copyToClipboard: (text) => runner.copyToClipboard(text),
+            readPreference: () => runner.config.webStartupPreference.read(),
+            configReadiness: () => runner.config.configReadiness(),
+            commitAutostart: (value, revision, generation) =>
+              commitSettingsWorkspaceField({ field: 'web-autostart', value, revision, generation }, undefined),
+            currentGeneration: () => runner.webAccess.currentGeneration(),
+            subscribeGeneration: (listener) => runner.webAccess.subscribeGeneration(listener),
+            runOwned: (label, task, onError) => runOwned(label, task, {
+              diag: runner.diag,
+              sessionId: () => runner.currentSessionId,
+              onError,
+            }),
+            diagnose: (label, detail) => runner.diag.warn(label, detail),
+            requestRender,
+            done,
+          })
+        },
+        // PR-B: the ONE `Host · ACP access` page. It paints the CURRENT Host
+        // listener facts (through the semantic AcpAccessPort) beside the
+        // persisted next-start preference and the Client Setup command, and
+        // writes each through its OWN existing owner: `runner.acpAccess`
+        // (one Host controller) and the revision-checked `acp-autostart` field
+        // of `commitSettingsWorkspaceField`. The page starts its authoritative
+        // Host read on THIS factory call (the first frame that can really paint
+        // it), never while a snapshot is built.
+        createAcpAccessPage: (done) => {
+          const requestRender = (): void => { if (!app.isDisposed()) app.requestRender() }
+          return new AcpAccessSettingsPage({
+            backendKind: runner.backendKind === 'remote' ? 'remote' : 'direct',
+            readStatus: () => runner.acpAccess.getStatus(),
+            setEnabled: (enabled, expectedGeneration) => runner.acpAccess.setEnabled(enabled, expectedGeneration),
+            readPreference: () => runner.config.acpStartupPreference.read(),
+            configReadiness: () => runner.config.configReadiness(),
+            commitAutostart: (value, revision, generation) =>
+              commitSettingsWorkspaceField({ field: 'acp-autostart', value, revision, generation }, undefined),
+            // The Client command is a pure Client-local clipboard operation: it
+            // never reaches the Host, reads no socket path and starts no stdio.
+            copyToClipboard: (text) => runner.copyToClipboard(text),
+            // The OFFICIAL current Profile identity, already proven by the
+            // composition (Direct profileContext / verified Split Profile). A
+            // composition that cannot prove it offers no Copy target at all.
+            profileName: runner.profileDaemonAdmin?.profile,
+            currentGeneration: () => runner.acpAccess.currentGeneration(),
+            subscribeGeneration: (listener) => runner.acpAccess.subscribeGeneration(listener),
+            runOwned: (label, task, onError) => runOwned(label, task, {
+              diag: runner.diag,
+              sessionId: () => runner.currentSessionId,
+              onError,
+            }),
+            diagnose: (label, detail) => runner.diag.warn(label, detail),
+            requestRender,
+            done,
+          })
         },
         // C2-R5: the two same-lease professional pages. Each factory returns
         // the EXISTING editor over its ONE authority; the root mounts it in this
@@ -1659,9 +1408,12 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           const page = new McpServersPage({
             controller,
             requestRender: () => { if (!app.isDisposed()) app.requestRender() },
-            done: () => {
+            done: () => { done() },
+            // SUX-07: every real close route (explicit done, category switch,
+            // forced workspace teardown) retires the EXACT command-level
+            // reference through the page's existing dispose lifecycle.
+            onDispose: () => {
               if (activeMcpController === controller) activeMcpController = undefined
-              done()
             },
           })
           activeMcpController = controller
@@ -1713,13 +1465,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           // The policy observation subscription dies with this workspace.
           disposePolicyWatch?.()
           disposePolicyWatch = undefined
-          // The ACP generation observation dies with this workspace too.
-          disposeAcpGenerationWatch?.()
-          disposeAcpGenerationWatch = undefined
-          // C2-R4: the mounted Web page's command reference dies with this open
-          // (the panel itself disposes the instance on teardown). A late fact
-          // settlement then repaints nothing.
-          activeWebPage = undefined
           // The controller dies with the workspace: the subscription and any
           // in-flight read are released exactly once.
           aboutController?.dispose()
@@ -1752,7 +1497,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         },
       },
     )
-    activeSettingsWorkspace = { token, refreshWebRow: () => handle?.refreshRow(WEB_LAUNCHER_ROW_ID, webWorkspaceRowFacts()), refreshAcpRuntimeRow: () => handle?.refreshRow('acp-runtime', { summary: acpRuntimeSummaryOf(), freshness: acpRuntimeFreshnessOf(), description: ACP_RUNTIME_DESCRIPTION }), invalidateAcpChoice: () => handle?.invalidateChoice('acp-runtime') }
+    activeSettingsWorkspace = { token, refreshWebRow: () => handle?.refreshRow(WEB_LAUNCHER_ROW_ID, webWorkspaceRowFacts()) }
     // R8-E PR-4: the FIRST authoritative per-package Config read for the
     // persisted extension rows of this open (never a background poll).
     startExtensionConfigRefresh()
@@ -1768,22 +1513,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       app.refreshSettingsWorkspaceRuntimeFacts()
     })
     startWebSettingsRead()
-    startAcpRuntimeRead()
-    // A Connection generation change (Host A -> Host B) must revoke the previous
-    // Host's ACP observation and any selection derived from it, and re-read the
-    // new Host before a new Confirm is allowed. This subscription repaints even
-    // without a key press, so a cached On can never be revived as Host B's fact.
-    const subscribeAcpGeneration = runner.acpAccess?.subscribeGeneration
-    if (typeof subscribeAcpGeneration === 'function') {
-      disposeAcpGenerationWatch = subscribeAcpGeneration.call(runner.acpAccess, () => {
-        if (activeSettingsWorkspace?.token !== token) return
-        // Revoke the OLD Host's open selection FIRST (synchronously) so a stale
-        // choice can never be confirmed into the new Host, then re-read the new
-        // Host state. The user re-enters the choice against the new authority.
-        activeSettingsWorkspace?.invalidateAcpChoice()
-        startAcpRuntimeRead()
-      })
-    }
     // M6-1 F8: the initial session-policy read starts only now that the
     // workspace lease was granted (a refused open captures no scope and
     // starts no read); the panel's first snapshot already started it.
@@ -2187,14 +1916,16 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     state: VisualToolsState | undefined,
     readiness: 'ready' | 'stale' | 'unavailable',
   ): SettingsWorkspaceEdit => {
-    // A non-ready backend or an unreadable section still shows the row (the
-    // Tools category exists) but offers NO candidate, so Confirm is impossible
-    // instead of writing against a value the Client cannot vouch for.
-    const editable = state !== undefined && readiness === 'ready'
+    // A non-ready backend, an unreadable section or a last-known value with no
+    // current Host authority identity still shows the row (the Tools category
+    // exists) but offers NO candidate, so Confirm is impossible instead of
+    // writing against a value the Client cannot vouch for.
+    const editable = state !== undefined && readiness === 'ready' && state.generation !== undefined
     return {
       field: 'visual-tools',
       primary: 'persisted',
       ...(state === undefined ? {} : { revision: state.revision }),
+      ...(state === undefined || state.generation === undefined ? {} : { generation: state.generation }),
       options: editable
         ? [
             { value: 'On', label: 'On', available: true, current: state.enabled },
@@ -2203,6 +1934,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         : [],
       runtime: visualToolsRuntimeOf(state),
       persisted: visualToolsSummaryOf(state),
+      // A non-verified outcome requires a fresh explicit Change -> Confirm;
+      // an old Retry must never re-dispatch an unproven Host decision.
+      retryable: false,
     }
   }
 
@@ -2221,66 +1955,48 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
   const visualToolsValueOf = (value: string): boolean | undefined =>
     value === 'On' ? true : value === 'Off' ? false : undefined
 
-  /** The authoritative re-read of the committed switch. `agrees` requires the
-   *  Host form to carry the requested value; when the backend also observes the
-   *  registry (Direct), the live registration must agree as well, otherwise the
-   *  commit is `unverified` — never a `Verified` the runtime does not back. */
-  const verifyCommittedVisualTools = (expected: boolean): SettingsWorkspaceCommitOutcome => {
+  /** The authoritative re-read of the committed switch. `Verified` requires a
+   *  CURRENT same-generation readback that carries the requested value; when
+   *  the backend also observes the registry (Direct), the live registration
+   *  must agree as well. An accepted write this readback cannot attribute (a
+   *  stale/replaced generation, an unreadable section or a different value) is
+   *  `unverified` — the mutation may have committed, so it is neither a
+   *  refusal nor a verification claim. */
+  const verifyCommittedVisualTools = (expected: boolean, generation: object): SettingsWorkspaceCommitOutcome => {
     const readiness = runner.config.configReadiness()
     if (readiness !== 'ready') {
-      return { outcome: 'unverified', reason: `the configuration is ${readiness}; the committed value could not be re-read` }
+      return { outcome: 'unverified', reason: `The configuration is ${readiness}; the save could not be checked.` }
     }
     const state = runner.config.visualTools.read()
-    if (state === undefined) {
-      return { outcome: 'unverified', reason: 'the committed Host visual tools setting could not be re-read' }
+    if (state === undefined || state.generation === undefined || !Object.is(state.generation, generation)) {
+      return { outcome: 'unverified', reason: 'Could not check the original Host after saving.' }
     }
     if (state.enabled !== expected) {
       return {
-        outcome: 'not-saved',
-        reason: `the write reported success, but the authoritative Host setting reads ${state.enabled ? 'On' : 'Off'}`,
+        outcome: 'unverified',
+        reason: `The Host now reads ${state.enabled ? 'On' : 'Off'}.`,
       }
     }
     if (state.applied !== undefined && state.applied !== expected) {
       return {
         outcome: 'unverified',
         reason: expected
-          ? 'the Host profile now stores On, but the Host tool registry did not adopt both registrations'
-          : 'the Host profile now stores Off, but the Host tool registry still reports the tools registered',
+          ? 'The Host profile now stores On, but the tools are not active.'
+          : 'The Host profile now stores Off, but the tools are still active.',
       }
     }
-    return { outcome: 'verified' }
+    return { outcome: 'verified', verifiedValue: expected ? 'On' : 'Off' }
   }
 
-  /** Attribute a REJECTED switch write from a fresh authoritative read: only an
-   *  authority still carrying the request's base value REFUTES it; a third or
-   *  already-requested value (or an unreadable authority) cannot be attributed
-   *  to THIS request. */
-  const classifyRejectedVisualTools = (
-    expected: boolean,
-    base: boolean,
-    failureReason: string,
-  ): SettingsWorkspaceCommitOutcome => {
-    const state = runner.config.configReadiness() === 'ready'
-      ? runner.config.visualTools.read()
-      : undefined
-    if (state === undefined) {
-      return { outcome: 'indeterminate', reason: `${failureReason}; the authoritative Host setting could not be re-read` }
-    }
-    if (state.enabled === base) return { outcome: 'not-saved', reason: failureReason }
-    return {
-      outcome: 'indeterminate',
-      reason: `${failureReason}; the authority no longer reads the value this request started from, so its outcome cannot be attributed`,
-    }
-  }
-
-  /** Commit the ONE profile-wide switch through the official revision-checked
-   *  settings write, then re-read the authority (a resolved write is not a
-   *  read-back). `revision` is the revision the painted candidate was read at:
-   *  submitting it is what turns a concurrent external edit into a conflict
-   *  instead of a silent overwrite. */
+  /** Commit the ONE profile-wide switch through the official revision- and
+   *  generation-checked settings write. The decision fences are proved AGAIN
+   *  against the live observation before the port is entered; the port then
+   *  carries the captured generation through its own serialized queue to the
+   *  dispatch boundary. */
   const commitVisualTools = async (
     value: string,
     revision: number | undefined,
+    generation: object | undefined,
   ): Promise<SettingsWorkspaceCommitOutcome> => {
     const enabled = visualToolsValueOf(value)
     if (enabled === undefined) {
@@ -2288,6 +2004,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     }
     if (revision === undefined) {
       return { outcome: 'not-saved', reason: 'the Host setting exposed no revision this choice could be based on' }
+    }
+    if (generation === undefined) {
+      return { outcome: 'not-saved', reason: 'the Host setting exposed no current authority generation this choice could be based on' }
     }
     const readiness = runner.config.configReadiness()
     if (readiness !== 'ready') {
@@ -2297,103 +2016,66 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     if (base === undefined) {
       return { outcome: 'not-saved', reason: 'the Host visual tools setting is unavailable; the switch was not changed' }
     }
-    try {
-      await runner.config.visualTools.setEnabled(enabled, revision)
-    } catch (error) {
-      return classifyRejectedVisualTools(enabled, base.enabled, safeErrorMessage(error))
+    if (base.generation === undefined || !Object.is(base.generation, generation) || base.revision !== revision) {
+      return { outcome: 'not-saved', reason: 'the Host settings authority changed since this choice was read; nothing was changed' }
     }
-    return verifyCommittedVisualTools(enabled)
+    let outcome: SectionMutationOutcome
+    try {
+      outcome = await runner.config.visualTools.setEnabled(enabled, revision, generation)
+    } catch (error) {
+      // The adapter contract returns a typed settlement; an unexpected throw is
+      // an unattributable outcome, never a refusal derived from a later value.
+      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
+    }
+    switch (outcome.kind) {
+      case 'accepted': return verifyCommittedVisualTools(enabled, generation)
+      case 'rejected': return { outcome: 'not-saved', reason: outcome.reason }
+      case 'conflict': return { outcome: 'not-saved', reason: outcome.reason }
+      case 'outcome-unconfirmed': return { outcome: 'indeterminate', reason: outcome.reason }
+    }
   }
 
   /**
    * The profile-owned Web startup preference (`pi-tui-web-preferences`). It is
-   * a NEXT-Host-launch fact only: this row never reports or changes the CURRENT
-   * Host's Web state, and committing it never calls the Web frontend toggle.
+   * a NEXT-Host-launch fact only: the `Host → Web UI` page never reports it as
+   * the CURRENT Host's Web state, and committing it never calls the Web
+   * frontend toggle. The page paints the value itself from the same read, so
+   * this command owns only the writer + its authoritative re-read.
    */
-  const webAutostartSummaryOf = (state: WebStartupPreferenceState | undefined): string => {
-    if (state === undefined) return 'Unavailable'
-    // `Off (default)` marks the schema default the USER layer does not declare;
-    // the Host form's provenance is the only source for that mark.
-    if (state.autoStart) return 'On'
-    return state.userOverridden ? 'Off' : 'Off (default)'
-  }
-
-  const webAutostartEditOf = (
-    state: WebStartupPreferenceState | undefined,
-    readiness: 'ready' | 'stale' | 'unavailable',
-  ): SettingsWorkspaceEdit => {
-    const editable = state !== undefined && readiness === 'ready'
-    return {
-      field: 'web-autostart',
-      primary: 'persisted',
-      ...(state === undefined ? {} : { revision: state.revision }),
-      options: editable
-        ? [
-            { value: 'On', label: 'On', available: true, current: state.autoStart },
-            { value: 'Off', label: 'Off', available: true, current: !state.autoStart },
-          ]
-        : [],
-      // The live effect statement: the preference applies to the NEXT Host
-      // launch and leaves the running one exactly as it is.
-      runtime: 'applies on the next Host launch; the current Host is unchanged',
-      persisted: webAutostartSummaryOf(state),
-    }
-  }
-
-  const webAutostartFreshnessOf = (
-    state: WebStartupPreferenceState | undefined,
-    readiness: 'ready' | 'stale' | 'unavailable',
-  ): SettingsWorkspaceFreshness => state === undefined
-    ? 'unavailable'
-    : readiness === 'ready' ? 'ready' : 'last-known'
 
   /** A candidate identity ('On'/'Off') as the Host boolean. */
   const webAutostartValueOf = (value: string): boolean | undefined =>
     value === 'On' ? true : value === 'Off' ? false : undefined
 
   /** The authoritative re-read of the committed PREFERENCE (never the current
-   *  Web state, which this row does not own). */
-  const verifyCommittedWebAutostart = (expected: boolean): SettingsWorkspaceCommitOutcome => {
+   *  Web state, which this row does not own). `Verified` requires a CURRENT
+   *  same-generation readback carrying the requested value; an accepted write
+   *  this read cannot attribute is `unverified`. */
+  const verifyCommittedWebAutostart = (expected: boolean, generation: object): SettingsWorkspaceCommitOutcome => {
     const readiness = runner.config.configReadiness()
     if (readiness !== 'ready') {
-      return { outcome: 'unverified', reason: `the configuration is ${readiness}; the committed preference could not be re-read` }
+      return { outcome: 'unverified', reason: `The configuration is ${readiness}; the save could not be checked.` }
     }
     const state = runner.config.webStartupPreference.read()
-    if (state === undefined) {
-      return { outcome: 'unverified', reason: 'the committed Web startup preference could not be re-read' }
+    if (state === undefined || state.generation === undefined || !Object.is(state.generation, generation)) {
+      return { outcome: 'unverified', reason: 'Could not check the original Host after saving.' }
     }
     if (state.autoStart !== expected) {
       return {
-        outcome: 'not-saved',
-        reason: `the write reported success, but the authoritative preference reads ${state.autoStart ? 'On' : 'Off'}`,
+        outcome: 'unverified',
+        reason: `The Host now reads ${state.autoStart ? 'On' : 'Off'}.`,
       }
     }
     return { outcome: 'verified' }
   }
 
-  /** Attribute a REJECTED preference write from a fresh authoritative read. */
-  const classifyRejectedWebAutostart = (
-    base: boolean,
-    failureReason: string,
-  ): SettingsWorkspaceCommitOutcome => {
-    const state = runner.config.configReadiness() === 'ready'
-      ? runner.config.webStartupPreference.read()
-      : undefined
-    if (state === undefined) {
-      return { outcome: 'indeterminate', reason: `${failureReason}; the authoritative preference could not be re-read` }
-    }
-    if (state.autoStart === base) return { outcome: 'not-saved', reason: failureReason }
-    return {
-      outcome: 'indeterminate',
-      reason: `${failureReason}; the authority no longer reads the value this request started from, so its outcome cannot be attributed`,
-    }
-  }
-
-  /** Commit the next-launch preference through the official revision-checked
-   *  settings write. It never touches the current Host's Web frontend. */
+  /** Commit the next-launch preference through the official revision- and
+   *  generation-checked settings write. It never touches the current Host's
+   *  Web frontend. */
   const commitWebAutostart = async (
     value: string,
     revision: number | undefined,
+    generation: object | undefined,
   ): Promise<SettingsWorkspaceCommitOutcome> => {
     const autoStart = webAutostartValueOf(value)
     if (autoStart === undefined) {
@@ -2401,6 +2083,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     }
     if (revision === undefined) {
       return { outcome: 'not-saved', reason: 'the Host setting exposed no revision this choice could be based on' }
+    }
+    if (generation === undefined) {
+      return { outcome: 'not-saved', reason: 'the Host setting exposed no current authority generation this choice could be based on' }
     }
     const readiness = runner.config.configReadiness()
     if (readiness !== 'ready') {
@@ -2410,12 +2095,21 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     if (base === undefined) {
       return { outcome: 'not-saved', reason: 'the Host Web startup preference is unavailable; nothing was changed' }
     }
-    try {
-      await runner.config.webStartupPreference.setAutoStart(autoStart, revision)
-    } catch (error) {
-      return classifyRejectedWebAutostart(base.autoStart, safeErrorMessage(error))
+    if (base.generation === undefined || !Object.is(base.generation, generation) || base.revision !== revision) {
+      return { outcome: 'not-saved', reason: 'the Host settings authority changed since this choice was read; nothing was changed' }
     }
-    return verifyCommittedWebAutostart(autoStart)
+    let outcome: SectionMutationOutcome
+    try {
+      outcome = await runner.config.webStartupPreference.setAutoStart(autoStart, revision, generation)
+    } catch (error) {
+      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
+    }
+    switch (outcome.kind) {
+      case 'accepted': return verifyCommittedWebAutostart(autoStart, generation)
+      case 'rejected': return { outcome: 'not-saved', reason: outcome.reason }
+      case 'conflict': return { outcome: 'not-saved', reason: outcome.reason }
+      case 'outcome-unconfirmed': return { outcome: 'indeterminate', reason: outcome.reason }
+    }
   }
 
   /** The ONE General `Session log upload` row: the official
@@ -2507,26 +2201,28 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     try {
       outcome = await runner.config.sessionLogUpload.mutate(patch, revision, generation)
     } catch (error) {
-      return { outcome: 'indeterminate', reason: `Outcome unconfirmed · ${safeErrorMessage(error)}; refresh before retrying` }
+      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
     }
     if (outcome.kind === 'conflict') {
-      return { outcome: 'not-saved', reason: `Not saved · ${outcome.reason}; refresh to review` }
+      return { outcome: 'not-saved', reason: `${outcome.reason}; refresh to review` }
     }
     if (outcome.kind === 'rejected') {
-      return { outcome: 'not-saved', reason: `Not saved · ${outcome.reason}` }
+      return { outcome: 'not-saved', reason: outcome.reason }
     }
     if (outcome.kind === 'outcome-unconfirmed') {
-      return { outcome: 'indeterminate', reason: `Outcome unconfirmed · ${outcome.reason}; possibly saved; refresh before retrying` }
+      return { outcome: 'indeterminate', reason: outcome.reason }
     }
     const readback = runner.config.configReadiness() === 'ready'
       ? runner.config.sessionLogUpload.read()
       : undefined
     if (readback === undefined || readback.kind !== 'ready' || readback.generation !== generation) {
-      return { outcome: 'unverified', reason: 'the accepted write has no current Host readback; refresh to review' }
+      return { outcome: 'unverified', reason: 'Could not check the original Host after saving.' }
     }
     // Reset is verified by the accepted official unset + current readback; the
     // effective value may be On again and the USER field may stay materialized.
-    if (value === 'Reset') return { outcome: 'verified' }
+    if (value === 'Reset') {
+      return { outcome: 'verified', verifiedValue: readback.effective.enabled ? 'On' : 'Off' }
+    }
     const expected = value === 'On'
     if (readback.effective.enabled !== expected) {
       // An accepted official write whose fresh readback differs cannot be
@@ -2534,10 +2230,10 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       // commit. It is an unverified accepted settlement, not "Not saved".
       return {
         outcome: 'unverified',
-        reason: `the accepted write has no matching current readback (reads ${readback.effective.enabled ? 'On' : 'Off'}); another writer may have changed it — refresh to review`,
+        reason: `The Host now reads ${readback.effective.enabled ? 'On' : 'Off'}; another writer may have changed it.`,
       }
     }
-    return { outcome: 'verified' }
+    return { outcome: 'verified', verifiedValue: expected ? 'On' : 'Off' }
   }
 
   /**
@@ -2588,12 +2284,13 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     state: BackendStartupPreferenceState | undefined,
     readiness: 'ready' | 'stale' | 'unavailable',
   ): SettingsWorkspaceEdit => {
-    const editable = state !== undefined && readiness === 'ready'
+    const editable = state !== undefined && readiness === 'ready' && state.generation !== undefined
     const launchOverride = backendLaunchOverrideOf()
     return {
       field: 'startup-backend',
       primary: 'persisted',
       ...(state === undefined ? {} : { revision: state.revision }),
+      ...(state === undefined || state.generation === undefined ? {} : { generation: state.generation }),
       options: editable
         ? [
             { value: 'Direct', label: 'Direct', available: true, current: state.backend === 'direct' },
@@ -2605,6 +2302,10 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       runtime: 'Applies on next launch; current TUI/Host remains unchanged',
       ...(launchOverride === undefined ? {} : { runtimeEffect: launchOverride }),
       persisted: backendStartupSummaryOf(state),
+      // A non-verified outcome requires a fresh explicit Change -> Confirm;
+      // Retry must not re-dispatch a Host decision whose authority may have
+      // been replaced.
+      retryable: false,
     }
   }
 
@@ -2620,48 +2321,37 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     value === 'Direct' ? 'direct' : value === 'Daemon' ? 'daemon' : undefined
 
   /** The authoritative re-read of the committed PREFERENCE (never the current
-   *  process's backend, which this row does not own). */
-  const verifyCommittedBackendStartup = (expected: PublicBackendValue): SettingsWorkspaceCommitOutcome => {
+   *  process's backend, which this row does not own). `Verified` requires a
+   *  CURRENT same-generation readback carrying the requested value; an accepted
+   *  write this read cannot attribute is `unverified`. */
+  const verifyCommittedBackendStartup = (
+    expected: PublicBackendValue,
+    generation: object,
+  ): SettingsWorkspaceCommitOutcome => {
     const readiness = runner.config.configReadiness()
     if (readiness !== 'ready') {
-      return { outcome: 'unverified', reason: `the configuration is ${readiness}; the committed startup backend could not be re-read` }
+      return { outcome: 'unverified', reason: `The configuration is ${readiness}; the save could not be checked.` }
     }
     const state = runner.config.backendStartupPreference.read()
-    if (state === undefined) {
-      return { outcome: 'unverified', reason: 'the committed startup backend preference could not be re-read' }
+    if (state === undefined || state.generation === undefined || !Object.is(state.generation, generation)) {
+      return { outcome: 'unverified', reason: 'Could not check the original Host after saving.' }
     }
     if (state.backend !== expected) {
       return {
-        outcome: 'not-saved',
-        reason: `the write reported success, but the authoritative preference reads ${state.backend}`,
+        outcome: 'unverified',
+        reason: `The Host now reads ${state.backend === 'daemon' ? 'Daemon' : 'Direct'}.`,
       }
     }
-    return { outcome: 'verified' }
+    return { outcome: 'verified', verifiedValue: expected === 'daemon' ? 'Daemon' : 'Direct' }
   }
 
-  /** Attribute a REJECTED preference write from a fresh authoritative read. */
-  const classifyRejectedBackendStartup = (
-    base: PublicBackendValue,
-    failureReason: string,
-  ): SettingsWorkspaceCommitOutcome => {
-    const state = runner.config.configReadiness() === 'ready'
-      ? runner.config.backendStartupPreference.read()
-      : undefined
-    if (state === undefined) {
-      return { outcome: 'indeterminate', reason: `${failureReason}; the authoritative preference could not be re-read` }
-    }
-    if (state.backend === base) return { outcome: 'not-saved', reason: failureReason }
-    return {
-      outcome: 'indeterminate',
-      reason: `${failureReason}; the authority no longer reads the value this request started from, so its outcome cannot be attributed`,
-    }
-  }
-
-  /** Commit the next-launch backend through the official revision-checked
-   *  settings write. It never spawns/stops a Host or switches the current TUI. */
+  /** Commit the next-launch backend through the official revision- and
+   *  generation-checked settings write. It never spawns/stops a Host or
+   *  switches the current TUI. */
   const commitBackendStartup = async (
     value: string,
     revision: number | undefined,
+    generation: object | undefined,
   ): Promise<SettingsWorkspaceCommitOutcome> => {
     const backend = backendStartupValueOf(value)
     if (backend === undefined) {
@@ -2669,6 +2359,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     }
     if (revision === undefined) {
       return { outcome: 'not-saved', reason: 'the Host setting exposed no revision this choice could be based on' }
+    }
+    if (generation === undefined) {
+      return { outcome: 'not-saved', reason: 'the Host setting exposed no current authority generation this choice could be based on' }
     }
     const readiness = runner.config.configReadiness()
     if (readiness !== 'ready') {
@@ -2678,26 +2371,38 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     if (base === undefined) {
       return { outcome: 'not-saved', reason: 'the Host startup backend preference is unavailable; nothing was changed' }
     }
-    try {
-      await runner.config.backendStartupPreference.setBackend(backend, revision)
-    } catch (error) {
-      return classifyRejectedBackendStartup(base.backend, safeErrorMessage(error))
+    if (base.generation === undefined || !Object.is(base.generation, generation) || base.revision !== revision) {
+      return { outcome: 'not-saved', reason: 'the Host settings authority changed since this choice was read; nothing was changed' }
     }
-    const verified = verifyCommittedBackendStartup(backend)
+    let outcome: SectionMutationOutcome
+    try {
+      outcome = await runner.config.backendStartupPreference.setBackend(backend, revision, generation)
+    } catch (error) {
+      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
+    }
+    switch (outcome.kind) {
+      case 'accepted': break
+      case 'rejected': return { outcome: 'not-saved', reason: outcome.reason }
+      case 'conflict': return { outcome: 'not-saved', reason: outcome.reason }
+      case 'outcome-unconfirmed': return { outcome: 'indeterminate', reason: outcome.reason }
+    }
+    const verified = verifyCommittedBackendStartup(backend, generation)
+    if (verified.outcome !== 'verified') return verified
     // M6 UX PR2 Step D: record the ONE process-lifetime transient
     // user-conversion intent. Only a verified transition made by THIS Client
-    // matters; any other outcome never touches it.
+    // from the value the decision was read at matters; an unproven or
+    // same-value save never touches it.
     const transition = classifyBackendExitTransition(base.backend, backend, runner.backendKind)
-    if (verified.outcome === 'verified' && runner.recordBackendExitTransition !== undefined && transition !== 'none') {
+    if (runner.recordBackendExitTransition !== undefined && transition !== 'none') {
       runner.recordBackendExitTransition(transition === 'clear' ? undefined : 'daemon-to-direct')
     }
     // M6 UX PR2: the ONE verified-transition follow-up. Only a NEW value that
-    // the official readback confirmed (direct → daemon) may offer the optional
-    // service install in the SAME lease; a same-value confirm, a failed write
-    // or a Daemon→Direct save never does. `installable` folds the platform and
-    // the proven local Profile capability into one fact the panel presents;
-    // the command layer keeps the install task's only owner.
-    if (verified.outcome === 'verified' && base.backend === 'direct' && backend === 'daemon') {
+    // the official same-generation readback confirmed (direct → daemon) may
+    // offer the optional service install in the SAME lease; a same-value
+    // confirm, a failed write or a Daemon→Direct save never does. `installable`
+    // folds the platform and the proven local Profile capability into one fact
+    // the panel presents; the command layer keeps the install task's only owner.
+    if (base.backend === 'direct' && backend === 'daemon') {
       return {
         ...verified,
         followUp: { kind: 'daemon-service-install', installable: backendServiceInstallable() },
@@ -2917,12 +2622,11 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       }
       const field = request.field as Exclude<SettingsWorkspaceWritableField, `ext-setting:${string}`>
       switch (field) {
-        case 'visual-tools': return commitVisualTools(request.value, request.revision)
-        case 'web-autostart': return commitWebAutostart(request.value, request.revision)
+        case 'visual-tools': return commitVisualTools(request.value, request.revision, request.generation)
+        case 'web-autostart': return commitWebAutostart(request.value, request.revision, request.generation)
         case 'session-log-upload': return commitSessionLogUpload(request.value, request.revision, request.generation)
-        case 'startup-backend': return commitBackendStartup(request.value, request.revision)
-        case 'acp-runtime': return commitAcpRuntime(request.value)
-        case 'acp-autostart': return commitAcpAutostart(request.value, request.revision)
+        case 'startup-backend': return commitBackendStartup(request.value, request.revision, request.generation)
+        case 'acp-autostart': return commitAcpAutostart(request.value, request.revision, request.generation)
         case 'display-preset': return commitDisplayPreset(request.value)
         case 'theme': return commitTheme(request.value)
         case 'icon-style': return commitIconStyle(request.value)
@@ -3859,14 +3563,11 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       app.noteThemeSelection(value)
       app.clearActivePluginTheme()
       app.trackTerminalTheme(true)
-      detach('theme autodetect', () => app.autoDetectTheme({
-        shouldApply: () => app.themeFollowsTerminal(),
-      }))
+      detach('theme autodetect', () => app.autoDetectTheme())
     } else {
       try {
         if (value === 'dark' || value === 'light') {
-          app.clearActivePluginTheme()
-          app.applyTheme(value)
+          app.applyTheme(value, { value })
         } else {
           // The source identity is resolved AGAIN at commit time: a plugin that
           // unloaded (HMR) or a file that vanished between the choice and the
@@ -3876,20 +3577,16 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             if (themeRef !== undefined) recordExtensionError?.(themeRef, new Error('theme not found'))
             return { outcome: 'not-saved', reason: `the theme source for ${value} is no longer available` }
           }
-          if (selection.kind === 'plugin') app.applyPluginPalette(selection.value, selection.palette)
-          else {
-            app.clearActivePluginTheme()
-            app.applyPalette(selection.palette)
-          }
+          // The palette install commits the deliberate selection (intent, Auto
+          // invalidation, tracking and plugin record) before theme observers run.
+          if (selection.kind === 'plugin') app.applyPluginPalette(selection.value, selection.palette, { value })
+          else app.applyPalette(selection.palette, { value })
         }
-        app.trackTerminalTheme(false)
         if (themeRef !== undefined) clearExtensionError?.(themeRef)
       } catch (error) {
         if (themeRef !== undefined) recordExtensionError?.(themeRef, error)
         return { outcome: 'not-saved', reason: `the palette could not be applied: ${safeErrorMessage(error)}` }
       }
-      // The runtime really changed: only now does this choice own the query guard.
-      app.noteThemeSelection(value)
     }
     try {
       await serializeTuiSettingsMutation(settings, async () => {
@@ -4095,15 +3792,11 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // the shipped default.
     const visualTools = runner.config.visualTools.read()
     const visualToolsFreshness = visualToolsFreshnessOf(visualTools, configReadiness)
-    const webAutostart = runner.config.webStartupPreference.read()
-    const webAutostartFreshness = webAutostartFreshnessOf(webAutostart, configReadiness)
     // The startup backend selection has its OWN authority (the `tui-startup`
     // Config section), read on this same snapshot: an unavailable or illegal
     // Profile value is never presented as the shipped `direct` default.
     const backendStartup = runner.config.backendStartupPreference.read()
     const backendStartupFreshness = backendStartupFreshnessOf(backendStartup, configReadiness)
-    const acpAutostart = runner.config.acpStartupPreference.read()
-    const acpAutostartFreshness = acpAutostartFreshnessOf(acpAutostart, configReadiness)
     // FR5-B: the official Agent-loop, active-shell and session-log sections.
     // Each read reports its own unavailable/unreadable state; no schema default
     // is ever substituted for a failed read.
@@ -4215,19 +3908,19 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     const subagentLimits = runner.config.subagentLimits.read()
     const subagentSelection = runner.config.subagentModelSelection.read()
     const limitsSummary = subagentLimits.kind === 'ready'
-      ? `Limits: depth ${subagentLimits.effective.maxDepth}, parallelism ${subagentLimits.effective.maxActiveSubagents}`
+      ? `Depth ${subagentLimits.effective.maxDepth} · Active ${subagentLimits.effective.maxActiveSubagents}`
       : `Limits: ${subagentLimits.kind === 'unavailable' ? 'Unavailable' : 'Unreadable'}`
     const selectionSummary = subagentSelection.kind === 'ready'
-      ? `Model selection: ${subagentSelection.effective.enabled ? 'On' : 'Off'} · ${allowlistSummary(subagentSelection.effective.allowedModels)}`
+      ? `Selection ${subagentSelection.effective.enabled ? 'on' : 'off'}`
       : `Model selection: ${subagentSelection.kind === 'unavailable' ? 'Unavailable' : 'Unreadable'}`
     const subagentRows: SettingsWorkspaceRow[] = [{
       id: 'subagent-settings', category: 'agent', label: 'Subagent settings',
       summary: `${limitsSummary} · ${selectionSummary}`,
       scope: 'Host profile · official settings',
       freshness: configReadiness === 'ready' ? 'ready' : configReadiness === 'stale' ? 'last-known' : 'unavailable',
-      description: 'Stage subagent limits, model selection and allowed routes in one page, then Save. '
-        + 'The two official settings sections save independently. Limits affect later delegation; '
-        + 'model selection is sampled only by new top-level Sessions.',
+      description: 'Edit subagent limits and model selection in this Detail pane, then Save. '
+        + 'Limits apply to later delegations; model selection is sampled only by new top-level Sessions. '
+        + 'The two official sections save independently.',
       specialist: 'subagent-settings',
     }]
     // EXECUTION POLICY. The RAW document value is the primary fact; the
@@ -4654,7 +4347,8 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           description: 'How Host-side user-shell execution runs your own ! / !! commands: '
             + 'Bypass runs them outside the dsh sandbox (the default when nothing is stored), Sandbox runs them '
             + 'under the DSH shell policy the Host really provides. This is the Host execution policy of the user '
-            + 'shell, not the model\'s tool sandbox policy and not a permission preset. The next ! / !! uses it.',
+            + 'shell, not the model\'s tool sandbox policy and not a permission preset. The next ! / !! uses it. '
+            + 'Windows uses DSH\'s ACL sandbox with partial enforcement; Linux/macOS user-shell sandbox requires full enforcement.',
           // The persist-first writer refuses on a non-ready backend or an
           // unreadable document, so the row offers NO confirmable candidate in
           // those states while still reporting the raw stored fact.
@@ -4671,22 +4365,21 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           },
         },
         {
-          // FR5-B: the ONE Agent-loop numeric specialist entry. The page stages
-          // the official `agent-loop.maxParallelToolCalls` field; this row never
-          // writes it directly.
+          // SUX-01: the ONE Agent-loop single-value setting. It is edited INSIDE
+          // the real Detail pane (its `id`/category/order/specialist tag stay the
+          // documented internal identity); this row itself never writes anything.
           id: 'agent-loop',
           category: 'agent',
-          label: 'Agent loop',
+          label: 'Parallel tool calls',
           summary: agentLoopSettings.kind === 'ready'
-            ? `Parallel tool calls: ${agentLoopSettings.effective.maxParallelToolCalls}`
-            : `Parallel tool calls: ${agentLoopSettings.kind === 'unavailable' ? 'Unavailable' : 'Unreadable'}`,
+            ? String(agentLoopSettings.effective.maxParallelToolCalls)
+            : agentLoopSettings.kind === 'unavailable' ? 'Unavailable' : 'Unreadable',
           scope: 'Host profile · effective official settings',
           freshness: agentLoopSettings.kind === 'ready'
             ? configReadiness === 'ready' ? 'ready' : 'last-known'
             : agentLoopSettings.kind === 'unavailable' ? 'unavailable' : 'read-error',
-          description: 'Stage the official agent-loop parallel tool-call cap in one page, then Save. '
-            + 'The next Agent step reads the new cap; tool calls already dispatched are unchanged. '
-            + 'Reset sends the official field unset and shows the Host readback.',
+          description: 'Maximum concurrent tool calls per Agent step. '
+            + 'The next Agent step uses this value; already dispatched calls are unchanged.',
           specialist: 'agent-loop-settings',
         },
         {
@@ -4712,14 +4405,14 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           category: 'tools',
           label: 'Shell execution',
           summary: shellExecutionSettings.kind === 'ready'
-            ? `Timeout ${shellExecutionSettings.effective.timeoutMs} ms · Output cap ${shellExecutionSettings.effective.maxOutputBytes} bytes · ${shellExecutionSettings.effective.executor === 'bash' ? 'POSIX Bash' : 'Windows PowerShell'}`
+            ? `${formatShellSettingValue(shellExecutionSettings.effective.timeoutMs, 'ms')} · ${formatShellSettingValue(shellExecutionSettings.effective.maxOutputBytes, 'bytes')}`
             : `Active executor: ${shellExecutionSettings.kind === 'unavailable' ? 'Unavailable' : 'Unreadable'}`,
           scope: 'DSH Host profile · Host-served model-tool shell executor',
           freshness: shellExecutionSettings.kind === 'ready'
             ? configReadiness === 'ready' ? 'ready' : 'last-known'
             : shellExecutionSettings.kind === 'unavailable' ? 'unavailable' : 'read-error',
-          description: 'Stage the command timeout and per-stream output cap of the Host-served model-tool shell executor, then Save. '
-            + 'Both fields are one revision-checked Host mutation. New shell executions use them; a running subprocess keeps its current timeout. '
+          description: 'Open the Shell execution group and stage the command timeout and per-stream output cap of the Host-served model-tool shell executor, then Save. '
+            + 'Both fields are one revision-checked Host mutation; nothing is written before Save. New shell executions use them; a running subprocess keeps its current timeout. '
             + 'The executor row is chosen by the Host, not this client. This is not the ! / !! user-shell sandbox policy.',
           specialist: 'shell-execution-settings',
         },
@@ -4740,51 +4433,42 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           edit: backendStartupEditOf(backendStartup, configReadiness),
         },
         {
-          // M5-W PR-C: the NEXT-Host-launch Web preference. It is a Host profile
-          // setting, not the current Web state: saving it never enables or
-          // disables the running Host, and `/web` remains the immediate control.
-          // FR5-B moved the row to General (same id, same port) so the
-          // next-Split-Host-launch preferences live together.
-          id: 'web-autostart',
+          // PR-A: the ONE Web UI row. It is a NAVIGATION row whose page owns
+          // BOTH Web authorities: the CURRENT Host listener (runtime controls)
+          // and the persisted next-Split-Host-start preference. The summary is a
+          // fixed statement of that shape, not a Host read: the workspace
+          // snapshot starts no RPC, and the page reads the Host on its first
+          // really-painted frame.
+          id: 'web-ui',
           category: 'general',
-          label: 'Start Web automatically',
-          summary: webAutostartSummaryOf(webAutostart),
-          scope: 'DSH Host profile · next Split Host launch',
-          freshness: webAutostartFreshness,
-          description: 'Automatically serves the Web frontend when a new Split Host starts. '
-            + 'The current Host is not changed; use /web for immediate control. Browser opening remains manual.',
-          edit: webAutostartEditOf(webAutostart, configReadiness),
+          label: 'Web UI',
+          summary: 'Live control · next Host start',
+          scope: 'DSH Host · running Split Host Web frontend; profile preference for the next start',
+          freshness: 'runtime',
+          description: 'Enable, disable, open or copy the link of the official Web frontend of the running Split Host, '
+            + 'and set whether a new Split Host starts it automatically. The two facts have separate authorities: '
+            + 'the runtime controls change only the current Host, and the preference changes only the next start.',
+          specialist: 'web-ui',
         },
         {
-          // PO-1B: the NEXT-Split-Host-start ACP preference. A persisted profile
-          // fact independent of the running listener; saving it never binds or
-          // tears down the current socket. FR5-B moved the row to General (same
-          // id, same port); the ACP Server runtime row stays in Tools.
-          id: 'acp-autostart',
+          // PR-B: the ONE ACP access row. It is a NAVIGATION row whose page
+          // owns BOTH ACP authorities: the CURRENT Host listener (runtime
+          // controls) and the persisted next-Split-Host-start preference. The
+          // summary is a fixed statement of that shape, not a Host read: the
+          // workspace snapshot starts no RPC, and the page reads the Host on
+          // its first really-painted frame.
+          id: 'acp-access',
           category: 'general',
-          label: 'Start ACP automatically',
-          summary: acpAutostartSummaryOf(acpAutostart),
-          scope: 'DSH Host profile · next Split Host start',
-          freshness: acpAutostartFreshness,
-          description: 'Automatically binds the local ACP v1 Unix socket listener when a new Split Host starts. '
-            + 'Affects the next Split Host start; the current ACP listener is unchanged. Use the ACP Server row for immediate control.',
-          edit: acpAutostartEditOf(acpAutostart, configReadiness),
+          label: 'ACP access',
+          summary: 'Live listener · next Host start · client setup',
+          scope: 'local Split Host ACP listener · next-start Profile preference',
+          freshness: 'runtime',
+          description: 'Control the local ACP v1 listener of the running Split Host, copy the ACP stdio '
+            + 'client command, and set whether a new Split Host starts the listener automatically. The runtime controls '
+            + 'change only the current Host; the preference changes only the next start.',
+          specialist: 'acp-access',
         },
         ...sessionLogUploadRowOf(sessionLogUpload, configReadiness),
-        {
-          // PO-1B: the local ACP listener RUNTIME row. Its value is the LIVE
-          // Host listener state read through the `acpAccess` port (async); the
-          // row never reports the persisted preference. On Direct it is a
-          // truthful Unavailable (Split Host only) and offers no candidate.
-          id: 'acp-runtime',
-          category: 'tools',
-          label: 'ACP Server',
-          summary: acpRuntimeSummaryOf(),
-          scope: 'DSH Host · running Split Host ACP listener',
-          freshness: acpRuntimeFreshnessOf(),
-          description: ACP_RUNTIME_DESCRIPTION,
-          edit: acpRuntimeEditOf(),
-        },
         {
           // C2-R4: the ONE discoverable entry to the Web provider settings
           // page. It opens the embedded `WebSettingsPage` in THIS workspace's
@@ -5353,8 +5037,53 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     return { kind: 'success' }
   }
 
-  const openAuthWorkspace = (destination: AuthDestination): CommandResult => {
-    if (destination.kind === 'error') return { kind: 'error', text: destination.message }
+  /**
+   * PR-A `/web`: the ONE typed deep link into `Settings · Host · Web UI`. The
+   * SAME Settings lease is taken (no overlay, no second screen); the command
+   * awaits the page's first really-painted mount and reports the real failure
+   * instead of falling back to the Rows level. Direct and Remote both reach the
+   * page: on Direct the page states the real `Unavailable · Split Host only`
+   * capability and offers no runtime action.
+   */
+  const openWebUiWorkspace = async (): Promise<CommandResult> => {
+    let handle: import('../../tui-app.ts').SettingsWorkspaceHandle
+    try {
+      handle = openSettingsWorkspaceWith({ initialRowId: 'web-ui', initialSpecialist: 'web-ui' })
+    } catch (error) {
+      return { kind: 'error', text: `could not open the settings workspace: ${safeErrorMessage(error)}` }
+    }
+    const settlement = await handle.whenInitialSpecialistSettled()
+    if (!settlement.ok) {
+      handle.close()
+      return { kind: 'error', text: `could not open Web UI: ${settlement.reason}` }
+    }
+    return { kind: 'success' }
+  }
+
+  /**
+   * PR-B `/acp`: the ONE typed deep link into `Settings · Host · ACP access`.
+   * The SAME Settings lease is taken (no overlay, no second screen); the
+   * command awaits the page's first really-painted mount and reports the real
+   * failure instead of falling back to the Rows level. Direct and Remote both
+   * reach the page: on Direct the page states the real
+   * `Unavailable · Split Host only` capability and offers no runtime action.
+   */
+  const openAcpAccessWorkspace = async (): Promise<CommandResult> => {
+    let handle: import('../../tui-app.ts').SettingsWorkspaceHandle
+    try {
+      handle = openSettingsWorkspaceWith({ initialRowId: 'acp-access', initialSpecialist: 'acp-access' })
+    } catch (error) {
+      return { kind: 'error', text: `could not open the settings workspace: ${safeErrorMessage(error)}` }
+    }
+    const settlement = await handle.whenInitialSpecialistSettled()
+    if (!settlement.ok) {
+      handle.close()
+      return { kind: 'error', text: `could not open ACP access: ${settlement.reason}` }
+    }
+    return { kind: 'success' }
+  }
+
+  const openAuthWorkspace = (destination: AuthDestination): CommandResult => {    if (destination.kind === 'error') return { kind: 'error', text: destination.message }
     if ((app as unknown as import('../../tui-app.ts').TuiApp | undefined) === undefined) {
       return {
         kind: 'error',
@@ -5390,6 +5119,8 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     registerKeybindings,
     openAuthWorkspace,
     openPluginsWorkspace,
+    openWebUiWorkspace,
+    openAcpAccessWorkspace,
   }
 }
 

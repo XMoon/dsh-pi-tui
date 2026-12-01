@@ -18,8 +18,8 @@ import { readFileSync, readdirSync, writeFileSync, existsSync, unlinkSync, openS
 import { join } from 'node:path'
 
 import xterm from '@xterm/headless'
-import { findIsolatedProcesses, killIsolatedProcesses } from '../../lib/split-smoke-processes.mjs'
-import { cleanupOutcomeError, stopAndRemoveManagedUnit, unitFactsFor } from './managed-host-m6-2b.mjs'
+import { findIsolatedProcesses } from '../../lib/split-smoke-processes.mjs'
+import { cleanupDetachedScopes, unitDefinitionAbsent, unitFactsFor } from './managed-host-m6-2b.mjs'
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
 import { hostSessionHeader, hostSessionEvents, hostAssistantHasText } from '../../lib/split-smoke-sessions.mjs'
 
@@ -252,20 +252,15 @@ async function waitForPaint(output, label, timeoutMs) {
   throw new SplitSmokeAssertionError(`public-entry daemon: ${label} never painted a TUI frame; output tail: ${tailText}`)
 }
 
-/** The cleanup: stop any owned managed unit, reap the CLI group, kill any isolated Host/Client. */
+/** The detached cleanup: reap the CLI group, then kill only while the canonical unit is absent. */
 async function reap(child, installation) {
-  // A public daemon cold start no longer installs a unit (systemd is explicit via
-  // `daemon install`), so this is normally a no-op. If a unit was installed by an
-  // earlier explicit step, stop it through the manager BEFORE killing the Host so
-  // `Restart=on-failure` cannot resurrect it, and remove that owned unit so the
-  // next scene starts from a truly Host-free state. A this-run unit that fails to
-  // clean up must fail the scene instead of leaving a supervised Host behind.
-  const cleanup = stopAndRemoveManagedUnit(installation)
+  const { unitPath } = unitFactsFor(installation)
   try { process.kill(-child.pid, 'SIGTERM') } catch { /* already gone */ }
   await sleep(200)
-  if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(installation.dshHome)
-  const outcomeError = cleanupOutcomeError(cleanup)
-  if (outcomeError !== undefined) throw new SplitSmokeAssertionError(outcomeError)
+  const [outcome] = cleanupDetachedScopes([{ unitPath, dshHome: installation.dshHome }])
+  if (outcome.error !== undefined) {
+    throw Object.assign(new SplitSmokeAssertionError(outcome.error), { cleanupScope: installation.dshHome })
+  }
 }
 
 /** Run ONE public daemon management command without a TTY. */
@@ -291,7 +286,16 @@ function runDaemonStatus(installation) {
   return { status: result.status, stderr: result.stderr ?? '', fields }
 }
 
-export async function runPublicDaemonEntry({ installation, trace }) {
+export async function runPublicDaemonEntry({ installation, trace, retainScope }) {
+  try {
+    return await runPublicDaemonEntryBody(installation, trace)
+  } catch (error) {
+    if (error?.cleanupScope !== undefined) retainScope?.(error.cleanupScope, error.message)
+    throw error
+  }
+}
+
+async function runPublicDaemonEntryBody(installation, trace) {
   const { dshInvocation, env, dshHome, profileDir } = installation
   const result = { status: 'PASS', publicEntryDaemon: 'REAL_PUBLIC_DAEMON_L6', negativeFailsClosed: false }
 
@@ -316,7 +320,7 @@ export async function runPublicDaemonEntry({ installation, trace }) {
     assert(counts.host === 1, `public-entry daemon: expected exactly one Host, saw ${counts.host}`)
     assert(counts.client === 1, `public-entry daemon: expected exactly one Client, saw ${counts.client}`)
     await waitForPaint(positive.output, 'the daemon Client', 120_000)
-    assert(!existsSync(unitFactsFor(installation).unitPath),
+    assert(unitDefinitionAbsent(unitFactsFor(installation).unitPath),
       'a public daemon cold start with no installed unit must not create a systemd unit')
     // P01 on a real host: while the public TUI runs with no installed unit, the
     // read-only status must report the authenticated independent Host and must
@@ -444,18 +448,87 @@ class RealDshScreen {
   }
   send(data) { this.child.stdin.write(data) }
   async dispose() {
-    // Stop an owned managed unit through the manager BEFORE the kill backstop so
-    // `Restart=on-failure` cannot resurrect the Host; no-op without a unit. A
-    // this-run unit that fails to clean up fails the scene rather than leaving a
-    // supervised Host behind.
-    const cleanup = stopAndRemoveManagedUnit(this.installation)
+    // This public-entry scene is detached: never mutate a manager definition.
+    // Preserve an unexpected canonical unit and refuse the exact-home backstop.
+    const { unitPath } = unitFactsFor(this.installation)
     try { process.kill(-this.child.pid, 'SIGTERM') } catch { /* gone */ }
     await Promise.race([this.exit, sleep(4000)])
-    if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(this.installation.dshHome)
+    const [outcome] = cleanupDetachedScopes([{ unitPath, dshHome: this.installation.dshHome }])
     await Promise.race([this.exit, sleep(3000)])
-    const outcomeError = cleanupOutcomeError(cleanup)
-    if (outcomeError !== undefined) throw new SplitSmokeAssertionError(outcomeError)
+    if (outcome.error !== undefined) {
+      throw Object.assign(new SplitSmokeAssertionError(outcome.error), { cleanupScope: this.installation.dshHome })
+    }
   }
+}
+
+/**
+ * The SAME public CLI under a normal tmux terminal. The raw `script` PTY used
+ * elsewhere in this scene delivers a legacy arrow as separate bytes to the
+ * Settings overlay; tmux is the real-terminal path that sends one key event.
+ * Used only for the A14 Settings interaction, with an isolated private server.
+ */
+class TmuxDshScreen {
+  constructor(installation, backend, args = [], extraEnv = {}, profileName = 'pi-tui') {
+    const { dshInvocation, env, profileDir } = installation
+    this.installation = installation
+    this.socket = `dsh-a14-${process.pid}-${Math.random().toString(36).slice(2)}`
+    this.session = 'a14'
+    const command = [dshInvocation[0], ...dshInvocation.slice(1), '--profile', profileName, ...args]
+    const childEnv = {
+      ...env,
+      ...(backend === undefined ? {} : { DSH_PI_TUI_BACKEND: backend }),
+      ...extraEnv,
+      COLUMNS: '100',
+      LINES: '30',
+    }
+    const envAssign = Object.entries(childEnv)
+      .map(([key, value]) => `${key}=${shellQuote(value)}`)
+      .join(' ')
+    const shell = `cd ${shellQuote(profileDir)} && exec env ${envAssign} ${command.map(shellQuote).join(' ')}`
+    const created = this.tmux('new-session', '-d', '-s', this.session, '-x', '100', '-y', '30', shell)
+    assert(created.status === 0, `A14 tmux session failed: ${created.stderr}`)
+  }
+
+  tmux(...args) {
+    return spawnSync('tmux', ['-L', this.socket, ...args], { encoding: 'utf8' })
+  }
+
+  async viewport() {
+    const result = this.tmux('capture-pane', '-p', '-J', '-t', this.session)
+    return result.status === 0 ? result.stdout : ''
+  }
+
+  sendText(text) { this.tmux('send-keys', '-t', this.session, '-l', text) }
+
+  sendKey(key) { this.tmux('send-keys', '-t', this.session, key) }
+
+  async waitFor(predicate, label, timeoutMs = 30_000) {
+    const started = Date.now()
+    while (Date.now() - started < timeoutMs) {
+      const frame = await this.viewport()
+      if (predicate(frame)) return frame
+      await sleep(80)
+    }
+    throw new SplitSmokeAssertionError(`${label}: timed out; frame=${JSON.stringify(await this.viewport())}`)
+  }
+
+  async waitForSettled(predicate, label, timeoutMs = 30_000, minMatches = 2) {
+    const started = Date.now()
+    let consecutive = 0
+    while (Date.now() - started < timeoutMs) {
+      const frame = await this.viewport()
+      consecutive = predicate(frame) ? consecutive + 1 : 0
+      if (consecutive >= minMatches) return frame
+      await sleep(80)
+    }
+    throw new SplitSmokeAssertionError(`${label}: timed out; frame=${JSON.stringify(await this.viewport())}`)
+  }
+
+  async waitForAny(needles, label, timeoutMs = 30_000) {
+    return this.waitForSettled(frame => needles.some(needle => frame.includes(needle)), label, timeoutMs)
+  }
+
+  async dispose() { this.tmux('kill-server') }
 }
 
 /** Seed the offline stub LLM into the installed PROFILE patch so the Host that
@@ -725,7 +798,7 @@ async function runSceneAcceptance(installation, trace) {
     } finally {
       // Soft-stop A is already exited; B.dispose kills the shared isolated set.
       if (b !== undefined) await b.dispose()
-      else { try { process.kill(-a.child.pid, 'SIGTERM') } catch { /* gone */ } killIsolatedProcesses(installation.dshHome) }
+      else await reap(a.child, installation)
     }
   }
 
@@ -866,27 +939,85 @@ async function runSceneAcceptance(installation, trace) {
 
   // A14 real-terminal Settings reachability + A03 persisted backend.
   {
-    const s = new RealDshScreen(installation, 'daemon', [])
+    const s = new TmuxDshScreen(installation, 'daemon', [])
+    const a14Clients = new Set()
     try {
       await s.waitForAny(['type a message', '╭'], 'A14 paint', 90_000)
-      s.send('/settings\r')
-      await s.waitForAny(['Settings'], 'A14 settings open', 30_000)
-      s.send('\x1b[B'); await sleep(250); s.send('\r'); await sleep(500); s.send('\r'); await sleep(500)
-      await s.waitForAny(['Backend', 'Daemon'], 'A14 backend detail', 30_000)
-      s.send('\x1b[B'); await sleep(250); s.send('\r')
-      await s.waitForAny(['Applies on next launch', 'Verified'], 'A14 next-launch', 30_000)
+      await s.waitForSettled(frame => frame.includes('❯') && frame.includes('[workspace-write]')
+        && !frame.includes('Settings ·'), 'A14 main input', 30_000, 4)
+      s.sendText('/settings'); s.sendKey('Enter')
+      await s.waitForSettled(frame => frame.includes('Settings · Categories') && /^>\s*About\b/mu.test(frame)
+        && frame.includes('Up/Down navigate'), 'A14 Settings About frame', 30_000, 4)
+      // About -> Host: the right Host rows replace the About detail.
+      s.sendKey('Down')
+      await s.waitForSettled(frame => frame.includes('Settings · Categories')
+        && /^>\s*Host\b/mu.test(frame) && frame.includes('Rows (4)')
+        && frame.includes('Backend') && frame.includes('Direct (default)')
+        && frame.includes('Up/Down select'), 'A14 Host rows', 30_000)
+      // The initial preference is Direct; this action must change it to Daemon.
+      s.sendKey('Enter')
+      await s.waitForSettled(frame => frame.includes('Settings · Host · Rows')
+        && frame.includes('Backend') && frame.includes('Change…')
+        && frame.includes('Up/Down select'), 'A14 Backend detail', 30_000)
+      s.sendKey('Enter')
+      await s.waitForSettled(frame => frame.includes('Settings · Host · Backend')
+        && frame.includes('Choose value') && /^\s*>\s*Direct\b/mu.test(frame)
+        && frame.includes('[current]') && frame.includes('Daemon')
+        && frame.includes('Up/Down choose'), 'A14 Backend choice', 30_000)
+      // Explicit choice, then the explicit confirm/save.
+      s.sendKey('Down')
+      await s.waitForSettled(frame => frame.includes('Settings · Host · Backend')
+        && /^\s*>\s*Daemon\b/mu.test(frame)
+        && frame.includes('Up/Down choose'), 'A14 Daemon selected', 30_000)
+      s.sendKey('Enter')
+      const saved = await s.waitForSettled(frame => frame.includes('Settings · Host · Backend')
+        && /Value\s+Daemon/u.test(frame)
+        && (frame.includes('Saved') || frame.includes('Optional OS supervision'))
+        && frame.includes('Enter choose'), 'A14 Backend saved', 30_000, 4)
+      assert(saved.includes('Daemon'), 'A14: the saved Backend value is not Daemon')
+      if (saved.includes('Optional OS supervision')) {
+        // The optional service stays uninstalled; its default choice is Not now.
+        assert(saved.includes('Not installed by this action'),
+          'A14: the optional service was installed by the save')
+        s.sendKey('Escape')
+        await s.waitForSettled(frame => frame.includes('Settings · Host · Backend')
+          && /Value\s+Daemon/u.test(frame) && !frame.includes('Optional OS supervision'),
+        'A14 service prompt dismissed', 15_000)
+      }
+      assert(unitDefinitionAbsent(unitFactsFor(installation).unitPath),
+        'A14: the optional Settings service installed an OS unit')
+      // Walk the real Settings back path, then exit the Client normally.
+      s.sendKey('Escape')
+      await s.waitForSettled(frame => frame.includes('Settings · Host · Rows')
+        && frame.includes('Up/Down select'), 'A14 back to Host rows', 15_000)
+      s.sendKey('Escape')
+      await s.waitForSettled(frame => frame.includes('Settings · Categories')
+        && (frame.includes('Up/Down navigate') || frame.includes('Up/Down select')),
+      'A14 back to Categories', 15_000)
+      s.sendKey('Escape')
+      await s.waitForSettled(frame => !frame.includes('Settings ·') && frame.includes('❯'),
+        'A14 main surface', 30_000)
+      for (const pid of findIsolatedProcesses(installation.dshHome)) {
+        if (classify(pid) === 'client') a14Clients.add(pid)
+      }
+      s.sendText('/exit'); s.sendKey('Enter')
       out.a14Settings = 'PASS'
-      s.send('\x1b'); await sleep(300); s.send('/exit\r')
-      await Promise.race([s.exit, sleep(15_000)])
     } finally { await s.dispose() }
-    // A03: the committed Profile backend is persisted, and a NEW process launched
-    // WITHOUT DSH_PI_TUI_BACKEND selects Daemon from the Profile alone.
+    await waitForProcesses(installation.dshHome, () => findIsolatedProcesses(installation.dshHome)
+      .every(pid => !a14Clients.has(pid)), 'A14 Client exit', 30_000)
+    // A03: the committed tui-startup.backend is the authoritative preference,
+    // and a FRESH process without DSH_PI_TUI_BACKEND selects it from the Profile.
     const profilePatch = readFileSync(join(installation.profileDir, 'cordis.patch.yml'), 'utf8')
-    assert(/backend:\s*daemon/u.test(profilePatch), 'A03: the committed Profile backend was not persisted as daemon')
+    const startupBlock = profilePatch.split(/\n(?=- id: )/u)
+      .find(block => /^- id:\s*tui-startup\b/mu.test(block))
+    assert(startupBlock !== undefined && /\n\s+backend:\s*daemon\b/u.test(startupBlock),
+      `A03: the committed Profile tui-startup.backend was not persisted as daemon; patch=${JSON.stringify(profilePatch)}`)
     const s2 = new RealDshScreen(installation, undefined, [])
     try {
-      const counts = await waitForProcesses(installation.dshHome, c => c.host >= 1 && c.client >= 1, 'A03 no-env daemon', 90_000)
-      assert(counts.host >= 1 && counts.client >= 1, 'A03: a no-ENV launch did not select the daemon path')
+      const fresh = await waitForProcesses(installation.dshHome, () => findIsolatedProcesses(installation.dshHome)
+        .some(pid => classify(pid) === 'client' && !a14Clients.has(pid)),
+      'A03 fresh no-env daemon Client', 90_000)
+      assert(fresh.host >= 1, 'A03: a no-ENV launch did not start the daemon Host')
       out.a03Persisted = 'PASS'
     } finally { await s2.dispose() }
   }

@@ -158,6 +158,7 @@ import { DraftImagePreview, DRAFT_PREVIEW_COMPACT_WIDTH, DRAFT_PREVIEW_MAX_ROWS,
 import { selectDraftImageOccurrences, type DraftImageOccurrence } from './client/media/image/placeholder.ts'
 import { FileAttachmentComponent } from './tui/components/media/file-attachment.ts'
 import {
+  currentPalette,
   editorTheme,
   hexPaint,
   HOST_MARKDOWN_OPTIONS,
@@ -166,7 +167,7 @@ import {
   settingsListTheme,
   setTheme,
 } from './tui/theme/runtime.ts'
-import { detectThemeFromBackground, type ColorPalette } from './domain/display/theme.ts'
+import { darkColors, detectThemeFromBackground, lightColors, type ColorPalette } from './domain/display/theme.ts'
 import { detectThemeFromColorFgBg, themeOptOut } from './client/theme/environment.ts'
 import { isDiffResult, summarizeDiffs } from './tui/transcript/diff-projection.ts'
 import { renderDiffLines, renderDiffView } from './tui/components/transcript/diff.ts'
@@ -191,8 +192,10 @@ import { ScheduleWorkspacePanel } from './tui/schedule/workspace-panel.ts'
 import type {
   SessionBrowserReadSnapshot,
   SessionBrowserSubject,
+  SessionInspectorSelection,
 } from './app/command/session-browser-presentation.ts'
 import type { WorkspaceFactsFrame } from './runtime/session-workspace-facts-port.ts'
+import type { SessionMarkdownReadResult } from './runtime/session-markdown-port.ts'
 import type { ScheduleIntent, ScheduleWorkspaceSnapshot } from './app/schedule/presentation.ts'
 import type { TaskPanelItem } from './app/surface/task-presentation.ts'
 import type { JobInspectorState, TaskBrowserViewState } from './app/surface/task-runtime.ts'
@@ -294,7 +297,9 @@ import type { SvgRasterLoader } from './client/media/svg/raster-loader.ts'
 import { longMessageDisclosureWindow } from './tui/transcript/long-message-disclosure.ts'
 import { HistoryPanel } from './tui/panels/history-panel.ts'
 import type { HistorySearchSource } from './client/history/search.ts'
-import { createHistoryRecallScope, type HistoryScopeSettlement } from './client/history/recall-scope.ts'
+import type { Diag } from './runtime/process/diagnostics.ts'
+import { createHistoryRecallScope, type HistoryRecallScope, type HistoryScopeSettlement } from './client/history/recall-scope.ts'
+import type { InputMemoryRecall } from './client/history/memory-recall.ts'
 import { QuestionFlow, QuestionFrame, type QuestionFlowDraft } from './tui/interaction/question.ts'
 import { ApprovalRuntime, type PendingApproval } from './tui/interaction/approval-runtime.ts'
 import { SaveLocationPrompt, SaveLocationFrame, type SaveLocationDeps, type SaveLocationRequest, type SaveLocationResult } from './tui/interaction/save-location.ts'
@@ -307,7 +312,8 @@ import { createInstalledAutocompleteProvider } from './tui/interaction/autocompl
 import { assistantPresentationRevision, PTC_MAX_DEPTH, recentTurnThreshold, textWithAttachmentMarkers, transcriptSearchMatchKey, transcriptSearchSourceKey, type AssistantDisplayBlock, subCallDisplayStatus, type PresentedFilePresentation, type TranscriptMessage, type TranscriptSearchMatch, type TurnActivity, type WorkflowMemberView, type WorkflowRunStatus, workflowPhaseKey, workflowReadablePhase } from './transcript.ts'
 import type { UserShellPresentationPlacement, UserShellSubmissionState } from './app/submission/user-shell.ts'
 import { eligibleFinalAssistant } from './domain/transcript/final-assistant.ts'
-import { classifyTranscriptMessage, isSurfacedInteractionTool, isSurfacedContext } from './domain/transcript/semantics.ts'
+import { isPtcImageContext } from './domain/transcript/context-semantics.ts'
+import { classifyTranscriptMessage, isSurfacedInteractionTool, isSurfacedContext, transcriptTurnOf } from './domain/transcript/semantics.ts'
 import {
   SearchHighlightComponent,
   buildSourceGeometry,
@@ -357,12 +363,12 @@ import { createScrollRenderProfiler } from './tui/diagnostics/scroll-profile.ts'
 import { FocusActivityComponent } from './tui/components/transcript/focus-activity.ts'
 import type { CompactionPhase } from './app/surface/compaction-presentation.ts'
 import type { StreamingToolPreview } from './app/surface/streaming-tool-preparing.ts'
-import { projectFocus, type FocusProjectedBlock } from './tui/transcript/focus-projection.ts'
+import { focusHeldBackFinalByTurn, focusLiveTailPlacement, focusMaterializedMessages, focusProjectionTurnOf, projectFocus, type FocusProjectedBlock } from './tui/transcript/focus-projection.ts'
 import { compactActionPresentation, compactActionSignature, compactActionStatsSignature, compactPreparingSummary, type CompactActionPresentation } from './tui/components/transcript/compact-process-preview.ts'
 import type { CompactActionSource, CompactActionStats } from './tui/transcript/process-summary.ts'
 import { projectCompact } from './tui/transcript/compact-projection.ts'
-import { clusterByMemberOf, isFoldableWorkContext, projectTranscriptStructure, workByMemberOf, type TranscriptStructureBlock, type TranscriptWorkSpan } from './tui/transcript/structure.ts'
-import { transcriptRevealAncestryFor, transcriptRevealPathFor, type TranscriptRevealAncestry } from './tui/transcript/reveal.ts'
+import { clusterByMemberOf, projectTranscriptStructure, workByMemberOf, workContextCarriageOf, type TranscriptStructureBlock, type TranscriptWorkSpan } from './tui/transcript/structure.ts'
+import { transcriptRevealAncestryFor, transcriptRevealPathFor } from './tui/transcript/reveal.ts'
 import { deepestCommonTranscriptContainer, sameTranscriptContainerOwner, sameTranscriptContainerPath, type TranscriptContainerOwner, type TranscriptContainerPath } from './tui/transcript/container-owner.ts'
 import { CompactWorkComponent } from './tui/components/transcript/compact-work.ts'
 import { summarizeWorkSpan, type CompactWorkSummary } from './tui/transcript/work-summary.ts'
@@ -428,6 +434,7 @@ const JOB_LOCAL_FIND_RESERVED_KEYS: ReadonlySet<KeyId> = new Set([
   'home',
   'end',
   JOB_LOCAL_KEYS.switchPage,
+  JOB_LOCAL_KEYS.togglePreview,
 ])
 
 /** Semantic inspection actions that may cross a response modal boundary. */
@@ -532,6 +539,15 @@ function isFoldableMessageDisclosure(message: TranscriptMessage): boolean {
     || message.kind === 'system'
     || message.kind === 'compaction'
     || message.kind === 'command'
+}
+
+/** A compaction card WITHOUT an admitted numeric model turn: real standalone
+ * control evidence whose disclosure is owned by the CARD itself. It must never
+ * read a Thought/Work root action or follow the numeric Context route (the
+ * fold's placement anchor is not semantic ownership). Numeric compaction keeps
+ * the existing recent-turn Context rule. */
+function isStandaloneCompactionDisclosure(message: TranscriptMessage): boolean {
+  return message.kind === 'compaction' && transcriptTurnOf(message) === undefined
 }
 
 /** Whether a generic foldable message is a Thought-owned Focus secondary.
@@ -676,9 +692,9 @@ export interface TranscriptPresentationDiagnostics {
   mountReplacements: number
   rowMapRefreshes: number
   structuralFallbacks: number
-  /** Uncached `searchRevealOwnerFor()` resolutions. A single projection must
-   * resolve the active reveal owner at most once, no matter how many rows or
-   * Work spans it projects (a per-row resolution is the accidental O(n^2)). */
+  /** Uncached reveal-ancestry resolutions. A projection may resolve the two
+   * independent requests' targets a small constant number of times; it must
+   * never be proportional to rows or Work spans. */
   searchOwnerResolutions: number
 }
 
@@ -1387,9 +1403,9 @@ export interface TuiAppEventsBase {
   onExit: () => void
   /**
    * M6 UX PR1: the LIVE authoritative activity of the exact current Session
-   * for the keyboard exit rule. The default physical Ctrl+C cancels current
-   * work once while `working`, refuses to arm an exit while `unknown`, and
-   * keeps the historical clear-then-double-press exit only when `idle`.
+   * for the keyboard exit rule. The default physical Ctrl+C clears an editable
+   * draft first. Without one it cancels current work once while `working`,
+   * refuses to arm while `unknown`, and confirms exit while `idle`.
    * Optional; absent keeps the historical double-press exit for every state
    * (a composition without a Session authority never claims a busy cancel).
    */
@@ -2055,11 +2071,13 @@ export interface SettingsWorkspaceOpenOptions {
     onAuthoritativeChange: () => void,
   ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
   /** FR5-B: the one numeric page shared by the Agent-loop and Shell-execution
-   *  Settings rows, in the SAME Settings lease. */
+   *  Settings rows, in the SAME Settings lease. SUX-01: the Agent-loop route is
+   *  the inline Detail tenant and consumes the Root's explicit entry intent. */
   readonly createHostNumericSettingsPage?: (
     kind: 'agent-loop' | 'shell-execution',
     done: () => void,
     onAuthoritativeChange: () => void,
+    entry?: 'change' | 'details',
   ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
   /**
    * C2-R4: the ONE embedded Web Search / Fetch settings page factory. It is
@@ -2100,6 +2118,23 @@ export interface SettingsWorkspaceOpenOptions {
   readonly createComputerUsePage?: (
     done: () => void,
     openPlugins: () => void,
+  ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
+  /**
+   * PR-A: the ONE same-lease `Host · Web UI` page factory. The page paints the
+   * running Split Host's Web state and the persisted next-start preference in
+   * this ONE lease and writes each through its own existing owner.
+   */
+  readonly createWebUiPage?: (
+    done: () => void,
+  ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
+  /**
+   * PR-B: the ONE same-lease `Host · ACP access` page factory. The page paints
+   * the running Split Host's local ACP listener state and the persisted
+   * next-start preference in this ONE lease and writes each through its own
+   * existing owner.
+   */
+  readonly createAcpAccessPage?: (
+    done: () => void,
   ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
 }
 
@@ -2153,9 +2188,23 @@ export interface SessionWorkspaceOpenOptions {
   readonly subject: SessionBrowserSubject
   readonly onQueryChange: (raw: string) => void
   readonly onResume: (sessionId: string) => void
+  /** Session Workspace PR2: the renderer's committed-frame typed selection
+   *  report, with Browse/Search provenance. The shared read owner owns the
+   *  debounced exact read; this lease only forwards it while THIS record owns
+   *  the physical screen. */
+  readonly onInspectorSelection?: (selection: SessionInspectorSelection | undefined) => void
+  /** Session Workspace PR2: ONE explicit full Session-id Markdown read for the
+   *  local Reader. The command bridge composes the open, reader and runner
+   *  cancellation signals; this lease only forwards it while THIS record owns
+   *  the physical screen. */
+  readonly readMarkdown: (sessionId: string, signal: AbortSignal) => Promise<SessionMarkdownReadResult>
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onNewSession?: (workspaceId: string, settle?: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserNewSessionSettlement) => void) => void
-  readonly onAddDirectory?: (path: string, settle: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => void
+  readonly onAddDirectory?: (
+    path: string,
+    settle: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
+    options?: import('./app/command/session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
+  ) => void
   /** Session Workspace PR3: the ONE optional read-only Host directory browse
    *  seam. Installed on the panel ONLY when this open really carries it. */
   readonly onListDirectory?: SessionWorkspacePanelHost['onListDirectory']
@@ -2173,14 +2222,17 @@ export interface SessionWorkspaceOpenOptions {
 /** The returned control of ONE open Session Workspace, fenced by THIS lease
  *  record: a stale handle can never repaint or close a newer screen. */
 export interface SessionWorkspaceHandle {
-  setSnapshot(snapshot: SessionBrowserReadSnapshot, initialQuery?: string): void
+  setSnapshot(
+    snapshot: SessionBrowserReadSnapshot,
+    options?: string | { readonly initialQuery?: string; readonly inspectorOnly?: boolean },
+  ): void
   updateWorkspaces(frame: WorkspaceFactsFrame): void
   workspaceUnavailable(message: string): void
   /** M5-U-D: ONE accepted official Activity sample for the accepted roster
    *  revision it belongs to, plus the Client-root forwarded-answer eligibility
    *  read view. A stale/closed lease is inert. */
   setActivityFacts(facts: SessionWorkspaceActivityFacts): void
-  /** M5-U-D: ONE failed Activity sample. Nonfatal: the roster, search and Peek
+  /** M5-U-D: ONE failed Activity sample. Nonfatal: the roster, search and Reader
    *  stay usable and every activity fact becomes Unknown. */
   activityUnavailable(message: string): void
   close(): void
@@ -2379,6 +2431,8 @@ function pendingTailRowKey(item: PendingTailRow): string {
 export interface HistoryOpenScope {
   readonly sessionId: string | undefined
   readonly isCurrent: () => boolean
+  /** The Remote-only capture (absent on Direct, which keeps its file cwd). */
+  readonly remote?: import('./client/history/remote-scope.ts').RemoteHistoryOpenScope
 }
 
 /** Injectable TuiApp options; every field is optional. */
@@ -2494,6 +2548,15 @@ export interface TuiAppOptions {
    * synchronous and must not re-enter the app's status inputs.
    */
   onProgramStatus?: (status: ProgramStatus) => void
+  /**
+   * Synchronous, READ-ONLY terminal-ownership observation. `true` fires after
+   * the app has really (re)acquired the physical screen at start/resume;
+   * `false` fires before it releases the screen at stop/external-editor
+   * suspend. The observer must not write through the app's status inputs and
+   * must tolerate being called before it is armed. Absent keeps every
+   * existing composition unchanged.
+   */
+  onTerminalOwnership?: (owned: boolean) => void
   /**
    * The structural icon palette (emoji | symbols | minimal), read once at
    * startup from the persisted settings. Runtime switches go through
@@ -2682,6 +2745,25 @@ export interface TuiAppOptions {
    * itself. Optional — absent, Ctrl+R falls through unbound.
    */
   historySearchSource?: import('./client/history/search.ts').HistorySearchSource
+  /** The Remote-only private Host accepted-history read; absent on Direct.
+   *  Kept opaque in the public options surface: the concrete port and its
+   *  private wire contract must not enter the published declaration graph. */
+  historySearchRead?: unknown
+  /** The composition diagnostics channel for the Remote seat's detached reads. */
+  historySearchDiag?: Diag
+  /** The composition-owned concrete Remote seat factory; opaque here so the
+   *  private wire contract never enters the published declaration graph. */
+  historySeatFactory?: unknown
+  /**
+   * Feature History PR2-A: the Split/Daemon Client root's process-lifetime
+   * input-recall memory, injected by the composition root. When present this
+   * mount holds THAT object instead of creating a Direct scoped kernel: the
+   * editor stack is its disposable mirror, and the recall projection survives
+   * the renderer's own HMR replacement. Absent on Direct (and on any mount
+   * whose history is not process-scoped), which keeps the existing scoped
+   * kernel unchanged.
+   */
+  inputRecall?: InputMemoryRecall
   /**
    * The live working directory the `current` scope resolves against (the
    * runner forwards the session cwd). Fallback: `workspaceRoot`; absent
@@ -2747,6 +2829,46 @@ type ExpandHint = 'click' | 'click-fold' | 'fold' | 'thinking' | undefined
  * node. The Focus root is represented by its own `searchTargetTurn()` reveal
  * and is not repeated here. */
 type SearchRevealPath = TranscriptContainerPath
+
+/**
+ * The CURRENT Focus projection's derived row ownership, published once from the
+ * final blocks. It answers presentation questions only; canonical structure
+ * remains the sole Work segmentation authority.
+ */
+interface FocusProjectionFacts {
+  /** Every row the projection emitted as a message block. */
+  readonly messages: ReadonlySet<TranscriptMessage>
+  /** Rows emitted outside a Focus root / Work container (raw card authority). */
+  readonly independent: ReadonlySet<TranscriptMessage>
+  /** Rows emitted with a Focus-root ancestry but no Work container. */
+  readonly rootOwned: ReadonlySet<TranscriptMessage>
+  /** Rows emitted inside an actually materialized Work header. */
+  readonly workOwnerByMessage: ReadonlyMap<TranscriptMessage, TranscriptMessage>
+  /** The Focus root turn from each row's emitted ancestry. */
+  readonly rootTurnByMessage: ReadonlyMap<TranscriptMessage, number>
+  /** Work owners whose header block the projection actually emitted. */
+  readonly workOwners: ReadonlySet<TranscriptMessage>
+}
+
+/**
+ * One bounded resolution of the two INDEPENDENT temporary reveal requests for
+ * the current projection/publication. It is derived from the current root
+ * scope and actual Work headers, then reused by every row/container lookup.
+ */
+interface RevealResolution {
+  readonly messages: readonly TranscriptMessage[]
+  readonly publication: number
+  readonly preset: DisplayPreset
+  readonly fullscreen: boolean
+  readonly disclosureAvailable: boolean
+  readonly openWorkOwners: ReadonlySet<TranscriptMessage>
+  readonly searchTarget: TranscriptMessage | undefined
+  readonly planTarget: TranscriptMessage | undefined
+  readonly materializedWorkOwners: ReadonlySet<TranscriptMessage> | undefined
+  readonly searchPath: SearchRevealPath | undefined
+  readonly planPath: SearchRevealPath | undefined
+  readonly unionPath: SearchRevealPath | undefined
+}
 
 /** The Work a live Preparing call belongs to: the turn's still-open trailing
  * Process run, or a NEW (ephemeral) pending run when that run was closed. */
@@ -3649,6 +3771,8 @@ export class TuiApp {
    * is never consulted by the physical terminal writers.
    */
   private readonly onProgramStatus: ((status: ProgramStatus) => void) | undefined
+  /** The read-only physical terminal ownership observation (see options). */
+  private readonly onTerminalOwnership: ((owned: boolean) => void) | undefined
   /**
    * The already-SETTLED outcome of the current main-Agent running interval, as
    * proven by the application evidence fold before this commit. It only
@@ -3965,8 +4089,14 @@ export class TuiApp {
    * settlements and the hydration reseed reconcile all live there. The editor
    * keeps its own ↑/↓ stack, rebuilt from the kernel's snapshot — never a
    * second mirror and never a scope ledger on the app.
+   *
+   * Feature History PR2-A: absent when the composition root injected the
+   * Split Client's process-lifetime {@link memoryRecall} instead. Exactly one
+   * of the two recall authorities is present.
    */
-  private readonly historyRecall = createHistoryRecallScope()
+  private readonly historyRecall: HistoryRecallScope | undefined
+  /** Feature History PR2-A: the Split Client root's process recall memory. */
+  private readonly memoryRecall: InputMemoryRecall | undefined
   /** Ctrl+O master switch: expand the most recent turns' collapsible
    * entries (the ordinary fold) — and, in REGULAR Focus, the DERIVED
    * reveal of the recent Focus Thoughts (never written into
@@ -4129,17 +4259,50 @@ export class TuiApp {
    * the next fullscreen re-entry (v1 semantics, never a private-field
    * hack on the live alt screen). */
   private wheelScrollLines = 1
-  /** One shared in-flight autodetect; concurrent callers coalesce onto it
-   * (overlapping OSC 11 queries would mis-pair replies by FIFO order). */
-  private autoDetectInFlight: Promise<void> | undefined
-  /** The LATEST shouldApply guard of the in-flight autodetect; consulted at
-   * settle time so a late result can never override a newer explicit
-   * choice; reset when the flight settles. */
-  private autoDetectGuard: (() => boolean) | undefined
+  /**
+   * The continuous `auto` tenure's reliable facts. `background` is the family
+   * of the last VALID OSC 11 observation (retained across an internal screen
+   * hand-off); `hint` is the latest live scheme report of the CURRENT
+   * presentation only. A manual selection retires the whole tenure.
+   */
+  private autoThemeTenure: { background?: 'dark' | 'light'; hint?: 'dark' | 'light' } | undefined
+  /**
+   * Presentation lifecycle epoch: bumped BEFORE every physical screen loss
+   * (surface stop, fullscreen swap, workspace lease, $EDITOR suspend). An
+   * observation captured under an older epoch is a CANCELLATION, never a
+   * timeout, so it may never fall back to the environment.
+   */
+  private autoThemePresentationEpoch = 0
+  /**
+   * Whether a live SCREEN presentation actually owns the terminal input now.
+   * A surface that is merely not `stop()`ed may still have handed the PTY to a
+   * child (`$EDITOR`), or be between two screens of a hand-off: an observation
+   * may neither start nor commit in that window. The flag is cleared at every
+   * physical-loss seam and re-armed only by the hand-off completion point.
+   */
+  private autoThemePresentationReady = false
+  /** The latest admitted observation demand (monotonic). Only the latest one
+   *  is kept; a superseded flight drains and never commits. */
+  private autoThemeDemandRevision = 0
+  /** The latest deliberate-selection revision. A detection request is a FRESH
+   *  demand only when a selection happened since the running flight started;
+   *  ordinary concurrent samples (same selection) merge. */
+  private themeSelectionRevision = 0
+  /** A demand whose observation has not started yet (or was superseded). */
+  private autoThemePending = false
+  private autoThemePendingTrigger: 'report' | 'demand' | undefined
+  /** The ONE app-owned in-flight observation, bound to the screen + lifecycle
+   *  epoch + demand it was issued for. */
+  private autoThemeFlight: {
+    readonly revision: number
+    readonly selectionRevision: number
+    readonly screen: TuiMainScreen | TuiAltScreen
+    readonly epoch: number
+    readonly drain: boolean
+  } | undefined
+  private autoThemeFlightPromise: Promise<void> | undefined
   /** Whether the terminal's live scheme reports are being tracked. */
   private followingTerminalTheme = false
-  /** Terminal-scheme listeners, fanned out from every screen's reports. */
-  private readonly terminalSchemeListeners = new Set<(theme: 'dark' | 'light') => void>()
   /** Per-screen scheme-report registrations, rebuilt on screen switches. */
   private schemeDisposers: (() => void)[] = []
   /** The mounted transcript-search overlay, while one is open. */
@@ -4273,12 +4436,21 @@ export class TuiApp {
   private historyLease: { close(): void } | undefined
   /** The `/model` picker component while one is open: retained across a
    *  fullscreen screen swap (the remountable overlay opts out of
-   *  disposeOnHide, so the SAME component keeps its query/view/selection). */
-  private modelPickerComponent: (Component & RowBudgetAware) | undefined
+   *  disposeOnHide, so the SAME component keeps its query/view/selection).
+   *  The optional stale-retirement seam is presentation-only. */
+  private modelPickerComponent: (Component & RowBudgetAware & { retireIfStale?(): void }) | undefined
   /** The live overlay handle of the /model picker (hide() closes it). */
   private modelPickerOverlay: OverlayHandle | undefined
   /** The live responsive frame of the /model picker. */
   private modelPickerFrame: ResponsiveOverlayFrame | undefined
+  /** The `/preset` picker component while one is open: its OWN root-owned
+   *  remountable slot (never shared with `/model`). Retained across a
+   *  fullscreen screen swap so the same panel keeps its query/page/selection. */
+  private presetPickerComponent: (Component & RowBudgetAware) | undefined
+  /** The live overlay handle of the `/preset` picker (hide() closes it). */
+  private presetPickerOverlay: OverlayHandle | undefined
+  /** The live responsive frame of the `/preset` picker. */
+  private presetPickerFrame: ResponsiveOverlayFrame | undefined
   /** The independent Team-disable confirmation seat (a logical Root seat of
    *  its own: it outlives the /model overlay and owns its write admission). */
   private teamConfirmationOverlay: {
@@ -4303,6 +4475,9 @@ export class TuiApp {
   /** The injected Ctrl+R search source (the runner wires the file-backed
    * implementation; the host never touches the filesystem). */
   private readonly historySearchSource: HistorySearchSource | undefined
+  private readonly historySearchRead: unknown
+  private readonly historySearchDiag: Diag | undefined
+  private readonly historySeatFactory: unknown
   /** The live working directory for the panel's `current` scope — a GETTER
    * (the runner's `sessionCwd()`), never a snapshot: a session switch moves
    * the whole surface's cwd with the new session header, so the panel must
@@ -4450,9 +4625,9 @@ export class TuiApp {
   private exitConfirmAt: number | undefined
   /** The keyboard exit-confirmation window in ms. A too-short window silently
    * misses a human-paced double press (0.6–1s apart), which reads as "the
-   * confirmation doesn't work"; 1.5s covers a natural double press, and the
-   * armed state is announced by the footer. */
-  private static readonly EXIT_CONFIRM_WINDOW_MS = 1500
+   * confirmation doesn't work"; 3s allows time to read the footer prompt
+   * before confirming. */
+  private static readonly EXIT_CONFIRM_WINDOW_MS = 3000
   /** Issue #8: the effective exit window (injectable for tests). */
   private readonly exitConfirmWindowMs: number
   /** Issue #8: the footer instruction reflects the armed effective trigger
@@ -4665,13 +4840,30 @@ export class TuiApp {
    */
   private readonly expandedContextClusterOwners = new Set<TranscriptMessage>()
   /**
-   * Members of every Work span currently OPEN (or flat/fail-open) in the
-   * current projection. Recomputed once per projection. The regular surface
-   * full-reveals these rows (no mouse ⇒ no per-card fold affordance), so
-   * `Ctrl+O` can never be advertised as a card's expand key while it actually
-   * collapses the Work span.
+   * Members of every Work span the CURRENT projection really emitted as an
+   * open container. Recomputed once per projection from the final blocks, not
+   * from the canonical all-expanded structure: a raw row the projection emits
+   * directly (a post-committed-answer Context, a disjoint fail-open row) is
+   * never full-revealed by a Work it does not currently render inside. The
+   * regular surface full-reveals these rows (no mouse ⇒ no per-card fold
+   * affordance), so `Ctrl+O` can never be advertised as a card's expand key
+   * while it actually collapses the Work span.
    */
   private openWorkRunMembers: ReadonlySet<TranscriptMessage> = new Set()
+  /**
+   * The CURRENT Focus projection's row ownership, published once from the final
+   * blocks: materialized rows, independent raw rows, root-owned rows and the
+   * Work owner of each nested row. It is a derived presentation index, never a
+   * second transcript model, disclosure owner or durable state.
+   */
+  private focusProjectionFacts: FocusProjectionFacts | undefined
+  /**
+   * The bounded resolution of the current search/plan reveal requests. Built
+   * once per projection (or once at an explicit action boundary when no current
+   * projection exists) from the effective root scope and actual Work headers;
+   * every row/container lookup reuses it.
+   */
+  private revealResolution: RevealResolution | undefined
   /**
    * Canonical structure indexes for the CURRENT `messages` array identity. One
    * linear projection per window; disclosure/search/pruning read Work and
@@ -4689,31 +4881,21 @@ export class TuiApp {
    * reveal is layered separately by {@link workSpanExpanded}.
    */
   private openWorkOwners: ReadonlySet<TranscriptMessage> = new Set()
-  /**
-   * The reveal owner memoized for the CURRENT (target, preset, surface,
-   * window) identity. `temporaryRevealOwner()` is consulted once per projected
-   * row and once per Work span / cluster component, so resolving it freshly
-   * each time would re-project the whole transcript per row — an accidental
-   * O(n^2) while a search is active. The memo key holds every input the
-   * resolution reads, so it needs no separate invalidation across session,
-   * window, preset, surface or search changes.
-   */
-  private revealedOwnerMemo: {
-    readonly target: TranscriptMessage
-    readonly preset: DisplayPreset
-    readonly fullscreen: boolean
-    readonly disclosureAvailable: boolean
-    readonly messages: readonly TranscriptMessage[]
-    readonly ancestry: TranscriptRevealAncestry
-  } | undefined
   /** `focusRootHidesSearchTarget()` memo: the collapsed Focus visibility of one
-   * search target for the current window/activity epoch. */
+   * search target for one committed transcript publication. The epoch moves on
+   * every `setTranscript()` commit, so an in-place row mutation or a late
+   * continuation that reflows a command can never keep a stale verdict. */
   private collapsedFocusHiddenMemo: {
+    readonly publication: number
     readonly messages: readonly TranscriptMessage[]
     readonly activities: ReadonlyMap<number, TurnActivity>
     readonly target: TranscriptMessage
     readonly hidden: boolean
   } | undefined
+  /** Increments on every committed transcript publication. Presentation memos
+   * that read the whole window are keyed by it (the array identity alone is not
+   * enough: a fold may mutate original row objects in place). */
+  private transcriptPublicationEpoch = 0
   /** The CompactWorkComponent cache, keyed by the span owner. */
   private readonly workComponents = new Map<TranscriptMessage, {
     component: CompactWorkComponent
@@ -4734,14 +4916,15 @@ export class TuiApp {
   }>()
   /** The folder's per-turn activities (same fold state as `messages`). */
   private turnActivities: ReadonlyMap<number, TurnActivity> = new Map()
-  /** The FocusActivityComponent cache, keyed by the Thought block's run
-   * OWNER (the run's first `TranscriptMessage`) — NOT by turn: one turn can
-   * materialize several Thought runs (a turn-less window entry splits it),
-   * each with its own hidden rows/Action winner/component. Rebuilds on the
-   * activity object/revision, the expansion state, the theme revision, the
-   * icon style, the bounded Action + ActionStats signatures, or the live
-   * Preparing summary (plan §39 + §34.9; addendum v2 §39 — synthetic Action
-   * changes must repaint even when `TurnActivity.tool` did not move).
+  /** The FocusActivityComponent cache, keyed by the ONE logical Turn root's
+   * OWNER (the first eligible `TranscriptMessage` of its primary region) — NOT
+   * by the numeric turn: the same turn number from another display subject must
+   * never reuse this component, while a late continuation that reflows a
+   * command keeps the same owner/component. Rebuilds on the activity
+   * object/revision, the expansion state, the theme revision, the icon style,
+   * the bounded Action + ActionStats signatures, or the live Preparing summary
+   * (plan §39 + §34.9; addendum v2 §39 — synthetic Action changes must repaint
+   * even when `TurnActivity.tool` did not move).
    * render() still re-reads Date.now() per frame, so the running duration
    * refreshes on the WorkingIndicator's repaint heartbeat. */
   private readonly focusActivityComponents = new Map<TranscriptMessage, {
@@ -5174,6 +5357,7 @@ export class TuiApp {
     this.terminalProgressActive = options.initialTerminalProgress === true
     this.terminalProgressMode = options.terminalProgressMode ?? DEFAULT_TERMINAL_PROGRESS_MODE
     this.onProgramStatus = options.onProgramStatus
+    this.onTerminalOwnership = options.onTerminalOwnership
     this.extensionHost = options.extensionHost
     this.onTerminalResize = options.onTerminalResize
     this.onWorkflowAction = options.onWorkflowAction
@@ -5669,12 +5853,27 @@ export class TuiApp {
     this.imageTheme = options.imageTheme
     this.svgRasterLoader = options.svgRasterLoader
     this.historySearchSource = options.historySearchSource
+    // Feature History PR2-A: the SELECTED recall authority for this mount. An
+    // injected process memory means the Split Client backend: this renderer
+    // owns only the disposable editor mirror, never a mount-local ledger, so
+    // a same-PID HMR replacement re-projects the SAME store through the new
+    // editor stack instead of re-reading a file. Direct keeps its scoped
+    // kernel untouched.
+    this.memoryRecall = options.inputRecall
+    this.historyRecall = options.inputRecall === undefined ? createHistoryRecallScope() : undefined
+    if (this.memoryRecall !== undefined) {
+      // First projection happens before any deliverable input can arrive.
+      this.restoreEditorRecall(false)
+    }
     // Keep the GETTER: the cwd must be resolved at panel-open time (a
     // session switch changes `sessionCwd()` — see the field doc).
     this.historySearchCwd = options.historySearchCwd
     // Same for the session identity: a session switch must make the next
     // history search the NEW session (see the field doc).
     this.captureHistoryScope = options.captureHistoryScope
+    this.historySearchRead = options.historySearchRead
+    this.historySearchDiag = options.historySearchDiag
+    this.historySeatFactory = options.historySeatFactory
     this.editorSeatHolder = new EditorSeatHolder({
       hostAdapter: () => this.hostEditorAdapter(),
       surfaceId: `tui-${Date.now().toString(36)}`,
@@ -5748,6 +5947,19 @@ export class TuiApp {
             }
             // Same scoped bridge as the Ctrl+S action: the clear's retention
             // reconcile must not evict an image the steer dispatch needs.
+            // Feature History PR2-A (Split Client only): a real, deliverable
+            // MAIN-composer steer draft is a user input exactly like the
+            // legacy Enter path above — record it ONCE, under the same
+            // remember admission, BEFORE the clear. The empty queue sweep
+            // delivers no draft and records nothing. A child viewer is NOT the
+            // main composer: its steer is rejected/restored by the business
+            // owner, and its child-scoped text must never become a parent
+            // recall entry (an ↑ in the parent would resend it).
+            if (this.memoryRecall !== undefined
+              && this.viewerMode === undefined
+              && serializedDraftHasPayload(serialized)) {
+              this.rememberInput(serialized)
+            }
             const bridgeRelease = this.draftImagePreviewReserve?.(serialized)
             try {
               // Same undo-retiring clear as the Ctrl+S action; a queue-only
@@ -5978,9 +6190,17 @@ export class TuiApp {
     if (this.deferredAcceptedSettle !== undefined) {
       const deferred = this.deferredAcceptedSettle
       this.deferredAcceptedSettle = undefined
-      if (deferred.remember) {
-        this.editor.addToHistory(deferred.text.trim())
-        this.historyRecall.rememberAccepted(deferred.text)
+      if (this.memoryRecall === undefined) {
+        if (deferred.remember) {
+          this.editor.addToHistory(deferred.text.trim())
+          this.historyRecall!.rememberAccepted(deferred.text)
+        }
+      } else if (deferred.remember) {
+        // Feature History PR2-A: the process memory was ALREADY committed at
+        // the logical settlement (record-after-callback must not depend on the
+        // physical screen). Re-presenting only re-projects that snapshot into
+        // the restarted mirror — the same owner is never remembered twice.
+        this.restoreEditorRecall(false)
       }
       this.clearSubmittedDraft()
       this.resetEditorMode()
@@ -6026,6 +6246,9 @@ export class TuiApp {
     // point re-samples a terminal observation that stop() released, so a restarted surface
     // cannot stay on a stale palette until some later report.
     this.completeScreenHandoff()
+    // The screen is physically live again. This observation is read-only and
+    // belongs to the same successful boundary as the presentation re-entry.
+    this.onTerminalOwnership?.(true)
   }
 
   /**
@@ -6101,6 +6324,9 @@ export class TuiApp {
    * the round-trip (they die only with dispose()).
    */
   private suspendForExternalEditor(): void {
+    // $EDITOR is about to take the PTY: report the loss BEFORE the physical
+    // release so no observer writes into the editor's terminal.
+    this.onTerminalOwnership?.(false)
     // A workspace (Job OR Settings) leases its OWN terminal screen: $EDITOR
     // must never take the PTY over while that screen is still the physical
     // owner. Leave the workspace first (the SAME close path Esc uses, restoring
@@ -6117,18 +6343,16 @@ export class TuiApp {
     // otherwise bill the $EDITOR dwell time to the next post-resume frame.
     this.resetScrollProfileFrame()
     // The PTY is about to belong to $EDITOR: fold the desired progress state
-    // only — never write (or keepalive) into the editor's terminal.
+    // only — never write (or keepalive) into the editor's terminal. The
+    // observation the screen is running is invalidated BEFORE that physical loss,
+    // so its `undefined` can never read as a timeout/fallback.
+    this.invalidateAutoThemeObservation()
     this.leaveTerminalPresentation()
     if (this.fullscreen !== undefined) {
       this.fullscreen.stop({ preserveScreen: true })
     } else {
       this.tui.stop()
     }
-    // That stop RELEASES the OSC 11 observation the screen was running (TuiBase.stop
-    // settles its pending probe). The SAME screen object comes back on resume, so the
-    // screen-identity check cannot notice the loss: mark it here, or a boot-shaped `auto`
-    // query would stay unknown until some later report a terminal may never send.
-    if (this.autoDetectScreen !== undefined) this.themeResamplePending = true
     // A synchronous sink on the retirement write may have re-entered with a
     // NEW acquisition (start()); releasing ownership HERE — after the screen is
     // stopped — keeps the latch consistent with the physical screen no matter
@@ -6168,6 +6392,8 @@ export class TuiApp {
     // re-samples once when the latest intent still follows the terminal (the shared
     // hand-off completion point).
     this.completeScreenHandoff()
+    // The screen is physically live again after the editor round-trip.
+    this.onTerminalOwnership?.(true)
   }
 
   /** Leave raw mode and stop rendering. The process live-TUI slot is
@@ -6178,6 +6404,14 @@ export class TuiApp {
    * tui/process-slot.ts). */
   stop(): void {
     this.surfaceStopped = true
+    // The terminal is being released NOW: report the loss before any screen
+    // teardown, so an observer never writes into a stopped/foreign terminal.
+    this.onTerminalOwnership?.(false)
+    // The stop releases the screen's OSC 11 probe and later restarts the SAME
+    // screen object: register the lifecycle invalidation BEFORE the physical
+    // loss, so the released observation is a cancellation and the restarted
+    // surface re-delivers the still-current demand once.
+    this.invalidateAutoThemeObservation()
     this.temporarySearchReaderReturnToRegular = false
     this.temporarySearchReaderTransitionPermit = false
     this.workspaceLeaseFreezeDepth += 1
@@ -6240,12 +6474,6 @@ export class TuiApp {
       () => this.fullscreen?.stop(),
       () => { this.fullscreen = undefined },
       () => { this.fullscreenScroll = undefined },
-      // Those stops RELEASED the OSC 11 observation the screen was running, and a later
-      // start() restarts the SAME screen object, so the identity check in
-      // completeScreenHandoff() cannot notice the loss (exactly like the external-editor
-      // suspend): mark it here so the restarted surface re-samples once when the latest
-      // intent still follows the terminal.
-      () => { if (this.autoDetectScreen !== undefined) this.themeResamplePending = true },
       // A synchronous sink on the retirement write (or on a screen stop) may
       // have re-entered with a NEW acquisition. A lifecycle operation that ends
       // by stopping the screen must end with ownership RELEASED, so the latch
@@ -6659,6 +6887,14 @@ export class TuiApp {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    // No automatic observation survives the surface: the running flight's
+    // disposed check refuses every commit, and the tenure/pending facts retire.
+    this.autoThemePresentationReady = false
+    this.autoThemePresentationEpoch += 1
+    this.autoThemeDemandRevision += 1
+    this.autoThemePending = false
+    this.autoThemePendingTrigger = undefined
+    this.autoThemeTenure = undefined
     this.temporarySearchReaderReturnToRegular = false
     this.temporarySearchReaderTransitionPermit = false
     this.pasteRanges.retireAll()
@@ -6686,6 +6922,12 @@ export class TuiApp {
     this.modelPickerComponent = undefined
     this.modelPickerOverlay = undefined
     this.modelPickerFrame = undefined
+    // The `/preset` slot is a SEPARATE retained root overlay: pre-retire it so
+    // no late read/write callback can repaint or focus a dying surface.
+    const presetPickerComponent = this.presetPickerComponent
+    this.presetPickerComponent = undefined
+    this.presetPickerOverlay = undefined
+    this.presetPickerFrame = undefined
     // Phase 3A / PR-B: pre-retire the optional seat tenant BEFORE any modal
     // settlement below can run its restore path — the identity is dropped and
     // the latch is committed here, the caller's cleanup rides the SAME
@@ -6779,7 +7021,8 @@ export class TuiApp {
       () => { this.unstableMountLeases.clear() },
       () => { this.unstableMountAdapters.clear() },
       // Every lease close drops its own remount callback; drop any straggler
-      // (history / model picker) so no disposed surface keeps a callback.
+      // (history / model picker / preset picker) so no disposed surface keeps a
+      // callback.
       () => { this.overlayRemounts.clear() },
       // Phase 4: settle every still-open imperative broker promise (select/
       // custom) — the picker/overlay dies with the surface; the promises
@@ -6806,7 +7049,6 @@ export class TuiApp {
           this.notifyTimer = undefined
         }
       },
-      () => this.terminalSchemeListeners.clear(),
       () => this.expandedOverride.clear(),
       () => this.pendingUserExpanded.clear(),
       () => this.clearRenderedViewSearch({ rebuild: false }),
@@ -6820,6 +7062,9 @@ export class TuiApp {
       // The /model picker component dies with the surface too: a remountable
       // overlay opts out of disposeOnHide, so final teardown owns it explicitly.
       () => modelPickerComponent?.dispose?.(),
+      // The `/preset` picker owns its local row budget/reader too: release the
+      // retained component exactly once (its slot was pre-retired above).
+      () => presetPickerComponent?.dispose?.(),
       () => { this.status = { model: '', cwd: '', branch: '', turns: 0, steps: 0 } },
       // Detach the extension surface host: its subscriptions and capability
       // set die with the surface (M2 stale-generation contract).
@@ -6856,6 +7101,23 @@ export class TuiApp {
   /** Whether this surface has been finally disposed (M0). */
   isDisposed(): boolean {
     return this.disposed
+  }
+
+  /**
+   * Host-owned external URL activation: the SAME Client-local opener seam the
+   * fullscreen OSC 8 link clicks use. A surface that owns an explicit user
+   * "Open" action (the Settings `Host · Web UI` page) calls this instead of
+   * reaching the platform opener itself, so a composition without an opener
+   * (a headless/foreign renderer) learns that nothing was requested.
+   * @param url - the official http/https URL to hand to the platform opener.
+   * @returns `true` when an opener capability exists and the request was
+   *          issued; `false` when this composition has none.
+   */
+  activateExternalUrl(url: string): boolean {
+    const open = this.openExternalUrl
+    if (open === undefined) return false
+    open(url)
+    return true
   }
 
   /**
@@ -7833,27 +8095,12 @@ export class TuiApp {
         label: formatKeyId(key),
         clearsDraft: key === 'ctrl+c',
       }
-      // M6 UX PR1: the DEFAULT builtin physical Ctrl+C (the ONE exit key with
-      // the clear-draft identity) is the only key with a busy-cancel rule.
-      // While the exact current Session is authoritatively working it cancels
-      // ONCE (the existing Busy Esc path: shell interrupt + exact-scope
-      // session interrupt), never arms an exit and never clears the draft. An
-      // unobservable state refuses to arm the exit and says so. Remapped exit
-      // keys and leader completions keep the ordinary same-key confirmation.
-      if (trigger === undefined && source === 'builtin' && effectiveTrigger.clearsDraft) {
-        const activity = this.events.sessionActivity?.()
-        if (activity === 'working') {
-          this.clearExitConfirmation()
-          this.events.onCancel?.()
-          return true
-        }
-        if (activity === 'unknown') {
-          this.clearExitConfirmation()
-          this.notify("The current session's running state cannot be verified.", 'error')
-          return true
-        }
-      }
-      this.handleExitRequest(effectiveTrigger)
+      // Only the effective builtin physical Ctrl+C consults live activity.
+      // Remapped exit keys and leader completions keep their own semantics.
+      const activity = trigger === undefined && source === 'builtin' && effectiveTrigger.clearsDraft
+        ? this.events.sessionActivity?.()
+        : undefined
+      this.handleExitRequest(effectiveTrigger, activity)
       return true
     }
     // Every other semantic host action is an intervening user action. Clear
@@ -8018,38 +8265,38 @@ export class TuiApp {
     return this.handleInterruptAction(data)
   }
 
-  /** The keyboard exit path (app.exit.request). Every effective exit key
-   * needs a second press of the SAME key within the confirmation window.
-   * Ctrl+C additionally keeps its pi-parity clear-then-confirm behavior;
-   * other exit keys preserve the draft on their first press. */
-  private handleExitRequest(trigger: ExitConfirmationTrigger): void {
-    const isCtrlC = trigger.clearsDraft
-    // Ctrl+C is the only exit key with clear-draft semantics. Check the
-    // draft before same-key confirmation so a programmatic draft mutation
-    // can never make a pending Ctrl+C unexpectedly exit while text remains.
-    if (isCtrlC) {
-      // PR2/RFL008: while a submission attempt holds the composer, Ctrl+C is
-      // pure CANCEL-ACTIVITY — the pre-acceptance document stays exactly as
-      // submitted (the plan forbids a pre-acceptance clear). The exit
-      // confirmation ladder continues below unchanged.
-      if (!this.composerHeld()) {
-      const text = this.seatEditor().getText()
-      // A shell-mode draft is non-empty in its SERIALIZED form: the first
-      // press clears BOTH the body and the mode — an empty `!` / `!!` editor
-      // would otherwise show a stale shell prompt and skip the clear step.
-      if (text !== '' || this.seatInputMode() !== 'prompt') {
-        this.seatEditor().setText('')
-        this.resetEditorMode()
-        this.editorSeatHolder.notifyChanged()
-        this.armExitConfirmation(trigger)
-        // The key is CONSUMED at the app level, so the fork's input path
-        // never reaches the focused editor and never requests its own frame.
-        // Repaint explicitly or the cleared draft would stay on screen until
-        // the next keypress (the stale-clear trap).
-        this.requestRender()
-        return
-      }
-      }
+  /** The keyboard exit path (app.exit.request). An editable Ctrl+C draft
+   * takes precedence over cancel/exit. Idle retains clear-then-confirm;
+   * working/unknown draft clears never arm an exit. */
+  private handleExitRequest(trigger: ExitConfirmationTrigger, activity?: ExitSessionActivity): void {
+    // Only the current keyboard-owning editor can clear its draft. A leased
+    // Job workspace can route Host exit actions while the return editor is
+    // paused; a held submission also cannot be edited. A shell-mode prefix
+    // counts even with an empty body.
+    if (trigger.clearsDraft && !this.composerHeld()
+      && this.ownsPhysicalKeyboard(this.seatEditor().component)
+      && (this.seatEditor().getText() !== '' || this.seatInputMode() !== 'prompt')) {
+      this.seatEditor().setText('')
+      this.resetEditorMode()
+      this.editorSeatHolder.notifyChanged()
+      if (activity === 'working' || activity === 'unknown') this.clearExitConfirmation()
+      else this.armExitConfirmation(trigger)
+      // The consumed key never reaches the focused editor's own repaint.
+      this.requestRender()
+      return
+    }
+
+    // No editable draft: preserve the existing authoritative cancel/refusal
+    // paths, including the cancel of an in-flight held submission.
+    if (activity === 'working') {
+      this.clearExitConfirmation()
+      this.events.onCancel?.()
+      return
+    }
+    if (activity === 'unknown') {
+      this.clearExitConfirmation()
+      this.notify("The current session's running state cannot be verified.", 'error')
+      return
     }
 
     const now = Date.now()
@@ -8112,6 +8359,16 @@ export class TuiApp {
         // onChange, whose retention reconcile must never evict an image the
         // steer dispatch is about to hand to the business owner. Released after
         // the synchronous steer dispatch, like the submit paths.
+        // Feature History PR2-A (Split Client only): the same legacy record as
+        // the editor-action steer — once, before its clear, and only for a
+        // real deliverable MAIN-composer draft (an empty accelerated gesture
+        // sweeps the queue and delivers nothing). A child viewer is never the
+        // main composer, so its steer is not a parent recall input.
+        if (this.memoryRecall !== undefined
+          && this.viewerMode === undefined
+          && serializedDraftHasPayload(serialized)) {
+          this.rememberInput(serialized)
+        }
         const bridgeRelease = this.draftImagePreviewReserve?.(serialized)
         try {
           // The SAME undo-retiring clear as a successful submit: a delivered
@@ -8317,7 +8574,8 @@ export class TuiApp {
         // remainder; a guard no-op stays host-owned). The continuable
         // subagent viewer keeps its OWN live editor — the chord is a
         // no-op there (never the child draft, never the parent draft).
-        if (this.historySearchSource === undefined || this.viewerMode !== undefined) return true
+        if ((this.historySearchSource === undefined && this.historySearchRead === undefined)
+          || this.viewerMode !== undefined) return true
         this.openHistorySearch()
         return true
       },
@@ -8666,17 +8924,56 @@ export class TuiApp {
     const trimmed = text.trim()
     if (trimmed === '') return undefined
     if (this.events.shouldRememberInput?.(text) === false) return undefined
+    if (this.memoryRecall !== undefined) {
+      // Feature History PR2-A: the process store is the authority and the
+      // editor stack is its disposable mirror. The legacy clear-first path
+      // owns no scope occurrence, so it returns no token: the write owner's
+      // row settlement has nothing to attribute in this backend.
+      this.memoryRecall.remember(trimmed)
+      // The root may evict an older candidate when its bounded window is full;
+      // never unshift an independent editor row that the authoritative root no
+      // longer projects.
+      this.restoreEditorRecall(false)
+      return undefined
+    }
     this.editor.addToHistory(trimmed)
-    return this.historyRecall.rememberAccepted(trimmed)
+    return this.historyRecall!.rememberAccepted(trimmed)
   }
 
-  /** Rebuild the editor's ↑/↓ stack from the kernel's newest-first snapshot.
-   *  `addToHistory` unshifts, so the snapshot is fed oldest→newest; the kernel
-   *  already collapsed consecutive duplicates and applied the cap, so the
-   *  editor ends up holding exactly the projection the kernel owns. Called
-   *  only where the whole recall context was replaced (a scope publish or a
-   *  hydration reseed) — never on a settlement, which must not touch the
-   *  draft. */
+  /**
+   * Re-project the selected recall authority into the renderer after an
+   * ASYNCHRONOUS same-scope seed commit. The authority itself (the Split
+   * Client's root memory) already committed the new projection; this only
+   * rebuilds the disposable editor mirror and restores an active browse draft.
+   * Direct never calls it (its reseed path goes through `resetInputHistory`).
+   */
+  reseedInputRecall(): void {
+    if (this.memoryRecall === undefined || this.disposed) return
+    this.restoreEditorRecall(true)
+  }
+
+  /** A real recall-root scope change: replace the disposable editor mirror
+   *  with the (already cleared) root projection and DROP any outgoing browse
+   *  bookmark. Unlike a same-scope seed reseat this never restores the old
+   *  carrier's draft. */
+  resetInputRecallScope(): void {
+    if (this.memoryRecall === undefined || this.disposed) return
+    this.restoreEditorRecall(false)
+  }
+
+  /** The selected recall authority's newest-first projection. */
+  private recallSnapshot(): readonly string[] {
+    return this.memoryRecall?.snapshot() ?? this.historyRecall!.snapshot()
+  }
+
+  /** Rebuild the editor's ↑/↓ stack from the selected recall authority's
+   *  newest-first snapshot (the Direct kernel or the Split Client process
+   *  memory). `addToHistory` unshifts, so the snapshot is fed oldest→newest;
+   *  the authority already collapsed consecutive duplicates and applied the
+   *  cap, so the editor ends up holding exactly the projection it owns. Called
+   *  for a whole-context replacement (scope publish/hydration/reset) and for a
+   *  live accepted rpcId merge that can remove a previously projected Host row;
+   *  a non-browse settlement keeps the visible draft untouched. */
   private restoreEditorRecall(restoreBrowseDraft: boolean): void {
     // A cold hydration reseed may land while the user is browsing the
     // provisional recall with their own non-empty draft. The base editor owns
@@ -8688,7 +8985,7 @@ export class TuiApp {
       // The take above cleared any bookmark; a publication never restores it.
     }
     this.editor.clearHistory()
-    const entries = this.historyRecall.snapshot()
+    const entries = this.recallSnapshot()
     for (let index = entries.length - 1; index >= 0; index -= 1) {
       this.editor.addToHistory(entries[index]!)
     }
@@ -8721,6 +9018,10 @@ export class TuiApp {
    * @param entries - persisted entries, most recent first.
    */
   seedInputHistory(entries: readonly string[]): void {
+    // Feature History PR2-C: the Split Client's recall authority is the scoped
+    // root (real admitted inputs plus its Host seed). An external Direct file
+    // seed must never enter it, so this import path is inert there.
+    if (this.memoryRecall !== undefined) return
     // addToHistory unshifts, so seed oldest→newest to keep the persisted order.
     for (let index = entries.length - 1; index >= 0; index -= 1) {
       const entry = entries[index]
@@ -8728,7 +9029,7 @@ export class TuiApp {
       const trimmed = entry.trim()
       if (trimmed !== '') this.editor.addToHistory(trimmed)
     }
-    this.historyRecall.seed(entries)
+    this.historyRecall!.seed(entries)
   }
 
   /**
@@ -8741,17 +9042,22 @@ export class TuiApp {
    * a still-unsettled occurrence keeps its rank in the scope's submission
    * order (the kernel's own reconcile). The commit closes the scope, so
    * ordinary submissions use the plain {@link rememberInput} path again.
+   * Feature History PR2-A: Direct-only. On the Split Client this method is not
+   * a recall import entry — the root is written by real admitted inputs and
+   * its bounded Host seed alone, so a cold Direct reseed cannot change the list
+   * or the live draft.
    * @param entries - the new workspace's persisted entries, newest first.
    * @param owner - the owner whose hydration committed this reseed. The
    *   sessionless boot seed passes no owner: it only seeds the recall pool and
    *   leaves the scope open (boot is not a published Session).
    */
   resetInputHistory(entries: readonly string[], owner?: string, writeIds?: readonly (string | undefined)[]): void {
+    if (this.memoryRecall !== undefined) return
     // The kernel is the ONLY recall state: reset it first, then mirror its
     // snapshot into the editor. Re-seeding through `seedInputHistory` here
     // would feed the kernel twice. The PREVIOUS snapshot is the browse's own
     // entry list (needed to recognise/restore an active browse draft).
-    this.historyRecall.reset(entries, owner, writeIds)
+    this.historyRecall!.reset(entries, owner, writeIds)
     this.restoreEditorRecall(true)
   }
 
@@ -8765,10 +9071,17 @@ export class TuiApp {
    * SESSIONLESS pool's entries are ADOPTED by the first published owner (that
    * submission is persisted under the new Session; there is no outgoing owner
    * to fence).
+   * Feature History PR2-C: the root is bound to the published carrier+Session
+   * by the application before this renderer call; the renderer only drops the
+   * outgoing browse bookmark and rebuilds from the current root projection.
    * @param owner - the published Session's id.
    */
   beginInputHistoryScope(owner: string | undefined): void {
-    this.historyRecall.begin(owner)
+    if (this.memoryRecall !== undefined) {
+      this.restoreEditorRecall(false)
+      return
+    }
+    this.historyRecall!.begin(owner)
     this.restoreEditorRecall(false)
   }
 
@@ -8787,18 +9100,24 @@ export class TuiApp {
    * @param settlement - the settlement facts (see {@link HistoryScopeSettlement}).
    */
   settleScopeInput(settlement: HistoryScopeSettlement): void {
-    this.historyRecall.settle(settlement)
+    // Feature History PR2-A: the process memory has no scope ledger to settle
+    // (its input was committed at the renderer's accepted boundary) and the
+    // Split Client writer reports no occurrence token. Direct keeps the ledger.
+    this.historyRecall?.settle(settlement)
   }
 
   /** The current recall snapshot (newest first) for persistence. */
   getInputHistory(): readonly string[] {
-    return this.historyRecall.snapshot()
+    return this.recallSnapshot()
   }
 
   /** HEADLESS-TEST HOOK: the number of positions the LAST recall reconcile
    *  visited. Production never reads it; it exists so the frozen plan's O(100)
    *  bound is pinned by a number instead of by the shape of the code. */
   reconcileStepsForTest(): number {
+    if (this.historyRecall === undefined) {
+      throw new Error('the Split Client recall memory has no Direct scope reconcile to report')
+    }
     return this.historyRecall.reconcileStepsForTest()
   }
 
@@ -8806,6 +9125,9 @@ export class TuiApp {
    *  the open scope currently holds — it must stay bounded by the scope's own
    *  occurrence cap, never by how many submissions the window saw. */
   scopeFactCountForTest(): number {
+    if (this.historyRecall === undefined) {
+      throw new Error('the Split Client recall memory has no Direct scope facts to report')
+    }
     return this.historyRecall.scopeFactCountForTest()
   }
 
@@ -9162,6 +9484,10 @@ export class TuiApp {
     this.keybindings.cancelLeader()
     const active = this.fullscreen !== undefined
     if (enabled === active) return
+    // The swap is about to stop one screen and start the other: an observation
+    // issued for the current owner is a cancellation from here on, and the
+    // hand-off completion point re-delivers the still-current demand.
+    this.invalidateAutoThemeObservation()
     if (this.temporarySearchReaderReturnToRegular && !temporarySearchReaderTransition) {
       this.temporarySearchReaderReturnToRegular = false
     }
@@ -9797,33 +10123,62 @@ export class TuiApp {
    */
   openHistorySearch(): void {
     if (this.historyPanel !== undefined) return
-    if (this.historySearchSource === undefined) return
+    if (this.historySearchSource === undefined && this.historySearchRead === undefined) return
+    if (this.historySearchRead !== undefined && this.historySearchDiag === undefined) return
     if (this.disposed) return
     const captureHistoryScope = this.captureHistoryScope
     if (captureHistoryScope === undefined) return
     const source = this.historySearchSource
-    // ONE atomic Session-scope capture for this open. The cwd is a live getter
-    // like before; the identity and its currentness come from the SAME capture,
-    // so no later read can recombine a different session id with this scope.
-    const captured = captureHistoryScope()
+    const read = this.historySearchRead
+    const diag = this.historySearchDiag
     const cwd = this.historySearchCwd?.() ?? this.status.cwd
-    const sessionId = captured.sessionId
+    let captured: ReturnType<typeof captureHistoryScope> | undefined
     let panel: HistoryPanel | undefined
     let lease: { close(): void } | undefined
+    let seat: { close(options?: { readonly preserveScope?: boolean }): void } | undefined
+    let createdPanel: HistoryPanel | undefined
     // The ONE caller subject predicate: the same panel is still the live tenant
-    // AND the captured Session scope (exact owner + generation) is still
-    // current. The seam reads it at every revalidation entry AND the panel reads
-    // it at every ACTING entry of its own (pointer, acceptance/copy, async
-    // commit), because the fork dispatches pointer events outside the Host key
-    // ladder. The panel-instance half answers component lifecycle; the scope
-    // half is the Session owner authority — neither substitutes for the other.
+    // AND the captured Session/Remote scope is still current. The capture is
+    // created only AFTER the optional-seat admission succeeds.
     const isCurrent = (): boolean => panel !== undefined
       && this.historyPanel === panel
       && !this.disposed
+      && captured !== undefined
       && captured.isCurrent()
+      && (captured.remote?.isCurrent() ?? true)
     lease = this.tryOpenOptionalSeatTenant(() => {
+      captured = captureHistoryScope()
+      const remote = captured.remote
+      const sessionId = captured.sessionId
+      if (remote !== undefined) {
+        const factory = this.historySeatFactory as ((options: {
+          read: unknown
+          diag: unknown
+          sessionId: string | undefined
+          scope: NonNullable<HistoryOpenScope['remote']>
+          onRetire: () => void
+        }) => { close(options?: { readonly preserveScope?: boolean }): void }) | undefined
+        if (read === undefined || diag === undefined || factory === undefined || source !== undefined) {
+          // A Remote capture with an incomplete Remote capability is a
+          // composition bug: refuse the tenant instead of fabricating an
+          // undefined optional-seat factory success.
+          remote.dispose()
+          throw new Error('Remote History composition is incomplete')
+        }
+        seat = factory({
+          read,
+          diag,
+          sessionId,
+          scope: remote,
+          onRetire: () => {
+            if (createdPanel !== undefined && this.historyPanel === createdPanel) lease?.close()
+          },
+        })
+      }
       const created = new HistoryPanel({
-        source,
+        ...(source === undefined ? {} : { source }),
+        ...(seat === undefined ? {} : { remote: seat as never }),
+        ...(remote === undefined ? {} : { defaultScope: remote.initialScope }),
         cwd,
         sessionId,
         geometry: {
@@ -9839,44 +10194,57 @@ export class TuiApp {
         onResultsChanged: () => this.requestRender(),
         onCopy: (text) => this.copyHistorySelection(created, text),
         onAccept: (selection) => {
-          // Retire THIS lease first (the panel is disposed and the seat
-          // re-projects the live editor owner), then re-validate the CAPTURED
-          // Session scope — never the now-closed panel instance. A session
-          // switch, a same-id reopen or a same-owner generation bump that landed
-          // during the (potentially re-entrant) retirement must never receive a
-          // prior-session prompt.
-          lease?.close()
-          if (!captured.isCurrent()) return
-          // A new optional tenant, a Question/Approval/Save blocker or a focused
-          // capturing overlay that took the seat during the close is the NEWER
-          // fact: the accept must not overwrite the current Editor/owner.
-          if (this.optionalSeatBlocking() || this.optionalSeat !== undefined) return
-          if (this.overlayBroker.hasFocusedOverlay()) return
-          // Accept = "bring back and EDIT", never submit: the text replaces the
-          // editor draft through the seat setter; the seat projection focuses
-          // the CURRENT winner.
-          this.setEditorText(selection.content)
+          const scope = captured
+          if (scope === undefined) return
+          const historyLease = lease
+          try {
+            if (scope.remote !== undefined) {
+              // Close the seat but KEEP the exact Host scope through the close;
+              // the lease close below only clears the optional-seat record.
+              seat?.close({ preserveScope: true })
+            }
+            historyLease?.close()
+            if (scope.remote !== undefined && !scope.remote.isCurrent()) return
+            if (!scope.isCurrent()) return
+            // A new optional tenant, a Question/Approval/Save blocker or a
+            // focused capturing overlay that took the seat during the close is
+            // the NEWER fact: the accept must not overwrite the current owner.
+            if (this.optionalSeatBlocking() || this.optionalSeat !== undefined) return
+            if (this.overlayBroker.hasFocusedOverlay()) return
+            // Accept = "bring back and EDIT", never submit: the text replaces
+            // the editor draft through the seat setter; the seat projection
+            // focuses the CURRENT winner.
+            this.setEditorText(selection.content)
+          } finally {
+            scope.remote?.dispose()
+          }
         },
         onClose: () => lease?.close(),
       })
       // The panel pointer is committed BEFORE the seam installs/validates the
       // record, so `isCurrent()` and the lease's own cleanup already see the
       // instance they belong to.
+      createdPanel = created
       this.historyPanel = created
       panel = created
       return {
         component: created,
         isCurrent,
-        close: () => {
+        close: (closeOptions?: { readonly preserveScope?: boolean }) => {
           if (this.historyPanel === created) {
             this.historyPanel = undefined
             this.historyLease = undefined
           }
+          seat?.close(closeOptions)
           created.dispose()
         },
       }
     })
-    if (lease === undefined || panel === undefined) return
+    if (lease === undefined) return
+    if (panel === undefined) {
+      lease.close()
+      return
+    }
     this.historyLease = lease
     panel.start()
   }
@@ -10073,6 +10441,7 @@ export class TuiApp {
   ): void {
     this.searchPresentationDiagnostics.transcriptSets += 1
     this.transcriptPresentationDiagnostics.setCalls += 1
+    this.transcriptPublicationEpoch += 1
     // Delivered files (PR1): a projection commit follows every display-subject
     // selection (session swap, viewer enter/exit, cold rehydrate, session
     // commit). A live browser whose captured catalog no longer describes the
@@ -10655,6 +11024,7 @@ export class TuiApp {
     const turn = this.searchTargetTurn()
     if (isFocusDisplayPreset(this.displayState.preset) && turn !== undefined
       && this.messages.includes(message) && this.turnActivities.has(turn)
+      && this.focusRootHidesSearchTarget(message)
       && !this.focusExpandedTurns.has(turn)) {
       this.focusExpandedTurns.add(turn)
       changed = true
@@ -10865,12 +11235,15 @@ export class TuiApp {
   /** Message-only convenience over {@link setTranscriptSearchTarget} for a
    * caller that resolved a card without an occurrence identity (the search
    * overlay always uses the full target). */
-  revealSearchMatch(message: TranscriptMessage): void {
+  revealSearchMatch(message: TranscriptMessage & { turn: number }): void {
+    // A turn-less control/standalone card has no semantic turn to anchor a
+    // weak-match reveal; callers with a real Fold search match pass its
+    // placement-anchored occurrence identity instead.
     this.setTranscriptSearchTarget({
       query: '',
       match: {
         id: -1,
-        turn: 'turn' in message ? message.turn : 0,
+        turn: message.turn,
         occurrence: 0,
         source: { kind: 'message' },
         sourceOccurrence: 0,
@@ -10901,9 +11274,11 @@ export class TuiApp {
     if (!this.searchRevealGranted) return undefined
     if (!isFocusDisplayPreset(this.displayState.preset)) return undefined
     const message = this.searchTarget?.message
-    if (message === undefined || !('turn' in message)) return undefined
+    if (message === undefined) return undefined
+    const turn = focusProjectionTurnOf(message)
+    if (turn === undefined) return undefined
     if (!this.focusRootHidesSearchTarget(message)) return undefined
-    return message.turn
+    return turn
   }
 
   /** The plan inspection's owner turn, but ONLY when collapsed Focus actually
@@ -10912,21 +11287,27 @@ export class TuiApp {
    * collapsed Thought, and the row proof needs it materialized). */
   private planInspectionTurn(): number | undefined {
     const message = this.planInspection?.message
-    if (message === undefined || !('turn' in message)) return undefined
+    if (message === undefined) return undefined
     if (!isFocusDisplayPreset(this.displayState.preset)) return undefined
+    const turn = focusProjectionTurnOf(message)
+    if (turn === undefined) return undefined
     if (!this.focusRootHidesSearchTarget(message)) return undefined
-    return message.turn
+    return turn
   }
 
   /** Whether the COLLAPSED Focus projection hides one row (so the search target
    * needs the Focus-root reveal). Computed from the real `projectFocus`
    * collapsed output — never from "the row has a turn" — and memoized per
-   * window/activity/target. An UNQUALIFIED mid-turn notice is already visible
-   * as a post-Thought row, so it never needs the root reveal; a proven Working
-   * `tool-jobs` Notice is hidden with the Work/Thought and does. */
+   * committed publication/activity/target. An UNQUALIFIED mid-turn notice, a
+   * bridged command and a fail-open (disjoint) region row are already visible,
+   * so they never need the root reveal; a proven Working `tool-jobs` Notice is
+   * hidden with the Work/Thought and does. */
   private focusRootHidesSearchTarget(message: TranscriptMessage): boolean {
+    // Fast fail before projecting: a turn-less row cannot be hidden by a root.
+    if (focusProjectionTurnOf(message) === undefined) return false
     const memo = this.collapsedFocusHiddenMemo
-    if (memo !== undefined && memo.messages === this.messages && memo.activities === this.turnActivities
+    if (memo !== undefined && memo.publication === this.transcriptPublicationEpoch
+      && memo.messages === this.messages && memo.activities === this.turnActivities
       && memo.target === message) return memo.hidden
     const blocks = projectFocus(
       this.messages,
@@ -10935,13 +11316,19 @@ export class TuiApp {
       true,
     )
     const visible = blocks.some(block => block.kind === 'message' && block.message === message)
+    // A row hidden while collapsed is recoverable only if the ACTUAL expanded
+    // projection can materialize it. A suppressed pending/final (or a raw
+    // fail-open Work member) must stay source-only: opening the root would not
+    // reveal it, so it mints no temporary reveal and no dismiss promotion.
+    const recoverable = !visible && focusMaterializedMessages(this.messages, this.turnActivities).has(message)
     this.collapsedFocusHiddenMemo = {
+      publication: this.transcriptPublicationEpoch,
       messages: this.messages,
       activities: this.turnActivities,
       target: message,
-      hidden: !visible,
+      hidden: recoverable,
     }
-    return !visible
+    return recoverable
   }
 
   /** Whether the CURRENT search target owns this message (effective reveal).
@@ -11229,14 +11616,15 @@ export class TuiApp {
    * preset/window: Full keeps Work flat, and Focus only materializes it inside
    * an expanded Thought. A long-term manual owner parked behind a collapsed
    * root or a flat preset must never decide the current regular Ctrl+O press. */
-  private workOwnerMaterialized(owner: TranscriptMessage, projectionExpanded: ReadonlySet<number>): boolean {
+  private workOwnerMaterialized(owner: TranscriptMessage): boolean {
     const policy = displayPolicyFor(this.displayState.preset)
     if (policy.turnLayer === 'open' && policy.processLayer === 'collapsed') {
       return this.canonicalStructureIndex().workByMember.get(owner)?.owner === owner
     }
     if (policy.focusBehavior) {
-      const span = this.canonicalStructureIndex().workByMember.get(owner)
-      return span !== undefined && projectionExpanded.has(span.turn)
+      // The actual emitted header is the authority: a later disjoint region of
+      // the same expanded Turn may emit no Work header at all.
+      return this.focusProjectionFacts?.workOwners.has(owner) === true
     }
     return false
   }
@@ -11269,6 +11657,12 @@ export class TuiApp {
     if (!this.messages.includes(message)) return false
     const index = this.canonicalStructureIndex()
     const policy = displayPolicyFor(this.displayState.preset)
+    // The Focus projection can emit a row DIRECTLY even when its canonical Work
+    // span is not materialized (the PR1 post-committed-answer fence and a
+    // disjoint fail-open region both keep persistent Context raw). That raw card
+    // is materialized on its own; deciding from the unmaterialized canonical
+    // Work would hide its own disclosure and hand Ctrl+O to the root instead.
+    if (policy.focusBehavior && this.focusProjectionFacts?.messages.has(message) === true) return true
     // Work is a real container only where the projection emits a Work header
     // (Compact; nested Work in expanded Focus). Full keeps Work FLAT, so its
     // members are always materialized at their raw chronology.
@@ -11276,7 +11670,7 @@ export class TuiApp {
       || (policy.turnLayer === 'open' && policy.processLayer === 'collapsed')
     const span = index.workByMember.get(message)
     if (workIsContainer && span !== undefined
-      && (!this.workOwnerMaterialized(span.owner, projectionExpanded) || !this.workSpanExpanded(span))) {
+      && (!this.workOwnerMaterialized(span.owner) || !this.workSpanExpanded(span))) {
       return false
     }
     // A cluster member's own per-card disclosure is materialized only while its
@@ -11294,10 +11688,12 @@ export class TuiApp {
       // Compaction cards are emitted by BOTH Focus branches (collapsed and
       // expanded), so they are always materialized in the current window.
       if (message.kind === 'compaction') return true
-      // A foldable Context row (Snapshot / proven Working tool-jobs Notice)
-      // with a real Thought owner lives INSIDE the collapsed Thought; its own
-      // card override only materializes once the root is expanded.
-      if (isFoldableWorkContext(message, index.clusterByMember)
+      // A Thought-only carried Context row (foldable Snapshot / proven
+      // Working tool-jobs Notice) with a real Thought owner lives INSIDE the
+      // collapsed Thought; its own card override only materializes once the
+      // root is expanded. Work-owned carriage classes are already resolved
+      // through their canonical Work span above.
+      if (workContextCarriageOf(message, index.clusterByMember) === 'thought'
         && this.turnActivities.has(message.turn)) {
         return projectionExpanded.has(message.turn)
       }
@@ -11339,12 +11735,30 @@ export class TuiApp {
     // cluster (a visually empty Ctrl+O press).
     const cluster = index.clusterByMember.get(target)
     if (cluster !== undefined && this.clusterOwnerMaterialized(cluster.owner)) return true
+    const facts = this.focusProjectionFacts
+    if (facts !== undefined) {
+      const rootTurn = facts.rootTurnByMessage.get(target)
+      const workOwner = facts.workOwnerByMessage.get(target)
+      // Only a MANUAL Focus root survives this collapse. A Ctrl+O-derived
+      // recent root is removed by the very transaction we are about to run.
+      const rootKeepsOpen = rootTurn !== undefined && this.focusExpandedTurns.has(rootTurn)
+      if (workOwner !== undefined) {
+        // A nested emitted row is hidden when the actual Work/root closes; an
+        // independent visible row is not hidden by that Work at all.
+        return !rootKeepsOpen
+      }
+      if (facts.rootOwned.has(target)) return !rootKeepsOpen
+      if (facts.independent.has(target)) {
+        // The row's own card is the only opener. A Thinking detail is Alt+T
+        // owned and is not changed by this master; every other foldable card
+        // loses its override and would be reopened by the still-granted reveal.
+        if (target.kind === 'thinking') return false
+        if (isDeliveredFilesDisclosureCandidate(target)) return this.deliveredFilesMasterCollapseHidesSearchTarget()
+        return isFoldableMessageDisclosure(target) ? this.messageFoldDisclosureAvailable() : false
+      }
+    }
     const span = index.workByMember.get(target)
     if (span !== undefined) {
-      // Only a MANUAL Focus root survives this collapse. A Ctrl+O-derived
-      // recent root is removed by the very transaction we are about to run, so
-      // treating it as a surviving owner would leave the reveal active and let
-      // search immediately reopen the Thought/Work the user just collapsed.
       const rootKeepsOpen = isFocusDisplayPreset(this.displayState.preset)
         && this.focusExpandedTurns.has(span.turn)
       return !rootKeepsOpen
@@ -11382,7 +11796,7 @@ export class TuiApp {
     if (this.fullscreen !== undefined) return false
     const projectionExpanded = this.focusProjectionExpandedTurns()
     for (const span of this.canonicalStructureIndex().workSpans) {
-      if (!this.workOwnerMaterialized(span.owner, projectionExpanded)) continue
+      if (!this.workOwnerMaterialized(span.owner)) continue
       // Count only owners that CONTRIBUTE to the current effective disclosure:
       // a search-only reveal is always closable, and a manual owner only while
       // it is not already covered by an ancestor full reveal (regular Focus
@@ -11432,9 +11846,10 @@ export class TuiApp {
    * the real owner via the callers' early return). */
   private messageOverrideContributes(message: TranscriptMessage): boolean {
     if (this.openWorkRunMembers.has(message)) return false
-    if (isFocusDisplayPreset(this.displayState.preset) && 'turn' in message
+    const turn = transcriptTurnOf(message)
+    if (turn !== undefined && isFocusDisplayPreset(this.displayState.preset)
       && isFocusSecondaryDisclosure(message)
-      && this.focusProjectionExpandedTurnsBase().has(message.turn)) return false
+      && this.focusProjectionExpandedTurnsBase().has(turn)) return false
     return true
   }
 
@@ -11488,7 +11903,7 @@ export class TuiApp {
     const projectionExpanded = this.focusProjectionExpandedTurns()
     const revokesReveal = this.regularMasterCollapseRevokesReveal()
     for (const owner of [...this.expandedWorkOwners]) {
-      if (!this.workOwnerMaterialized(owner, projectionExpanded)) continue
+      if (!this.workOwnerMaterialized(owner)) continue
       const span = this.canonicalStructureIndex().workByMember.get(owner)
       // Keep a latent manual owner parked: an ancestor full reveal already owns
       // the Work, so clearing it would change nothing on screen.
@@ -11521,7 +11936,8 @@ export class TuiApp {
   private eligibleFocusRootTurns(): number[] {
     const projected = new Set<number>()
     for (const message of this.messages) {
-      if ('turn' in message) projected.add(message.turn)
+      const turn = transcriptTurnOf(message)
+      if (turn !== undefined) projected.add(turn)
     }
     const turns: number[] = []
     for (const activity of this.turnActivities.values()) {
@@ -11639,8 +12055,9 @@ export class TuiApp {
    * must keep its override. */
   private clearFocusSecondaryExpansionsForTurns(turns: ReadonlySet<number>): void {
     for (const message of this.expandedOverride.keys()) {
-      if (!('turn' in message)) continue
-      if (!turns.has(message.turn)) continue
+      const turn = transcriptTurnOf(message)
+      if (turn === undefined) continue
+      if (!turns.has(turn)) continue
       if (!isFocusSecondaryDisclosure(message)) continue
       // The settled surfaced-interaction card (question / Plan review) keeps
       // its own disclosure override across a root collapse, so it is EXEMPT
@@ -11980,13 +12397,15 @@ export class TuiApp {
       if (!Number.isFinite(boundary)) return this.focusExpandedTurns
       const derived = new Set<number>()
       for (const message of this.messages) {
-        if ('turn' in message && message.turn >= boundary) derived.add(message.turn)
+        const turn = transcriptTurnOf(message)
+        if (turn !== undefined && turn >= boundary) derived.add(turn)
       }
       return derived
     }
     const union = new Set(this.focusExpandedTurns)
     for (const message of this.messages) {
-      if ('turn' in message && message.turn >= boundary) union.add(message.turn)
+      const turn = transcriptTurnOf(message)
+      if (turn !== undefined && turn >= boundary) union.add(turn)
     }
     return union
   }
@@ -12016,33 +12435,13 @@ export class TuiApp {
       : undefined
     const workOwners = this.effectiveWorkDisclosureOwners(regularFocusRootTurns)
     this.openWorkOwners = workOwners
-    const expandedClusters = new Set(this.effectiveExpandedClusterOwners())
-    // The temporary search reveal opens exactly the containers that HIDE the
-    // target row, resolved through the same path the dismissal promotes.
-    const revealed = this.temporaryRevealOwner()
-    const expandedWorkOwners = new Set(workOwners)
-    for (const owner of revealed ?? []) {
-      if (owner.kind === 'work') expandedWorkOwners.add(owner.owner)
-      else if (owner.kind === 'context-cluster') expandedClusters.add(owner.owner)
-    }
-    // Publish the scope the regular surface full-reveals: every member of every
-    // OPEN Work span (and of every span when the header fails open). Computed
-    // ONCE per projection (never per message) so the render-cache path stays
-    // O(1) per card. Only presets that materialize Work as a container
-    // participate: Full keeps its flat Process-expanded semantics.
-    const workIsContainer = workHeader
-      && (policy.focusBehavior || (policy.turnLayer === 'open' && policy.processLayer === 'collapsed'))
-    const openRunMembers = new Set<TranscriptMessage>()
-    if (workIsContainer) {
-      for (const span of this.canonicalStructureIndex().workSpans) {
-        if (this.workSpanExpanded(span)) {
-          for (const member of span.members) openRunMembers.add(member)
-        }
-      }
-    }
-    this.openWorkRunMembers = openRunMembers
     if (policy.turnLayer === 'open' && policy.processLayer === 'collapsed') {
-      return [
+      const resolution = this.buildRevealResolution(projectionExpanded)
+      this.revealResolution = resolution
+      const expandedClusters = new Set(this.effectiveExpandedClusterOwners())
+      const expandedWorkOwners = new Set(workOwners)
+      this.applyRevealOwners(resolution.unionPath, expandedWorkOwners, expandedClusters)
+      const blocks: TranscriptRenderBlock[] = [
         ...projectCompact(this.messages, {
           expandedWorkOwners,
           expandedClusters,
@@ -12051,6 +12450,8 @@ export class TuiApp {
           workHeader,
         }),
       ]
+      this.publishProjectionFacts(blocks, false)
+      return blocks
     }
     // One canonical segmentation per projection. Full materializes it directly
     // (Work flat, the shared cluster presentation); Focus reorders/hoists rows,
@@ -12059,10 +12460,100 @@ export class TuiApp {
     const structure = projectTranscriptStructure(this.messages)
     if (policy.focusBehavior) {
       const blocks = projectFocus(this.messages, this.turnActivities, projectionExpanded, true)
+      // The ACTUAL materialized Work headers are known before any temporary
+      // reveal is applied. Resolve both current requests from this one set, so
+      // neither the projection nor a per-container lookup can re-project the
+      // window.
+      const materializedWorkOwners = new Set<TranscriptMessage>()
+      for (const block of blocks) if (block.kind === 'work') materializedWorkOwners.add(block.span.owner)
+      const resolution = this.buildRevealResolution(projectionExpanded, materializedWorkOwners)
+      this.revealResolution = resolution
+      const expandedClusters = new Set(this.effectiveExpandedClusterOwners())
+      const expandedWorkOwners = new Set(workOwners)
+      this.applyRevealOwners(resolution.unionPath, expandedWorkOwners, expandedClusters)
       const substituted = this.applyContextClusters(blocks, clusterByMemberOf(structure))
-      return this.materializeFocusWork(substituted)
+      const final = this.materializeFocusWork(substituted)
+      this.publishProjectionFacts(final, true)
+      return final
     }
-    return this.materializeTranscriptStructure(structure)
+    const resolution = this.buildRevealResolution(projectionExpanded)
+    this.revealResolution = resolution
+    const final = this.materializeTranscriptStructure(structure)
+    this.publishProjectionFacts(final, false)
+    return final
+  }
+
+  /** Apply the current temporary reveal's Work/cluster owners to the projection
+   * sets. The paths were resolved once for both requests. */
+  private applyRevealOwners(
+    path: SearchRevealPath | undefined,
+    workOwners: Set<TranscriptMessage>,
+    clusterOwners: Set<TranscriptMessage>,
+  ): void {
+    for (const owner of path ?? []) {
+      if (owner.kind === 'work') workOwners.add(owner.owner)
+      else if (owner.kind === 'context-cluster') clusterOwners.add(owner.owner)
+    }
+  }
+
+  /**
+   * Publish the CURRENT projection's call-local disclosure facts from the final
+   * blocks, ONCE per projection (never per card). The block's own
+   * `containerPath` is the ancestry authority: a row with no path is an
+   * independent raw card; a row with `[focus-root]` is root-owned; a row with a
+   * Work node is a Work member. A nested emitted row does not become an
+   * independent row merely because it is visible.
+   */
+  private publishProjectionFacts(
+    blocks: readonly TranscriptRenderBlock[],
+    focusBehavior: boolean,
+  ): void {
+    const openRunMembers = new Set<TranscriptMessage>()
+    for (const block of blocks) {
+      if (block.kind === 'work' && this.workSpanExpanded(block.span)) {
+        for (const member of block.span.members) openRunMembers.add(member)
+      }
+    }
+    this.openWorkRunMembers = openRunMembers
+    if (!focusBehavior) {
+      this.focusProjectionFacts = undefined
+      return
+    }
+    const messages = new Set<TranscriptMessage>()
+    const independent = new Set<TranscriptMessage>()
+    const rootOwned = new Set<TranscriptMessage>()
+    const workOwnerByMessage = new Map<TranscriptMessage, TranscriptMessage>()
+    const rootTurnByMessage = new Map<TranscriptMessage, number>()
+    const workOwners = new Set<TranscriptMessage>()
+    for (const block of blocks) {
+      if (block.kind === 'work') {
+        workOwners.add(block.span.owner)
+        continue
+      }
+      if (block.kind !== 'message') continue
+      messages.add(block.message)
+      if (block.containerPath === undefined) {
+        independent.add(block.message)
+        continue
+      }
+      let workOwner: TranscriptMessage | undefined
+      let rootTurn: number | undefined
+      for (const owner of block.containerPath) {
+        if (owner.kind === 'work') workOwner = owner.owner
+        else if (owner.kind === 'focus-root') rootTurn = owner.turn
+      }
+      if (rootTurn !== undefined) rootTurnByMessage.set(block.message, rootTurn)
+      if (workOwner !== undefined) workOwnerByMessage.set(block.message, workOwner)
+      else if (rootTurn !== undefined) rootOwned.add(block.message)
+    }
+    this.focusProjectionFacts = {
+      messages,
+      independent,
+      rootOwned,
+      workOwnerByMessage,
+      rootTurnByMessage,
+      workOwners,
+    }
   }
 
   /**
@@ -12143,65 +12634,123 @@ export class TuiApp {
     return this.searchRevealGranted ? this.searchTarget?.message : undefined
   }
 
-  /**
-   * The STABLE ancestry (canonical Work span / Context cluster) that could hide
-   * one transcript row on the current preset/surface. The current open/hidden
-   * state is evaluated separately by {@link revealPathFromAncestry}, so a
-   * disclosure toggle can never be served a stale path.
-   */
-  private searchRevealAncestryFor(message: TranscriptMessage): TranscriptRevealAncestry {
-    this.transcriptPresentationDiagnostics.searchOwnerResolutions += 1
-    // Work is a real collapsed container only where the current materialization
-    // emits a header AND the surface has an operable disclosure action (a flat
-    // fail-open Work hides nothing, so it mints no reveal node).
-    const policy = displayPolicyFor(this.displayState.preset)
-    // A FLAT cluster (no operable owner) has no header hiding its members, so it
-    // is not a disclosure owner: resolving or promoting it would strand a manual
-    // owner that would unexpectedly reopen the cluster on a surface change. The
-    // SEMANTIC clustering is untouched. The canonical lookup itself lives in
-    // `tui/transcript/reveal.ts`.
-    return transcriptRevealAncestryFor(message, {
-      workByMember: this.canonicalStructureIndex().workByMember,
-      clusterByMember: this.canonicalStructureIndex().clusterByMember,
-      workIsContainer: this.transcriptDisclosureActionAvailable()
-        && (policy.focusBehavior || (policy.turnLayer === 'open' && policy.processLayer === 'collapsed')),
-      clusterIsContainer: !this.contextClusterDefaultExpanded(),
-    })
+  /** The plan inspection target, unless the user explicitly collapsed it. */
+  private planRevealTarget(): TranscriptMessage | undefined {
+    const target = this.planInspection?.message
+    if (target === undefined || this.expandedOverride.get(target) === false) return undefined
+    return target
   }
 
-  /** Memoize the STABLE ancestry on (target, preset, surface, capability,
-   * window) — never the mutable open state (plan §30). */
-  private searchRevealAncestry(target: TranscriptMessage): TranscriptRevealAncestry {
-    const disclosureAvailable = this.transcriptDisclosureActionAvailable()
-    const memo = this.revealedOwnerMemo
-    if (memo !== undefined && memo.target === target && memo.preset === this.displayState.preset
-      && memo.fullscreen === (this.fullscreen !== undefined)
-      && memo.disclosureAvailable === disclosureAvailable && memo.messages === this.messages) {
-      return memo.ancestry
+  /** Whether the current surface materializes Work as a container at all. */
+  private workIsContainerForCurrentPreset(): boolean {
+    const policy = displayPolicyFor(this.displayState.preset)
+    return this.transcriptDisclosureActionAvailable()
+      && (policy.focusBehavior || (policy.turnLayer === 'open' && policy.processLayer === 'collapsed'))
+  }
+
+  /** The Work owners the ACTUAL expanded-root Focus projection emitted as
+   * headers. Used only when an explicit action has no current projection facts
+   * to reuse; a raw row or fail-open region contributes no owner. */
+  private focusMaterializedWorkOwners(projectionExpanded: ReadonlySet<number>): ReadonlySet<TranscriptMessage> {
+    const owners = new Set<TranscriptMessage>()
+    for (const block of projectFocus(this.messages, this.turnActivities, projectionExpanded, true)) {
+      if (block.kind === 'work') owners.add(block.span.owner)
     }
-    const ancestry = this.searchRevealAncestryFor(target)
-    this.revealedOwnerMemo = {
-      target,
+    return owners
+  }
+
+  /**
+   * Resolve BOTH current temporary requests once from the effective root scope
+   * and actual materialized Work headers. The result is bounded by the two
+   * supported leases, never by rows/Work spans.
+   */
+  private buildRevealResolution(
+    projectionExpanded: ReadonlySet<number>,
+    materializedWorkOwners?: ReadonlySet<TranscriptMessage>,
+  ): RevealResolution {
+    const policy = displayPolicyFor(this.displayState.preset)
+    const disclosureAvailable = this.transcriptDisclosureActionAvailable()
+    const workIsContainer = this.workIsContainerForCurrentPreset()
+    const actualWorkOwners = policy.focusBehavior && workIsContainer
+      ? materializedWorkOwners ?? this.focusMaterializedWorkOwners(projectionExpanded)
+      : undefined
+    const searchTarget = this.searchRevealedMessage()
+    const planTarget = this.planRevealTarget()
+    const searchPath = searchTarget === undefined
+      ? undefined
+      : this.revealPathForTarget(searchTarget, workIsContainer, actualWorkOwners)
+    const planPath = planTarget === undefined
+      ? undefined
+      : this.revealPathForTarget(planTarget, workIsContainer, actualWorkOwners)
+    const union: TranscriptContainerOwner[] = []
+    const addOwners = (path: SearchRevealPath | undefined): void => {
+      for (const owner of path ?? []) {
+        if (union.some(existing => sameTranscriptContainerOwner(existing, owner))) continue
+        union.push(owner)
+      }
+    }
+    addOwners(planPath)
+    addOwners(searchPath)
+    return {
+      messages: this.messages,
+      publication: this.transcriptPublicationEpoch,
       preset: this.displayState.preset,
       fullscreen: this.fullscreen !== undefined,
       disclosureAvailable,
-      messages: this.messages,
-      ancestry,
+      openWorkOwners: this.openWorkOwners,
+      searchTarget,
+      planTarget,
+      materializedWorkOwners: actualWorkOwners,
+      searchPath,
+      planPath,
+      unionPath: union.length === 0 ? undefined : union,
     }
-    return ancestry
   }
 
-  /** Evaluate the CURRENT reveal path from stable ancestry: only ancestors that
-   * actually hide the row right now become nodes. */
-  private revealPathFromAncestry(ancestry: TranscriptRevealAncestry): SearchRevealPath | undefined {
+  private revealPathForTarget(
+    message: TranscriptMessage,
+    workIsContainer: boolean,
+    materializedWorkOwners: ReadonlySet<TranscriptMessage> | undefined,
+  ): SearchRevealPath | undefined {
+    this.transcriptPresentationDiagnostics.searchOwnerResolutions += 1
+    const ancestry = transcriptRevealAncestryFor(message, {
+      workByMember: this.canonicalStructureIndex().workByMember,
+      clusterByMember: this.canonicalStructureIndex().clusterByMember,
+      workIsContainer,
+      clusterIsContainer: !this.contextClusterDefaultExpanded(),
+      ...(materializedWorkOwners === undefined ? {} : { workOwnersMaterialized: materializedWorkOwners }),
+    })
     return transcriptRevealPathFor(ancestry, {
       workOpen: span => this.openWorkOwners.has(span.owner),
       // The cluster's live openness: a manual disclosure, the regular bulk
-      // master's recent-turn expansion (never the search reveal itself —
+      // master's recent-turn expansion (never the temporary reveal itself —
       // resolving it would recurse).
       clusterOpen: cluster => this.expandedContextClusterOwners.has(cluster.owner)
         || this.regularBulkOwnsTurn(cluster.turn),
     })
+  }
+
+  /** The current two-request resolution. The projection publishes it once; an
+   * explicit action with no current resolution builds it once and reuses that
+   * result for every lookup in the action. */
+  private currentRevealResolution(): RevealResolution {
+    const searchTarget = this.searchRevealedMessage()
+    const planTarget = this.planRevealTarget()
+    const current = this.revealResolution
+    if (current !== undefined
+      && current.messages === this.messages
+      && current.publication === this.transcriptPublicationEpoch
+      && current.preset === this.displayState.preset
+      && current.fullscreen === (this.fullscreen !== undefined)
+      && current.disclosureAvailable === this.transcriptDisclosureActionAvailable()
+      && current.openWorkOwners === this.openWorkOwners
+      && current.searchTarget === searchTarget
+      && current.planTarget === planTarget) {
+      return current
+    }
+    const resolution = this.buildRevealResolution(this.focusProjectionExpandedTurns())
+    this.revealResolution = resolution
+    return resolution
   }
 
   /**
@@ -12210,24 +12759,23 @@ export class TuiApp {
    * THIS single resolution, so they can never disagree about who owns the row.
    */
   private searchRevealOwnerFor(message: TranscriptMessage): SearchRevealPath | undefined {
-    return this.revealPathFromAncestry(this.searchRevealAncestryFor(message))
+    const resolution = this.currentRevealResolution()
+    if (message === resolution.searchTarget) return resolution.searchPath
+    return this.revealPathForTarget(
+      message,
+      this.workIsContainerForCurrentPreset(),
+      resolution.materializedWorkOwners,
+    )
   }
 
-  /** The GRANTED reveal's container path (undefined when no reveal is active).
-   * The stable ancestry is memoized; the current open state is not. */
-  /** The CURRENT search navigation's own reveal path (undefined when no
-   * reveal is granted). ONE request's answer — never the union. */
+  /** The CURRENT search navigation's own reveal path. */
   private searchRevealPathOwners(): SearchRevealPath | undefined {
-    const target = this.searchRevealedMessage()
-    return target === undefined ? undefined : this.revealPathFromAncestry(this.searchRevealAncestry(target))
+    return this.currentRevealResolution().searchPath
   }
 
-  /** The ONE-SHOT plan inspection's own reveal path (undefined when no lease
-   * or the user explicitly collapsed the located card). */
+  /** The ONE-SHOT plan inspection's own reveal path. */
   private planRevealPathOwners(): SearchRevealPath | undefined {
-    const target = this.planInspection?.message
-    if (target === undefined || this.expandedOverride.get(target) === false) return undefined
-    return this.revealPathFromAncestry(this.searchRevealAncestryFor(target))
+    return this.currentRevealResolution().planPath
   }
 
   /** Whether ONE request's path hides a row inside this Work span / cluster. */
@@ -12248,25 +12796,7 @@ export class TuiApp {
   }
 
   private temporaryRevealOwner(): SearchRevealPath | undefined {
-    // The plan inspection's one-shot presentation owns its own lease: its
-    // located card's hiding ancestors open exactly like a search navigation
-    // (the SAME reveal path resolution — never a second reveal owner).
-    // The plan inspection and the search navigation are INDEPENDENT temporary
-    // requests: both may hide different containers at the same time (a search
-    // the plan review temporarily parked, or a search that stays active while
-    // the review is suspended). The effective reveal path is the UNION of both
-    // requests' paths — one request never shadows the other, and each is
-    // released by its own owner.
-    const owners: TranscriptContainerOwner[] = []
-    const addOwners = (path: SearchRevealPath | undefined): void => {
-      for (const owner of path ?? []) {
-        if (owners.some(existing => sameTranscriptContainerOwner(existing, owner))) continue
-        owners.push(owner)
-      }
-    }
-    addOwners(this.planRevealPathOwners())
-    addOwners(this.searchRevealPathOwners())
-    return owners.length === 0 ? undefined : owners
+    return this.currentRevealResolution().unionPath
   }
 
   /** Whether one Work span is opened ONLY by the granted search reveal. */
@@ -12403,6 +12933,7 @@ export class TuiApp {
   private focusPreparingInsertionIndex(
     blocks: readonly TranscriptRenderBlock[],
     turn: number,
+    heldBackFinal: TranscriptMessage | undefined,
   ): number | undefined {
     let activityIndex = -1
     let lastTurnIndex = -1
@@ -12441,7 +12972,9 @@ export class TuiApp {
       }
       if (!('turn' in block.message) || block.message.turn !== turn) continue
       lastTurnIndex = index
-      lastTurnIsHeldBackFinal = block.message.kind === 'assistant' && block.containerPath === undefined
+      // Final identity, never "an assistant without containerPath": a raw
+      // fail-open/intermediate Assistant is NOT the held-back final.
+      lastTurnIsHeldBackFinal = heldBackFinal !== undefined && block.message === heldBackFinal
     }
     if (activityIndex === -1) return undefined
     // The held-back final assistant is the LAST row projectFocus emits for the
@@ -12454,7 +12987,11 @@ export class TuiApp {
     // preview next to its own turn instead.
     const last = blocks.at(-1)
     const trailingTurn = last === undefined ? undefined : this.focusLiveTurnOf(last)
-    return trailingTurn === undefined || trailingTurn === turn ? blocks.length : lastTurnIndex + 1
+    if (trailingTurn === undefined || trailingTurn === turn) return blocks.length
+    // A later OPEN turn keeps the preview next to its own turn. An independent
+    // trailing boundary of a COMPLETED/replay turn is a hard fence: fail open
+    // standalone AFTER it (the same placement TSP derives), never before it.
+    return this.turnActivities.get(trailingTurn)?.completed === false ? lastTurnIndex + 1 : blocks.length
   }
 
   /** Interleave Client-local cards only after canonical Work/Focus projection. */
@@ -12651,26 +13188,60 @@ export class TuiApp {
       if (block.kind === 'work') spans.push(block.span)
     }
     const turns = [...new Set(this.streamingToolPreviews.map(preview => preview.turn))].sort((a, b) => a - b)
+    // ONE projected raw-tail placement per pass: it does not depend on the
+    // preview turn, and every preview group must not rescan the window.
+    const liveTailPlacement = focusExpandedTurns === undefined
+      ? undefined
+      : focusLiveTailPlacement(this.messages, this.turnActivities)
+    const heldBackFinalByTurn = focusExpandedTurns === undefined
+      ? undefined
+      : focusHeldBackFinalByTurn(this.messages, this.turnActivities)
+    const liveTailRootTurn = liveTailPlacement === undefined || !('turn' in liveTailPlacement.rootOwner)
+      ? undefined
+      : liveTailPlacement.rootOwner.turn
     const pending: StreamingToolPreview[] = []
     for (const turn of turns) {
       const previews = this.streamingToolPreviewsForTurn(turn)
       if (previews.length === 0) continue
-      const owner = this.workPreparingOwner(turn, spans)
+      // Focus attaches a live call only to its still-open logical Turn root. A
+      // completed (or never-opened) Turn has NO valid owner: its stale preview
+      // fails open as one standalone row instead of updating a historical root.
+      if (focusExpandedTurns !== undefined && this.turnActivities.get(turn)?.completed !== false) {
+        pending.push(...previews)
+        continue
+      }
+      const owner = this.workPreparingOwner(turn, spans, focusExpandedTurns !== undefined, liveTailPlacement)
       if (owner.kind === 'pending-run') {
         // The previous run was closed by a Conversation / Context / Attention
         // boundary (or none exists yet): the call is a NEW Process run.
         if (focusExpandedTurns === undefined) {
           pending.push(...previews)
         } else if (focusExpandedTurns.has(turn)) {
-          const insertion = this.focusPreparingInsertionIndex(blocks, turn)
+          const insertion = this.focusPreparingInsertionIndex(blocks, turn, heldBackFinalByTurn?.get(turn))
           if (insertion !== undefined) {
+            // §3.3: Focus ancestry only while this Turn's PRIMARY projected
+            // region actually reaches the raw tail. A turn-less boundary, a
+            // replay fence or a later fail-open region of the same Turn keeps
+            // the live run standalone AFTER it; an exact trailing Work is
+            // handled by the Work branch above, never re-adopted here.
+            const containerPath = liveTailRootTurn === turn && liveTailPlacement?.workOwner === undefined
+              ? [{ kind: 'focus-root' as const, turn }]
+              : undefined
             blocks.splice(insertion, 0, {
               kind: 'streaming-tool-previews',
               turn,
               previews,
-              containerPath: [{ kind: 'focus-root', turn }],
+              ...(containerPath === undefined ? {} : { containerPath }),
             })
+          } else {
+            // Explicit §3.3 no-root fail-open: an expanded preview with no
+            // projected Activity root renders once standalone, never dropped.
+            pending.push(...previews)
           }
+        } else if (!blocks.some(block => block.kind === 'activity' && block.activity.turn === turn)) {
+          // A collapsed preview with no projected root cannot own the header
+          // Action slot: fail open standalone instead of silently dropping it.
+          pending.push(...previews)
         }
         continue
       }
@@ -12678,7 +13249,7 @@ export class TuiApp {
       const span = owner.span
       const workIndex = blocks.findIndex(block => block.kind === 'work' && block.span.owner === span.owner)
       if (workIndex < 0) {
-        if (focusExpandedTurns === undefined) pending.push(...previews)
+        pending.push(...previews)
         continue
       }
       const workBlock = blocks[workIndex]
@@ -12724,7 +13295,24 @@ export class TuiApp {
    * Otherwise the call starts a NEW run (`pending-run`) and must never be drawn
    * back across the closed boundary.
    */
-  private workPreparingOwner(turn: number, spans: readonly TranscriptWorkSpan[]): WorkPreparingOwner {
+  private workPreparingOwner(
+    turn: number,
+    spans: readonly TranscriptWorkSpan[],
+    focusMode: boolean,
+    focusPlacement?: { readonly rootOwner: TranscriptMessage; readonly workOwner?: TranscriptMessage },
+  ): WorkPreparingOwner {
+    if (focusMode) {
+      // Focus: the ACTUAL projected region tail decides. A later fail-open
+      // region of the same Turn may end in a canonical Work the projection did
+      // not materialize; that Work must never re-adopt the live call.
+      if (focusPlacement === undefined) return { kind: 'pending-run' }
+      const rootTurn = 'turn' in focusPlacement.rootOwner ? focusPlacement.rootOwner.turn : undefined
+      if (rootTurn !== turn) return { kind: 'pending-run' }
+      if (focusPlacement.workOwner === undefined) return { kind: 'pending-run' }
+      const span = spans.find(candidate => candidate.owner === focusPlacement.workOwner && candidate.turn === turn)
+      return span === undefined ? { kind: 'pending-run' } : { kind: 'trailing-run', span }
+    }
+    // Compact keeps its existing canonical-tail ownership rule.
     let trailing: TranscriptWorkSpan | undefined
     for (const span of spans) {
       if (span.turn === turn) trailing = span
@@ -12906,9 +13494,9 @@ export class TuiApp {
       // volatile inputs (live tail / displayed-subject running) stay
       // render-time and deliberately do not churn this signature — but every
       // structural fact the cached clock's `isLive` reads MUST be here, or a
-      // cached card keeps a stale liveness (e.g. a boundary with no proven
-      // point sidecar appended after an open span flips `trailing` without
-      // touching start/end).
+      // cached card keeps a stale liveness (e.g. a synthetic/untimed boundary
+      // row appended after an open span flips `trailing` without touching
+      // start/end).
       clock === undefined
         ? ''
         : `${clock.startedAt}\u0000${clock.endedAt ?? ''}\u0000${clock.open ? '1' : '0'}\u0000${clock.trailing ? '1' : '0'}`,
@@ -13031,15 +13619,20 @@ export class TuiApp {
     width: number,
   ): Component {
     if (block.kind === 'activity') {
+      // One logical current Turn owns ONE collapsed Action slot; a settled
+      // (or foreign/historical) root never receives a live Preparing summary.
+      const livePreparing = isFocusDisplayPreset(this.displayState.preset)
+        && !block.activity.completed
+        && !projectionExpanded.has(block.activity.turn)
+        ? compactPreparingSummary(this.streamingToolPreviewsForTurn(block.activity.turn))
+        : undefined
       return this.focusActivityComponentFor(
         block.owner,
         block.activity,
         projectionExpanded.has(block.activity.turn),
         this.compactActionPresentationFor(block.action),
         block.actionStats,
-        isFocusDisplayPreset(this.displayState.preset) && !projectionExpanded.has(block.activity.turn)
-          ? compactPreparingSummary(this.streamingToolPreviewsForTurn(block.activity.turn))
-          : undefined,
+        livePreparing,
       )
     }
     if (block.kind === 'work') {
@@ -17619,6 +18212,19 @@ export class TuiApp {
       } else {
         this.expandedOverride.set(message, true)
       }
+    } else if (isStandaloneCompactionDisclosure(message)) {
+      // The standalone card's surface default can be ON (fullscreen Full's
+      // master) or OFF (mouse-owned fullscreen Focus/Compact), so its click
+      // must flip the EFFECTIVE state. Writing `true` first would be a no-op
+      // under a bulk-ON master, and deleting a negative override would let the
+      // master reopen it — exactly the unclosable-card failure.
+      const expanded = this.effectiveMessageExpanded(message, this.expandBoundary(), this.userExpandBoundary())
+      if (expanded) {
+        this.expandedOverride.set(message, false)
+        if (revokesSearchReveal) this.suppressSearchReveal()
+      } else {
+        this.expandedOverride.set(message, true)
+      }
     } else if (this.expandedOverride.get(message) === true) {
       this.expandedOverride.delete(message)
       if (revokesSearchReveal) this.suppressSearchReveal()
@@ -19494,7 +20100,10 @@ export class TuiApp {
       setTheme: (name) => {
         if (app.disposed) return
         if (name === 'dark' || name === 'light') {
-          app.applyTheme(name)
+          // A live deliberate override: the palette install commits the intent,
+          // Auto invalidation, tracking and the plugin record BEFORE the theme
+          // observers can run, and no Host setting is written.
+          app.applyTheme(name, { value: name })
           return
         }
         // A registered plugin theme name: the runner resolves the palette
@@ -20880,8 +21489,9 @@ export class TuiApp {
    * not pollute each other). Both count: regular mode full-reveals ANY
    * expanded root. */
   private isInsideExpandedFocus(message: TranscriptMessage, boundary: number): boolean {
-    if (!isFocusDisplayPreset(this.displayState.preset) || !('turn' in message)) return false
-    const turn = message.turn
+    if (!isFocusDisplayPreset(this.displayState.preset)) return false
+    const turn = transcriptTurnOf(message)
+    if (turn === undefined) return false
     return this.focusExpandedTurns.has(turn) || this.isRegularCtrlOExpandedTurn(turn, boundary)
   }
 
@@ -21079,7 +21689,39 @@ export class TuiApp {
         || this.expandedOverride.get(message) === true
         || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message))
     }
-    return (message.kind === 'system' || message.kind === 'tool' || message.kind === 'compaction')
+    // A compaction row WITHOUT an admitted numeric turn is standalone control
+    // evidence (a real upstream `turn: null` transaction, or an unprovable
+    // fragment). Its per-card owner must agree with the card's actual click
+    // action: a granted search reveal first (a new navigation re-opens), then
+    // the explicit card choice INCLUDING false, then the surface default. The
+    // negative choice is what lets a click close the card while a bulk master
+    // stays ON; a bare OR of the master would make the card unclosable.
+    if (isStandaloneCompactionDisclosure(message)) {
+      if (!ignoreSearch && this.forcesMessageExpandedTemporarily(message)) return true
+      const override = this.expandedOverride.get(message)
+      if (this.fullscreen !== undefined) {
+        // Fullscreen keeps the card's explicit positive OR negative choice;
+        // the Full master is only the bulk default beneath it. Focus/Compact
+        // have no generic master for this card and start folded.
+        if (override !== undefined) return override
+        return this.transcriptDetailExpanded
+          && this.displayState.preset !== 'compact'
+          && !isFocusDisplayPreset(this.displayState.preset)
+      }
+      // Regular has ONE operable keyboard master for this card. A negative
+      // choice parked by a fullscreen click is not an active veto here: the
+      // master expansion must open it on the first press (a positive choice,
+      // e.g. a real search dismissal, may still open it while the master is
+      // off). The existing collapse normalization clears the parked override.
+      return this.transcriptDetailExpanded || override === true
+    }
+    // A numeric compaction keeps the existing recent-turn Context rule.
+    if (message.kind === 'compaction' && message.turn !== undefined) {
+      return message.turn >= boundary
+        || this.expandedOverride.get(message) === true
+        || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message))
+    }
+    return (message.kind === 'system' || message.kind === 'tool')
       && (message.turn >= boundary
         || this.expandedOverride.get(message) === true
         || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message)))
@@ -21143,7 +21785,9 @@ export class TuiApp {
           ? undefined
           : insideFocusSecondary || insideOpenWorkRun
             ? (this.fullscreen !== undefined ? 'click' : undefined)
-            : this.ordinaryFoldHint()
+            : isStandaloneCompactionDisclosure(message) && this.fullscreen !== undefined
+              ? 'click'
+              : this.ordinaryFoldHint()
     // The FULL-REVEAL flag for tool bodies (large diffs): true for the
     // per-card override AND for any REGULAR expanded root (the surface
     // contract — no mouse, so a capped diff would be unreadable); fullscreen
@@ -21414,7 +22058,9 @@ export class TuiApp {
       case 'thinking':
       case 'system':
         entry.text = message.text
-        entry.content = message.kind === 'user' || message.kind === 'assistant' ? message.content : undefined
+        entry.content = message.kind === 'user' || message.kind === 'assistant' || message.kind === 'system'
+          ? message.content
+          : undefined
         entry.displayBlocks = message.kind === 'assistant' ? message.displayBlocks : undefined
         entry.presentationRevision = message.kind === 'assistant' ? assistantPresentationRevision(message) : undefined
         entry.visualPresentationRevision = message.kind === 'assistant' ? assistantVisualPresentationRevision(message) : undefined
@@ -21478,7 +22124,11 @@ export class TuiApp {
       case 'thinking':
         return entry.text !== message.text || entry.running !== message.running
       case 'system':
+        // `content` is the image-bearing PTC Context's structured display
+        // projection: a new row (or a replaced content array) must rebuild it
+        // so stale thumbnails/occurrences never survive a source change.
         return entry.text !== message.text || entry.label !== message.label || entry.summary !== message.summary
+          || entry.content !== message.content
           || entry.senderDisplayName !== this.contextSenderDisplayNameOf(message)
       case 'tool':
         return entry.status !== message.status || entry.args !== message.args
@@ -21973,9 +22623,12 @@ export class TuiApp {
     if (message.kind === 'system') {
       // Form-aware surfaced Context: a known notice/relay/recall form owns a
       // standalone presentation (producer summary, Agent message, Session
-      // recall). Every other injected row — and every non-context system row —
-      // keeps the existing Context-injection / section-marker presentation.
-      if (isSurfacedContext(message)) {
+      // recall). An image-bearing PTC row is the exception: a foreign declared
+      // form must still keep its ordered structured media on the generic
+      // Context path (the specialized rows paint flat text only), and the
+      // malformed/form-bearing row stays independent because carriage already
+      // requires a genuinely absent form.
+      if (isSurfacedContext(message) && !isPtcImageContext(message)) {
         const kind = contextPresentationKind(message)
         const rowOptions = {
           message,
@@ -22011,20 +22664,35 @@ export class TuiApp {
         const label = sanitizedPhysicalLine(message.label)
         if (expanded) {
           row.addChild(new Text(color.textMuted(`${icon}Context injection ${label}`), 0, 0))
-          // Injected content stays dimmed like tool-card bodies: context is
-          // never mistaken for the assistant's actual output. XML-framed
-          // envelopes (the skill loader's `<skill_content>` body, the skill
-          // catalog and workspace instructions' `<system-reminder>` frame)
-          // render their parsed content line by line — never the raw tags
-          // (the same no-XML rule as the read/write/skill tool cards); a
-          // malformed skill envelope renders no body at all. Plain context
-          // text keeps the raw-body behavior.
-          const body = systemContextBody(message.text)
-          if (body === undefined) {
-            row.addChild(new Text(color.textDim(sanitizeDisplayText(message.text)), 0, 0))
+          if (isPtcImageContext(message)) {
+            // The producer's structured content is the ONE display authority
+            // for an image-bearing PTC Context: text and images render in
+            // their original order, the flat text (which carries the same
+            // markers) is never painted beside it, and each image keeps its
+            // real source-occurrence ordinal for the existing /view-image
+            // path. Loader-less hosts record a metadata-only occurrence and
+            // paint the attachment marker without starting a read.
+            row.addChild(this.renderBlockSequence(
+              message.content,
+              text => new Text(color.textDim(sanitizeDisplayText(text)), 0, 0),
+              message,
+            ))
           } else {
-            for (const line of body) {
-              row.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
+            // Injected content stays dimmed like tool-card bodies: context is
+            // never mistaken for the assistant's actual output. XML-framed
+            // envelopes (the skill loader's `<skill_content>` body, the skill
+            // catalog and workspace instructions' `<system-reminder>` frame)
+            // render their parsed content line by line — never the raw tags
+            // (the same no-XML rule as the read/write/skill tool cards); a
+            // malformed skill envelope renders no body at all. Plain context
+            // text keeps the raw-body behavior.
+            const body = systemContextBody(message.text)
+            if (body === undefined) {
+              row.addChild(new Text(color.textDim(sanitizeDisplayText(message.text)), 0, 0))
+            } else {
+              for (const line of body) {
+                row.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
+              }
             }
           }
         } else {
@@ -25024,7 +25692,12 @@ export class TuiApp {
    * normal submit uses) and lands its recall occurrence; the refusal and
    * unknown outcomes unlock the editor with the document intact.
    */
-  settleSubmission(attemptId: string, result: 'accepted' | 'not-accepted' | 'unknown'): void {
+  settleSubmission(
+    attemptId: string,
+    result: 'accepted' | 'not-accepted' | 'unknown',
+    officialRequestId?: string,
+    hostAccepted = true,
+  ): void {
     // A disposed surface never settles again. A STOPPED surface (a real
     // stop(), not the external editor's temporary suspension) still completes
     // the LOGICAL settlement — the hold is released and the submit input
@@ -25047,16 +25720,34 @@ export class TuiApp {
       // a refusal keeps its retained draft as the live document across the
       // round trip.
       if (result === 'accepted') {
+        if (hostAccepted) this.memoryRecall?.revokeDirectory()
+        // Feature History PR2-A: the process memory is a LOGICAL owner, not a
+        // physical effect, so its row commits now, in the same accepted
+        // stack as a live settlement. The deferred record then carries only
+        // the CLEAR that must wait for the re-presented screen.
+        if (hold.remember) this.memoryRecall?.remember(hold.text, officialRequestId)
         this.deferredAcceptedSettle = { text: hold.text, remember: hold.remember }
       }
       return
     }
     if (result === 'accepted') {
+      if (hostAccepted) this.memoryRecall?.revokeDirectory()
       // The accepted occurrence is what the editor's ↑ recall records. Order:
       // remember FIRST (the text is still available), then the clear.
       if (hold.remember) {
-        this.editor.addToHistory(hold.text.trim())
-        this.historyRecall.rememberAccepted(hold.text)
+        if (this.memoryRecall !== undefined) {
+          // A root merge can REMOVE a previously projected Host row (the same
+          // official rpcId). Rebuild the disposable editor mirror from the
+          // authoritative root instead of independently unshifting the new
+          // text, or ↑ would still consume the obsolete row.
+          this.memoryRecall.remember(hold.text, officialRequestId)
+          this.restoreEditorRecall(false)
+        } else {
+          this.editor.addToHistory(hold.text.trim())
+          this.historyRecall!.rememberAccepted(hold.text)
+        }
+      } else if (hostAccepted && this.memoryRecall !== undefined) {
+        this.restoreEditorRecall(true)
       }
       this.clearSubmittedDraft()
       this.resetEditorMode()
@@ -27576,17 +28267,64 @@ export class TuiApp {
    * an older loading/completed panel hidden beneath the new one waiting to
    * reappear.
    */
-  openModelPicker(component: Component & RowBudgetAware): () => void {
+  openModelPicker(component: Component & RowBudgetAware & { retireIfStale?(): void }): () => void {
+    if (this.disposed) {
+      component.dispose?.()
+      return () => {}
+    }
     // A new `/model` interaction retires any previous Team-disable confirmation
     // seat: that seat belongs to the previous interaction's exact capture.
     this.closeTeamDisableConfirmation()
     if (this.modelPickerComponent !== undefined) this.closeModelPicker()
+    // Retiring the previous panel can synchronously run a hide/dispose callback
+    // that mounts a NEWER panel. That newer owner already published its slot;
+    // this invocation must retire itself instead of overwriting it.
+    if (this.modelPickerComponent !== undefined) {
+      component.dispose?.()
+      return () => {}
+    }
     this.modelPickerComponent = component
-    this.mountModelPickerOverlay(component)
-    // The closer targets the CURRENT handle: a fullscreen screen swap
-    // remounts the SAME component behind a fresh handle, and the user's
-    // close must still reach it.
-    return () => this.closeModelPicker()
+    try {
+      this.mountModelPickerOverlay(component)
+    } catch (error) {
+      // A synchronous focus/blur callback inside the mount may already have
+      // superseded this component with a newer panel. Only clear the slot this
+      // mount still owns; never retire the newer owner.
+      if (this.modelPickerComponent === component) {
+        this.modelPickerComponent = undefined
+        this.modelPickerOverlay = undefined
+        this.modelPickerFrame = undefined
+      }
+      component.dispose?.()
+      throw error
+    }
+    // EXACT component closure: a fullscreen screen swap remounts the SAME
+    // component behind a fresh handle (the user's close must still reach it),
+    // while a stale closer from a replaced panel must never close panel B.
+    return () => {
+      if (this.modelPickerComponent !== component) return
+      this.closeModelPicker()
+    }
+  }
+
+  /**
+   * Retire the mounted `/model` panel when its captured Session subject (owner
+   * or generation) is no longer current. Called from the SAME synchronous
+   * publication-commit seams and generation reset as the History seat: before
+   * the new owner's first editable frame, not after an async notification.
+   * Presentation only — it closes THIS panel's input/mouse/mount/close
+   * eligibility and never cancels an admitted write, clears a business marker
+   * or touches a successor. Strictly non-throwing.
+   */
+  retireStaleModelPicker(): void {
+    if (this.disposed) return
+    const component = this.modelPickerComponent
+    if (component === undefined || component.retireIfStale === undefined) return
+    try {
+      component.retireIfStale()
+    } catch (error) {
+      this.routeTerminalSettlementFailure('model picker publication retirement', error)
+    }
   }
 
   /**
@@ -27764,6 +28502,15 @@ export class TuiApp {
         },
       },
     )
+    if (this.modelPickerComponent !== component) {
+      // A synchronous focus/blur callback during the physical mount started a
+      // newer model panel. This raw handle belongs to the retired one: drop its
+      // remount registration and hide it, but NEVER overwrite the newer
+      // owner's slot/close handle.
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return
+    }
     this.modelPickerOverlay = handle
   }
 
@@ -27789,6 +28536,123 @@ export class TuiApp {
     this.modelPickerOverlay = undefined
     this.modelPickerFrame = undefined
     this.modelPickerComponent = undefined
+    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
+    overlay?.hide()
+    component?.dispose?.()
+  }
+
+  /**
+   * Mount the `/preset` picker as a root-owned responsive capturing overlay.
+   * This is the panel's OWN slot beside `/model`: the host owns the responsive
+   * frame, the row-budget grant and the OverlayBroker registration/ownership;
+   * the component owns every local page/zone/scroll state and all business
+   * authority stays in the command.
+   *
+   * ONE logical overlay: mounting a new picker SUPERSEDES the previous one, and
+   * the returned closer is IDENTITY-SAFE — a stale adapter/async callback that
+   * still holds the old closer can never retire a later panel. A mount that
+   * throws releases the slot and the component before rethrowing, so the
+   * command can report a real error instead of leaving a ghost overlay.
+   */
+  openPresetPicker(component: Component & RowBudgetAware): () => void {
+    if (this.disposed) {
+      component.dispose?.()
+      return () => {}
+    }
+    if (this.presetPickerComponent !== undefined) this.closePresetPicker()
+    // Retiring the previous panel can synchronously run a hide/dispose callback
+    // that mounts a NEWER panel. That newer owner already published its slot;
+    // this invocation must retire itself instead of overwriting it.
+    if (this.presetPickerComponent !== undefined) {
+      component.dispose?.()
+      return () => {}
+    }
+    this.presetPickerComponent = component
+    try {
+      this.mountPresetPickerOverlay(component)
+    } catch (error) {
+      // A synchronous focus/blur callback inside the mount may already have
+      // superseded this component with a newer panel. Only clear the slot this
+      // mount still owns; never retire the newer owner.
+      if (this.presetPickerComponent === component) {
+        this.presetPickerComponent = undefined
+        this.presetPickerOverlay = undefined
+        this.presetPickerFrame = undefined
+      }
+      component.dispose?.()
+      throw error
+    }
+    return () => {
+      if (this.presetPickerComponent !== component) return
+      this.closePresetPicker()
+    }
+  }
+
+  /** Mount the `/preset` picker frame around its (retained) component. The
+   *  overlay is REMOUNTABLE: a fullscreen screen swap rebinds it without
+   *  disposing the component, so the query/page/selection/reading position are
+   *  preserved while the PHYSICAL frame is recreated at the live geometry. */
+  private mountPresetPickerOverlay(component: Component & RowBudgetAware): void {
+    const frame = this.createPresetPickerFrame(component)
+    if (this.presetPickerComponent !== component) {
+      // A synchronous setMaxRows/mount callback already superseded this panel
+      // before the physical mount: release the frame instead of stacking it
+      // over the newer owner.
+      frame.dispose?.()
+      return
+    }
+    this.presetPickerFrame = frame
+    const handle = this.showOverlayOnHost(
+      frame,
+      { width: 88, maxHeight: 28 },
+      {
+        remountable: true,
+        remount: (logical) => {
+          if (this.presetPickerComponent !== component) return
+          const next = this.createPresetPickerFrame(component)
+          this.rebindOverlayRaw(logical, next, { width: 88, maxHeight: 28 })
+          // Rebinding can synchronously run focus/blur callbacks that start a
+          // newer Preset panel; never overwrite the newer frame slot.
+          if (this.presetPickerComponent === component) this.presetPickerFrame = next
+        },
+      },
+    )
+    if (this.presetPickerComponent !== component) {
+      // A synchronous focus/blur callback during the physical mount started a
+      // newer Preset panel. This raw handle belongs to the retired one: drop its
+      // remount registration and hide it, but NEVER overwrite the newer
+      // owner's slot/close handle.
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return
+    }
+    this.presetPickerOverlay = handle
+  }
+
+  private createPresetPickerFrame(component: Component & RowBudgetAware): ResponsiveOverlayFrame {
+    // The design-language wide overlay step (long values/badges/detail column):
+    // min(terminal, 88×28), with the panel's own row-budget ladder below it.
+    const configuredWidth = 88
+    const configuredMaxHeight = 28
+    const geometryOf = (): ResponsiveOverlayGeometry => {
+      const width = Math.max(1, Math.min(this.terminal.columns, configuredWidth))
+      const maxHeight = Math.max(1, Math.min(this.terminal.rows, configuredMaxHeight))
+      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
+    }
+    return new ResponsiveOverlayFrame(component, geometryOf, geometry => {
+      component.setMaxRows?.(Math.max(1, geometry.maxHeight - 2))
+    })
+  }
+
+  /** Close the `/preset` picker for good: clear the slot and its remount
+   *  registration FIRST (a synchronous hide/teardown callback must already see
+   *  no owner), then hide the overlay and dispose the retained component once. */
+  private closePresetPicker(): void {
+    const overlay = this.presetPickerOverlay
+    const component = this.presetPickerComponent
+    this.presetPickerOverlay = undefined
+    this.presetPickerFrame = undefined
+    this.presetPickerComponent = undefined
     if (overlay !== undefined) this.overlayRemounts.delete(overlay)
     overlay?.hide()
     component?.dispose?.()
@@ -28072,6 +28936,9 @@ export class TuiApp {
         ].find(key => !JOB_LOCAL_FIND_RESERVED_KEYS.has(key))
         return leader === undefined ? '' : formatLeaderSequence(leader)
       },
+      isLocalKeyPreempted: (key) =>
+        this.keybindings.keysFor('app.exit.request').includes(key)
+        || this.keybindings.leaderMachine()?.leaderKey === key,
       focusComponent: (component) => screen.setFocus(component),
     })
     const screen = new TuiAltScreen(this.terminal, undefined, undefined, {
@@ -28084,13 +28951,6 @@ export class TuiApp {
       // reveal (and leaves a search whose row the frame could not show), so no
       // layout is ever mutated from inside `render()`.
       onFramePainted: () => panel.onFramePainted(),
-      // Phase 3B / B1-C: the header's Command summary / Copy All affordances AND
-      // the pinned Action Bar's Esc affordance are plain painted cells (no
-      // mouse-handling component), so their same-cell press/click arrives here
-      // as the panel's ONE chrome gesture and it re-proves the press-time
-      // painted identity before acting.
-      onCellPress: (x, y) => panel.onChromePress(x, y),
-      onCellClick: (x, y) => panel.onChromeClick(x, y),
     })
     const nativeCopyOnSelect = screen.getCopyOnSelect()
     screen.setLayoutRoot(panel)
@@ -28130,6 +28990,7 @@ export class TuiApp {
       // physical state.
       runSyncDisposalSteps('job workspace close', [
         finalizeOnce,
+        () => this.invalidateAutoThemeObservation(),
         () => screen.stop({ preserveScreen: true }),
         () => panel.dispose(),
         () => {
@@ -28153,6 +29014,7 @@ export class TuiApp {
     record = { token, screen, panel, returnScreen, returnFocus, finalizeOnce, close }
     this.jobWorkspace = record
     try {
+      this.invalidateAutoThemeObservation()
       this.leaveTerminalPresentation()
       assertStillOpening()
       returnScreen.stop({ preserveScreen: true })
@@ -28266,6 +29128,12 @@ export class TuiApp {
       ...(options.createComputerUsePage === undefined
         ? {}
         : { createComputerUsePage: options.createComputerUsePage }),
+      ...(options.createWebUiPage === undefined
+        ? {}
+        : { createWebUiPage: options.createWebUiPage }),
+      ...(options.createAcpAccessPage === undefined
+        ? {}
+        : { createAcpAccessPage: options.createAcpAccessPage }),
       // The clipboard capability stays the SAME Client-local `copySelection` the
       // rest of the surface already uses; the settlement re-proves THIS workspace
       // record before it may notify.
@@ -28389,6 +29257,17 @@ export class TuiApp {
       onResume: (sessionId) => {
         if (this.workspaceLease === record) options.onResume(sessionId)
       },
+      ...(options.onInspectorSelection === undefined ? {} : {
+        onInspectorSelection: (selection: SessionInspectorSelection | undefined) => {
+          if (this.workspaceLease === record) options.onInspectorSelection?.(selection)
+        },
+      }),
+      readMarkdown: (sessionId, signal) => {
+        if (this.disposed || record === undefined || this.workspaceLease !== record) {
+          return Promise.reject(new Error('the Session Workspace lease is no longer current'))
+        }
+        return options.readMarkdown(sessionId, signal)
+      },
       onClose: () => {
         record.close()
       },
@@ -28406,8 +29285,12 @@ export class TuiApp {
         },
       }),
       ...(options.onAddDirectory === undefined ? {} : {
-        onAddDirectory: (path: string, settle: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => {
-          if (this.workspaceLease === record) options.onAddDirectory?.(path, settle)
+        onAddDirectory: (
+          path: string,
+          settle: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
+          addOptions?: import('./app/command/session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
+        ) => {
+          if (this.workspaceLease === record) options.onAddDirectory?.(path, settle, addOptions)
         },
       }),
       // PR3: an absent browse capability stays absent — never a fabricated
@@ -28439,9 +29322,13 @@ export class TuiApp {
     })
     const owns = (): boolean => !this.disposed && !disposed && this.workspaceLease === record
     return {
-      setSnapshot: (snapshot, initialQuery) => {
+      setSnapshot: (snapshot, options) => {
         if (!owns()) return
-        panel.setSnapshot(snapshot, initialQuery === undefined ? undefined : { initialQuery })
+        const normalized = typeof options === 'string' ? { initialQuery: options } : options
+        panel.setSnapshot(snapshot, normalized === undefined ? undefined : {
+          ...(normalized.initialQuery === undefined ? {} : { initialQuery: normalized.initialQuery }),
+          ...(normalized.inspectorOnly === true ? { inspectorOnly: true } : {}),
+        })
       },
       updateWorkspaces: (frame) => {
         if (!owns()) return
@@ -28595,6 +29482,7 @@ export class TuiApp {
       if (finalized) return
       runSyncDisposalSteps('workspace close', [
         finalizeOnce,
+        () => this.invalidateAutoThemeObservation(),
         () => screen.stop({ preserveScreen: true }),
         () => panel.dispose?.(),
         () => {
@@ -28622,6 +29510,7 @@ export class TuiApp {
     record = { kind, token, screen, panel, returnScreen, returnFocus, finalizeOnce, close }
     this.workspaceLease = record
     try {
+      this.invalidateAutoThemeObservation()
       if (!preserveTerminalPresentation) this.leaveTerminalPresentation()
       assertStillOpening()
       returnScreen.stop({ preserveScreen: true })
@@ -28724,41 +29613,33 @@ export class TuiApp {
   }
 
   /**
-   * A screen hand-off has COMPLETED — a fullscreen swap, a workspace open, or a return to
-   * the surface a workspace paused. The observation that belonged to the previous screen
-   * died with it (`TuiBase.stop()` releases its probe), so the surface that now owns the
-   * terminal re-samples ONCE when the latest DELIBERATE selection still follows the
-   * terminal. Every hand-off calls this, not only the return path: otherwise a palette
-   * would stay stale until some later report that a terminal may never send. The screen
-   * identity check is kept — a stale answer must never colour the new screen — and the
-   * re-sample awaits the abandoned observation first, so it starts a FRESH one.
+   * A screen hand-off has COMPLETED — a fullscreen swap, a workspace open/close,
+   * a surface stop/start or the external-editor resume. The observation that
+   * belonged to the released presentation was invalidated synchronously at the
+   * physical-loss seam (its epoch can never commit), so the surface that now
+   * owns the terminal delivers the ONE still-current demand. No unfinished
+   * demand means no lifecycle query.
    */
   private completeScreenHandoff(): void {
-    if (!this.themeFollowsTerminal()) return
-    const abandoned = this.autoDetectScreen !== undefined && this.autoDetectScreen !== this.activeScreen
-    if (!abandoned && !this.themeResamplePending) return
-    this.themeResamplePending = false
-    this.resampleTerminalTheme()
-  }
-
-  /** Re-issue the single terminal background observation for the CURRENT screen, fenced
-   *  on the runtime-owned intent like every other detection. */
-  private resampleTerminalTheme(): void {
-    const owned = this.events.runOwned
-    if (owned === undefined) return
-    owned('theme autodetect', async () => {
-      // The observation issued for the screen that just went away may still be settling;
-      // await it so the call below starts a FRESH observation on the screen that now owns
-      // the terminal instead of joining the dead one.
-      const abandoned = this.autoDetectInFlight
-      if (abandoned !== undefined) await abandoned
-      if (this.disposed || !this.themeFollowsTerminal()) return
-      await this.autoDetectTheme({ shouldApply: () => this.themeFollowsTerminal() })
-    }, {
-      onError: (error) => {
-        if (!this.disposed) this.notify(`theme detection failed: ${safeErrorMessage(error)}`, 'error')
-      },
-    })
+    // The new presentation really owns the terminal again: only NOW may a parked
+    // observation be admitted/committed.
+    this.autoThemePresentationReady = true
+    if (!this.autoThemeEligible()) {
+      if (this.disposed || !this.themeFollowsTerminal() || themeOptOut()) {
+        this.autoThemePending = false
+        this.autoThemePendingTrigger = undefined
+      }
+      return
+    }
+    if (this.autoThemeFlight !== undefined) {
+      // The released presentation's observation is still settling; its settle
+      // point starts the ONE pending follow-up on the screen that owns input.
+      this.autoThemePending = true
+      this.autoThemePendingTrigger = 'demand'
+      return
+    }
+    if (!this.autoThemePending) return
+    this.startOwnedAutoThemeFlight()
   }
 
   /**
@@ -29323,26 +30204,204 @@ export class TuiApp {
    * a scheme report, the plugin-unload fallback).
    */
   private themeIntent: string | undefined
-  /**
-   * Whether an observation was released by a hand-off the completion point CANNOT detect.
-   * Every ordinary hand-off (a fullscreen swap, a workspace open/close) stops a DIFFERENT
-   * screen object, so `completeScreenHandoff()` sees the identity change SYNCHRONOUSLY —
-   * before the abandoned observation's continuation runs. The external-editor suspend
-   * restarts the SAME screen object, so only it re-arms this latch explicitly.
-   */
-  private themeResamplePending = false
-  /** The screen the in-flight terminal observation belongs to. A screen hand-off kills it
-   *  (its stop() releases the probe), so the resumed screen must know to re-sample. */
-  private autoDetectScreen: TuiMainScreen | TuiAltScreen | undefined
+
+  /** Commit one deliberate selection. The intent and the tenure are ONE runtime
+   *  fact: leaving `auto` retires the tenure's background/hint evidence and any
+   *  uncommitted detection immediately; re-entering it starts a fresh tenure.
+   *  Repeated `auto` confirmations stay in the SAME tenure (the confirmed
+   *  background is a retention basis for a later timeout), while the selection
+   *  revision bump makes the next detection a fresh demand. */
+  private commitThemeSelection(value: string): void {
+    this.themeSelectionRevision += 1
+    const wasAuto = this.themeIntent === 'auto'
+    this.themeIntent = value
+    if (value === 'auto') {
+      if (!wasAuto || this.autoThemeTenure === undefined) this.autoThemeTenure = {}
+      return
+    }
+    this.autoThemeTenure = undefined
+    this.autoThemePending = false
+    this.autoThemePendingTrigger = undefined
+    // Any flight still running now belongs to a tenure that no longer exists.
+    this.autoThemeDemandRevision += 1
+  }
 
   /** Record one deliberate theme selection (see {@link themeFollowsTerminal}). */
   noteThemeSelection(value: string): void {
-    this.themeIntent = value
+    this.commitThemeSelection(value)
   }
 
   /** Whether the latest deliberate selection still follows the terminal (`auto`). */
   themeFollowsTerminal(): boolean {
     return this.themeIntent === 'auto'
+  }
+
+  /** Whether an automatic observation may be admitted at all: the live selection
+   *  still follows the terminal, the environment did not opt out, and the surface
+   *  actually owns a live presentation. */
+  private autoThemeEligible(): boolean {
+    return !this.disposed && !this.surfaceStopped && this.autoThemePresentationReady
+      && this.themeFollowsTerminal() && !themeOptOut()
+  }
+
+  /** Register the ONE latest admitted demand. A superseded flight is detected by
+   *  the revision mismatch at its settle point; no per-event queue is kept. */
+  private registerAutoThemeDemand(trigger: 'report' | 'demand'): void {
+    if (!this.autoThemeEligible()) return
+    this.autoThemeDemandRevision += 1
+    if (trigger === 'report' || this.autoThemePendingTrigger === undefined) {
+      this.autoThemePendingTrigger = trigger
+    }
+    this.autoThemePending = true
+  }
+
+  /** Invalidate the observation that belonged to a presentation that is being
+   *  released. It can never commit (a newer epoch), while the still-current
+   *  demand is delivered at the hand-off completion point. */
+  private invalidateAutoThemeObservation(): void {
+    this.autoThemePresentationReady = false
+    this.autoThemePresentationEpoch += 1
+    if (this.autoThemeTenure !== undefined) this.autoThemeTenure.hint = undefined
+    if (this.autoThemeFlight !== undefined || this.autoThemePending) {
+      if (this.themeFollowsTerminal()) {
+        this.autoThemePending = true
+        this.autoThemePendingTrigger = 'demand'
+      }
+    }
+  }
+
+  /** Whether the managed graphics handle can hold the SAME per-screen OSC 11
+   *  probe (SIXEL / Zellij negotiated): a live report's first narrow call is then
+   *  only a drain of that possibly-shared old probe. */
+  private autoThemeUsesSharedBackgroundProbe(): boolean {
+    const graphics = this.graphics
+    return graphics !== undefined && (graphics.mode === 'sixel' || graphics.mode === 'zellij-negotiated')
+  }
+
+  private autoThemeObservationCurrent(flight: {
+    readonly revision: number
+    readonly screen: TuiMainScreen | TuiAltScreen
+    readonly epoch: number
+  }): boolean {
+    return !this.disposed
+      && this.themeFollowsTerminal()
+      && !themeOptOut()
+      && this.activeScreen === flight.screen
+      && this.autoThemePresentationEpoch === flight.epoch
+      && this.autoThemeDemandRevision === flight.revision
+  }
+
+  /** Start the ONE app-owned observation for the latest demand. The factory is
+   *  invoked synchronously so the owner slot is established before any await. */
+  private startAutoThemeFlight(): Promise<void> {
+    if (!this.autoThemeEligible()) {
+      // A temporary presentation loss parks the still-valid demand; only a
+      // retired intent (manual/opt-out/dispose) discards it.
+      if (this.disposed || !this.themeFollowsTerminal() || themeOptOut()) {
+        this.autoThemePending = false
+        this.autoThemePendingTrigger = undefined
+      }
+      return Promise.resolve()
+    }
+    const flight = {
+      revision: this.autoThemeDemandRevision,
+      selectionRevision: this.themeSelectionRevision,
+      screen: this.activeScreen,
+      epoch: this.autoThemePresentationEpoch,
+      drain: this.autoThemePendingTrigger === 'report' && this.autoThemeUsesSharedBackgroundProbe(),
+    }
+    this.autoThemePending = false
+    this.autoThemePendingTrigger = undefined
+    this.autoThemeFlight = flight
+    const promise = this.runAutoThemeFlight(flight)
+    if (this.autoThemeFlight === flight) this.autoThemeFlightPromise = promise
+    return promise
+  }
+
+  /** Start a follow-up observation through the app-owned task entry (a report
+   *  or hand-off start, never the boot/settings caller's boundary). */
+  private startOwnedAutoThemeFlight(): void {
+    const owned = this.events.runOwned
+    if (owned === undefined) return
+    owned('theme autodetect', () => this.startAutoThemeFlight(), {
+      onError: (error) => {
+        if (!this.disposed) this.notify(`theme detection failed: ${safeErrorMessage(error)}`, 'error')
+      },
+    })
+  }
+
+  private async runAutoThemeFlight(flight: {
+    readonly revision: number
+    readonly screen: TuiMainScreen | TuiAltScreen
+    readonly epoch: number
+    readonly drain: boolean
+  }): Promise<void> {
+    try {
+      // §4.4: on a live report the graphics owner may already hold the same
+      // per-screen probe; the first call only drains it and its colour is never
+      // a palette decision. The one committable sample follows on the now-
+      // current screen.
+      if (flight.drain) {
+        await flight.screen.queryTerminalBackgroundColor({ timeoutMs: 800 })
+        if (!this.autoThemeObservationCurrent(flight)) return
+      }
+      const background = await flight.screen.queryTerminalBackgroundColor({ timeoutMs: 800 })
+      if (!this.autoThemeObservationCurrent(flight)) return
+      this.commitAutoThemeObservation(background)
+    } finally {
+      if (this.autoThemeFlight === flight) {
+        this.autoThemeFlight = undefined
+        this.autoThemeFlightPromise = undefined
+        this.followUpAutoThemeObservation()
+      }
+    }
+  }
+
+  /** Apply the §4.2 decision table to ONE current observation. A cancelled or
+   *  superseded observation never reaches this method, so `undefined` here is a
+   *  real timeout. */
+  private commitAutoThemeObservation(background: { r: number; g: number; b: number } | undefined): void {
+    if (!this.autoThemeEligible()) return
+    const tenure = this.autoThemeTenure ?? (this.autoThemeTenure = {})
+    let family: 'dark' | 'light' | undefined
+    if (background !== undefined) {
+      family = detectThemeFromBackground(background)
+      tenure.background = family
+    } else {
+      // A confirmed background outranks a contradicting hint/environment; a
+      // scheme-only terminal falls back to its latest live report.
+      family = tenure.background ?? tenure.hint ?? detectThemeFromColorFgBg()
+    }
+    if (family === undefined) return
+    // The live palette owner is the REAL installed fact: a matching app id is
+    // not enough (another surface/test may have changed the process palette),
+    // and a custom palette must be replaced by the detected family.
+    const installed = currentPalette === darkColors ? 'dark' : currentPalette === lightColors ? 'light' : undefined
+    if (this.currentThemeId === family && installed === family) return
+    this.applyTheme(family)
+  }
+
+  /** Queue the ONE follow-up observation for a demand that arrived while a
+   *  flight was running (or whose flight was released). A microtask is a
+   *  scheduling boundary, not a retry timer: no new event means no new flight. */
+  private followUpAutoThemeObservation(): void {
+    if (!this.autoThemePending) return
+    queueMicrotask(() => {
+      if (!this.autoThemePending || this.autoThemeFlight !== undefined) return
+      if (!this.autoThemeEligible()) return
+      this.startOwnedAutoThemeFlight()
+    })
+  }
+
+  /** A live scheme report is a change HINT, never a palette decision. It records
+   *  the current presentation's hint and makes the latest demand supersede any
+   *  uncommitted observation. A fixed theme/opt-out admits nothing. */
+  private handleTerminalColorSchemeReport(scheme: 'dark' | 'light'): void {
+    if (!this.autoThemeEligible()) return
+    const tenure = this.autoThemeTenure ?? (this.autoThemeTenure = {})
+    tenure.hint = scheme
+    this.registerAutoThemeDemand('report')
+    if (this.autoThemeFlight === undefined) this.startOwnedAutoThemeFlight()
   }
 
   /** Push the runtime facts of an open Settings workspace back through its pull
@@ -29359,9 +30418,27 @@ export class TuiApp {
    * re-renders from its semantic state with the NEW palette: header,
    * footer, dock, todo panel, queue pane, busy indicator, messages, and
    * the editor. (Overlays like settings construct their theme per open, so
-   * they pick up the new palette on their next render too.) */
-  applyTheme(theme: 'dark' | 'light'): void {
-    setTheme(theme)
+   * they pick up the new palette on their next render too.)
+   * An optional DELIBERATE selection commits its intent before the observers. */
+  applyTheme(theme: 'dark' | 'light', selection?: { readonly value: string }): void {
+    this.installThemePalette(theme, undefined, selection, undefined)
+  }
+
+  /**
+   * The ONE palette-install transaction. The palette/runtime state is installed
+   * first (a failure here must never steal the previous intent); a DELIBERATE
+   * selection then commits the intent, Auto tenure, tracking and plugin record
+   * BEFORE the observer/repaint callbacks, so a callback that synchronously
+   * chooses a newer theme already sees — and wins over — the committed
+   * selection. A derived apply passes no selection and records no intent.
+   */
+  private installThemePalette(
+    theme: 'dark' | 'light' | 'custom',
+    custom: ColorPalette | undefined,
+    selection: { readonly value: string } | undefined,
+    pluginName: string | undefined,
+  ): void {
+    setTheme(theme, custom)
     // Phase 4: track the current theme id (the advanced host-state
     // facade's getTheme).
     this.currentThemeId = theme
@@ -29372,6 +30449,11 @@ export class TuiApp {
     // outlet refresh reads the revision from the store, so the order
     // matters (F-14 — a theme switch must re-bake extension ANSI).
     this.extensionHost?.updateSurface({ themeId: theme, themeRevision: this.themeRevision })
+    this.activePluginThemeName = pluginName
+    if (selection !== undefined) {
+      this.commitThemeSelection(selection.value)
+      this.trackTerminalTheme(false)
+    }
     // A throwing observer must not abort the switch: the repaint runs whatever
     // the observers did, and the first observer failure is reported afterwards.
     try {
@@ -29379,6 +30461,9 @@ export class TuiApp {
     } finally {
       this.repaintAllSurfaces()
     }
+    // The plugin RECORD and the deliberate intent are runtime facts the open
+    // Settings workspace projects; refresh its pull snapshot after the commit.
+    if (pluginName !== undefined || selection !== undefined) this.refreshSettingsWorkspaceFacts()
   }
 
   /** The theme identity the surface is currently painted with (`dark`, `light`
@@ -29416,18 +30501,8 @@ export class TuiApp {
   }
 
   /** Apply a resolved custom palette and repaint everything. */
-  applyPalette(palette: ColorPalette): void {
-    setTheme('custom', palette)
-    // Phase 4: track the current theme id.
-    this.currentThemeId = 'custom'
-    this.themeRevision += 1
-    // Same ordering as applyTheme (F-14).
-    this.extensionHost?.updateSurface({ themeId: 'custom', themeRevision: this.themeRevision })
-    try {
-      this.notifyThemeChanged()
-    } finally {
-      this.repaintAllSurfaces()
-    }
+  applyPalette(palette: ColorPalette, selection?: { readonly value: string }): void {
+    this.installThemePalette('custom', palette, selection, undefined)
   }
 
   /** Apply a PLUGIN theme palette and remember which plugin theme is the
@@ -29435,18 +30510,8 @@ export class TuiApp {
    * hook consults {@link activePluginTheme} and restores the builtin
    * fallback — a gone plugin must not leave its palette on screen (the
    * review's P2). */
-  applyPluginPalette(name: string, palette: ColorPalette): void {
-    // The record must describe the palette really ON SCREEN: `applyPalette` is the
-    // fallible step (a malformed contribution palette throws in the palette
-    // normalisation BEFORE any state changes), and a recorded-but-never-applied
-    // theme would make its later unload force the builtin dark fallback over a
-    // theme the user has selected since (a stored `auto`, for instance). Nothing
-    // reads this record during the apply itself.
-    this.applyPalette(palette)
-    this.activePluginThemeName = name
-    // The plugin RECORD is part of the runtime fact and is assigned only once the
-    // palette is really live, so the projection follows it here as well.
-    this.refreshSettingsWorkspaceFacts()
+  applyPluginPalette(name: string, palette: ColorPalette, selection?: { readonly value: string }): void {
+    this.installThemePalette('custom', palette, selection, name)
   }
 
   /** Drop the plugin-theme selection (a builtin or custom-file theme is
@@ -29485,6 +30550,11 @@ export class TuiApp {
     this.renderFooter()
     this.working.refresh()
     this.editor.invalidate()
+    // A leased workspace can own its own ANSI-baked components (notably the
+    // Session Reader's Markdown). Its invalidate() is the existing per-open
+    // seam; without it a palette switch repaints chrome but leaves the body in
+    // the previous palette.
+    this.workspaceLease?.panel.invalidate?.()
     // The open Settings workspace projects the runtime fact from a PULL snapshot: a
     // palette change must reach it at the moment it happens, not at the next explicit
     // refresh (`R`) or settlement.
@@ -29493,71 +30563,42 @@ export class TuiApp {
   }
 
   /**
-   * Observe the terminal's default BACKGROUND (one narrow OSC 11 query through
-   * the screen's `queryTerminalBackgroundColor`) and apply the palette matching
-   * it, with the kimi detection chain: colour-opt-out environments (NO_COLOR /
-   * FORCE_COLOR=0 / CI) stay dark without querying; a terminal that never
-   * answers falls back to COLORFGBG (VT100/xterm convention); a terminal with
-   * neither leaves the current theme untouched.
+   * Request the terminal-background observation for the CURRENT Auto intent.
+   * This is the ONE entry every production selection uses (boot restore, the
+   * Settings theme row, the reload re-apply and the hand-off completion point).
    *
-   * The observation targets the screen that OWNS the terminal input handler
-   * (the alt screen in fullscreen mode): a query on the stopped main screen
-   * would have its reply swallowed by the alt screen's consumer and time out,
-   * silently turning `auto` into a no-op.
-   *
-   * Concurrent calls COALESCE onto one shared in-flight observation, and the
-   * settled result is dropped when the active screen changed while it was in
-   * flight (a Main↔Fullscreen switch must not colour the new screen from the
-   * old one's observation). The LATEST {@link AutoDetectOptions.shouldApply}
-   * guard is consulted at settle time, so a late result can never override a
-   * newer explicit theme choice.
-   * @param options.shouldApply - returns false to drop the settled result
-   *   instead of applying it (default: always apply).
+   * A call merges onto the running observation when no new deliberate selection
+   * happened since it started (ordinary concurrent sampling never issues a
+   * second OSC 11). A selection revision change — or any live report — makes the
+   * previous observation non-current: it drains without committing and exactly
+   * one follow-up observation reads the latest screen/intent/hint. Boot/settings
+   * callers keep their existing `runDetached`/`detach` boundary; report/hand-off
+   * follow-ups use the app-owned task entry.
    */
-  async autoDetectTheme(options?: { shouldApply?: () => boolean }): Promise<void> {
-    if (themeOptOut() || this.disposed) return
-    if (options?.shouldApply !== undefined) this.autoDetectGuard = options.shouldApply
-    if (this.autoDetectInFlight === undefined) {
-      this.autoDetectScreen = this.activeScreen
-      this.autoDetectInFlight = this.runAutoDetect().finally(() => {
-        this.autoDetectInFlight = undefined
-        this.autoDetectScreen = undefined
-        this.autoDetectGuard = undefined
-      })
-    }
-    return this.autoDetectInFlight
-  }
-
-  private async runAutoDetect(): Promise<void> {
-    const screen = this.activeScreen
-    const background = await screen.queryTerminalBackgroundColor({ timeoutMs: 800 })
-    if (this.disposed) return
-    // The observation belongs to the screen that owned the terminal when it was
-    // issued: after a Main↔Fullscreen switch its result is about a screen the
-    // user is no longer looking at, so it must not colour the new one.
-    if (this.activeScreen !== screen) {
-      // The screen that owned the observation is gone (its stop() released the probe), so
-      // the answer can never be trusted. It is NOT re-armed here: the hand-off that stopped
-      // the screen already ran `completeScreenHandoff()` synchronously (before this
-      // continuation) and scheduled the re-sample then. Latching it again would leave a
-      // stale flag that fires an unnecessary query at the next hand-off.
+  async autoDetectTheme(): Promise<void> {
+    if (!this.autoThemeEligible()) {
+      // Park a real demand while the screen presentation is unavailable; the
+      // hand-off completion point delivers it exactly once. A retired intent is
+      // never revived.
+      if (!this.disposed && this.themeFollowsTerminal() && !themeOptOut()) {
+        this.autoThemeDemandRevision += 1
+        this.autoThemePendingTrigger = 'demand'
+        this.autoThemePending = true
+      }
       return
     }
-    // A newer DELIBERATE selection owns the surface: the runtime owner's intent
-    // outranks this answer whatever guard the caller passed, because the persisted
-    // document can still read `auto` while an explicit choice's write is in flight.
-    // NO recorded intent keeps the documented default (a direct caller's answer
-    // applies) — `themeIntent` is only ever written by a real selection.
-    if (this.themeIntent !== undefined && !this.themeFollowsTerminal()) return
-    const guard = this.autoDetectGuard
-    const apply = (): boolean => guard === undefined || guard()
-    const rgb = background
-    if (rgb !== undefined) {
-      if (apply()) this.applyTheme(detectThemeFromBackground(rgb))
+    const running = this.autoThemeFlight
+    if (running !== undefined && running.selectionRevision === this.themeSelectionRevision && !this.autoThemePending) {
+      await this.autoThemeFlightPromise ?? Promise.resolve()
       return
     }
-    const fromEnv = detectThemeFromColorFgBg()
-    if (fromEnv !== undefined && apply()) this.applyTheme(fromEnv)
+    this.registerAutoThemeDemand('demand')
+    if (running !== undefined) {
+      // A newer demand supersedes it; its settle starts the ONE follow-up.
+      await this.autoThemeFlightPromise ?? Promise.resolve()
+      return
+    }
+    await this.startAutoThemeFlight()
   }
 
   /**
@@ -29566,9 +30607,9 @@ export class TuiApp {
    * owns the terminal writes the mode; a stopped screen records the flag so its
    * next start restores the right mode). The initial sample comes exclusively
    * from {@link autoDetectTheme}, so enabling tracking never re-queries the
-   * terminal. Reported schemes fan out to the {@link onTerminalThemeChange}
-   * listeners (which guard whether to apply, typically against the persisted
-   * `auto` preference). Idempotent.
+   * terminal. A report is a change HINT: it supersedes any uncommitted
+   * observation and triggers ONE background re-observation while the live
+   * selection still follows the terminal. Idempotent.
    * @param following - whether reported scheme changes should keep arriving.
    */
   trackTerminalTheme(following: boolean): void {
@@ -29582,25 +30623,6 @@ export class TuiApp {
     // lease ended. Job and Settings are the two leases.
     this.jobWorkspace?.screen.setTerminalColorSchemeNotifications(following)
     this.workspaceLease?.screen.setTerminalColorSchemeNotifications(following)
-  }
-
-  /**
-   * Register a live terminal-theme listener (colour-scheme reports). The
-   * listener is registered on EVERY screen: reports arrive only at the
-   * screen that owns the terminal input handler (the alt screen in
-   * fullscreen mode), so the registrations never double-fire. The caller
-   * guards whether to apply (typically: only while the persisted preference
-   * is `auto`).
-   * @param listener - receives the detected palette family.
-   * @returns a disposer.
-   */
-  onTerminalThemeChange(listener: (theme: 'dark' | 'light') => void): () => void {
-    this.terminalSchemeListeners.add(listener)
-    this.refreshSchemeRegistrations()
-    return () => {
-      this.terminalSchemeListeners.delete(listener)
-      this.refreshSchemeRegistrations()
-    }
   }
 
   /** (Re)register the scheme-report fan-out on every screen. */
@@ -29626,7 +30648,7 @@ export class TuiApp {
         // composited: a semi-transparent picture must never keep blending over the
         // previous background. (No SIXEL handle: nothing to do.)
         (this.graphics?.mode === 'sixel' || this.graphics?.mode === 'zellij-negotiated') && this.graphics.resample()
-        for (const listener of [...this.terminalSchemeListeners]) listener(scheme)
+        this.handleTerminalColorSchemeReport(scheme)
       }))
     }
   }

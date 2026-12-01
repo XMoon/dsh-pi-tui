@@ -129,6 +129,25 @@ class AcpRawClient {
     })
   }
 
+  /**
+   * Collect every frame that arrives inside a bounded window. The read-only
+   * projections of a shared Session are legitimate notifications, so a step
+   * that proves "no RESPONSE" drains frames instead of requiring silence.
+   */
+  async drain(windowMs) {
+    const frames = this.queue.splice(0, this.queue.length)
+    const deadline = Date.now() + windowMs
+    for (;;) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return frames
+      try {
+        frames.push(await this.next(remaining))
+      } catch {
+        return frames
+      }
+    }
+  }
+
   async initialize(id) {
     this.send({ jsonrpc: '2.0', id, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } })
     return await this.next()
@@ -158,9 +177,15 @@ async function openAcpClient(scopeDir) {
   }
 }
 
-function sendRequest(client, id, method, params) {
+async function sendRequest(client, id, method, params) {
   client.send({ jsonrpc: '2.0', id, method, params })
-  return client.next(120_000)
+  for (;;) {
+    const message = await client.next(120_000)
+    // Standard notifications never stand in for the control response.
+    if (message?.method === 'session/update') continue
+    if (message?.id === id && (message.result !== undefined || message.error !== undefined)) return message
+    assert(false, `PO-3B: unexpected message while awaiting control response ${String(id)}: ${JSON.stringify(message).slice(0, 300)}`)
+  }
 }
 
 /** Read this connection's messages until the response for `id` arrives. */
@@ -168,7 +193,9 @@ async function readUntilResponse(client, id, notifications) {
   for (;;) {
     const message = await client.next(180_000)
     if (message?.method === 'session/update') {
-      notifications.push(message.params)
+      // The baseline command catalog is an independent standard notification,
+      // not turn output and not a response.
+      if (message.params?.update?.sessionUpdate !== 'available_commands_update') notifications.push(message.params)
       continue
     }
     // The SDK's cooperative cancellation of an outgoing reverse request (a
@@ -387,7 +414,9 @@ export async function runAcpPo3bCancelApproval(context) {
       'C01: the TUI message to be committed inside its held step', 120_000)
     const idleCancelWindow = (hostSessionEvents(dshHome, sessionA) ?? []).length
     conn1.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sessionA } })
-    assert(await conn1.silent(1_000), 'C01: an idle cancel notification carries no response')
+    const earlyC01 = await conn1.drain(1_000)
+    assert(earlyC01.every(frame => frame?.method !== undefined),
+      `C01: an idle cancel notification carries no response (got ${JSON.stringify(earlyC01.find(frame => frame?.method === undefined))})`)
     assert((hostSessionEvents(dshHome, sessionA) ?? []).every(event =>
       !(event.type === 'agent/inbox/spliced' && event.data?.outcome === 'canceled')),
     'C01: an idle cancel must not remove any Host message')
@@ -539,9 +568,18 @@ export async function runAcpPo3bCancelApproval(context) {
       && abortedEnd.data?.reason?.kind === 'aborted'
       && abortedEnd.data?.reason?.reason?.kind === 'user'
       && runningResponse?.result?.stopReason === 'cancelled'
+    // Transient contract: the delivered provisional bytes ARE the interrupted
+    // committed block (one provider delta, no re-sent commit), and they were
+    // drained BEFORE the cancelled answer.
+    const runningChunkText = runningChunks.map(chunk => chunk?.update?.content?.text ?? '').join('')
+    const interruptedText = (interruptedCommitted[0]?.data?.message?.content ?? [])
+      .filter(block => block?.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('')
     const cancelDrainBeforeStop = runningCancelExactTurn
-      && runningChunks.length === interruptedCommitted.length
+      && interruptedCommitted.length === 1
       && runningChunks.length > 0
+      && runningChunkText === interruptedText
 
     // C05's aborted turn never consumed the barrier; release it so the natural
     // turn below runs to completion.
@@ -807,7 +845,8 @@ export async function runAcpPo3bCancelApproval(context) {
         // this connection before the held approval is released.
         qConn.send({ jsonrpc: '2.0', id: 4, method: 'session/list', params: {} })
         const q2Probe = await readUntilResponse(qConn, 4, q2Notifications)
-        assert(q2Probe?.error?.data?.code === 'LOCAL_ACP_SESSION_NOT_READY', 'Q2: connection advanced past cancel')
+        assert(Array.isArray(q2Probe?.result?.sessions) || q2Probe?.error !== undefined,
+          'Q2: connection advanced past cancel')
         writeFileSync(reverseApprovalBarrier, 'release\n', { mode: 0o600 })
         const q2Asked = await waitForHostSessionEventAfter(dshHome, sessionA, q2Start,
           event => event.type === 'approval/asked' && event.data?.callId === `po3b-reverse-steer-${sessionA}`,

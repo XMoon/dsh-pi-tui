@@ -30,7 +30,7 @@ import type { SessionWriter } from '../../runtime/session-writer-port.ts'
 import type { SubagentPort } from '../../runtime/subagent-port.ts'
 import type { RemoteConnectionGenerationSource, RemoteSessionsReadSource } from '../../runtime/remote/session-reader-remote.ts'
 import type { PiTuiSkillsRemotes } from '../../runtime/remote/skill-remote.ts'
-import type { RemoteLlmRemotes, RemoteModelRemotes, RemoteModelSessionsSource } from '../../runtime/remote/model-remote.ts'
+import type { RemoteLlmRemotes, RemoteModelDirectoryEvents, RemoteModelRemotes, RemoteModelSessionsSource } from '../../runtime/remote/model-remote.ts'
 import type { RemotePendingSessionsSource } from '../../runtime/remote/pending-input-reader-remote.ts'
 import type { RemoteWriteSessionsSource } from '../../runtime/remote/session-writer-remote.ts'
 import type { RemoteSerializerSessionsSource } from '../../runtime/remote/prompt-serializer-remote.ts'
@@ -53,7 +53,13 @@ import { RemotePluginManagerPort } from '../../runtime/remote/plugin-manager-rem
 import { RemoteDeliveredFileReadPort } from '../../runtime/remote/deliverables-remote.ts'
 import type { RemoteWorkspaceFilesNamespace } from '../../runtime/remote/deliverables-remote.ts'
 import type { SessionWorkspaceFactsPort } from '../../runtime/session-workspace-facts-port.ts'
-import { RemoteSessionWorkspaceFacts, type RemoteSessionFactsRemotes } from '../../runtime/remote/session-workspace-facts-remote.ts'
+import {
+  RemoteSessionWorkspaceFacts,
+  type RemoteSessionFactsRemotes,
+  type RemoteSessionStatusEventsLike,
+  type RemoteWorkspaceStreamSource,
+} from '../../runtime/remote/session-workspace-facts-remote.ts'
+import type { RemoteConnectionGeneration } from '../../runtime/remote/session-reader-remote.ts'
 import type { RemoteWebAccessNamespace } from '../../runtime/remote/web-access-remote.ts'
 import type { RemoteAcpAccessNamespace } from '../../runtime/remote/acp-access-remote.ts'
 import type { PiTuiHostUserShellNamespace } from '../../runtime/remote/pi-tui-host-user-shell-contract.ts'
@@ -142,6 +148,8 @@ export interface RemoteM3ASemanticsOptions {
   readonly delivery?: SplitClientInteractionDelivery
   /** Split-Client only: the surface revision token attached to `delivery`. */
   readonly surfaceRevision?: number
+  /** SB-2: the root-lifetime status view, borrowed by this adapter. */
+  readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
 }
@@ -204,9 +212,9 @@ export interface RemoteM3ARuntimeSource {
      *  it; `/web` is its only consumer. */
     readonly piTuiWebAccess: RemoteWebAccessNamespace
     /** The PRIVATE `piTuiAcpAccess` namespace (PO-1B): the Split-Client local
-     *  ACP listener control (`/settings → Tools → ACP Server`). The SAME
-     *  mounted contribution publishes it; its only consumer is the Settings
-     *  runtime row through the `RemoteAcpAccessPort` adapter. */
+     *  ACP listener control. The SAME mounted contribution publishes it; its
+     *  only consumers are the `Settings → Host → ACP access` page and the TSP
+     *  native picker, both through the `RemoteAcpAccessPort` adapter. */
     readonly piTuiAcpAccess: RemoteAcpAccessNamespace
     readonly commands: RemoteCommandsSource
     readonly subagents: RemoteSubagentSource
@@ -258,6 +266,16 @@ export interface RemoteM3ARuntimeSource {
   readonly jobs: RemoteJobObservationSource
   /** The ONE shared Connection generation source. */
   readonly connection: { readonly generation: RemoteConnectionGenerationSource }
+  /** The official reconnecting Workspace stream source: the SAME
+   *  `ClientRemote.$stream` receiver and the SAME installation's
+   *  `RemoteStreamCarrierError` constructor (see
+   *  `RemoteWorkspaceStreamSource`). Only the per-open Browser Workspace
+   *  follow consumes it; the `-c` one-shot path stays single-generation. */
+  readonly workspaceStream: RemoteWorkspaceStreamSource
+  /** The Client-domain-scoped FIRST established Connection generation.
+   *  `undefined` means the composition never proved an initial generation, so
+   *  a `phase=ready` list can never be claimed as a fresh `running` baseline. */
+  readonly initialGeneration: RemoteConnectionGeneration | undefined
 }
 
 /**
@@ -286,7 +304,22 @@ export function createRemoteM3ASemantics(
   const forwardedEvents = remote.$on.bind(remote) as unknown as
     RemoteInteractionRuntimeSource['remote']['$on']
       & RemotePluginManagerSource['$on']
-  const modelCatalog = new RemoteModelCatalog(remote.session, sessions, generation, remote.llm, remote.piTuiDefaultModel)
+  // The forwarded Agent status event is the RECOVERY path's currentness proof:
+  // the same method-bound `$on` seat, never a second transport and never a
+  // duplicate durable status registry (the Session Manager remains the store).
+  const sessionStatusEvents = remote.$on.bind(remote) as unknown as RemoteSessionStatusEventsLike
+    & {
+      (event: 'api-session/added', listener: (summary: import('../../runtime/remote/session-workspace-facts-remote.ts').RemoteSessionAddedSummary) => void): () => void
+      (event: 'api-session/removed', listener: (sessionId: string) => void): () => void
+    }
+  const modelCatalog = new RemoteModelCatalog(
+    remote.session,
+    sessions,
+    generation,
+    remote.llm,
+    remote.piTuiDefaultModel,
+    { $on: forwardedEvents } as unknown as RemoteModelDirectoryEvents,
+  )
   const interaction = new RemoteInteractionPort({
     sessions,
     remote: { userQuestions: remote.userQuestions, $on: forwardedEvents },
@@ -296,6 +329,24 @@ export function createRemoteM3ASemantics(
     ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
   })
   const presetCatalog = new RemotePresetCatalog(remote.agentPresets, generation)
+  const sessionWorkspaceFacts = new RemoteSessionWorkspaceFacts({
+    sessions,
+    remote: { session: remote.session, workspace: remote.workspace },
+    connection: { generation },
+    // The ONE forwarded status seat (recovery currentness only).
+    events: {
+      onSessionStatus: listener => sessionStatusEvents('api-session/status', listener),
+      ...(options.sessionBrowserStatus === undefined ? {} : {
+        onSessionAdded: listener => sessionStatusEvents('api-session/added', listener),
+        onSessionRemoved: listener => sessionStatusEvents('api-session/removed', listener),
+      }),
+    },
+    // The official reconnecting Gateway lifecycle: the SAME `$stream`
+    // receiver and the captured same-installation carrier-error class.
+    workspaceStream: runtime.workspaceStream,
+    initialGeneration: runtime.initialGeneration,
+    ...(options.sessionBrowserStatus === undefined ? {} : { statusView: options.sessionBrowserStatus }),
+  })
   let disposed = false
   return {
     sessionReader: new RemoteSessionReader(sessions, generation),
@@ -309,7 +360,12 @@ export function createRemoteM3ASemantics(
     ),
     // The ONE Client Remote's official `session` namespace also carries the
     // fail-closed Session-list read the historical header fallback needs.
-    sessionLifecycle: new RemoteSessionLifecycle(sessions, generation, remote.workspace, remote.session),
+    sessionLifecycle: new RemoteSessionLifecycle(
+      sessions,
+      generation,
+      remote.workspace,
+      remote.session,
+    ),
     subagent: new RemoteSubagentPort(remote.subagents),
     catalog: {
       models: modelCatalog,
@@ -327,13 +383,9 @@ export function createRemoteM3ASemantics(
     jobObservation: new RemoteJobObservationPort(runtime.jobs),
     deliveredFileRead: new RemoteDeliveredFileReadPort(remote.workspaceFiles, generation),
     // M5-U-A: passive `session.state`/`session.projections` reads over the SAME
-    // generated namespace and the official `workspace.follow` stream. No second
-    // Client/Remote, no retain, no writer.
-    sessionWorkspaceFacts: new RemoteSessionWorkspaceFacts({
-      sessions,
-      remote: { session: remote.session, workspace: remote.workspace },
-      connection: { generation },
-    }),
+    // generated namespace and the official `workspace.follow` stream. Its
+    // adapter lifetime owns only its own subscriptions and queued reads.
+    sessionWorkspaceFacts,
     // S5-PR4: the official generated `schedule` namespace over the SAME
     // Client Remote and the SAME Connection generation; a missing namespace is
     // a truthful unavailable, never a Direct fallback.

@@ -26,6 +26,12 @@ import { runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { ImageInputError } from '../../domain/media/errors.ts'
 import type { ImageAttachmentRefLike } from '../../domain/media/types.ts'
+import type {
+  FirstSessionActivationAttempt,
+  FirstSessionActivationSettlement,
+  FirstSessionActivationTrigger,
+} from '../session/runtime.ts'
+import { WorkspaceSelectionError } from '../../runtime/session-lifecycle-port.ts'
 import { recoverableWorkspaceSelection } from '../session/workspace-selection-recovery.ts'
 import { runReservedSubmit } from './submit-flow.ts'
 
@@ -174,6 +180,10 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
   /** The bound session runtime seams the submission path drives. */
   readonly session: {
     ensureSession(): Promise<void>
+    activateFirstSession?(trigger: FirstSessionActivationTrigger): FirstSessionActivationAttempt
+    capturePendingFirstActivation?(options?: { readonly joinedByInput?: boolean }): FirstSessionActivationAttempt | undefined
+    isFirstActivationPending?(): boolean
+    isFirstOwnerDegraded?(): boolean
     beginCommandSettlement(): void
     abortCommandSettlement(): void
     settleCommandSettlement(): void
@@ -236,12 +246,14 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
     refreshPendingInput(): void
     /** Open the same Browser only after the submission flow has restored a rejected first-session draft. */
     openWorkspaceChooserAfterRestore?(): void
+    /** Open the Choose workspace Browser once after a `workspace/not-selected` draft restore. */
+    promptWorkspaceSelection?(): void
   }
-  /** The input-history owner seams (the owner's write policy + the
-   *  deferred-start ordering gate). */
-  readonly history: {
+  /** The Direct-only file writer; absent on the Split Client (Feature History
+   *  PR2-B), whose history lives in the Host accepted-history index. */
+  readonly history?: {
     persist(record: { readonly text: string; readonly sessionId: string | undefined; readonly hasAttachments: boolean; readonly timestamp: number }): void
-    persistAfterSession(resolveSession: () => Promise<string | undefined>, persist: (sessionId: string | undefined) => void): Promise<void>
+    persistAfterSession?(resolveSession: () => Promise<string | undefined>, persist?: (sessionId: string | undefined) => void): Promise<void>
   }
   /** The subagent viewer guard. */
   readonly viewer: { isViewing(): boolean }
@@ -253,6 +265,7 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
    *  gesture's accepted business-write lifetime at the shell owner's terminal
    *  settlement (M4 PR4). */
   readonly shell: {
+    isAvailable(): boolean
     capturePlacement(): UserShellPresentationPlacement
     run(text: string, ackToken: number | undefined, endWrite: () => void, placement: UserShellPresentationPlacement): void
     interrupt(): void
@@ -1144,9 +1157,15 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // Admission identity is captured synchronously, before this gesture
     // waits behind an earlier submit. A later session must never inherit
     // an old submission merely because the FIFO turn became available.
-    const submittedAgent = deps.liveAgent()
+    // RBS-2: if a Remote first-owner activation is already in flight (even if
+    // commit C just published the owner and hydrate/catalog are still pending),
+    // join THAT exact attempt synchronously and never take the live fast path.
+    let capturedActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
+    const submittedAgent = capturedActivation !== undefined ? undefined : deps.liveAgent()
     const submittedGeneration = deps.ownership.generation()
     const submittedSubject = deps.ownership.captureSubject()
+    let activatedScope: LiveSessionScope | undefined
+    let activationSuperseded = false
     let submitTurnTransferred = false
     // Local submit acknowledgement (plan D): the row appears NOW —
     // before any session create / admission / command work — because
@@ -1374,6 +1393,12 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             releasePin()
             throw error
           }
+          // RBS-2: bind/start the ONE Remote first-owner activation SYNCHRONOUSLY
+          // at reservation admission, before `await submitTurn.wait`, so a queued
+          // no-owner submit cannot later adopt a different Workspace or Connection.
+          if (capturedActivation === undefined && submittedAgent === undefined && deps.session.activateFirstSession !== undefined) {
+            capturedActivation = deps.session.activateFirstSession('input')
+          }
           return () => {
             try {
               releasePin()
@@ -1398,24 +1423,71 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // failed) persists nothing — the submission never reached a
         // session; a resolution that resolves undefined (sessionless)
         // persists a row without a sessionId.
-        await deps.history.persistAfterSession(
-          async () => {
-            if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) return undefined
-            await deps.session.ensureSession()
+        const resolveSession = async (): Promise<string | undefined> => {
+          if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) return undefined
+          if (capturedActivation !== undefined) {
+            const settled: FirstSessionActivationSettlement = await capturedActivation.promise
             if (deps.isCleanedUp()) return undefined
-            return deps.liveAgent()?.session.id
-          },
-          (sessionId) => {
+            if (settled.kind === 'ready') {
+              activatedScope = settled.scope
+              return settled.scope.sessionId
+            }
+            if (settled.kind === 'superseded') {
+              if (settled.reason === 'lifecycle-aborted') return undefined
+              activationSuperseded = true
+              return undefined
+            }
+            if (settled.kind === 'committed-not-ready') {
+              throw new Error(settled.message)
+            }
+            throw settled.error instanceof Error ? settled.error : new Error(settled.message)
+          }
+          // Local recovery / control sessionless commands (/reload, /resume,
+          // /sessions, /new, /exit, /settings, ...) must still run when the
+          // live owner is committed-but-degraded so the user can recover or
+          // navigate out without being blocked by the degraded first-owner fence.
+          if (submittedAgent !== undefined
+            && parsedAtSubmit !== undefined
+            && localControlAtSubmit
+            && SESSIONLESS_COMMANDS.has(parsedAtSubmit.name)
+            && parsedAtSubmit.name !== 'model'
+            && parsedAtSubmit.name !== 'preset'
+            && parsedAtSubmit.name !== 'queue') {
+            return submittedAgent.session.id
+          }
+          await deps.session.ensureSession()
+          if (deps.isCleanedUp()) return undefined
+          return deps.liveAgent()?.session.id
+        }
+        const sessionId = await resolveSession()
+        if (deps.isCleanedUp()) return
+        if (activationSuperseded) {
+          if (!lifetimeOwnsSurface()) return
+          const restored = restoreStaleDraft(text, submittedSubject, submitRequestId)
+          settleLocalSubmission(submitRequestId)
+          settleLocalSubmitAck('submit stale', { token: submitAckToken, terminal: true })
+          activeHold?.reject()
+          deps.app().notify(restored === 'merged-verbatim'
+            ? 'the session changed while waiting for submission — try again'
+            : restored === 'merged'
+              ? 'the draft changed while waiting for submission — review it before submitting again (the earlier text was preserved below)'
+              : 'the session changed while waiting for submission — the draft was cleared by the switch', 'error')
+          return
+        }
+        if (deps.history !== undefined) {
+          // PR2: the history row's completion boundary is the Host acceptance,
+          // never the submission attempt: a proven-unreceived prompt leaves no
+          // "sent" row. The row keeps the original submit timestamp and the
+          // FINAL session id. The Split Client has no file writer, so the
+          // resolver above still ran but this block is skipped.
+          const persist = (): void => {
             if (deps.isCleanedUp()) return
             if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) return
-            // PR2: the history row's completion boundary is the Host
-            // acceptance, never the submission attempt: a proven-unreceived
-            // prompt leaves no "sent" row. The row keeps the original submit
-            // timestamp and the FINAL session id.
             if (activeHold !== undefined) activeHold.deferAccepted(() => persistHistory(sessionId))
             else persistHistory(sessionId)
-          },
-        )
+          }
+          persist()
+        }
         if (deps.isCleanedUp()) return
         const agent = deps.liveAgent()
         if (agent === undefined) {
@@ -1463,7 +1535,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // admission below yields). ONE atomic scope capture: the same record
       // fences the write and admits it through `SessionRuntime.withWriter`.
       const generation = deps.ownership.generation()
-      const scope = deps.scope.captureLive()
+      const scope = activatedScope ?? deps.scope.captureLive()
       if (scope === undefined) throw new Error('a resolved live submission must carry a live session scope')
       // TOCTOU re-validation: the session must still be the exact one the
       // identity was captured from, or the submission is aborted for a
@@ -1794,6 +1866,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // with the draft intact (the hold-aware restores above already
         // skipped the duplicate merge for the held text).
         activeHold?.reject()
+        if (error instanceof WorkspaceSelectionError
+          && error.code === 'workspace/not-selected'
+          && lifetimeOwnsSurface()
+          && deps.liveAgent() === undefined) {
+          deps.surface.promptWorkspaceSelection?.()
+          return
+        }
         const recovery = recoverableWorkspaceSelection(error)
         const restored = restoredDraft
         if (recovery.kind === 'select-workspace'
@@ -2038,8 +2117,11 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       },
       takeSubmitTurn,
       pinDraftAttachments: (value) => pinDraftAttachments(value, deps.drafts.images, deps.drafts.files),
-      persistAfterSession: deps.history.persistAfterSession,
+      persistAfterSession: deps.history?.persistAfterSession,
       ensureSession: () => deps.session.ensureSession(),
+      ...(deps.session.activateFirstSession === undefined ? {} : { activateFirstSession: deps.session.activateFirstSession }),
+      ...(deps.session.capturePendingFirstActivation === undefined ? {} : { capturePendingFirstActivation: deps.session.capturePendingFirstActivation }),
+      isLiveScopeCurrent: (scope) => deps.scope.isCurrent(scope),
       withPromptAdmission: (agent, hasImages, task) =>
         deps.direct.withPromptAdmission(agent as unknown as ExactAgent, hasImages, task),
       ...(deps.ackPromptView === undefined ? {} : { ackPromptView: deps.ackPromptView }),
@@ -2088,7 +2170,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     const historyTs = Date.now()
     const historyHasAttachments = draftHasAttachments(text, deps.drafts.images, deps.drafts.files)
     return (sessionId: string | undefined): void => {
-      deps.history.persist({ text, sessionId, hasAttachments: historyHasAttachments, timestamp: historyTs })
+      deps.history?.persist({ text, sessionId, hasAttachments: historyHasAttachments, timestamp: historyTs })
     }
   }
 
@@ -2177,7 +2259,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
    *  and only while the pinned subject is still current. On acceptance the
    *  composer clears its draft and consumes exactly this attempt's frozen
    *  attachments — never before. */
-  const acceptComposerHold = (hold: ComposerHold): void => {
+  const acceptComposerHold = (hold: ComposerHold, officialRequestId?: string): void => {
     if (composerHold !== hold || hold.phase !== 'sending') return
     hold.phase = 'settled'
     // The subject fence: a replaced owner never receives the old clear. A
@@ -2203,7 +2285,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         }
       }
       try {
-        deps.app().settleSubmission?.(hold.id, 'accepted')
+        deps.app().settleSubmission?.(hold.id, 'accepted', officialRequestId)
       } catch (error) {
         reportAcceptanceFailure('settlement', error)
       }
@@ -2272,7 +2354,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         }
       }
     }
-    deps.app().settleSubmission?.(hold.id, 'accepted')
+    deps.app().settleSubmission?.(hold.id, 'accepted', undefined, false)
     if (composerHold === hold) composerHold = undefined
     flushDeferredDraftRestores()
   }
@@ -2280,15 +2362,15 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   /** The writer-facing acceptance hook for an attempt's write: idempotent,
    *  fenced to the exact hold, and synchronous (Direct fires it while the
    *  writer call is still on the stack). */
-  const composerAcceptedCallback = (hold: ComposerHold): (() => void) | undefined => {
-    return () => { acceptComposerHold(hold) }
+  const composerAcceptedCallback = (hold: ComposerHold): ((officialRequestId?: string) => void) | undefined => {
+    return (officialRequestId?: string) => { acceptComposerHold(hold, officialRequestId) }
   }
 
   /** Adapt the controller's ComposerHold into the write-site hooks the
    *  dispatch/steer paths consume (PR2). The hooks route back into the exact
    *  hold's settlement and are idempotent on both sides. */
   const holdOf = (hold: ComposerHold | undefined): {
-    readonly accept: () => void
+    readonly accept: (officialRequestId?: string) => void
     readonly reject: () => void
     readonly markUnknown: () => void
     deferAccepted: (effect: () => void) => void
@@ -2299,7 +2381,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       if (hold.phase === 'sending') hold.submissionRequestId = requestId
     },
     handToLegacyCommand: () => { handComposerHoldToLegacy(hold) },
-    accept: () => { acceptComposerHold(hold) },
+    accept: (officialRequestId?: string) => { acceptComposerHold(hold, officialRequestId) },
     reject: () => { rejectComposerHold(hold) },
     markUnknown: () => { unknownComposerHold(hold) },
     deferAccepted: (effect: () => void) => {
@@ -2436,7 +2518,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
      * input-history owner's write policy.
      */
     const persistHistory = (sessionId: string | undefined): void => {
-      deps.history.persist({
+      deps.history?.persist({
         text,
         sessionId,
         hasAttachments: historyHasAttachments,
@@ -2483,6 +2565,16 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         persistHistory(undefined)
         return
       }
+      // A composition without a supported Host shell (for example Windows
+      // without the official PowerShell capability) is truthful BEFORE any
+      // Session creation: refusing here keeps the draft and paints the one
+      // notice, instead of starting a deferred Session whose shell result is
+      // unavailable and can race the fresh surface.
+      if (!deps.shell.isAvailable()) {
+        deps.app().setEditorText(mergeDraft(deps.app().getDraft(), text))
+        deps.app().notify('Host user shell is unavailable in this composition — nothing was executed', 'error')
+        return
+      }
       // Local submit acknowledgement (plan D), armed AT THE GESTURE —
       // BEFORE ensureSession: a deferred/slow session create is part
       // of the no-feedback window this row exists to cover. The TOKEN
@@ -2499,15 +2591,51 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // asynchronous session creation: a later Host admission or settle must
       // never move the card to the transcript tail.
       const shellPlacement = deps.shell.capturePlacement()
+      const shellActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
+        ?? (deps.liveAgent() === undefined ? deps.session.activateFirstSession?.('input') : undefined)
       // An owned workflow: the session creation failure restores the draft
       // (failSubmission) — runOwned (AGENTS.md), never a bare void. The
       // history row is written AFTER the session exists (the
       // deferred-start gate), so a `!`/`!!` line that creates the session
       // carries its id.
-      runOwned('user shell', () => deps.session.ensureSession().then(() => {
+      runOwned('user shell', async () => {
+        if (shellActivation !== undefined) {
+          const settled = await shellActivation.promise
+          if (deps.isCleanedUp()) {
+            endShellWrite()
+            return
+          }
+          if (settled.kind === 'superseded') {
+            endShellWrite()
+            if (settled.reason !== 'lifecycle-aborted' && lifetimeOwnsSurface()) {
+              deps.app().setEditorText(mergeDraft(deps.app().getDraft(), text))
+              settleLocalSubmitAck('user shell superseded', { token: shellAckToken, terminal: true })
+              deps.app().notify('the session changed before running the shell command — try again', 'error')
+            }
+            return
+          }
+          if (settled.kind !== 'ready') {
+            throw settled.kind === 'committed-not-ready'
+              ? new Error(settled.message)
+              : (settled.error instanceof Error ? settled.error : new Error(settled.message))
+          }
+          if (!deps.scope.isCurrent(settled.scope)) {
+            endShellWrite()
+            if (lifetimeOwnsSurface()) {
+              deps.app().setEditorText(mergeDraft(deps.app().getDraft(), text))
+              settleLocalSubmitAck('user shell stale', { token: shellAckToken, terminal: true })
+              deps.app().notify('the session changed before running the shell command — try again', 'error')
+            }
+            return
+          }
+          persistHistory(settled.scope.sessionId)
+          deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
+          return
+        }
+        await deps.session.ensureSession()
         persistHistory(deps.liveAgent()?.session.id)
         deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
-      }), {
+      }, {
         diag: deps.diag,
         sessionId: () => deps.liveAgent()?.session.id,
         onError: (error) => {
@@ -2753,7 +2881,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         runLocalCommand(parsed, text, persistHistory, delivery, undefined)
         return
       }
-      if (deps.liveAgent() !== undefined) {
+      if (deps.liveAgent() !== undefined
+        && deps.session.isFirstActivationPending?.() !== true
+        && deps.session.isFirstOwnerDegraded?.() !== true) {
         runLocalCommand(parsed, text, persistHistory, delivery, deps.liveAgent()?.session.id)
         return
       }
@@ -2765,16 +2895,52 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // gesture's admission — the async restores below run after
       // `ensureSession`, so they share the two-fact stale-restore policy.
       const contributionSubject = deps.ownership.captureSubject()
+      let contributionActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
       runOwned('client command session', () => runReservedSubmit({
         // The submit-flow core's ordering contract. A contribution is only
         // ever invoked by its BARE token, so the line references no drafts
         // and this reservation pins nothing — it stays because the failure
         // path (restore the draft when the session cannot be created) is the
         // shared one. No await may precede it.
-        reserve: (draft) => pinDraftAttachments(draft, deps.drafts.images, deps.drafts.files),
+        reserve: (draft) => {
+          const releasePin = pinDraftAttachments(draft, deps.drafts.images, deps.drafts.files)
+          if (contributionActivation === undefined
+            && deps.session.activateFirstSession !== undefined
+            && (deps.liveAgent() === undefined || deps.session.isFirstOwnerDegraded?.() === true)) {
+            contributionActivation = deps.session.activateFirstSession('input')
+          }
+          return releasePin
+        },
         run: async () => {
-          await deps.session.ensureSession()
-          if (deps.isCleanedUp() || deps.liveAgent() === undefined) return
+          let resolvedSessionId: string | undefined
+          if (contributionActivation !== undefined) {
+            const settled = await contributionActivation.promise
+            if (deps.isCleanedUp()) return
+            if (settled.kind === 'superseded') {
+              if (settled.reason !== 'lifecycle-aborted' && lifetimeOwnsSurface()) {
+                restoreStaleDraft(text, contributionSubject)
+                deps.app().notify(`/${parsed.name} was cancelled because the session changed — try again`, 'error')
+              }
+              return
+            }
+            if (settled.kind !== 'ready') {
+              throw settled.kind === 'committed-not-ready'
+                ? new Error(settled.message)
+                : (settled.error instanceof Error ? settled.error : new Error(settled.message))
+            }
+            if (!deps.scope.isCurrent(settled.scope)) {
+              if (lifetimeOwnsSurface()) {
+                restoreStaleDraft(text, contributionSubject)
+                deps.app().notify(`/${parsed.name} was cancelled because the session changed — try again`, 'error')
+              }
+              return
+            }
+            resolvedSessionId = settled.scope.sessionId
+          } else {
+            await deps.session.ensureSession()
+            if (deps.isCleanedUp() || deps.liveAgent() === undefined) return
+            resolvedSessionId = deps.liveAgent()?.session.id
+          }
           // AUTHORITY RE-CHECK after the session exists (§1C-8): the
           // deferred start commits a session whose scoped catalog the
           // standing view could not see, and the skill catalog may load with
@@ -2806,7 +2972,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
               : `/${parsed.name} is no longer available — the draft was restored, submit it again`, 'error')
             return
           }
-          runLocalCommand(parsed, text, persistHistory, delivery, deps.liveAgent()?.session.id)
+          runLocalCommand(parsed, text, persistHistory, delivery, resolvedSessionId)
         },
         // PR3-B §7.3 (round 10 F1): same async-restore class as the Host
         // command flow above; the lifetime fence precedes it (round 11).
@@ -2837,6 +3003,80 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     if (parsed !== undefined && isSessionless) {
       // The sessionless TUI command family runs its own local surface.
       settleHoldForLegacyRoute()
+      const firstActivationPending = deps.session.isFirstActivationPending?.() === true
+      // RBS-2: immediate controls (/exit, /quit, /reload-client) and explicit
+      // session navigation (/new, /sessions, /resume, /search) bypass
+      // first-activation waiting even if commit C just published the owner and
+      // hydrate/catalog are still pending. /fork and /rewind require a real
+      // source Session and must NOT bypass to a sessionless route.
+      const bypassNavOnActivation = SESSION_NAVIGATION_COMMANDS.has(parsed.name)
+        && parsed.name !== 'fork'
+        && parsed.name !== 'rewind'
+      if (firstActivationPending
+        && (IMMEDIATE_SESSIONLESS_COMMANDS.has(parsed.name) || bypassNavOnActivation)) {
+        runLocalCommand(parsed, text, persistHistory, delivery, undefined)
+        return
+      }
+      // Global / Client-local sessionless commands (e.g. /keybindings,
+      // /settings, /plugins, /web, /acp, /schedule, /login, /logout, /reload)
+      // open immediately without waiting for first-session activation;
+      // session-dependent controls (/model, /preset, /queue, /fork, /rewind)
+      // bind to the in-flight activation's exact settlement.
+      const sessionDependentOnActivation = parsed.name === 'model'
+        || parsed.name === 'preset'
+        || parsed.name === 'queue'
+        || parsed.name === 'fork'
+        || parsed.name === 'rewind'
+      if (firstActivationPending && !sessionDependentOnActivation) {
+        runLocalCommand(parsed, text, persistHistory, delivery, undefined)
+        return
+      }
+      if (firstActivationPending && sessionDependentOnActivation) {
+        const pendingActivation = deps.session.capturePendingFirstActivation?.()
+        if (pendingActivation !== undefined) {
+          runOwned('activation-fenced session command', async () => {
+            const settled = await pendingActivation.promise
+            if (deps.isCleanedUp()) return
+            if (settled.kind === 'ready') {
+              if (!deps.scope.isCurrent(settled.scope)) {
+                deps.app().notify(`/${parsed.name} was cancelled because the session changed — try again`, 'error')
+                return
+              }
+              dispatchViaSession(text, () => persistHistory(undefined), delivery)
+              return
+            }
+            if (settled.kind === 'superseded') {
+              if (settled.reason !== 'lifecycle-aborted') {
+                deps.app().notify(`/${parsed.name} was cancelled because the session changed — try again`, 'error')
+              }
+              return
+            }
+            if (settled.kind === 'committed-not-ready') {
+              deps.app().notify(settled.message, 'error')
+              return
+            }
+            // Activation failed before a live owner existed. A PROVEN
+            // pre-dispatch `refused` may fall back to /model's legitimate
+            // sessionless default capability; `/preset` keeps its existing
+            // policy. An `unknown` or `published-error` create settlement is
+            // NOT proof that no Session exists: a sessionless Save-default
+            // could durably overwrite the global default behind an uncertain
+            // create, so /model refuses with the activation's own message
+            // instead of degrading.
+            const modelSessionlessFallback = settled.kind === 'refused' && parsed.name === 'model'
+            const presetSessionlessFallback = parsed.name === 'preset'
+            if (deps.liveAgent() === undefined && (modelSessionlessFallback || presetSessionlessFallback)) {
+              runLocalCommand(parsed, text, persistHistory, delivery, undefined)
+              return
+            }
+            deps.app().notify(settled.message, 'error')
+          }, {
+            diag: deps.diag,
+            sessionId: () => deps.liveAgent()?.session.id,
+          })
+          return
+        }
+      }
       const routeSessionless = (): void => {
         if (deps.liveAgent() === undefined) {
           runLocalCommand(parsed, text, persistHistory, delivery, undefined)
@@ -2844,25 +3084,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           dispatchViaSession(text, () => persistHistory(undefined), delivery)
         }
       }
-      // A transition in flight makes `liveAgent() === undefined` a TRANSIENT
-      // fact, not a sessionless surface: `/new` (and every create/open
-      // navigation) publishes its owner only AFTER the Host create and the
-      // Workspace membership await, while the composer is already live. The
-      // sessionless decision must then be made against the SETTLED surface:
-      // running the line locally there would execute it against a session the
-      // transition is replacing, and a pure read such as `/preset status`
-      // returns text with no command card to render it — the command would
-      // silently disappear. The wait is the gate's own FIFO settlement (the
-      // same ordering an ordinary prompt gets through `ensureSession`), never
-      // a delay: a failed create leaves the surface genuinely sessionless and
-      // the local route still runs.
       if (deps.liveAgent() === undefined
         && deps.ownership.transitionPending()
-        // Immediate controls keep their decision point: /exit and /quit must
-        // never wait for a navigation (a stuck Workspace pre-selection would
-        // hang the slash exit), and /reload-client must judge its live safety
-        // facts at request time — a deferred pass after the transition
-        // settled would reload a Client the in-flight policy refused.
         && !IMMEDIATE_SESSIONLESS_COMMANDS.has(parsed.name)
         && !SESSION_NAVIGATION_COMMANDS.has(parsed.name)) {
         runOwned('transition-fenced sessionless command', async () => {

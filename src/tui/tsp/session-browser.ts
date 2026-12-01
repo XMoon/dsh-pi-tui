@@ -1,13 +1,15 @@
 /** The internal native TSP Session Browser: read-only panel state and admission. */
 import { View, span, ui, type Key, type Node, type ScrollTo, type TspEvent } from '@stencil-hq/tern'
 import type { PickerAction, PickerGroup, PickerItem, PickerProps } from '@stencil-hq/tern'
-import type {
-  SessionBrowserPanelHandle,
-  SessionBrowserPanelRequest,
-  SessionBrowserPresentation,
-  SessionBrowserReadSnapshot,
-  SessionBrowserRow,
-  SessionBrowserSearchResult,
+import {
+  classifySessionBrowserRow,
+  type SessionBrowserAnswerEligibility,
+  type SessionBrowserPanelHandle,
+  type SessionBrowserPanelRequest,
+  type SessionBrowserPresentation,
+  type SessionBrowserReadSnapshot,
+  type SessionBrowserRow,
+  type SessionBrowserSearchResult,
 } from '../../app/command/session-browser-presentation.ts'
 import { sanitizeSessionSearchInput } from '../../domain/session/browser.ts'
 import {
@@ -19,7 +21,13 @@ import {
   type SessionWorkspaceRowFact,
   type WorkspaceBrowserRow,
 } from '../presentation/session-workspace-view.ts'
+import {
+  buildSessionInspectorView,
+  type SessionInspectorGroup,
+  type SessionInspectorView,
+} from '../presentation/session-inspector-view.ts'
 import { formatSessionAge, sanitizeTerminalText, shortSessionId, workspaceKey } from '../pickers/sessions.ts'
+import { SESSION_WORKSPACE_CHORDS, matchesKeyId } from '../keybindings/hints.ts'
 
 const DETAILS_BODY_KEY_PREFIX = 'session-browser-details-body-'
 const BROWSE_ACTIONS = ['close', 'details', 'use-directory', 'new-session', 'add-directory', 'resume'] as const
@@ -137,6 +145,7 @@ function workspaceModel(panel: SessionBrowserPanel) {
     rows: panel.snapshot.rows,
     activity: snapshot.activity,
     answerEligibility: snapshot.answerEligibility,
+    status: panel.snapshot.status?.rows,
     workspaces: snapshot.facts,
     workspaceBaselineProven: snapshot.baselineProven,
     scope: { kind: 'all' },
@@ -147,18 +156,37 @@ function workspaceModel(panel: SessionBrowserPanel) {
   })
 }
 
+function eligibleBrowseRows(panel: SessionBrowserPanel): readonly SessionBrowserRow[] {
+  const snapshot = panel.snapshot
+  const activity = snapshot.workspace?.activityRosterRevision === snapshot.listRevision
+    ? snapshot.workspace.activity
+    : undefined
+  const activityById = new Map((activity ?? []).map(fact => [fact.sessionId, fact]))
+  return snapshot.rows.filter(row =>
+    classifySessionBrowserRow(
+      row, activityById.get(row.id), snapshot.workspace?.answerEligibility,
+      snapshot.status?.rows.get(row.id),
+    ).browseEligible)
+}
+
 function priorityWorkspaceId(panel: SessionBrowserPanel): string | undefined {
   const model = workspaceModel(panel)
   return model?.nextCreateWorkspaceId ?? model?.currentWorkspaceId
 }
 
+function defaultWorkspaceExpanded(panel: SessionBrowserPanel, workspaceId: string): boolean {
+  if (workspaceId === priorityWorkspaceId(panel)) return true
+  const group = workspaceGroups(panel).find(candidate => candidate.workspaceId === workspaceId)
+  return (group?.needs ?? 0) + (group?.working ?? 0) + (group?.unread ?? 0) > 0
+}
+
 function browseRows(panel: SessionBrowserPanel): readonly { readonly row: SessionBrowserRow; readonly depth: number }[] {
   if (panel.snapshot.workspace === undefined) {
-    return panel.snapshot.rows.map(row => ({ row, depth: 0 }))
+    return eligibleBrowseRows(panel).map(row => ({ row, depth: 0 }))
   }
   const model = workspaceModel(panel)
   if (model === undefined || !model.workspaceBaselineProven) {
-    return panel.snapshot.rows.map(row => ({ row, depth: 0 }))
+    return eligibleBrowseRows(panel).map(row => ({ row, depth: 0 }))
   }
   const visible = visibleWorkspaceBrowserRows(model, {
     expanded: panel.expandedWorkspaces,
@@ -178,6 +206,7 @@ function workspaceGroups(panel: SessionBrowserPanel): readonly {
   readonly rows: readonly SessionBrowserRow[]
   readonly needs: number
   readonly working: number
+  readonly unread: number
 }[] {
   const model = workspaceModel(panel)
   if (model === undefined || !model.workspaceBaselineProven) return []
@@ -194,6 +223,7 @@ function workspaceGroups(panel: SessionBrowserPanel): readonly {
       rows,
       needs: group.ids.filter(id => model.rowsById.get(id)?.priority === 'needs').length,
       working: group.ids.filter(id => model.rowsById.get(id)?.priority === 'working').length,
+      unread: group.ids.filter(id => model.rowsById.get(id)?.priority === 'unread').length,
     }
   })
 }
@@ -210,12 +240,6 @@ function visibleRows(panel: SessionBrowserPanel): readonly SessionBrowserRow[] {
 
 function rowFor(panel: SessionBrowserPanel, id: string | undefined): SessionBrowserRow | undefined {
   return id === undefined ? undefined : visibleRows(panel).find((row) => row.id === id)
-}
-
-function firstBrowseId(panel: SessionBrowserPanel): string | undefined {
-  const current = panel.request.subject.currentSessionId
-  const rows = visibleRows(panel)
-  return rows.some((row) => row.id === current) ? current : rows[0]?.id
 }
 
 /** The selected Folder is an OFFICIAL Host Workspace, not the synthetic
@@ -238,6 +262,75 @@ function selectedSessionRow(panel: SessionBrowserPanel): SessionBrowserRow | und
   return rowFor(panel, panel.selected)
 }
 
+/** The SAME shared Inspector display projection the PiTUI presenter consumes.
+ *  It is built from the already-admitted typed selection, the matching cut and
+ *  the accepted Search excerpt only; it never reads, retains or writes. */
+function inspectorView(panel: SessionBrowserPanel): SessionInspectorView | undefined {
+  const row = selectedSessionRow(panel)
+  if (row === undefined) return undefined
+  const result = queryMode(panel)
+    ? panel.snapshot.searchResults.find(candidate => candidate.row.id === row.id)
+    : undefined
+  return buildSessionInspectorView({
+    row,
+    fact: workspaceModel(panel)?.rowsById.get(row.id),
+    inspector: panel.snapshot.inspector?.sessionId === row.id ? panel.snapshot.inspector : undefined,
+    workspaces: panel.snapshot.workspace?.facts ?? [],
+    workspaceBaselineProven: panel.snapshot.workspace?.baselineProven === true,
+    currentSessionId: panel.request.subject.currentSessionId,
+    ...(result === undefined
+      ? {}
+      : { excerpt: { source: result.source, ...(result.snippet === undefined ? {} : { snippet: result.snippet }) } }),
+  })
+}
+
+/** The selected preview's compact GROUPS (identity/status stay text lines).
+ *  Every group key is panel+group scoped so two groups never collide. */
+function previewGroupNodes(panel: SessionBrowserPanel, groups: readonly SessionInspectorGroup[], nativeKv: boolean): Node[] {
+  const nodes: Node[] = []
+  for (const group of groups) {
+    nodes.push(ui.text(span(sanitizeTerminalText(group.head), 'muted')))
+    if (group.facts.length === 0) continue
+    if (nativeKv && group.prose !== true) {
+      nodes.push(ui.kv({
+        key: `session-browser-preview-kv-${panel.serial}-${group.id}`,
+        layout: 'grid',
+        items: group.facts.map(fact => ({ k: sanitizeTerminalText(fact.label), v: sanitizeTerminalText(fact.value) })),
+      }))
+      continue
+    }
+    for (const fact of group.facts) {
+      nodes.push(ui.text(span(sanitizeTerminalText(fact.label), 'muted')))
+      nodes.push(ui.text(
+        group.prose === true ? { wrap: 'word', lines: 3 } : { wrap: 'word' },
+        sanitizeTerminalText(fact.value),
+      ))
+    }
+  }
+  return nodes
+}
+
+/** The selected Session's quiet native side preview: a short read summary, not
+ *  a second reading page. It is a picker CHILD subtree (never an item payload)
+ *  and exists only while one admitted typed Session row is selected. */
+function previewLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
+  const view = inspectorView(panel)
+  if (view === undefined) {
+    return ui.col(
+      { key: `session-browser-preview-empty-${panel.serial}` },
+      ui.text(span('No session selected', 'muted')),
+    )
+  }
+  return ui.col(
+    { key: `session-browser-preview-${panel.serial}`, gap: 'xs' },
+    ui.text(sanitizeTerminalText(view.title)),
+    ui.text(span(sanitizeTerminalText(`${view.shortId} · ${view.stateLabel}`), 'muted')),
+    ui.text(span(sanitizeTerminalText(view.freshness), 'muted')),
+    ...(view.notice === '' ? [] : [ui.text(span(sanitizeTerminalText(view.notice), view.state === 'error' ? 'error' : 'muted'))]),
+    ...previewGroupNodes(panel, view.summaryGroups, nativeKv),
+  )
+}
+
 function actionDisabledReason(panel: SessionBrowserPanel, base: BrowseAction): string | undefined {
   if (base === 'confirm-directory') {
     if (panel.directorySubmitting) return 'Directory verification is in progress.'
@@ -252,6 +345,7 @@ function actionDisabledReason(panel: SessionBrowserPanel, base: BrowseAction): s
       : 'Select an official Workspace while sessionless.'
   }
   if (base === 'new-session') {
+    if (panel.request.onNewSession === undefined) return 'Session creation is unavailable.'
     return officialWorkspaceSelected(panel) ? undefined : 'Select an official Workspace folder first.'
   }
   if (base === 'add-directory') return panel.request.onAddDirectory === undefined ? 'Directory entry is unavailable.' : undefined
@@ -288,13 +382,49 @@ function stepActionFocus(panel: SessionBrowserPanel, delta: -1 | 1): BrowseActio
   return enabled[(at + delta + enabled.length) % enabled.length]!
 }
 
+/** Re-anchor the ONE typed selection after an accepted state change. The
+ *  session id and its picker item identity are committed TOGETHER: a stale
+ *  `session:<old>` item beside a new `selected` id would make Enter/Footer act
+ *  on a row the frame never selected. */
+function selectFirstVisibleSession(panel: SessionBrowserPanel): void {
+  const current = panel.request.subject.currentSessionId
+  const rows = visibleRows(panel)
+  if (rows.some((row) => row.id === current)) {
+    panel.selected = current
+    panel.selectedItem = `session:${current}`
+    return
+  }
+  // A PROVEN hidden quiet current blank has no Session row. The existing
+  // Browser re-anchors on that row's ONE proved current Folder (never on an
+  // arbitrary first Session) so the Folder's real New/Current state stays
+  // reachable. A merely not-yet-listed current row keeps the normal loading
+  // fallback; without blank proof no Folder is fabricated.
+  if (!queryMode(panel)) {
+    const model = workspaceModel(panel)
+    const hiddenCurrentFolder = model?.workspaceBaselineProven === true
+      ? model.currentQuietBlankWorkspaceId
+      : undefined
+    if (hiddenCurrentFolder !== undefined) {
+      panel.selected = undefined
+      panel.selectedItem = `workspace:${hiddenCurrentFolder}`
+      return
+    }
+  }
+  const next = rows[0]?.id
+  panel.selected = next
+  panel.selectedItem = next === undefined ? undefined : `session:${next}`
+}
+
 function normalize(panel: SessionBrowserPanel): void {
   if (panel.page === 'details') {
     if (rowFor(panel, panel.selected) === undefined) {
+      // A Details target that left the accepted roster/search state exits its
+      // reading and re-anchors BOTH halves of the typed selection. Nothing
+      // hidden may remain activatable through Enter or the Footer.
       panel.page = 'browse'
       panel.readerEpoch++
       panel.zone = 'list'
-      panel.selected = firstBrowseId(panel)
+      selectFirstVisibleSession(panel)
     } else {
       return
     }
@@ -303,7 +433,7 @@ function normalize(panel: SessionBrowserPanel): void {
   if (folderOrMore) {
     panel.selected = undefined
   } else if (panel.selected === undefined || rowFor(panel, panel.selected) === undefined) {
-    panel.selected = firstBrowseId(panel)
+    selectFirstVisibleSession(panel)
   }
   if (panel.zone === 'actions') panel.actionFocus = focusedAction(panel)
 }
@@ -327,47 +457,103 @@ function actionLabel(action: BrowseAction): string {
 function actionList(panel: SessionBrowserPanel): PickerAction[] {
   const focus = panel.zone === 'actions' ? focusedAction(panel) : undefined
   const folderSelected = !queryMode(panel) && panel.selectedItem?.startsWith('workspace:') === true
+  // The ONLY Current marker the native bar may carry is the existing New
+  // action of the SAME proved hidden-current Workspace. It adds no action id,
+  // event, item row or badge capability.
+  const currentBlankWorkspaceId = folderSelected
+    ? workspaceModel(panel)?.currentQuietBlankWorkspaceId
+    : undefined
   // A Folder-only action is offered only while a Folder is selected: the
   // native bar has no whole-segment drop of its own, and an inapplicable
   // button is what pushes the enabled primary action out of a narrow pane.
   return browseActions(panel).filter((base) => {
     if (base === 'use-directory') return panel.request.subject.currentSessionId === undefined && folderSelected
     if (base === 'new-session') return folderSelected
+    // With a Folder selected there is no Session target: Details and Resume are
+    // necessarily disabled. Painting those disabled session buttons beside the
+    // longer Current marker pushes the enabled Add action out of a 400-wide
+    // action bar. Keep the existing Close/New/Add order and labels; only omit
+    // the inapplicable session actions in this state.
+    if (folderSelected && (base === 'details' || base === 'resume')) return false
     return true
   }).map((base) => {
     const disabled = actionDisabledReason(panel, base)
     const focused = base === focus
+    const currentMarker = base === 'new-session'
+      && disabled === undefined
+      && currentBlankWorkspaceId !== undefined
+      && panel.selectedItem === `workspace:${currentBlankWorkspaceId}`
+      ? ' · Current'
+      : ''
+    // The local F2 chord is advertised only on a REAL enabled Details offer;
+    // a disabled Details stays the plain existing label.
+    const chord = base === 'details' && disabled === undefined ? ' [F2]' : ''
     return {
       id: base === 'close' ? base : actionId(panel, base),
-      label: `${panel.directoryEntry && base === 'close' ? 'Cancel' : actionLabel(base)}${focused ? ' [Enter]' : ''}`,
+      label: `${panel.directoryEntry && base === 'close' ? 'Cancel' : actionLabel(base)}${chord}${currentMarker}${focused ? ' [Enter]' : ''}`,
       ...(base === 'resume' ? { primary: true } : {}),
       ...(disabled === undefined ? {} : { disabled }),
     }
   })
 }
 
+/** The visible title identity of one row: the sanitized title, or the canonical
+ *  short id when the title has no usable content. */
+function titleIdentity(row: SessionBrowserRow): string {
+  const sanitized = row.title === undefined ? undefined : sanitizeTerminalText(row.title)
+  return sanitized === undefined || sanitized.trim() === '' ? shortSessionId(row.id) : sanitized
+}
+
+/** Exact same-title collisions in the actual listed corpus. Native clipping is
+ *  client-owned, so only a KNOWN same-title conflict forces the short id into
+ *  the label; every other row stays title-first and its full ID remains in the
+ *  row detail / Details reader. */
+function duplicateTitleIds(rows: readonly SessionBrowserRow[]): ReadonlySet<string> {
+  const groups = new Map<string, string[]>()
+  for (const row of rows) {
+    const title = titleIdentity(row)
+    const group = groups.get(title) ?? []
+    group.push(row.id)
+    groups.set(title, group)
+  }
+  const duplicates = new Set<string>()
+  for (const ids of groups.values()) {
+    if (ids.length < 2) continue
+    for (const id of ids) duplicates.add(id)
+  }
+  return duplicates
+}
+
 function rowItem(
   row: SessionBrowserRow,
   depth: number | undefined,
-  result?: SessionBrowserSearchResult,
-  fact?: SessionWorkspaceRowFact,
+  result: SessionBrowserSearchResult | undefined,
+  fact: SessionWorkspaceRowFact | undefined,
+  grouped: boolean,
+  showId: boolean,
 ): PickerItem {
-  const title = row.title === undefined || row.title.trim() === '' ? shortSessionId(row.id) : row.title
+  const title = titleIdentity(row)
+  const shortId = sanitizeTerminalText(shortSessionId(row.id))
+  const label = showId ? `${title} · ${shortId}` : title
   // Host-authoritative on-disk format state: a read-only label with no new
   // control. `current` and absent add nothing.
   const migration = row.formatStatus === 'migration-required' ? 'Migration required' : undefined
-  const workspaceText = row.workspace === undefined
-    ? workspaceKey(row.cwd)
-    : `${row.workspace.title} · ${row.workspace.path}`
+  // A real grouped official child never repeats its Workspace path; flat
+  // fallback, synthetic groups and Search keep the real source hint.
+  const workspaceText = grouped
+    ? undefined
+    : row.workspace === undefined
+      ? workspaceKey(row.cwd)
+      : `${sanitizeTerminalText(row.workspace.title)} · ${sanitizeTerminalText(row.workspace.path)}`
   const status = fact === undefined ? undefined : workspaceRowStatusLabel(fact)
   const detail = [
     workspaceText,
     status,
     `Updated ${formatSessionAge(row.updatedAt)}`,
     migration,
-    row.preset === undefined ? undefined : `Preset ${row.preset}`,
+    row.preset === undefined ? undefined : `Preset ${sanitizeTerminalText(row.preset)}`,
     row.live ? 'Live' : 'Persisted',
-    shortSessionId(row.id),
+    shortId,
   ].filter((part): part is string => part !== undefined).map(sanitizeTerminalText).join(' · ')
   const badges: NonNullable<PickerItem['badges']>[number][] = []
   if (row.parentSession !== undefined) badges.push({ text: 'Fork', tone: 'muted' })
@@ -377,13 +563,16 @@ function rowItem(
   })
   return {
     id: `session:${row.id}`,
-    label: sanitizeTerminalText(title),
-    // The search-excerpt branch keeps the SAME state label: a Host content
-    // match must never hide that the row needs migration.
+    label: sanitizeTerminalText(label),
+    // The search-excerpt branch keeps the SAME status and state labels: a Host
+    // content match must never hide why a row is active or that it needs migration.
     detail: result?.snippet === undefined
       ? detail
       : [
-          `${row.workspace?.title ?? workspaceKey(row.cwd)} · ${row.workspace?.path ?? ''}`,
+          grouped
+            ? undefined
+            : `${row.workspace?.title ?? workspaceKey(row.cwd)} · ${row.workspace?.path ?? ''}`,
+          status,
           `Updated ${formatSessionAge(row.updatedAt)}`,
           migration,
           sanitizeTerminalText(result.snippet),
@@ -430,7 +619,9 @@ function emptyText(panel: SessionBrowserPanel): string {
   if (snapshot.listState === 'loading') return 'Loading persisted sessions…'
   if (snapshot.listState === 'unavailable') return 'No session listing capability is available.'
   if (snapshot.listState === 'error') return 'The session list could not be loaded.'
-  if (!queryMode(panel)) return snapshot.listState === 'empty' ? 'No persisted sessions are available.' : 'No sessions are available.'
+  if (!queryMode(panel)) return snapshot.listState === 'empty'
+    ? 'No persisted sessions are available.'
+    : eligibleBrowseRows(panel).length === 0 ? 'No visible sessions' : 'No sessions are available.'
   if (snapshot.searchState === 'loading') return 'Searching…'
   if (snapshot.searchState === 'unavailable') return 'No metadata matches; content search is unavailable.'
   if (snapshot.searchState === 'error') return 'No metadata matches; content search failed.'
@@ -454,12 +645,13 @@ function workspaceItem(group: {
   readonly total?: number
   readonly needs?: number
   readonly working?: number
+  readonly unread?: number
   readonly expanded: boolean
   readonly current?: boolean
   readonly next?: boolean
 }): PickerItem {
-  const activity = (group.needs ?? 0) + (group.working ?? 0) > 0
-    ? ` · ${group.needs ?? 0} Needs · ${group.working ?? 0} Working`
+  const activity = (group.needs ?? 0) + (group.working ?? 0) + (group.unread ?? 0) > 0
+    ? ` · ${group.needs ?? 0} Needs · ${group.working ?? 0} Working · ${group.unread ?? 0} Unread`
     : ''
   return {
     id: group.id,
@@ -482,33 +674,54 @@ function showMoreItem(group: { readonly workspaceId: string; readonly remaining:
 
 function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
   const model = workspaceModel(panel)
-  if (model === undefined || !model.workspaceBaselineProven) return panel.snapshot.rows.map(row => rowItem(row, 0))
+  if (model === undefined || !model.workspaceBaselineProven) {
+    const rows = eligibleBrowseRows(panel)
+    const duplicates = duplicateTitleIds(rows)
+    return rows.map(row => rowItem(row, 0, undefined, model?.rowsById.get(row.id), false, duplicates.has(row.id)))
+  }
   const display = {
     expanded: new Map([...panel.expandedWorkspaces].map(([id, value]) => [id, value] as const)),
     historyLimit: panel.historyLimits,
   }
   const projected = visibleWorkspaceBrowserRows(model, display, panel.selected, panel.request.subject.currentSessionId)
+  const projectedRows = projected.flatMap((row) => {
+    if (row.kind !== 'session') return []
+    const session = panel.snapshot.rows.find(candidate => candidate.id === row.sessionId)
+    return session === undefined ? [] : [session]
+  })
+  const duplicates = duplicateTitleIds(projectedRows)
+  const officialWorkspaceIds = new Set(model.groups
+    .filter(group => group.kind === undefined && group.path !== '')
+    .map(group => group.workspaceId))
   return projected.flatMap((row): PickerItem[] => {
-    if (row.kind === 'folder') return [workspaceItem({ id: row.id, workspaceId: row.workspaceId, title: row.title, path: row.path, rows: [], total: row.total, needs: row.needs, working: row.working, expanded: row.expanded, current: row.current, next: row.next })]
+    if (row.kind === 'folder') return [workspaceItem({ id: row.id, workspaceId: row.workspaceId, title: row.title, path: row.path, rows: [], total: row.total, needs: row.needs, working: row.working, unread: row.unread, expanded: row.expanded, current: row.current, next: row.next })]
     if (row.kind === 'showMore') return [showMoreItem({ workspaceId: row.workspaceId, remaining: row.remaining })]
     if (row.kind === 'session') {
       const session = panel.snapshot.rows.find(candidate => candidate.id === row.sessionId)
-      return session === undefined ? [] : [rowItem(session, 1, undefined, model.rowsById.get(row.sessionId))]
+      // Synthetic unassigned/ambiguous groups are not official Workspaces: keep
+      // their real cwd source hint, exactly like flat fallback and Search.
+      const grouped = officialWorkspaceIds.has(row.workspaceId)
+      return session === undefined ? [] : [rowItem(session, 1, undefined, model.rowsById.get(row.sessionId), grouped, duplicates.has(row.sessionId))]
     }
     return []
   })
 }
 function pickerLayerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
   if (panel.snapshot.workspace?.baselineProven === true) return visibleBrowseItems(panel)
-  return panel.snapshot.rows.map(row => rowItem(row, 0))
+  const rows = eligibleBrowseRows(panel)
+  const duplicates = duplicateTitleIds(rows)
+  const statusById = workspaceModel(panel)?.rowsById
+  return rows.map(row => rowItem(row, 0, undefined, statusById?.get(row.id), false, duplicates.has(row.id)))
 }
 
-function pickerLayer(panel: SessionBrowserPanel): Node {
+function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   const pathEntry = panel.directoryEntry
   const searching = !pathEntry && queryMode(panel)
   const searchResults = searching ? visibleSearchResults(panel) : []
+  const searchStatus = searching ? workspaceModel(panel)?.rowsById : undefined
+  const searchDuplicates = duplicateTitleIds(searchResults.map((result) => result.row))
   const rows: readonly PickerItem[] = pathEntry ? [] : searching
-    ? searchResults.map((result) => rowItem(result.row, undefined, result))
+    ? searchResults.map((result) => rowItem(result.row, undefined, result, searchStatus?.get(result.row.id), false, searchDuplicates.has(result.row.id)))
     : pickerLayerItems(panel)
   const selected = pathEntry ? undefined : panel.selectedItem ?? (panel.selected === undefined ? undefined : `session:${panel.selected}`)
   const currentId = panel.request.subject.currentSessionId
@@ -523,7 +736,9 @@ function pickerLayer(panel: SessionBrowserPanel): Node {
     subtitle: pathEntry ? 'Host absolute path · Enter validate · Esc cancel' : pickerSubtitle(panel),
     layout: searching ? 'cards' : 'tree',
     size: 'lg',
-    preview: 'none',
+    // The selected Session's native side preview is a picker CHILD subtree and
+    // never a PickerItem payload. The client owns side/below/hide placement.
+    preview: pathEntry ? 'none' : 'side',
     query: pathEntry ? panel.directoryPath : panel.query,
     cursor: pathEntry ? panel.directoryCursor : panel.cursor,
     placeholder: pathEntry ? '/path/to/project' : 'Search sessions and messages…',
@@ -545,93 +760,45 @@ function pickerLayer(panel: SessionBrowserPanel): Node {
     current,
     actions,
   }
-  return ui.col({ key: `session-browser-layer-${panel.serial}` }, ui.picker(props))
+  return ui.col(
+    { key: `session-browser-layer-${panel.serial}` },
+    pathEntry ? ui.picker(props) : ui.picker(props, previewLayer(panel, nativeKv)),
+  )
 }
-
-function detailResult(panel: SessionBrowserPanel, row: SessionBrowserRow): SessionBrowserSearchResult | undefined {
-  return panel.snapshot.searchResults.find((result) => result.row.id === row.id)
-}
-
-/** The existing Identity `State` value, extended with the Host-authoritative
- * on-disk format state when the Client reported one. `current` and absent add
- * nothing; no new fact group or control is introduced. */
-function rowStateText(panel: SessionBrowserPanel, row: SessionBrowserRow): string {
-  const base = row.id === panel.request.subject.currentSessionId
-    ? 'Current session'
-    : row.live ? 'Live session' : 'Persisted session'
-  return row.formatStatus === 'migration-required' ? `${base} · Migration required` : base
-}
-
-/** The excerpt group's id: the ONE group whose body is Host content the user reads
- *  as prose, so it is never a grid row (see `detailReader`). */
-const EXCERPT_GROUP_ID = 'excerpt'
 
 /**
- * The read-only Session Details Reader.
+ * The read-only Session Details Reader, built from the SAME shared display
+ * groups as the PiTUI Inspector. Identity stays its own first group; every
+ * short-fact group paints as ONE native `kv` grid when the pane negotiated it,
+ * and the complete per-fact text rows otherwise (the client owns value wrapping,
+ * so an unbroken ID or long cwd stays whole). The Host Search excerpt is Host
+ * content read as prose and therefore always keeps a complete wrapped `ui.text`.
  *
- * The four fact groups (Identity / Activity / Lineage / Configuration) are labelled
- * short facts, so on a pane that negotiated `kv` each paints as ONE native grid: the
- * client aligns every label with its value instead of paying a separate line per
- * label, which is what lets a narrow pane show more of the same facts at once. The
- * values are the SAME complete strings the text branch sends and the client owns any
- * wrapping (`KvItem` has no `wrap`), so an unbroken ID or a long cwd stays whole.
- *
- * The Host search excerpt is a different shape: its value is matched CONTENT read as
- * prose, so it keeps its own `Matching content` label plus one complete wrapped
- * `ui.text` at EVERY capability. A pane without `kv` keeps the original per-fact text
- * rows verbatim, in the same order, with the same scroll body and the same Back row.
+ * Same-id Inspector data updates the SAME reading identity (same overlay/body/
+ * scroll key); only a real page/selection change opens a new reading.
  */
 function detailReader(
   panel: SessionBrowserPanel,
   bind: (intent: BrowserIntent) => () => void,
   nativeKv: boolean,
 ): Node {
-  const row = rowFor(panel, panel.selected)
+  const view = inspectorView(panel)
   const scope = `${panel.serial}-${panel.readerEpoch}`
   const bodyKey = `${DETAILS_BODY_KEY_PREFIX}${scope}`
-  const title = row?.title === undefined || row.title.trim() === '' ? row === undefined ? 'Session details' : shortSessionId(row.id) : row.title
-  const result = row === undefined ? undefined : detailResult(panel, row)
-  const activity = row === undefined ? undefined : workspaceModel(panel)?.rowsById.get(row.id)
-  const groups = row === undefined ? [] : [
-    {
-      id: 'identity',
-      head: 'Identity',
-      facts: [
-        ['Session ID', row.id],
-        ['Title', title],
-        ['State', rowStateText(panel, row)],
-        // `row.cwd` is the immutable Session-header creation directory, NOT
-        // the Session's current working directory and NOT a Workspace identity.
-        ['Created in', row.cwd === undefined ? 'Unknown' : row.cwd],
-      ],
-    },
-    {
-      id: 'activity',
-      head: 'Activity',
-      facts: [
-        ['Created', row.createdAt === undefined ? 'Unknown' : new Date(row.createdAt).toISOString()],
-        ['Updated', new Date(row.updatedAt).toISOString()],
-        ['Running', activity?.running === true ? 'Yes' : activity?.running === false ? 'No' : 'Unknown'],
-        ['Pending', activity === undefined ? 'Unknown' : SESSION_PENDING_LABEL[activity.pending]],
-        ['Source', activity === undefined ? 'unknown' : SESSION_SOURCE_LABEL[activity.source]],
-      ],
-    },
-    {
-      id: 'relationship',
-      head: 'Lineage',
-      facts: [['Parent session', row.parentSession ?? 'No parent session']],
-    },
-    {
-      id: 'configuration',
-      head: 'Configuration',
-      facts: [['Agent preset', row.preset ?? 'Unknown preset']],
-    },
-    ...(result?.snippet === undefined ? [] : [{
-      id: EXCERPT_GROUP_ID,
-      head: `Host search excerpt · ${result.source}`,
-      facts: [['Matching content', result.snippet]],
-    }]),
-  ]
+  const groups: readonly SessionInspectorGroup[] = view === undefined
+    ? []
+    : [
+        {
+          id: 'identity',
+          head: 'Identity',
+          facts: [
+            { label: 'Session ID', value: view.fullId },
+            { label: 'Title', value: view.title },
+            { label: 'State', value: view.identityState },
+          ],
+        },
+        ...view.groups,
+      ]
   return ui.col(
     { key: `session-browser-reader-layer-${panel.serial}` },
     ui.overlay(
@@ -642,25 +809,32 @@ function detailReader(
       ),
       ui.col(
         { key: bodyKey, gap: 'xs' },
-        ...(row === undefined
+        ...(view === undefined
           ? [ui.text(span('The selected session is no longer available.', 'muted'))]
-          : groups.map((group) => ui.col(
-              { key: `session-browser-group-${group.id}`, gap: 'xs' },
-              ui.text(span(sanitizeTerminalText(group.head), 'muted')),
-              ...(nativeKv && group.id !== EXCERPT_GROUP_ID
-                ? [ui.kv({
-                    key: `session-browser-kv-${group.id}`,
-                    layout: 'grid',
-                    items: group.facts.map(([label, value]) => ({
-                      k: sanitizeTerminalText(label),
-                      v: sanitizeTerminalText(value),
-                    })),
-                  })]
-                : group.facts.flatMap(([label, value]) => [
-                    ui.text(span(label, 'muted')),
-                    ui.text({ wrap: 'word' }, sanitizeTerminalText(value)),
-                  ])),
-            )))
+          : [
+              ui.text(sanitizeTerminalText(view.title)),
+              ui.text(span(sanitizeTerminalText(view.stateLabel), 'muted')),
+              ...(view.notice === ''
+                ? []
+                : [ui.text(span(sanitizeTerminalText(view.notice), view.state === 'error' ? 'error' : 'muted'))]),
+              ...groups.map((group) => ui.col(
+                { key: `session-browser-group-${group.id}`, gap: 'xs' },
+                ui.text(span(sanitizeTerminalText(group.head), 'muted')),
+                ...(nativeKv && group.prose !== true
+                  ? [ui.kv({
+                      key: `session-browser-kv-${group.id}`,
+                      layout: 'grid',
+                      items: group.facts.map((fact) => ({
+                        k: sanitizeTerminalText(fact.label),
+                        v: sanitizeTerminalText(fact.value),
+                      })),
+                    })]
+                  : group.facts.flatMap((fact) => [
+                      ui.text(span(sanitizeTerminalText(fact.label), 'muted')),
+                      ui.text({ wrap: 'word' }, sanitizeTerminalText(fact.value)),
+                    ])),
+              )),
+            ])
       ),
     ),
   )
@@ -671,7 +845,7 @@ function layer(
   bind: (intent: BrowserIntent) => () => void,
   nativeKv: boolean,
 ): Node {
-  return panel.page === 'details' ? detailReader(panel, bind, nativeKv) : pickerLayer(panel)
+  return panel.page === 'details' ? detailReader(panel, bind, nativeKv) : pickerLayer(panel, nativeKv)
 }
 
 export class TspSessionBrowser {
@@ -757,6 +931,16 @@ export class TspSessionBrowser {
       isDisposed: () => panel.disposed,
       setSnapshot: (snapshot, options) => {
         if (this.current() !== panel) return
+        if (options?.inspectorOnly === true) {
+          // Presentation-only Inspector data: store the full snapshot and repaint
+          // only when a real visible consumer (the selected native preview or the
+          // Details reading) can show it. Never advance the native revision,
+          // invalidate a painted action token, normalize the selection or create
+          // a new reading identity.
+          panel.snapshot = snapshot
+          if (!this.suspended && (panel.page === 'details' || selectedSessionRow(panel) !== undefined)) this.render()
+          return
+        }
         if (options?.initialQuery !== undefined && !panel.initialQueryApplied) {
           panel.initialQueryApplied = true
           if (!panel.queryEdited) {
@@ -807,6 +991,10 @@ export class TspSessionBrowser {
       if (this.panel !== undefined) this.panel.revision++
       this.targets.clear()
       this.readerBodyId = undefined
+      // PR2: a hidden page never keeps the selected-Session exact read alive.
+      // The state is committed above before the owner is told to clear.
+      const panel = this.panel
+      if (panel !== undefined && !panel.disposed) panel.request.onInspectorSelection?.(undefined)
     }
   }
 
@@ -861,8 +1049,9 @@ export class TspSessionBrowser {
     }
     if (base === 'new-session' && actionDisabledReason(panel, base) === undefined) return { kind: 'new-session' }
     if (base === 'details' && selectedSessionRow(panel) !== undefined) return { kind: 'details' }
-    if (base === 'resume' && actionDisabledReason(panel, 'resume') === undefined && panel.selected !== undefined) {
-      return { kind: 'resume', sessionId: panel.selected, source: 'footer' }
+    if (base === 'resume' && actionDisabledReason(panel, 'resume') === undefined) {
+      const session = selectedSessionRow(panel)
+      return session === undefined ? undefined : { kind: 'resume', sessionId: session.id, source: 'footer' }
     }
     return undefined
   }
@@ -889,7 +1078,7 @@ export class TspSessionBrowser {
         panel.selected = undefined
         if (intent.toggle) {
           const expanded = panel.expandedWorkspaces.get(intent.workspaceId)
-            ?? (intent.workspaceId === priorityWorkspaceId(panel) || (workspaceGroups(panel).find(group => group.workspaceId === intent.workspaceId)?.needs ?? 0) > 0 || (workspaceGroups(panel).find(group => group.workspaceId === intent.workspaceId)?.working ?? 0) > 0)
+            ?? defaultWorkspaceExpanded(panel, intent.workspaceId)
           if (!expanded) {
             if (!panel.historyLimits.has(intent.workspaceId)) {
               panel.historyLimits.set(intent.workspaceId, intent.workspaceId === priorityWorkspaceId(panel) ? 8 : 5)
@@ -906,7 +1095,7 @@ export class TspSessionBrowser {
         panel.selected = undefined
         if (intent.reveal) {
           const expanded = panel.expandedWorkspaces.get(intent.workspaceId)
-            ?? (intent.workspaceId === priorityWorkspaceId(panel) || (workspaceGroups(panel).find(group => group.workspaceId === intent.workspaceId)?.needs ?? 0) > 0 || (workspaceGroups(panel).find(group => group.workspaceId === intent.workspaceId)?.working ?? 0) > 0)
+            ?? defaultWorkspaceExpanded(panel, intent.workspaceId)
           if (expanded) {
             const current = panel.historyLimits.get(intent.workspaceId)
               ?? (intent.workspaceId === priorityWorkspaceId(panel) ? 8 : 0)
@@ -1098,6 +1287,15 @@ export class TspSessionBrowser {
                   : undefined
       return scroll === undefined ? undefined : { kind: 'reader-scroll', step: scroll }
     }
+    // Exact unmodified F2: one local inspect intent through the SAME offered
+    // Details admission the action click uses. A typed query with no legal
+    // selected result, a Folder/Show-more/New row, Details itself, a directory
+    // editor and a closed page fall through as inert. A pending switch does not
+    // gate this read-only page: the existing Details admission is the sole gate,
+    // and `act` still re-proves canInteract/currentness/target.
+    if (matchesKeyId(key, SESSION_WORKSPACE_CHORDS.inspect.keys[0])) {
+      return this.visibleActionIntent(panel, 'details')
+    }
     if (key.name === 'escape') {
       if (panel.query !== '') return { kind: 'query', query: '', cursor: 0 }
       return { kind: 'close' }
@@ -1128,7 +1326,8 @@ export class TspSessionBrowser {
     if (key.name === 'enter') {
       if (selectedId?.startsWith('workspace:')) return { kind: 'browse-workspace', workspaceId: selectedId.slice('workspace:'.length), toggle: true }
       if (selectedId?.startsWith('more:')) return { kind: 'browse-more', workspaceId: selectedId.slice('more:'.length), reveal: true }
-      return panel.selected === undefined ? undefined : { kind: 'resume', sessionId: panel.selected, source: 'enter' }
+      const session = selectedSessionRow(panel)
+      return session === undefined ? undefined : { kind: 'resume', sessionId: session.id, source: 'enter' }
     }
     const items = pickerLayerItems(panel)
     const index = Math.max(0, items.findIndex(item => item.id === selectedId))
@@ -1241,6 +1440,23 @@ export class TspSessionBrowser {
       }
       visit(root)
     }
+    // PR2: the native Presenter reports its OWN typed Session selection after
+    // the real targets are committed. A Details Reader, the inline directory
+    // editor, a folder or a Show-more row reports no Session target.
+    this.reportInspectorSelection(panel)
     return node
+  }
+
+  /** The ONE selected-Session report of a committed native layer. It uses the
+   *  SAME typed selection the Resume/Details actions use; a browse cursor
+   *  anchored on a Folder is never guessed into a Session. The Details reading
+   *  keeps the SAME admitted id/origin alive (its page paints that identity), so
+   *  entering Details neither clears nor reopens the exact read. */
+  private reportInspectorSelection(panel: SessionBrowserPanel): void {
+    if (panel.disposed || this.panel !== panel) return
+    const selected = panel.directoryEntry ? undefined : selectedSessionRow(panel)
+    panel.request.onInspectorSelection?.(selected === undefined
+      ? undefined
+      : { sessionId: selected.id, origin: queryMode(panel) ? 'search' : 'browse' })
   }
 }

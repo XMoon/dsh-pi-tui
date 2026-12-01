@@ -21,7 +21,10 @@ import {
   type SettingsWorkspaceCommitRequest,
   type SettingsWorkspacePanelIntents,
   type SettingsWorkspaceRow,
+  type SettingsWorkspaceRowId,
   type SettingsWorkspaceSnapshot,
+  type SettingsWorkspaceSpecialistRoute,
+  type WebWorkbenchGrant,
 } from '../../src/tui/panels/settings-workspace-panel.ts'
 import type { AboutStatusController } from '../../src/app/command/about-status.ts'
 import type { ModelsInitialView } from '../../src/tui/panels/models-workspace-page.ts'
@@ -494,12 +497,26 @@ class FakeSpecialistPage implements EmbeddedSpecialistPage {
   inputs: string[] = []
   presses: { readonly type: string; readonly x: number; readonly y: number }[] = []
   grants: number[] = []
+  workbenchGrants: WebWorkbenchGrant[] = []
   focused = false
   disposed = false
+  /** SUX-08: exercise the page-owned Overview↔Applications projection. */
+  workbench = false
+  workbenchFullWidth = false
+  localRailBack = true
+  private rowGrant = 4
   /** Lines this page paints (the root budgets them). */
   lines: string[] = ['SPECIALIST HEADER', '> alpha', '  beta', 'specialist hint']
   render(width: number): string[] {
-    return this.lines.map(line => line.slice(0, width))
+    // The root grants body rows PLUS the one physical bar; a real page's last
+    // line is its semantic hint. The fake follows that contract so the SAME
+    // class serves the full-width pages and the hosted Detail tenants.
+    const child: string[] = []
+    for (let index = 0; index < Math.max(0, this.rowGrant - 1); index += 1) {
+      child.push((this.lines[index] ?? '').slice(0, width))
+    }
+    child.push((this.lines[this.lines.length - 1] ?? '').slice(0, width))
+    return child
   }
   handleInput(data: string): void {
     this.inputs.push(data)
@@ -510,6 +527,23 @@ class FakeSpecialistPage implements EmbeddedSpecialistPage {
   }
   setMaxRows(rows: number): void {
     this.grants.push(rows)
+    this.rowGrant = Math.max(1, rows)
+  }
+  /** The fake keeps no local draft, so a clean user leave is always allowed. */
+  requestParentLeave(): 'allow' { return 'allow' }
+  embeddedWorkbenchActive(): boolean { return this.workbench }
+  leaveEmbeddedWorkbench(): boolean {
+    if (!this.localRailBack || !this.workbench) return false
+    this.workbench = false
+    return true
+  }
+  webWorkbenchRegion(): 'list' | 'detail' { return 'list' }
+  webWorkbenchCanYieldToRail(): boolean { return true }
+  webWorkbenchBlocksParentNavigation(): boolean { return false }
+  workbenchRequiresFullWidth(): boolean { return this.workbenchFullWidth }
+  setWebWorkbenchGrant(grant: WebWorkbenchGrant): void {
+    this.workbenchGrants.push(grant)
+    this.rowGrant = Math.max(1, grant.rows + 1)
   }
   invalidate(): void {}
   dispose(): void {
@@ -532,9 +566,18 @@ class FakeWebSettingsPage implements EmbeddedSpecialistPage {
   disposed = false
   /** The root's narrow page-switch intent, captured by the factory. */
   navigateToModels: ((initial: ModelsInitialView) => void) | undefined
-  lines: string[] = ['WEB PAGE LIST', '> Web Search Provider', '  Web Fetch Provider', 'web page hint']
+  private grant: WebWorkbenchGrant | undefined
   render(width: number): string[] {
-    return this.lines.map(line => line.slice(0, width))
+    const rows = this.grant?.rows ?? 3
+    const lines = Array.from({ length: rows }, (_, index) => index === 0
+      ? 'WEB PAGE LIST'
+      : index === 1
+        ? '> Web Search Provider'
+        : index === 2 ? '  Web Fetch Provider' : '')
+      .map(line => line.slice(0, width))
+    // The page's own semantic hint is its LAST line, exactly like the real page.
+    lines.push('web page hint'.slice(0, width))
+    return lines
   }
   /** The two-column pane header the real page supplies. */
   paneHeader(width: number): string {
@@ -550,6 +593,10 @@ class FakeWebSettingsPage implements EmbeddedSpecialistPage {
   setMaxRows(rows: number): void {
     this.grants.push(rows)
   }
+  setWebWorkbenchGrant(grant: WebWorkbenchGrant): void {
+    this.grant = grant
+    this.grants.push(grant.rows)
+  }
   invalidate(): void {}
   dispose(): void {
     this.disposed = true
@@ -561,6 +608,8 @@ class FakePluginPage implements EmbeddedPluginPage {
   readonly viewports: PluginContentViewport[] = []
   disposed = false
   focused = false
+  /** SUX-08: simulate a Plugin Manager write that still owns the page. */
+  pending = false
   private view: PluginWorkspaceView = 'list'
   private readonly yieldNavigation: () => void
   constructor(yieldNavigation: () => void) {
@@ -576,7 +625,7 @@ class FakePluginPage implements EmbeddedPluginPage {
     return this.view === 'list'
   }
   pendingMutation(): boolean {
-    return false
+    return this.pending
   }
   gestureRevision(): number {
     return 0
@@ -647,6 +696,14 @@ interface Harness {
   readonly specialistRefreshes: () => number
   readonly computerUsePages: FakeSpecialistPage[]
   readonly computerUseBuilds: () => number
+  /** SUX-08: the Root's Plugin-card `Manage Computer Use…` intent. */
+  readonly manageComputerUse: () => (() => string | undefined) | undefined
+  /** PR-A: every `Host · Web UI` page the factory really built. */
+  readonly webUiPages: FakeSpecialistPage[]
+  readonly webUiBuilds: () => number
+  /** PR-B: every `Host · ACP access` page the factory really built. */
+  readonly acpAccessPages: FakeSpecialistPage[]
+  readonly acpAccessBuilds: () => number
 }
 
 function setup(options: {
@@ -670,6 +727,15 @@ function setup(options: {
   readonly webPage?: boolean
   /** Runs while the specialist factory builds its page (the reentrancy seam). */
   readonly duringSpecialistBuild?: (harness: { readonly panel: SettingsWorkspacePanel }) => void
+  /** PR-A: build the embedded `Host · Web UI` page for the row/deeplink. */
+  readonly webUiPage?: boolean
+  /** PR-B: build the embedded `Host · ACP access` page for the row/deeplink. */
+  readonly acpAccessPage?: boolean
+  /** The panel's construction options (a typed deeplink row/specialist pair). */
+  readonly initial?: {
+    readonly initialRowId?: SettingsWorkspaceRowId
+    readonly initialSpecialist?: SettingsWorkspaceSpecialistRoute
+  }
 } = {}): Harness {
   let columns = options.columns ?? 120
   let rows = options.rows ?? 40
@@ -680,6 +746,7 @@ function setup(options: {
   const specialistPages: FakeSpecialistPage[] = []
   const webPages: FakeWebSettingsPage[] = []
   let webBuilds = 0
+  let manageComputerUse: (() => string | undefined) | undefined
   let specialistBuilds = 0
   let specialistRefreshes = 0
   let closes = 0
@@ -700,7 +767,8 @@ function setup(options: {
       settlements.push(settle)
     },
     onOpenPlugins: options.pluginPage === true
-      ? (onYieldNavigation) => {
+      ? (onYieldNavigation, onManageComputerUse) => {
+          manageComputerUse = onManageComputerUse
           const page = new FakePluginPage(onYieldNavigation)
           pluginPages.push(page)
           return page
@@ -753,6 +821,26 @@ function setup(options: {
       specialistPages.push(page)
       return page
     },
+    ...options.webUiPage === true ? {
+      createWebUiPage: (done: () => void) => {
+        webUiBuilds += 1
+        const page = new FakeSpecialistPage()
+        ;(page as unknown as { title: string }).title = 'Web UI'
+        ;(page as unknown as { done: () => void }).done = done
+        webUiPages.push(page)
+        return page
+      },
+    } : {},
+    ...options.acpAccessPage === true ? {
+      createAcpAccessPage: (done: () => void) => {
+        acpAccessBuilds += 1
+        const page = new FakeSpecialistPage()
+        ;(page as unknown as { title: string }).title = 'ACP access'
+        ;(page as unknown as { done: () => void }).done = done
+        acpAccessPages.push(page)
+        return page
+      },
+    } : {},
     ...options.specialistPage === true ? {
       createComputerUsePage: (done: () => void) => {
         computerUseBuilds += 1
@@ -777,12 +865,17 @@ function setup(options: {
   }
   const computerUsePages: FakeSpecialistPage[] = []
   let computerUseBuilds = 0
+  const webUiPages: FakeSpecialistPage[] = []
+  let webUiBuilds = 0
+  const acpAccessPages: FakeSpecialistPage[] = []
+  let acpAccessBuilds = 0
   const readSnapshot = options.snapshot ?? ((): SettingsWorkspaceSnapshot => SNAPSHOT)
   const panel = new SettingsWorkspacePanel(
     options.directory === undefined
       ? { readSnapshot }
       : { readSnapshot, extensionDirectory: options.directory },
     intents,
+    options.initial,
   )
   return {
     panel,
@@ -805,12 +898,30 @@ function setup(options: {
     specialistBuilds: () => specialistBuilds,
     computerUsePages,
     computerUseBuilds: () => computerUseBuilds,
+    manageComputerUse: () => manageComputerUse,
+    webUiPages,
+    webUiBuilds: () => webUiBuilds,
+    acpAccessPages,
+    acpAccessBuilds: () => acpAccessBuilds,
     specialistRefreshes: () => specialistRefreshes,
   }
 }
 
 const plain = (harness: Harness, width = harness.columns()): string =>
   harness.panel.render(width).map(stripTerminalSequences).join('\n')
+
+/** Slice one painted row by CELL columns (never JS character indices). */
+function sliceCells(line: string, startColumn: number, cells: number): string {
+  let column = 0
+  let out = ''
+  for (const glyph of line) {
+    const width = visibleWidth(glyph)
+    if (column >= startColumn && column < startColumn + cells) out += glyph
+    column += width
+    if (column >= startColumn + cells) break
+  }
+  return out
+}
 
 const header = (harness: Harness): string => plain(harness).split('\n')[0] ?? ''
 
@@ -838,8 +949,8 @@ const walkTo = (h: Harness, category: (typeof CATEGORY_ORDER)[number]): void => 
 
 test('the wide rail mounts the selected direct page exactly once', () => {
   const h = setup()
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models
   assert.equal(h.built.length, 1, 'the rail mounted the Models page once')
   assert.equal(h.built[0]?.id, 'models:list', 'the rail mounted the Models list')
   h.panel.handleInput('\u001b[B') // Models -> Account
@@ -876,8 +987,8 @@ test('a page built for a superseded selection is disposed instead of mounted', (
       root.handleInput('\u001b[B')
     },
   })
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models (the factory reenters here)
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models (the factory reenters here)
   assert.equal(h.built.length, 2, 'the reentrant selection built its own page')
   assert.equal(h.built[0]?.disposed, true, 'the superseded page was disposed')
   assert.equal(h.built[1]?.disposed, false, 'the current page stays mounted')
@@ -886,8 +997,8 @@ test('a page built for a superseded selection is disposed instead of mounted', (
 
 test('the content focus hands the keyboard to the page, and Esc returns it to the rail', () => {
   const h = setup()
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models
   h.panel.handleInput('\u001b[B') // Models -> Account
   h.panel.handleInput('\r')
   const page = h.built[1]
@@ -905,8 +1016,8 @@ test('the content focus hands the keyboard to the page, and Esc returns it to th
 
 test('a page that owns a pending Host mutation keeps the keyboard and the lease', () => {
   const h = setup()
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models
   h.panel.handleInput('\u001b[B') // Models -> Account
   h.panel.handleInput('\r') // the content takes the focus
   const page = h.built[1]
@@ -942,8 +1053,8 @@ test('a page that owns a pending Host mutation keeps the keyboard and the lease'
 
 test('a pending Host mutation keeps the workspace open even when the rail owns the keyboard', () => {
   const h = setup()
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models: the rail keeps the focus
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models: the rail keeps the focus
   assert.equal(h.closes(), 0, 'the workspace is open')
   // The page now owns an in-flight Host operation (the page's own owner
   // started it); the close must be refused whatever the focus is.
@@ -959,8 +1070,8 @@ test('a narrow rail selection is mounted when the terminal grows and the content
   const h = setup({ columns: 44, rows: 20 })
   // The narrow first frame is the About content: Esc returns to the list.
   h.panel.handleInput('\u001b')
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models
   h.panel.handleInput('\u001b[B') // Models -> Account
   assert.equal(h.built.length, 0, 'the narrow rail browsed an invisible category: no page was created')
 
@@ -993,8 +1104,8 @@ test('Tab enters each direct content page and returns About/Account content to t
 
     // Models: the rail Tab hands the keyboard over; inside the page both
     // region keys are forwarded unchanged.
-    h.panel.handleInput('\u001b[B') // About -> General
-    h.panel.handleInput('\u001b[B') // General -> Models
+    h.panel.handleInput('\u001b[B') // About -> Host
+    h.panel.handleInput('\u001b[B') // Host -> Models
     plain(h)
     assert.equal(h.built.length, 1, 'the rail mounted the Models page once')
     h.panel.handleInput('\t')
@@ -1098,8 +1209,8 @@ test('a narrow frame keeps the root Tab inert and its existing drill-down path',
   assert.match(header(h), /Settings · Categories/u, 'Esc still returns to the narrow rail')
 
   // Models: browsing the rail mounts nothing; Tab grants no hidden page key.
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models
   assert.equal(h.built.length, 0, 'the narrow rail selected Models without mounting it')
   h.panel.handleInput('\t')
   h.panel.handleInput('\u001b[Z')
@@ -1131,9 +1242,9 @@ test('a narrow frame keeps the root Tab inert and its existing drill-down path',
 test('Account content keeps the keyboard while a confirmation or an operation is live', () => {
   const h = setup({ columns: 120 })
   plain(h)
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models
-  h.panel.handleInput('\u001b[B') // Models -> Account (via General)
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models
+  h.panel.handleInput('\u001b[B') // Models -> Account (via Host)
   h.panel.handleInput('\t') // rail -> content
   const account = h.built[1]!
   assert.equal(account.id, 'account:page')
@@ -1843,8 +1954,8 @@ test('the legacy 90-column bars keep refresh when the region hints drop and neve
 test('the pane header names the keyboard owner at 80 and 120 columns', () => {
   for (const columns of [120, 80] as const) {
     const h = setup({ columns, rows: 24 })
-    h.panel.handleInput('\u001b[B') // About -> General
-    h.panel.handleInput('\u001b[B') // General -> Models: the rail keeps the keys
+    h.panel.handleInput('\u001b[B') // About -> Host
+    h.panel.handleInput('\u001b[B') // Host -> Models: the rail keeps the keys
     const preview = plain(h, columns).split('\n')
     const previewPane = preview.findIndex(line => line.includes('[Categories (10)]'))
     assert.ok(previewPane >= 0, `the direct pane header paints at ${columns}:\n${preview.join('\n')}`)
@@ -1877,8 +1988,8 @@ test('the pane header names the keyboard owner at 80 and 120 columns', () => {
 test('the pane header publishes no hit target and a focus key reuses the mounted page', () => {
   const h = setup({ columns: 120, rows: 24 })
   plain(h, 120)
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models
   const page = h.built[0]
   assert.ok(page !== undefined)
   plain(h, 120)
@@ -1910,8 +2021,8 @@ test('the pane header publishes no hit target and a focus key reuses the mounted
 test('render and pre-repaint input hand the page the identical body grant', () => {
   const h = setup({ columns: 100, rows: 24 })
   plain(h, 100)
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models
   const page = h.built[0]
   assert.ok(page !== undefined)
   plain(h, 100)
@@ -1938,6 +2049,50 @@ test('render and pre-repaint input hand the page the identical body grant', () =
   assert.equal(page.clicked.length, 1, 'a click inside the live frame still reaches the page')
 })
 
+test('a short Detail scroll offset never leaks back in after a fit grant', () => {
+  const h = setup({ columns: 120, rows: 10, initial: { initialRowId: 'theme' } })
+  plain(h, 120)
+  h.panel.handleInput('\t') // Rows -> Detail
+  h.panel.handleInput('\x1b[F') // End: the short Detail scrolls to its last fact
+  const scrolled = plain(h, 120)
+  assert.doesNotMatch(scrolled, /Value\s+dark/u, 'the short Detail really left its primary facts')
+
+  // A tall grant paints the COMPLETE content and therefore carries no scroll.
+  h.resize(200, 50)
+  const fit = plain(h, 200)
+  assert.match(fit, /Value\s+dark/u, 'the fit grant paints the primary facts')
+  assert.match(fit, /Description/u, 'the fit grant paints the secondary facts too')
+
+  // Shrinking again must start from the primary facts/action row, never from
+  // the old short-grant offset.
+  h.resize(120, 10)
+  const short = plain(h, 120)
+  assert.match(short, /Value\s+dark/u, 'the shrinking grant restarts at the primary facts')
+  assert.match(short, /Change…/u, 'the action row is visible with the facts')
+})
+
+test('abnormal Root freshness is primary before the action row; normal metadata stays secondary', () => {
+  const staleRow = { ...SNAPSHOT.rows[0]!, freshness: 'last-known' as const }
+  const stale = setup({
+    columns: 120,
+    rows: 20,
+    initial: { initialRowId: 'theme' },
+    snapshot: () => ({ ...SNAPSHOT, rows: [staleRow] }),
+  })
+  const staleLines = plain(stale, 120).split('\n')
+  const staleFreshness = staleLines.findIndex(line => line.includes('Freshness'))
+  const staleAction = staleLines.findIndex(line => line.includes('Change…'))
+  assert.ok(staleFreshness >= 0 && staleAction > staleFreshness,
+    `the stale reason must precede the action:\n${staleLines.join('\n')}`)
+
+  const ready = setup({ columns: 120, rows: 20, initial: { initialRowId: 'theme' } })
+  const readyLines = plain(ready, 120).split('\n')
+  const readyFreshness = readyLines.findIndex(line => line.includes('Freshness'))
+  const readyAction = readyLines.findIndex(line => line.includes('Change…'))
+  assert.ok(readyAction >= 0 && readyFreshness > readyAction,
+    `normal freshness stays secondary after the action:\n${readyLines.join('\n')}`)
+})
+
 test('one- and two-row frames paint only the truthful bar and publish no body target', () => {
   for (const rows of [1, 2] as const) {
     const h = setup({ columns: 100, rows })
@@ -1959,8 +2114,8 @@ test('one- and two-row frames paint only the truthful bar and publish no body ta
 test('below the body floor the content focus forwards only Esc, never a hidden page action', () => {
   const h = setup({ columns: 120, rows: 40 })
   plain(h, 120)
-  h.panel.handleInput('\u001b[B') // About -> General
-  h.panel.handleInput('\u001b[B') // General -> Models
+  h.panel.handleInput('\u001b[B') // About -> Host
+  h.panel.handleInput('\u001b[B') // Host -> Models
   h.panel.handleInput('\r') // the content takes the keyboard
   const page = h.built[0]
   assert.ok(page !== undefined)
@@ -2106,7 +2261,7 @@ test('the directory is the ten fixed categories with no Other settings and no Ex
   const frame = plain(h)
   assert.match(frame, /Categories \(10\)/u, 'the rail states the real category count')
   assert.deepEqual(railLabels(h), [
-    'About', 'General', 'Models', 'Account', 'Agent', 'Appearance',
+    'About', 'Host', 'Models', 'Account', 'Agent', 'Appearance',
     'Conversation', 'Input & Terminal', 'Tools', 'Plugins',
   ], 'the fixed order is the frozen ten')
   assert.doesNotMatch(frame, /Other settings/u, 'no Other settings category exists')
@@ -2250,6 +2405,173 @@ test('a width cycle keeps the selected category/row/focus and refuses old coordi
   assert.match(header(h), /Settings · Conversation · Rows/u, 'the stale release activated nothing')
   assert.equal(h.commits(), 0)
   assert.equal(h.closes(), 0)
+})
+
+/**
+ * The frozen wide allocation: Categories takes one bounded extra cell per
+ * 10 columns past 120 (max +8), Rows one per 20/7 columns (max +28), Detail the
+ * remainder. These are independent literals from the accepted plan, not a copy
+ * of the production helpers.
+ */
+const WIDE_ALLOCATION = [
+  // width, categories, rows, rowsX, detailX, detailWidth
+  [108, 22, 42, 24, 68, 40],
+  [120, 22, 42, 24, 68, 52],
+  [123, 22, 43, 24, 69, 54],
+  [129, 22, 45, 24, 71, 58],
+  [130, 23, 45, 25, 72, 58],
+  [140, 24, 49, 26, 77, 63],
+  [160, 26, 56, 28, 86, 74],
+  [180, 28, 63, 30, 95, 85],
+  [199, 29, 69, 31, 102, 97],
+  [200, 30, 70, 32, 104, 96],
+  [201, 30, 70, 32, 104, 97],
+  [240, 30, 70, 32, 104, 136],
+] as const
+
+test('the wide frame distributes Categories/Rows/Detail over the frozen integer steps', () => {
+  for (const [width, categories, rowsWidth, rowsX, detailX, detailWidth] of WIDE_ALLOCATION) {
+    const h = setup({ columns: width, rows: 40 })
+    walkTo(h, 'appearance')
+    const frame = plain(h, width).split('\n')
+    const headerRow = frame.findIndex(line => line.includes('Categories (10)'))
+    assert.ok(headerRow >= 0, `${width}: the shared pane header paints`)
+    const paneHeader = frame[headerRow]!
+    assert.ok(paneHeader.startsWith('[Categories (10)]'), `${width}: the focused rail starts at x=0\n${paneHeader}`)
+    assert.equal(paneHeader.indexOf('Rows (4)'), rowsX, `${width}: the Rows pane starts at x=${rowsX}\n${paneHeader}`)
+    assert.equal(paneHeader.indexOf('Details'), detailX, `${width}: the Detail pane starts at x=${detailX}\n${paneHeader}`)
+    assert.equal(width - detailX, detailWidth, `${width}: the Detail owns the remaining ${detailWidth} cells`)
+    // Every painted body row is exactly the live width; each 2-cell gutter is
+    // blank and belongs to neither pane.
+    const body = frame.slice(headerRow + 1, -1)
+    assert.ok(body.length > 0, `${width}: the body paints`)
+    for (const line of body) {
+      assert.equal(visibleWidth(line), width, `${width}: every body row is fitted to the live width`)
+      assert.equal(line.slice(categories, categories + 2).trim(), '', `${width}: the rail/Rows gutter owns no cell`)
+      assert.equal(line.slice(detailX - 2, detailX).trim(), '', `${width}: the Rows/Detail gutter owns no cell`)
+      assert.equal(visibleWidth(line.slice(rowsX, rowsX + rowsWidth)), rowsWidth, `${width}: the Rows pane keeps its cells`)
+    }
+  }
+})
+
+test('a wide Rows summary uses its extra cells while CJK stays inside the pane', () => {
+  const summary = 'symbols · wide summary 宽屏摘要更完整'
+  const snapshot = (): SettingsWorkspaceSnapshot => ({
+    ...SNAPSHOT,
+    rows: SNAPSHOT.rows.map(row => row.id === 'icon-style'
+      ? { ...row, label: '图标样式 Icon style', summary }
+      : row),
+  })
+  const rowAt = (width: number): string => {
+    const h = setup({ columns: width, rows: 40, snapshot })
+    walkTo(h, 'appearance')
+    h.panel.handleInput('\t') // the Rows pane takes the keyboard
+    const frame = plain(h, width).split('\n')
+    const line = frame.find(candidate => candidate.includes('图标样式'))
+    assert.ok(line !== undefined, `${width}: the CJK row paints:\n${frame.join('\n')}`)
+    return line
+  }
+  const mediumRow = rowAt(120)
+  const mediumCell = sliceCells(mediumRow, 24, 42)
+  const wideRow = rowAt(200)
+  const wideCell = sliceCells(wideRow, 32, 70)
+  assert.equal(visibleWidth(mediumCell), 42, 'the medium Rows pane owns exactly 42 cells')
+  assert.equal(visibleWidth(wideCell), 70, 'the wide Rows pane owns exactly 70 cells')
+  assert.ok(mediumCell.endsWith('…'), `the 42-cell row truncates the summary:\n${mediumCell}`)
+  assert.ok(!wideCell.endsWith('…'), `the 70-cell row shows the whole summary:\n${wideCell}`)
+  assert.match(wideCell, /宽屏摘要更完整/u, 'the widened Rows pane reveals the real CJK summary tail')
+  assert.equal(visibleWidth(wideRow), 200, 'the CJK row never spills past the frame')
+})
+
+test('the wide resize staircase keeps the selected row/focus and the Detail minus-one step', () => {
+  const h = setup({ columns: 120, rows: 40 })
+  plain(h)
+  walkTo(h, 'conversation')
+  h.panel.handleInput('\r') // rail -> rows
+  h.panel.handleInput('\u001b[B') // the second Conversation row
+  assert.match(header(h), /Settings · Conversation · Rows/u)
+  for (const [width, rowsX, detailX, detailWidth] of [
+    [199, 31, 102, 97],
+    [200, 32, 104, 96],
+    [201, 32, 104, 97],
+  ] as const) {
+    h.resize(width, 40)
+    const frame = plain(h).split('\n')
+    assert.match(header(h), /Settings · Conversation · Rows/u, `${width}: the selected category/level survive the resize`)
+    const paneHeader = frame.find(line => line.includes('Categories (10)'))
+    assert.ok(paneHeader !== undefined, `${width}: the shared pane header paints`)
+    assert.equal(paneHeader.indexOf('[Rows (7)]'), rowsX, `${width}: the focused Rows pane moved to x=${rowsX}`)
+    assert.equal(paneHeader.indexOf('Details'), detailX, `${width}: the Detail pane moved to x=${detailX}`)
+    assert.equal(width - detailX, detailWidth, `${width}: the Detail width follows the frozen formula`)
+    // The selection stays on the SAME row through the staircase.
+    const selected = frame.filter(line => line.slice(rowsX).startsWith('> '))
+    assert.equal(selected.length, 1, `${width}: exactly one Rows cursor paints`)
+  }
+  // The widened gutters remain owner-less: a press+release in either 2-cell
+  // gutter changes neither the level nor the selection and writes nothing.
+  h.resize(200, 40)
+  const gutterFrame = plain(h).split('\n')
+  const selectedRow = gutterFrame.findIndex(line => line.slice(32).startsWith('> '))
+  assert.ok(selectedRow >= 0, 'the selected Rows row paints')
+  for (const x of [30, 31, 102, 103] as const) {
+    h.panel.onCellPress(x, selectedRow)
+    h.panel.onCellClick(x, selectedRow)
+  }
+  assert.match(header(h), /Settings · Conversation · Rows/u, 'a gutter gesture never takes a pane owner')
+  assert.equal(h.commits(), 0, 'a gutter gesture never writes')
+  assert.equal(h.closes(), 0, 'a gutter gesture never closes the lease')
+})
+
+test('the direct wide page hands its content the elastic grant and mounts lazily once', () => {
+  const h = setup({ columns: 44, rows: 24 })
+  plain(h, 44) // the narrow first frame is the About content
+  h.panel.handleInput('\u001b') // Esc returns the keyboard to the rail
+  plain(h, 44) // the narrow rail frame leaves the direct column
+  walkTo(h, 'models') // the narrow rail only selects: no page is mounted
+  plain(h, 44) // the rail frame paints Models selected but still mounts nothing
+  assert.equal(h.built.length, 0, 'a narrow rail selection mounts no direct page')
+  h.resize(200, 40)
+  const wide = plain(h).split('\n')
+  assert.equal(h.built.length, 1, 'the first visible wide content column mounts the page exactly once')
+  assert.equal(h.built[0]?.id, 'models:list')
+  const paneHeader = wide.find(line => line.includes('Categories (10)'))
+  assert.ok(paneHeader !== undefined, 'the direct wide pane header paints')
+  assert.equal(paneHeader.indexOf('Models'), 32, 'the direct content column starts after the 30-cell rail + gutter')
+  const pageRow = wide.find(line => line.includes('models:list page'))
+  assert.ok(pageRow !== undefined, 'the real page paints its body')
+  assert.equal(visibleWidth(pageRow), 200, 'the direct row keeps the live width')
+  assert.equal(pageRow.indexOf('models:list page'), 32, 'the page body starts at the widened content x=32')
+  assert.equal(visibleWidth(pageRow.slice(32)), 168, 'the page body wins the remaining 168 cells')
+  const selectedRail = wide.find(line => line.slice(0, 30).trimEnd() === '> Models')
+  assert.ok(selectedRail !== undefined, 'the selected rail row owns the widened 30-cell column')
+  assert.equal(selectedRail.slice(30, 32), '  ', 'the rail/content gutter stays blank')
+  // A later resize only reprojects the SAME page instance: no rebuild/read.
+  h.resize(240, 40)
+  plain(h)
+  h.resize(200, 40)
+  plain(h)
+  assert.equal(h.built.length, 1, 'later resizes never rebuild or re-mount the page')
+})
+
+test('the unavailable plugin composition still publishes the painted rail forward target', () => {
+  const h = setup({ columns: 200, rows: 40 })
+  walkTo(h, 'plugins')
+  const frame = plain(h).split('\n')
+  assert.match(frame.join('\n'), /The Plugin Manager is unavailable in this composition\./u,
+    'the unavailable composition paints its honest fallback')
+  assert.equal(h.pluginPages.length, 0, 'no plugin page is fabricated')
+  const barRow = frame.length - 1
+  const hint = frame[barRow]!.indexOf('Enter/Right focus')
+  assert.ok(hint >= 0, `the rail bar paints its real forward hint:\n${frame[barRow]}`)
+  // The painted hint is a real bar-open target on the fallback projection too.
+  h.panel.onCellPress(hint + 2, barRow)
+  h.panel.onCellClick(hint + 2, barRow)
+  const after = plain(h).split('\n')
+  assert.match(header(h), /Settings · Plugins/u, 'the focus transfer keeps the same category')
+  assert.match(after.at(-1)!, /Back \[Esc\]/u, 'the content fallback names its real Esc')
+  assert.match(after.join('\n'), /The Plugin Manager is unavailable in this composition\./u,
+    'the honest unavailable content stays painted')
+  assert.equal(h.pluginPages.length, 0, 'the pointer route never fabricates a page')
 })
 
 test('losing the Extensions directory falls back to Plugins and refuses every stale gesture', () => {
@@ -3254,31 +3576,31 @@ test('a pointer gesture only resolves inside the painted page cells under the sa
   h.panel.handleInput('\r')
   const page = h.specialistPages[0]!
   const frame = plain(h).split('\n')
-  const paneHeaderRow = frame.findIndex(line => line.includes('[Subagent settings]'))
-  assert.ok(paneHeaderRow >= 0, `the specialist pane header is painted:\n${frame.join('\n')}`)
-  // The page's own FIRST body line paints one row below the pane header.
-  const bodyRow = paneHeaderRow + 1
-  h.panel.onCellPress(4, bodyRow)
-  h.panel.onCellClick(4, bodyRow)
+  const headerRow = frame.findIndex(line => line.includes('SPECIALIST HEADER'))
+  assert.ok(headerRow >= 0, `the hosted page body is painted inside the Detail pane:\n${frame.join('\n')}`)
+  assert.ok(frame.some(line => line.includes('[Details]')), 'the REAL Detail pane owns the hosted page')
+  const detailX = visibleWidth(frame[headerRow]!.slice(0, frame[headerRow]!.indexOf('SPECIALIST HEADER')))
+  h.panel.onCellPress(detailX, headerRow)
+  h.panel.onCellClick(detailX, headerRow)
   assert.deepEqual(page.presses.map(entry => entry.type), ['press', 'click'], 'a proven gesture reaches the page')
-  assert.deepEqual(page.presses.map(entry => [entry.x, entry.y]), [[4, 0], [4, 0]],
+  assert.deepEqual(page.presses.map(entry => [entry.x, entry.y]), [[0, 0], [0, 0]],
     'the cells are translated into the page LOCAL coordinates')
   // A gesture straddling a RESIZE (the root's own gesture boundary) is refused
   // instead of resolving against the old cells; the page keeps its own
   // last-painted fence for its internal state.
   page.presses.length = 0
-  h.panel.onCellPress(4, bodyRow)
+  h.panel.onCellPress(detailX, headerRow)
   h.resize(120, 30) // the live geometry moved BEFORE the repaint
-  h.panel.onCellClick(4, bodyRow)
+  h.panel.onCellClick(detailX, headerRow)
   assert.deepEqual(page.presses.map(entry => entry.type), ['press'], 'a release after a resize is refused')
   h.resize(120, 40)
   plain(h)
-  // A click outside the page box never reaches it.
+  // A click outside the Detail tenant never reaches it.
   page.presses.length = 0
   plain(h)
   h.panel.onCellPress(0, 2)
   h.panel.onCellClick(0, 2)
-  assert.deepEqual(page.presses, [], 'chrome cells never reach the embedded page')
+  assert.deepEqual(page.presses, [], 'chrome cells never reach the hosted page')
 })
 
 test('the specialist page mounts with one body row and is never built without a body', () => {
@@ -3403,7 +3725,9 @@ test('the Web row mounts ONE embedded page in this workspace with its own pane h
   ;(page as unknown as { done: () => void }).done()
   assert.equal(page.disposed, true)
   assert.equal(h.closes(), 0, 'the page Esc never closes the workspace')
-  assert.match(plain(h), /Settings · Tools · Web Search \/ Fetch/u, 'the owning row owns the frame again')
+  // SUX-06B: the page's own Esc returns to the REAL initiating Rows level, not
+  // to an invented intermediate sub-view.
+  assert.match(plain(h), /Settings · Tools · Rows/u, 'the initiating Rows level owns the frame again')
   assert.doesNotMatch(plain(h), /WEB PAGE LIST/u)
 })
 
@@ -3459,19 +3783,21 @@ test('pointer gestures only resolve inside the page cells and never across a res
   h.panel.handleInput('\r')
   const page = h.webPages[0]!
   const frame = plain(h).split('\n')
-  const paneHeaderRow = frame.findIndex(line => line.includes('[Web Search / Fetch]'))
-  assert.ok(paneHeaderRow >= 0, `the page pane header is painted:\n${frame.join('\n')}`)
-  const bodyRow = paneHeaderRow + 1
-  h.panel.onCellPress(4, bodyRow)
-  h.panel.onCellClick(4, bodyRow)
+  const bodyRow = frame.findIndex(line => line.includes('WEB PAGE LIST'))
+  assert.ok(bodyRow >= 0, `the page body is painted:\n${frame.join('\n')}`)
+  // The REAL child body cell: the Categories rail occupies the left column, so
+  // a cell in the rail is never the child's.
+  const bodyColumn = frame[bodyRow]!.indexOf('WEB PAGE LIST')
+  h.panel.onCellPress(bodyColumn, bodyRow)
+  h.panel.onCellClick(bodyColumn, bodyRow)
   assert.deepEqual(page.presses.map(entry => entry.type), ['press', 'click'])
-  assert.deepEqual(page.presses.map(entry => [entry.x, entry.y]), [[4, 0], [4, 0]],
+  assert.deepEqual(page.presses.map(entry => [entry.x, entry.y]), [[0, 0], [0, 0]],
     'the page-local coordinates strip the root chrome')
   // A gesture straddling a resize is refused.
   page.presses.length = 0
-  h.panel.onCellPress(4, bodyRow)
+  h.panel.onCellPress(bodyColumn, bodyRow)
   h.resize(120, 30)
-  h.panel.onCellClick(4, bodyRow)
+  h.panel.onCellClick(bodyColumn, bodyRow)
   assert.deepEqual(page.presses.map(entry => entry.type), ['press'], 'the release after a resize is refused')
   h.resize(120, 40)
   plain(h)
@@ -3511,6 +3837,232 @@ test('the Web row paints the ONE Configure Web… entry and never a second surfa
   h.panel.handleInput('\r')
   assert.equal(h.webBuilds(), 1, 'Enter opens the SAME-lease page')
   assert.equal(h.closes(), 0, 'Enter never closes the workspace')
+})
+
+// ── PR-A: the `Host → Web UI` / `/web` typed deeplink ──────────────────────
+
+/** The snapshot the Web UI deeplink needs: the static fixture plus the ONE
+ *  navigation row, in its frozen `Host` position (after `Backend`). */
+function webUiSnapshot(row: SettingsWorkspaceRow = {
+  id: 'web-ui',
+  category: 'general',
+  label: 'Web UI',
+  summary: 'Live control · next Host start',
+  scope: 'DSH Host · running Split Host Web frontend',
+  freshness: 'runtime',
+  description: 'runtime and next-start',
+  specialist: 'web-ui',
+}): SettingsWorkspaceSnapshot {
+  const rows = [...SNAPSHOT.rows]
+  const backend = rows.findIndex(candidate => candidate.id === 'startup-backend')
+  rows.splice(backend < 0 ? rows.length : backend + 1, 0, row)
+  return { ...SNAPSHOT, rows }
+}
+
+test('the /web deeplink mounts the Web UI page on the FIRST real frame and settles ok', async () => {
+  const h = setup({
+    columns: 120,
+    rows: 40,
+    webUiPage: true,
+    snapshot: () => webUiSnapshot(),
+    initial: { initialRowId: 'web-ui', initialSpecialist: 'web-ui' },
+  })
+  assert.equal(h.webUiBuilds(), 0, 'no page is built before a real frame can paint it')
+  const painted = plain(h)
+  assert.equal(h.webUiBuilds(), 1, 'the page factory ran on the rendered frame')
+  assert.match(painted, /Settings · Host · Web UI/u, 'the breadcrumb is the row identity')
+  assert.deepEqual(await h.panel.whenInitialSpecialistSettled(), { ok: true })
+  h.panel.render(120)
+  assert.equal(h.webUiBuilds(), 1, 'a repaint never mounts a second page')
+})
+
+test('a snapshot without the web-ui row settles a real failure and opens no page', async () => {
+  const h = setup({
+    webUiPage: true,
+    initial: { initialRowId: 'web-ui', initialSpecialist: 'web-ui' },
+  })
+  plain(h)
+  const settlement = await h.panel.whenInitialSpecialistSettled()
+  assert.equal(settlement.ok, false)
+  assert.match(settlement.ok === false ? settlement.reason : '', /no longer selected/u)
+  assert.equal(h.webUiBuilds(), 0)
+})
+
+test('a web-ui row carrying another specialist settles a real failure', async () => {
+  const h = setup({
+    webUiPage: true,
+    snapshot: () => webUiSnapshot({
+      id: 'web-ui',
+      category: 'general',
+      label: 'Web UI',
+      summary: 'x',
+      scope: 'x',
+      freshness: 'runtime',
+      description: 'x',
+      specialist: 'web-settings',
+    }),
+    initial: { initialRowId: 'web-ui', initialSpecialist: 'web-ui' },
+  })
+  plain(h)
+  const settlement = await h.panel.whenInitialSpecialistSettled()
+  assert.equal(settlement.ok, false)
+  assert.match(settlement.ok === false ? settlement.reason : '', /not available in this snapshot/u)
+  assert.equal(h.webUiBuilds(), 0)
+})
+
+test('a Web UI factory refusal is a real settlement and never a silent row fallback', async () => {
+  const h = setup({
+    webUiPage: false,
+    snapshot: () => webUiSnapshot(),
+    initial: { initialRowId: 'web-ui', initialSpecialist: 'web-ui' },
+  })
+  plain(h)
+  const settlement = await h.panel.whenInitialSpecialistSettled()
+  assert.equal(settlement.ok, false)
+  assert.match(settlement.ok === false ? settlement.reason : '', /could not be created/u)
+  assert.match(plain(h), /Settings · Host · Rows/u, 'the command layer owns closing the lease')
+})
+
+test('a terminal that cannot grant one real body row refuses to mount the page', async () => {
+  const h = setup({
+    columns: 80,
+    rows: 2,
+    webUiPage: true,
+    snapshot: () => webUiSnapshot(),
+    initial: { initialRowId: 'web-ui', initialSpecialist: 'web-ui' },
+  })
+  plain(h)
+  const settlement = await h.panel.whenInitialSpecialistSettled()
+  assert.equal(settlement.ok, false)
+  assert.match(settlement.ok === false ? settlement.reason : '', /could not be created/u)
+  assert.equal(h.webUiBuilds(), 0, 'no page is built without a paintable body')
+})
+
+test('a panel disposed before the first frame settles a real failure', async () => {
+  const h = setup({
+    webUiPage: true,
+    snapshot: () => webUiSnapshot(),
+    initial: { initialRowId: 'web-ui', initialSpecialist: 'web-ui' },
+  })
+  h.panel.dispose()
+  const settlement = await h.panel.whenInitialSpecialistSettled()
+  assert.equal(settlement.ok, false)
+  assert.match(settlement.ok === false ? settlement.reason : '', /closed before the page opened/u)
+  assert.equal(h.webUiBuilds(), 0)
+})
+
+test('the Web UI page is retired once, and reopening mounts ONE new instance in the same lease', () => {
+  const h = setup({
+    columns: 120,
+    rows: 40,
+    webUiPage: true,
+    snapshot: () => webUiSnapshot(),
+    initial: { initialRowId: 'web-ui', initialSpecialist: 'web-ui' },
+  })
+  plain(h)
+  assert.equal(h.webUiBuilds(), 1)
+  const first = h.webUiPages[0]!
+  // The page's own Esc closes THIS instance and returns to the Host Rows level.
+  ;(first as unknown as { done: () => void }).done()
+  assert.equal(first.disposed, true, 'the retired page is disposed exactly once')
+  assert.match(plain(h), /Settings · Host · Rows/u, 'Esc returns the Host Rows level, keeping the screen')
+  // Re-entering the row mounts a NEW page instance in the SAME lease.
+  h.panel.handleInput('\r')
+  assert.equal(h.webUiBuilds(), 2)
+  assert.equal(h.webUiPages[1]!.disposed, false)
+  assert.equal(h.closes(), 0, 'the workspace never closed for a same-lease page switch')
+})
+
+// ── PR-B: the `Host → ACP access` / `/acp` typed deeplink ──────────────────
+
+/** The snapshot the ACP access deeplink needs: the static fixture plus the ONE
+ *  navigation row in its frozen `Host` position (after `Web UI`). */
+function acpAccessSnapshot(): SettingsWorkspaceSnapshot {
+  const rows = [...SNAPSHOT.rows]
+  const row: SettingsWorkspaceRow = {
+    id: 'acp-access',
+    category: 'general',
+    label: 'ACP access',
+    summary: 'Live listener · next Host start · client setup',
+    scope: 'local Split Host ACP listener · next-start Profile preference',
+    freshness: 'runtime',
+    description: 'runtime, next-start and client setup',
+    specialist: 'acp-access',
+  }
+  const anchor = rows.findIndex(candidate => candidate.id === 'web-ui')
+  const backend = rows.findIndex(candidate => candidate.id === 'startup-backend')
+  const at = anchor >= 0 ? anchor + 1 : backend >= 0 ? backend + 1 : rows.length
+  rows.splice(at, 0, row)
+  return { ...SNAPSHOT, rows }
+}
+
+test('the /acp deeplink mounts the ACP access page on the FIRST real frame and settles ok', async () => {
+  const h = setup({
+    columns: 120,
+    rows: 40,
+    acpAccessPage: true,
+    snapshot: () => acpAccessSnapshot(),
+    initial: { initialRowId: 'acp-access', initialSpecialist: 'acp-access' },
+  })
+  assert.equal(h.acpAccessBuilds(), 0, 'no page is built before a real frame can paint it')
+  const painted = plain(h)
+  assert.equal(h.acpAccessBuilds(), 1, 'the page factory ran on the rendered frame')
+  assert.match(painted, /Settings · Host · ACP access/u, 'the breadcrumb is the row identity')
+  assert.deepEqual(await h.panel.whenInitialSpecialistSettled(), { ok: true })
+  h.panel.render(120)
+  assert.equal(h.acpAccessBuilds(), 1, 'a repaint never mounts a second page')
+})
+
+test('the ACP access page returns to the Host Rows level and reopening mounts ONE new instance', () => {
+  const h = setup({
+    columns: 120,
+    rows: 40,
+    acpAccessPage: true,
+    snapshot: () => acpAccessSnapshot(),
+    initial: { initialRowId: 'acp-access', initialSpecialist: 'acp-access' },
+  })
+  plain(h)
+  assert.equal(h.acpAccessBuilds(), 1)
+  const first = h.acpAccessPages[0]!
+  ;(first as unknown as { done: () => void }).done()
+  assert.equal(first.disposed, true, 'the retired page is disposed exactly once')
+  assert.match(plain(h), /Settings · Host · Rows/u, 'Esc returns the Host Rows level, keeping the screen')
+  h.panel.handleInput('\r')
+  assert.equal(h.acpAccessBuilds(), 2)
+  assert.equal(h.acpAccessPages[1]!.disposed, false)
+  assert.equal(h.closes(), 0, 'the workspace never closed for a same-lease page switch')
+})
+
+test('the /acp deeplink is a real Detail tenant: parent panes stay painted and the page owns the cells', () => {
+  const h = setup({
+    columns: 200,
+    rows: 40,
+    acpAccessPage: true,
+    snapshot: () => acpAccessSnapshot(),
+    initial: { initialRowId: 'acp-access', initialSpecialist: 'acp-access' },
+  })
+  const painted = plain(h)
+  assert.match(painted, /Categories \(10\)/u, 'the parent rail stays readable')
+  assert.match(painted, /Rows \(/u, 'the parent Rows stay readable')
+  assert.match(painted, /\[Details\]/u, 'the Detail column owns the ONE active device')
+  assert.match(painted, /SPECIALIST HEADER/u, 'the tenant body owns the Detail cells')
+  assert.match(painted, /specialist hint/u, 'the page bar is the physical last row')
+  assert.doesNotMatch(painted, /^> ACP access/mu, 'the parent selection is passive context, not a second cursor')
+})
+
+test('an /acp first frame without one real Detail row refuses and starts no page', async () => {
+  const h = setup({
+    columns: 80,
+    rows: 2,
+    acpAccessPage: true,
+    snapshot: () => acpAccessSnapshot(),
+    initial: { initialRowId: 'acp-access', initialSpecialist: 'acp-access' },
+  })
+  plain(h)
+  const settlement = await h.panel.whenInitialSpecialistSettled()
+  assert.equal(settlement.ok, false)
+  assert.match(settlement.ok === false ? settlement.reason : '', /could not be created/u)
+  assert.equal(h.acpAccessBuilds(), 0, 'no page is built without a paintable Detail grant')
 })
 
 // ── C2-R7: the row contract has no legacy action left ─────────────────────
@@ -3591,13 +4143,15 @@ function scalarSnapshot(options: {
   readonly revision: number
   readonly generation: object
   readonly warning?: string
+  readonly current?: 'On' | 'Off'
 }): SettingsWorkspaceSnapshot {
+  const current = options.current ?? 'Off'
   const row: SettingsWorkspaceRow = {
     id: 'visual-tools',
     category: 'tools',
     label: 'Visual tools',
-    summary: 'Off',
-    value: 'Off',
+    summary: current,
+    value: current,
     scope: 'Host profile',
     freshness: 'ready',
     description: 'the scalar test row',
@@ -3606,11 +4160,11 @@ function scalarSnapshot(options: {
       primary: 'persisted',
       revision: options.revision,
       generation: options.generation,
-      runtime: 'configured Off',
-      persisted: 'Off',
+      runtime: `configured ${current}`,
+      persisted: current,
       options: [
-        { value: 'Off', label: 'Off', available: true, current: true },
-        { value: 'On', label: 'On', available: true, current: false },
+        { value: 'Off', label: 'Off', available: true, current: current === 'Off' },
+        { value: 'On', label: 'On', available: true, current: current === 'On' },
       ],
       ...(options.warning === undefined ? {} : { confirmationWarning: options.warning }),
     },
@@ -3626,6 +4180,46 @@ function openScalarChoice(h: ReturnType<typeof setup>): void {
   assert.match(plain(h), /Choose value/u)
 }
 
+test('a verified Host-config receipt does not bind to a replacement admitted during the write', () => {
+  let generation = {}
+  const h = setup({ columns: 120, rows: 40, snapshot: () => scalarSnapshot({ revision: 5, generation }) })
+  openScalarChoice(h)
+  h.panel.handleInput('\r') // Confirm Off: the ONE commit is now pending
+  assert.equal(h.commits(), 1, 'the write was admitted against A')
+  assert.equal(h.settlements.length, 1)
+
+  // The Host is replaced AFTER admission and BEFORE the owner settles its
+  // verified A readback. The successor exposes the SAME revision.
+  generation = {}
+  h.settlements[0]!({ outcome: 'verified', verifiedValue: 'Off' })
+  const frame = plain(h)
+  assert.doesNotMatch(frame, /\bSaved\b/u, 'a successor observation never revives A\'s Saved')
+  assert.doesNotMatch(frame, /Last-known · read-only|Previous save completed/u,
+    'a ready successor is not described as read-only')
+  assert.match(frame, /Value\s+Off/u, 'the ready successor keeps its current value')
+  assert.match(frame, /Change(?:…| \[Enter\])/u, 'the ready successor keeps its edit affordance')
+})
+
+test('a verified Host-config receipt does not bind to a concurrent same-generation value', () => {
+  let current: 'On' | 'Off' = 'Off'
+  const generation = {}
+  const h = setup({ columns: 120, rows: 40, snapshot: () => scalarSnapshot({ revision: 5, generation, current }) })
+  openScalarChoice(h)
+  h.panel.handleInput('\r') // Confirm Off: the ONE commit is now pending
+  assert.equal(h.commits(), 1)
+
+  // Another writer changes the SAME authority's current value before the
+  // owner's post-write refresh. The verified Off value is no longer current.
+  current = 'On'
+  h.settlements[0]!({ outcome: 'verified', verifiedValue: 'Off' })
+  const frame = plain(h)
+  assert.doesNotMatch(frame, /\bSaved\b/u)
+  assert.doesNotMatch(frame, /Last-known · read-only|Previous save completed/u,
+    'the ready same-authority value is not described as read-only')
+  assert.match(frame, /Value\s+On/u, 'the ready current value is painted')
+  assert.match(frame, /Change(?:…| \[Enter\])/u)
+})
+
 test('a same-Host revision change while L2 stays painted refuses Confirm with zero dispatch', () => {
   let revision = 5
   const generation = {}
@@ -3636,7 +4230,7 @@ test('a same-Host revision change while L2 stays painted refuses Confirm with ze
   plain(h)
   h.panel.handleInput('\r')
   assert.equal(h.commits(), 0, 'the rebased row never dispatches')
-  assert.match(plain(h), /Not saved/u, 'the stale fence is reported')
+  assert.match(plain(h), /Could not save/u, 'the stale fence is reported')
   assert.match(plain(h), /Host settings changed since/u)
 })
 
@@ -3649,15 +4243,18 @@ test('a replaced Host generation with the SAME revision refuses Confirm with zer
   plain(h)
   h.panel.handleInput('\r')
   assert.equal(h.commits(), 0, 'a same-revision Host replacement is not the captured fence')
-  assert.match(plain(h), /Not saved/u)
+  assert.match(plain(h), /Could not save/u)
 })
 
 test('the confirmation warning is scrollable in L2 and must be read before Confirm', () => {
   const warning = 'Risk: May send chat content to DeepSeek API'
+  // ONE stable Host authority across reads: the row's generation is its
+  // decision identity, not a fresh token per snapshot.
+  const generation = {}
   const h = setup({
     columns: 120,
     rows: 40,
-    snapshot: () => scalarSnapshot({ revision: 1, generation: {}, warning }),
+    snapshot: () => scalarSnapshot({ revision: 1, generation, warning }),
   })
   openScalarChoice(h)
   const frame = plain(h)
@@ -3671,10 +4268,11 @@ test('the confirmation warning is scrollable in L2 and must be read before Confi
   assert.equal(h.commits(), 1, 'a fully painted warning admits the pointer Confirm')
 
   const longWarning = `Risk: ${'sensitive-session-content '.repeat(30)}`
+  const shortGeneration = {}
   const short = setup({
     columns: 120,
     rows: 10,
-    snapshot: () => scalarSnapshot({ revision: 1, generation: {}, warning: longWarning }),
+    snapshot: () => scalarSnapshot({ revision: 1, generation: shortGeneration, warning: longWarning }),
   })
   plain(short)
   walkTo(short, 'tools')
@@ -3694,12 +4292,10 @@ test('the confirmation warning is scrollable in L2 and must be read before Confi
   assert.equal(short.commits(), 1, 'a scrolled/read warning admits the keyboard Confirm')
 })
 
-test('a pointer click on the Computer Use row opens the page on the single-pane frame', () => {
-  // RFL-009 (v2 scope): on the narrow/medium single-pane frame there is no
-  // Detail pane, so the Detail's Manage affordance does not exist. The row
-  // itself must be a real pointer route to the embedded Computer Use page.
-  // The page's own row is added ONLY here: the shared fixture is the other
-  // tests' navigation baseline.
+test('a Computer Use row click only selects; the painted forward hint mounts ONE Detail tenant', () => {
+  // SUX-08: the row click no longer opens the page. Selection is the whole
+  // click; the explicit Rows forward hint (or Enter/Right) is the ONE mount,
+  // and the page is a REAL Detail tenant inside the existing panes.
   const withComputerUse = (): SettingsWorkspaceSnapshot => ({
     ...SNAPSHOT,
     rows: [...SNAPSHOT.rows, {
@@ -3714,33 +4310,153 @@ test('a pointer click on the Computer Use row opens the page on the single-pane 
     }],
   })
   const h = setup({ columns: 44, rows: 24, specialistPage: true, snapshot: withComputerUse })
-  // The narrow first frame is the About CONTENT: Esc returns to the list, the
-  // rail walk selects Tools, and Enter opens that category's content.
+  // The narrow first frame is the About CONTENT: Esc returns to the rail, the
+  // rail walk selects Tools and the painted `Enter open` hint enters the Rows.
   h.panel.handleInput('\x1b')
   walkTo(h, 'tools')
-  // POINTER-ONLY: the painted `Enter open` hint is a real target that replays
-  // the Enter ladder, so no keyboard step is needed to reach the Tools rows.
   const barRow = plain(h, 44).split('\n').findIndex(line => line.includes('Enter open'))
   assert.ok(barRow >= 0, `the open hint is painted:\n${plain(h, 44)}`)
   const openCol = (plain(h, 44).split('\n')[barRow] ?? '').indexOf('Enter open')
   h.panel.onCellPress(openCol + 1, barRow)
   h.panel.onCellClick(openCol + 1, barRow)
-  const openedRows = plain(h, 44)
-  assert.match(openedRows, /Computer Use/u, `the painted open hint must open the Tools rows:\n${openedRows}`)
   const view = plain(h, 44)
-  const rowIndex = view.split('\n').findIndex(line => line.includes('Computer Use'))
+  const rowIndex = view.split('\n').findIndex(line => !line.includes('Scope:') && /Computer Use/u.test(line))
   assert.ok(rowIndex >= 0, `the Computer Use row is painted:\n${view}`)
-  // The narrow frame is the legacy single-column projection: the rows pane
-  // publishes ITS OWN box, not the wide layout's content box.
-  const rowsPane = (h.panel as unknown as { paintedPanes?: { rows?: { x: number, contentTop: number } } }).paintedPanes?.rows
-  assert.ok(rowsPane !== undefined, 'the narrow rows pane is recorded by the frame')
-  const y = rowIndex
-  const x = Math.max(rowsPane.x, (view.split('\n')[rowIndex] ?? '').indexOf('Computer Use'))
-  h.panel.onCellPress(x, y)
-  h.panel.onCellClick(x, y)
-  assert.equal(h.computerUseBuilds(), 1,
-    'the click on the Computer Use row must open the embedded page, not only select the row')
+  const rowsPane = (h.panel as unknown as { paintedPanes?: { rows?: { x: number } } }).paintedPanes?.rows
+  assert.ok(rowsPane !== undefined)
+  h.panel.onCellPress(rowsPane.x + 1, rowIndex)
+  h.panel.onCellClick(rowsPane.x + 1, rowIndex)
+  assert.equal(h.computerUseBuilds(), 0, 'a row click never mounts the page')
+  // The explicit forward hint on the Rows bar replays Enter/Right exactly once.
+  const rowsBar = plain(h, 44).split('\n')
+  const forwardRow = rowsBar.findIndex(line => line.includes('Right open'))
+  assert.ok(forwardRow >= 0, `the Rows forward hint is painted:\n${plain(h, 44)}`)
+  const forwardCol = rowsBar[forwardRow]!.indexOf('Right open')
+  h.panel.onCellPress(forwardCol + 1, forwardRow)
+  h.panel.onCellClick(forwardCol + 1, forwardRow)
+  assert.equal(h.computerUseBuilds(), 1, 'the explicit forward action mounts the page once')
+  const page = h.computerUsePages[0]!
+  assert.equal(page.disposed, false)
+  const frame = plain(h, 44)
+  assert.ok(page.grants.length >= 1, 'the mounted Overview gets the REAL Detail grant')
+  assert.match(frame, /SPECIALIST HEADER/u, 'the page body owns the Detail pane')
+  assert.equal(frame.split('\n').at(-1)?.trimEnd(), 'specialist hint', 'the page own bar is the physical last row')
+  ;(page as unknown as { done?: () => void }).done?.()
+  assert.equal(page.disposed, true, 'the page own Back retires THIS instance once')
+  assert.match(plain(h, 44), /Tools \u00b7 Rows|Tools · Rows/u, 'Overview Back returns to the real initiating Rows level')
   h.panel.handleInput('\x1b')
+  h.panel.handleInput('\x1b')
+  assert.equal(h.closes(), 1, 'the ordinary rail-to-close ladder is unchanged')
+})
+
+test('the Computer Use page projection change is fenced until the Root repaints it', () => {
+  const withComputerUse = (): SettingsWorkspaceSnapshot => ({
+    ...SNAPSHOT,
+    rows: [...SNAPSHOT.rows, {
+      id: 'computer-use',
+      category: 'tools' as const,
+      label: 'Computer Use',
+      summary: 'Permissions · applications · PTC',
+      scope: 'DSH Host · official Computer Use provider',
+      freshness: 'runtime' as const,
+      description: 'the official Computer Use provider page',
+      specialist: 'computer-use' as const,
+    }],
+  })
+  const h = setup({ columns: 120, rows: 40, specialistPage: true, snapshot: withComputerUse })
+  walkTo(h, 'tools')
+  h.panel.handleInput('\r') // rail -> rows
+  for (let step = 0; step < 12; step += 1) {
+    if (/\S\s+> Computer Use\b/u.test(plain(h, 120))) break
+    h.panel.handleInput('\x1b[B')
+  }
+  assert.match(plain(h, 120), /\S\s+> Computer Use\b/u, 'the CUA row owns the Rows selection')
+  h.panel.handleInput('\r') // rows -> the tenant (Overview)
+  plain(h, 120)
+  const page = h.computerUsePages[0]!
+  assert.equal(page.disposed, false)
+  // The page switches to its OWN workbench projection. Until a frame composed
+  // against that projection paints, no key may act on the previous surface.
+  page.workbench = true
+  const inputsBefore = page.inputs.length
+  h.panel.handleInput('\r')
+  assert.equal(page.inputs.length, inputsBefore, 'an unpainted projection refuses the key')
+  plain(h, 120)
+  const workbenchFrame = plain(h, 120)
+  assert.match(workbenchFrame, /Categories \(/u, 'the workbench keeps the REAL Categories rail')
+  assert.ok(page.workbenchGrants.length >= 1, 'the Root installs the workbench grant')
+  // The Applications rail Back is a LOCAL return to the SAME Overview instance.
+  // The untouched child List yields the keyboard to the REAL rail; the rail
+  // Esc then runs the page's LOCAL return (never closeWebWorkbench/dispose).
+  h.panel.handleInput('\u001b[Z')
+  assert.equal((h.panel as unknown as { focus?: string }).focus, 'categories')
+  h.panel.handleInput('\x1b')
+  assert.equal((h.panel as unknown as { focus?: string }).focus, 'detail', 'the Overview keeps the Detail seat')
+  assert.equal(page.disposed, false, 'the local return never disposes the page')
+  assert.equal(page.workbench, false, 'the page returned to its own Overview projection')
+  plain(h, 120)
+  ;(page as unknown as { done?: () => void }).done?.() // the page own Back retires THIS instance
+  assert.equal(page.disposed, true)
+})
+
+test('the Plugin card Manage Computer Use intent switches the SAME lease and refuses stale/pending/too-small requests', () => {
+  const withComputerUse = (): SettingsWorkspaceSnapshot => ({
+    ...SNAPSHOT,
+    rows: [...SNAPSHOT.rows, {
+      id: 'computer-use',
+      category: 'tools' as const,
+      label: 'Computer Use',
+      summary: 'Permissions · applications · PTC',
+      scope: 'DSH Host · official Computer Use provider',
+      freshness: 'runtime' as const,
+      description: 'the official Computer Use provider page',
+      specialist: 'computer-use' as const,
+    }],
+  })
+  const mountPlugins = (): Harness => {
+    const h = setup({ columns: 120, rows: 40, pluginPage: true, specialistPage: true, snapshot: withComputerUse })
+    walkTo(h, 'plugins')
+    plain(h, 120)
+    assert.equal(h.pluginPages.length, 1, 'the Plugins category mounts its ONE page')
+    return h
+  }
+  // POSITIVE: the card intent is accepted, deferred to the next frame, and then
+  // retires the Plugin child while mounting the SAME-lease CUA page.
+  const h = mountPlugins()
+  const manage = h.manageComputerUse()
+  assert.notEqual(manage, undefined)
+  assert.equal(manage!(), undefined, 'the intent is accepted with no reason')
+  assert.equal(h.computerUseBuilds(), 0, 'the switch is deferred to the next frame')
+  assert.equal(h.pluginPages[0]!.disposed, false)
+  const frame = plain(h, 120)
+  assert.equal(h.computerUseBuilds(), 1, 'the next frame mounts the Computer Use page once')
+  assert.equal(h.pluginPages[0]!.disposed, true, 'the Plugin child is retired on the way')
+  assert.equal(h.computerUsePages[0]!.disposed, false)
+  assert.match(frame, /SPECIALIST HEADER/u, 'the CUA Detail tenant owns the body')
+  h.panel.dispose()
+
+  // STALE: a newer input supersedes the deferred destination.
+  const stale = mountPlugins()
+  stale.manageComputerUse()!()
+  stale.panel.handleInput('\x1b')
+  plain(stale, 120)
+  assert.equal(stale.computerUseBuilds(), 0, 'a superseded intent never mounts')
+  stale.panel.dispose()
+
+  // PENDING: a Plugin Manager write still owns the page.
+  const blocked = mountPlugins()
+  blocked.pluginPages[0]!.pending = true
+  assert.match(blocked.manageComputerUse()!() ?? '', /still saving/u)
+  assert.equal(blocked.computerUseBuilds(), 0)
+  blocked.panel.dispose()
+
+  // ZERO BODY: a frame without a real content row refuses the destination.
+  const small = mountPlugins()
+  small.resize(120, 2)
+  assert.match(small.manageComputerUse()!() ?? '', /too small/u)
+  plain(small, 120)
+  assert.equal(small.computerUseBuilds(), 0, 'an invisible body never starts the page')
+  small.panel.dispose()
 })
 
 test('any non-zero wheel on the bar revokes a painted open press (positive and cancel contrast)', () => {
@@ -3791,4 +4507,210 @@ test('any non-zero wheel on the bar revokes a painted open press (positive and c
   const afterCancel = plain(cancelled, 44)
   assert.doesNotMatch(afterCancel, /Computer Use ·|Computer Use\s+Permissions/u,
     `an immaterial wheel on the bar must revoke the open press:\n${afterCancel}`)
+})
+
+// ── UX-C / PR-D1: the Rows bar names and routes the row's REAL forward action ──
+//
+// The Rows bar used to paint `details`/`choose` from `row.edit` alone, while
+// Enter/Right on a specialist row mounts its page directly. These cases drive
+// the REAL last-painted bar target through `onCellPress`/`onCellClick` and prove
+// the painted word, the keyboard sink and the row-click boundary agree.
+
+/** The Host rows the forward-action cases need: writable Backend, then the two
+ *  specialist navigation rows the composition really paints. */
+function forwardActionSnapshot(options: { readonly webUiAvailable?: boolean } = {}): SettingsWorkspaceSnapshot {
+  return {
+    ...SNAPSHOT,
+    rows: [
+      ...SNAPSHOT.rows,
+      {
+        id: 'startup-backend',
+        category: 'general',
+        label: 'Backend',
+        summary: 'Direct (default)',
+        value: 'Direct (default)',
+        scope: 'DSH Host profile · next cold launch',
+        freshness: 'ready',
+        description: 'Which backend a new launch runs.',
+        edit: {
+          field: 'startup-backend',
+          primary: 'persisted',
+          runtime: 'Applies on next launch; current TUI/Host remains unchanged',
+          persisted: 'Direct (default)',
+          revision: 1,
+          options: [
+            { value: 'Direct', label: 'Direct', available: true, current: true },
+            { value: 'Daemon', label: 'Daemon', available: true, current: false },
+          ],
+        },
+      },
+      {
+        id: 'web-ui',
+        category: 'general',
+        label: 'Web UI',
+        summary: 'Live control · next Host start',
+        scope: 'DSH Host · running Split Host Web frontend',
+        freshness: 'runtime',
+        description: 'runtime and next-start',
+        specialist: 'web-ui',
+        ...(options.webUiAvailable === false ? { specialistAvailable: false } : {}),
+      },
+      {
+        id: 'acp-access',
+        category: 'general',
+        label: 'ACP access',
+        summary: 'Live listener · next Host start · client setup',
+        scope: 'local Split Host ACP listener',
+        freshness: 'runtime',
+        description: 'runtime and next-start',
+        specialist: 'acp-access',
+      },
+    ],
+  }
+}
+
+/** Open one legacy category's Rows level from the workspace entry. */
+const openForwardRows = (h: Harness, category: 'general' | 'tools'): void => {
+  // A narrow terminal opens on the About CONTENT; Esc returns to the rail.
+  if (h.columns() < 76) h.panel.handleInput('\u001b')
+  walkTo(h, category)
+  h.panel.handleInput('\r')
+}
+
+const paintedBar = (h: Harness): string => plain(h, h.columns()).split('\n').at(-1) ?? ''
+
+/** Press+release one whole painted Action-Bar hint on the physical last row. */
+const clickBarHint = (h: Harness, hint: string): void => {
+  const lines = plain(h, h.columns()).split('\n')
+  const y = lines.length - 1
+  const x = (lines[y] ?? '').indexOf(hint)
+  assert.ok(x >= 0, `the painted bar must contain ${JSON.stringify(hint)}:\n${lines.join('\n')}`)
+  h.panel.onCellPress(x + 1, y)
+  h.panel.onCellClick(x + 1, y)
+}
+
+test('the Rows bar routes the real forward action: writable chooses, specialist opens', () => {
+  const h = setup({ columns: 44, rows: 20, webUiPage: true, snapshot: () => forwardActionSnapshot() })
+  openForwardRows(h, 'general')
+  assert.match(paintedBar(h), /Left back · Right choose · Back \[Esc\]/u,
+    'a writable row advertises its real Choose action')
+  assert.doesNotMatch(paintedBar(h), /Enter choose/u,
+    'the dropped Enter half is absent; the painted Right half is the ONE target')
+
+  // The painted Choose is the pointer analogue of the keyboard Enter.
+  clickBarHint(h, 'Right choose')
+  assert.match(header(h), /Settings · Host · Backend/u)
+  assert.match(plain(h, 44), /Choose value/u, 'the painted hint starts the same L2 choice')
+  assert.equal(h.commits(), 0, 'opening the choice writes nothing')
+  h.panel.handleInput('\u001b') // choice -> Rows
+
+  h.panel.handleInput('\u001b[B') // Backend -> Web UI
+  const bar = paintedBar(h)
+  assert.match(bar, /Left back · Right open · Back \[Esc\]/u,
+    'a mountable specialist advertises Open, not the old Details lie')
+  assert.doesNotMatch(bar, /details|Enter open/u,
+    'no false Details and no target for the dropped Enter half')
+
+  // The row click stays select-only: it can never mount the page.
+  const lines = plain(h, 44).split('\n')
+  const row = lines.findIndex(line => line.includes('Web UI'))
+  const col = (lines[row] ?? '').indexOf('Web UI') + 1
+  h.panel.onCellPress(col, row)
+  h.panel.onCellClick(col, row)
+  assert.equal(h.webUiBuilds(), 0, 'clicking the Web UI row only selects it')
+  assert.match(header(h), /Settings · Host · Rows/u)
+
+  // The painted Open is the ONE new pointer route into the SAME page.
+  clickBarHint(h, 'Right open')
+  assert.equal(h.webUiBuilds(), 1, 'the painted Open mounts the SAME-lease page')
+  assert.match(header(h), /Settings · Host · Web UI/u)
+  assert.equal(h.commits(), 0, 'opening the page writes nothing')
+  assert.equal(h.closes(), 0, 'opening the page never closes the workspace')
+})
+
+test('the wide Rows bar publishes both forward hints and the same one-step Enter sink', () => {
+  const h = setup({ columns: 120, rows: 40, snapshot: () => forwardActionSnapshot() })
+  openForwardRows(h, 'general')
+  assert.match(paintedBar(h), /Right choose · Enter choose/u,
+    'the wide bar paints both complete forward hints')
+  clickBarHint(h, 'Enter choose')
+  assert.match(header(h), /Settings · Host · Backend/u)
+  assert.match(plain(h), /Choose value/u, 'the wide pointer hint enters the same one-step choice')
+  assert.equal(h.commits(), 0, 'the wide pointer route writes nothing before Confirm')
+})
+
+test('a read-only Rows row advertises Details and its painted hint enters the Detail', () => {
+  const h = setup({ columns: 44, rows: 20 })
+  openForwardRows(h, 'tools')
+  assert.match(paintedBar(h), /Left back · Right details · Back \[Esc\]/u)
+  clickBarHint(h, 'Right details')
+  assert.match(header(h), /Settings · Tools · Visual tools/u, 'the painted Details enters the read-only Detail')
+  assert.doesNotMatch(plain(h, 44), /Choose value/u, 'a read-only row never starts a choice')
+  assert.equal(h.commits(), 0)
+  assert.equal(h.closes(), 0)
+})
+
+test('an unavailable specialist keeps Details and never promises Open', () => {
+  const h = setup({
+    columns: 44,
+    rows: 20,
+    webUiPage: true,
+    snapshot: () => forwardActionSnapshot({ webUiAvailable: false }),
+  })
+  openForwardRows(h, 'general')
+  h.panel.handleInput('\u001b[B') // Backend -> Web UI
+  const bar = paintedBar(h)
+  assert.match(bar, /Right details/u, 'an unavailable page keeps the truthful Detail route')
+  assert.doesNotMatch(bar, /Right open|Enter open/u, 'no page is promised when it cannot open')
+  clickBarHint(h, 'Right details')
+  assert.equal(h.webUiBuilds(), 0, 'the unavailable page is never mounted')
+  assert.match(header(h), /Settings · Host · Web UI/u, 'Enter still reaches the truthful Detail')
+})
+
+test('a pending Rows commit advertises Details, never a second Choose or write', () => {
+  const h = setup({ columns: 120, rows: 40, snapshot: () => forwardActionSnapshot() })
+  openForwardRows(h, 'general')
+  h.panel.handleInput('\r') // Rows -> the L2 choice
+  plain(h) // the visible candidate is what admits the confirm
+  h.panel.handleInput('\r') // explicit Confirm -> pending
+  assert.equal(h.commits(), 1, 'the explicit confirm dispatched the ONE write')
+  h.panel.handleInput('\u001b') // Detail -> Rows; the pending write survives
+  const bar = paintedBar(h)
+  assert.match(bar, /Saving…/u, 'the pending write stays painted')
+  assert.match(bar, /Right details/u, 'pending cannot start a second choice')
+  assert.doesNotMatch(bar, /choose/u)
+  clickBarHint(h, 'Right details')
+  assert.match(header(h), /Settings · Host · Backend/u, 'the pending hint enters the Detail')
+  assert.equal(h.commits(), 1, 'the pending hint never dispatches a second write')
+  assert.doesNotMatch(plain(h), /Choose value/u)
+  h.settlements[0]!({ outcome: 'verified' })
+})
+
+test('a Rows forward hint dropped for width publishes no pointer target', () => {
+  const h = setup({ columns: 30, rows: 20, snapshot: () => forwardActionSnapshot() })
+  openForwardRows(h, 'general')
+  const lines = plain(h, 30).split('\n')
+  const bar = lines.at(-1) ?? ''
+  assert.doesNotMatch(bar, /Right (?:open|choose|details)|Enter (?:open|choose|details)/u,
+    `the too-narrow bar drops the forward hint whole:\n${bar}`)
+  // The remaining bar cells are not a hidden forward target.
+  h.panel.onCellPress(4, lines.length - 1)
+  h.panel.onCellClick(4, lines.length - 1)
+  assert.match(header(h), /Settings · Host · Rows/u)
+  assert.doesNotMatch(plain(h, 30), /Choose value/u)
+})
+
+test('a Rows forward press whose row changed before release activates nothing', () => {
+  const h = setup({ columns: 72, rows: 24, webUiPage: true, snapshot: () => forwardActionSnapshot() })
+  openForwardRows(h, 'general')
+  const lines = plain(h, 72).split('\n')
+  const y = lines.length - 1
+  const x = (lines[y] ?? '').indexOf('Right choose') + 1
+  assert.ok(x > 0, `the Backend bar paints Right choose:\n${lines.at(-1)}`)
+  h.panel.onCellPress(x, y)
+  h.panel.handleInput('\u001b[B') // selection: Backend -> Web UI (bumps the revision)
+  h.panel.onCellClick(x, y)
+  assert.match(header(h), /Settings · Host · Rows/u, 'the stale release stays on Rows')
+  assert.equal(h.webUiBuilds(), 0, 'the stale release never activates the newer Open')
+  assert.doesNotMatch(plain(h, 72), /Choose value/u)
 })

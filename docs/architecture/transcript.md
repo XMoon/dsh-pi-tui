@@ -77,7 +77,7 @@ projectTranscriptStructure()
         │
         ├── Message
         ├── Work span        (maximal contiguous same-turn Process run,
-        │                      carrying foldable Snapshot Context parts)
+        │                      carrying eligible Context parts)
         └── Context cluster  (raw-adjacent same-turn ambient Context run)
 ```
 
@@ -89,14 +89,21 @@ projectTranscriptStructure()
   Preparing ownership consumes the SAME predicate, so a settled surfaced
   interaction (question / Plan review) closes the trailing run everywhere.
   A same-turn `form:'snapshot'` Context row, a proven Working `tool-jobs`
-  Notice, a proven same-turn `agent-message` relay or a proven same-turn
-  `subagent-settled` Notice may be CARRIED by a Work
-  span, but carriage is the separate display predicate
-  `isFoldableWorkContext()` (`isFoldableSnapshotContext()` for Snapshots;
-  exact source-form pair + the durable same-turn next-step claim flag for
-  `tool-jobs`/`notice`, `agent-message`/`relay` and `subagent-settled`/`notice`).
-  It never becomes Process,
-  never changes this predicate, and never enters Action/timing aggregates.
+  Notice, a proven same-turn `agent-message` relay, a proven same-turn
+  `subagent-settled` Notice, a proven same-turn `repeat-tool-reminder` Notice,
+  a proven same-turn image-bearing `ptc-mode` Context, or a COMPLETE
+  `skill-catalog` replacement may be CARRIED by a Work span, but carriage is
+  the separate display policy `workContextCarriageOf()`
+  (`isFoldableSnapshotContext()` for Snapshots; exact source-form pair + the
+  durable same-turn next-step delivery flag for
+  `tool-jobs`/`notice`, `agent-message`/`relay`, `subagent-settled`/`notice`
+  and `repeat-tool-reminder`/`notice`; structured image content + the same
+  delivery flag for `ptc-mode`, which has no form; the exact complete-update
+  source fact for a raw-singleton catalog replacement). The policy answers the
+  carriage class (`thought` / `work` / `trailing-work`), so Focus can keep its
+  Thought-only recoverability exception separate from rows that require a real
+  canonical Work member. A carried row never becomes Process, never changes
+  this predicate, and never enters Action/timing aggregates.
 - `clusterAdjacentAmbientContext()` remains the single cluster membership
   authority, computed from raw adjacency before any row is hidden. A
   snapshot-only cluster can be nested inside a Work span as one structural
@@ -135,12 +142,15 @@ projectTranscriptStructure()
   card still settles that card normally and leaves it fully legal evidence.
   Such a row stays in the transcript (Full preset, expanded Focus, Full search,
   diagnostic), but it is excluded from the settled turn's Process/Action
-  aggregates at THREE shared consumers: the Action classifier, Work-span
-  membership, and consecutive-read grouping (a synthesized group card would
-  otherwise launder the provenance back into an aggregate). A replay row is a
-  grouping BOUNDARY, so a late read can never merge with a legal one; the
-  stateful folder and the exported `groupConsecutiveReads` mirror share the
-  one `isGroupableRead` predicate.
+  aggregates at FOUR shared consumers: the Action classifier, Work-span
+  membership, consecutive-read grouping (a synthesized group card would
+  otherwise launder the provenance back into an aggregate) and Focus root
+  admission. It may neither OPEN nor JOIN the one logical-Turn Thought root:
+  a replay-marked row is a hard presentation fence, so it renders independently
+  at its raw position and a replay-only fragment mints no Thought at all. A
+  replay row is a grouping BOUNDARY, so a late read can never merge with a
+  legal one; the stateful folder and the exported `groupConsecutiveReads`
+  mirror share the one `isGroupableRead` predicate.
   **The fence requires an OWNING turn, and it covers only rows that carry
   one.** A `tool/call` card or an orphan `tool/result` materialized after its
   own turn's `turn/end` is replay evidence. The two producers whose events
@@ -148,12 +158,13 @@ projectTranscriptStructure()
   - `command/done` follows a SESSION-level lifecycle (DSH opens no model turn
     for a command — "no turn is opened for it"), so "the merely-current turn is
     completed" is the NORMAL state for the user's idle `/compact`-style
-    command, not replay provenance. The card carries the settlement
-    `currentTurn` purely as a display PLACEMENT (the fold records only the
-    command's name), and that placement is irrelevant to aggregation because a
-    command is excluded unconditionally — there is no owning turn to be late
-    for, and no owner is derived or reused. The Focus PROJECTION additionally
-    treats a command row as a turn-less BOUNDARY (its own authority,
+    command, not replay provenance. The card carries NO semantic turn; its
+    window/search PLACEMENT is the fold's single standalone anchor — a
+    presentation fact separate from semantic ownership — and it is irrelevant
+    to aggregation because a command is excluded unconditionally: there is no
+    owning turn to be late for, and no owner is derived or reused. The Focus
+    PROJECTION additionally treats a command row as a turn-less BOUNDARY (its
+    own authority,
     `focusProjectionTurnOf`), so a standalone command keeps its real chronology
     — after the Thought and the held-back final — and never mints an empty
     Thought for a turn whose only row is a command.
@@ -169,23 +180,85 @@ projectTranscriptStructure()
   run), never an Action candidate or ActionStats input, and never a
   replay-fence candidate (there is no owning turn to be late for). In collapsed
   Focus it stays VISIBLE as standalone evidence rather than being hidden as
-  process. Its `turn` field is a legacy display-placement artifact only; a real
-  `TranscriptCommandMessage` (upstream `CommandNode` convergence) retires it in
-  later work, and any correlation with a domain event must use the explicit
-  `sourceEventSeq` rather than the placement turn. A `subagent/descriptor` is
+  process. It carries NO semantic turn at all: window/search placement is a
+  fold-side anchor from the physical log position, never a Turn, and any
+  correlation with a domain event must use the explicit
+  `sourceEventSeq`/`sourceCommandId` identity rather than that anchor. Its own
+  `command/run` (or the done-only fallback event) also supplies the row's real
+  first-visible point: a command is a PROVEN Activity close boundary, never a
+  Work member, Action, or token/usage source. A `subagent/descriptor` is
   likewise NOT Process evidence, for a different reason: it is the CHILD
   session's identity record (version / mode / provider / label), which a
   continuable child logs BEFORE its first `turn/start` (upstream asserts
   `descriptorIndex < turnStartIndex`) — so it owns no model turn to belong to,
   and it never joins a Work span, an Action or ActionStats. The parent's own
   genuine `tool/call name=subagent` is the delegation evidence.
-- **Focus occurrence identity ≠ Focus disclosure identity.** One turn can
-  materialize SEVERAL Thought runs (a turn-less window entry splits it), each
-  with its own hidden rows, Action winner and component. The presentation
-  occurrence identity is therefore the run's first `TranscriptMessage`
-  (`FocusProjectedBlock.owner`, the same owner pattern Work/cluster use),
-  while the SEMANTIC disclosure identity — Ctrl+O, click ownership,
-  `focusExpandedTurns`, `containerPath` — stays the turn number.
+- **Compaction ownership comes from the official lifecycle end points, never
+  from the fold's current turn.** A `kind:'compaction'` row's semantic `turn`
+  is optional: `compaction/start` (or an end-only `compaction/end`) admits the
+  durable numeric `data.turn` when it is a safe non-negative integer. The
+  official `null` standalone owner — and a missing/invalid or summary-first
+  fragment — admits NO numeric turn; `0` remains a legal real owner, never a
+  truthiness test. The `compaction/summary` payload has no owner field and
+  never re-admits one: matching summary/end events settle the SAME row by
+  `compactionId`, and an admitted owner is never re-homed by later evidence.
+  A numeric card materialized after its own turn completed is post-turn replay
+  evidence. Automatic in-turn compaction therefore stays a normal Context row
+  of its real Turn; a standalone maintenance transaction is a hard Focus
+  fence that is never bridgeable, while an exact
+  `sourceCommandId`/`sourceEventSeq`-correlated manual compaction keeps its
+  existing fused control-card bridge. The fold's placement anchor for a
+  standalone row is a SEPARATE presentation fact (window/search only) and is
+  never read back as semantic ownership; the same separation applies to a
+  command row.
+- **One logical Turn owns one Focus summary; the owner is a row, the disclosure
+  identity is the Turn.** The Turn's primary presentation region is its maximal
+  raw run of eligible rows, bridged across a bounded, maximal run of standalone
+  control rows (a `kind:'command'` lifecycle, or a manual compaction already
+  fused with its source command) ONLY when eligible same-Turn evidence continues
+  after that run and the Turn's qualified final has not already appeared. A
+  different Turn, any other turn-less window entry and replay evidence are hard
+  fences; the first legitimate region emits the ONE Thought summary, and a later
+  disjoint region of the same Turn fails open in raw order instead of minting a
+  second summary. The presentation owner is that region's first original
+  eligible `TranscriptMessage` (`FocusProjectedBlock.owner`, the same owner
+  pattern Work/cluster use) — never a command, a synthetic proxy or a fragment
+  owner — and it keys the component cache and native section. The SEMANTIC
+  disclosure identity — Ctrl+O, click ownership, `focusExpandedTurns`,
+  `containerPath` — stays the turn number. A trailing command not yet bridged
+  stays a standalone tail row; when same-Turn continuation arrives it reflows
+  ahead of the one collapsed summary while the owner object stays stable. A
+  command retains NO semantic Focus ancestry: when expanded it is physically
+  nested below the root for placement only (`focusPresentationOwner`) and
+  carries no `containerPath`, and a search hit on it never needs a root reveal.
+- **Pending final and live-call placement are Fold facts, not row shapes.**
+  Before `turn/end`, the structural latest-step settled Assistant is held back
+  as the pending final unless the Folder recorded authoritative continuation
+  for that exact step (a real `tool/call` or a new step after its settlement,
+  or a later output that confirmed its streaming candidate). The settlement
+  and the formal call event share ONE pure order authority: the actual card's
+  step identity plus its proven start time relative to the first visible
+  Assistant text, never the optional display relocation or the raw row
+  position. A proven preceding same-step call does not confirm the text; an
+  unprovable or equal order keeps the historical observed-order compatibility
+  for the formal call, while a settlement never infers a following side it
+  cannot prove. Display reachability remains an independent invariant. A late
+  older-step
+  Assistant/Thinking, an orphan/result-only diagnostic, a retry diagnostic or
+  an independent control row never confirms it; display kind and physical order
+  are never the authority. After `turn/end` the qualified final classifier owns
+  the final, including the max-tokens truncation flag. The live Preparing call
+  is placed from the canonical RAW tail plus that exact held-back-final
+  identity: a materialized trailing Work owns it, a primary region that reaches
+  the raw tail admits it as the root's child, and an independent boundary or a
+  later fail-open region renders it exactly once standalone with no Focus
+  ancestry (a preview with no projected root also fails open standalone). A
+  suppressed pending final beyond the primary region is not that region's tail
+  and lends no root. Search reveal ancestry is derived only from containers the
+  actual projection materialized: a canonical Work emitted raw by a fail-open
+  region mints no Work grant and is never promoted into a manual disclosure; a
+  suppressed pending/final row is not recoverable and mints no reveal or root
+  promotion.
 
 Compact, Full and expanded Focus all materialize this structure:
 
@@ -207,27 +280,13 @@ Compact, Full and expanded Focus all materialize this structure:
 
 The renderer-neutral presentation core is split from the PiTui mechanics without changing product semantics. The canonical direction is
 `PiTui mechanics -> tui/transcript/** -> semantic transcript facts`, enforced by
-the `tui-transcript-imports-renderer-mechanics` architecture rule:
+the `tui-transcript-imports-renderer-mechanics` architecture rule.
 
-| Fact / algorithm | Owner |
-|---|---|
-| canonical Work/Context structure (`projectTranscriptStructure`, member indexes) | `src/tui/transcript/structure.ts` |
-| container-owner vocabulary and equality | `src/tui/transcript/container-owner.ts` |
-| Context presentation kind + ambient clustering | `src/tui/transcript/context-structure.ts` |
-| structured Context cluster summary | `src/tui/transcript/context-summary.ts` |
-| Action source classifier, chronology winner, action stats | `src/tui/transcript/process-summary.ts` |
-| renderer-neutral Activity/Work summary | `src/tui/transcript/work-summary.ts` |
-| Compact materialization | `src/tui/transcript/compact-projection.ts` |
-| Focus projection and holdback/ordering policy | `src/tui/transcript/focus-projection.ts` |
-| narrow Work/Context search-reveal resolution | `src/tui/transcript/reveal.ts` |
-| PiTui Focus card + header/body formatters | `src/tui/components/transcript/focus-activity.ts` |
-| PiTui Activity card | `src/tui/components/transcript/compact-work.ts` |
-| PiTui compact slot/Preparing/action presentation + cache signatures | `src/tui/components/transcript/compact-process-preview.ts` |
-| PiTui Context cluster header and standalone Context rows | `src/tui/components/transcript/{context-cluster,context-row}.ts` |
-| rendered-row search geometry/highlight | `src/tui/components/transcript/search-presentation.ts` |
-| final-Assistant qualification (shared by Focus and visuals) | `src/domain/transcript/final-assistant.ts` |
-| published-visual placement + shared-definition context | `src/domain/visual/placement.ts`, `src/domain/visual/presentation.ts` |
-| PiTui ordered Assistant visual body + definition-prefix Markdown | `src/tui/components/transcript/{visual-assistant-body,shared-definitions-markdown}.ts` |
+The shared structure, Work/Context summaries, preset projections and reveal
+resolution live in [the renderer-neutral presentation core](../../src/tui/transcript/)
+and are consumed by [PiTui presentation](../../src/tui/components/transcript/).
+The final-Assistant and visual placement authorities are shared semantic
+owners, not separate algorithms per renderer.
 
 `tui/transcript/**` imports no PiTui, Tern, `TuiApp`, theme/icons, renderer
 registry or concrete TUI component; it reads the semantic owners from
@@ -257,14 +316,26 @@ Compact:  User · Work(A)      · Assistant A · Work(B)      · Notice · Work(
   chronological position.
 - Every surfaced Context presentation is a Work boundary **except a foldable
   Snapshot, a proven Working `tool-jobs` Notice, a proven same-turn
-  `agent-message` relay or a proven same-turn `subagent-settled` Notice**
-  (Owner decision): a `form:'snapshot'` singleton,
-  snapshot-only raw-adjacent cluster, or a `tool-jobs`/`notice`,
-  `agent-message`/`relay` or `subagent-settled`/`notice` row with the durable
-  same-turn `next-step` claim flag
-  is carried by the same-turn Work instead of splitting it. A mixed
-  `instructions`/`catalog` + `snapshot` cluster, an unqualified/foreign
-  `notice`/`relay`, `recall` and every unknown form remain boundaries. The
+  `agent-message` relay, a proven same-turn `subagent-settled` Notice, a proven
+  same-turn `repeat-tool-reminder` Notice, a proven same-turn image-bearing
+  `ptc-mode` Context or a COMPLETE `skill-catalog` replacement that trails an
+  already-established same-turn Work** (Owner decision): a `form:'snapshot'`
+  singleton, snapshot-only raw-adjacent cluster, or a `tool-jobs`/`notice`,
+  `agent-message`/`relay`, `subagent-settled`/`notice`,
+  `repeat-tool-reminder`/`notice` or image-bearing `ptc-mode` row with the
+  durable same-turn `next-step` delivery evidence is carried by the same-turn
+  Work instead of splitting it. A complete catalog replacement requires the
+  exact complete-update source fact and a RAW SINGLETON: it only TRAILS an
+  already-established same-turn real Work run (never opens one, never waits as
+  a pending prefix, never bridges two), and a mixed/multi-row ambient cluster
+  stays indivisible. A
+  `ptc-mode` row that declares a form never qualifies as a Snapshot through
+  either the singleton or the snapshot-only-cluster route (the real PTC
+  producer omits `form`); it stays an independent Context while its structured
+  media still renders. A mixed `instructions`/`catalog` + `snapshot` cluster,
+  an unqualified/foreign `notice`/`relay`, an initial or incomplete catalog,
+  `recall` and every unknown form
+  remain boundaries. The
   carried Context keeps its own row/cluster disclosure inside the expanded
   Work; a collapsed Work shows neither its header nor its body. Context never
   contributes an Action, ActionStats entry or wall-clock timing to the span.
@@ -295,10 +366,18 @@ Compact:  User · Work(A)      · Assistant A · Work(B)      · Notice · Work(
   Compact current work is observable; historical work is scannable; detail
   remains available on demand.
 - Counts and previews describe the SPAN, never the whole turn. The header
-  duration is the span's OWN wall clock from its members' timing evidence;
-  it is omitted only when no member carries a `TranscriptTiming` sidecar
-  (unknown is omitted, never `0s`) — never faked or stretched from the
-  whole-turn Focus duration.
+  duration is the span's OWN canonical Activity lifetime, not the member settle
+  and never the whole-turn Focus duration: it starts at the first proven member
+  first-visible time and ends at the earliest proven following structural
+  boundary (an actually-visible Conversation/Context row; a real command row's
+  own `run`/done-only event time qualifies, and a successfully fused
+  compaction representative keeps the earlier of its own and its command's
+  first-visible points), floored by the member end and capped by the owning
+  `turn/end`. A following row with no proven time never fabricates a close, so
+  the Activity renders NO duration until a real boundary or the turn end proves
+  one (unknown is omitted, never `0s`). Commands and compaction cards are
+  BOUNDARIES, never Work members; the member walk always stays the Process
+  authority.
 - **Header action-subtype order.** The shared
   `compactActionStatParts()` formatter (Compact Activity and Focus header
   alike) lists a recorded `send_message` subtype FIRST, then every remaining
@@ -361,9 +440,16 @@ Surfaced Context
 ```
 
 - `contextPresentation(source)` is the single parser of raw context sources
-  (`context.ts`); no other layer re-parses the source. The fold may add the
-  presentation-only `sameTurnNextStep` flag from its durable inbox claim chain;
-  that flag never rewrites the parsed source facts.
+  (`context.ts`); no other layer re-parses the source. It also records the ONE
+  complete `skill-catalog` replacement source fact
+  (`completeCatalogUpdate`): exact `kind:'skill-catalog'` + `form:'catalog'` +
+  `update:true`, no `incomplete` member, and a readable `entries` array whose
+  items each carry a real name string and a description string (an empty array
+  is a valid complete revoke). That field is a source fact, never a
+  "collapsible" boolean. The fold may add the presentation-only
+  `sameTurnNextStep` flag from its durable inbox claim chain; that flag is pure
+  positive DELIVERY provenance for any source/form and never rewrites the
+  parsed source facts.
 - Unknown or absent forms are never coerced into the ambient role.
 - A notice shows its producer-authored `summary` below the header at normal
   brightness, wrapped naturally at render time. The TUI never invents a
@@ -393,6 +479,23 @@ Surfaced Context
   whitespace-only logical line keeps its established blank-row contract; a
   blanket `visibleWidth(row) === 0` filter is deliberately NOT used because it
   would delete genuinely blank source lines.
+
+An **image-bearing `ptc-mode` Context** is the one surfaced Context whose body is
+projected from structured `ContentBlock`s instead of the flat text: the fold
+retains the producer's original ordered `content` array, and PiTui/TSP render
+its text and image blocks in that order through the existing media paths. The
+flat text (which carries the same attachment markers) is never painted beside
+the blocks. The image occurrences belong to the Context message object and keep
+their source ordinals for the existing `/view-image`/native-image flows; a
+loader-less or image-incapable host paints the readable identity/marker and
+records a metadata-only occurrence instead of reading bytes. This structured
+media projection is form-neutral even for a malformed/foreign PTC row that
+declares a form: the row remains an independent Context, and PiTui uses the
+generic labeled Context row (never a text-only specialized row) so the ordered
+image body and `/view-image` occurrence stay reachable; TSP likewise renders
+the same blocks through its Context body path. Text-only `ptc-mode`
+Spill/environment-reset Context keeps the ordinary generic Context body
+verbatim.
 
 ### Ambient clustering
 
@@ -472,34 +575,50 @@ the same-turn Work?":
 
 ### Working same-turn delivery follows Work
 
-Three non-Snapshot Context rows have the same narrow carriage: a producer-declared
-`kind:'tool-jobs'` / `form:'notice'` completion Notice, a producer-declared
-`kind:'agent-message'` / `form:'relay'` message, or a producer-declared
-`kind:'subagent-settled'` / `form:'notice'` settlement report, that the agent
-inbox delivered
-through **`next-step` during the same still-working turn**. This is a
-deliberately narrow exception, never a generic notice/relay rule:
+The fold records ONE pure positive delivery fact, independent of source, form
+and content: `contextPresentation.sameTurnNextStep` means the exact identity
+entered the `next-step` inbox, was claimed by the SAME still-open turn in the
+official full-drain shape, and then materialized as the actual `user/message`.
+It is derived from the durable `agent/inbox/spliced` insert/claim identity
+chain — never from `Agent.status`, the summary/body text, the TUI Working
+indicator or visual adjacency. Its absence means UNPROVEN, never "not
+delivered". A proven delivery does not by itself hide the row.
 
-- Qualification requires ALL of: surfaced Context + the EXACT source/form pair
-  (`tool-jobs`/`notice`, `agent-message`/`relay` or `subagent-settled`/`notice`)
-  + the fold's
-  presentation-only `contextPresentation.sameTurnNextStep` flag. That flag is
-  derived by the `TranscriptFolder` from the durable `agent/inbox/spliced`
-  insert/claim identity chain (the same message id inserted into `next-step`,
-  claimed, then materialized as `user/message` in the SAME turn) — never from
-  `Agent.status`, the summary/body text, the TUI Working indicator or visual
-  adjacency.
+Carriage is a SEPARATE display decision (`workContextCarriageOf`). Five narrow
+non-Snapshot Context deliveries qualify: a producer-declared `kind:'tool-jobs'`
+/ `form:'notice'` completion Notice, a producer-declared `kind:'agent-message'`
+/ `form:'relay'` message, a producer-declared `kind:'subagent-settled'` /
+`form:'notice'` settlement report, a producer-declared
+`kind:'repeat-tool-reminder'` / `form:'notice'` repeat-call reminder, or an
+image-bearing `kind:'ptc-mode'` Context (that producer declares NO form). This
+is a deliberately narrow exception, never a generic notice/relay/context rule:
+
+- Qualification requires ALL of: surfaced Context + either the EXACT
+  source/form pair (`tool-jobs`/`notice`, `agent-message`/`relay`,
+  `subagent-settled`/`notice` or `repeat-tool-reminder`/`notice`) or the
+  structured `ptc-mode` + at least one real `image` ContentBlock fact
+  (`isPtcImageContext`) + NO declared `form` at all, AND the fold's
+  presentation-only `contextPresentation.sameTurnNextStep` delivery fact. The
+  fold retains the raw presence (`contextPresentation.formDeclared`) separately
+  from the recognized semantic `form`, because an unknown or non-string form
+  must also fail open; a `ptc-mode` row that declares any form is a
+  malformed/foreign source and none is invented. A crossed source/form pair,
+  a claimed but unqualified producer (for example a tool-goal Notice) and a
+  text-only PTC Spill/Reset Context can still carry the pure delivery fact, but
+  their carriage stays `undefined` and they remain independent rows.
 - A `next-turn` idle wakeup, a next-step message claimed in a DIFFERENT turn,
-  a foreign/legacy log, a missing claim, a crossed source/form pair, or any
-  other producer (recall, unknown and future
-  producers) keeps the existing independent Context behavior: the delivery
-  explains why the agent was woken and must stay visible.
+  a foreign/legacy log, a missing or non-official claim, a crossed source/form
+  pair, a text-only `ptc-mode` Spill/Reset Context, a `ptc-mode` image Context
+  that declares a form, a non-`ptc-mode` image Context, or any other producer
+  (recall, unknown and future producers) keeps the existing independent
+  Context behavior: the delivery explains why the agent was woken and must
+  stay visible.
 - The qualified row is carried by the same-turn Work exactly like a Snapshot
   singleton (it can appear at the start, middle or end; it never joins
   `ContextCluster`, which still accepts only raw-adjacent ambient rows). A Work
   still requires at least one real Process row; a Process-free segment keeps
-  the original card (Notice, Agent message or settlement report) and never mints
-  an Activity.
+  the original card (Notice, Agent message, settlement report, repeat reminder
+  or PTC Context image card) and never mints an Activity.
 - It stays Context: no Action, ActionStats or span timing contribution. Its
   own card identity/header/body disclosure and search reachability are
   preserved (the Agent relay keeps the readable identity contract while it is
@@ -513,11 +632,44 @@ deliberately narrow exception, never a generic notice/relay rule:
   keeps the existing pre/post-Thought rule. A subagent settlement Notice is
   folded by this same delivery evidence and by nothing else: success, failure,
   abort, max-tokens and refusal settlements all behave identically, and no
-  wording, `stopReason`-like field or display state is parsed.
-- The durable claim flag is presentation-only (`sameTurnNextStep` on
+  wording, `stopReason`-like field or display state is parsed. A repeat-tool
+  reminder is folded by the same evidence only; its gentle/detailed wording is
+  never parsed. An image-bearing PTC Context is folded only when its structured
+  `content` carries a real image block AND the claim exists; a text-only PTC
+  Spill or environment reset is never image-bearing and stays independent.
+- The durable delivery fact is presentation-only (`sameTurnNextStep` on
   `TranscriptContextPresentation`); it is never written back to the Session
   source, message, model input or Host/Remote wire. Search/click/Ctrl+O,
   nested ancestry and capability fail-open are the same as Snapshot carriage.
+
+### Complete skill-catalog replacement trails Work
+
+A producer-declared complete replacement of the available-skills catalog is
+the one carriage class that needs NO inbox claim: the real `tool-skill` producer
+writes it directly into the pre-step decision. The exact source fact
+(`contextPresentation.completeCatalogUpdate`) is surfaced Context + the exact
+`kind:'skill-catalog'`/`form:'catalog'` pair + `update:true` + no `incomplete`
+member + a readable entries array. Initial publication, an incomplete discovery
+attempt, malformed entries, a foreign source kind and a legacy row without
+`update:true` stay ordinary independent Context.
+
+- A complete update is `trailing-work`: it may only append to an ALREADY
+  ESTABLISHED same-turn real Process run. It never opens a Work, never waits as
+  a pending prefix, never bridges two runs and never turns into Process. Without
+  that exact run it remains the standalone Context boundary it already was.
+- It must be a RAW SINGLETON. A raw-adjacent ambient cluster containing the
+  update (for example `instructions`/`catalog`, two consecutive refreshes or a
+  catalog + snapshot run) is one indivisible boundary and is never torn apart.
+- Full keeps the raw chronology and the row; Compact folds it under the
+  Activity and restores the original row/cluster disclosure when the Work
+  opens; collapsed Focus hides it only through the REAL canonical Work
+  membership of the same Thought root, and expanded Focus restores it once in
+  raw order. An opening, ownerless, incomplete or independent catalog fails
+  open and grants no synthetic Work or Focus root.
+- It stays Context: its point sidecar remains raw evidence but never contributes
+  Action, ActionStats or member timing. A carried catalog never becomes the
+  Activity close boundary; an independent catalog keeps closing the preceding
+  Activity at its own first-visible point.
 
 ### Surfaced interaction evidence (settled question / Plan review)
 
@@ -573,36 +725,75 @@ class:
 
 - Collapsed Focus surfaces user/steer rows and causal Context in raw relative
   order before the Thought.
+- A bridged control row stays VISIBLE exactly once. Collapsed Focus keeps a
+  command (or a fused manual-compaction card) in raw order among the persistent
+  pre-Thought rows, before the one summary; expanded Focus keeps it at its exact
+  raw position, physically below the open root without Thought ancestry. It is
+  never hidden as Process, never an Action candidate and never a second summary.
+  A command at the window tail whose same-Turn continuation is not loaded yet
+  stays standalone after the summary (no synthetic ownership); a later
+  publication that evidences the continuation bridges it and reflows only the
+  collapsed placement.
+- The ONE live Preparing snapshot belongs to the current open logical Turn: its
+  collapsed summary owns the single Action slot even while a trailing command is
+  not bridged yet. In an expanded root the live call attaches to the exact
+  trailing canonical Work when that Work owns it; otherwise it may be inserted
+  as a root child only when that root's region really reaches the raw tail, and
+  it renders once as a standalone row after an independent trailing boundary.
+  A completed/foreign preview never updates a historical root.
 - An opening ambient burst (the initial user plus the immediately following
   surfaced Context rows) stays above the Thought in both Focus states; a
   mid-turn Context row/cluster returns to its chronological position when the
-  Thought is expanded. **Exception:** a foldable Context row (Snapshot, a
-  proven Working `tool-jobs` Notice, a proven same-turn `agent-message` relay
-  or a proven same-turn `subagent-settled` Notice) after the initial user stops
-  the foundation boundary and follows the
+  Thought is expanded. **Exception:** a carried Context row (Snapshot, a
+  proven Working `tool-jobs` Notice, a proven same-turn `agent-message` relay,
+  a proven same-turn `subagent-settled` Notice, a proven same-turn
+  `repeat-tool-reminder` Notice, a proven same-turn image-bearing `ptc-mode`
+  Context or a complete catalog replacement that really trails this Turn's Work)
+  after the initial user stops the foundation boundary and follows the
   Thought instead (hidden while
   collapsed, restored once in raw order when expanded); a mixed
   `instructions`/`catalog` + `snapshot` cluster keeps the foundation position as
   one indivisible unit. A Context row that truly precedes the initial user is
   never moved across that user.
+- The committed-answer fence is a chronology boundary, not a carriage owner.
+  From the first committed pre-steer answer onward, persistent rows keep their
+  raw order: while a Context row is independently emitted, it stays a standalone
+  card (hidden only by its OWN card disclosure) even when canonical structure
+  assigns it to a Work span, and it must not borrow that Work or the Thought as
+  a reveal owner. If an expanded root actually emits its Work, the current
+  ancestry changes and the Work/card ownership applies from that projection
+  onward. The `thought` carriage (Snapshot, a proven Working `tool-jobs`
+  Notice) follows the Thought without a Work requirement. The `work` carriage
+  (same-turn Agent relay / subagent settlement / repeat-tool reminder /
+  image-bearing PTC Context) may be a pending prefix once a REAL Work owner
+  exists; `trailing-work` (a complete catalog replacement) is the only
+  carriage that must trail an already-established Work. Neither is an
+  independent raw card.
 - Collapsed Focus also hides a foldable Snapshot-only turn (and a proven Working
-  `tool-jobs` Notice, same-turn Agent relay or same-turn subagent settlement
-  Notice with a Thought owner) inside its
-  real Thought; all remain recoverable there. A same-turn Agent relay and a
-  subagent settlement Notice additionally require a REAL Work (Process) owner:
+  `tool-jobs` Notice, same-turn Agent relay, same-turn subagent settlement
+  Notice, same-turn repeat-tool reminder, same-turn image-bearing PTC
+  Context or a complete catalog replacement that really trails a Work, all
+  with a Thought owner) inside its
+  real Thought; all remain recoverable there. A Snapshot and a proven Working
+  `tool-jobs` Notice are `thought`-carried and need no Work. A same-turn Agent
+  relay, a subagent settlement Notice, a repeat-tool reminder, an image-bearing
+  PTC Context and a complete catalog replacement are `work`-carried and
+  additionally require a REAL Work (Process) owner:
   the row must be a member
   of a canonical Work span, so a Process elsewhere in the same turn is not
   enough when a hard boundary separates the row from it. Without that owner
   the row stays independently visible (fail open) instead of disappearing
   into an activity-only Thought.
 - **Userless (next-turn wakeup) turns:** there is no initial user to anchor the
-  foundation. The leading run of NON-foldable Context — the wakeup Notice and
-  any `instructions`/`catalog` — is the foundation; the first foldable
-  Snapshot, proven Working `tool-jobs` Notice, same-turn Agent relay or
-  same-turn subagent settlement Notice starts
-  Thought content. The wakeup cause therefore stays visible while later
-  internal Snapshot / next-step deliveries fold, and expanded Focus restores
-  them once in raw order.
+  foundation. The leading run of NON-carried Context — the wakeup Notice and
+  any `instructions`/`catalog` — is the foundation; the first carried
+  Snapshot, proven Working `tool-jobs` Notice, same-turn Agent relay,
+  same-turn subagent settlement Notice, same-turn repeat reminder,
+  same-turn image-bearing PTC Context or complete catalog replacement that
+  really trails a Work starts Thought content. An opening or independent
+  catalog remains foundation content. The wakeup cause therefore stays visible
+  while later internal Snapshot / next-step deliveries fold, and expanded Focus
+  restores them once in raw order.
 - Collapsed Focus distinguishes CAUSAL INPUT from MID-TURN PROCESS FEEDBACK by
   the producer-declared `form` and raw position, never by source kind: a
   mid-turn `form:'notice'` (a background job or subagent settling while the
@@ -612,13 +803,15 @@ class:
   inside the turn's opening foundation (the `thoughtLeadBoundary()` area) stays
   BEFORE the Thought because it explains why the turn started; an UNQUALIFIED
   mid-turn relay stays visible because it is external Agent-authored input.
-  **Working-delivery exception:** a `tool-jobs`/`notice`,
-  `agent-message`/`relay` or `subagent-settled`/`notice` row with the durable
-  same-turn `next-step` claim flag
-  follows the Thought instead (hidden while collapsed, restored once in raw
-  order); `next-turn` wakeups and every unqualified/foreign notice or relay
-  keep this existing post-Thought or foundation rule. Settlements of every
-  outcome share this rule. Expanded Focus restores
+  **Working-delivery exception:** a carried `tool-jobs`/`notice`,
+  `agent-message`/`relay`, `subagent-settled`/`notice`,
+  `repeat-tool-reminder`/`notice` or image-bearing `ptc-mode` row follows the
+  Thought instead (hidden while collapsed, restored once in raw order); a
+  complete catalog replacement follows it only when its real Work membership
+  exists. `next-turn` wakeups, text-only
+  `ptc-mode` Spill/Reset and every unqualified/foreign notice or relay keep
+  this existing post-Thought or foundation rule. Settlements of every outcome
+  share this rule. Expanded Focus restores
   every notice/relay at its exact raw position. Compact keeps every UNQUALIFIED
   notice/relay standalone (a qualified Working delivery folds into its
   Activity), and Full keeps the full chronology for every notice/relay.
@@ -627,7 +820,8 @@ class:
   the Thought, so ordinary search addresses it like any other surfaced Context
   card. A match inside the folded Notice payload still opens through the row's
   own ordinary message disclosure. A QUALIFIED Working delivery (tool-jobs
-  Notice, same-turn Agent relay or same-turn subagent settlement Notice)
+  Notice, same-turn Agent relay, same-turn subagent settlement Notice,
+  same-turn repeat-tool reminder or same-turn image-bearing PTC Context)
   follows the Work/Thought ancestry instead
   (the Work/Thought reveal opens it, then its own card disclosure shows the
   payload).
@@ -643,7 +837,13 @@ Startup resolves canonical data before the first agent composition or TUI frame:
    value and is never rewritten;
 2. an invalid canonical value resolves to Full and is canonicalized;
 3. when canonical data is absent, legacy `focusMode: on` maps to Focus;
-4. every other absent-canonical legacy value maps to Full.
+4. every other supplied legacy `focusMode` value maps to Full;
+5. when neither field supplies a preference, the product default is Compact.
+
+A legacy document with a malformed display field retains its historical
+migration semantics rather than being treated as a fresh profile. The
+configuration schema, Remote missing-field fallback and runtime resolver share
+`DEFAULT_DISPLAY_PRESET`.
 
 A required canonicalization write is detached and best-effort. It writes only
 `displayPreset`, preserves unrelated settings and user footer definitions, and
@@ -947,7 +1147,9 @@ canonical Work membership and canonical cluster membership. Navigation opens
 every hidden node temporarily without writing manual state; an ordinary dismiss
 promotes every currently necessary node atomically; an explicit collapse revokes
 the temporary reveal so the owner cannot instantly reopen. A flat/fail-open
-container mints no reveal node.
+container mints no reveal node. A standalone command or compaction is
+navigated by its fold placement anchor: the search opens the containing turn
+window and the card's own detail, never a semantic Turn or Focus root.
 
 ### Transcript Find scopes
 
@@ -1170,8 +1372,11 @@ These guarantees hold under bad input, long sessions and rapid live updates:
   arrays. The fold reads the source kind through the single parser
   (`contextPresentation`) and degrades such rows to a standalone generic Context
   row: never a crash, never a fabricated summary/sender/label, never an invented
-  ambient role. A legacy `session-reference` keeps its recall role with or
-  without a declared form.
+  ambient role. A malformed or incomplete catalog source (missing/non-array
+  `entries`, an entry without a non-empty name or a string description, a
+  declared `incomplete`) never admits the complete-update carriage fact. A
+  legacy `session-reference` keeps its recall role with or without a declared
+  form.
 - **Large-history scaling.** `projectCompact`, `clusterAdjacentAmbientContext`
   and the cluster summary stay linear. The transcript presentation memoizes the
   active search reveal owner per projection (keyed on the target, preset,
@@ -1191,9 +1396,11 @@ These guarantees hold under bad input, long sessions and rapid live updates:
   mutation re-resolves the current container path instead of a stale identity;
   and an UNQUALIFIED mid-turn notice is already visible outside the collapsed
   Thought, so search reaches it through the ordinary row/message disclosure
-  paths. A proven Working same-turn delivery (`tool-jobs` Notice, Agent relay
-  or subagent settlement Notice) is hidden with the Work/Thought and resolves
-  through that ancestor path instead.
+  paths. A carried same-turn delivery or complete catalog replacement (the
+  exact rows listed under "Working same-turn delivery" and "Complete
+  skill-catalog replacement") is hidden with the real Work/Thought and resolves
+  through that ancestor path; a raw delivery flag without the exact carriage
+  shape is not hidden and needs no synthetic root.
 - **Width / grapheme.** Every transcript row family (Work, pending Preparing rows,
   Context cluster, notice, relay, recall) obeys the framebuffer width contract
   at the current width for ASCII, CJK, emoji, combining marks, ZWJ emoji and
@@ -1545,11 +1752,10 @@ Proof: `test/app/focus-ui.test.ts`, `test/domain/rendering.test.ts`.
 
 ## Single mounted transcript batch
 
-`rebuildMessages()` is the only place that creates a transcript batch; it
-publishes the batch it mounts, and the row-map refresh only re-measures those
-component instances. A zero-height block keeps its component in the batch but is
-never wrapped in a gutter, so it has no mounted row — the identity invariant is
-over the batch's components.
+Structural rebuilds and aligned content commits publish the same transcript
+batch they mount or update. Row-map refresh is measurement-only: it re-measures
+those component instances and preserves their lifecycle. A zero-height block
+keeps its component in the batch but has no mounted gutter row.
 
 Must-not: project a second, unmounted batch for row-map refresh, or
 dispose/replace the mounted component from the refresh
@@ -1559,13 +1765,12 @@ Proof: `test/tui/focus-mounted-batch-refresh.test.ts`.
 
 ## Fullscreen geometry-epoch snapshot reuse
 
-`TuiApp.fullscreenRowsDirty` gates the fullscreen snapshot rebuild. It is raised
-ONLY by `updateTranscriptGeometry()`, `refreshMessageRows()`, the async
-image-settle seam, or a terminal resize. Any future path that changes rendered
-transcript geometry must reach one of those row-map writers or raise the flag;
-otherwise it paints with a stale row map and stale press/release fence
-identities. Pure scroll frames must reuse the committed row snapshot and must
-not remeasure.
+Any change to rendered transcript geometry, including an asynchronous image
+settle or terminal resize, must invalidate the committed row snapshot before
+the next paint and hit publication. Pure scroll frames reuse the committed rows
+without remeasurement; chrome and scroll state still reflect the painted frame.
+Press/release validation re-measures live geometry and must reject a shifted
+target while accepting the same proven target.
 
 Proof: `test/client/fullscreen-scroll-geometry-epoch.test.ts`.
 

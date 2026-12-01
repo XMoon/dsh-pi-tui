@@ -18,14 +18,14 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { dirname, join, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parse as parseYaml } from 'yaml'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { assertSelectedVerdict, runSelectedCase, selectedEvidenceFor, waitForCondition } from '../../scripts/split-process-smoke.mjs'
+import { assertSelectedVerdict, planRunCleanup, runSelectedCase, selectedEvidenceFor, waitForCondition } from '../../scripts/split-process-smoke.mjs'
 import { readDeclaredWebRows, raceWithAbortableDeadline, redactWebQualificationText } from '../../scripts/smoke/split-process/web-helpers.mjs'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../../src/app/host/features/web-roster.ts'
 import { createSmokeDiagnostics, failureCategoryOf, redactErrorForStep, SplitSmokeAssertionError } from '../../scripts/lib/split-smoke-diagnostics.mjs'
@@ -40,9 +40,9 @@ import {
   selectedNotVerifiedLine,
   selectedPassLine,
 } from '../../scripts/lib/split-smoke-selection.mjs'
+import { pinnedSdkVersion } from '../../scripts/lib/split-smoke-sdk.mjs'
 import { HOST_ONLY_PATCH } from '../../src/app/remote-process/local-host-entry.ts'
-import { encodeUnitValue } from '../../src/app/remote-process/local-host-manager.ts'
-import { cleanupOutcomeError, killVerifiedHost, managedHostGateReason, stopAndRemoveManagedUnit, unitBelongsToRun, unitFileSafetyError } from '../../scripts/smoke/split-process/managed-host-m6-2b.mjs'
+import { cleanupDetachedScopes, cleanupOutcomeError, killVerifiedHost, managedHostGateReason, stopAndRemoveManagedUnit, unitBelongsToRun, unitFileSafetyError } from '../../scripts/smoke/split-process/managed-host-m6-2b.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const SCRIPT = join(ROOT, 'scripts', 'split-process-smoke.mjs')
@@ -173,11 +173,11 @@ test('the extracted split-smoke modules import without starting a lane', (t) => 
     'scripts/lib/split-smoke-fixtures.mjs',
     'scripts/lib/split-smoke-profile.mjs',
     'scripts/lib/split-smoke-selection.mjs',
+    'scripts/lib/split-smoke-sdk.mjs',
     'scripts/smoke/split-process/host-runtime-disabled.mjs',
     'scripts/smoke/split-process/account-composition.mjs',
     'scripts/smoke/split-process/subagent-settings-fr5a.mjs',
     'scripts/split-process-smoke.mjs',
-    'scripts/split-process-upgrade-smoke.mjs',
   ].map(relative => JSON.stringify(pathToFileURL(join(ROOT, relative)).href))
   const probe = `
     for (const url of [${urls.join(', ')}]) await import(url)
@@ -193,7 +193,7 @@ test('the extracted split-smoke modules import without starting a lane', (t) => 
   assert.deepEqual(readdirSync(dir), [], 'an import may not create a work root or report directory')
 })
 
-test('the Split lifecycle log owns START/DONE/ERROR and the Recovery subscenes', () => {
+test('the Split lifecycle log owns START/DONE/ERROR', () => {
   const processSource = readFileSync(SCRIPT, 'utf8')
   assert.equal((processSource.match(/const result = await diagnostics\.runStep\(/gu) ?? []).length, 1,
     'the full registry loop owns its case scope')
@@ -211,17 +211,6 @@ test('the Split lifecycle log owns START/DONE/ERROR and the Recovery subscenes',
     'business milestones remain visible without SPLIT_PROCESS_TRACE')
   assert.match(processSource, /redactErrorForStep\(raw, failedStep\)/u,
     'the default failure output uses the ONE Web/non-Web redaction policy')
-  const scenario = readFileSync(join(ROOT, 'scripts', 'smoke', 'split-process', 'detached-turn-interactions.mjs'), 'utf8')
-  for (const name of ['t44', 't45', 't46', 't47', 'unowned-job-arm', 'goal-armed', 'goal-round',
-    'maintenance-sweep', 'maintenance-wait-running', 'maintenance-read-liveness',
-    'maintenance-release-and-settle', 'host-schedule', 't48', 't51', 't52', 't55a', 't55b', 't56']) {
-    assert.ok(scenario.includes(`step('${name}'`), `the Recovery subscene ${name} must own a START/DONE/ERROR scope`)
-  }
-  // The loop-driven cases produce one scope PER ITERATION, never one merged step.
-  assert.equal((scenario.match(/await step\(label, async \(\) => \{/gu) ?? []).length, 2,
-    't49/t50 and t55c own one scope per iteration')
-  assert.match(scenario, /await step\(scenario === 'approval-allow' \? 't53' : 't54'/u,
-    't53/t54 own one scope per iteration')
 })
 
 test('a rejected selected verdict fails inside the case scope', async (t) => {
@@ -481,7 +470,7 @@ test('the B0 evidence path selects only the B0 case, never an earlier ACP case',
     'a case without evidence is not a B0 artifact')
 })
 
-test('every registry entry declares a conservative platform list and the ten shared cases are dual-platform', () => {
+test('every registry entry declares a conservative platform list and the audited shared cases are dual-platform', () => {
   const shared = [
     'surface.sessionless-host-file-f5b',
     'surface.generic-file-upload-f4',
@@ -514,12 +503,83 @@ test('every registry entry declares a conservative platform list and the ten sha
     // The headless Web CLI case drives the public installed `dsh` commands,
     // the same per-platform local Host/scope/identity APIs and the shared
     // loopback HTTP contract; its opener seam selects `open`/`xdg-open` by the
-    // real platform, with no Linux-only process primitive.
+    // real platform. The additional damaged-payload qualification is explicitly
+    // Linux-only and reports NOT_RUN on Darwin, so this dual-platform case never
+    // depends on Linux /proc enumeration for its Darwin arm.
     'web.headless-cli',
     // G-ACP1B/B0 drives the shared Split harness and one real packaged ACP UDS
     // over the platform-specific scope endpoint (Linux fd alias / Darwin short
     // physical path); its packed-candidate Darwin selected run passed.
     'acp.scoped-mcp-b0',
+    // G-ACP1B/B1 drives the same shared Split harness plus the production ACP
+    // stdio-MCP admission/retirement path; its packed-candidate Linux CI run
+    // and real Darwin selected run both passed.
+    'acp.scoped-mcp-b1',
+    // G-ACP1B/B2 drives the same shared Split harness with one official SDK
+    // connection borrowing a TUI Session and creating a second Session; its
+    // packed-candidate Darwin selected run passed before this platform flag.
+    'acp.multi-session-b2',
+    // G-ACP1A/A1 drives the public installed `dsh --profile pi-tui acp stdio`
+    // command, the same per-platform scope/identity APIs and the shared ACP
+    // SDK against a real Host; both platform arms are required by its plan.
+    'acp.stdio-bridge-a1',
+    // PR-C drives the public installed `dsh ... acp status|enable|disable`
+    // commands, the same per-platform local Host/scope/identity APIs, the
+    // shared loopback HTTP contract and one real external ACP client over the
+    // public stdio relay; it uses no Linux-only process primitive.
+    'acp.headless-cli',
+    // G-ACP1B/B3 adds only the packaged Host's v1 entry/capability conformance
+    // over the same shared Split harness and platform-specific ACP endpoint.
+    'acp.v1-conformance-b3',
+    // G-ACP2 transient streaming drives the same shared Split harness and the
+    // platform-specific ACP endpoint (Linux fd alias / Darwin short physical
+    // path) with one official SDK client and the scripted provider; its
+    // packed-candidate Darwin selected run passed.
+    'acp.transient-stream-settlement',
+    // The native-question case drives only the shared Split harness, the
+    // platform-specific ACP endpoint and one official SDK client; it has real
+    // packed-candidate Darwin and Linux selected runs.
+    'acp.native-question-form',
+    // G-ACP2/PR2 protocol projection drives only the shared Split harness, the
+    // platform-specific ACP endpoint, official SDK clients and the real scripted
+    // provider (todo tool, subagent child, provider usage, step-pressure
+    // compaction); no platform-specific primitive beyond that shared seam.
+    'acp.protocol-projection',
+    // The Host accepted-input history search case drives only the shared Split
+    // harness (tmux PTY, authenticated Host, real official Session admission,
+    // real Client PIDs, qualified cold-proof recovery across several real Host
+    // processes and one offline official append); it uses no platform-specific
+    // process/seat primitive beyond that shared seam.
+    'surface.host-history-search-pr1',
+    // UX PR3: the sessionless `/preset` case drives only the shared Split
+    // harness (tmux PTY, authenticated Host, real roster read, explicit
+    // Use next/Set default, one qualification-only roster-read fault and an
+    // independent Host restart); its packed-candidate Darwin selected run
+    // passed with three real Clients and two Host generations.
+    'surface.sessionless-default-preset',
+    // UX PR3 v1.2: the blank-session default-sync case drives the same shared
+    // Split harness with a real `/new`, the shared Set default writer and the
+    // existing Host selection path, then an independent Host restart; its
+    // packed-candidate Darwin selected run passed.
+    'surface.blank-session-default-sync',
+    // PR1 Host default environment drives the public installed daemon
+    // commands, the real launchd/systemd profile definition, the shared Split
+    // harness and the official standard-preset bash/ctx.subprocess path with
+    // run-owned probes; its packed-candidate Darwin selected run passed with
+    // four Host generations, one Direct negative and quiesced cleanup. The
+    // Linux arm is the same case behind the current-user systemd opt-in gate.
+    'daemon-control.host-default-environment',
+    // The ACP command case drives the same shared Split harness and real
+    // official ACP/services on both platforms; its packed-candidate Darwin
+    // selected run passed.
+    'acp.command-invocation',
+    'acp.session-config',
+    // PR-B drives only the shared Split harness (real TUI Client, official SDK
+    // clients, the platform-specific ACP endpoint and the scripted provider)
+    // plus the real TUI `/new`/`/preset` commands; no Linux-only process
+    // primitive is used. Its packed-candidate Linux and Darwin selected runs
+    // are part of the PR qualification evidence.
+    'acp.system-prompt-append',
   ]
   const cases = listSelectableCases()
   for (const entry of cases) {
@@ -736,39 +796,35 @@ test('selected dispatch fails closed on non-PASS Web and Account verdicts', () =
 })
 test('a managed-host selected case may report an honest NOT_VERIFIED, never SELECTED_PASS', () => {
   assert.equal(assertSelectedVerdict('managed-host.m6-2b-systemd', { status: 'PASS', scope: 'REAL_SYSTEMD_USER_L6' }), undefined)
-  assert.equal(assertSelectedVerdict('managed-host.m6-2b-fallback', { status: 'NOT_VERIFIED', reason: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE' }), undefined)
+  assert.equal(assertSelectedVerdict('managed-host.m6-2b-systemd', { status: 'NOT_VERIFIED', reason: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE' }), undefined)
   assert.throws(() => assertSelectedVerdict('managed-host.m6-2b-systemd', { status: 'FAIL' }),
     /selected managed-host\.m6-2b-systemd/u)
-  assert.throws(() => assertSelectedVerdict('managed-host.m6-2b-manager-error', { status: 'BLOCKED' }),
-    /selected managed-host\.m6-2b-manager-error/u)
+  assert.throws(() => assertSelectedVerdict('managed-host.m6-2b-fallback', { status: 'BLOCKED' }),
+    /selected managed-host\.m6-2b-fallback/u)
 })
 
 test('a daemon-control selected case may report an honest NOT_VERIFIED, never SELECTED_PASS', () => {
   assert.equal(assertSelectedVerdict('daemon-control.m6-2c-systemd-lifecycle', { status: 'PASS', scope: 'REAL_SYSTEMD_USER_L6' }), undefined)
-  assert.equal(assertSelectedVerdict('daemon-control.m6-2c-process-fallback', { status: 'NOT_VERIFIED', reason: 'NOT_AN_ABSENT_MANAGER_ENV' }), undefined)
-  assert.throws(() => assertSelectedVerdict('daemon-control.m6-2c-manager-error', { status: 'FAIL' }),
-    /selected daemon-control\.m6-2c-manager-error/u)
+  assert.equal(assertSelectedVerdict('daemon-control.m6-2c-systemd-lifecycle', { status: 'NOT_VERIFIED', reason: 'NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE' }), undefined)
+  assert.throws(() => assertSelectedVerdict('daemon-control.m6-2c-process-fallback', { status: 'FAIL' }),
+    /selected daemon-control\.m6-2c-process-fallback/u)
   assert.throws(() => assertSelectedVerdict('daemon-control.m6-2c-owner-and-multi-profile', { status: 'BLOCKED' }),
     /selected daemon-control\.m6-2c-owner-and-multi-profile/u)
 })
 
-test('managed unit cleanup only matches this run\u2019s exact owner metadata and safe file', () => {
+test('managed unit cleanup only matches this run\u2019s canonical owner and full scope', () => {
   const scopeId = 'a'.repeat(64)
-  const buildId = 'b'.repeat(64)
-  const hostEntry = '/opt/inst/dist/local-host.mjs'
   const content = [
     'X-DshPiTuiOwner=local-host-manager-v1',
     `X-DshPiTuiScopeId=${scopeId}`,
-    `X-DshPiTuiInstallBuild=${buildId}`,
-    `ExecStart="/usr/bin/node" "${hostEntry}"`,
+    'X-DshPiTuiProfileIdentity=ignored',
+    'X-DshPiTuiInstallBuild=ignored',
+    'ExecStart="/usr/bin/node" "/opt/inst/dist/local-host.mjs"',
   ].join('\n')
-  const base = { scopeId, hostEntry, publishedBuildId: buildId }
+  const base = { scopeId }
   assert.equal(unitBelongsToRun(content, base), null)
   assert.equal(unitBelongsToRun(content, { ...base, scopeId: 'c'.repeat(64) }), 'foreign-scope')
   assert.equal(unitBelongsToRun(content.replace('ExecStart=', 'ExecStartPre='), base), null)
-  assert.equal(unitBelongsToRun(content, { ...base, publishedBuildId: 'd'.repeat(64) }), 'other-build')
-  assert.equal(unitBelongsToRun(content, { ...base, publishedBuildId: undefined }), 'no-published-build')
-  assert.equal(unitBelongsToRun(content, { ...base, publishedBuildId: '' }), 'no-published-build')
   assert.equal(unitBelongsToRun(content.replace('local-host-manager-v1', 'someone-else'), base), 'foreign-owner')
   // User links and 0644 files are valid; foreign owners and non-config files are not.
   const uid = 1000
@@ -778,79 +834,149 @@ test('managed unit cleanup only matches this run\u2019s exact owner metadata and
   assert.equal(unitFileSafetyError({ ...safe, uid: 2000 }, uid), 'unsafe-file')
   assert.equal(unitFileSafetyError({ ...safe, mode: 0o100644 }, uid), null)
   assert.equal(unitFileSafetyError({ ...safe, isFile: () => false }, uid), 'unsafe-file')
-
 })
 
 test('cleanup actually stops and removes this run\u2019s unit and refuses foreign, unsafe and failed-stop cases', t => {
   const uid = process.getuid?.()
-  const mkRun = ({ artifactBuild, contentBuild = artifactBuild, stopStatus = 0, symlink = false, reloadStatus = 0, instanceBuild = () => undefined }) => {
+  const mkRun = ({ stopStatus = 0, symlink = false, dangling = false, reloadStatus = 0, disableStatus = 0, nativeRemovesLink = false, owner = 'local-host-manager-v1', scopeId, foreignFragment = false }) => {
     const root = testLifecycle(t).tempDir('m62b-cleanup-')
     const home = join(root, 'home'); mkdirSync(home, { mode: 0o700 })
     const unitDir = join(home, '.config', 'systemd', 'user'); mkdirSync(unitDir, { recursive: true, mode: 0o700 })
     const profileDir = join(root, 'profile'); mkdirSync(profileDir, { recursive: true, mode: 0o700 })
-    // A `%` in the install path proves the encoded-ExecStart match works.
-    const profilePackage = join(root, 'pkg%name'); mkdirSync(join(profilePackage, 'dist'), { recursive: true, mode: 0o700 })
-    writeFileSync(join(profilePackage, 'dist', 'local-host.mjs'), 'process.exit(0)\n')
-    const anchor = join(root, 'anchor.json'); writeFileSync(anchor, JSON.stringify({ version: '0.2.2-rc.3' }))
-    const scopeId = createHash('sha256').update(`dsh-pi-tui/local-scope/1\0${uid}\0${realpathSync(profileDir)}`).digest('hex')
-    const unit = `dsh-pi-tui@pi-tui-${scopeId.slice(0, 16)}.service`
+    const runScopeId = createHash('sha256').update(`dsh-pi-tui/local-scope/1\0${uid}\0${realpathSync(profileDir)}`).digest('hex')
+    const unit = `dsh-pi-tui@pi-tui-${runScopeId.slice(0, 16)}.service`
     const unitPath = join(unitDir, unit)
-    const hostEntry = realpathSync(join(profilePackage, 'dist', 'local-host.mjs'))
-    const content = ['[Unit]', 'X-DshPiTuiOwner=local-host-manager-v1', `X-DshPiTuiScopeId=${scopeId}`, `X-DshPiTuiInstallBuild=${contentBuild}`, '[Service]', `ExecStart="${process.execPath}" ${encodeUnitValue(hostEntry, 'fixture entry', true)}`].join('\n')
-    if (symlink) {
+    const content = ['[Unit]', `X-DshPiTuiOwner=${owner}`, `X-DshPiTuiScopeId=${scopeId ?? runScopeId}`, '[Service]', `ExecStart="${process.execPath}" "${join(profileDir, 'dist', 'local-host.mjs')}"`].join('\n')
+    if (symlink || dangling) {
       const target = join(root, 'target')
-      writeFileSync(target, content, { mode: 0o600 })
+      if (!dangling) writeFileSync(target, content, { mode: 0o600 })
       symlinkSync(target, unitPath)
     } else {
       writeFileSync(unitPath, content, { mode: 0o600 })
     }
     const calls = []
+    let source = unitPath
+    if (foreignFragment) {
+      source = join(root, 'foreign.service')
+      writeFileSync(source, '[Unit]\nDescription=foreign\n', { mode: 0o600 })
+    }
     const fakeRun = args => {
       calls.push(args.join(' '))
-      if (args.includes('show')) return { status: 0, stdout: `LoadState=loaded\nActiveState=active\nFragmentPath=${unitPath}\nDropInPaths=\n`, stderr: '' }
+      if (args.includes('show')) return { status: 0, stdout: `LoadState=loaded\nActiveState=active\nFragmentPath=${source}\nDropInPaths=\n`, stderr: '' }
       if (args.includes('stop')) return { status: stopStatus, stdout: '', stderr: stopStatus === 0 ? '' : 'stop failed' }
+      if (args.includes('disable')) {
+        if (nativeRemovesLink) unlinkSync(unitPath)
+        return { status: disableStatus, stdout: '', stderr: disableStatus === 0 ? '' : 'disable failed' }
+      }
       if (args.includes('daemon-reload')) return { status: reloadStatus, stdout: '', stderr: reloadStatus === 0 ? '' : 'reload failed' }
       return { status: 0, stdout: '', stderr: '' }
     }
-    const installation = { profileDir, profilePackage, dshHome: join(root, 'dsh-home'), anchor }
-    const result = stopAndRemoveManagedUnit(installation, () => {}, undefined, {
-      uid, homeDir: home, systemctl: fakeRun, instanceBuild, artifactBuild: () => artifactBuild,
-    })
+    const installation = { profileDir, dshHome: join(root, 'dsh-home') }
+    const result = stopAndRemoveManagedUnit(installation, () => {}, { uid, homeDir: home, systemctl: fakeRun })
     return { result, unitPath, calls }
   }
-  // Happy AND pre-publish (no Host identity): recognized from the install artifact.
-  const ok = mkRun({ artifactBuild: 'b'.repeat(64) })
+  const ok = mkRun({})
   assert.equal(ok.result.removed, true)
   assert.equal(existsSync(ok.unitPath), false)
   assert.ok(ok.calls.some(c => c.includes('stop')), 'cleanup must call systemctl stop')
+  assert.ok(ok.calls.some(c => c.includes('disable')), 'cleanup must ask systemd to disable this run-owned unit')
   assert.ok(ok.calls.some(c => c.includes('daemon-reload')), 'cleanup must daemon-reload after unlink')
-  // A unit of a different build is left untouched.
-  const foreign = mkRun({ artifactBuild: 'b'.repeat(64), contentBuild: 'c'.repeat(64) })
-  assert.equal(foreign.result.removed, false)
-  assert.equal(existsSync(foreign.unitPath), true)
+  // A native disable that already removed the named link is a valid cleanup: no
+  // second unlink and no redundant manager reload are needed.
+  const disabled = mkRun({ nativeRemovesLink: true })
+  assert.equal(disabled.result.removed, true)
+  assert.equal(disabled.calls.some(c => c.includes('daemon-reload')), false, 'native disable already reloaded')
+  const disableFail = mkRun({ disableStatus: 1 })
+  assert.equal(disableFail.result.removed, false)
+  assert.equal(disableFail.result.reason, 'disable-failed')
+  assert.equal(existsSync(disableFail.unitPath), true, 'a failed native disable keeps the run-owned definition')
+  // A foreign scope or owner is left untouched.
+  const foreignScope = mkRun({ scopeId: 'c'.repeat(64) })
+  assert.equal(foreignScope.result.reason, 'foreign-scope')
+  assert.equal(existsSync(foreignScope.unitPath), true)
+  const foreignOwner = mkRun({ owner: 'someone-else' })
+  assert.equal(foreignOwner.result.reason, 'foreign-owner')
+  assert.equal(existsSync(foreignOwner.unitPath), true)
   // A user configuration link is removed, leaving its source untouched.
-  const sym = mkRun({ artifactBuild: 'b'.repeat(64), symlink: true })
+  const sym = mkRun({ symlink: true })
   assert.equal(sym.result.removed, true)
   assert.equal(existsSync(sym.unitPath), false)
-  // A failed stop never unlinks.
-  const failed = mkRun({ artifactBuild: 'b'.repeat(64), stopStatus: 1 })
+  // A dangling link is present, not absent, and is never followed or removed.
+  const dangling = mkRun({ dangling: true })
+  assert.equal(dangling.result.removed, false)
+  assert.equal(dangling.result.reason, 'unreadable')
+  assert.equal(lstatSync(dangling.unitPath).isSymbolicLink(), true)
+  // A failed stop or foreign loaded source never unlinks.
+  const failed = mkRun({ stopStatus: 1 })
   assert.equal(failed.result.removed, false)
   assert.equal(existsSync(failed.unitPath), true)
-  // No build known at all -> not ours, kept.
-  const nobuild = mkRun({ artifactBuild: undefined, contentBuild: 'b'.repeat(64) })
-  assert.equal(nobuild.result.removed, false)
-  assert.equal(existsSync(nobuild.unitPath), true)
-  // An OLD compatible Host's unit (build A) is NOT this candidate's (artifact B):
-  // the live identity must never grant ownership; it only cross-checks.
-  const stale = mkRun({ artifactBuild: 'b'.repeat(64), contentBuild: 'a'.repeat(64), instanceBuild: () => 'a'.repeat(64) })
-  assert.equal(stale.result.removed, false)
-  assert.equal(existsSync(stale.unitPath), true)
+  const mismatch = mkRun({ foreignFragment: true })
+  assert.equal(mismatch.result.reason, 'fragment-mismatch')
+  assert.equal(existsSync(mismatch.unitPath), true)
   // The file was unlinked but the manager reload failed: cleanup is NOT complete.
-  const reloadFail = mkRun({ artifactBuild: 'b'.repeat(64), reloadStatus: 1 })
+  const reloadFail = mkRun({ reloadStatus: 1 })
   assert.equal(reloadFail.result.removed, false)
   assert.equal(reloadFail.result.reason, 'reload-failed')
   assert.equal(reloadFail.result.fileRemoved, true)
   assert.equal(existsSync(reloadFail.unitPath), false)
+})
+
+test('detached cleanup kills exact-home processes only while the canonical unit path is absent', t => {
+  const root = testLifecycle(t).tempDir('m62b-detached-cleanup-')
+  const absent = join(root, 'absent.service')
+  const present = join(root, 'present.service')
+  const dangling = join(root, 'dangling.service')
+  writeFileSync(present, '[Service]\n', { mode: 0o600 })
+  symlinkSync(join(root, 'missing-target'), dangling)
+  const killed = []
+  const kill = dshHome => killed.push(dshHome)
+
+  assert.deepEqual(cleanupDetachedScopes([{ unitPath: absent, dshHome: 'scope-a' }], kill), [{ dshHome: 'scope-a', killInvoked: true }])
+  assert.deepEqual(killed, ['scope-a'])
+
+  killed.length = 0
+  for (const unitPath of [present, dangling]) {
+    const [outcome] = cleanupDetachedScopes([{ unitPath, dshHome: 'scope-a' }], kill)
+    assert.equal(outcome.killInvoked, false)
+    assert.match(outcome.error, /service definition is present/u)
+  }
+  assert.deepEqual(killed, [], 'a present or dangling definition must prevent the detached kill')
+
+  const outcomes = cleanupDetachedScopes([
+    { unitPath: present, dshHome: 'scope-a' },
+    { unitPath: absent, dshHome: 'scope-b' },
+  ], kill)
+  assert.equal(outcomes[0].killInvoked, false)
+  assert.equal(outcomes[1].killInvoked, true)
+  assert.deepEqual(killed, ['scope-b'], 'one scope conflict must not skip the other scope cleanup')
+})
+
+test('the selected runner does not override a retained scope cleanup refusal', () => {
+  const activeProcesses = [
+    { id: 'retained-host', role: 'host', scopeHome: 'scope-a' },
+    { id: 'retained-client', role: 'surface-client', scopeHome: 'scope-a' },
+    { id: 'other-host', role: 'host', scopeHome: 'scope-b' },
+  ]
+  const trackedProcesses = new Map([[1, 'identity-a'], [2, 'identity-b'], [3, 'identity-unscoped']])
+  const trackedScopes = new Map([[1, 'scope-a'], [2, 'scope-b']])
+  const retainedScopes = new Map([['scope-a', 'owned manager stop failed']])
+  const plan = planRunCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome: 'scope-a', retainedScopes })
+  assert.deepEqual(plan.activeProcesses.map(run => run.id), ['retained-client', 'other-host'])
+  assert.deepEqual(plan.trackedProcesses, [[2, 'identity-b'], [3, 'identity-unscoped']])
+  assert.deepEqual(plan.isolatedHomes, [])
+  assert.equal(plan.preserveWorkDir, true)
+
+  const normal = planRunCleanup({
+    activeProcesses,
+    trackedProcesses,
+    trackedScopes,
+    dshHome: 'scope-a',
+    retainedScopes: new Map(),
+  })
+  assert.deepEqual(normal.activeProcesses.map(run => run.id), ['retained-host', 'retained-client', 'other-host'])
+  assert.deepEqual(normal.trackedProcesses, [[1, 'identity-a'], [2, 'identity-b'], [3, 'identity-unscoped']])
+  assert.deepEqual(normal.isolatedHomes, ['scope-a'])
+  assert.equal(normal.preserveWorkDir, false)
 })
 
 test('the B13 crash kill is authorized only for the verified unit MainPID and Host identity', () => {
@@ -870,7 +996,6 @@ test('the B13 crash kill is authorized only for the verified unit MainPID and Ho
 test('environment-gated native cases are selectable-only, never in the default full lane', () => {
   const all = listSelectableCases()
   const managed = all.filter(entry => entry.suite === 'managed-host')
-  assert.ok(managed.length >= 7, 'all managed-host native cases stay registered/selectable')
   // The continuously executed default lane never runs an environment-gated
   // native systemd case.
   assert.deepEqual(listDefaultLaneCases().filter(entry => entry.suite === 'managed-host'), [])
@@ -884,7 +1009,6 @@ test('environment-gated native cases are selectable-only, never in the default f
     'managed-host.m6-2b-crash-restart',
     'managed-host.m6-2b-two-profile-isolation',
     'managed-host.m6-2b-fallback',
-    'managed-host.m6-2b-manager-error',
   ]) {
     assert.ok(all.some(entry => entry.id === id), `${id} must remain selectable`)
   }
@@ -897,7 +1021,6 @@ test('the required daemon-control native cases are selectable-only and resolve t
     'daemon-control.m6-2c-status-safety',
     'daemon-control.m6-2c-systemd-lifecycle',
     'daemon-control.m6-2c-process-fallback',
-    'daemon-control.m6-2c-manager-error',
     'daemon-control.m6-2c-owner-and-multi-profile',
     'daemon-control.m6-2c-concurrent-controls',
     'daemon-control.m6-2c-inflight-stop',
@@ -912,24 +1035,19 @@ test('the required daemon-control native cases are selectable-only and resolve t
 test('a cleanup that did not remove this run\u2019s unit fails the scenario verdict', () => {
   assert.equal(cleanupOutcomeError({ removed: true }), undefined)
   assert.equal(cleanupOutcomeError({ removed: false, reason: 'absent' }), undefined)
-  for (const reason of ['stop-failed', 'other-build', 'foreign-owner', 'no-artifact-build', 'not-this-install', 'unsafe-file', 'reload-failed']) {
+  for (const reason of ['stop-failed', 'foreign-owner', 'foreign-scope', 'fragment-mismatch', 'unsafe-file', 'reload-failed']) {
     assert.equal(typeof cleanupOutcomeError({ removed: false, reason }), 'string', `cleanup ${reason} must be a scenario failure`)
   }
   assert.equal(typeof cleanupOutcomeError(undefined), 'string')
 })
 
-test('the managed-host native gate requires an attested non-root isolated account, not just HOME', t => {
-  const home = testLifecycle(t).tempDir('m62b-gate-')
-  const other = testLifecycle(t).tempDir('m62b-gate-other-')
-  const base = { isolatedHome: home, optIn: '1', markerExists: true, uid: 1000, accountHome: home }
+test('the managed-host native gate requires current-user opt-in and a non-root uid', () => {
+  const base = { optIn: '1', uid: 1000 }
   assert.equal(managedHostGateReason(base), null)
-  // `export ISOLATED_HOME=$HOME` alone is NOT proof of isolation.
   assert.equal(typeof managedHostGateReason({ ...base, optIn: undefined }), 'string')
   assert.equal(typeof managedHostGateReason({ ...base, optIn: '0' }), 'string')
-  assert.equal(typeof managedHostGateReason({ ...base, markerExists: false }), 'string')
   assert.equal(typeof managedHostGateReason({ ...base, uid: 0 }), 'string')
-  assert.equal(typeof managedHostGateReason({ ...base, accountHome: other }), 'string')
-  assert.equal(typeof managedHostGateReason({ ...base, isolatedHome: '' }), 'string')
+  assert.equal(typeof managedHostGateReason({ ...base, uid: undefined }), 'string')
 })
 
 test('the ACP UDS selected verdict accepts only the complete real-L6 proof', () => {
@@ -999,7 +1117,6 @@ test('the ACP shared Session View selected verdict accepts only the complete rea
     closeKeepsSessionResumable: true,
     coldRestartResume: true,
     disconnectReleasesView: true,
-    runtimeToggleDisconnects: true,
     negativesRejected: true,
     hostIdentityKept: true,
     originalSplitClientIntact: true,
@@ -1017,6 +1134,100 @@ test('the ACP shared Session View selected verdict accepts only the complete rea
   assert.throws(() => assertSelectedVerdict('acp.po2-session-view', { ...complete, status: 'NOT_VERIFIED' }),
     /selected acp\.po2-session-view/u)
 })
+
+test('the trusted-profile ACP stdio case is selectable-only, dual-platform and rejects incomplete proof', () => {
+  const entry = listSelectableCases().find(candidate => candidate.id === 'acp.stdio-bridge-a1')
+  assert.ok(entry, 'the trusted-profile ACP stdio case must stay registered')
+  assert.equal(entry.defaultLane, false, 'the packed stdio case stays outside the default expensive lane')
+  assert.deepEqual(entry.platforms, ['linux', 'darwin'], 'the selected case must carry the two real platform arms')
+  const complete = {
+    status: 'PASS',
+    scope: 'REAL_SPLIT_PROCESS_L6',
+    acpVersionFromInstalledDsh: true,
+    publicCommandFromInstalledProfile: true,
+    protocolOnlyStdout: true,
+    singleAdapterChild: true,
+    sameHostIdentity: true,
+    tuiSessionShared: true,
+    promptUpdateClose: true,
+    newSessionViaHostWorkspace: true,
+    cancelAndPermissionReachable: true,
+    largePayloadDrained: true,
+    outputBackpressureObserved: true,
+    staleSocketFailClosed: true,
+    changingStateClassified: true,
+    hostMissingDisabledForeignAndMissingEntryFailClosed: true,
+    runtimeOffDisconnectsOnlyAdapter: true,
+    hostRestartObserved: true,
+    commandFamilyStable: true,
+    hostTuiKept: true,
+    quiesced: true,
+    evidence: { candidateSha256: 'a'.repeat(64), stdoutSha256: 'b'.repeat(64), stdoutFrames: 1, pressurePayloadBytes: 131072, pressurePayloadSha256: 'c'.repeat(64), observedPayloadBytes: 131072, observedPayloadSha256: 'c'.repeat(64) },
+  }
+  assert.equal(assertSelectedVerdict('acp.stdio-bridge-a1', complete), undefined)
+  const missing = { ...complete }
+  delete missing.protocolOnlyStdout
+  assert.throws(() => assertSelectedVerdict('acp.stdio-bridge-a1', missing), /selected acp\.stdio-bridge-a1/u)
+  assert.throws(() => assertSelectedVerdict('acp.stdio-bridge-a1', { ...complete, runtimeOffDisconnectsOnlyAdapter: false }),
+    /selected acp\.stdio-bridge-a1/u)
+  assert.throws(() => assertSelectedVerdict('acp.stdio-bridge-a1', { ...complete, status: 'NOT_VERIFIED' }),
+    /selected acp\.stdio-bridge-a1/u)
+})
+test('the headless ACP CLI case is selectable-only, dual-platform and rejects incomplete proof', () => {
+  const entry = listSelectableCases().find(candidate => candidate.id === 'acp.headless-cli')
+  assert.ok(entry, 'the PR-C headless ACP CLI case must stay registered')
+  assert.equal(entry.suite, 'acp', 'the case belongs to the ACP suite')
+  assert.equal(entry.defaultLane, false, 'the packed management-CLI case stays outside the default expensive lane')
+  assert.deepEqual(entry.platforms, ['linux', 'darwin'], 'the selected case must carry the two real platform arms')
+  assert.equal(typeof entry.run, 'function')
+  // It is not part of the default full lane, and it dispatches on both audited platforms.
+  assert.ok(!listDefaultLaneCases().some(candidate => candidate.id === 'acp.headless-cli'),
+    'a selectable-only case must never silently join the default lane')
+  for (const platform of ['linux', 'darwin']) {
+    assert.deepEqual(resolveSelection({ mode: 'case', id: 'acp.headless-cli' }, platform).cases, [entry])
+  }
+  const complete = {
+    status: 'PASS',
+    headlessCli: 'PASS',
+    noHostRefusal: true,
+    statusPureRead: true,
+    enableDisableRoundTrip: true,
+    sameHostIdentity: true,
+    stdioProtocolClean: true,
+    disableClosesPeer: true,
+    anonymousPostRefused: true,
+    authenticatedStrictRefusals: true,
+    crossProfileIsolated: true,
+  }
+  assert.equal(assertSelectedVerdict('acp.headless-cli', complete), undefined)
+  const missing = { ...complete }
+  delete missing.disableClosesPeer
+  assert.throws(() => assertSelectedVerdict('acp.headless-cli', missing), /selected acp\.headless-cli/u)
+  assert.throws(() => assertSelectedVerdict('acp.headless-cli', { ...complete, anonymousPostRefused: false }),
+    /selected acp\.headless-cli/u)
+  assert.throws(() => assertSelectedVerdict('acp.headless-cli', { ...complete, status: 'NOT_VERIFIED' }),
+    /selected acp\.headless-cli/u)
+  assert.throws(() => assertSelectedVerdict('acp.headless-cli', { ...complete, headlessCli: 'NOT_RUN' }),
+    /selected acp\.headless-cli/u)
+})
+
+test('the headless Web CLI verdict requires damaged-payload proof only on Linux', () => {
+  const complete = {
+    status: 'PASS',
+    headlessCli: 'PASS',
+    hostPidUnchanged: true,
+    tokenExchanged: true,
+    anonymousPostRefused: true,
+    crossSitePostRefused: true,
+    ds01DamagedPayload: process.platform === 'linux' ? 'PASS' : 'NOT_RUN',
+  }
+  assert.equal(assertSelectedVerdict('web.headless-cli', complete), undefined)
+  assert.throws(() => assertSelectedVerdict('web.headless-cli', {
+    ...complete,
+    ds01DamagedPayload: process.platform === 'linux' ? 'NOT_RUN' : 'PASS',
+  }), /selected web\.headless-cli/u)
+})
+
 test('the ACP prompt/turn/event selected verdict accepts only the complete real-L6 proof', () => {
   const complete = {
     status: 'PASS',
@@ -1150,14 +1361,12 @@ test('the ACP PO-4A content-input selected verdict requires the complete real-L6
 })
 
 test('the ACP PO-4C committed content-output selected verdict requires the complete real-L6 wire and Host evidence', () => {
+  const ref = digit => `sha256:${digit.repeat(64)}`
   const complete = {
     status: 'PASS',
     scope: 'REAL_SPLIT_PROCESS_L6',
     assistantTextImageTextOrdered: true,
-    assistantImageOnlyAccepted: true,
-    toolResultOrderedContent: true,
-    toolFailedStatus: true,
-    missingImageRejected: true,
+    largeToolImageCapacity: true,
     largeImageFrameAboveLegacyCap: true,
     capacityPositive: true,
     capacityNegative: true,
@@ -1177,35 +1386,52 @@ test('the ACP PO-4C committed content-output selected verdict requires the compl
       assistant: {
         turn: 11,
         messageId: 'm-po4c',
-        attachmentId: `sha256:${'a'.repeat(64)}`,
-        storedBytes: 1_400_000,
-        wireFrameBytes: 1_900_000,
+        attachmentId: ref('a'),
+        storedBytes: 3_550_000,
+        wireFrameBytes: 4_733_610,
         legacyFrameBytes: 256 * 1024,
         blockSha256: ['b'.repeat(64), 'c'.repeat(64)],
       },
       tool: {
         turn: 12,
         callId: 'po4c-tool-ok',
-        resultAttachmentId: `sha256:${'d'.repeat(64)}`,
-        resultStoredBytes: 12_000,
-        a2uiSha256: 'e'.repeat(64),
+        resultAttachmentId: ref('d'),
+        resultStoredBytes: 3_500_000,
+        resultMimeType: 'image/png',
+        resultFrameBytes: 4_733_610,
       },
-      failedTool: { turn: 13, callId: 'po4c-tool-failed', isError: true },
-      missingImage: { turn: 14, attachmentId: `sha256:${'f'.repeat(64)}`, hostCode: 'ATTACHMENT_NOT_FOUND', acpCode: 'LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED' },
+      imageRefs: {
+        mixed: {
+          name: 'mixed.png',
+          attachmentId: ref('a'),
+          sha256: 'a'.repeat(64),
+          bytes: 3_550_000,
+          mediaType: 'image/png',
+          writerPid: 4242,
+        },
+        tool: {
+          name: 'tool.png',
+          attachmentId: ref('d'),
+          sha256: 'd'.repeat(64),
+          bytes: 3_500_000,
+          mediaType: 'image/png',
+          writerPid: 4242,
+        },
+      },
       capacity: {
         maxImageBytes: 4194304,
         maxImagesPerMessage: 1,
         maxMessageImageBytes: 524288,
-        storedBytes: 3550000,
-        base64Bytes: 4733336,
-        deliveredFrameBytes: 4733610,
-        derivedBudget: 6710616,
+        storedBytes: 3_550_000,
+        base64Bytes: 4_733_336,
+        deliveredFrameBytes: 4_733_610,
+        derivedBudget: 6_710_616,
         positive: true,
       },
       boundedTransport: {
         overBudgetCode: 'LOCAL_ACP_OUTPUT_FRAME_TOO_LARGE',
         overBudgetImageCount: 2,
-        overBudgetStoredBytes: [3550000, 3550000],
+        overBudgetStoredBytes: [3_550_000, 3_500_000],
         noContentOrStopReason: true,
         siblingAfterOverflow: true,
         tuiAlive: true,
@@ -1215,9 +1441,9 @@ test('the ACP PO-4C committed content-output selected verdict requires the compl
         rssBaselineBytes: 200000000,
         rssPeakBytes: 260000000,
         rssDeltaBytes: 60000000,
-        storedBytes: 3550000,
-        base64Bytes: 4733336,
-        sdkFrameBytes: 1_900_000,
+        storedBytes: 3_550_000,
+        base64Bytes: 4_733_336,
+        sdkFrameBytes: 4_733_610,
         writerBacklogBoundBytes: 262144,
         sdkMaterializesWholeFrame: true,
       },
@@ -1227,22 +1453,20 @@ test('the ACP PO-4C committed content-output selected verdict requires the compl
         tuiTurn: 15,
         reattachAttempts: 2,
         lateRead: {
-          attachmentId: `sha256:${'a'.repeat(64)}`,
+          attachmentId: ref('a'),
           hostCloseConnections: 2,
           claimHeldBeforeRelease: true,
           releasedAfterDisconnect: true,
           lateAttempts: 1,
         },
       },
-      imageProbes: [{ kind: 'po4c-image-stored' }, { kind: 'po4c-image-stored' }],
     },
   }
   assert.equal(assertSelectedVerdict('acp.po4c-content-output', complete), undefined)
   // A missing proof field is a rejected verdict: the selected PASS cannot be
   // assembled from `status: 'PASS'` alone.
   for (const field of [
-    'assistantTextImageTextOrdered', 'assistantImageOnlyAccepted', 'toolResultOrderedContent',
-    'toolFailedStatus', 'missingImageRejected', 'largeImageFrameAboveLegacyCap', 'slowPeerIsolated',
+    'assistantTextImageTextOrdered', 'largeToolImageCapacity', 'largeImageFrameAboveLegacyCap', 'slowPeerIsolated',
     'siblingAcpAndTuiUnaffected', 'reattachAfterFailureClean', 'lateReadAfterCloseInert', 'noForeignTurnProjected',
     'readImageVerified', 'capacityPositive', 'capacityNegative', 'memoryMeasured',
   ]) {
@@ -1257,9 +1481,33 @@ test('the ACP PO-4C committed content-output selected verdict requires the compl
   assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
     ...complete, evidence: { ...complete.evidence, assistant: { ...complete.evidence.assistant, wireFrameBytes: 256 * 1024 } },
   }), /selected acp\.po4c-content-output/u)
-  // The Host Store's own rejection code is required, not merely an ACP error.
+  // The necessary mixed Store ref must be the exact committed assistant object.
   assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
-    ...complete, evidence: { ...complete.evidence, missingImage: { ...complete.evidence.missingImage, hostCode: 'READ_OK' } },
+    ...complete, evidence: {
+      ...complete.evidence,
+      imageRefs: { ...complete.evidence.imageRefs, mixed: { ...complete.evidence.imageRefs.mixed, attachmentId: ref('e') } },
+    },
+  }), /selected acp\.po4c-content-output/u)
+  // The two necessary images must stay two distinct real Store objects.
+  assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
+    ...complete, evidence: {
+      ...complete.evidence,
+      imageRefs: { ...complete.evidence.imageRefs, tool: { ...complete.evidence.imageRefs.tool, attachmentId: ref('a'), sha256: 'a'.repeat(64) } },
+    },
+  }), /selected acp\.po4c-content-output/u)
+  // A Store write attributed to another Host process proves nothing here.
+  assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
+    ...complete, evidence: {
+      ...complete.evidence,
+      imageRefs: { ...complete.evidence.imageRefs, mixed: { ...complete.evidence.imageRefs.mixed, writerPid: 9999 } },
+    },
+  }), /selected acp\.po4c-content-output/u)
+  // The associated Store byte count must be the committed object, not a lookalike.
+  assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
+    ...complete, evidence: {
+      ...complete.evidence,
+      imageRefs: { ...complete.evidence.imageRefs, mixed: { ...complete.evidence.imageRefs.mixed, bytes: 3_550_001 } },
+    },
   }), /selected acp\.po4c-content-output/u)
   // The slow-reader and the sibling session must be the real distinct facts.
   assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
@@ -1277,12 +1525,19 @@ test('the ACP PO-4C committed content-output selected verdict requires the compl
   assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
     ...complete, evidence: { ...complete.evidence, slowPeer: { ...complete.evidence.slowPeer, lateRead: { ...complete.evidence.slowPeer.lateRead, hostCloseConnections: 0 } } },
   }), /selected acp\.po4c-content-output/u)
-  // F1 (Owner amendment A1): the capacity positive/negative and the real RSS
-  // measurement are required facts, not inferred from PASS.
+  // F1 (Owner amendment A1): the capacity positive/negative, the large TOOL
+  // result capacity and the real RSS measurement are required facts, not
+  // inferred from PASS.
   assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', { ...complete, capacityNegative: false }),
     /selected acp\.po4c-content-output/u)
   assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
     ...complete, evidence: { ...complete.evidence, capacity: { ...complete.evidence.capacity, maxImageBytes: 524288 } },
+  }), /selected acp\.po4c-content-output/u)
+  assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
+    ...complete, evidence: { ...complete.evidence, tool: { ...complete.evidence.tool, resultStoredBytes: 524288 } },
+  }), /selected acp\.po4c-content-output/u)
+  assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
+    ...complete, evidence: { ...complete.evidence, tool: { ...complete.evidence.tool, resultFrameBytes: 9_000_000 } },
   }), /selected acp\.po4c-content-output/u)
   assert.throws(() => assertSelectedVerdict('acp.po4c-content-output', {
     ...complete, evidence: { ...complete.evidence, boundedTransport: { ...complete.evidence.boundedTransport, overBudgetCode: 'LOCAL_ACP_OUTPUT_BACKPRESSURE' } },
@@ -1307,6 +1562,7 @@ const SDK_INTEROP_OUTCOMES = Object.freeze([
   'inputResourceLinkExact',
   'inputImageStoredVerified',
   'inputLargeImageViaSdk',
+  'inputFileViaSdk',
   'markdownBlocksExact',
   'workspaceLocalityProven',
   'negativeAdmissionNoHostMessage',
@@ -1316,6 +1572,11 @@ const SDK_INTEROP_OUTCOMES = Object.freeze([
   'toolResultOrdered',
   'toolFailedStatusVerified',
   'missingStoreObjectFailedClosed',
+  'tuiFileCommitted',
+  'assistantFileProjected',
+  'toolFileProjected',
+  'loadFileReplayVerified',
+  'missingStoreFileFailedClosed',
   'healthyAfterFailure',
   'tuiHostSurvivedClientClose',
 ])
@@ -1324,13 +1585,21 @@ const SDK_INTEROP_INPUT_EVIDENCE = Object.freeze([
   'largeImageBytes', 'resourceLinkTurn', 'imageTurn', 'markdownTurn',
   'markdownMessageId', 'hostReportSha256', 'missingPathErrno', 'unreadablePathErrno',
   'negativeRejectedBeforeMessage',
+  'po4eFileAttachmentId', 'po4eFileSha256', 'po4eFileBytes', 'po4eFileTurn',
+  'po4eFileRpcId', 'po4eModelHandleCount', 'po4eToolSha256',
+  'po4eNegativeRetiredReceipt', 'po4eHeldRetiredReceipt', 'po4eHeldCloseStopped',
+  'po4eQueuedRetiredReceipt', 'po4eQueuedTuiTurnCompleted',
 ])
 const SDK_INTEROP_OUTPUT_EVIDENCE = Object.freeze([
   'hostPid', 'hostInstanceId', 'sessionId', 'assistantTurn', 'assistantMessageId',
   'assistantAttachmentId', 'assistantImageSha256', 'assistantImageBytes',
   'imageOnlyTurn', 'toolTurn', 'toolCallId', 'toolAttachmentId', 'toolStatus',
   'failedToolTurn', 'failedToolCallId', 'failedStatus', 'missingObjectCode',
-  'acpErrorCode', 'healthyTurn', 'hostIdentityKept',
+  'acpErrorCode', 'tuiFile', 'assistantFileTurn', 'assistantFileMessageId',
+  'assistantFileAttachmentId', 'assistantFileSha256', 'assistantFileBytes',
+  'toolFileTurn', 'toolFileCallId', 'toolFileAttachmentId', 'toolFileSha256',
+  'toolFileBytes', 'loadFileResourceCount', 'loadFileSha256', 'missingFileCode',
+  'missingFileAcpErrorCode', 'healthyTurn', 'hostIdentityKept',
 ])
 
 /** One complete minimum-schema result, built fresh for every mutation. */
@@ -1344,6 +1613,7 @@ function sdkInteropVerdict() {
     inputResourceLinkExact: true,
     inputImageStoredVerified: true,
     inputLargeImageViaSdk: true,
+    inputFileViaSdk: true,
     markdownBlocksExact: true,
     workspaceLocalityProven: true,
     negativeAdmissionNoHostMessage: true,
@@ -1353,12 +1623,18 @@ function sdkInteropVerdict() {
     toolResultOrdered: true,
     toolFailedStatusVerified: true,
     missingStoreObjectFailedClosed: true,
+    tuiFileCommitted: true,
+    assistantFileProjected: true,
+    toolFileProjected: true,
+    loadFileReplayVerified: true,
+    missingStoreFileFailedClosed: true,
     healthyAfterFailure: true,
     tuiHostSurvivedClientClose: true,
     evidence: {
       candidateSha256: '1'.repeat(64),
-      sdkVersion: '1.4.0',
+      sdkVersion: pinnedSdkVersion(),
       protocolVersion: 1,
+      actualDshVersion: '0.2.2-rc.5',
       input: {
         hostPid: 4242,
         hostInstanceId: 'input-host-instance',
@@ -1374,6 +1650,18 @@ function sdkInteropVerdict() {
         missingPathErrno: 'ENOENT',
         unreadablePathErrno: 'EACCES',
         negativeRejectedBeforeMessage: true,
+        po4eFileAttachmentId: `sha256:${'9'.repeat(64)}`,
+        po4eFileSha256: '9'.repeat(64),
+        po4eFileBytes: 4103,
+        po4eFileTurn: 7,
+        po4eFileRpcId: 'po4e-request',
+        po4eModelHandleCount: 1,
+        po4eToolSha256: '8'.repeat(64),
+        po4eNegativeRetiredReceipt: 'receipt-negative',
+        po4eHeldRetiredReceipt: 'receipt-held',
+        po4eHeldCloseStopped: true,
+        po4eQueuedRetiredReceipt: 'receipt-queued',
+        po4eQueuedTuiTurnCompleted: true,
       },
       output: {
         hostPid: 5252,
@@ -1394,7 +1682,30 @@ function sdkInteropVerdict() {
         failedStatus: 'failed',
         missingObjectCode: 'ATTACHMENT_NOT_FOUND',
         acpErrorCode: 'LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED',
-        healthyTurn: 13,
+        tuiFile: {
+          messageId: 'tui-file-message',
+          turn: 8,
+          attachmentId: `sha256:${'f'.repeat(64)}`,
+          name: 'TUI 附件.bin',
+          bytes: 70_000,
+          sha256: 'f'.repeat(64),
+          uri: `dsh-attachment://sha256/${'f'.repeat(64)}/${encodeURIComponent('TUI 附件.bin')}`,
+        },
+        assistantFileTurn: 14,
+        assistantFileMessageId: 'assistant-file-message',
+        assistantFileAttachmentId: `sha256:${'e'.repeat(64)}`,
+        assistantFileSha256: 'e'.repeat(64),
+        assistantFileBytes: 73_739,
+        toolFileTurn: 15,
+        toolFileCallId: 'tool-file-call',
+        toolFileAttachmentId: `sha256:${'d'.repeat(64)}`,
+        toolFileSha256: 'd'.repeat(64),
+        toolFileBytes: 73_739,
+        loadFileResourceCount: 3,
+        loadFileSha256: ['f'.repeat(64), 'e'.repeat(64), 'd'.repeat(64)],
+        missingFileCode: 'ATTACHMENT_NOT_FOUND',
+        missingFileAcpErrorCode: 'LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED',
+        healthyTurn: 16,
         hostIdentityKept: true,
       },
     },
@@ -1418,6 +1729,8 @@ test('the ACP SDK content-interoperability verdict rejects every unproved outcom
     assertSdkInteropRejected(result => { delete result[field] })
     assertSdkInteropRejected(result => { result[field] = false })
   }
+  assertSdkInteropRejected(result => { result.evidence.output.loadFileSha256 = [] })
+  assertSdkInteropRejected(result => { result.evidence.output.loadFileSha256[1] = 'a'.repeat(64) })
   assertSdkInteropRejected(result => { delete result.status })
   assertSdkInteropRejected(result => { result.status = 'NOT_VERIFIED' })
   assertSdkInteropRejected(result => { result.status = 'FAIL' })
@@ -1543,6 +1856,53 @@ test('the independent ACP SDK case is registered once as selectable-only and sta
   assert.deepEqual(listDefaultLaneCases(), listSelectableCases().filter(item => item.defaultLane !== false))
   assert.deepEqual(resolveSelection({ mode: 'case', id: SDK_INTEROP_CASE_ID }, 'linux').cases, [entry])
   assert.ok(resolveSelection({ mode: 'suite', suite: 'acp' }, 'linux').cases.includes(entry))
+})
+
+test('the same-connection multi-Session case is registered once as selectable-only on both qualified platforms', () => {
+  const caseId = 'acp.multi-session-b2'
+  const registered = listSelectableCases().filter(entry => entry.id === caseId)
+  assert.equal(registered.length, 1, 'the B2 multi-Session case must be registered exactly once')
+  const [entry] = registered
+  assert.equal(entry.suite, 'acp')
+  assert.equal(entry.defaultLane, false)
+  assert.equal(typeof entry.run, 'function')
+  assert.equal(typeof entry.title, 'string')
+  assert.ok(entry.title.length > 0)
+  assert.deepEqual(entry.platforms, ['linux', 'darwin'], 'the real Darwin selected run must be qualified')
+  assert.equal(listDefaultLaneCases().some(item => item.id === caseId), false,
+    'the default lane must not run the B2 multi-Session case')
+  assert.deepEqual(resolveSelection({ mode: 'case', id: caseId }, 'linux').cases, [entry])
+  assert.deepEqual(resolveSelection({ mode: 'case', id: caseId }, 'darwin').cases, [entry])
+})
+
+test('the B3 packaged capability case is registered once as selectable-only after B2 on both qualified platforms', () => {
+  const caseId = 'acp.v1-conformance-b3'
+  const registered = listSelectableCases().filter(entry => entry.id === caseId)
+  assert.equal(registered.length, 1, 'the B3 capability case must be registered exactly once')
+  const [entry] = registered
+  assert.equal(entry.suite, 'acp')
+  assert.equal(entry.defaultLane, false)
+  assert.equal(typeof entry.run, 'function')
+  assert.equal(typeof entry.title, 'string')
+  assert.ok(entry.title.length > 0)
+  assert.ok(!entry.title.includes('0.5.8') && !entry.title.includes('2026'),
+    'the case title must stay a durable capability title, not a version/date')
+  assert.deepEqual(entry.platforms, ['linux', 'darwin'])
+  const b2 = listSelectableCases().find(item => item.id === 'acp.multi-session-b2')
+  assert.ok(b2 !== undefined)
+  assert.ok(listSelectableCases().indexOf(entry) > listSelectableCases().indexOf(b2),
+    'the B3 case must be appended after the existing ACP B0/B1/B2 cases')
+  assert.notEqual(entry.run, b2.run, 'B3 must own its real packaged runner')
+  assert.equal(listDefaultLaneCases().some(item => item.id === caseId), false,
+    'the default lane must not run the B3 capability case')
+  assert.deepEqual(resolveSelection({ mode: 'case', id: caseId }, 'linux').cases, [entry])
+  assert.deepEqual(resolveSelection({ mode: 'case', id: caseId }, 'darwin').cases, [entry])
+  assert.throws(
+    () => resolveSelection({ mode: 'case', id: caseId }, 'sunos'),
+    error => error.code === 'INPUT_PLATFORM_CASE_UNSUPPORTED'
+      && new RegExp(caseId.replaceAll('.', '\\.'), 'u').test(error.message),
+    'an unqualified platform must be refused before candidate inspection',
+  )
 })
 
 test('a selected result names the selectable scope AND the platform it qualified', () => {

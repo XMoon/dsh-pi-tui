@@ -72,6 +72,12 @@ import { PI_TUI_DEFAULT_MODEL_SAVE_SELECTION } from './pi-tui-default-model-cont
 import {
   PI_TUI_PROMPT_PRESENCE_SYNC_VIEW,
 } from './pi-tui-prompt-presence-contract.ts'
+import {
+  PI_TUI_HISTORY_SEARCH,
+  PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL,
+  PI_TUI_HISTORY_SEARCH_READ_TEXT,
+  PI_TUI_HISTORY_SEARCH_SESSION_RECALL,
+} from './pi-tui-history-search-contract.ts'
 
 /** The npm package that owns every private Remote invocation here. A test
  *  guards that it equals each contract module's own package constant. */
@@ -107,6 +113,10 @@ export const PI_TUI_HOST_CONTRIBUTION: TypertContribution = {
     PI_TUI_SESSION_POLICY_SET_APPROVAL,
     PI_TUI_DEFAULT_MODEL_SAVE_SELECTION,
     PI_TUI_PROMPT_PRESENCE_SYNC_VIEW,
+    PI_TUI_HISTORY_SEARCH,
+    PI_TUI_HISTORY_SEARCH_READ_TEXT,
+    PI_TUI_HISTORY_SEARCH_SESSION_RECALL,
+    PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL,
   ],
 }
 
@@ -137,5 +147,9 @@ export const PI_TUI_CLIENT_CONTRIBUTION: TypertRemoteContribution = {
     PI_TUI_SESSION_POLICY_SET_APPROVAL,
     PI_TUI_DEFAULT_MODEL_SAVE_SELECTION,
     PI_TUI_PROMPT_PRESENCE_SYNC_VIEW,
+    PI_TUI_HISTORY_SEARCH,
+    PI_TUI_HISTORY_SEARCH_READ_TEXT,
+    PI_TUI_HISTORY_SEARCH_SESSION_RECALL,
+    PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL,
   ],
 }

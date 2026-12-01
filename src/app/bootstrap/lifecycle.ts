@@ -83,6 +83,9 @@ export interface SurfaceLifecycleDeps {
    * never outlive the surface or commit an exit into a dying Client.
    */
   readonly disposeExitIntent: () => void
+  /** Release the mounted Remote model-directory observer before presentation
+   *  teardown; late reads retain no surface listener. */
+  readonly disposeModelDirectory?: () => void
   readonly disposeViewer: () => void
   readonly clearDraftImages: () => void
   readonly clearDraftFiles: () => void
@@ -100,6 +103,13 @@ export interface SurfaceLifecycleDeps {
    * mounted app dies and must never block or throw into the surface teardown.
    */
   readonly disposeHerdrReporter: () => void
+  /**
+   * OSC 7577: stop this surface's reporter without writing a clear. The
+   * explicit human-exit clear is owned by the exit-intent commit callback;
+   * generic disposal serves signals, PTY loss, fatal, HMR and Client reexec,
+   * so it MUST NOT withdraw the terminal record.
+   */
+  readonly disposeProgramResume: () => void
   /**
    * H1: release the official Connection-generation subscription that
    * re-establishes the ONE Remote progress watch after a transport rollover.
@@ -159,6 +169,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
     surface,
     abortLifecycle,
     disposeExitIntent,
+    disposeModelDirectory = () => {},
     disposeViewer,
     clearDraftImages,
     clearDraftFiles,
@@ -168,6 +179,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
     disposeLocalShell,
     disposePastedImageIntake,
     disposeHerdrReporter,
+    disposeProgramResume,
     disposeRemoteProgressGeneration,
     retireOwnedSession,
     disposeSelectedTransport,
@@ -247,6 +259,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       // (the TUI's physical owner.lock / lease / cooling stack is removed
       // legacy).
       () => abortLifecycle(),
+      () => disposeModelDirectory(),
       // M6 UX PR1: the Client-local Exit Choice and any in-flight Stop wait
       // are retired BEFORE the presentation/app resources they would repaint
       // or commit into.
@@ -293,6 +306,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       // leave the ordered `release-agent` to the reporter's own short-lived CLI
       // queue (it never blocks the surface teardown).
       () => disposeHerdrReporter(),
+      () => disposeProgramResume(),
       () => disposeRemoteProgressGeneration(),
       // The mounted TuiApp, the plugin keybinding sync, the theme-unload hook
       // and the extension surface bridge are released by their surface owner

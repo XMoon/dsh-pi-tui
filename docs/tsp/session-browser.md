@@ -8,15 +8,24 @@ production default; TSP keeps the experimental opt-in described in
 ## Scope and authority
 
 - `SessionReader.list(currentSessionId, signal)` is the sole membership and
-  ordering authority. Only listed main Sessions are presented; `origin ===
-  'subagent'` rows are excluded.
+  ordering authority. The shared read owner keeps the complete listed main
+  roster, while Browse presents only eligible rows: `origin === 'subagent'` is
+  excluded, and a known `blank === true` row is excluded unless its exact accepted
+  Activity sample proves Needs attention or Working. The committed current
+  Session is NOT an exception: a quiet current blank has no Session row. Only its
+  ONE proved official Workspace's existing New action may carry the
+  `New session · Current` label; no synthetic item, hidden id or extra action
+  exists. A quiet blank stays hidden even when the Client-root status view
+  reports completion-unread. False and absent blank facts remain ordinary rows.
 - `SessionReader.projectionBatch(rows, signal)` enriches those rows with title
   and preset facts. A missing projection remains unknown; it is never filled
   from a local transcript or a second persistence reader.
 - `SessionReader.search(canonicalQuery, signal)` is the sole content-search
   authority. Its bounded page order, snippets and `hasMore` fact are consumed as
   returned. Content hits are intersected with the listed main rows; an unlisted
-  ID never becomes a Browser row.
+  ID never becomes a Browser row. All known blank rows are excluded from both local
+  metadata matches and Host content results, including the rows Browse's proved
+  Needs/Working exception makes visible.
 - The Browser does not scan Client/Host files, read session logs, add a
   persistence format or change the `SessionReader` contract. Direct and Remote
   adapters keep their existing semantics.
@@ -40,16 +49,19 @@ production default; TSP keeps the experimental opt-in described in
   the per-open expansion state; a collapsed Folder contributes no child or
   Show more item at all, so a manual collapse also hides confirmed active rows.
 - The current Workspace starts expanded with eight ordinary rows; a
-  non-current Workspace with confirmed Needs/Working starts expanded with those
+  non-current Workspace with confirmed Needs/Working/Completed unread starts expanded with those
   active rows and no ordinary history; an inactive non-current Workspace starts
   as its Folder item only. Explicit expansion of a non-current Workspace starts
   at five ordinary rows, and `Show more` adds five more until exhausted. A
   sessionless, Host-confirmed next-create Workspace is ordered first, labelled
   `Next`, and receives the same eight-row watermark without ever becoming
   `Current`.
-- A missing or failed Workspace baseline keeps the listed roster usable as a
-  flat fallback and states the single unavailable membership annotation.
-  Ambiguous membership is not guessed into the current Workspace.
+- A missing or failed Workspace baseline keeps the eligible listed roster usable
+  as a flat fallback and states the single unavailable membership annotation; the
+  same panel restores membership from the next fresh official baseline after a
+  carrier loss (see the shared Session activity/Workspace contract in
+  [host-client.md](../architecture/host-client.md)). Ambiguous membership is
+  not guessed into the current Workspace.
 - Workspace folder expansion is per Browser open. Search remains global and
   ignores folder expansion; clearing the query restores the same typed
   selection and expansion state.
@@ -93,6 +105,20 @@ production default; TSP keeps the experimental opt-in described in
 - Browse rows show compact recent activity from `updatedAt`; Details shows full
   ISO Created/Updated timestamps. An absent `createdAt` is `Unknown`, never
   inferred from `updatedAt`.
+- A native row is title-first: the sanitized non-empty title is the label, and
+  only an exactly duplicated title in the ACTUAL listed set adds the short id;
+  a title-less row paints its canonical short id. The full id stays in the row
+  detail/Details and is never used as a match label. A grouped official child's
+  detail omits the redundant Workspace path; flat fallback and Search keep the
+  real source. Native clipping is client-owned, so no arbitrary-width uniqueness
+  is claimed: the supported panes are checked with a real long-same-prefix case
+  and the Details reader always carries the complete ID.
+- Row status uses the SAME shared classification as PiTUI: Needs keeps its
+  proved Question/Approval/Plan review/Late answer type, Working includes a
+  positive direct-local-child count, and a non-current proved completion shows
+  `Completed · unread`. A child count is not a child row, a synthetic `byId`
+  running value or a total-child count. Status remains in the native row/detail
+  slot, never only in Preview, and introduces no action, badge layer or page.
 - `SessionSummary.formatStatus` is the Host-authoritative on-disk format state
   and is presented read-only: `Migration required` appears as one item after
   `Updated` in the row detail (kept on the content-search card branch) and in the
@@ -100,15 +126,59 @@ production default; TSP keeps the experimental opt-in described in
   fact group, control or page exists. The label is a statement, never a veto: the
   normal Resume/open path stays, and the official Host `Session.open` owns any
   migration it performs.
-- Details is one read-only native Overlay Reader. Back or Esc returns to the same Picker and retains query/selection. Each reading owns a distinct Reader/
-  body/scroll identity; no Resume action is offered from Details.
-- Details presents the Identity, Activity, Lineage and Configuration groups in
-  reading order. Where the pane negotiated the `kv` kind each of those groups is
-  one aligned grid; where it did not, the same facts are the original muted-label
-  line over the complete value line. The layout is a display choice only: the fact
-  set, order, fallback wording and `State` value are identical either way, a value
-  reaches the client complete (the client owns any wrapping), and the absence of
-  `kv` never removes a fact, refuses the Reader or changes any other behavior.
+- The enabled Details action advertises the exact local `Details [F2]` label
+  (a disabled Details keeps its plain existing label). One exact unmodified F2
+  on active Browse with a legal selected Session item (the same admission as the
+  Details action, including the actions-focus seat) opens the SAME reading; F2
+  in a typed query with no legal target, a Folder/Show-more/New row, the
+  directory path mode, Details itself, a suspended modal, a closed Browser, or
+  with Shift/Alt modifiers dispatches nothing.
+- Details is one read-only native Overlay Reader. Back or Esc returns to the same Picker and retains query/selection. Each OPEN reading owns a distinct Reader/
+  body/scroll identity; a same-id data-only Inspector refresh keeps that SAME
+  identity (it opens no second page), while a real page/selection change opens a
+  new reading. No Resume action is offered from Details. When the Details target
+  leaves the accepted eligible Browse/search state — including a blank-only or
+  Activity eligibility revocation while the raw roster still lists it — the
+  reading exits and the typed session id and picker item identity are re-anchored
+  TOGETHER to the first surviving accepted row (or cleared); Enter/Footer can
+  never resume a hidden id that the painted frame does not select.
+- The native Browser reports its typed Session-row selection (Browse and
+  Search-results rows, plus the SAME admitted id while its read-only Details
+  reading is painted; a Folder, Show more, directory editor or suspended
+  Browser reports none) to the SAME shared
+  [`SessionBrowserReadOwner` selected-Session Inspector seam](../architecture/host-client.md#selected-session-inspector-exact-projection-read).
+  The owner owns the debounce, exact read, fences and teardown; TSP starts no
+  read of its own and renders only the detached projection that owner publishes.
+  It reports Browse versus Search from the actual query-mode layer. An Inspector-only publication
+  stores detached data and repaints ONLY a visible consumer (the selected
+  Picker preview child or the Details reading) without advancing the native
+  revision, invalidating a painted action token, rebinding the source or
+  normalizing the selection; a suspended/hidden Browser keeps the data without a
+  repaint. Normal semantic snapshots keep the existing action admission. The
+  Details Reader, Action Bar, query and Resume semantics are unchanged.
+- The selected Session's native side preview is a Picker CHILD subtree, never a
+  `PickerItem` payload: the fixed identity/status/freshness/notice region plus
+  the SAME compact P0-P3 groups PiTUI paints (Model & Context, Activity & Goal,
+  Usage, and the accepted Match source). Missing goal/todo/parent/model/zero
+  facts add no fake entry; relative freshness replaces ISO time here. The client
+  owns `side`/`below`/`hide` placement, so no pixel position is promised. A
+  non-Session selection paints a quiet empty preview and never the previous
+  Session's facts. The complete facts always remain one `Details` step away.
+- Details presents the shared display groups in reading order: Identity, Whole
+  session, Activity, Token usage, Performance, Workspace & dates, Goal & todo,
+  Lineage and, only for the accepted Search result, the Host search excerpt.
+  The groups come from the SAME pure display projection the PiTUI Inspector
+  consumes; the exact Inspector cut, roster, Activity fact, Workspace membership
+  and accepted excerpt remain their own authorities. A missing cut keeps the
+  roster/Activity/Workspace/Lineage facts and marks the cut-owned values
+  unknown; legal zero, null goal and null todo record stay distinct from
+  `Unknown`. Where the pane negotiated the `kv` kind each short-fact group is one
+  aligned grid; where it did not, the same facts are the original muted-label
+  line over the complete value line. The layout is a display choice only: the
+  fact set, order, fallback wording and `State` value are identical either way,
+  a value reaches the client complete (the client owns any wrapping), and the
+  absence of `kv` never removes a fact, refuses the Reader or changes any other
+  behavior.
 - A Host search excerpt is not a grid row at any capability: it keeps its
   `Host search excerpt · <source>` head, its `Matching content` label and one
   complete wrapped text value. With no excerpt the group does not exist.
@@ -143,7 +213,10 @@ production default; TSP keeps the experimental opt-in described in
   native activate closes the Browser and returns to that same Session, with no
   Resume intent and no Session switch; native `select` only selects, the Current
   row keeps the Footer Resume action disabled with its existing reason, and the
-  Details Reader's Enter stays Back. A valid non-current Session row enables the
+  Details Reader's Enter stays Back. A hidden quiet current blank paints no item
+  and no `current` array entry; its only Current device is the existing New
+  action of the SAME proved official Folder, and the existing subtitle may keep
+  naming the captured current id. A valid non-current Session row enables the
   primary Resume action; Details stays read-only.
 
 ## Commands and Resume
@@ -156,11 +229,13 @@ production default; TSP keeps the experimental opt-in described in
 - `/sessions [query]` and bare `/resume` open the same Browser. `/search <query>`
   opens its global Cards view with the initial query; empty `/search` is rejected
   before listing. None of these commands creates a Session.
-- `/resume <id-or-prefix>` uses the single official `SessionReader.list()` read
-  for that open and the pure `findSessionMatch()` over `panel.rows` (listed
-  main-session rows only): a full exact ID wins over the listed order; without
-  one, only a UNIQUE non-empty `session-`/`session_`/short-id prefix starts the
-  switch, still without a second list. An ambiguous prefix, an empty prefix
+- `/resume <id-or-prefix>` matches against the ONE official roster of that open
+  (the reader's pull result, or the push-driven official snapshot when the
+  reader exposes it — never a second list) and the pure `findSessionMatch()`
+  over `panel.rows` (listed main-session rows only): a full exact ID wins over
+  the listed order; without one, only a UNIQUE non-empty
+  `session-`/`session_`/short-id prefix starts the switch, still without a
+  second list. An ambiguous prefix, an empty prefix
   (bare `session-`/`session_`), and a miss — including a subagent-only target —
   never switch: the same original text seeds the ONE global Browser search for
   the user to choose from. A manual Browser query entered while the list loads
@@ -175,8 +250,12 @@ production default; TSP keeps the experimental opt-in described in
   Resume; the read-owner admission and settlement contract above is unchanged.
 - Footer order is Close, Details, Use directory (sessionless Folder selection),
   New session, Add directory, Resume; each unavailable action carries its own
-  reason and only enabled actions take keyboard focus. Resume keeps the `primary` action
-  designation in every state; it is enabled only for a listed, non-current
+  reason and only enabled actions take keyboard focus. With a Folder
+  selected there is no Session target, so the inapplicable Details and Resume
+  buttons are omitted rather than painted disabled; the remaining actions keep
+  their order and labels, and Add stays pointer-contained in the narrow client
+  action bar. Show more keeps the existing disabled session actions. Resume keeps the `primary` action
+  designation when offered; it is enabled only for a listed, non-current
   selection while no switch is pending. Loading, empty, unavailable, error, no
   selection, current-row and pending states keep it disabled with an explicit
   action reason. The client represents disabled Resume as `primary off`; the
@@ -213,7 +292,11 @@ physical G8 acceptance. The unreadable disabled-Resume hover is an
 Owner-accepted client limitation; G8 visual acceptance is not claimed as complete.
 Physical GUI, IME, wheel, the real OS window's theme/chrome and physical
 PageUp/PageDown are outside this contract and are not claimed. Remote TSP
-Resume is not claimed; no Remote L5/L6 success is established.
+Resume is not claimed; no Remote L5/L6 success is established. A same-id
+data-only refresh keeps the reading identity; the exact native viewport position
+after a content change is not a contract (Owner-scoped deferral for a later TSP
+UX specialisation). A refresh that makes the page unscrollable, breaks Back,
+shows the wrong Session or lets a stale event act remains a correctness defect.
 
 ## Regression lanes
 

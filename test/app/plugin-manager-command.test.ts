@@ -28,6 +28,8 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { unconfiguredPolicyObservation } from '../support/session-policy-fake.ts'
 
+const ACP_STARTUP_PREFERENCE_GENERATION: object = {}
+
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
   disposeStartedApps()
@@ -154,20 +156,20 @@ function proxyRunner(
       configReadiness: () => 'ready' as const,
       visualTools: {
         read: () => ({ enabled: true, revision: 1, userOverridden: false, applied: true }),
-        setEnabled: async (_enabled: boolean, _revision: number) => {},
+        setEnabled: async (_enabled: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       webStartupPreference: {
         read: () => ({ autoStart: false, revision: 1, userOverridden: false }),
-        setAutoStart: async (_value: boolean, _revision: number) => {},
+        setAutoStart: async (_value: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       backendStartupPreference: {
         read: () => ({ backend: 'direct' as const, revision: 1, userOverridden: false }),
         readFresh: async () => ({ backend: 'direct' as const, revision: 1, userOverridden: false }),
-        setBackend: async (_value: 'direct' | 'daemon', _revision: number) => {},
+        setBackend: async (_value: 'direct' | 'daemon', _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       acpStartupPreference: {
-        read: () => ({ autoStart: false, revision: 1, userOverridden: false }),
-        setAutoStart: async (_value: boolean, _revision: number) => {},
+        read: () => ({ autoStart: false, revision: 1, userOverridden: false, generation: ACP_STARTUP_PREFERENCE_GENERATION }),
+        setAutoStart: async (_value: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       permissions: {
         presetNames: () => [],

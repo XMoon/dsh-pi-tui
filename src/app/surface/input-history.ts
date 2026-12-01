@@ -11,11 +11,14 @@
  * - the known-cwd hash map, rebuilt on every call so a session created or
  *   switched after startup is immediately recoverable;
  * - the canonical "last row" persistence anchor and the per-session recall
- *   projection;
+ *   projection (Direct only);
  * - the WRITE policy for a submitted row: trim, empty/repeat/attachment
  *   dedupe, the persist-time cwd + file path, the detached append and the
  *   remembered last content (the submission side only decides WHEN);
- * - the boot recall seed (a deferred start has no session yet).
+ * - the boot recall seed (a deferred start has no session yet) — Direct only.
+ *   Feature History PR2-B retires the Split Client's JSONL writer and old
+ *   Ctrl+R source entirely; that Client recalls from its process memory and
+ *   searches the Host's accepted history.
  *
  * It is client-local: the history files live in the CLIENT's `$DSH_HOME` and
  * are read through the repository's own `history.ts`; no Host service is
@@ -42,6 +45,11 @@ export interface InputHistoryDeps {
   readonly diag: Diag
   /** Whether the surface is torn down (a late write failure never notifies). */
   readonly isCleanedUp: () => boolean
+  /**
+   * The Direct-only file-backed authority. The Split Client does not construct
+   * this owner at all (Feature History PR2-B): it has no JSONL writer, anchor,
+   * known-cwd set or Ctrl+R file source.
+   */
 }
 
 /** The submission-time facts of one row the owner persists. */
@@ -79,7 +87,7 @@ export interface InputHistory {
   persist(record: InputHistoryPersistRequest): void
   /** The deferred-start ordering gate: resolve the session FIRST, then
    *  persist through the caller's closure (plan M-gate). */
-  persistAfterSession(resolveSession: () => Promise<string | undefined>, persist: (sessionId: string | undefined) => void): Promise<void>
+  persistAfterSession(resolveSession: () => Promise<string | undefined>, persist?: (sessionId: string | undefined) => void): Promise<void>
 }
 
 /** Create the client-local input-history owner (plan §A5b-2). */

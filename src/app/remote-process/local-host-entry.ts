@@ -34,7 +34,10 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { attachEntryControl, createEntryDiag, writeEntryRecord, type EntryControlChannel } from './entry-control.ts'
-import { HostActivityObserver } from './host-activity.ts'
+import { isAbsolutePath } from './local-acp-projections.ts'
+import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
+import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
+import { initializeHostEnvironment } from './host-environment.ts'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../host/features/web-roster.ts'
 import {
   bindProfileKernelSeat,
@@ -47,6 +50,7 @@ import {
   type LocalScope,
   type ProcessSeat,
 } from './local-scope.ts'
+import { createWin32StopWaiter, type Win32StopWaiter } from '../../runtime/native-process/win32.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { ProfileConfigEditorLike } from '../config/profile-preferences-migration.ts'
 import type { SettingsFormsLike } from '../../runtime/config-port.ts'
@@ -62,6 +66,10 @@ import {
   LOCAL_ACP_STATUS_ROUTE,
   createLocalAcpStatusHandler,
 } from './local-acp-status.ts'
+import {
+  LOCAL_ACP_CONTROL_ROUTE,
+  createLocalAcpControlHandler,
+} from './local-acp-control-route.ts'
 import {
   LOCAL_WEB_CONTROL_ROUTE,
   createLocalWebControlHandler,
@@ -80,17 +88,36 @@ import {
   startLocalAcpListener,
   type LocalAcpListener,
 } from './local-acp-listener.ts'
+import type { AcpQuestionSpec } from './local-acp-question-form.ts'
+import {
+  AcpHostCommandError,
+  EMPTY_COMMAND_CATALOG,
+  type AcpCommandCatalogRead,
+  type AcpCommandCatalogRow,
+  type AcpNativeSkillCatalog,
+} from './local-acp-commands.ts'
 import {
   AcpSessionViewRegistry,
+  AcpSystemPromptAppendError,
   ACP_IMAGE_MEDIA_TYPES,
+  ACP_SYSTEM_PROMPT_SECTION_NAME,
+  ACP_SYSTEM_PROMPT_SECTION_ORDER,
   type AcpImageLimits,
+  type AcpContinuedAnswerOutcome,
   type AcpCreateSessionOutcome,
   type AcpCreateWorkspaceOutcome,
   type AcpPromptFactListener,
+  type AcpQuestionAnswer,
+  type AcpQuestionSnapshot,
   type AcpSessionPromptRequest,
   type HostAcpSessionAccess,
   type LiveAgentViewIdentity,
 } from './local-acp-session-view.ts'
+import type {
+  AcpHistoryHeader,
+  AcpSessionHistory,
+  AcpSessionReadRow,
+} from './local-acp-projections.ts'
 import type { AcpAccessStatus } from '../../runtime/acp-access-port.ts'
 import {
   AcpSessionModelService,
@@ -98,6 +125,22 @@ import {
   type AcpModelCatalog,
   type AcpModelSelection,
 } from './local-acp-model-selection.ts'
+import {
+  AcpSessionPolicyService,
+  stalePolicy,
+  type AcpAgentTeamService,
+  type AcpPlanModeService,
+  type AcpSessionPolicyAgent,
+  type AcpSessionPolicyRequest,
+  type AcpSessionPolicyState,
+} from './local-acp-session-policy.ts'
+import {
+  AcpScopedMcpError,
+  mountAcpScopedMcp,
+  retireAcpScopedMcp,
+  type AcpScopedMcpAgent,
+  type AcpScopedMcpToolAuthority,
+} from './local-acp-scoped-mcp.ts'
 
 /** The three Web roster rows whose official non-desktop values must stay fixed
  * at the Host-only layer, read from the ONE production roster
@@ -177,6 +220,12 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
 # here would register the directory-picker seam twice.
 - id: directory-picker
   inject: []
+# The bundle's ONE official whole-log session-stats row stays the bundle's row
+# too: the overlay only drops its Direct tuiStartup admission gate so the
+# long-lived Host keeps serving complete sessionStats after the TUI Client is
+# gone. A second declaration here would register the projection twice.
+- id: split-host-session-stats
+  inject: [sessionProjections]
 
 # Host Schedule management (S5-PR4): the bundle's ONE official Schedule row
 # stays this bundle's row; the overlay only drops its Direct tuiStartup
@@ -219,10 +268,6 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
     - id: split-host-file-upload
       name: '@deepseek-ai/dsh-client-file-upload'
       inject: [agents, attachments, commands, connection]
-
-    - id: split-host-session-stats
-      name: '@deepseek-ai/dsh-session-stats'
-      inject: [sessionProjections]
 
     - id: split-host-turn-outline
       name: '@deepseek-ai/dsh-session-turn-outline'
@@ -285,6 +330,8 @@ ${WEB_FIXED_OVERRIDES_YAML}
 `
 
 interface OfficialDshModules {
+  /** The official strict leading-slash parser used by ACP command routing. */
+  readonly parseCommand: (line: string) => { readonly name: string; readonly rawInput: string } | undefined
   readonly runProfile: (options: {
     environment: unknown
     profile: string
@@ -297,6 +344,18 @@ interface OfficialDshModules {
   readonly loadLayeredEnv: (binName: string, cwd?: string) => unknown
   readonly resolveDshHome: () => string
   readonly resolveProfileDir: (name: string, home?: string) => string
+  /**
+   * The official basic compaction implementation class, resolved from the
+   * SAME installation anchor as the retained Host. Optional: without it the
+   * ACP compact capability is unavailable, never replaced by a root engine.
+   */
+  readonly compactionEngineClass?: Function
+  /**
+   * The official PlanModeController class, resolved from the SAME installation
+   * anchor. Optional: without it the ACP collaboration mode is unavailable,
+   * never replaced by a differently-shaped service.
+   */
+  readonly planModeClass?: Function
 }
 
 /** Resolve one published DSH subpath from the installation anchor supplied by the launcher. */
@@ -307,7 +366,29 @@ async function loadOfficialDsh(anchor: string): Promise<OfficialDshModules> {
   const profileBoot = await importResolved('@deepseek-ai/dsh/profile-boot')
   const appBoot = await importResolved('@deepseek-ai/dsh-app-boot')
   const homePaths = await importResolved('@deepseek-ai/dsh-home-paths')
+  const commands = await importResolved('@deepseek-ai/dsh-commands')
+  let compactionEngineClass: Function | undefined
+  try {
+    const compaction = await importResolved('@deepseek-ai/dsh-compaction-basic')
+    const candidate = compaction.BasicCompactionEngine
+    if (typeof candidate === 'function') compactionEngineClass = candidate
+  } catch {
+    // The optional compact capability is absent when its public official
+    // implementation cannot be resolved from this anchor.
+  }
+  let planModeClass: Function | undefined
+  try {
+    const planMode = await importResolved('@deepseek-ai/dsh-plan-mode')
+    const candidate = planMode.PlanModeController ?? planMode.default
+    if (typeof candidate === 'function') planModeClass = candidate
+  } catch {
+    // The optional collaboration-mode capability is absent when its public
+    // official implementation cannot be resolved from this anchor.
+  }
   return {
+    parseCommand: commands.parseCommand as OfficialDshModules['parseCommand'],
+    ...(compactionEngineClass === undefined ? {} : { compactionEngineClass }),
+    ...(planModeClass === undefined ? {} : { planModeClass }),
     runProfile: profileBoot.runProfile as OfficialDshModules['runProfile'],
     loadLayeredEnv: appBoot.loadLayeredEnv as OfficialDshModules['loadLayeredEnv'],
     resolveDshHome: homePaths.resolveDshHome as OfficialDshModules['resolveDshHome'],
@@ -337,20 +418,14 @@ interface HostScratchOwner {
 type LocalRequestInit = RequestInit & { readonly cache?: 'no-store' }
 
 /** Wait for one unauthenticated route to answer with the expected refusal. */
-async function waitForRefusal(
-  url: string,
-  timeoutMs = 10_000,
-  init: { readonly method?: string; readonly headers?: Record<string, string>; readonly body?: string } = {},
-): Promise<void> {
+async function waitForRefusal(url: string, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
       const request: LocalRequestInit = {
-        method: init.method ?? 'GET',
+        method: 'GET',
         redirect: 'manual',
         cache: 'no-store',
-        ...(init.headers === undefined ? {} : { headers: init.headers }),
-        ...(init.body === undefined ? {} : { body: init.body }),
       }
       const response = await fetch(url, request)
       await response.body?.cancel()
@@ -521,6 +596,31 @@ interface AttachmentServiceLike {
     },
     signal?: AbortSignal,
   ): Promise<{ readonly ref: { readonly mediaType: string }; readonly data: Uint8Array }>
+  /**
+   * Read one committed generic file back verbatim in bounded chunks. The
+   * Store verifies the leaf/byte count/digest and rejects the iteration after
+   * the final chunk; a provider without verbatim file storage rejects here.
+   */
+  readFileStream(
+    ref: { readonly attachmentId: string; readonly name: string; readonly bytes: number },
+    signal?: AbortSignal,
+  ): AsyncIterable<Uint8Array>
+}
+
+/** The official FileUploads methods this Host may call; no private map is read. */
+interface FileUploadsSeamLike {
+  upload(
+    agent: object,
+    request: { readonly data: string; readonly name?: string },
+    signal?: AbortSignal,
+  ): Promise<{ readonly receiptId: string }>
+  resolve(agent: object, receiptId: string): unknown
+  bindPrompt(
+    agent: object,
+    receiptIds: readonly string[],
+    requestId: string,
+  ): { [Symbol.dispose](): void }
+  retirePrompt(agent: object, requestId: string): void
 }
 
 interface LlmServiceLike {
@@ -560,6 +660,18 @@ interface WorkspaceControllerLike {
 }
 interface SessionControllerLike {
   create(request: { workspaceId: string }): Promise<{ sessionId: string }>
+  /**
+   * The official authorized Session roster: the Controller already filters it
+   * through `remoteAccess.allows({kind:'session'})` and never resumes an Agent.
+   */
+  list(request: { readonly cursor?: string }, signal: AbortSignal): Promise<{
+    readonly items: readonly {
+      readonly sessionId: string
+      readonly updatedAt: number
+      readonly cwd?: string
+      readonly origin?: 'subagent'
+    }[]
+  }>
   resolveAgent(sessionId: string): Promise<
     { agent: LiveAgentViewIdentity } | { error: { code: string; message: string } }
   >
@@ -578,6 +690,96 @@ interface AgentRegistryLike {
 }
 interface SessionRegistryLike {
   get(id: string): object | undefined
+}
+interface ToolsServiceLike {
+  definitions(scope?: object): readonly { readonly name: string }[]
+}
+
+/** The official one-item answer shape (`AskUserQuestionAnswerItem`). */
+interface UserQuestionAnswerItemLike {
+  readonly id: string
+  readonly selected: readonly string[]
+  readonly custom?: string
+}
+
+/** The structural seam of the official `userQuestions` service. */
+interface UserQuestionServiceLike {
+  /**
+   * Commit ONE late answer for a continued timed call. `true` means the reply
+   * was accepted into the Agent inbox; `false` that the call is no longer
+   * answerable. A rejection keeps its official code (`REPLY_QUEUED`,
+   * `BAD_ANSWER`, `CALLER_NOT_LIVE`, …).
+   */
+  answer(
+    agent: LiveAgentViewIdentity,
+    callId: string,
+    answer: { readonly answers: readonly UserQuestionAnswerItemLike[] },
+  ): boolean
+}
+
+/** One official continued timed question (`PendingUserQuestion`). */
+interface PendingUserQuestionLike {
+  readonly callId: string
+  readonly questions: readonly AcpQuestionSpec[]
+  readonly state: 'open' | 'continued'
+}
+
+/** The official `userQuestions` projection state as this seam reads it. */
+interface UserQuestionProjectionStateLike {
+  readonly questions: {
+    readonly active: readonly PendingUserQuestionLike[]
+    readonly settled: readonly { readonly callId: string }[]
+  }
+}
+
+/** The structural seam of the official `sessionProjections` registry. */
+interface SessionProjectionServiceLike {
+  stateOf(session: object, key: string): unknown
+  snapshot(session: object, keys?: readonly string[]): {
+    readonly asOfSeq: number
+    readonly values: Readonly<Record<string, unknown>>
+  }
+  onChanged(listener: (session: object, key: string) => void): () => void
+}
+
+/** The official header facts a Session List/History read needs (structural). */
+export interface SessionHeaderFactsLike {
+  readonly id: string
+  readonly cwd?: string
+  readonly parentSession?: string
+  readonly origin?: 'subagent'
+}
+
+/**
+ * One title/header observation result of the official Session Query
+ * (structural). The official `SessionTitleObservation` carries the folded
+ * header as `value.session` (a `structuredClone` of the durable header) plus an
+ * optional `value.title`; the seam is asserted against that official result in
+ * `test/app/local-acp-host-cold-header.test.ts` so a renamed field cannot fall
+ * through to `undefined` at runtime.
+ */
+export type SessionTitleObservationLike =
+  | {
+    readonly sessionId: string
+    readonly status: 'fulfilled'
+    readonly value: {
+      readonly session: SessionHeaderFactsLike
+      readonly title?: { readonly title: string }
+    }
+  }
+  | { readonly sessionId: string; readonly status: 'rejected' }
+
+/**
+ * The structural seam of the official `sessionQuery` read surface. It is
+ * declared structurally (never imported) so this Host composition root does
+ * not pull a second physical copy of `dsh-session` into the program.
+ */
+interface SessionQueryReadLike {
+  readSession(sessionId: string): Promise<{
+    readonly session: SessionHeaderFactsLike
+    readonly events: readonly { readonly seq: number; readonly type: string; readonly data: unknown; readonly time?: number }[]
+  }>
+  readTitleSnapshots(sessionIds: readonly string[], signal?: AbortSignal): Promise<readonly SessionTitleObservationLike[]>
 }
 
 /**
@@ -599,6 +801,229 @@ interface AgentStatusSeamLike {
   readonly status: 'idle' | 'running'
 }
 
+/** The exact official command descriptor/definition facts this adapter uses. */
+interface CommandDescriptorLike {
+  readonly name: string
+  readonly description: string
+  readonly definitionId?: unknown
+  readonly input?: { readonly hint?: string }
+}
+
+interface CommandExecutionLike {
+  readonly result?: { readonly kind?: unknown; readonly text?: unknown }
+}
+
+interface CommandRuntimeLike {
+  list(agent: object): readonly CommandDescriptorLike[]
+  find(agent: object, name: string): CommandDescriptorLike | undefined
+  execute(
+    agent: object,
+    line: string,
+    attachments: readonly unknown[],
+    signal: AbortSignal,
+  ): Promise<CommandExecutionLike | undefined>
+}
+
+interface AgentPresetInspectionLike {
+  readonly id: string
+  readonly modules: readonly { readonly moduleName: string }[]
+  readonly leakedServices?: readonly string[]
+}
+
+interface AgentPresetRegistryLike {
+  inspectCompositions(ctx?: object): readonly AgentPresetInspectionLike[]
+  serviceFor(agent: { readonly ctx: object }, name: 'compaction' | 'skills' | 'planMode'): unknown
+}
+
+/** The official root-only Agent Team write seam (structural). */
+interface AgentTeamServiceLike extends AcpAgentTeamService {}
+
+/** The official subagent registry root resolver (structural). */
+interface SubagentRegistryLike {
+  rootOf(agent: object): object
+}
+
+interface WorkingDirectoryLike {
+  get(session: object): string
+}
+
+interface SkillSummaryLike {
+  readonly name?: unknown
+  readonly description?: unknown
+  readonly invocation?: { readonly userInvocable?: unknown }
+}
+
+interface SkillRegistryLike {
+  snapshot(options: {
+    readonly cwd: string
+    readonly scope: object
+    readonly signal?: AbortSignal
+  }): Promise<{ readonly skills: readonly SkillSummaryLike[]; readonly complete: boolean }>
+}
+
+interface CompactionEngineLike {
+  compactNow(agent: object, signal: AbortSignal): Promise<unknown>
+}
+
+/** The official command definition identities this Host may advertise. */
+const FEEDBACK_DEFINITION_ID = '@deepseek-ai/dsh-command-feedback'
+const COMPACT_DEFINITION_ID = '@deepseek-ai/dsh-command-compact'
+
+/** Official generated preset identities whose compaction composition is audited. */
+const AUDITED_COMPACTION_PRESETS: ReadonlySet<string> = new Set(['standard', 'ptc', 'minimal', 'cordis'])
+
+/** The audited official compaction modules of one isolated preset group. */
+const AUDITED_COMPACTION_MODULES: ReadonlySet<string> = new Set([
+  '@deepseek-ai/dsh-compaction-basic',
+  '@deepseek-ai/dsh-command-compact',
+  '@deepseek-ai/dsh-compaction-tool-result-pruner',
+])
+
+/** One live Agent exposes its exact Cordis context to the preset registry. */
+interface HostAgentLike extends LiveAgentViewIdentity {
+  readonly ctx: object
+}
+
+/** Fail closed unless the exact Agent/Session objects are still the live pair. */
+function assertExactHostIdentity(
+  agents: AgentRegistryLike,
+  sessions: SessionRegistryLike,
+  agent: LiveAgentViewIdentity,
+  session: object,
+): void {
+  if (agents.get(agent.id) !== agent || sessions.get(agent.id) !== session || agent.session !== session) {
+    throw new AcpHostCommandError('stale', 'the exact Host Agent/Session identity is no longer current')
+  }
+}
+
+/** Whether this Agent exposes the exact Cordis context required for preset reads. */
+function hasContext(agent: LiveAgentViewIdentity): agent is HostAgentLike {
+  return typeof (agent as { readonly ctx?: unknown }).ctx === 'object' && (agent as { readonly ctx?: unknown }).ctx !== null
+}
+
+/** The exact official scoped SystemPrompt seam this Host may borrow. */
+interface ScopedSystemPromptLike {
+  section(input: {
+    readonly name: string
+    readonly order: number
+    readonly interpolate: boolean
+    readonly text: (assembly: { readonly scope?: unknown }) => string
+  }): () => void
+}
+
+/**
+ * Resolve the official `systemPrompt` service THROUGH the exact Agent's own
+ * Cordis context, so `section()` registers in that Agent's scope and the
+ * returned disposer is owned by that exact scope. Never the root service.
+ */
+function scopedSystemPromptOf(agent: LiveAgentViewIdentity): ScopedSystemPromptLike | undefined {
+  if (!hasContext(agent)) return undefined
+  const getter = (agent.ctx as { readonly get?: unknown }).get
+  if (typeof getter !== 'function') return undefined
+  const service = (getter as (name: string) => unknown).call(agent.ctx, 'systemPrompt')
+  if (service === null || typeof service !== 'object') return undefined
+  return typeof (service as { readonly section?: unknown }).section === 'function'
+    ? service as ScopedSystemPromptLike
+    : undefined
+}
+
+/** The active modules of the exact retained preset revision. */
+function retainedInspection(
+  agent: LiveAgentViewIdentity,
+  presets: AgentPresetRegistryLike,
+): AgentPresetInspectionLike | undefined {
+  if (!hasContext(agent)) return undefined
+  let inspections: readonly AgentPresetInspectionLike[]
+  try {
+    inspections = presets.inspectCompositions(agent.ctx)
+  } catch {
+    throw new AcpHostCommandError('unavailable', 'the retained preset composition could not be inspected')
+  }
+  if (inspections.length !== 1) return undefined
+  return inspections[0]
+}
+
+function retainedModules(agent: LiveAgentViewIdentity, presets: AgentPresetRegistryLike): readonly string[] | undefined {
+  return retainedInspection(agent, presets)?.modules.map(module => module.moduleName)
+}
+
+/** Whether the exact retained revision mounts the native human Skill loader. */
+function hasNativeSkillLoader(agent: LiveAgentViewIdentity, presets: AgentPresetRegistryLike): boolean {
+  return retainedModules(agent, presets)?.includes('@deepseek-ai/dsh-tool-skill') === true
+}
+
+/**
+ * Resolve the registry the exact retained loader actually consumes. The
+ * standard composition mounts `tool-skill` against the global `skills`
+ * service (there is no scoped isolate), while a custom composition may
+ * publish an Agent-scoped registry. Prefer the scoped registry when it
+ * exists; otherwise the official global service is the effective registry.
+ * A missing/unusable registry is absent, never a third authority.
+ */
+function readSkillRegistry(
+  agent: LiveAgentViewIdentity,
+  presets: AgentPresetRegistryLike,
+  global: SkillRegistryLike | undefined,
+): SkillRegistryLike | undefined {
+  if (!hasContext(agent)) return undefined
+  let scoped: unknown
+  try {
+    scoped = presets.serviceFor(agent, 'skills')
+  } catch {
+    // A failed authoritative read is not absence; never switch to the global
+    // registry because the scoped read could not answer.
+    throw new AcpHostCommandError('unavailable', 'the retained Skill service could not be resolved')
+  }
+  const registry = (scoped as SkillRegistryLike | undefined) ?? global
+  return registry !== undefined && typeof registry.snapshot === 'function' ? registry : undefined
+}
+
+/**
+ * The ONE audited compaction composition gate: exactly one retained revision,
+ * the official basic engine + command definition modules, no other compaction
+ * engine module, and the exact scoped service object.
+ */
+function auditedCompactionEngine(
+  agent: LiveAgentViewIdentity,
+  presets: AgentPresetRegistryLike | undefined,
+  expectedEngineClass: Function | undefined,
+): CompactionEngineLike | undefined {
+  if (presets === undefined || !hasContext(agent)) return undefined
+  const inspection = retainedInspection(agent, presets)
+  if (inspection === undefined || !AUDITED_COMPACTION_PRESETS.has(inspection.id)) return undefined
+  const modules = inspection.modules.map(module => module.moduleName)
+  if (!modules.includes('@deepseek-ai/dsh-compaction-basic')
+    || !modules.includes('@deepseek-ai/dsh-command-compact')
+    || !modules.filter(name => name.includes('compaction')).every(name => AUDITED_COMPACTION_MODULES.has(name))) {
+    return undefined
+  }
+  let service: unknown
+  try {
+    service = presets.serviceFor(agent, 'compaction')
+  } catch {
+    throw new AcpHostCommandError('unavailable', 'the retained compaction service could not be resolved')
+  }
+  const engine = service as CompactionEngineLike | undefined
+  if (engine === undefined || typeof engine.compactNow !== 'function') return undefined
+  if (expectedEngineClass === undefined) return undefined
+  try {
+    if (!(engine instanceof expectedEngineClass)) return undefined
+  } catch {
+    return undefined
+  }
+  return engine
+}
+
+/** Project one official command definition onto the detached wire row. */
+function commandRow(definition: CommandDescriptorLike): AcpCommandCatalogRow {
+  return {
+    kind: 'command',
+    name: definition.name,
+    description: definition.description,
+    ...definition.input?.hint === undefined ? {} : { inputHint: definition.input.hint },
+  }
+}
+
 /**
  * Bind the narrow {@link HostAcpSessionAccess} from the ONE already-settled Host
  * Context. The official Workspace/Session/Agent/Session services stay the sole
@@ -613,23 +1038,46 @@ interface AgentStatusSeamLike {
  * @param context - the settled Host context.
  * @returns the narrow Session access the listener borrows from.
  */
-export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis').Context): HostAcpSessionAccess {
+export function createHostAcpSessionAccess(
+  context: import('@deepseek-ai/cordis').Context,
+  parseCommand?: (line: string) => { readonly name: string; readonly rawInput: string } | undefined,
+  compactionEngineClass?: Function,
+  planModeClass?: Function,
+): HostAcpSessionAccess {
   const workspaceController = context.reflect.get('workspaceController') as WorkspaceControllerLike | undefined
   const sessionController = context.reflect.get('sessionController') as SessionControllerLike | undefined
   const agents = context.reflect.get('agents') as AgentRegistryLike | undefined
   const sessions = context.reflect.get('sessions') as SessionRegistryLike | undefined
   const attachments = context.reflect.get('attachments') as AttachmentServiceLike | undefined
+  const fileUploads = context.reflect.get('fileUploads') as FileUploadsSeamLike | undefined
   const llm = context.reflect.get('llm') as LlmServiceLike | undefined
   const agentDefaultModel = context.reflect.get('agentDefaultModel') as DefaultModelServiceLike | undefined
+  const tools = context.reflect.get('tools') as ToolsServiceLike | undefined
+  // Question capability is OPTIONAL: an environment without the official
+  // `userQuestions`/`sessionProjections` services never pretends to answer an
+  // ACP-owned question (the View fails it closed instead).
+  const userQuestions = context.reflect.get('userQuestions') as UserQuestionServiceLike | undefined
+  const sessionProjections = context.reflect.get('sessionProjections') as SessionProjectionServiceLike | undefined
+  // Command/Skill/compaction capabilities are optional at the Host access
+  // boundary: an absent service is a truthful capability absence, never a
+  // fabricated empty catalog or a root-engine fallback.
+  const commands = context.reflect.get('commands') as CommandRuntimeLike | undefined
+  const agentPresets = context.reflect.get('agentPresets') as AgentPresetRegistryLike | undefined
+  const workingDirectory = context.reflect.get('workingDirectory') as WorkingDirectoryLike | undefined
+  const skills = context.reflect.get('skills') as SkillRegistryLike | undefined
+  // The official canonical-history/title read plane is REQUIRED for a truthful
+  // load/list advertisement: without it the listener advertises neither.
+  const sessionQuery = context.reflect.get('sessionQuery') as SessionQueryReadLike | undefined
   if (
     workspaceController === undefined
     || sessionController === undefined
     || agents === undefined
     || sessions === undefined
     || llm === undefined
+    || tools === undefined
   ) {
     throw new Error(
-      'local host entry: the Host ACP Session View requires the live workspaceController, sessionController, agents, sessions and llm services',
+      'local host entry: the Host ACP Session View requires the live workspaceController, sessionController, agents, sessions, llm and tools services',
     )
   }
   const modelCatalog = (sessionController as { readonly modelCatalog?: unknown }).modelCatalog
@@ -650,6 +1098,70 @@ export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis'
     },
     currentAgent: sessionId => agents.get(sessionId) as unknown as AcpModelAgent | undefined,
     currentSession: sessionId => sessions.get(sessionId),
+  })
+  // The exact official policy authorities are resolved PER CALL: a retained
+  // PlanModeController by instance identity and the root Team service by the
+  // real subagent registry. Neither is cached as a second authority.
+  // Re-read each official service at the operation boundary; an access-time
+  // capture is not proof that the current root authority still exists.
+  const currentAgentTeams = (): AgentTeamServiceLike | undefined =>
+    context.reflect.get('agentTeams') as AgentTeamServiceLike | undefined
+  const currentSubagents = (): SubagentRegistryLike | undefined =>
+    context.reflect.get('subagents') as SubagentRegistryLike | undefined
+  const currentProjections = (): SessionProjectionServiceLike | undefined =>
+    context.reflect.get('sessionProjections') as SessionProjectionServiceLike | undefined
+  const policyService = new AcpSessionPolicyService({
+    currentAgent: sessionId => agents.get(sessionId),
+    currentSession: sessionId => sessions.get(sessionId),
+    planMode: agent => {
+      if (planModeClass === undefined || agentPresets === undefined || !hasContext(agent as LiveAgentViewIdentity)) {
+        return undefined
+      }
+      let service: unknown
+      try {
+        service = agentPresets.serviceFor(agent as { readonly ctx: object }, 'planMode')
+      } catch {
+        throw new Error('local host entry: the retained plan-mode service could not be resolved')
+      }
+      if (service === undefined) return undefined
+      try {
+        if (!(service instanceof planModeClass)) return undefined
+      } catch {
+        return undefined
+      }
+      const candidate = service as { get?: unknown; set?: unknown }
+      if (typeof candidate.get !== 'function' || typeof candidate.set !== 'function') return undefined
+      return service as AcpPlanModeService
+    },
+    team: agent => {
+      const agentTeams = currentAgentTeams()
+      const subagents = currentSubagents()
+      const projections = currentProjections()
+      if (agentTeams === undefined || subagents === undefined || projections === undefined) return undefined
+      let root: object
+      try {
+        root = subagents.rootOf(agent)
+      } catch {
+        throw new Error('local host entry: the Agent Team root could not be resolved')
+      }
+      if (root !== agent) return undefined
+      return agentTeams
+    },
+    teamEnabled: session => {
+      const projections = currentProjections()
+      if (projections === undefined) return undefined
+      const value = projectionValueOf(projections, session, 'agentTeam')
+      if (value === undefined) return undefined
+      if (value === null || typeof value !== 'object') {
+        throw new Error('local host entry: the official Agent Team projection is malformed')
+      }
+      const enabled = (value as { readonly enabled?: unknown }).enabled
+      if (typeof enabled !== 'boolean') {
+        throw new Error('local host entry: the official Agent Team projection carries no boolean')
+      }
+      return enabled
+    },
+    noOpenTurn: session => agents.turnBoundaryOf(session).openTurnStartSeq === null,
   })
   return {
     async createWorkspace(path: string): Promise<AcpCreateWorkspaceOutcome> {
@@ -683,8 +1195,8 @@ export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis'
         // later step (e.g. `workspace.attachSession`). Its details carry the real
         // created Session id, which the caller must preserve rather than treating
         // the whole create as unconfirmed.
-        const sessionId = remoteErrorSessionId(error)
-        if (code === 'session/workspace-attach-failed' && sessionId !== undefined) {
+        const sessionId = publishedSessionIdOfCreateError(error)
+        if (sessionId !== undefined) {
           return { kind: 'published-with-error', sessionId, code }
         }
         return { kind: 'indeterminate', code }
@@ -693,11 +1205,84 @@ export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis'
     resolveAgent: sessionId => sessionController.resolveAgent(sessionId),
     currentAgent: sessionId => agents.get(sessionId),
     currentSession: sessionId => sessions.get(sessionId),
+    supportsSessionRead: () => sessionQuery !== undefined,
+    readSessionList: async signal => await readAuthorizedSessionRows(sessionController, sessionQuery, signal),
+    readSessionHistory: async (sessionId, signal) => {
+      if (sessionQuery === undefined) {
+        throw new Error('local host entry: no official sessionQuery service can read canonical Session history')
+      }
+      signal?.throwIfAborted()
+      const snapshot = await sessionQuery.readSession(sessionId)
+      signal?.throwIfAborted()
+      return {
+        header: headerFactsOf(snapshot.session),
+        events: snapshot.events.map(event => ({ seq: event.seq, type: event.type, data: event.data, time: event.time })),
+      } satisfies AcpSessionHistory
+    },
+    sessionHeaderFacts: async (sessionId, signal) => {
+      // LIVE-FIRST: a currently attached child Session exposes the official
+      // header directly, which is the exact identity the subagent edge names.
+      // Only a child this Host cannot see live falls back to the query fold.
+      const live = sessions.get(sessionId)
+      if (live !== undefined) return headerFactsOf((live as { readonly header: SessionHeaderFactsLike }).header)
+      if (sessionQuery === undefined) return undefined
+      const [result] = await sessionQuery.readTitleSnapshots([sessionId], signal)
+      if (result === undefined || result.status !== 'fulfilled') return undefined
+      // The official observation carries the folded header as `value.session`;
+      // its id must still be the exact Session this View asked about.
+      const facts = headerFactsOf(result.value.session)
+      return facts.sessionId === sessionId ? facts : undefined
+    },
+    contextPressure: session => projectionValueOf(sessionProjections, session, 'contextPressure'),
+    sessionTodos: session => projectionValueOf(sessionProjections, session, 'todos'),
+    mountScopedMcp: async (agent, session, servers, stillCurrent, signal) => {
+      // The exact Host identities are re-verified synchronously before the
+      // Agent-scoped maintenance window can mount any MCP transport.
+      const liveAgent = agents.get(agent.id)
+      const liveSession = sessions.get(agent.id)
+      if (liveAgent !== agent || liveSession !== session || agent.session !== session) {
+        throw new AcpScopedMcpError('STALE', 'the exact Host Agent/Session is no longer current')
+      }
+      const authority: AcpScopedMcpToolAuthority = {
+        definitions: (scope?: object) => scope === undefined ? tools.definitions() : tools.definitions(scope),
+      }
+      return await mountAcpScopedMcp({
+        agent: agent as unknown as AcpScopedMcpAgent,
+        session,
+        servers,
+        tools: authority,
+        stillCurrent,
+        signal,
+      })
+    },
+    requestRetireScopedMcp: async lease => await retireAcpScopedMcp(lease),
     // Session-only model capability: this narrow pair is the ONLY model write
     // surface the ACP View can reach. It never exposes the profile default.
     modelOptions: async (agent, session) => await modelService.readOptions(agent as unknown as AcpModelAgent, session),
     selectModelOnly: async (agent, session, request, signal, stillCurrent) =>
       await modelService.selectSessionOnly(agent as unknown as AcpModelAgent, session, request, signal, stillCurrent),
+    // Session policy capability: the ONLY mode/Team surface the ACP View can
+    // reach. The retained official service identity and the exact Agent/Session
+    // are re-resolved per call; a missing service is absence, a failed read is
+    // unavailable.
+    readSessionPolicy: (agent, session): AcpSessionPolicyState => {
+      if (agents.get(agent.id) !== agent || sessions.get(agent.id) !== session || agent.session !== session) {
+        throw stalePolicy()
+      }
+      return policyService.read(agent as unknown as AcpSessionPolicyAgent)
+    },
+    readSessionMode: (agent, session) => {
+      if (agents.get(agent.id) !== agent || sessions.get(agent.id) !== session || agent.session !== session) {
+        throw stalePolicy()
+      }
+      return policyService.readMode(agent as unknown as AcpSessionPolicyAgent)
+    },
+    selectSessionPolicy: async (agent, session, request: AcpSessionPolicyRequest, signal, stillCurrent) => {
+      if (agents.get(agent.id) !== agent || sessions.get(agent.id) !== session || agent.session !== session) {
+        throw stalePolicy()
+      }
+      await policyService.select(agent as unknown as AcpSessionPolicyAgent, request, signal, stillCurrent)
+    },
     imageLimits: () => attachments?.imageLimits,
     // The ONE official Host Attachment Store reads and verifies the committed
     // image; the View never sees a Host path, a second store or an unverified
@@ -709,6 +1294,16 @@ export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis'
       }
       const stored = await attachments.readImage(ref, signal)
       return { data: stored.data, mediaType: stored.ref.mediaType }
+    },
+    // The SAME official Store reads the committed generic file verbatim. The
+    // bound method is returned on its original receiver so its private
+    // streaming/verification state stays intact; a missing Store rejects at
+    // the first iteration instead of fabricating bytes.
+    readOutputFile: (ref, signal) => {
+      if (attachments === undefined) {
+        throw new Error('local host entry: no official attachment store can read a committed output file')
+      }
+      return attachments.readFileStream(ref, signal)
     },
     supportsImagePrompts: async () => {
       if (attachments === undefined || llm === undefined || agentDefaultModel === undefined) return false
@@ -724,8 +1319,10 @@ export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis'
         return false
       }
     },
-    prompt: async (request, signal) => {
+
+    prompt: async (request, signal, finalCheck) => {
       if (!request.content.some(part => part.type === 'image')) {
+        finalCheck?.()
         return await sessionController.prompt(request, signal)
       }
       signal.throwIfAborted()
@@ -759,7 +1356,94 @@ export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis'
         || currentRoute?.provider !== route.provider || currentRoute.model !== route.model) {
         throw imageRouteError('IMAGE_ROUTE_CHANGED', 'the attached Agent route changed during image capability verification')
       }
+      // The LAST synchronous View authority check is adjacent to the actual
+      // official Controller call, after every async image/model await.
+      finalCheck?.()
       return await sessionController.prompt(request, signal)
+    },
+    supportsFileInput: () => fileUploads !== undefined && attachments !== undefined
+      && sessionController !== undefined
+      && typeof fileUploads.upload === 'function'
+      && typeof fileUploads.resolve === 'function'
+      && typeof fileUploads.bindPrompt === 'function'
+      && typeof fileUploads.retirePrompt === 'function',
+
+    // The capability prerequisite is the REAL root-installed official service;
+    // the actual registration below still resolves it through the exact Agent.
+    supportsSystemPromptAppend: () => {
+      const service = context.reflect.get('systemPrompt') as { readonly section?: unknown } | undefined
+      return service !== undefined && typeof service.section === 'function'
+    },
+    registerSystemPromptAppend: (agent, session, text, stillCurrent) => {
+      const liveAgent = agents.get(agent.id)
+      const liveSession = sessions.get(agent.id)
+      // The exact objects are re-proved synchronously, immediately before the
+      // official `section()` call: a replaced Agent/Session never receives a
+      // stale client contribution.
+      if (liveAgent !== agent || liveSession !== session || agent.session !== session) {
+        throw new AcpSystemPromptAppendError('stale', 'the captured Agent/Session is no longer the live Host identity')
+      }
+      const service = scopedSystemPromptOf(agent)
+      if (service === undefined) {
+        throw new AcpSystemPromptAppendError('unavailable', 'the exact Agent cannot resolve the official scoped systemPrompt service')
+      }
+      try {
+        return {
+          dispose: service.section({
+            name: ACP_SYSTEM_PROMPT_SECTION_NAME,
+            order: ACP_SYSTEM_PROMPT_SECTION_ORDER,
+            interpolate: false,
+            // Only the exact Agent's own assembly consumes the append. A
+            // sibling/child scope or a retired View generation gets an empty
+            // contribution, which the official renderer drops.
+            text: assembly => assembly?.scope === agent && stillCurrent() ? text : '',
+          }),
+        }
+      } catch {
+        // The official effect already rolled back: no live section remains. No
+        // client text, stack or service detail crosses this stable class.
+        throw new AcpSystemPromptAppendError('registration-failed', 'the official scoped systemPrompt section could not be registered')
+      }
+    },
+
+    stageFile: async (agent, session, data, name, signal) => {
+      if (fileUploads === undefined) {
+        throw new Error('local host entry: the official fileUploads service is unavailable')
+      }
+      const liveAgent = agents.get(agent.id)
+      const liveSession = sessions.get(agent.id)
+      if (liveAgent !== agent || liveSession !== session || agent.session !== session) {
+        throw Object.assign(new Error('the captured Agent/Session is no longer the live host identity'), {
+          isDSHRemoteError: true as const,
+          code: 'session/not-found' as const,
+          details: { reason: 'STALE_AGENT' as const },
+        })
+      }
+      const uploaded = await fileUploads.upload(agent as object, {
+        data,
+        ...(name === undefined ? {} : { name }),
+      }, signal)
+      return { receiptId: uploaded.receiptId }
+    },
+    cleanupStagedFiles: (agent, requestId, receiptIds) => {
+      if (fileUploads === undefined) {
+        throw new Error('local host entry: the official fileUploads service is unavailable')
+      }
+      const live = [...new Set(receiptIds)]
+        .filter(receiptId => fileUploads.resolve(agent as object, receiptId) !== undefined)
+      if (live.length === 0) return
+      const guard = fileUploads.bindPrompt(agent as object, live, requestId)
+      try {
+        fileUploads.retirePrompt(agent as object, requestId)
+      } finally {
+        guard[Symbol.dispose]()
+      }
+    },
+    retirePromptReceipts: (agent, requestId) => {
+      if (fileUploads === undefined) {
+        throw new Error('local host entry: the official fileUploads service is unavailable')
+      }
+      fileUploads.retirePrompt(agent as object, requestId)
     },
     cancelPending: (sessionId, agent, session, messageId) => {
       // The EXACT live identity is re-verified synchronously: only the very
@@ -795,6 +1479,188 @@ export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis'
       const boundary = agents.turnBoundaryOf(session)
       return { kind: 'current', openTurn: boundary.openTurnStartSeq === null ? null : boundary.lastTurn }
     },
+    hasQuestionService: () => userQuestions !== undefined && sessionProjections !== undefined,
+    questionSnapshot: (sessionId, agent, session): AcpQuestionSnapshot => {
+      // The EXACT live identity is re-verified: a projection read for a
+      // replaced Agent or a different Session object is never a question fact.
+      const liveAgent = agents.get(sessionId)
+      const liveSession = sessions.get(sessionId)
+      if (liveAgent !== agent || liveSession !== session || agent.session !== session) return { kind: 'stale' }
+      if (sessionProjections === undefined) return { kind: 'unavailable' }
+      const state = sessionProjections.stateOf(session, 'userQuestions') as UserQuestionProjectionStateLike | undefined
+      // The unit is registered by the official question service; an absent key
+      // is capability absence, never an authoritative empty projection.
+      if (state === undefined) return { kind: 'unavailable' }
+      return {
+        kind: 'current',
+        continued: state.questions.active
+          .filter(question => question.state === 'continued')
+          .map(question => ({ callId: question.callId, questions: question.questions })),
+        settled: new Set(state.questions.settled.map(question => question.callId)),
+      }
+    },
+    answerContinued: (sessionId, agent, session, callId, answer, stillCurrent): AcpContinuedAnswerOutcome => {
+      // The VIEW ownership fence comes first and is read synchronously: a late
+      // answer of a closed/detached/re-bound View must never reach the shared
+      // Session even when the Agent/Session objects are still live.
+      if (!stillCurrent()) return { kind: 'stale' }
+      const liveAgent = agents.get(sessionId)
+      const liveSession = sessions.get(sessionId)
+      if (liveAgent !== agent || liveSession !== session || agent.session !== session) return { kind: 'stale' }
+      if (userQuestions === undefined) return { kind: 'unavailable' }
+      try {
+        // The official service owns the whole taxonomy: `true` is a queued
+        // reply, `false` is "no longer continued", and its rejections keep
+        // their exact code (REPLY_QUEUED / BAD_ANSWER / CALLER_NOT_LIVE).
+        return userQuestions.answer(agent, callId, {
+          answers: answer.answers.map(item => ({
+            id: item.id,
+            selected: [...item.selected],
+            ...item.custom === undefined ? {} : { custom: item.custom },
+          })),
+        })
+          ? { kind: 'queued' }
+          : { kind: 'not-continued' }
+      } catch (error) {
+        return { kind: 'rejected', code: remoteErrorCode(error) ?? 'question/answer-failed' }
+      }
+    },
+    /**
+     * Read the effective official command registry. Only the audited
+     * `feedback` identity and the audited retained compact composition are
+     * advertised; other effective Host names remain visible for precedence and
+     * explicit unsupported routing.
+     */
+    readCommandCatalog(agent, session): AcpCommandCatalogRead {
+      assertExactHostIdentity(agents, sessions, agent, session)
+      if (commands === undefined) return EMPTY_COMMAND_CATALOG
+      let effective: readonly CommandDescriptorLike[]
+      let feedback: CommandDescriptorLike | undefined
+      let compact: CommandDescriptorLike | undefined
+      try {
+        effective = commands.list(agent as never)
+        feedback = commands.find(agent as never, 'feedback')
+        compact = commands.find(agent as never, 'compact')
+      } catch {
+        throw new AcpHostCommandError('unavailable', 'the official command registry could not be read')
+      }
+      const feedbackState = feedback === undefined
+        ? 'missing' as const
+        : String(feedback.definitionId) === FEEDBACK_DEFINITION_ID
+          ? 'available' as const
+          : 'shadowed' as const
+      let compactState: AcpCommandCatalogRead['compact']
+      if (compact === undefined) compactState = 'missing'
+      else if (String(compact.definitionId) !== COMPACT_DEFINITION_ID) compactState = 'shadowed'
+      else compactState = auditedCompactionEngine(agent, agentPresets, compactionEngineClass) === undefined ? 'unavailable' : 'available'
+      const rows: AcpCommandCatalogRow[] = []
+      if (feedbackState === 'available' && feedback !== undefined) rows.push(commandRow(feedback))
+      if (compactState === 'available' && compact !== undefined) rows.push(commandRow(compact))
+      return {
+        effectiveNames: effective.map(descriptor => descriptor.name),
+        feedback: feedbackState,
+        compact: compactState,
+        rows,
+      }
+    },
+
+    /**
+     * Read the native Skill catalog from the exact retained loader composition
+     * and the official committed working directory. No list() fallback, no
+     * header cwd and no same-name tool heuristic is accepted.
+     */
+    async readNativeSkills(agent, session, signal): Promise<AcpNativeSkillCatalog> {
+      assertExactHostIdentity(agents, sessions, agent, session)
+      signal.throwIfAborted()
+      if (agentPresets === undefined || !hasContext(agent) || !hasNativeSkillLoader(agent, agentPresets)) {
+        return { kind: 'absent' }
+      }
+      if (workingDirectory === undefined) return { kind: 'absent' }
+      const registry = readSkillRegistry(agent, agentPresets, skills)
+      if (registry === undefined) return { kind: 'absent' }
+      const cwd = workingDirectory.get(session)
+      if (!isAbsolutePath(cwd)) {
+        throw new AcpHostCommandError('unavailable', 'the exact Session has no effective working directory')
+      }
+      let observed: Awaited<ReturnType<SkillRegistryLike['snapshot']>>
+      try {
+        observed = await registry.snapshot({ cwd, scope: agent as never, signal })
+      } catch (error) {
+        if (signal.aborted) throw error
+        throw new AcpHostCommandError('unavailable', 'the native Skill catalog could not be read')
+      }
+      signal.throwIfAborted()
+      assertExactHostIdentity(agents, sessions, agent, session)
+      if (workingDirectory.get(session) !== cwd || !hasNativeSkillLoader(agent, agentPresets)) {
+        throw new AcpHostCommandError('stale', 'the native Skill scope changed during the catalog read')
+      }
+      // The snapshot is accepted only while the exact retained service still
+      // resolves to the same registry authority. A replacement that happens
+      // across the await cannot be smuggled in behind a stale snapshot.
+      const currentRegistry = readSkillRegistry(agent, agentPresets, skills)
+      if (currentRegistry !== registry) {
+        throw new AcpHostCommandError('stale', 'the native Skill registry changed during the catalog read')
+      }
+      if (observed.complete !== true) {
+        throw new AcpHostCommandError('unavailable', 'the native Skill catalog is incomplete')
+      }
+      const rows = observed.skills
+        .filter(skill => skill.invocation?.userInvocable === true)
+        .map(skill => {
+          if (typeof skill.name !== 'string' || skill.name.length === 0 || typeof skill.description !== 'string') return undefined
+          return { kind: 'skill' as const, name: skill.name, description: skill.description }
+        })
+        .filter((row): row is { readonly kind: 'skill'; readonly name: string; readonly description: string } => row !== undefined)
+        .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
+      return { kind: 'available', cwd, skills: rows }
+    },
+
+    /** Execute the ONE approved standalone command through the official runtime. */
+    executeStandaloneCommand(agent, session, line, signal): Promise<unknown> {
+      assertExactHostIdentity(agents, sessions, agent, session)
+      if (commands === undefined) throw new AcpHostCommandError('unavailable', 'the official command runtime is unavailable')
+      let definition: CommandDescriptorLike | undefined
+      try {
+        definition = commands.find(agent as never, 'feedback')
+      } catch {
+        throw new AcpHostCommandError('unavailable', 'the official command registry could not be read')
+      }
+      if (definition === undefined) throw new AcpHostCommandError('unavailable', 'the approved command is no longer registered')
+      if (String(definition.definitionId) !== FEEDBACK_DEFINITION_ID) {
+        throw new AcpHostCommandError('unsupported', 'the effective command is not the approved definition')
+      }
+      return commands.execute(agent as never, line, [], signal)
+    },
+
+    /** Enter the exact retained official manual-compaction engine. */
+    parseCommand: line => parseCommand?.(line),
+    executeManualCompact(agent, session, signal): Promise<unknown> {
+      assertExactHostIdentity(agents, sessions, agent, session)
+      if (commands === undefined) throw new AcpHostCommandError('unavailable', 'the official command runtime is unavailable')
+      let definition: CommandDescriptorLike | undefined
+      let engine: CompactionEngineLike | undefined
+      try {
+        definition = commands.find(agent as never, 'compact')
+        engine = auditedCompactionEngine(agent, agentPresets, compactionEngineClass)
+      } catch {
+        throw new AcpHostCommandError('unavailable', 'the official compaction composition could not be read')
+      }
+      if (definition === undefined) throw new AcpHostCommandError('unavailable', 'the approved compact command is no longer registered')
+      if (String(definition.definitionId) !== COMPACT_DEFINITION_ID) {
+        throw new AcpHostCommandError('unsupported', 'the effective compact command is not the approved definition')
+      }
+      if (engine === undefined) throw new AcpHostCommandError('unavailable', 'the exact retained compaction engine is unavailable')
+      try {
+        return engine.compactNow(agent as never, signal)
+      } catch (error) {
+        // `compactNow` performs its official synchronous admission (busy,
+        // disposed signal) before returning its Promise. Preserve that real
+        // rejection as the operation settlement instead of turning it into an
+        // unrelated dispatch failure.
+        return Promise.reject(error)
+      }
+    },
+
     /**
      * Subscribe the View owner to the exact Host facts a prompt flight is
      * correlated against. The Host Context, registries and Agent/Session objects
@@ -820,12 +1686,81 @@ export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis'
         context.on('session/event', (session, event) => {
           listener.onSessionEvent(session, event)
         }),
+        // Effective command/Skill registry invalidations are unfiltered by
+        // contract: each attached claim re-reads its own exact scope.
+        context.on('commands/change', () => {
+          listener.onCommandCatalogInvalidated()
+        }),
+        context.on('skills/change', () => {
+          listener.onSkillCatalogInvalidated()
+        }),
+        // A preset tool/loader recomposition can change the retained Skill
+        // registry without a `skills/change`; it is an invalidation only, never
+        // a tool-list authority.
+        context.on('tools/change', () => {
+          listener.onSkillCatalogInvalidated()
+          // A recomposition can add/remove the retained PlanMode/Team
+          // authority: re-read it instead of trusting the projected rows.
+          listener.onPolicyAvailabilityInvalidated()
+        }),
+        // The transient provisional output of one emitting Agent. It is the
+        // SAME official frame the Direct TUI consumes; here it is correlated to
+        // an owned prompt flight and never persisted.
+        context.on('agent/assistant-stream', payload => {
+          listener.onAssistantStream(payload.agent, payload.frame)
+        }),
+        // The OFFICIAL question projection change feed. It is the only
+        // continued-answerability source; the View re-reads the exact Session.
+        ...sessionProjections === undefined
+          ? []
+          : [sessionProjections.onChanged((session, key) => {
+            listener.onQuestionProjection(session, key)
+          })],
         context.on('agent/error', payload => {
           listener.onAgentError(payload.agent, payload.turn)
         }),
         context.on('agent/disposed', payload => {
           listener.onAgentDisposed(payload.agent)
         }),
+        // The official subagent lifecycle edges. The View cross-checks the
+        // child Session header (origin + durable creator) before announcing an
+        // association; nothing here invents a parent/child relationship.
+        context.on('subagent/start', info => {
+          listener.onSubagentStart({
+            runId: String(info.runId),
+            id: String(info.id),
+            parentSessionId: String(info.parentSessionId),
+            local: info.local,
+          })
+        }),
+        context.on('subagent/end', info => {
+          listener.onSubagentEnd({
+            runId: String(info.runId),
+            id: String(info.id),
+            parentSessionId: String(info.parentSessionId),
+            local: info.local,
+            stopReason: String(info.stopReason),
+          })
+        }),
+        // The ONE question classification seat of the shared waterfall. It is
+        // prepended for the same reason as the approval seat: a proven
+        // ACP-owned question is answered (or fails closed) here and never
+        // delegated to the TUI, while a foreign question calls `next()` once.
+        context.on('user-questions/request', async (request, next) => {
+          const answer = await listener.onQuestionRequest(
+            {
+              ...request.agent === undefined ? {} : { agent: request.agent },
+              questions: request.questions,
+              ...request.signal === undefined ? {} : { signal: request.signal },
+              ...request.wait === undefined ? {} : { wait: request.wait },
+            },
+            // A foreign (TUI/autonomous) question keeps its existing seat: the
+            // downstream answerer runs exactly once, and the View never rewrites
+            // the batch it returns.
+            async () => await next(),
+          )
+          return detachAnswerBatch(answer)
+        }, { prepend: true }),
         context.on('approval/request', (request, next) => {
           return listener.onApprovalRequest(
             {
@@ -846,21 +1781,74 @@ export function createHostAcpSessionAccess(context: import('@deepseek-ai/cordis'
   }
 }
 
+/**
+ * Read the official authorized Session roster plus the durable title fold of
+ * EXACTLY those ids. Titles are read only for ids the Session Controller
+ * already admitted, so an ACP client can never receive an unauthorized title.
+ * A per-session title failure leaves that row without a title instead of
+ * failing the whole roster.
+ */
+async function readAuthorizedSessionRows(
+  sessionController: SessionControllerLike,
+  sessionQuery: SessionQueryReadLike | undefined,
+  signal: AbortSignal | undefined,
+): Promise<readonly AcpSessionReadRow[]> {
+  const page = await sessionController.list({}, signal ?? new AbortController().signal)
+  const rows: AcpSessionReadRow[] = page.items.map(item => ({
+    sessionId: item.sessionId,
+    updatedAt: item.updatedAt,
+    ...(item.cwd === undefined ? {} : { cwd: item.cwd }),
+    ...(item.origin === undefined ? {} : { origin: item.origin }),
+  }))
+  if (sessionQuery === undefined || rows.length === 0) return rows
+  const titles = new Map<string, string>()
+  for (const result of await sessionQuery.readTitleSnapshots(rows.map(row => row.sessionId), signal)) {
+    if (result.status !== 'fulfilled') continue
+    const title = result.value.title?.title
+    if (title !== undefined && title.length > 0) titles.set(result.sessionId, title)
+  }
+  return rows.map(row => {
+    const title = titles.get(row.sessionId)
+    return title === undefined ? row : { ...row, title }
+  })
+}
+
+/** Project one official Session header onto the neutral history facts. */
+function headerFactsOf(header: SessionHeaderFactsLike): AcpHistoryHeader {
+  return {
+    sessionId: header.id,
+    ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
+    ...(header.origin === undefined ? {} : { origin: header.origin }),
+    ...(header.parentSession === undefined ? {} : { parentSessionId: header.parentSession }),
+  }
+}
+
+/** Read ONE detached official projection value of the exact Session, or `undefined`. */
+function projectionValueOf(
+  projections: SessionProjectionServiceLike | undefined,
+  session: object,
+  key: string,
+): unknown {
+  if (projections === undefined) return undefined
+  return projections.snapshot(session, [key]).values[key]
+}
+
+/** Detach one official answer batch into the mutable wire shape consumers expect. */
+function detachAnswerBatch(answer: AcpQuestionAnswer): { answers: Array<{ id: string; selected: string[]; custom?: string }> } {
+  return {
+    answers: answer.answers.map(item => ({
+      id: item.id,
+      selected: [...item.selected],
+      ...item.custom === undefined ? {} : { custom: item.custom },
+    })),
+  }
+}
+
 /** A stable code from an official RemoteError without importing its class. */
 function remoteErrorCode(error: unknown): string | undefined {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const code = (error as { readonly code?: unknown }).code
     if (typeof code === 'string') return code
-  }
-  return undefined
-}
-
-/** The authoritative created Session id an official `published-with-error` carries. */
-function remoteErrorSessionId(error: unknown): string | undefined {
-  if (typeof error === 'object' && error !== null && 'details' in error) {
-    const details = (error as { readonly details?: { readonly sessionId?: unknown } }).details
-    const sessionId = details?.sessionId
-    if (typeof sessionId === 'string' && sessionId !== '') return sessionId
   }
   return undefined
 }
@@ -1100,8 +2088,9 @@ interface HostWebAccessService {
 interface PublishedLocalHost {
   readonly identity: LocalInstanceRecord
   /** Release ALL entry-owned exact routes (identity echo, the read-only
-   *  workspace-object observation, the read-only ACP status observation and
-   *  the headless Web CLI adapter) before the official shutdown runs. */
+   *  workspace-object observation, the read-only ACP status observation, the
+   *  headless ACP CLI adapter and the headless Web CLI adapter) before the
+   *  official shutdown runs. */
   unregisterRoutes(): Promise<void>
 }
 
@@ -1115,7 +2104,9 @@ async function publishLocalHost(
   scope: LocalScope,
   hostIdentity: HostProcessIdentity,
   seat: ProcessSeat,
+  instanceId: string,
   acpController: AcpControlController,
+  publicationGuard?: () => void,
 ): Promise<PublishedLocalHost> {
   const connection = context.get('connection') as unknown as HostConnectionService | undefined
   if (connection === undefined || typeof connection.authenticatedUrl !== 'function' || typeof connection.fetch?.register !== 'function') {
@@ -1141,7 +2132,6 @@ async function publishLocalHost(
   // before exposing any token material.
   await waitForRefusal(`${origin}/connect`)
 
-  const instanceId = randomUUID()
   const shared = {
     scopeId: scope.scopeId,
     profileRealpath: scope.profileRealpath,
@@ -1172,6 +2162,7 @@ async function publishLocalHost(
   let unregisterIdentity: (() => Promise<void>) | undefined
   let unregisterWorkspaceObject: (() => Promise<void>) | undefined
   let unregisterAcpStatus: (() => Promise<void>) | undefined
+  let unregisterAcpControl: (() => Promise<void>) | undefined
   let unregisterWebControl: (() => Promise<void>) | undefined
   try {
     unregisterIdentity = connection.fetch.register({
@@ -1203,6 +2194,15 @@ async function publishLocalHost(
       requestBody: 'buffered',
       fetch: createLocalAcpStatusHandler(instanceId, acpController),
     })
+    // The headless ACP CLI adapter joins the SAME official Owner-only admission
+    // and the SAME publication lifetime. It borrows the ONE Host-entry ACP
+    // runtime controller and never holds ACP state of its own.
+    unregisterAcpControl = connection.fetch.register({
+      path: LOCAL_ACP_CONTROL_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: createLocalAcpControlHandler(instanceId, acpController),
+    })
     // The headless Web CLI adapter joins the SAME official Owner-only admission
     // and the SAME publication lifetime. It borrows the existing Web service
     // and never holds status, tokens or a mutation queue of its own.
@@ -1212,29 +2212,17 @@ async function publishLocalHost(
       requestBody: 'buffered',
       fetch: createLocalWebControlHandler(instanceId, webAccess),
     })
-    // Admission runs before the exact routes; this proves every route sits
-    // behind the official Connection owner rather than a bare webserver
-    // handler. The POST probe uses the read-only `url` operation so a broken
-    // fence cannot toggle Web during publication.
-    await waitForRefusal(`${origin}/api/pi-tui.local-host`)
-    await waitForRefusal(`${origin}${LOCAL_WORKSPACE_OBJECT_ROUTE}`, 10_000, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ instanceId, path: scope.profileRealpath }),
-    })
-    await waitForRefusal(`${origin}${LOCAL_ACP_STATUS_ROUTE}`)
-    await waitForRefusal(`${origin}${LOCAL_WEB_CONTROL_ROUTE}`)
-    await waitForRefusal(`${origin}${LOCAL_WEB_CONTROL_ROUTE}`, 10_000, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ schema: 1, instanceId, op: 'url' }),
-    })
     // The READY commit re-proves BOTH authorities immediately before the
     // registry becomes discoverable: the kernel process identity is still the
     // one this Host captured, and the singleton seat is still held. A replaced
     // seat/inode or a changed kernel identity must stop instead of publishing.
     seat.assertCurrent()
     assertRecordedHostKernelIdentityCurrent(identity)
+    // This is the last synchronous boundary before the registry becomes
+    // discoverable. A waiter failure observed during publication must abort
+    // here, inside the existing route/launch cleanup, rather than committing a
+    // Host that can no longer receive its native stop.
+    publicationGuard?.()
     writeLocalRecord(scope, identity)
     // Qualification barrier: hold the process after the registry commit and
     // before the caller can report Ready, so a launcher can deliver a signal in
@@ -1246,6 +2234,11 @@ async function publishLocalHost(
   } catch (error) {
     try {
       await unregisterWebControl?.()
+    } catch {
+      // The registry was never committed; cleanup continues below.
+    }
+    try {
+      await unregisterAcpControl?.()
     } catch {
       // The registry was never committed; cleanup continues below.
     }
@@ -1271,6 +2264,7 @@ async function publishLocalHost(
     identity,
     async unregisterRoutes(): Promise<void> {
       await unregisterWebControl?.()
+      await unregisterAcpControl?.()
       await unregisterAcpStatus?.()
       await unregisterWorkspaceObject?.()
       await unregisterIdentity?.()
@@ -1288,7 +2282,34 @@ async function publishLocalHost(
  * launcher's native signal handler during `runProfile` bypasses the async
  * finally, so a synchronous exit mirror below removes the same owned scratch.
  */
+/**
+ * Route the Host-side native waiter settlement into the existing stop owner.
+ * A native failure is not a diagnostic-only event: it requests the same
+ * pending/owner-governed stop, then still rejects so the detached-task owner
+ * records the failure. Success requests the same stop exactly once.
+ */
+export async function routeNativeStopWaiter(
+  stopped: Promise<void>,
+  requestStop: () => void,
+  onFailure: (error: Error) => void,
+): Promise<void> {
+  try {
+    await stopped
+    requestStop()
+  } catch (error) {
+    const failure = error instanceof Error ? error : new Error(String(error))
+    requestStop()
+    onFailure(failure)
+    throw failure
+  }
+}
+
 export async function runLocalHostEntry(options: LocalHostEntryOptions): Promise<void> {
+  // The Host is a real independent process. Before the official profile boot
+  // snapshots the environment, remove any OSC capability that could only be
+  // destined for a foreground reporting Client. This runs before any
+  // loadLayeredEnv/runProfile call.
+  scrubProgramResumeEnvironment(process.env)
   const owned: HostScratchOwner = {}
   process.once('exit', () => {
     // A forced `process.exit()` from the launcher's native signal handler
@@ -1346,8 +2367,9 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
 
   let handle: Awaited<ReturnType<OfficialDshModules['runProfile']>> | undefined
   let registration: PublishedLocalHost | undefined
-  let liveness: HostActivityObserver | undefined
   let acpController: AcpControlController | undefined
+  let nativeStopWaiter: Win32StopWaiter | undefined
+  const instanceId = randomUUID()
   try {
     const scratchDir = mkdtempSync(join(scope.dir, 'host-scratch-'))
     scratchOwner.scratchDir = scratchDir
@@ -1432,10 +2454,6 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       // after the profile settled, before the readiness audit and Ready.
       await applyWebStartupPreference(handle.ctx)
       const status = collectHostEntryStatus(handle.ctx, { profile: options.profile, processStartIdentity })
-      // Installed after the Host readiness audit and before Ready. The
-      // observer is Host-process-local: it subscribes to the official live
-      // signals and never owns or stops any DSH business work.
-      liveness = new HostActivityObserver(handle.ctx)
       // R1: signal admission is process-lifetime and precedes the discoverable
       // registry. A signal inside the publication gap becomes ONE pending stop
       // intent; it cannot default-terminate the process and cannot create a
@@ -1462,11 +2480,6 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
             await acpController?.close()
           } catch (error) {
             errors.push({ step: 'local-acp-close', error })
-          }
-          try {
-            liveness?.close()
-          } catch (error) {
-            errors.push({ step: 'liveness-close', error })
           }
           // runProfile already consumed the Host-only overlay. Remove only this
           // process's own scratch under the real scope; a removal failure is one
@@ -1495,6 +2508,11 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
             errors.push({ step: 'shutdown', error })
           }
           if (owner !== undefined) cleanupOwnedFiles(scope, owner.identity.instanceId)
+          try {
+            await nativeStopWaiter?.close()
+          } catch (error) {
+            errors.push({ step: 'native-stop-waiter-close', error })
+          }
           if (errors.length > 0) {
             const first = errors[0]
             const primary = first.error instanceof Error ? first.error : new Error(String(first.error))
@@ -1537,7 +2555,7 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
         return stopping
       }
       let pendingStop: number | undefined
-      const requestStop = (code: number, signal: 'SIGTERM' | 'SIGINT'): void => {
+      const requestStop = (code: number, signal: 'SIGTERM' | 'SIGINT' | 'EVENT'): void => {
         const owner = published
         if (pendingStop !== undefined) {
           // The admission listeners stay installed for the whole process
@@ -1603,7 +2621,12 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       // The official Workspace/Session/Agent registries stay the sole authority;
       // only their callable methods are forwarded. A failure to read them is a
       // Host composition failure (the readiness audit already required them).
-      const sessionAccess = createHostAcpSessionAccess(handle.ctx)
+      const sessionAccess = createHostAcpSessionAccess(
+        handle.ctx,
+        dsh.parseCommand,
+        dsh.compactionEngineClass,
+        dsh.planModeClass,
+      )
       acpController = createAcpController({ scope, maxConnections, diag: createEntryDiag('host'), sessionAccess })
       scratchOwner.acpController = acpController
       // Register the entry-owned controller as the root Host `piTuiAcpOwner`
@@ -1634,7 +2657,28 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
         return
       }
 
-      const publishedHost = await publishLocalHost(handle.ctx, scope, hostProcessIdentity, seat, acpController)
+      let nativeStopWaitFailure: Error | undefined
+      if (process.platform === 'win32') {
+        nativeStopWaiter = createWin32StopWaiter(scope.scopeId, instanceId)
+        const waiter = nativeStopWaiter
+        runDetached('local host: native stop event', () => routeNativeStopWaiter(
+          waiter.stopped,
+          () => requestStop(0, 'EVENT'),
+          error => {
+            nativeStopWaitFailure = error
+            writeEntryRecord({
+              m4a0: 'native-stop-wait-failure',
+              processRole: 'host',
+              pid: process.pid,
+              phase: published === undefined ? 'publication' : 'running',
+              error: error.message,
+            })
+          },
+        ), { diag: createEntryDiag('host') })
+      }
+      const publishedHost = await publishLocalHost(handle.ctx, scope, hostProcessIdentity, seat, instanceId, acpController, () => {
+        if (nativeStopWaitFailure !== undefined) throw nativeStopWaitFailure
+      })
       published = publishedHost
       registration = publishedHost
       // The exit backstop removes only this instance's files; SIGKILL leaves
@@ -1649,30 +2693,13 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
         releaseSignalAdmission()
         return
       }
-      // The first observation is asynchronous (a mounted Schedule catalog can
-      // take up to its bound). A stop admitted during that window owns the
-      // process: wait for it, and never publish Ready after a stop request.
-      const initialLivenessPromise = liveness.snapshot()
-      const livenessBarrier = process.env.SPLIT_PROCESS_HOST_LIVENESS_BARRIER
-      if (livenessBarrier !== undefined && livenessBarrier !== '') {
-        writeEntryRecord({ m4a0: 'qualification', processRole: 'host', op: 'liveness-barrier', pid: process.pid })
-        await waitForQualificationBarrier(livenessBarrier)
-      }
-      const initialLiveness = await initialLivenessPromise
-      if (stopping !== undefined || pendingStop !== undefined) {
-        await stopped
-        releaseSignalAdmission()
-        return
-      }
-      writeEntryRecord({ m4a0: 'ready', ...status, liveness: initialLiveness, localHost: publishedHost.identity })
+      writeEntryRecord({ m4a0: 'ready', ...status, localHost: publishedHost.identity })
       controlChannel = attachEntryControl(async request => {
         if (request.op === 'status') {
-          const snapshot = await liveness!.snapshot()
           writeEntryRecord({
             m4a0: 'status',
             ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
             ...collectHostEntryStatus(handle!.ctx, { profile: options.profile, processStartIdentity }),
-            liveness: snapshot,
             localHost: publishedHost.identity,
           })
           return false
@@ -1736,7 +2763,7 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
         })
       }
       try {
-        liveness?.close()
+        await nativeStopWaiter?.close()
       } catch (cleanupError) {
         priorCleanupFailure ??= cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
         writeEntryRecord({
@@ -1744,7 +2771,7 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
           processRole: 'host',
           phase: 'after-boot',
           pid: process.pid,
-          step: 'liveness-close',
+          step: 'native-stop-waiter-close',
           error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
         })
       }
@@ -1904,7 +2931,38 @@ function optionsFromEnvironment(): LocalHostEntryOptions {
 
 if (import.meta.main) {
   try {
-    await runLocalHostEntry(optionsFromEnvironment())
+    const options = optionsFromEnvironment()
+    // The Host inherits the OS manager's environment, not an interactive
+    // shell's. Append the common tool directories that already exist before
+    // the official profile boot snapshots this process environment; the mode
+    // value and the inherited PATH are the only inputs. A non-Linux/macOS
+    // process keeps its existing unsupported-platform path untouched.
+    const platform = process.platform
+    if (platform === 'linux' || platform === 'darwin') {
+      const environment = initializeHostEnvironment(platform)
+      writeEntryRecord({
+        m4a0: 'host-environment',
+        processRole: 'host',
+        pid: process.pid,
+        mode: environment.mode,
+        addedPathCount: environment.addedPathCount,
+        skippedInvalidCount: environment.skippedInvalidCount,
+        skippedInaccessibleCount: environment.skippedInaccessibleCount,
+      })
+      if (environment.skippedInvalidCount > 0 || environment.skippedInaccessibleCount > 0) {
+        createEntryDiag('host').warn(
+          `host environment: skipped PATH candidates (invalid=${String(environment.skippedInvalidCount)}, inaccessible=${String(environment.skippedInaccessibleCount)})`,
+          {
+            skippedInvalidCount: environment.skippedInvalidCount,
+            skippedInaccessibleCount: environment.skippedInaccessibleCount,
+          },
+        )
+      }
+      if (environment.homeAvailable === false) {
+        createEntryDiag('host').warn('host environment: no usable home directory; only absolute path candidates were considered')
+      }
+    }
+    await runLocalHostEntry(options)
   } catch (error) {
     writeEntryRecord({
       m4a0: 'failure',

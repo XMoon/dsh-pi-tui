@@ -95,6 +95,9 @@ test('the official Gateway does not start until the Loader gate, Session resolve
   const delivery = createSplitClientInteractionDelivery({
     remote: ctx.get('remote') as never,
     sessions: prerequisites.sessions,
+    generation: (ctx.get('connection') as unknown as {
+      generation: { getSnapshot(): { readonly id: number | string } | undefined; subscribe(listener: () => void): () => void }
+    }).generation,
   })
   // The split root presents a forwarded request only while its own Session is
   // the committed subject. This scene has one Session, bound once the Agent

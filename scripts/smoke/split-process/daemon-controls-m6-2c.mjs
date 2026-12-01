@@ -3,11 +3,10 @@
  *
  * These selectable cases drive the PUBLIC `dsh --profile pi-tui daemon ...`
  * commands (never an internal entry harness) against an isolated packed install
- * and inspect the real systemd user manager, the real detached fallback Host and
- * the real Profile scope. They are strictly environment-gated: a run only
- * qualifies itself as a dedicated isolated test account whose account home IS
- * the isolated home and whose `systemctl --user` channel is genuinely reachable
- * (or genuinely absent for the fallback case). Everywhere else each case returns
+ * and inspect the real systemd user manager, the real detached Host and the real
+ * Profile scope. Manager-mutating cases require explicit current-user opt-in, a
+ * non-root uid and a reachable `systemctl --user` channel. Independent-process
+ * cases need neither opt-in nor a manager. Everywhere else a manager case returns
  * an honest `NOT_VERIFIED` and never touches the real user manager, never
  * fabricates a PASS and never signs a stand-in as real L6.
  *
@@ -16,7 +15,7 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { dirname, join } from 'node:path'
 import { userInfo } from 'node:os'
@@ -26,13 +25,11 @@ import { findIsolatedProcesses, killIsolatedProcesses } from '../../lib/split-sm
 import { createSplitSmokeProfile } from '../../lib/split-smoke-profile.mjs'
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
 import { hostAssistantHasText, hostSessionEvents, hostUserTexts } from '../../lib/split-smoke-sessions.mjs'
-import { installedArtifactBuildId, managedHostGateReason, stopAndRemoveManagedUnit, unitBelongsToRun } from './managed-host-m6-2b.mjs'
+import { cleanupDetachedScopes, cleanupOutcomeError, managedHostGateReason, stopAndRemoveManagedUnit, unitBelongsToRun } from './managed-host-m6-2b.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 
-const ISOLATED_HOME_ENV = 'SPLIT_PROCESS_MANAGED_HOST_ISOLATED_HOME'
 const ISOLATED_FLAG_ENV = 'SPLIT_PROCESS_MANAGED_HOST_ISOLATED'
-const ISOLATED_MARKER = '.dsh-pi-tui-managed-host-isolated'
 const SYSTEMCTL = '/usr/bin/systemctl'
 const OWNER_MARKER = 'local-host-manager-v1'
 
@@ -44,24 +41,12 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-/** The same attested isolated-account gate the managed-host cases use. */
+/** The same reduced current-user manager mutation gate the managed-host cases use. */
 function isolatedGate() {
-  const isolatedHome = process.env[ISOLATED_HOME_ENV]
-  const optIn = process.env[ISOLATED_FLAG_ENV]
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  let accountHome
-  try { accountHome = userInfo().homedir } catch { accountHome = undefined }
-  let markerExists = false
-  if (isolatedHome !== undefined && isolatedHome !== '' && accountHome !== undefined) {
-    try { markerExists = existsSync(join(requireRealpath(accountHome), ISOLATED_MARKER)) } catch { markerExists = false }
-  }
-  const reason = managedHostGateReason({ isolatedHome, optIn, markerExists, uid, accountHome })
+  const reason = managedHostGateReason({ optIn: process.env[ISOLATED_FLAG_ENV], uid })
   if (reason === null) return { qualified: true }
   return { qualified: false, reason }
-}
-
-function requireRealpath(path) {
-  try { return realpathSync(path) } catch { return path }
 }
 
 function runtimeDir() {
@@ -93,24 +78,54 @@ function showUnitProps(unit) {
   return props
 }
 
-/**
- * The explicit install step: real `daemon install` creates/loads ONE inactive
- * unit, never starts or enables it, and a repeat install is idempotent.
- */
-function installVerifiedUnit(installation) {
+function lstatOrUndefined(path) {
+  try {
+    return lstatSync(path)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+function unitDefinitionAbsent(path) {
+  return lstatOrUndefined(path) === undefined
+}
+
+/** Refuse a pre-existing path (including a dangling link) or loaded same-name job. */
+function admitDaemonUnit(installation) {
   const uid = process.getuid()
   const scopeId = profileScopeId(uid, installation.profileDir)
   const unit = profileUnitName('pi-tui', scopeId)
   const unitPath = unitPathOf(unit)
-  assert(!existsSync(unitPath), 'the systemd case must begin with no installed unit')
+  assert(unitDefinitionAbsent(unitPath), 'the systemd case must begin with no installed unit path')
+  const props = showUnitProps(unit)
+  assert(props.LoadState === 'not-found' && props.FragmentPath === ''
+    && props.ActiveState === 'inactive' && Number(props.MainPID ?? '0') === 0,
+  'the systemd case must begin with no loaded or active same-name job')
   assert(hostPids(installation.dshHome).length === 0, 'the systemd case must begin with no Host')
+  return { scopeId, unit, unitPath }
+}
+
+/**
+ * The explicit install step: real `daemon install` creates/loads ONE inactive
+ * unit, never starts or enables it, and a repeat install is idempotent.
+ */
+function installVerifiedUnit(installation, admitted) {
+  const { scopeId, unit, unitPath } = admitted
   const installed = runDaemon(installation, ['install'])
   assert(installed.status === 0, `daemon install failed: ${installed.stderr.slice(-800)}`)
+  const installLines = installed.stdout.split('\n').filter(line => line !== '')
+  assert(installLines.length === 2 && installLines[0] === 'profile=pi-tui' && installLines[1] === `unit=${unit}`,
+    `daemon install must report only the profile and installed unit: ${installed.stdout}`)
   assert(existsSync(unitPath), 'daemon install did not create the profile unit')
+  assert(unitBelongsToRun(readFileSync(unitPath, 'utf8'), { scopeId }) === null,
+    'daemon install did not create this Profile\'s owned unit')
   const props = showUnitProps(unit)
   assert(props.LoadState === 'loaded', `install did not make the manager load the unit (LoadState=${String(props.LoadState)})`)
+  assert(props.FragmentPath !== undefined && realpathSync(props.FragmentPath) === realpathSync(unitPath),
+    'install did not make the manager load this exact unit source')
   assert(props.ActiveState === 'inactive', `install must not start the unit (ActiveState=${String(props.ActiveState)})`)
-  assert(props.UnitFileState !== 'enabled', 'install must not enable the unit')
+  assert(props.UnitFileState === 'disabled', `install must leave a fresh default unit disabled (UnitFileState=${String(props.UnitFileState)})`)
   assert(Number(props.MainPID ?? '0') === 0, 'install must not start a Host')
   assert(hostPids(installation.dshHome).length === 0, 'install must not start a Host process')
   const repeat = runDaemon(installation, ['install'])
@@ -119,6 +134,23 @@ function installVerifiedUnit(installation) {
   assert(repeatProps.ActiveState === 'inactive' && Number(repeatProps.MainPID ?? '0') === 0,
     'a repeat install must not start the unit or a Host')
   return { unit, unitPath }
+}
+
+/**
+ * One native enablement command checked against the manager's real UnitFileState;
+ * enable/disable never start, stop or rewrite a Host definition.
+ */
+function setEnablement(installation, unit, verb, expectedState) {
+  const result = runDaemon(installation, [verb])
+  assert(result.status === 0, `daemon ${verb} failed: ${result.stderr.slice(-800)}`)
+  const lines = result.stdout.split('\n').filter(line => line !== '')
+  assert(lines.length === 3 && lines[0] === 'profile=pi-tui' && lines[1] === `unit=${unit}`
+    && lines[2] === `unit-file-state=${expectedState}`,
+  `daemon ${verb} must print the verified native state in three lines: ${result.stdout}`)
+  const props = showUnitProps(unit)
+  assert(props.UnitFileState === expectedState,
+    `daemon ${verb} reported ${expectedState} but the manager reports ${String(props.UnitFileState)}`)
+  return result
 }
 
 function profileScopeId(uid, profileDir) {
@@ -249,8 +281,9 @@ async function waitFor(predicate, label, timeoutMs) {
 }
 
 function cleanupCase(installation, trace) {
-  stopAndRemoveManagedUnit(installation, trace)
-  killIsolatedProcesses(installation.dshHome)
+  const cleanup = stopAndRemoveManagedUnit(installation, trace)
+  if (cleanup.removed === true || cleanup.reason === 'absent') killIsolatedProcesses(installation.dshHome)
+  return cleanupOutcomeError(cleanup)
 }
 
 /** The stable NOT_VERIFIED result for an environment that cannot qualify. */
@@ -264,23 +297,19 @@ function notVerified(reason) {
  * independent Host does not migrate it, and an active-but-unauthenticated Host is
  * never Ready.
  */
-export async function runDaemonControlStatusSafety({ installation, trace, dshHome }) {
+export async function runDaemonControlStatusSafety({ installation, trace, dshHome, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return notVerified(gate.reason)
-  const uid = process.getuid()
-  const scopeId = profileScopeId(uid, installation.profileDir)
+  if (!managerAvailable()) return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed')
+  const { scopeId, unit, unitPath } = admitDaemonUnit(installation)
   const scopeDir = join(dshHome, 'run', 'dsh-pi-tui', scopeId)
-  const unit = profileUnitName('pi-tui', scopeId)
-  const unitPath = unitPathOf(unit)
   const scopeBefore = existsSync(scopeDir)
-  const unitBefore = existsSync(unitPath)
   let launchBefore
   let launchPath
   let failure
   let result
   try {
     assert(processCounts(dshHome).host === 0, 'the status-safety scene must begin with no Host')
-    assert(!unitBefore, 'the status-safety scene must begin with no installed unit')
     for (const env of [{ DSH_PI_TUI_BACKEND: 'direct' }, { DSH_PI_TUI_BACKEND: 'daemon' }, { DSH_PI_TUI_BACKEND: 'wire-local' }, {}]) {
       const probe = runDaemon(installation, ['status'], env)
       assertStatus(probe, {
@@ -294,7 +323,7 @@ export async function runDaemonControlStatusSafety({ installation, trace, dshHom
         'a read-only status must not start a Host or Client')
     }
     assert(existsSync(scopeDir) === scopeBefore, 'status must not create the profile run directory')
-    assert(existsSync(unitPath) === unitBefore, 'status must not create or delete a profile unit')
+    assert(unitDefinitionAbsent(unitPath), 'status must not create a profile unit')
     // The BASIC daemon needs no unit: an explicit start creates one independent
     // Host and reports manager=process/unit=none.
     const basic = assertStatus(runDaemon(installation, ['start']), { host: 'ready', manager: 'process', unit: 'none' }, 'the basic daemon start')
@@ -303,12 +332,32 @@ export async function runDaemonControlStatusSafety({ installation, trace, dshHom
     // unit but must NOT migrate the Host instance.
     const installed = runDaemon(installation, ['install'])
     assert(installed.status === 0, `daemon install beside an independent Host failed: ${installed.stderr.slice(-500)}`)
+    const installLines = installed.stdout.split('\n').filter(line => line !== '')
+    assert(installLines.length === 2 && installLines[0] === 'profile=pi-tui' && installLines[1] === `unit=${unit}`,
+      `daemon install must report only the profile and installed unit: ${installed.stdout}`)
+    const installedProps = showUnitProps(unit)
+    assert(existsSync(unitPath) && installedProps.LoadState === 'loaded',
+      'daemon install must leave the real unit installed and loaded')
+    assert(installedProps.FragmentPath !== undefined && realpathSync(installedProps.FragmentPath) === realpathSync(unitPath),
+      'daemon install must leave the manager loaded from this exact unit source')
+    assert(installedProps.ActiveState === 'inactive' && Number(installedProps.MainPID ?? '0') === 0,
+      'daemon install must leave the unit inactive without a Host PID')
+    assert(unitBelongsToRun(readFileSync(unitPath, 'utf8'), { scopeId }) === null,
+      'daemon install did not create this Profile\'s owned unit')
     const afterInstall = assertStatus(runDaemon(installation, ['status']), { host: 'ready', manager: 'process', unit }, 'status after install')
-    assert(afterInstall.instance === basic.instance, 'daemon install must not migrate or replace the running independent Host')
+    assert(afterInstall.instance === basic.instance, 'daemon install must not replace the running independent Host')
     // A warm start still reuses that independent Host; only an explicit stop
     // ends it, and the NEXT start takes over through the installed unit.
-    const warm = assertStatus(runDaemon(installation, ['start']), { host: 'ready', manager: 'process' }, 'warm start after install')
-    assert(warm.instance === basic.instance, 'a warm start must reuse the independent Host instead of migrating it')
+    const warmResult = runDaemon(installation, ['start'])
+    assert(warmResult.status === 0, `warm start after install failed: ${warmResult.stderr.slice(-500)}`)
+    const warmLines = warmResult.stdout.split('\n').filter(line => line !== '')
+    assert(warmLines.length === 5, `a warm start must print exactly five identity lines: ${warmResult.stdout}`)
+    const warm = statusOf(warmResult.stdout)
+    assert(warm.profile === 'pi-tui' && warm.host === 'ready' && warm.compatibility === 'compatible'
+      && warm.instance === basic.instance && warm.pid === basic.pid,
+    `a warm start must report the same authenticated Host: ${warmResult.stdout}`)
+    assert(warm.manager === undefined && warm.unit === undefined,
+      `a warm start must not claim service facts it did not query: ${warmResult.stdout}`)
     const stoppedIndependent = assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'stopping the independent Host after install')
     assert(stoppedIndependent.pid === undefined, 'the stopped independent Host must no longer be reported live')
     await waitFor(() => hostPids(dshHome).length === 0, 'the independent Host exit before unit takeover', 30_000)
@@ -334,42 +383,63 @@ export async function runDaemonControlStatusSafety({ installation, trace, dshHom
     writeFileSync(launchPath, launchBefore, { mode: 0o600 })
     launchBefore = undefined
     trace('daemon-control-status-safety', { instance: takenOver.instance, basicInstance: basic.instance, tamperedExit: tampered.status, tamperedStop: tamperedStop.status })
-    result = { status: 'PASS', scope: 'REAL_SYSTEMD_USER_L6', noHostStatusPure: true, basicDaemonNoUnit: true, installNoMigration: true, activeNotReady: true, envIndependent: true, authenticationFailureRecoverable: true }
+    result = { status: 'PASS', scope: 'REAL_SYSTEMD_USER_L6', noHostStatusPure: true, basicDaemonNoUnit: true, installKeepsIndependentHost: true, activeNotReady: true, envIndependent: true, authenticationFailureRecoverable: true }
   } catch (error) {
     failure = error
   } finally {
     if (launchBefore !== undefined && launchPath !== undefined) {
       try { writeFileSync(launchPath, launchBefore, { mode: 0o600 }) } catch { /* best effort */ }
     }
-    cleanupCase(installation, trace)
+    const cleanupError = cleanupCase(installation, trace)
+    if (cleanupError !== undefined) {
+      retainScope?.(dshHome, cleanupError)
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(cleanupError)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${cleanupError}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result
 }
 
 /** The full public lifecycle against the real user manager. */
-export async function runDaemonControlSystemdLifecycle({ installation, trace, dshHome, workDir }) {
+export async function runDaemonControlSystemdLifecycle({ installation, trace, dshHome, workDir, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return notVerified(gate.reason)
   if (!managerAvailable()) return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed')
-  const uid = process.getuid()
-  const scopeId = profileScopeId(uid, installation.profileDir)
-  const unit = profileUnitName('pi-tui', scopeId)
-  const unitPath = unitPathOf(unit)
+  const admitted = admitDaemonUnit(installation)
+  const { unit, unitPath } = admitted
   const profileManifest = readFileSync(join(installation.profileDir, 'package.json'))
   const dropInDir = `${unitPath}.d`
-  let dropInPath
+  const dropInPath = join(dropInDir, 'override.conf')
+  const existingDropInDir = lstatOrUndefined(dropInDir)
+  assert(unitDefinitionAbsent(dropInPath), 'the systemd lifecycle must begin with no test drop-in')
+  assert(existingDropInDir === undefined
+    || (existingDropInDir.isDirectory() && !existingDropInDir.isSymbolicLink() && readdirSync(dropInDir).length === 0),
+  'the systemd lifecycle refuses a foreign or non-empty drop-in directory')
+  const dropInDirCreated = existingDropInDir === undefined
+  let dropInIdentity
   let failure
   let result
   try {
-    installVerifiedUnit(installation)
+    installVerifiedUnit(installation, admitted)
+    // Native enablement is independent of Host control: enabling a stopped,
+    // freshly installed unit must reach the manager's real enabled state with
+    // no Host process and no active service.
+    setEnablement(installation, unit, 'enable', 'enabled')
+    assert(showUnitProps(unit).ActiveState === 'inactive', 'enable must not start the unit')
+    assert(hostPids(dshHome).length === 0, 'enable must not start a Host process')
     const started = runDaemon(installation, ['start'])
     const ready = assertStatus(started, { host: 'ready', manager: 'systemd', 'unit-state': 'active' }, 'daemon start')
     assert(typeof ready.instance === 'string' && ready.instance !== '', 'start must print the instance identity')
     assert(existsSync(unitPath), 'daemon install must have created the profile unit')
     const warm = runDaemon(installation, ['start'])
+    const warmLines = warm.stdout.split('\n').filter(line => line !== '')
+    assert(warmLines.length === 5, `a warm start must print exactly five identity lines: ${warm.stdout}`)
     const warmStatus = assertStatus(warm, { host: 'ready' }, 'daemon start warm reuse')
     assert(warmStatus.instance === ready.instance && warmStatus.pid === ready.pid, 'a warm start must reuse the same Host instance')
+    assert(warmStatus.manager === undefined && warmStatus.unit === undefined,
+      `a warm start must not claim service facts it did not query: ${warm.stdout}`)
     // The registry+authentication Ready is committed before the Host's readable
     // ready record; the journal is the only observable proof that the default
     // sink has flushed. Bounded wait, never a fixed sleep.
@@ -378,14 +448,25 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
       return probe.status === 0 && /dsh-pi-tui host: ready/u.test(probe.stdout) ? true : undefined
     }, 'the default Host ready journal line', 10_000)
     const logs = runDaemon(installation, ['logs', '--lines', '20'])
-    assert(logs.status === 0 && logs.stdout.trim() !== '', 'daemon logs must read the owned unit journal')
-    assert(/dsh-pi-tui host: ready/u.test(logs.stdout), 'the default systemd Host journal must carry the readable ready line')
+    assert(logs.status === 0 && logs.stdout.trim() !== '', 'daemon logs must read the deterministic user-unit journal')
+    const journalSection = logs.stdout.split('[dsh-pi-tui daemon: systemd user-unit journal]\n')[1] ?? ''
+    assert(/dsh-pi-tui host: ready/u.test(journalSection), 'the systemd journal section must carry the readable ready line')
     assert(!/"m4a0"|ownerEntries|profile-booted|services/u.test(logs.stdout), 'the default systemd Host journal must not carry qualification JSON')
+    // A live disable changes only the manager's install state: the authenticated
+    // Host keeps the same instance and PID and stays ready.
+    setEnablement(installation, unit, 'disable', 'disabled')
+    const liveDisabled = assertStatus(runDaemon(installation, ['status']), { host: 'ready' }, 'status after a live disable')
+    assert(liveDisabled.instance === ready.instance && liveDisabled.pid === ready.pid,
+      'disable must keep the same live Host instance and PID')
+    assert(hostPids(dshHome).length === 1, 'a live disable must not stop the Host')
+    setEnablement(installation, unit, 'enable', 'enabled')
     const stopped = runDaemon(installation, ['stop'])
     assertStatus(stopped, { host: 'stopped' }, 'daemon stop')
+    assert(showUnitProps(unit).UnitFileState === 'enabled', 'stop must not change native enablement')
     await waitFor(() => hostPids(dshHome).length === 0, 'the stopped Host exit', 30_000)
     const stoppedAgain = runDaemon(installation, ['stop'])
     assertStatus(stoppedAgain, { host: 'stopped' }, 'daemon stop idempotence')
+    assert(showUnitProps(unit).UnitFileState === 'enabled', 'an idempotent stop must not change native enablement')
     const defaults = readFileSync(unitPath, 'utf8')
     const customized = `${defaults}\n[Service]\nEnvironment="MY_CUSTOM_FLAG=1"\nRestartSec=5\nExecStartPre=/usr/bin/true\n`
     writeFileSync(unitPath, customized, { mode: 0o600 })
@@ -406,15 +487,21 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
     const edit = spawnSync('script', ['-qefc', `${SYSTEMCTL} --user edit ${unit}`, '/dev/null'], {
       env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir(), SYSTEMD_EDITOR: editor }, encoding: 'utf8', timeout: 30_000,
     })
+    const editedDropIn = lstatOrUndefined(dropInPath)
+    if (editedDropIn !== undefined) {
+      assert(editedDropIn.isFile() && !editedDropIn.isSymbolicLink() && editedDropIn.uid === process.getuid(),
+        'systemctl edit did not create the exact run-owned regular drop-in')
+      dropInIdentity = { dev: editedDropIn.dev, ino: editedDropIn.ino }
+    }
     assert(edit.status === 0, `native systemctl edit must succeed: ${edit.stderr?.slice(-400)}`)
     const loadedDropIns = systemctl(['--user', 'show', unit, '-p', 'DropInPaths', '--value'])
-    dropInPath = join(dropInDir, 'override.conf')
     assert(loadedDropIns.status === 0 && loadedDropIns.stdout.includes(dropInPath), 'systemd loaded the actual user drop-in')
     const dropInBytes = readFileSync(dropInPath, 'utf8')
     const beforeRestart = assertStatus(runDaemon(installation, ['start']), { host: 'ready' }, 'start with a real drop-in')
     assert(readFileSync(`/proc/${beforeRestart.pid}/environ`, 'utf8').split('\0').includes('MY_DROPIN_FLAG=1'), 'the Host received the real drop-in environment')
     const afterRestart = assertStatus(runDaemon(installation, ['restart']), { host: 'ready' }, 'restart preserves customized service and drop-in')
     assert(afterRestart.instance !== beforeRestart.instance, 'restart must produce a NEW Host instance')
+    assert(showUnitProps(unit).UnitFileState === 'enabled', 'restart must not change native enablement')
     assert(hostPids(dshHome).length === 1, 'restart must not leave two Hosts')
     assert(readFileSync(unitPath, 'utf8') === customized && readFileSync(dropInPath, 'utf8') === dropInBytes, 'restart must not restore defaults or change drop-ins')
     assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'stop before the bad ExecStart control')
@@ -441,9 +528,20 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
     assertStatus(runDaemon(installation, ['status']), { host: 'ready' }, 'linked service status')
     assert(runDaemon(installation, ['logs']).status === 0, 'drop-ins and links do not deny the target unit journal')
     assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'linked service stop')
+    // The decisive uninstall target is an actually enabled owned run-owned unit,
+    // not a definition that was never registered with systemd. The exact default
+    // registration link is the independent positive/negative oracle: `is-enabled`
+    // also returns not-found when the definition is gone but a wants link remains.
+    assert(showUnitProps(unit).UnitFileState === 'enabled', 'the linked unit must still be enabled before uninstall')
+    const wantsLink = join(dirname(unitPath), 'default.target.wants', unit)
+    assert(lstatOrUndefined(wantsLink) !== undefined, 'the enabled owned unit must have its exact default.target.wants registration')
     assertStatus(runDaemon(installation, ['start']), { host: 'ready' }, 'linked service restart precondition')
     const removed = runDaemon(installation, ['uninstall'])
     assertStatus(removed, { unit: 'none', host: 'stopped' }, 'daemon uninstall')
+    const afterUninstall = showUnitProps(unit)
+    assert(afterUninstall.LoadState === 'not-found' || afterUninstall.FragmentPath === '',
+      'uninstall must remove the native registration of the owned unit')
+    assert(lstatOrUndefined(wantsLink) === undefined, 'uninstall must remove the exact run-owned default.target.wants registration')
     assert(existsSync(unitPath) === false, 'uninstall must remove only the profile unit link')
     assert(readFileSync(source, 'utf8') === customized, 'uninstall preserves the linked configuration source')
     assert(readFileSync(dropInPath, 'utf8') === dropInBytes, 'uninstall preserves user drop-ins')
@@ -462,12 +560,42 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
   } catch (error) {
     failure = error
   } finally {
-    cleanupCase(installation, trace)
-    if (dropInPath !== undefined) {
-      // This isolated Profile's drop-in was created by this case; the public
-      // uninstall assertion above proved it survived. Fixture teardown owns it.
-      rmSync(dropInDir, { recursive: true, force: true })
-      systemctl(['--user', 'daemon-reload'])
+    const cleanupErrors = []
+    const cleanupError = cleanupCase(installation, trace)
+    if (cleanupError !== undefined) cleanupErrors.push(cleanupError)
+    if (dropInIdentity !== undefined) {
+      try {
+        const current = lstatOrUndefined(dropInPath)
+        assert(current !== undefined && current.dev === dropInIdentity.dev && current.ino === dropInIdentity.ino
+          && current.isFile() && !current.isSymbolicLink() && current.uid === process.getuid(),
+        'the run-owned drop-in identity changed; preserving it')
+        unlinkSync(dropInPath)
+      } catch (error) {
+        cleanupErrors.push(`drop-in cleanup: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    if (dropInDirCreated) {
+      try {
+        const current = lstatOrUndefined(dropInDir)
+        if (current !== undefined) {
+          assert(current.isDirectory() && !current.isSymbolicLink() && readdirSync(dropInDir).length === 0,
+            'the run-owned drop-in directory is not empty; preserving it')
+          rmdirSync(dropInDir)
+        }
+      } catch (error) {
+        cleanupErrors.push(`drop-in directory cleanup: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    if ((dropInIdentity !== undefined || dropInDirCreated)
+      && systemctl(['--user', 'daemon-reload']).status !== 0) {
+      cleanupErrors.push('drop-in cleanup daemon-reload failed')
+    }
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      retainScope?.(dshHome, message)
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
     }
   }
   if (failure !== undefined) throw failure
@@ -475,14 +603,13 @@ export async function runDaemonControlSystemdLifecycle({ installation, trace, ds
 }
 
 /** The basic independent-process lifecycle (no installed unit, no manager query). */
-export async function runDaemonControlProcessFallback({ installation, trace, dshHome }) {
-  const gate = isolatedGate()
-  if (!gate.qualified) return notVerified(gate.reason)
+export async function runDaemonControlProcessFallback({ installation, trace, dshHome, retainScope }) {
   const uid = process.getuid()
   const scopeId = profileScopeId(uid, installation.profileDir)
   const scopeDir = join(dshHome, 'run', 'dsh-pi-tui', scopeId)
   const hostLog = join(scopeDir, 'host.log')
   const unitPath = unitPathOf(profileUnitName('pi-tui', scopeId))
+  assert(unitDefinitionAbsent(unitPath), 'the independent-process case must begin with no installed unit')
   let failure
   let result
   try {
@@ -517,7 +644,7 @@ export async function runDaemonControlProcessFallback({ installation, trace, dsh
     const started = runDaemon(installation, ['start'])
     const ready = assertStatus(started, { host: 'ready', manager: 'process', unit: 'none' }, 'the basic start')
     assertNoDirectOnlyPendingWarnings(started, 'the basic start')
-    assert(!existsSync(unitPath), 'the basic daemon must never install a unit')
+    assert(unitDefinitionAbsent(unitPath), 'the basic daemon must never install a unit')
     assert(hostPids(dshHome).length === 1, 'the fallback start must create exactly one Host')
     const readyStatus = runDaemon(installation, ['status'])
     assertStatus(readyStatus, { host: 'ready', manager: 'process' }, 'the basic ready status')
@@ -531,6 +658,7 @@ export async function runDaemonControlProcessFallback({ installation, trace, dsh
     const logHashBefore = createHash('sha256').update(readFileSync(hostLog)).digest('hex')
     const logs = runDaemon(installation, ['logs', '--lines', '20'])
     assert(logs.status === 0, `the fallback logs must read the private host.log: ${logs.stderr.slice(-300)}`)
+    assert(/^\[dsh-pi-tui daemon: host\.log\]$/mu.test(logs.stdout), 'the fallback logs must identify the fixed host.log source')
     assertNoDirectOnlyPendingWarnings(logs, 'the basic logs')
     assert(/dsh-pi-tui host: ready/u.test(logs.stdout), 'the default fallback Host log must carry the readable ready line')
     assert(!/"m4a0"|ownerEntries|profile-booted|services/u.test(logs.stdout), 'the default fallback Host log must not carry qualification JSON')
@@ -568,81 +696,43 @@ export async function runDaemonControlProcessFallback({ installation, trace, dsh
   } catch (error) {
     failure = error
   } finally {
-    cleanupCase(installation, trace)
-  }
-  if (failure !== undefined) throw failure
-  return result
-}
-
-/** A reachable-but-unusable user manager must fail closed with no fallback. */
-export async function runDaemonControlManagerError({ installation, trace, dshHome }) {
-  const gate = isolatedGate()
-  if (!gate.qualified) return notVerified(gate.reason)
-  if (process.env.SPLIT_PROCESS_MANAGED_HOST_FORCE_MANAGER_ERROR !== '1') {
-    return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: set SPLIT_PROCESS_MANAGED_HOST_FORCE_MANAGER_ERROR=1 in a genuinely failing user-bus environment')
-  }
-  if (managerAvailable()) return notVerified('NOT_A_BROKEN_MANAGER_ENV: the user manager is reachable; use the systemd case')
-  const uid = process.getuid()
-  const scopeId = profileScopeId(uid, installation.profileDir)
-  const unitPath = unitPathOf(profileUnitName('pi-tui', scopeId))
-  // A broken manager cannot run the explicit install, so the operator must have
-  // pre-provisioned this candidate build's unit while the manager was usable.
-  if (!existsSync(unitPath)) {
-    return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: provision the profile unit with daemon install while the manager is usable, then run this case with a genuinely broken user bus')
-  }
-  const content = readFileSync(unitPath, 'utf8')
-  const foreign = unitBelongsToRun(content, { scopeId, publishedBuildId: installedArtifactBuildId(installation) })
-  if (foreign !== null) {
-    return notVerified(`NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: the pre-provisioned unit is not this candidate build (${foreign})`)
-  }
-  let failure
-  let result
-  try {
-    assert(processCounts(dshHome).host === 0, 'the manager-error scene must begin with no Host')
-    for (const args of [['status'], ['start'], ['restart'], ['install'], ['logs'], ['uninstall']]) {
-      const command = runDaemon(installation, args)
-      assert(command.status !== 0, `daemon ${args[0]} must fail closed with an installed unit and a broken user manager`)
-      assert(/MANAGER_OR_OS_FAILURE|HOST_MANAGER_ERROR|LOG_SOURCE_UNAVAILABLE/u.test(`${command.stdout}${command.stderr}`),
-        `daemon ${args[0]} must report the manager failure, saw: ${command.stderr.slice(-500)}`)
-      assert(processCounts(dshHome).host === 0, `daemon ${args[0]} must not fall back to a process Host`)
-      assert(existsSync(unitPath), `daemon ${args[0]} must not remove or rewrite the installed unit`)
-      assert(readFileSync(unitPath, 'utf8') === content, `daemon ${args[0]} must leave the installed unit byte-identical`)
+    const cleanupErrors = []
+    for (const outcome of cleanupDetachedScopes([{ unitPath, dshHome: installation.dshHome }])) {
+      if (outcome.error !== undefined) {
+        cleanupErrors.push(outcome.error)
+        retainScope?.(outcome.dshHome, outcome.error)
+      }
     }
-    trace('daemon-control-manager-error', { manager: 'error', unitInstalled: true })
-    result = { status: 'PASS', scope: 'REAL_MANAGER_ERROR_L6', failClosed: true, noFallbackHost: true, installedUnitPreserved: true }
-  } catch (error) {
-    failure = error
-  } finally {
-    // The manager is deliberately broken: no manager stop/reload is possible.
-    // Remove exactly the verified pre-provisioned unit this case checked above.
-    try { unlinkSync(unitPath) } catch { /* already gone */ }
-    killIsolatedProcesses(dshHome)
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result
 }
 
 /** Owner-safe actions across two profiles and an explicit old controlled build. */
-export async function runDaemonControlOwnerAndMultiProfile({ installation, trace, dshHome, tarball, targetDshVersion, workDir }) {
+export async function runDaemonControlOwnerAndMultiProfile({ installation, trace, dshHome, tarball, targetDshVersion, workDir, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return notVerified(gate.reason)
   if (!managerAvailable()) return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed')
   assert(typeof tarball === 'string' && typeof targetDshVersion === 'string' && typeof workDir === 'string',
     'the owner/multi-profile case needs the lane tarball/workDir facts')
-  const uid = process.getuid()
   const second = createSplitSmokeProfile({ tarball, targetDshVersion, workDir: join(workDir, 'profile-b') })
-  const scopeA = profileScopeId(uid, installation.profileDir)
-  const scopeB = profileScopeId(uid, second.profileDir)
-  const unitA = profileUnitName('pi-tui', scopeA)
-  const unitB = profileUnitName('pi-tui', scopeB)
-  const unitPathA = unitPathOf(unitA)
-  const unitPathB = unitPathOf(unitB)
+  const admittedA = admitDaemonUnit(installation)
+  const admittedB = admitDaemonUnit(second)
+  const { scopeId: scopeA, unit: unitA, unitPath: unitPathA } = admittedA
+  const { scopeId: scopeB, unit: unitB, unitPath: unitPathB } = admittedB
   let failure
   let result
   try {
     assert(scopeA !== scopeB && unitA !== unitB, 'the two profiles must have distinct scopes and units')
-    installVerifiedUnit(installation)
-    installVerifiedUnit(second)
+    installVerifiedUnit(installation, admittedA)
+    installVerifiedUnit(second, admittedB)
+    const installedUnitA = readFileSync(unitPathA, 'utf8')
     const readyA = assertStatus(runDaemon(installation, ['start']), { host: 'ready', unit: unitA }, 'profile A start')
     const readyB = assertStatus(runDaemon(second, ['start']), { host: 'ready' }, 'profile B start')
     assert(readyA.instance !== readyB.instance, 'the two profiles must not share a Host instance')
@@ -657,78 +747,36 @@ export async function runDaemonControlOwnerAndMultiProfile({ installation, trace
     assert(hostPids(second.dshHome).length === 1, 'profile B Host was replaced by profile A management')
     // A foreign same-named unit file must be refused and left untouched.
     assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'profile A stop before the foreign-unit negative')
-    const foreign = `[Unit]\nDescription=foreign\nX-DshPiTuiOwner=someone-else\nX-DshPiTuiScopeId=${scopeA}\nX-DshPiTuiProfileIdentity=x\nX-DshPiTuiInstallBuild=${'0'.repeat(64)}\n\n[Service]\nType=exec\nExecStart=/bin/true\nRestart=on-failure\n`
+    const foreign = `[Unit]\nDescription=foreign\nX-DshPiTuiOwner=someone-else\nX-DshPiTuiScopeId=${scopeA}\n\n[Service]\nType=exec\nExecStart=/bin/true\nRestart=on-failure\n`
     writeFileSync(unitPathA, foreign, { mode: 0o600 })
     const refused = runDaemon(installation, ['status'])
     assert(refused.status === 3, `a foreign unit must be refused with exit 3, saw ${String(refused.status)}`)
     assert(readFileSync(unitPathA, 'utf8') === foreign, 'a foreign unit must never be rewritten or removed')
     unlinkSync(unitPathA)
-    // Same-Profile unit from a HISTORICAL installed build: its generated record
-    // names a physical store-shaped package root and an old install build. The
-    // explicit restart must ADOPT the current install with exactly the bounded
-    // generated-field rewrite, then start a new authenticated managed Host.
-    const oldBuildId = 'a'.repeat(64)
-    const encoded = value => `"${value.replace(/\\/gu, '\\\\').replace(/"/gu, '\\"').replace(/%/gu, '%%').replace(/\$/gu, '$$')}"`
-    const legacyPackage = join(workDir, 'legacy-store', 'node_modules', '@xmoon76', 'dsh-pi-tui')
-    mkdirSync(dirname(legacyPackage), { recursive: true })
-    cpSync(installation.profilePackage, legacyPackage, { recursive: true, dereference: true })
-    const legacyEntry = join(legacyPackage, 'dist', 'local-host.mjs')
-    const stableEntry = join(realpathSync(installation.profileDir), 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
-    const buildUnit = entry => [
-      '[Unit]',
-      'Description=dsh-pi-tui local Host (profile-scoped)',
+    // Reuse THIS run's already installed stable definition with two historical
+    // metadata fields added. Its old values must be ignored, never rewritten,
+    // and the explicit restart must run the user's definition as-is.
+    const oldUnit = installedUnitA.replace(
       `X-DshPiTuiOwner=${OWNER_MARKER}`,
-      `X-DshPiTuiScopeId=${scopeA}`,
-      `X-DshPiTuiProfileIdentity=${createHash('sha256').update(`dsh-pi-tui/profile-identity/1\0${realpathSync(installation.profileDir)}`).digest('hex')}`,
-      `X-DshPiTuiInstallBuild=${oldBuildId}`,
-      'StartLimitIntervalSec=60s',
-      'StartLimitBurst=3',
-      '',
-      '[Service]',
-      'Type=exec',
-      `ExecStart=${encoded(process.execPath)} ${encoded(entry)}`,
-      `WorkingDirectory=${realpathSync(installation.profileDir).replace(/%/gu, '%%')}`,
-      `Environment="DSH_HOME=${installation.dshHome.replace(/%/gu, '%%')}"`,
-      `Environment="SPLIT_PROCESS_DSH_ANCHOR=${installation.anchor.replace(/%/gu, '%%')}"`,
-      'Environment="SPLIT_PROCESS_PROFILE=pi-tui"',
-      'Restart=on-failure',
-      'RestartSec=2s',
-      'TimeoutStopSec=15s',
-      'KillMode=control-group',
-      'StandardOutput=journal',
-      'StandardError=journal',
-      '',
-    ].join('\n')
-    const oldUnit = buildUnit(legacyEntry)
+      `X-DshPiTuiOwner=${OWNER_MARKER}\nX-DshPiTuiProfileIdentity=${'a'.repeat(64)}\nX-DshPiTuiInstallBuild=${'b'.repeat(64)}`,
+    )
+    assert(oldUnit !== installedUnitA, 'the installed unit has no owner marker to extend with historical metadata')
     writeFileSync(unitPathA, oldUnit, { mode: 0o600 })
-    assert(systemctl(['--user', '--no-pager', '--no-ask-password', 'daemon-reload']).status === 0, 'daemon-reload failed before the historical-unit restart')
+    assert(systemctl(['--user', '--no-pager', '--no-ask-password', 'daemon-reload']).status === 0, 'daemon-reload failed before the old-format restart')
     const adopted = assertStatus(runDaemon(installation, ['restart']), {
       manager: 'systemd',
       host: 'ready',
       unit: unitA,
       'unit-state': 'active',
       compatibility: 'compatible',
-    }, 'profile A restart adopting the historical unit')
-    const currentBuildId = installedArtifactBuildId(installation)
-    assert(typeof currentBuildId === 'string' && /^[0-9a-f]{64}$/u.test(currentBuildId),
-      'the installed artifact buildId is unavailable')
-    const expectedUnit = oldUnit
-      .replace(`ExecStart=${encoded(process.execPath)} ${encoded(legacyEntry)}`, `ExecStart=${encoded(process.execPath)} ${encoded(stableEntry)}`)
-      .replace(`X-DshPiTuiInstallBuild=${oldBuildId}`, `X-DshPiTuiInstallBuild=${currentBuildId}`)
-    assert(readFileSync(unitPathA, 'utf8') === expectedUnit,
-      'the generated-field migration must change exactly the ExecStart target and install build')
-    assert(showUnitProps(unitA).MainPID === String(adopted.pid), 'the adopted Host is not the managed unit MainPID')
-    assert(hostPids(dshHome).length === 1, 'profile A must run exactly one Host after adoption')
-    // The PRODUCT uninstall (never a manual unlink) removes the adopted unit.
+    }, 'profile A restart of a stable old-format unit')
+    assert(readFileSync(unitPathA, 'utf8') === oldUnit, 'restart must preserve every byte of the old-format definition')
+    assert(showUnitProps(unitA).MainPID === String(adopted.pid), 'the managed unit does not run the new Host PID')
+    assert(hostPids(dshHome).length === 1, 'profile A must run exactly one Host after restart')
+    // The PRODUCT uninstall removes the same verified unit without rewriting it.
     assertStatus(runDaemon(installation, ['uninstall']), { unit: 'none', 'unit-state': 'not-found', host: 'stopped' },
-      'profile A uninstall of the adopted unit')
+      'profile A uninstall of the old-format unit')
     assert(existsSync(unitPathA) === false, 'the product uninstall must remove the profile unit')
-    // A unit that STILL records another installed build is removable by the
-    // explicit uninstall without any rewrite: the historical build is diagnostic.
-    writeFileSync(unitPathA, oldUnit, { mode: 0o600 })
-    assert(systemctl(['--user', '--no-pager', '--no-ask-password', 'daemon-reload']).status === 0, 'daemon-reload failed before the old-build uninstall')
-    assertStatus(runDaemon(installation, ['uninstall']), { unit: 'none', 'unit-state': 'not-found' }, 'profile A old-build uninstall')
-    assert(existsSync(unitPathA) === false, 'a verified old-build unit must be removable by the product uninstall')
     // No unit now: the basic detached Host is still the cold-start path.
     assertStatus(runDaemon(installation, ['start']), { host: 'ready', manager: 'process', unit: 'none' },
       'profile A detached start after the unit removal')
@@ -750,34 +798,44 @@ export async function runDaemonControlOwnerAndMultiProfile({ installation, trace
       twoProfiles: true,
       crossProfileUnaffected: true,
       foreignUnitRefused: true,
-      historicalUnitAdopted: true,
-      boundedGeneratedFieldMigration: true,
-      oldBuildUninstall: true,
+      oldFormatUnitBytesPreserved: true,
       uninstallOwnerScoped: true,
     }
   } catch (error) {
     failure = error
   } finally {
-    cleanupCase(installation, trace)
-    // The second profile was provisioned by this case; clean its own unit/Host.
-    stopAndRemoveManagedUnit(second, trace)
-    killIsolatedProcesses(second.dshHome)
+    const cleanupA = cleanupCase(installation, trace)
+    const cleanupB = cleanupCase(second, trace)
+    const cleanupErrors = []
+    for (const [scopeHome, error] of [[installation.dshHome, cleanupA], [second.dshHome, cleanupB]]) {
+      if (error !== undefined) {
+        cleanupErrors.push(error)
+        retainScope?.(scopeHome, error)
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result
 }
 
 /** The admin seat serializes mutating verbs; two profiles stay independent. */
-export async function runDaemonControlConcurrentControls({ installation, trace, dshHome, tarball, targetDshVersion, workDir }) {
-  const gate = isolatedGate()
-  if (!gate.qualified) return notVerified(gate.reason)
-  if (!managerAvailable()) return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed')
+export async function runDaemonControlConcurrentControls({ installation, trace, dshHome, tarball, targetDshVersion, workDir, retainScope, recordProcessIdentity }) {
   assert(typeof tarball === 'string' && typeof targetDshVersion === 'string' && typeof workDir === 'string',
     'the concurrency case needs the lane tarball/workDir facts')
   const uid = process.getuid()
   const scopeA = profileScopeId(uid, installation.profileDir)
   const seatName = `\0dsh-pi-tui-admin-${scopeA.slice(0, 40)}`
   const second = createSplitSmokeProfile({ tarball, targetDshVersion, workDir: join(workDir, 'profile-b') })
+  const unitPathA = unitPathOf(profileUnitName('pi-tui', scopeA))
+  const unitPathB = unitPathOf(profileUnitName('pi-tui', profileScopeId(uid, second.profileDir)))
+  assert(unitDefinitionAbsent(unitPathA) && unitDefinitionAbsent(unitPathB),
+    'the concurrency case must begin with no installed units')
   let seat
   let failure
   let result
@@ -805,24 +863,46 @@ export async function runDaemonControlConcurrentControls({ installation, trace, 
       spawnDaemon(installation, ['start']),
     ])
     assert(left.status === 0 || right.status === 0, 'at least one concurrent start must succeed')
-    assert(hostPids(dshHome).length === 1, `two management starts must converge on ONE Host, saw ${String(hostPids(dshHome).length)}`)
+    const convergedHostPids = hostPids(dshHome)
+    assert(convergedHostPids.length === 1, `two management starts must converge on ONE Host, saw ${String(convergedHostPids.length)}`)
+    assert(unitDefinitionAbsent(unitPathA) && unitDefinitionAbsent(unitPathB),
+      'the independent-process concurrency case must never create a unit')
     const ready = assertStatus(runDaemon(installation, ['status']), { host: 'ready' }, 'the converged concurrent Host')
     assert(typeof ready.instance === 'string', 'the converged Host must publish an instance identity')
+    const hostPid = convergedHostPids[0]
+    assert(Number.isSafeInteger(hostPid) && hostPid > 0, 'the converged Host must have a real exact-home PID')
+    recordProcessIdentity?.({ role: 'host', pid: hostPid, instanceId: ready.instance })
+    assertStatus(runDaemon(installation, ['stop']), { host: 'stopped' }, 'the converged concurrent Host stop')
+    await waitFor(() => hostPids(dshHome).length === 0, 'the converged concurrent Host exit', 60_000)
     trace('daemon-control-concurrent-controls', { busy: busy.status, starts: [left.status, right.status] })
     result = {
       status: 'PASS',
-      scope: 'REAL_SYSTEMD_USER_L6',
+      scope: 'REAL_BASIC_DAEMON_L6',
       adminSeatBusy: true,
       crossProfileIndependent: true,
       concurrentStartsOneHost: true,
+      hostExited: true,
     }
   } catch (error) {
     failure = error
   } finally {
     if (seat !== undefined) await new Promise(resolve => seat.close(resolve))
-    cleanupCase(installation, trace)
-    stopAndRemoveManagedUnit(second, trace)
-    killIsolatedProcesses(second.dshHome)
+    const cleanupErrors = []
+    for (const outcome of cleanupDetachedScopes([
+      { unitPath: unitPathA, dshHome: installation.dshHome },
+      { unitPath: unitPathB, dshHome: second.dshHome },
+    ])) {
+      if (outcome.error !== undefined) {
+        cleanupErrors.push(outcome.error)
+        retainScope?.(outcome.dshHome, outcome.error)
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      const message = cleanupErrors.join('; ')
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(message)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${message}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result
@@ -838,10 +918,11 @@ export async function runDaemonControlConcurrentControls({ installation, trace, 
  * The fixture creates one real Agent through the official service, sends one
  * follow-up turn and holds the model stream until the Host's shutdown signal.
  */
-export async function runDaemonControlInflightStop({ installation, trace, dshHome, workDir }) {
+export async function runDaemonControlInflightStop({ installation, trace, dshHome, workDir, retainScope }) {
   const gate = isolatedGate()
   if (!gate.qualified) return notVerified(gate.reason)
   if (!managerAvailable()) return notVerified('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: systemctl --user show-environment did not succeed')
+  const admitted = admitDaemonUnit(installation)
   const proofPath = join(workDir, 'c13-inflight.jsonl')
   const sessionId = `m6-2c-inflight-${String(process.pid)}-${String(Date.now())}`
   const fixturePath = join(installation.profileDir, 'm6-2c-inflight-work.mjs')
@@ -873,7 +954,7 @@ export async function runDaemonControlInflightStop({ installation, trace, dshHom
       '',
     ].join('\n'), { mode: 0o600 })
 
-    installVerifiedUnit(installation)
+    installVerifiedUnit(installation, admitted)
     const started = runDaemon(installation, ['start'])
     assertStatus(started, { host: 'ready', manager: 'systemd' }, 'the C13 managed Host')
 
@@ -900,7 +981,7 @@ export async function runDaemonControlInflightStop({ installation, trace, dshHom
         `the C13 in-flight stop must report a stable failure code, saw: ${stopped.stderr.slice(-500)}`)
     }
     await waitFor(() => hostPids(dshHome).length === 0, 'the C13 Host exit with an in-flight turn', 60_000)
-    assert(systemctl(['--user', '--no-pager', 'is-active', profileUnitName('pi-tui', profileScopeId(process.getuid(), installation.profileDir))]).stdout.trim() !== 'active',
+    assert(systemctl(['--user', '--no-pager', 'is-active', admitted.unit]).stdout.trim() !== 'active',
       'the C13 unit must not stay active after an in-flight stop')
     // A graceful stop must abort the in-flight turn (the fixture records the
     // Host's own shutdown signal reaching the stream). A manager-enforced stop
@@ -911,8 +992,7 @@ export async function runDaemonControlInflightStop({ installation, trace, dshHom
     if (stopped.status === 0) {
       assert(aborted, 'a successful in-flight stop must abort the turn instead of letting it settle')
     }
-    // A failed stop leaves the unit in `failed`; an explicit start clears it.
-    systemctl(['--user', '--no-pager', 'reset-failed'])
+    // Explicit start is the ordinary product path after the stopped unit.
     const restarted = runDaemon(installation, ['start'])
     const after = assertStatus(restarted, { host: 'ready', manager: 'systemd' }, 'the C13 restart')
     assert(after.instance !== statusOf(started.stdout).instance, 'the C13 restart must create a new instance')
@@ -955,7 +1035,13 @@ export async function runDaemonControlInflightStop({ installation, trace, dshHom
     try { writeFileSync(patchPath, patchBefore, { mode: 0o600 }) } catch { /* best effort */ }
     try { unlinkSync(fixturePath) } catch { /* best effort */ }
     try { unlinkSync(markerPath) } catch { /* best effort */ }
-    cleanupCase(installation, trace)
+    const cleanupError = cleanupCase(installation, trace)
+    if (cleanupError !== undefined) {
+      retainScope?.(dshHome, cleanupError)
+      failure = failure === undefined
+        ? new SplitSmokeAssertionError(cleanupError)
+        : new SplitSmokeAssertionError(`${failure instanceof Error ? failure.message : String(failure)}; ${cleanupError}`)
+    }
   }
   if (failure !== undefined) throw failure
   return result

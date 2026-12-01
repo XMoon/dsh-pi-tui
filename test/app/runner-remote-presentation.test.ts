@@ -58,355 +58,200 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { Context, type Fiber } from '@deepseek-ai/cordis'
-import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
+import { type GenerateOptions, type StreamChunk, ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
-import TokenMeter from '@deepseek-ai/dsh-token-meter'
-import * as toolTodo from '@deepseek-ai/dsh-tool-todo'
-import { Config as TuiConfigSchema } from '../../src/index.ts'
 import { bundleVersion } from '../../src/client/launcher/version.ts'
 import { TuiApp } from '../../src/tui-app.ts'
-import { applyRunnerWithRuntime } from '../../src/app/bootstrap.ts'
-import type { LaunchWorkspaceVerdict } from '../../src/app/remote-process/local-workspace-equivalence.ts'
-import { statSync } from 'node:fs'
-import type { ClientReloadRequestResult, RemoteApplicationOverride, RunnerStartupSettlement } from '../../src/app/application-runtime.ts'
-import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
-import { createRemoteApplicationRuntime } from '../support/m3-inprocess/application-runtime.ts'
-import { testPromptSerializer, waitFor } from '../support/remote-application-fixture.ts'
+import type { ClientReloadRequestResult, RemoteApplicationOverride } from '../../src/app/application-runtime.ts'
+import { SessionTransitionGate } from '../../src/app/session/transition-gate.ts'
+import { waitFor } from '../support/remote-application-fixture.ts'
 import { appendHistoryRecord, historyFilePath, loadHistoryRecords } from '../../src/client/history/store.ts'
 import { FileHistorySearchSource } from '../../src/client/history/search.ts'
 import { dshHome } from '../../src/runtime/process/diagnostics.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import { VirtualTerminal } from '../support/virtual-terminal.ts'
-import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
+import { PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL, PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../src/runtime/remote/pi-tui-history-search-contract.ts'
+import {
+  launchProof,
+  mountRemotePresentationHost,
+  mountRemoteRunner,
+  scriptedTextTurn,
+  StubStreamingLlmAdapter,
+  type RemoteRunnerFixture,
+} from '../support/runner-remote-presentation-fixture.ts'
 
-process.env.NO_COLOR = ''
-process.env.FORCE_COLOR = ''
-
-/** One scripted provider turn: a single text block with a finish. */
-function* scriptedTextTurn(text: string): Generator<StreamChunk> {
-  yield { type: 'block-start', index: 0, blockType: 'text' }
-  yield { type: 'text-delta', index: 0, text }
-  yield { type: 'block-end', index: 0, block: { type: 'text', text } }
-  yield { type: 'finish', reason: { kind: 'stop' } }
-}
-
-/** The LLM endpoint stand-in: a real adapter whose stream yields real text.
- *  `hold()` keeps the turn OPEN (the Host agent stays `running`) until the
- *  returned release runs — the busy/queued/steering evidence needs a running
- *  session. */
-class StubStreamingLlmAdapter extends LlmAdapter {
-  private gate: Promise<void> | undefined
-  private openGate: (() => void) | undefined
-  private heldStreams = 0
-
-  /** How many model requests actually ENTERED the held gate (a witness that a
-   *  test asserting a held step is not merely observing `step/start`, which the
-   *  Agent can append before the model request is issued). */
-  get heldStreamCount(): number {
-    return this.heldStreams
-  }
-
-  /** Hold every subsequent turn open; returns the release. */
-  hold(): () => void {
-    this.gate = new Promise<void>(resolve => { this.openGate = resolve })
-    return () => {
-      const open = this.openGate
-      this.gate = undefined
-      this.openGate = undefined
-      open?.()
+function testGate(): { readonly promise: Promise<void>; readonly open: () => void; readonly entered: () => boolean } {
+  let settled = false
+  let open!: () => void
+  const promise = new Promise<void>(resolve => {
+    open = () => {
+      if (settled) return
+      settled = true
+      resolve()
     }
-  }
-
-  override listModels(provider: string): Promise<Array<{ provider: string; id: string; name: string }>> {
-    // The model CONTRACT is the shared fixture's: the Host default selection
-    // is `smoke/smoke` (agentDefaultModel below), so the streaming catalog
-    // must expose `smoke` — a divergent id here surfaces as a first-turn
-    // model resolution failure, not a completion list. The SECOND row
-    // (`smoke-alt`) exists for the PR5 picker tests: a directory model whose
-    // name never matches the `current` badge text, so a marker assertion
-    // cannot pass on the model name alone.
-    return Promise.resolve([
-      { provider, id: 'smoke', name: 'Smoke Model' },
-      { provider, id: 'smoke-alt', name: 'Alt Model' },
-    ])
-  }
-
-  override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    options.signal?.throwIfAborted()
-    // HOLD before the FIRST frame: the Host turn stays OPEN (the agent
-    // officially `running`) with no output until the test releases it — a
-    // hold after `block-end` would already have let the runtime settle the
-    // step. The held gate honors the CALLER's cancellation (the production
-    // LLM contract): an aborted request wakes with the abort reason instead
-    // of parking the Host teardown's whenIdle() forever.
-    const gate = this.gate
-    if (gate !== undefined) {
-      this.heldStreams += 1
-      const signal = options.signal
-      if (signal === undefined) {
-        await gate
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          const onAbort = (): void => {
-            cleanup()
-            reject(signal.reason instanceof Error ? signal.reason : new Error('LLM stream aborted'))
-          }
-          const cleanup = (): void => { signal.removeEventListener('abort', onAbort) }
-          signal.addEventListener('abort', onAbort, { once: true })
-          gate.then(() => { cleanup(); resolve() }, error => { cleanup(); reject(error) })
-        })
-      }
-    }
-    options.signal?.throwIfAborted()
-    yield* scriptedTextTurn('remote reply')
-  }
+  })
+  return { promise, open, entered: () => settled }
 }
 
-interface RemoteRunnerFixture {
-  host: Awaited<ReturnType<typeof mountRemotePresentationHost>>
-  runnerFiber: Fiber
-  vt: VirtualTerminal
-  pane?: TspPane
-  runnerApp(): unknown
-  override: RemoteApplicationOverride
-  aggregate: Awaited<ReturnType<typeof createRemoteApplicationRuntime>>
-  dispose(): Promise<void>
+async function waitForGate(gate: ReturnType<typeof testGate>, label: string): Promise<void> {
+  await waitFor(label, () => gate.entered(), 20_000)
 }
 
-/** The Host fixture: the shared rc.2 base plus the projection rows PR2 reads. */
-export async function mountRemotePresentationHost(
+/** The exact footer model cell of the remote fixture (the fullscreen pointer route). */
+function modelFooterCellOf(vt: { getViewport(): string[] }): { readonly column: number; readonly row: number } | undefined {
+  const lines = vt.getViewport()
+  for (let row = lines.length - 1; row >= Math.max(0, lines.length - 6); row -= 1) {
+    const text = lines[row]!.replace(/\x1b\[[0-9;]*m/g, '')
+    const index = text.indexOf('smoke/smoke')
+    if (index >= 0) return { column: index + 2, row }
+  }
+  return undefined
+}
+
+/** Observe the REAL official unary carrier after the Host has produced its
+ * response. Tests may withhold that actual response; they never replace the
+ * Host result with a fabricated Session identity. */
+function observeSharedFetch(
   life: TestLifecycle,
-  presetId: string,
-  options: { readonly llmAdapter?: LlmAdapter } = {},
+  observe: (pathname: string, response: Response) => Promise<Response>,
+): void {
+  const original = HostConnectionService.prototype.createSharedFetchHandler
+  HostConnectionService.prototype.createSharedFetchHandler = function patched(channel: '/api') {
+    const shared = original.call(this, channel)
+    return {
+      ...shared,
+      async fetch(request: Request, peer: never): Promise<Response> {
+        const response = await shared.fetch(request, peer)
+        return await observe(new URL(request.url).pathname, response)
+      },
+    }
+  }
+  life.defer(() => { HostConnectionService.prototype.createSharedFetchHandler = original })
+}
+
+async function seedBlankWorkspaceSessions(
+  host: Awaited<ReturnType<typeof mountRemotePresentationHost>>,
+  sessionIds: readonly string[],
+): Promise<void> {
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ attachSession(id: unknown): Promise<void> }>
+  }
+  const workspace = await registry.create(host.anchorDir)
+  for (const sessionId of sessionIds) {
+    await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke-model' } as never, { cwd: host.anchorDir })
+    await workspace.attachSession(SessionId(sessionId))
+  }
+}
+
+async function mountOfficialPeer(
+  life: TestLifecycle,
+  fixture: RemoteRunnerFixture,
+): Promise<Awaited<ReturnType<(typeof import('../support/m3-inprocess/client-runtime.ts'))['createRemoteClientRuntime']>>> {
+  const { createRemoteClientRuntime } = await import('../support/m3-inprocess/client-runtime.ts')
+  const peer = await createRemoteClientRuntime({ carrier: fixture.aggregate.wire.host.carrier })
+  life.defer(() => peer.dispose())
+  return peer
+}
+
+async function retainPeerSession(
+  peer: Awaited<ReturnType<(typeof import('../support/m3-inprocess/client-runtime.ts'))['createRemoteClientRuntime']>>,
+  sessionId: string,
 ) {
-  const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
-  // The streaming stand-in rides the shared fixture's `smoke` route; the
-  // official projection rows (TokenMeter/tool-todo) mount after the base.
-  const base = await createRemoteApplicationHostFixture(life, presetId, {
-    llmAdapter: options.llmAdapter ?? new StubStreamingLlmAdapter(),
-  })
-  await base.ctx.plugin(TokenMeter)
-  await base.ctx.plugin(toolTodo, { allowParallelInProgress: false })
-  // The `title` and `goal` projection units: the CURRENT-VALUE facts a bounded
-  // window cannot own (their source events may precede the window), so the L6
-  // fixture mounts the official rows that produce them.
-  const title = await import('@deepseek-ai/dsh-session-title')
-  await base.ctx.plugin(title.default as never, {
-    fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80,
-  } as never)
-  const goalUnit = await import('@deepseek-ai/dsh-goal')
-  await base.ctx.plugin(goalUnit.default as never, { defaultMaxGoalRounds: 5 } as never)
-  // PR4 §4/§3: the whole-log turnOutline + sessionStats projection rows —
-  // the Remote /rewind picker and /status lifetime authorities. The same
-  // official rows the production base patch mounts.
-  const turnOutline = await import('@deepseek-ai/dsh-session-turn-outline')
-  await base.ctx.plugin(turnOutline)
-  const sessionStats = await import('@deepseek-ai/dsh-session-stats')
-  await base.ctx.plugin(sessionStats)
-  return base
+  const reference = peer.sessions.retain(SessionId(sessionId), { source: 'controllerOperation' })
+  await reference.ready
+  const binding = peer.sessions.binding(SessionId(sessionId))
+  if (binding === undefined) throw new Error(`the official peer binding for ${sessionId} is absent`)
+  return { reference, binding }
 }
 
-/**
- * Mount the REAL runner with a pre-selected Remote aggregate over the real
- * Host. The runner consumes only the aggregate's selected core + the
- * presentation-source bundle — no Direct graph is ever constructed.
- */
-/** An in-process VERIFIED launch proof for composition tests. The REAL
- * classifier's evidence is validated by its own unit contract and the packed
- * OS lane; this fixture only needs a legal sessionless Workspace target. */
-function launchProof(cwd: string): LaunchWorkspaceVerdict {
-  const evidence = statSync(cwd, { bigint: true })
-  return {
-    kind: 'verified',
-    launchCwd: cwd,
-    instanceId: 'in-process-fixture-host',
-    hostPid: process.pid,
-    device: evidence.dev.toString(),
-    inode: evidence.ino.toString(),
-    revalidate: async () => true,
+function hostEventTexts(
+  host: Awaited<ReturnType<typeof mountRemotePresentationHost>>,
+  sessionId: string,
+  type: string,
+): string[] {
+  const session = host.ctx.sessions.get(SessionId(sessionId)) as unknown as {
+    snapshotEvents(): readonly { readonly type: string; readonly data?: unknown }[]
   }
+  return session.snapshotEvents().filter(event => event.type === type).map(event => JSON.stringify(event.data ?? {}))
 }
 
-export async function mountRemoteRunner(
-  life: TestLifecycle,
-  options: {
-    presetId?: string
-    resumeSessionId?: string
-    cwd?: string
-    /** A pre-seeded host fixture (the resume tests seed BEFORE the aggregate). */
-    host?: Awaited<ReturnType<typeof mountRemotePresentationHost>>
-    /** A test-provided LLM endpoint (e.g. one that can hold a turn open). */
-    llmAdapter?: LlmAdapter
-    /** Use the PRODUCTION prompt serializer (a live turn must actually
-     *  submit — the default test stand-in refuses serialization). */
-    productionSerializer?: boolean
-    /** PR5 §3.5: the launch `--preset` the startup service carries beside
-     *  `--session` (the resume launch-preset apply path). */
-    launchPresetId?: string
-    /** Extra preset ids registered on the Host roster (PR5 §3.5 needs a
-     *  second selectable preset). */
-    extraPresetIds?: readonly string[]
-    /** Invoked with the Remote presentation bundle BEFORE the runner fiber
-     *  mounts: a suite that must hold the startup hydration wraps the
-     *  presentation reader here (the runner reads it lazily at call time). */
-    beforeRunnerMount?: (
-      presentation: RemoteApplicationOverride['presentation'],
-      aggregate: Awaited<ReturnType<typeof createRemoteApplicationRuntime>>,
-    ) => void
-    /** Mount the production TSP renderer over the scripted pane instead of PiTui. */
-    renderer?: 'pi-tui' | 'tsp'
-    /** Advertise the TSP Session Browser presenter (for /sessions and /resume). */
-    sessionBrowser?: boolean
-    /** Advertise native image + blobs when the TSP renderer is selected. */
-    nativeImages?: boolean
-    /** Advertise the native chart kind when the TSP renderer is selected. */
-    nativeChart?: boolean
-    /** M4 PR4: the split Client's internal process startup settlement (the
-     *  ONE process-owned manual-reload capability). Absent keeps the Direct
-     *  pending behavior. */
-    startupSettlement?: RunnerStartupSettlement
-    /** M6 compatible-cross-build UX: the process-local daemon administration
-     *  port. A pure connection notice must never call it; a counting fake can
-     *  witness that. */
-    profileDaemonAdmin?: RemoteApplicationOverride['profileDaemonAdmin']
-    /** PR2: the public CLI Session launch intent carried by `tuiStartup`. */
-    sessionLaunch?: { readonly kind: 'lookup' | 'browse' | 'continue'; readonly query?: string }
-  } = {},
-): Promise<RemoteRunnerFixture> {
-  const presetId = options.presetId ?? 'm3-4-pr2-preset'
-  const host = options.host ?? await mountRemotePresentationHost(life, presetId, {
-    ...options.llmAdapter === undefined ? {} : { llmAdapter: options.llmAdapter },
-  })
-  for (const extra of options.extraPresetIds ?? []) {
-    await host.ctx.get('agentPresets')!.register({ id: extra, name: `preset ${extra}`, plugins: [] })
-  }
-  const cwd = options.cwd ?? host.anchorDir
-  const aggregate = await createRemoteApplicationRuntime({
-    hostContext: host.ctx,
-    waitForHostPrerequisites: async () => {},
-    ...(options.productionSerializer === true ? {} : { promptSerializer: testPromptSerializer }),
-    // The runner receives the same startup facts (M3-6 PR1): the exact
-    // `--session`/`--preset` copy the Host runner tuiStartup carries.
-    clientUiStartup: {
-      ...(options.resumeSessionId === undefined ? {} : { sessionId: options.resumeSessionId }),
-      ...(options.launchPresetId === undefined ? {} : { presetId: options.launchPresetId }),
-    },
-  })
-  life.defer(() => aggregate.selected.disposeTransport().catch(() => {}))
-  if (options.sessionLaunch !== undefined) {
-    // The split Client process mounts and awaits its official Client domains
-    // BEFORE the runner starts; this in-process fixture creates the aggregate
-    // asynchronously, so wait for the SAME official Client session-list baseline
-    // before handing the runner the CLI launch intent. This is fixture setup,
-    // not a second read: the adapter's own `list()` below still performs the
-    // one production read under the runner's lifecycle signal.
-    const deadline = Date.now() + 20_000
-    for (;;) {
-      const rows = await aggregate.selected.backend.sessionReader.list(undefined)
-      if (rows !== undefined) break
-      if (Date.now() > deadline) throw new Error('timed out waiting for the official Client session-list baseline')
-      await new Promise<void>(resolve => setTimeout(resolve, 20))
-    }
-  }
+async function waitForHostText(
+  host: Awaited<ReturnType<typeof mountRemotePresentationHost>>,
+  sessionId: string,
+  type: string,
+  text: string,
+): Promise<void> {
+  await waitFor(`the official Host ${type} for ${text}`, () =>
+    hostEventTexts(host, sessionId, type).some(value => value.includes(text)), 20_000)
+}
 
-  const vt = new VirtualTerminal(100, 30)
-  let pane: TspPane | undefined
-  const previousRenderer = process.env.DSH_PI_TUI_RENDERER
-  life.defer(() => {
-    if (previousRenderer === undefined) delete process.env.DSH_PI_TUI_RENDERER
-    else process.env.DSH_PI_TUI_RENDERER = previousRenderer
-  })
-  if (options.renderer === 'tsp') {
-    pane = installTspPane({
-      nativeImages: options.nativeImages,
-      nativeChart: options.nativeChart,
-      sessionBrowser: options.sessionBrowser,
+function countOfficialSessionCalls(life: TestLifecycle, fixture: RemoteRunnerFixture): {
+  readonly creates: unknown[]
+  readonly retains: unknown[]
+  readonly createFailures: unknown[]
+} {
+  const sessions = fixture.aggregate.wire.client.sessions as unknown as {
+    create(options?: unknown): Promise<string>
+    retain(target: unknown, options: unknown): unknown
+  }
+  const creates: unknown[] = []
+  const retains: unknown[] = []
+  const createFailures: unknown[] = []
+  const originalCreate = sessions.create
+  const originalRetain = sessions.retain
+  sessions.create = function countedCreate(this: unknown, options?: unknown): Promise<string> {
+    creates.push(options)
+    return originalCreate.call(this, options).catch(error => {
+      createFailures.push(error)
+      throw error
     })
-    life.defer(() => pane?.restore())
-    process.env.DSH_PI_TUI_RENDERER = 'tsp'
-  } else {
-    const restoreTerminal = await import('../support/runner-harness.ts').then(m => m.installVirtualProcessTerminal(vt))
-    life.defer(restoreTerminal)
   }
-
-  // The runner mounts on the SAME Host Context (the production shape: the
-  // TUI is a Host plugin row; the Remote graph composes beside it in this
-  // same process). A separate Context would starve the runner of the Host
-  // services its startup consumes (agents/sessions/commands/loader).
-  const runnerCtx = host.ctx
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = host.workRoot
+  sessions.retain = function countedRetain(this: unknown, target: unknown, options: unknown): unknown {
+    retains.push({ target, options })
+    return originalRetain.call(this, target, options)
+  }
   life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
+    sessions.create = originalCreate
+    sessions.retain = originalRetain
   })
+  return { creates, retains, createFailures }
+}
 
-  runnerCtx.provide('appExit', (code: number) => { void code })
-  runnerCtx.provide(TUI_STARTUP_SERVICE, {
-    sessionId: options.resumeSessionId,
-    ...(options.launchPresetId === undefined ? {} : { presetId: options.launchPresetId }),
-    ...(options.sessionLaunch === undefined ? {} : { sessionLaunch: options.sessionLaunch }),
-    shippedPresetRoot: host.workRoot,
-  })
-  const override: RemoteApplicationOverride = {
-    selected: aggregate.selected,
-    presentation: aggregate.presentation,
-    extensionService: aggregate.clientUi.extensionService,
-    ...(options.profileDaemonAdmin === undefined ? {} : { profileDaemonAdmin: options.profileDaemonAdmin }),
-  }
-  const aggregateRef = aggregate
-  // The mounted TuiApp instance, captured exactly like the Direct runner
-  // suites' probe (a `start()` patch pushing `this`) — installed BEFORE the
-  // runner fiber so the surface's `startProcessTui` call lands inside it.
-  const apps: unknown[] = []
-  const originalStart = TuiApp.prototype.start
-  TuiApp.prototype.start = function patchedStart(this: unknown) {
-    apps.push(this)
-    return originalStart.call(this)
-  }
-  life.defer(() => { TuiApp.prototype.start = originalStart })
-  options.beforeRunnerMount?.(override.presentation, aggregate)
-  const runnerFiber = runnerCtx.plugin(pluginCtx => {
-    applyRunnerWithRuntime(
-      pluginCtx,
-      TuiConfigSchema({ fullscreen: 'off', sessionId: options.resumeSessionId } as never),
-      override,
-      options.startupSettlement,
-      // The REAL classifier is proven by its own unit contract and the packed
-      // OS lane; this in-process composition only needs a sessionless first
-      // create to have a legal Host Workspace target.
-      launchProof(process.cwd()),
-    )
-  })
-  await runnerFiber
-  // Let the startup composition settle (mount + initial hydration).
-  await waitFor('remote runner mount', () => pane === undefined
-    ? vt.getViewport().join('').length > 0
-    : pane.frameCount() > 0, 20_000)
-  const dispose = async (): Promise<void> => {
-    await runnerFiber.dispose()
-  }
-  life.defer(dispose)
-  return {
-    host,
-    runnerFiber,
-    vt,
-    ...(pane === undefined ? {} : { pane }),
-    runnerApp: (): unknown => apps.at(-1),
-    override,
-    /** The Remote application aggregate (the official Client faces for
-     *  test-driven official gestures, e.g. beginSubmission). */
-    aggregate: aggregateRef,
-    dispose,
-  }
+function mountedEditor(fixture: RemoteRunnerFixture): {
+  setDraft(text: string): void
+  getDraft(): string
+  getInputHistory(): readonly string[]
+  submitDraft(request?: 'enter'): void
+  notifyTextForTest(): string
+} {
+  return fixture.runnerApp() as unknown as ReturnType<typeof mountedEditor>
+}
+
+async function openCurrentWorkspace(fixture: RemoteRunnerFixture, draft: string): Promise<void> {
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/sessions')
+  editor.submitDraft()
+  await waitFor('the real Session Workspace opens', () =>
+    fixture.vt.getViewport().join('\n').includes('Sessions ·'), 20_000)
+  editor.setDraft(draft)
+  await fixture.vt.waitForRender()
+}
+
+async function activateCurrentFolderNew(fixture: RemoteRunnerFixture): Promise<void> {
+  fixture.vt.sendInput('\x1b[H')
+  await fixture.vt.waitForRender()
+  fixture.vt.sendInput('\x1b[B')
+  await fixture.vt.waitForRender()
+  fixture.vt.sendInput('\x1b[C')
+  await fixture.vt.waitForRender()
+  fixture.vt.sendInput('\r')
+  await fixture.vt.waitForRender()
 }
 
 /** Seed one completed durable turn on the REAL Host session. */
@@ -583,18 +428,17 @@ test('a Remote Full Find with the official complete window says only Loaded hist
   assert.ok(!frame.includes('earlier history not searched'), 'hasMore=false adds no earlier-history suffix')
 })
 
-test('the resumed Remote startup keeps input accepted while its hydration read is held', async (t) => {
-  // The Remote startup resume awaits `remote.read` AFTER the terminal is already
-  // accepting input. A submission accepted in that window is owned by the
-  // resumed Session, and its own persistence is ordered behind the hydration
-  // continuation — so the reseed provably reads a snapshot WITHOUT it. The
-  // editor-recall scope must keep it, while the submission that did persist is
-  // never doubled, and the late row must land under the SAME Session.
+test('the resumed Remote startup accepts and recalls an input while its hydration read is held', async (t) => {
+  // The Remote startup resume awaits `remote.read` AFTER the terminal already
+  // accepts input. Feature History PR2-A makes that window harmless for ↑/↓:
+  // the ACCEPTED submission is committed to the Client process memory, and the
+  // hydration commit never reseeds it from a history file — the same-text disk
+  // row written by the legacy Ctrl+R writer is not a recall source.
   const life = testLifecycle(t)
   const mainId = 'm3-4-pr2-remote-startup-window'
   const hostPreset = 'm3-4-pr2-preset'
-  const host = await mountRemotePresentationHost(life, hostPreset)
-  await host.harness.create(SessionId(mainId), undefined, { cwd: host.anchorDir })
+  const host = await mountRemotePresentationHost(life, hostPreset, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
   {
     const session = host.ctx.sessions.get(SessionId(mainId)) as unknown as {
       append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
@@ -620,25 +464,17 @@ test('the resumed Remote startup keeps input accepted while its hydration read i
   let releaseRead!: () => void
   const readGate = new Promise<void>(resolve => { releaseRead = resolve })
   let gated = false
-  let historyReadEntered = false
-  let releaseHistoryRead!: () => void
-  const historyReadGate = new Promise<void>(resolve => { releaseHistoryRead = resolve })
-  let historyGated = false
+  // Negative control: the Split Client never executes the Direct cold
+  // cross-cwd recall read — at boot, at hydration, or from the settlement.
+  const coldReads: string[] = []
   const realHistoryRead = FileHistorySearchSource.prototype.readSessionRecall
-  FileHistorySearchSource.prototype.readSessionRecall = async function gatedHistoryRead(
+  FileHistorySearchSource.prototype.readSessionRecall = async function countedColdRead(
     this: FileHistorySearchSource,
     sessionId: string,
     signal?: AbortSignal,
   ) {
-    if (historyGated) return realHistoryRead.call(this, sessionId, signal)
-    historyGated = true
-    // The REAL cold read completes first (its snapshot is exactly what
-    // production would carry); the gate then holds its RESULT so the terminal
-    // keeps accepting input while the hydration continuation is still pending.
-    const captured = await realHistoryRead.call(this, sessionId, signal)
-    historyReadEntered = true
-    await historyReadGate
-    return captured
+    coldReads.push(sessionId)
+    return realHistoryRead.call(this, sessionId, signal)
   }
   life.defer(() => { FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead })
   const fixture = await mountRemoteRunner(life, {
@@ -647,13 +483,11 @@ test('the resumed Remote startup keeps input accepted while its hydration read i
     host,
     productionSerializer: true,
     beforeRunnerMount: (presentation) => {
-      // The boot recall reads the CLIENT cwd's history file (the launch cwd), not
-      // the Host workspace's: a FOREIGN Session's row is already there, and a live
-      // owner IS current (the resume published before this mount), so ↑ must never
-      // be seeded with other Sessions' rows.
+      // The legacy Ctrl+R writer's data for this exact Session already exists
+      // on disk; the process recall must not import it.
       appendHistoryRecord(
         historyFilePath(dshHome(process.env), process.cwd()),
-        { v: 2, content: 'foreign client-cwd prompt', cwd: process.cwd(), ts: Date.now(), sessionId: 'session-foreign-earlier' },
+        { v: 2, content: 'disk-only client-cwd prompt', cwd: process.cwd(), ts: Date.now(), sessionId: mainId },
         undefined,
       )
       const reader = presentation.presentationReader as unknown as {
@@ -664,10 +498,8 @@ test('the resumed Remote startup keeps input accepted while its hydration read i
         if (gated) return real.call(reader, sessionId, signal)
         gated = true
         // The REAL read completes first (its wire round trip is exactly what
-        // production awaits); the gate then holds its RESULT, so releasing it
-        // resumes the hydration continuation immediately — the same
-        // "hydration still pending while the terminal accepts input" window a
-        // slow production read produces.
+        // production awaits); the gate then holds its RESULT, so the terminal
+        // keeps accepting input while the hydration continuation is pending.
         const captured = await real.call(reader, sessionId, signal)
         readEntered = true
         await readGate
@@ -675,215 +507,1605 @@ test('the resumed Remote startup keeps input accepted while its hydration read i
       }
     },
   })
-  // Bounded readiness: a startup read that never runs (or a first persist that
-  // never lands) fails this test instead of parking it.
+  // Bounded readiness: a startup read that never runs fails this test instead
+  // of parking it.
   await waitFor('the held startup read to be entered', () => readEntered, 20_000)
+  const editor = fixture.runnerApp() as unknown as {
+    getDraft(): string
+    getInputHistory(): readonly string[]
+  }
+  const diskFile = historyFilePath(dshHome(process.env), process.cwd())
+  const diskBefore = readFileSync(diskFile)
+  try {
+    assert.deepEqual([...editor.getInputHistory()], [],
+      'a new Client process recall starts empty even though a disk row exists')
+
+    // A REAL keyboard submission while the hydration read is still held.
+    fixture.vt.sendInput('first remote prompt')
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitFor('the accepted input is recalled from the process memory', () =>
+      [...editor.getInputHistory()].includes('first remote prompt'), 20_000)
+    assert.ok(readFileSync(diskFile).equals(diskBefore),
+      'the Remote submission wrote no Client history file (Feature History PR2-B)')
+
+    // Release the official read: the hydration commits the transcript and must
+    // NOT reseed or clear the recall list.
+    releaseRead()
+    await waitFor('the resumed hydration committed the transcript', () =>
+      fixture.vt.getViewport().join('').includes('earlier remote answer'), 20_000)
+    // PR2-C: the resumed hydration schedules the Host recall seed of THIS
+    // Session. The local acceptance stays first; the accepted remote turn is
+    // merged from the official Host corpus (never from a Client history file).
+    await waitFor('the Host seed commits the resumed Session recall', () =>
+      [...editor.getInputHistory()].includes('earlier remote turn'), 20_000)
+    assert.deepEqual([...editor.getInputHistory()], ['first remote prompt', 'earlier remote turn'],
+      'local accepted input first, then the Host seed; no Client file row')
+    assert.deepEqual(coldReads, [], 'the Split Client never runs the Direct cold cross-cwd recall read')
+
+    // The REAL ↑ sink recalls the acceptance-boundary input.
+    fixture.vt.sendInput('\x1b[A')
+    await waitFor('the real ↑ sink recalls the accepted input', () =>
+      editor.getDraft() === 'first remote prompt', 5_000)
+  } finally {
+    releaseRead()
+    FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead
+    await fixture.dispose()
+  }
+})
+
+test('a resumed Remote Session recalls only this process\'s accepted inputs, never disk rows', async (t) => {
+  const life = testLifecycle(t)
+  const mainId = 'm3-4-r11-process-pitui'
+  const otherId = 'm3-4-r11-process-pitui-b'
+  const presetId = 'm3-4-r11-process-pitui-preset'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  await host.harness.create(SessionId(otherId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  const appendOf = (id: string) => host.ctx.sessions.get(SessionId(id)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+    snapshotEvents(): Array<{ type: string; data: unknown }>
+  }
+  seedTurns(appendOf(mainId), 1, 1, 'resume')
+  seedTurns(appendOf(otherId), 1, 1, 'switch')
+  // The OLD cold-seed data: rows for the SAME Session in two cwds. A resumed
+  // Session used to import these; the process recall must not.
+  const currentFile = historyFilePath(host.workRoot, host.anchorDir)
+  mkdirSync(dirname(currentFile), { recursive: true })
+  appendHistoryRecord(currentFile, { v: 2, content: 'current cwd disk row', cwd: host.anchorDir, ts: 10, sessionId: mainId }, undefined)
+  const otherFile = historyFilePath(host.workRoot, '/client-other-cwd')
+  mkdirSync(dirname(otherFile), { recursive: true })
+  appendHistoryRecord(otherFile, { v: 2, content: 'other cwd disk row', cwd: '/client-other-cwd', ts: 20, sessionId: mainId }, undefined)
+  const coldReads: string[] = []
+  const realHistoryRead = FileHistorySearchSource.prototype.readSessionRecall
+  FileHistorySearchSource.prototype.readSessionRecall = async function countedColdRead(
+    this: FileHistorySearchSource,
+    sessionId: string,
+    signal?: AbortSignal,
+  ) {
+    coldReads.push(sessionId)
+    return realHistoryRead.call(this, sessionId, signal)
+  }
+  life.defer(() => { FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead })
+  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: mainId, host, productionSerializer: true })
   const editor = fixture.runnerApp() as unknown as {
     setDraft(text: string): void
     submitDraft(): void
     getDraft(): string
     getInputHistory(): readonly string[]
-    resetInputHistory(entries: readonly string[], owner?: string): void
   }
-  // Capture what the resumed Session's hydration reseed commits.
-  assert.ok(!editor.getInputHistory().includes('foreign client-cwd prompt'),
-    `the boot recall of the client cwd must not back a live owner: ${JSON.stringify(editor.getInputHistory())}`)
-  const commits: { readonly entries: readonly string[]; readonly recall: readonly string[] }[] = []
-  const originalReset = editor.resetInputHistory.bind(editor)
-  editor.resetInputHistory = ((entries: readonly string[], owner?: string) => {
-    originalReset(entries, owner)
-    // The recall EXACTLY as this commit left it: the decisive moment, before
-    // any later append can repair it.
-    commits.push({ entries: [...entries], recall: [...editor.getInputHistory()] })
-  }) as typeof editor.resetInputHistory
-  const historyFile = historyFilePath(host.workRoot, host.anchorDir)
-  const ownersOf = (text: string): readonly (string | undefined)[] => loadHistoryRecords(historyFile)
-    .filter(row => row.content === text).map(row => row.sessionId)
+  const viewport = (): string => fixture.vt.getViewport().join('\n')
+  const userRowsFor = (sessionId: string, text: string): number => appendOf(sessionId).snapshotEvents()
+    .filter(event => event.type === 'user/message' && JSON.stringify(event.data).includes(text)).length
   try {
+    await waitFor('the resumed Session hydrated', () => viewport().includes('resume answer 1'), 20_000)
+    await waitFor('the Host seed commits the resumed Session recall', () =>
+      [...editor.getInputHistory()].includes('resume prompt 1'), 20_000)
+    assert.deepEqual([...editor.getInputHistory()], ['resume prompt 1'],
+      'the resumed Session seeds ITS OWN accepted Host history, never a Client file row')
+    assert.deepEqual(coldReads, [], 'the Split Client never runs the Direct cold cross-cwd recall read')
 
-  // The first submission persists BEFORE the held hydration commits.
-  editor.setDraft('first remote prompt')
-  editor.submitDraft()
-  await waitFor('the first submission persisted under the resumed Session', () =>
-    ownersOf('first remote prompt').includes(mainId), 20_000)
+    // The official Host seed reaches the REAL ↑ sink before any local entry.
+    fixture.vt.sendInput('\x1b[A')
+    await waitFor('↑ recalls the Host-seeded row', () => editor.getDraft() === 'resume prompt 1', 5_000)
+    fixture.vt.sendInput('\x1b[B')
+    await waitFor('↓ returns to the empty bookmarked draft', () => editor.getDraft() === '', 5_000)
 
-  // Release the transport read; the hydration then starts its COLD HISTORY
-  // read, whose completed snapshot this test holds so the window stays open.
-  releaseRead()
-  await waitFor('the held cold history read to be entered', () => historyReadEntered, 20_000)
-  // Accept the second submission while the history snapshot (captured before
-  // it) is still parked: its persistence continuation is queued behind the
-  // released hydration continuation.
-  editor.setDraft('pending remote prompt')
-  editor.submitDraft()
-  releaseHistoryRead()
-  await waitFor('the resumed hydration committed', () => commits.length > 0, 20_000)
-  // The reseed that commits while the second submission's row is still absent
-  // from the file: its snapshot carries the persisted submission only …
-  const first = commits[0]!
-  assert.deepEqual(first.entries, ['first remote prompt'],
-    `the snapshot carries the persisted submission only: ${JSON.stringify(first.entries)}`)
-  assert.equal(first.entries.includes('pending remote prompt'), false,
-    'the accepted-but-unpersisted submission is NOT in the snapshot')
-  // PR2: the second submission's recall occurrence completes at its Host
-  // ACCEPTANCE, which follows the write — so the hydration commit that runs
-  // first legitimately carries only the persisted submission, while the
-  // pending one is still the LIVE DRAFT (held) at that moment.
-  assert.deepEqual(first.recall, ['first remote prompt'],
-    `the hydration commit carries the persisted submission only: ${JSON.stringify(first.recall)}`)
-  await waitFor('the pending submission accepted', () => editor.getDraft() === '', 20_000)
-  assert.deepEqual([...editor.getInputHistory()], ['pending remote prompt', 'first remote prompt'],
-    'the acceptance-boundary recall keeps the pending submission and never doubles the persisted one')
+    // A REAL keyboard submission into the resumed Session (the production
+    // admission/writer path, never a store seed).
+    const submitted = 'live process prompt'
+    fixture.vt.sendInput(submitted)
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitFor('the accepted input is recalled from the process memory', () =>
+      [...editor.getInputHistory()].includes(submitted), 20_000)
+    assert.equal(editor.getDraft(), '', 'the accepted commit cleared the composer')
 
-  // The late append lands under the SAME Session after the reseed, and the
-  // recall is unchanged by it (its occurrence is already represented).
-  await waitFor('the pending submission persists after the reseed', () =>
-    ownersOf('pending remote prompt').includes(mainId), 20_000)
-  assert.deepEqual([...editor.getInputHistory()], ['pending remote prompt', 'first remote prompt'],
-    'the late append never re-adds an already-recalled occurrence')
+    await waitFor('the accepted prompt reaches the Host durable log', () =>
+      userRowsFor(mainId, submitted) === 1, 20_000)
+    // ↑ recalls the text into the composer and NEVER submits it.
+    fixture.vt.sendInput('\x1b[A')
+    await waitFor('↑ recalls the process input', () => editor.getDraft() === submitted, 5_000)
+    assert.equal(userRowsFor(mainId, submitted), 1, 'a recalled draft is never submitted by ↑')
+    fixture.vt.sendInput('\x1b[B')
+    await waitFor('↓ restores the empty draft before the carrier rollover', () => editor.getDraft() === '', 5_000)
 
-  // The REAL ↑ sink recalls the input accepted during the held read.
-  fixture.vt.sendInput('\x1b[A')
-  await waitFor('↑ recalls the input accepted during the held read', () =>
-    editor.getDraft() === 'pending remote prompt', 5_000)
+    // DECISIVE source → sink chain: the accepted submission is durable in the
+    // Host with an official request correlation; a reconnect DISCARDS the local
+    // copy and re-seeds the SAME text through the private Host recall read.
+    const acceptedRpcId = appendOf(mainId).snapshotEvents()
+      .flatMap(event => event.type === 'agent/inbox/spliced'
+        ? ((event.data as { inserted?: Array<{ source?: { rpcId?: string } }> }).inserted ?? [])
+        : [])
+      .map(message => message.source?.rpcId)
+      .filter((rpcId): rpcId is string => typeof rpcId === 'string' && rpcId !== '')
+      .at(-1)
+    assert.equal(typeof acceptedRpcId, 'string', 'the accepted Host occurrence carries the official rpcId')
+    const connection = fixture.aggregate.wire.client.connection as unknown as { reconnect(): void }
+    connection.reconnect()
+    await waitFor('the reconnect re-seeds the accepted input from the Host', () =>
+      [...editor.getInputHistory()].includes(submitted), 20_000)
+    assert.deepEqual([...editor.getInputHistory()], [submitted, 'resume prompt 1'],
+      'the local copy was discarded; the Host seed supplies the accepted occurrence once, newest first')
+    fixture.vt.sendInput('\x1b[A')
+    await waitFor('↑ recalls the re-seeded Host occurrence', () => editor.getDraft() === submitted, 5_000)
+    fixture.vt.sendInput('\x1b[B')
+    await waitFor('↓ returns to the empty bookmarked draft', () => editor.getDraft() === '', 5_000)
+
+    // A real Session switch through the mounted command registry: the process
+    // list survives, and the outgoing draft/bookmark is not restored into the
+    // new Session.
+    editor.setDraft(`/resume ${otherId}`)
+    editor.submitDraft()
+    await waitFor('Session B hydrated', () => viewport().includes('switch answer 1'), 20_000)
+    await waitFor('Session B Host seed replaces A\'s scope', () =>
+      [...editor.getInputHistory()].includes('switch prompt 1'), 20_000)
+    const afterSwitch = [...editor.getInputHistory()]
+    assert.deepEqual(afterSwitch, ['switch prompt 1'],
+      'after publication only B\'s local/Host scope remains: A\'s list and the sessionless switch command are not imported')
+    assert.equal(afterSwitch.includes(submitted), false, 'A input never paints in B')
+    assert.equal(afterSwitch.includes(`/resume ${otherId}`), false, 'a sessionless command is not imported into B')
+    assert.equal(afterSwitch.includes('current cwd disk row'), false, 'no disk row ever joins the list')
+    assert.equal(afterSwitch.includes('other cwd disk row'), false, 'no other-cwd disk row either')
+    assert.equal(editor.getDraft(), '', 'no old draft is restored into the new Session')
+
+    // A reconnect on Session B is a NEW carrier: B's scope clears and re-seeds
+    // from the SAME trusted Host history, never from A and never from a file.
+    connection.reconnect()
+    await waitFor('the reconnect re-hydrated Session B', () => viewport().includes('switch answer 1'), 20_000)
+    await waitFor('the new carrier re-seeds the same Session', () =>
+      [...editor.getInputHistory()].includes('switch prompt 1'), 20_000)
+    assert.deepEqual([...editor.getInputHistory()], afterSwitch,
+      'a reconnect on the SAME Session re-seeds the same trusted Host history')
+    fixture.vt.sendInput('\x1b[A')
+    await waitFor('↑ still recalls B\'s accepted input after the reconnect', () =>
+      editor.getDraft() === 'switch prompt 1', 5_000)
+    assert.deepEqual(coldReads, [], 'no reconnect path reads a history file for recall')
   } finally {
-    // Never leave the startup hydration parked, whatever failed above.
-    releaseRead()
-    releaseHistoryRead()
     FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead
+    await fixture.dispose()
   }
 })
 
-test('a resumed Remote Session recalls cross-cwd history through the real PiTui runner editor', async (t) => {
+test('the mounted Client namespace carries the recall descriptor end-to-end with official correlation', async (t) => {
   const life = testLifecycle(t)
-  const mainId = 'm3-4-r11-cross-cwd-pitui'
-  const presetId = 'm3-4-r11-cross-cwd-preset'
-  const host = await mountRemotePresentationHost(life, presetId)
-  await host.harness.create(SessionId(mainId), undefined, { cwd: host.anchorDir })
-  const currentFile = historyFilePath(host.workRoot, host.anchorDir)
-  mkdirSync(dirname(currentFile), { recursive: true })
-  appendHistoryRecord(currentFile, { v: 2, content: 'current cwd row', cwd: host.anchorDir, ts: 10, sessionId: mainId }, undefined)
-  const otherFile = historyFilePath(host.workRoot, '/client-other-cwd')
-  mkdirSync(dirname(otherFile), { recursive: true })
-  appendHistoryRecord(otherFile, { v: 2, content: 'other cwd newest', cwd: '/client-other-cwd', ts: 20, sessionId: mainId }, undefined)
-  appendHistoryRecord(otherFile, { v: 2, content: 'foreign session row', cwd: '/client-other-cwd', ts: 30, sessionId: 'session-foreign' }, undefined)
-  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: mainId, host })
-  const editor = fixture.runnerApp() as unknown as {
-    setDraft(text: string): void
-    getDraft(): string
-    getInputHistory(): readonly string[]
-  }
+  const mainId = 'm3-4-pr2c-l5-recall'
+  const presetId = 'm3-4-pr2c-l5-recall-preset'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: mainId, host, productionSerializer: true })
+  const namespace = (fixture.aggregate.wire.client.remote as unknown as {
+    readonly piTuiHistorySearch: {
+      readSessionRecall(
+        request: { readonly sessionId: string },
+        signal?: AbortSignal,
+      ): Promise<{ readonly ok: boolean; readonly value?: unknown; readonly error?: unknown }>
+    }
+  }).piTuiHistorySearch
   try {
-    await waitFor('the cross-cwd cold seed reaches the real runner recall', () =>
-      [...editor.getInputHistory()].includes('other cwd newest'), 10_000)
-    assert.ok(!editor.getInputHistory().includes('foreign session row'),
-      'another Session never leaks into the resumed recall')
-    editor.setDraft('')
-    fixture.vt.sendInput('\x1b[A')
-    await waitFor('the first ↑ recalls the other cwd row', () => editor.getDraft() === 'other cwd newest', 5_000)
-    fixture.vt.sendInput('\x1b[A')
-    await waitFor('the second ↑ recalls the current cwd row', () => editor.getDraft() === 'current cwd row', 5_000)
+    await waitFor('the resumed Session hydrated', () => fixture.vt.getViewport().join('').length > 0, 20_000)
+    // ONE official Host admission carrying the real requestId the Client sent.
+    await host.ctx.sessionController.prompt({
+      requestId: 'req-l5-recall' as never,
+      sessionId: SessionId(mainId),
+      mode: 'queue',
+      content: [{ type: 'text', text: 'l5 recall official correlation' }] as never,
+    }, new AbortController().signal)
+    let answer: { readonly ok: boolean; readonly value?: unknown; readonly error?: unknown } | undefined
+    const started = Date.now()
+    while (Date.now() - started < 20_000) {
+      answer = await namespace.readSessionRecall({ sessionId: mainId })
+      if (answer.ok && (answer.value as { kind?: string }).kind === 'ready') break
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.equal(answer?.ok, true, `the real Client wire must answer: ${JSON.stringify(answer?.error)}`)
+    const value = answer?.value as {
+      kind: string
+      sessionId: string
+      items: Array<{ messageId: string; rpcId?: string; text: string }>
+    }
+    assert.equal(value.kind, 'ready', JSON.stringify(value))
+    assert.equal(value.sessionId, mainId)
+    assert.deepEqual(value.items.map(item => [item.text, item.rpcId]), [
+      ['l5 recall official correlation', 'req-l5-recall'],
+    ], 'the mounted Client namespace carries the exact official rpcId and original text')
   } finally {
     await fixture.dispose()
   }
 })
 
-test('a resumed Remote Session recalls cross-cwd history through the real TSP runner composer', async (t) => {
+test('a Host seed for A released after B publication never appends A to the current scope', async (t) => {
   const life = testLifecycle(t)
-  const mainId = 'm3-4-r11-cross-cwd-tsp'
-  const presetId = 'm3-4-r11-cross-cwd-tsp-preset'
-  const host = await mountRemotePresentationHost(life, presetId)
-  await host.harness.create(SessionId(mainId), undefined, { cwd: host.anchorDir })
+  const mainId = 'm3-4-pr2c-late-seed-a'
+  const otherId = 'm3-4-pr2c-late-seed-b'
+  const presetId = 'm3-4-pr2c-late-seed-preset'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  await host.harness.create(SessionId(otherId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  const appendOf = (id: string) => host.ctx.sessions.get(SessionId(id)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+  }
+  seedTurns(appendOf(mainId), 1, 1, 'late-a')
+  seedTurns(appendOf(otherId), 1, 1, 'late-b')
+  let seedReadEntered = false
+  let releaseSeed!: () => void
+  const seedGate = new Promise<void>(resolve => { releaseSeed = resolve })
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: (presentation) => {
+      const port = presentation.historySearch as unknown as {
+        readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+      }
+      const real = port.readSessionRecall
+      port.readSessionRecall = async function heldSeed(
+        this: unknown,
+        request: { readonly sessionId: string },
+        signal: AbortSignal,
+      ): Promise<unknown> {
+        const answer = await real.call(this, request, signal)
+        if (request.sessionId !== mainId) return answer
+        seedReadEntered = true
+        await seedGate
+        return answer
+      }
+    },
+  })
+  const editor = fixture.runnerApp() as unknown as {
+    setDraft(text: string): void
+    submitDraft(): void
+    getInputHistory(): readonly string[]
+  }
+  try {
+    await waitFor('A\'s seed read is held', () => seedReadEntered, 20_000)
+    assert.deepEqual([...editor.getInputHistory()], [], 'the held read is not visible yet')
+
+    // A REAL publication A → B. B's own seed commits while A's answer is held.
+    editor.setDraft(`/resume ${otherId}`)
+    editor.submitDraft()
+    await waitFor('B\'s Host seed commits', () =>
+      [...editor.getInputHistory()].includes('late-b prompt 1'), 20_000)
+    assert.deepEqual([...editor.getInputHistory()], ['late-b prompt 1'])
+
+    // Release the OLD carrier/Session answer. It must not append A's rows.
+    releaseSeed()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.deepEqual([...editor.getInputHistory()], ['late-b prompt 1'],
+      'a late A seed cannot mutate the current B scope')
+    assert.equal([...editor.getInputHistory()].includes('late-a prompt 1'), false)
+  } finally {
+    releaseSeed()
+    await fixture.dispose()
+  }
+})
+
+test('an unavailable recall read leaves the current local recall intact', async (t) => {
+  const life = testLifecycle(t)
+  const mainId = 'm3-4-pr2c-unavailable-recall'
+  const presetId = 'm3-4-pr2c-unavailable-recall-preset'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  seedTurns(host.ctx.sessions.get(SessionId(mainId)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+  }, 1, 1, 'unavailable')
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: (presentation) => {
+      const port = presentation.historySearch as unknown as {
+        readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+      }
+      port.readSessionRecall = async () => ({ kind: 'unavailable', reason: 'service-missing' })
+    },
+  })
+  const editor = fixture.runnerApp() as unknown as {
+    getDraft(): string
+    getInputHistory(): readonly string[]
+  }
+  try {
+    await waitFor('the resumed Session hydrated', () => fixture.vt.getViewport().join('').length > 0, 20_000)
+    const submitted = 'local survives an unavailable seed'
+    fixture.vt.sendInput(submitted)
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitFor('the local accepted input is recalled despite the unavailable seed', () =>
+      [...editor.getInputHistory()].includes(submitted), 20_000)
+    assert.deepEqual([...editor.getInputHistory()], [submitted],
+      'the unavailable Host read contributes nothing and never clears the local list')
+    fixture.vt.sendInput('\x1b[A')
+    await waitFor('↑ recalls the local input', () => editor.getDraft() === submitted, 5_000)
+  } finally {
+    await fixture.dispose()
+  }
+})
+
+test('a carrier rollover retires the outgoing recall mirror before an unavailable new seed', async (t) => {
+  const life = testLifecycle(t)
+  const mainId = 'm3-4-pr2c-rollover-clear'
+  const presetId = 'm3-4-pr2c-rollover-clear-preset'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  seedTurns(host.ctx.sessions.get(SessionId(mainId)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+  }, 1, 1, 'rollover')
+  let unavailable = false
+  let recallPort: {
+    readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+  } | undefined
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: (presentation) => {
+      const port = presentation.historySearch as unknown as NonNullable<typeof recallPort>
+      const real = port.readSessionRecall
+      recallPort = port
+      port.readSessionRecall = async function heldScope(
+        this: unknown,
+        request: { readonly sessionId: string },
+        signal: AbortSignal,
+      ): Promise<unknown> {
+        if (unavailable) return { kind: 'unavailable', reason: 'service-missing' }
+        return await real.call(this, request, signal)
+      }
+    },
+  })
+  const editor = fixture.runnerApp() as unknown as {
+    getDraft(): string
+    getInputHistory(): readonly string[]
+  }
+  const viewport = (): string => fixture.vt.getViewport().join('\n')
+  try {
+    await waitFor('the original carrier seeded its Session', () =>
+      [...editor.getInputHistory()].includes('rollover prompt 1'), 20_000)
+    fixture.vt.sendInput('\x1b[A')
+    await waitFor('the original mirror recalls its Host row', () =>
+      editor.getDraft() === 'rollover prompt 1', 5_000)
+    fixture.vt.sendInput('\x1b[B')
+    await waitFor('the original browse returns to the empty draft', () => editor.getDraft() === '', 5_000)
+
+    // The NEW carrier's read is unavailable: the root scope clears at the
+    // generation/init boundary, and the mounted editor must follow at once.
+    assert.ok(recallPort !== undefined)
+    unavailable = true
+    const connection = fixture.aggregate.wire.client.connection as unknown as { reconnect(): void }
+    connection.reconnect()
+    await waitFor('the root recall scope cleared', () => editor.getInputHistory().length === 0, 20_000)
+    await waitFor('the replacement carrier re-hydrated the Session', () =>
+      viewport().includes('rollover answer 1'), 20_000)
+    fixture.vt.sendInput('\x1b[A')
+    await fixture.vt.waitForRender()
+    assert.equal(editor.getDraft(), '',
+      'the old carrier row must be gone from the REAL ↑ sink even when the new seed is unavailable')
+    assert.deepEqual([...editor.getInputHistory()], [])
+  } finally {
+    await fixture.dispose()
+  }
+})
+
+test('a resumed Remote TSP composer recalls only this process\'s accepted inputs, never disk rows', async (t) => {
+  const life = testLifecycle(t)
+  const mainId = 'm3-4-r11-process-tsp'
+  const presetId = 'm3-4-r11-process-tsp-preset'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  const otherId = 'm3-4-r11-process-tsp-b'
+  const otherCwd = `${host.anchorDir}-b`
+  mkdirSync(otherCwd, { recursive: true })
+  await host.harness.create(SessionId(otherId), { provider: 'smoke', model: 'smoke' }, { cwd: otherCwd })
+  const appendOf = (id: string) => host.ctx.sessions.get(SessionId(id)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+    snapshotEvents(): Array<{ type: string; data: unknown }>
+  }
+  // Session A is deliberately assistant-only: the fresh-composer ↑ negative
+  // below needs a resumed scope with NO eligible Host seed row.
+  appendOf(mainId).append('turn/start', { turn: 1 })
+  appendOf(mainId).append('step/start', { turn: 1, step: 1 })
+  appendOf(mainId).append('assistant/message', {
+    turn: 1,
+    step: 1,
+    message: {
+      id: 'a-tsp-resume-1', role: 'assistant',
+      content: [{ type: 'text', text: 'tsp-resume answer 1' }],
+      source: { kind: 'model', provider: 'smoke', model: 'smoke' },
+    },
+    stream: [],
+    usage: { inputTokens: 1, outputTokens: 1 },
+  }, { surfaceOp: 'append' })
+  appendOf(mainId).append('step/end', { turn: 1, step: 1 })
+  appendOf(mainId).append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  seedTurns(appendOf(otherId), 1, 1, 'tsp-b')
   const currentFile = historyFilePath(host.workRoot, host.anchorDir)
   mkdirSync(dirname(currentFile), { recursive: true })
-  appendHistoryRecord(currentFile, { v: 2, content: 'current cwd row', cwd: host.anchorDir, ts: 10, sessionId: mainId }, undefined)
+  appendHistoryRecord(currentFile, { v: 2, content: 'current cwd disk row', cwd: host.anchorDir, ts: 10, sessionId: mainId }, undefined)
   const otherFile = historyFilePath(host.workRoot, '/client-other-cwd')
   mkdirSync(dirname(otherFile), { recursive: true })
-  appendHistoryRecord(otherFile, { v: 2, content: 'other cwd newest', cwd: '/client-other-cwd', ts: 20, sessionId: mainId }, undefined)
-  let recallDone = false
+  appendHistoryRecord(otherFile, { v: 2, content: 'other cwd disk row', cwd: '/client-other-cwd', ts: 20, sessionId: mainId }, undefined)
+  const coldReads: string[] = []
   const realHistoryRead = FileHistorySearchSource.prototype.readSessionRecall
-  FileHistorySearchSource.prototype.readSessionRecall = async function (
-    this: FileHistorySearchSource, sessionId: string, signal?: AbortSignal,
+  FileHistorySearchSource.prototype.readSessionRecall = async function countedColdRead(
+    this: FileHistorySearchSource,
+    sessionId: string,
+    signal?: AbortSignal,
   ) {
-    const seed = await realHistoryRead.call(this, sessionId, signal)
-    recallDone = true
-    return seed
+    coldReads.push(sessionId)
+    return realHistoryRead.call(this, sessionId, signal)
   }
   life.defer(() => { FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead })
-  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: mainId, host, renderer: 'tsp' })
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    renderer: 'tsp',
+    sessionBrowser: true,
+    productionSerializer: true,
+  })
   const pane = fixture.pane
   assert.ok(pane, 'the Remote TSP pane must be mounted')
   const composerText = (): string => {
     const node = wireNodes({ frames: () => pane.frames() }).find(candidate => candidate.id === 'dock.composer')
     return typeof node?.p.text === 'string' ? node.p.text : ''
   }
+  /** The exact official Host user texts (never a substring match: a disk-seeded
+   * composer draft would append to the typed marker and must be caught). */
+  const hostTextsOf = (id: string): string[] => appendOf(id).snapshotEvents()
+    .filter(event => event.type === 'user/message')
+    .map(event => {
+      const data = event.data as { content?: Array<{ type?: string; text?: string }> }
+      return (data.content ?? [])
+        .filter(part => part.type === 'text')
+        .map(part => part.text ?? '')
+        .join('')
+    })
   try {
-    await waitFor('the TSP cold seed read settles', () => recallDone, 10_000)
+    await waitFor('the TSP composer is painted', () =>
+      wireNodes({ frames: () => pane.frames() }).some(candidate => candidate.id === 'dock.composer'), 20_000)
+    assert.equal(composerText(), '', 'a new process recall paints no recalled draft')
+    assert.deepEqual(coldReads, [], 'the Split Client never runs the Direct cold cross-cwd recall read')
+
+    // DECISIVE fresh-draft negative: the isolated launch-cwd files already hold
+    // disk rows. A real TSP ↑ on the empty composer must be a no-op; the typed
+    // marker then reaches the Host EXACTLY as typed. A disk-seeded list would
+    // have appended the disk row to this draft.
+    const submitted = 'tsp live process prompt'
     pane.input.type('\x1b[A')
-    await waitFor('the first TSP ↑ recalls the other cwd row', () => composerText() === 'other cwd newest', 5_000)
+    pane.input.type(submitted)
+    await waitFor('the composer carries the typed draft after ↑', () => composerText() === submitted, 5_000)
+    pane.input.type('\r')
+    await waitFor('the accepted TSP input is the EXACT typed text', () =>
+      hostTextsOf(mainId).filter(text => text === submitted).length === 1, 20_000)
+    assert.equal(hostTextsOf(mainId).filter(text => text === submitted).length, 1,
+      'a disk-only ↑ seed would have appended to the typed marker')
+    // The accepted settle clears the composer; ↑ then recalls the same text.
+    await waitFor('the accepted commit cleared the TSP composer', () => composerText() === '', 5_000)
     pane.input.type('\x1b[A')
-    await waitFor('the second TSP ↑ recalls the current cwd row', () => composerText() === 'current cwd row', 5_000)
+    await waitFor('the TSP ↑ recalls the process input', () => composerText() === submitted, 5_000)
+    assert.equal(hostTextsOf(mainId).filter(text => text === submitted).length, 1,
+      'a recalled draft is never submitted by ↑')
+
+    // ↓ returns from the recalled row to the bookmarked empty draft (real key
+    // sink), so the switch command starts from a genuinely empty composer.
+    pane.input.type('\x1b[B')
+    await waitFor('↓ returns to the empty bookmarked draft', () => composerText() === '', 5_000)
+    // A REAL owner publication A → B (different cwd) through the TSP key sink.
+    // The process snapshot survives, while the outgoing draft/bookmark is not
+    // restored into B.
+    pane.input.type(`/sessions ${otherId}\r`)
+    await waitFor('the TSP Session Browser opened', () =>
+      JSON.stringify(pane.frames()).includes('session-browser-picker'), 20_000)
+    pane.input.type('\r')
+    await waitFor('Session B authoritative baseline is painted', () =>
+      JSON.stringify(pane.frames()).includes('tsp-b answer 1'), 20_000)
+    assert.equal(composerText(), '', 'the owner publication restores no old draft/bookmark into B')
+    // PR2-C: A's local input and the sessionless switch command are NOT
+    // imported; B seeds its OWN accepted Host history after the publication.
+    // The real TSP key sink reaches B's own seeded row; ↓ returns to the empty
+    // bookmarked draft. Repeated ↑ stays on that ONE row: A's marker and the
+    // sessionless switch command are not in B's scope.
+    pane.input.type('\x1b[A')
+    await waitFor('↑ after the publication recalls B\'s own Host seed', () =>
+      composerText() === 'tsp-b prompt 1', 20_000)
+    pane.input.type('\x1b[A')
+    pane.input.type('\x1b[A')
+    await waitFor('repeated ↑ never reaches an imported A row', () => composerText() === 'tsp-b prompt 1', 5_000)
+    pane.input.type('\x1b[B')
+    await waitFor('↓ returns to the empty bookmarked draft', () => composerText() === '', 5_000)
+    await waitFor('the old Session A input never reaches Session B', () =>
+      hostTextsOf(otherId).filter(text => text === submitted).length === 0, 5_000)
+    assert.equal(hostTextsOf(otherId).filter(text => text === submitted).length, 0,
+      'the old Session A input never leaks into Session B')
+    assert.deepEqual(coldReads, [], 'no hydration path read a history file for recall')
   } finally {
     FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead
     await fixture.dispose()
   }
 })
 
-test('a Remote transport rollover during a held cross-cwd recall read refuses the stale seed', async (t) => {
+test('Remote A: Ctrl+R reads the Host accepted history, leaves the legacy JSONL untouched and never seeds the process recall', async (t) => {
   const life = testLifecycle(t)
-  const mainId = 'm3-4-r10-transport-rollover'
-  const presetId = 'm3-4-r10-rollover-preset'
-  const host = await mountRemotePresentationHost(life, presetId)
-  await host.harness.create(SessionId(mainId), undefined, { cwd: host.anchorDir })
-  const otherFile = historyFilePath(host.workRoot, '/rolled-client-cwd')
-  mkdirSync(dirname(otherFile), { recursive: true })
-  appendHistoryRecord(otherFile, {
-    v: 2, content: 'stale cross-cwd seed', cwd: '/rolled-client-cwd', ts: Date.now() + 1000, sessionId: mainId,
+  const mainId = 'm3-4-r11-remote-ctrlr'
+  const presetId = 'm3-4-r11-remote-ctrlr-preset'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  const agent = await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  const currentFile = historyFilePath(host.workRoot, host.anchorDir)
+  const historyDirectory = dirname(currentFile)
+  mkdirSync(historyDirectory, { recursive: true })
+  const sentinel = 'legacy jsonl sentinel never a remote ctrl r row'
+  appendHistoryRecord(currentFile, {
+    v: 2, content: sentinel, cwd: host.anchorDir, ts: 10, sessionId: mainId,
   }, undefined)
-  let readEntered = false
-  let readReturned = false
-  let releaseRead!: () => void
-  const gate = new Promise<void>(resolve => { releaseRead = resolve })
-  let gated = false
-  const realHistoryRead = FileHistorySearchSource.prototype.readSessionRecall
-  FileHistorySearchSource.prototype.readSessionRecall = async function (
-    this: FileHistorySearchSource, sessionId: string, signal?: AbortSignal,
-  ) {
-    if (gated) return realHistoryRead.call(this, sessionId, signal)
-    gated = true
-    const captured = await realHistoryRead.call(this, sessionId, signal)
-    readEntered = true
-    await gate
-    readReturned = true
-    return captured
-  }
-  life.defer(() => { FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead })
-  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: mainId, host })
-  const editor = fixture.runnerApp() as unknown as {
+  const sentinelBytes = readFileSync(currentFile)
+  const sentinelStat = statSync(currentFile)
+  const filesBefore = readdirSync(historyDirectory).sort()
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+  })
+  const edited = fixture.runnerApp() as unknown as {
+    getDraft(): string
     getInputHistory(): readonly string[]
-    resetInputHistory(entries: readonly string[], owner?: string, writeIds?: readonly (string | undefined)[]): void
+    historySearchSource?: unknown
+    historySearchRead?: unknown
+    captureHistoryScope?: () => unknown
   }
-  const resets: Array<readonly string[]> = []
-  const originalReset = editor.resetInputHistory.bind(editor)
-  editor.resetInputHistory = ((entries, owner, writeIds) => {
-    resets.push([...entries])
-    originalReset(entries, owner, writeIds)
-  }) as typeof editor.resetInputHistory
+  const viewport = (): string => fixture.vt.getViewport().join('\n')
+  const hostUserTexts = (): string[] => {
+    const session = host.ctx.sessions.get(SessionId(mainId)) as unknown as {
+      snapshotEvents(): Array<{ type: string; data: unknown }>
+    }
+    return session.snapshotEvents()
+      .filter(event => event.type === 'user/message')
+      .map(event => {
+        const data = event.data as { content?: Array<{ type?: string; text?: string }> }
+        return (data.content ?? [])
+          .filter(part => part.type === 'text')
+          .map(part => part.text ?? '')
+          .join('')
+      })
+  }
+  const historyResultLines = (): string[] => {
+    const lines = fixture.vt.getViewport()
+    const start = lines.findIndex(line => line.includes('Results ·') || line.includes('No matches'))
+    if (start < 0) return []
+    const end = lines.findIndex((line, index) => index > start && line.trimStart().startsWith('Preview'))
+    return lines.slice(start + 1, end < 0 ? undefined : end)
+  }
+  const remoteView = (): {
+    query: string
+    status: string
+    rows: readonly unknown[]
+    body: { kind: string }
+  } | undefined => (edited as unknown as {
+    historyPanel?: { remote?: { view(): { query: string; status: string; rows: readonly unknown[]; body: { kind: string } } } }
+  }).historyPanel?.remote?.view()
+  const assertLegacyFileUntouched = (): void => {
+    assert.ok(readFileSync(currentFile).equals(sentinelBytes), 'the legacy JSONL bytes changed')
+    const after = statSync(currentFile)
+    assert.equal(after.ino, sentinelStat.ino, 'the legacy JSONL inode was replaced')
+    assert.equal(after.mtimeMs, sentinelStat.mtimeMs, 'the legacy JSONL was rewritten')
+    assert.deepEqual(readdirSync(historyDirectory).sort(), filesBefore,
+      'the Remote Client created or removed a user-history file')
+  }
   try {
-    await waitFor('the held cross-cwd recall read is entered', () => readEntered, 10_000)
-    const connection = fixture.aggregate.wire.client.connection as unknown as { reconnect(): void }
-    connection.reconnect()
+    assert.equal((edited as unknown as { historySearchSource?: unknown }).historySearchSource, undefined,
+      'the Remote Client constructs no Client-local file source')
+    assert.deepEqual([...edited.getInputHistory()], [],
+      'the resumed Split Client starts with an empty process recall')
+
+    const marker = 'host accepted ctrl r remote'
+    fixture.vt.sendInput(marker)
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitFor('the accepted prompt is recalled from the process memory', () =>
+      [...edited.getInputHistory()].includes(marker), 20_000)
+    await waitFor('the accepted marker reached the official Host log', () =>
+      hostUserTexts().filter(text => text === marker).length === 1, 20_000)
+    const hostSubmitsBefore = hostUserTexts()
+    assertLegacyFileUntouched()
+    const memoryBefore = [...edited.getInputHistory()]
+
+    // The Remote seat reads the Host accepted row through the private service:
+    // the legacy JSONL sentinel is absent and the real accepted prompt restores.
+    fixture.vt.sendInput('\x12')
+    await waitFor('the Remote History seat opened', () => viewport().includes('Input History'), 15_000)
+    fixture.vt.sendInput('host accepted ctrl r remote')
+    await waitFor('the filtered Host query and its exact body committed', () => {
+      const view = remoteView()
+      return view?.query === 'host accepted ctrl r remote' && view.status === 'ready' && view.body.kind === 'ready'
+    }, 20_000)
+    await fixture.vt.waitForRender()
+    assert.ok(historyResultLines().some(line => line.includes(marker)),
+      'the Host accepted marker is the committed result row')
+    assert.ok(!historyResultLines().some(line => line.includes(sentinel)),
+      'the legacy JSONL sentinel is not a Host result')
+    await waitFor('the exact Host body is ready for the action bar', () =>
+      !viewport().includes('Loading full text'), 20_000)
+    fixture.vt.sendInput('\r')
+    await fixture.vt.waitForRender()
+    assert.equal(edited.getDraft(), marker, 'Ctrl+R restores the exact Host accepted text into the editor')
+    assert.ok(!viewport().includes('Input History'), 'the seat closed on the real accept boundary')
+    assert.deepEqual(hostUserTexts(), hostSubmitsBefore,
+      'restoring the accepted prompt from Ctrl+R dispatches no submission')
+    assert.deepEqual([...edited.getInputHistory()], memoryBefore,
+      'Ctrl+R restore never changes the process recall')
+    assertLegacyFileUntouched()
+    // The restore itself never submitted. A LATER Enter is the one submit.
+    const afterAcceptCount = hostUserTexts().length
+    fixture.vt.sendInput('\r')
+    await waitFor('the deliberate second Enter submits the restored text', () =>
+      hostUserTexts().length === afterAcceptCount + 1, 20_000)
+    assert.equal(edited.getDraft(), '', 'the submit clears the restored draft')
+    const hostSubmitsAfterAccept = hostUserTexts()
+
+    // A JSONL-only row is NOT a Remote Ctrl+R result; the seat answers the
+    // authoritative empty Host page (No matches), never a legacy-file fallback.
+    fixture.vt.sendInput('\x12')
+    await waitFor('the Remote History seat reopened for the sentinel query', () =>
+      viewport().includes('Input History'), 15_000)
+    fixture.vt.sendInput('legacy jsonl sentinel')
+    await waitFor('the Host answers an authoritative empty page', () => {
+      const view = remoteView()
+      return view?.query === 'legacy jsonl sentinel' && view.status === 'ready' && view.rows.length === 0
+    }, 20_000)
+    await fixture.vt.waitForRender()
+    assert.ok(viewport().includes('No matches'))
+    assert.ok(!historyResultLines().some(line => line.includes(sentinel)))
+    fixture.vt.sendInput('\x1b')
+    await fixture.vt.waitForRender()
+    assertLegacyFileUntouched()
+    assert.deepEqual(hostUserTexts(), hostSubmitsAfterAccept,
+      'an empty Host search dispatches no submission')
+
+    // The active-scope face revokes the open seat when the Host working
+    // directory changes, even though no Client file was ever involved.
+    const cwdB = join(host.anchorDir, 'cwd-b')
+    mkdirSync(cwdB, { recursive: true })
+    fixture.vt.sendInput('\x12')
+    await waitFor('the Remote History seat opened before the cwd change', () =>
+      viewport().includes('Input History'), 15_000)
+    await host.ctx.workingDirectory.set(agent, cwdB)
+    await waitFor('the active-scope change retired the Remote History seat', () =>
+      !viewport().includes('Input History'), 20_000)
+    assertLegacyFileUntouched()
+  } finally {
+    await fixture.dispose()
+  }
+})
+
+test('a blank Remote Session borrows same-directory peer history until its own prompt is accepted', async (t) => {
+  const life = testLifecycle(t)
+  const peerId = 'rbs-h1-peer-history'
+  const mainId = 'rbs-h1-blank-main'
+  const presetId = 'rbs-h1-blank-main-preset'
+  const peerPrompt = 'peer prompt in the shared Host directory'
+  const mainPrompt = 'main own prompt after directory borrowing'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(peerId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  const currentFile = historyFilePath(host.workRoot, host.anchorDir)
+  const historyDirectory = dirname(currentFile)
+  mkdirSync(historyDirectory, { recursive: true })
+  const sentinel = 'legacy jsonl sentinel for blank directory borrowing'
+  appendHistoryRecord(currentFile, {
+    v: 2, content: sentinel, cwd: host.anchorDir, ts: 10, sessionId: mainId,
+  }, undefined)
+  const sentinelBytes = readFileSync(currentFile)
+  const sentinelStat = statSync(currentFile)
+  const filesBefore = readdirSync(historyDirectory).sort()
+  const assertLegacyFileUntouched = (): void => {
+    assert.ok(readFileSync(currentFile).equals(sentinelBytes), 'the legacy JSONL bytes changed')
+    const after = statSync(currentFile)
+    assert.equal(after.ino, sentinelStat.ino, 'the legacy JSONL inode was replaced')
+    assert.equal(after.mtimeMs, sentinelStat.mtimeMs, 'the legacy JSONL was rewritten')
+    assert.deepEqual(readdirSync(historyDirectory).sort(), filesBefore,
+      'the Remote Client created or removed a user-history file')
+  }
+
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async () => {
+      // The aggregate has mounted the official SessionController, but the TUI
+      // runner has not started. Admit the peer through that real Host authority,
+      // then create the genuinely blank main Session before any Client seed.
+      await host.ctx.sessionController.prompt({
+        requestId: 'rbs-h1-peer-request' as never,
+        sessionId: SessionId(peerId),
+        mode: 'queue',
+        content: [{ type: 'text', text: peerPrompt }] as never,
+      }, new AbortController().signal)
+      await waitFor('the peer prompt was accepted durably', () =>
+        hostEventTexts(host, peerId, 'agent/inbox/spliced').some(value => value.includes(peerPrompt)), 20_000)
+      await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      for (const sessionId of [peerId, mainId]) {
+        const session = host.ctx.sessions.get(SessionId(sessionId))
+        assert.ok(session, `the real Host Session ${sessionId} exists`)
+        assert.equal(await host.ctx.sessions.flush(session), true, `${sessionId} reached its durable flush boundary`)
+      }
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+        index: {
+          checkpointOf(sessionId: string): {
+            nextSeq: number
+            dirty: boolean
+            uncertainSources: number
+            effectiveCwd: string | null
+          } | undefined
+          hasOccurrences(sessionId: string): boolean
+        }
+      }
+      await historyService.verifySources()
+      const mainCheckpoint = historyService.index.checkpointOf(mainId)
+      assert.deepEqual(mainCheckpoint && {
+        nextSeq: mainCheckpoint.nextSeq,
+        dirty: mainCheckpoint.dirty,
+        uncertainSources: mainCheckpoint.uncertainSources,
+        effectiveCwd: mainCheckpoint.effectiveCwd,
+      }, {
+        nextSeq: 0,
+        dirty: false,
+        uncertainSources: 0,
+        effectiveCwd: host.anchorDir,
+      }, 'the real index proves the main Session clean and accepted-zero at the shared Host directory')
+      assert.equal(historyService.index.hasOccurrences(mainId), false, 'the main Session has no accepted occurrence')
+      assert.equal(historyService.index.hasOccurrences(peerId), true, 'the peer accepted occurrence is in the same complete index cut')
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall, 'the production runner owns the shared Client recall root')
+  const viewport = (): string => fixture.vt.getViewport().join('\n')
+  const remoteView = (): {
+    scope: string
+    query: string
+    status: string
+    rows: readonly unknown[]
+  } | undefined => (editor as unknown as {
+    historyPanel?: { remote?: { view(): { scope: string; query: string; status: string; rows: readonly unknown[] } } }
+  }).historyPanel?.remote?.view()
+  try {
+    // This wait observes the production bootstrap's Host read and the real
+    // editor mirror. The test never installs the borrowed rows itself.
+    await waitFor('the production root receives qualified blank-directory proof', () =>
+      recall.directoryPreference()?.sessionId === mainId, 20_000)
+    await waitFor('the real editor projects the peer Directory prompt', () =>
+      editor.getInputHistory().length === 1 && editor.getInputHistory()[0] === peerPrompt, 20_000)
+    assert.deepEqual([...recall.snapshot()], [peerPrompt], 'the root owns one borrowed projection, not a Session result')
+    assert.deepEqual(recall.directoryPreference(), { sessionId: mainId, cwd: host.anchorDir })
+    assertLegacyFileUntouched()
+
+    fixture.vt.sendInput('\x1b[A')
+    await waitFor('the real ↑ recalls the borrowed peer prompt', () => editor.getDraft() === peerPrompt, 5_000)
+    fixture.vt.sendInput('\x1b[B')
+    await waitFor('↓ restores the blank main draft', () => editor.getDraft() === '', 5_000)
+
+    fixture.vt.sendInput('\x12')
+    await waitFor('the real History seat opens in the proven Directory scope', () => {
+      const view = remoteView()
+      return view?.scope === 'current' && view.status === 'ready'
+        && view.rows.some(row => JSON.stringify(row).includes(peerPrompt))
+    }, 20_000)
+    await fixture.vt.waitForRender()
+    assert.ok(viewport().includes('Current Directory'), 'the painted seat names the actual Directory scope')
+    assert.ok(viewport().includes(peerPrompt), 'the painted result is the peer prompt, not the main Session empty page')
+    assert.ok(!viewport().includes(sentinel), 'the legacy JSONL sentinel is not a Remote result')
+    assertLegacyFileUntouched()
+    fixture.vt.sendInput('\x1b')
+    await waitFor('the History seat closes before main submission', () =>
+      !viewport().includes('Input History'), 10_000)
+
+    fixture.vt.sendInput(mainPrompt)
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitFor('Host acceptance revokes the borrow and retains the main own prompt', () =>
+      recall.directoryPreference() === undefined
+      && recall.snapshot().length === 1
+      && recall.snapshot()[0] === mainPrompt
+      && editor.getInputHistory().length === 1
+      && editor.getInputHistory()[0] === mainPrompt, 20_000)
+    await waitFor('the main own prompt reaches the durable Host inbox', () =>
+      hostEventTexts(host, mainId, 'agent/inbox/spliced').some(value => value.includes(mainPrompt)), 20_000)
+    assert.equal(editor.getDraft(), '', 'the accepted main submission clears the composer')
+    assert.equal(recall.snapshot().includes(peerPrompt), false, 'the peer borrowed row is removed from the root')
+    assert.equal(editor.getInputHistory().includes(peerPrompt), false, 'the peer borrowed row is removed from the editor')
+
+    fixture.vt.sendInput('\x12')
+    await waitFor('the next History open returns to the main Session scope', () => {
+      const view = remoteView()
+      return view?.scope === 'session' && view.status === 'ready'
+        && view.rows.some(row => JSON.stringify(row).includes(mainPrompt))
+    }, 20_000)
+    await fixture.vt.waitForRender()
+    assert.ok(viewport().includes('Current Session'), 'the painted seat names the main Session scope after acceptance')
+    assert.ok(viewport().includes(mainPrompt), 'the main Session result is its own accepted prompt')
+    assert.ok(!viewport().includes(peerPrompt), 'the peer prompt is not a main Session result')
+    assert.equal(hostEventTexts(host, mainId, 'agent/inbox/spliced').filter(value => value.includes(mainPrompt)).length, 1,
+      'History browsing and recall dispatched no extra main prompt')
+    assert.equal(hostEventTexts(host, peerId, 'agent/inbox/spliced').filter(value => value.includes(peerPrompt)).length, 1,
+      'the peer prompt was admitted exactly once')
+    assertLegacyFileUntouched()
+  } finally {
+    await fixture.dispose()
+  }
+})
+
+test('a peer acceptance during the held Directory read prevents the stale ready from installing a borrow', async (t) => {
+  const life = testLifecycle(t)
+  const seedId = 'rbs-h1-stale-peer-seed'
+  const mainId = 'rbs-h1-stale-peer-main'
+  const presetId = 'rbs-h1-stale-peer-preset'
+  const seedPrompt = 'directory seed prompt that must stay borrowed-only'
+  const peerPrompt = 'external peer acceptance on the blank main Session'
+  const ownPrompt = 'main own prompt after the stale Directory answer'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(seedId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  let releaseRead!: () => void
+  const readGate = new Promise<void>(resolve => { releaseRead = resolve })
+  life.defer(() => releaseRead())
+  let held = false
+  let returned = false
+  let heldAnswer: unknown
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async presentation => {
+      await host.ctx.sessionController.prompt({
+        requestId: 'rbs-h1-stale-peer-seed-request' as never,
+        sessionId: SessionId(seedId),
+        mode: 'queue',
+        content: [{ type: 'text', text: seedPrompt }] as never,
+      }, new AbortController().signal)
+      await waitFor('the directory seed prompt was accepted durably', () =>
+        hostEventTexts(host, seedId, 'agent/inbox/spliced').some(value => value.includes(seedPrompt)), 20_000)
+      await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      for (const sessionId of [seedId, mainId]) {
+        const session = host.ctx.sessions.get(SessionId(sessionId))
+        assert.ok(session)
+        assert.equal(await host.ctx.sessions.flush(session), true)
+      }
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readBlankDirectoryRecall(
+          request: { readonly sessionId: string; readonly cwd: string },
+          signal: AbortSignal,
+        ): Promise<unknown>
+      }
+      const realRead = port.readBlankDirectoryRecall
+      assert.equal(typeof realRead, 'function')
+      port.readBlankDirectoryRecall = async function heldDirectoryRead(request, signal) {
+        // Stale-payload rule: finish the REAL Host read first, retain that exact
+        // answer, then hold it. The released value is never reconstructed.
+        const answer = await realRead.call(this, request, signal)
+        if (request.sessionId !== mainId || held) return answer
+        held = true
+        heldAnswer = answer
+        await readGate
+        returned = true
+        return answer
+      }
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  const remoteView = (): {
+    scope: string
+    status: string
+    rows: ReadonlyArray<{ readonly sessionId: string }>
+  } | undefined => (editor as unknown as {
+    historyPanel?: { remote?: { view(): { scope: string; status: string; rows: ReadonlyArray<{ readonly sessionId: string }> } } }
+  }).historyPanel?.remote?.view()
+  try {
+    await waitFor('the real ready Directory answer is held', () => held, 20_000)
+    assert.equal((heldAnswer as { kind?: string }).kind, 'ready')
+    assert.ok(JSON.stringify(heldAnswer).includes(seedPrompt), 'the held real answer contains the directory seed row')
+
+    await host.ctx.sessionController.prompt({
+      requestId: 'rbs-h1-stale-peer-request' as never,
+      sessionId: SessionId(mainId),
+      mode: 'queue',
+      content: [{ type: 'text', text: peerPrompt }] as never,
+    }, new AbortController().signal)
+    await waitFor('the peer acceptance advances the main Host-acceptance epoch', () =>
+      recall.hostAcceptanceEpoch() === 1
+      && hostEventTexts(host, mainId, 'agent/inbox/spliced').some(value => value.includes(peerPrompt)), 20_000)
+
     releaseRead()
-    await waitFor('the held read returned', () => readReturned, 10_000)
-    // Flush the read→helper→commit/discard continuation before asserting.
+    await waitFor('the held stale answer returned to the old flight', () => returned, 10_000)
+    // The consumer continuation of the already-resolved wrapper runs before the
+    // next event-loop turn; this is the causal barrier for the negative below.
     await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(resets.some(entries => entries.includes('stale cross-cwd seed')), false,
-      'the stale seed read under the previous transport generation never reaches the recall commit')
-    assert.equal(editor.getInputHistory().includes('stale cross-cwd seed'), false,
-      'the stale seed is absent from the live recall projection')
+    assert.equal(recall.directoryPreference(), undefined, 'the stale ready cannot install a Directory preference')
+    assert.equal(recall.snapshot().includes(seedPrompt), false, 'the stale ready cannot install borrowed rows')
+    assert.equal(editor.getInputHistory().includes(seedPrompt), false, 'the editor never mirrors the stale borrow')
+    await waitFor('the deferred reproof admits the peer acceptance', () =>
+      recall.snapshot().includes(peerPrompt), 20_000)
+
+    fixture.vt.sendInput(ownPrompt)
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitFor('the main own prompt is accepted after the peer input', () =>
+      recall.snapshot().includes(ownPrompt)
+      && hostEventTexts(host, mainId, 'agent/inbox/spliced').some(value => value.includes(ownPrompt)), 20_000)
+    fixture.vt.sendInput('\x12')
+    await waitFor('Ctrl+R opens the main Session scope after the stale answer', () => {
+      const view = remoteView()
+      return view?.scope === 'session' && view.status === 'ready'
+        && view.rows.some(row => row.sessionId === mainId && JSON.stringify(row).includes(ownPrompt))
+    }, 20_000)
+    const rows = remoteView()?.rows ?? []
+    assert.ok(rows.every(row => row.sessionId === mainId), 'Session scope contains only the current Session corpus')
+    assert.ok(rows.some(row => JSON.stringify(row).includes(peerPrompt)), 'the peer acceptance belongs to the main Session')
+    assert.ok(rows.every(row => !JSON.stringify(row).includes(seedPrompt)), 'the directory seed never becomes a Session result')
   } finally {
     releaseRead()
-    FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead
+    await fixture.dispose()
+  }
+})
+
+test('a local Host acceptance during the held Directory read fences the released ready', async (t) => {
+  const life = testLifecycle(t)
+  const seedId = 'rbs-h1-stale-local-seed'
+  const mainId = 'rbs-h1-stale-local-main'
+  const presetId = 'rbs-h1-stale-local-preset'
+  const seedPrompt = 'directory seed prompt that must not revive after local acceptance'
+  const ownPrompt = 'local own Host acceptance before the Directory answer'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(seedId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  let releaseRead!: () => void
+  const readGate = new Promise<void>(resolve => { releaseRead = resolve })
+  life.defer(() => releaseRead())
+  let held = false
+  let returned = false
+  let heldAnswer: unknown
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async presentation => {
+      await host.ctx.sessionController.prompt({
+        requestId: 'rbs-h1-stale-local-seed-request' as never,
+        sessionId: SessionId(seedId),
+        mode: 'queue',
+        content: [{ type: 'text', text: seedPrompt }] as never,
+      }, new AbortController().signal)
+      await waitFor('the directory seed prompt was accepted durably', () =>
+        hostEventTexts(host, seedId, 'agent/inbox/spliced').some(value => value.includes(seedPrompt)), 20_000)
+      await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      for (const sessionId of [seedId, mainId]) {
+        const session = host.ctx.sessions.get(SessionId(sessionId))
+        assert.ok(session)
+        assert.equal(await host.ctx.sessions.flush(session), true)
+      }
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readBlankDirectoryRecall(
+          request: { readonly sessionId: string; readonly cwd: string },
+          signal: AbortSignal,
+        ): Promise<unknown>
+      }
+      const realRead = port.readBlankDirectoryRecall
+      assert.equal(typeof realRead, 'function')
+      port.readBlankDirectoryRecall = async function heldDirectoryRead(request, signal) {
+        const answer = await realRead.call(this, request, signal)
+        if (request.sessionId !== mainId || held) return answer
+        held = true
+        heldAnswer = answer
+        await readGate
+        returned = true
+        return answer
+      }
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  const remoteView = (): {
+    scope: string
+    status: string
+    rows: ReadonlyArray<{ readonly sessionId: string }>
+  } | undefined => (editor as unknown as {
+    historyPanel?: { remote?: { view(): { scope: string; status: string; rows: ReadonlyArray<{ readonly sessionId: string }> } } }
+  }).historyPanel?.remote?.view()
+  try {
+    await waitFor('the real ready Directory answer is held', () => held, 20_000)
+    assert.equal((heldAnswer as { kind?: string }).kind, 'ready')
+    assert.ok(JSON.stringify(heldAnswer).includes(seedPrompt), 'the held real answer contains the directory seed row')
+
+    fixture.vt.sendInput(ownPrompt)
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitFor('local Host acceptance advances the epoch before the Directory answer is released', () =>
+      recall.hostAcceptanceEpoch() === 1
+      && recall.snapshot().includes(ownPrompt)
+      && hostEventTexts(host, mainId, 'agent/inbox/spliced').some(value => value.includes(ownPrompt)), 20_000)
+    assert.equal(recall.directoryPreference(), undefined, 'acceptance before proof leaves no Directory preference')
+
+    releaseRead()
+    await waitFor('the held stale answer returned to the old flight', () => returned, 10_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(recall.directoryPreference(), undefined, 'the released ready cannot install a late Directory preference')
+    assert.deepEqual([...recall.snapshot()], [ownPrompt], 'the released ready cannot replace the accepted own projection')
+    assert.deepEqual([...editor.getInputHistory()], [ownPrompt], 'the editor keeps only the accepted own row')
+
+    fixture.vt.sendInput('\x12')
+    await waitFor('Ctrl+R remains in the main Session scope after the released answer', () => {
+      const view = remoteView()
+      return view?.scope === 'session' && view.status === 'ready'
+        && view.rows.some(row => row.sessionId === mainId && JSON.stringify(row).includes(ownPrompt))
+    }, 20_000)
+    const rows = remoteView()?.rows ?? []
+    assert.ok(rows.every(row => row.sessionId === mainId), 'Session scope contains only the current Session corpus')
+    assert.ok(rows.every(row => !JSON.stringify(row).includes(seedPrompt)), 'the stale Directory seed is not a Session result')
+  } finally {
+    releaseRead()
+    await fixture.dispose()
+  }
+})
+
+test('an original Session seed held across local acceptance merges old Host rows with own exactly once', async (t) => {
+  const life = testLifecycle(t)
+  const mainId = 'rbs-h1-held-original-seed'
+  const presetId = 'rbs-h1-held-original-seed-preset'
+  const oldPrompt = 'held-original prompt 1'
+  const ownPrompt = 'local own acceptance while the original seed is held'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  seedTurns(host.ctx.sessions.get(SessionId(mainId)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+  }, 1, 1, 'held-original')
+  let releaseSeed!: () => void
+  const seedGate = new Promise<void>(resolve => { releaseSeed = resolve })
+  life.defer(() => releaseSeed())
+  let seedReads = 0
+  let held = false
+  let heldAnswer: unknown
+  let replacementEntered = false
+  let replacementReturned = false
+  let releaseReplacement!: () => void
+  const replacementGate = new Promise<void>(resolve => { releaseReplacement = resolve })
+  life.defer(() => releaseReplacement())
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: presentation => {
+      const port = presentation.historySearch as unknown as {
+        readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+      }
+      const realRead = port.readSessionRecall
+      port.readSessionRecall = async function heldOriginalSeed(request, signal) {
+        const answer = await realRead.call(this, request, signal)
+        if (request.sessionId !== mainId) return answer
+        seedReads += 1
+        if (!held) {
+          held = true
+          heldAnswer = answer
+          await seedGate
+        } else if (seedReads === 2) {
+          replacementEntered = true
+          await replacementGate
+          replacementReturned = true
+        }
+        return answer
+      }
+      life.defer(() => { port.readSessionRecall = realRead })
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  try {
+    await waitFor('the original Session seed answer is held', () => held, 20_000)
+    assert.equal((heldAnswer as { kind?: string }).kind, 'ready')
+    assert.ok(JSON.stringify(heldAnswer).includes(oldPrompt), 'the held original answer contains the old Host row')
+    assert.deepEqual([...editor.getInputHistory()], [], 'the held original seed is not visible yet')
+
+    fixture.vt.sendInput(ownPrompt)
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitFor('local Host acceptance is remembered while the original seed remains held', () =>
+      recall.snapshot().length === 1
+      && recall.snapshot()[0] === ownPrompt
+      && hostEventTexts(host, mainId, 'agent/inbox/spliced').some(value => value.includes(ownPrompt)), 20_000)
+    assert.equal(seedReads, 1, 'acceptance does not cancel the already-admitted original Session seed')
+
+    releaseSeed()
+    await waitFor('the original result merges before any replacement answer returns', () =>
+      replacementEntered && !replacementReturned
+      && recall.snapshot().includes(oldPrompt)
+      && recall.snapshot().includes(ownPrompt), 20_000)
+    assert.deepEqual([...recall.snapshot()], [ownPrompt, oldPrompt],
+      'the original Host rows and local own occurrence merge in the original answer turn')
+    assert.deepEqual([...editor.getInputHistory()], [ownPrompt, oldPrompt],
+      'the real editor mirror merges without waiting for another Host answer')
+    releaseReplacement()
+    await waitFor('the deferred replacement read settles', () => replacementReturned, 10_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual([...recall.snapshot()], [ownPrompt, oldPrompt],
+      'the deferred replacement does not duplicate or reorder the merged rows')
+  } finally {
+    releaseSeed()
+    await fixture.dispose()
+  }
+})
+
+test('a terminal unavailable blank-seed Inspector skips Directory recall and releases its cwd subscription', async (t) => {
+  const life = testLifecycle(t)
+  const mainId = 'rbs-h1-terminal-inspector'
+  const presetId = 'rbs-h1-terminal-inspector-preset'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  let blankSeedObserved = false
+  let faultDelivered = false
+  let blankDirectoryReads = 0
+  let inspectorDisposes = 0
+  let latestMainSubscription: { released: boolean } | undefined
+  let historySubscription: { released: boolean } | undefined
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async (presentation, aggregate) => {
+      const mainSession = host.ctx.sessions.get(SessionId(mainId))
+      assert.ok(mainSession)
+      assert.equal(await host.ctx.sessions.flush(mainSession), true)
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+        readBlankDirectoryRecall(request: { readonly sessionId: string; readonly cwd: string }, signal: AbortSignal): Promise<unknown>
+      }
+      const realSeed = port.readSessionRecall
+      port.readSessionRecall = async function observedSeed(request, signal) {
+        const answer = await realSeed.call(this, request, signal)
+        const value = answer as { kind?: string; items?: readonly unknown[] }
+        if (request.sessionId === mainId && value.kind === 'ready' && value.items?.length === 0) blankSeedObserved = true
+        return answer
+      }
+      const realBlankRead = port.readBlankDirectoryRecall
+      port.readBlankDirectoryRecall = function countedBlankRead(request, signal) {
+        blankDirectoryReads += 1
+        return realBlankRead.call(this, request, signal)
+      }
+      const facts = presentation.sessionFacts
+      const realSubscribe = facts.subscribeWorkingDirectory
+      facts.subscribeWorkingDirectory = function observedWorkingDirectory(sessionId, listener) {
+        const unsubscribe = realSubscribe.call(this, sessionId, listener)
+        const entry = { released: false }
+        if (sessionId === mainId) latestMainSubscription = entry
+        return () => {
+          entry.released = true
+          unsubscribe?.()
+        }
+      }
+      const workspaceFacts = aggregate.selected.backend.sessionWorkspaceFacts
+      const realOpen = workspaceFacts.openInspector
+      if (realOpen === undefined) throw new Error('the real Remote workspace Inspector is unavailable')
+      workspaceFacts.openInspector = function terminalInspector(sessionId, onInvalidated) {
+        const inspector = realOpen.call(this, sessionId, onInvalidated)
+        if (sessionId !== mainId || !blankSeedObserved || faultDelivered) return inspector
+        faultDelivered = true
+        historySubscription = latestMainSubscription
+        return {
+          read: async () => ({ kind: 'unavailable' as const, message: 'terminal Inspector unavailable' }),
+          dispose: () => {
+            inspectorDisposes += 1
+            inspector.dispose()
+          },
+        }
+      }
+      life.defer(() => {
+        port.readSessionRecall = realSeed
+        port.readBlankDirectoryRecall = realBlankRead
+        facts.subscribeWorkingDirectory = realSubscribe
+        workspaceFacts.openInspector = realOpen
+      })
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  try {
+    await waitFor('the real blank Session seed is observed', () => blankSeedObserved, 20_000)
+    await waitFor('the terminal Inspector fault is delivered', () => faultDelivered, 20_000)
+    await waitFor('the terminal Inspector answer settles and releases the exact cwd subscription', () =>
+      inspectorDisposes === 1 && historySubscription?.released === true, 20_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(blankDirectoryReads, 0, 'terminal Inspector unavailability never starts the optional Directory read')
+    assert.equal(recall.directoryPreference(), undefined, 'terminal Inspector unavailability installs no borrow preference')
+    assert.deepEqual([...editor.getInputHistory()], [], 'the blank Session keeps an empty recall projection')
+  } finally {
+    await fixture.dispose()
+  }
+})
+
+test('a measured refold retires an installed borrow and reproofs only after ACK', async (t) => {
+  const life = testLifecycle(t)
+  const seedId = 'rbs-h1-refold-seed'
+  const mainId = 'rbs-h1-refold-main'
+  const presetId = 'rbs-h1-refold-preset'
+  const seedPrompt = 'directory seed restored after refold'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(seedId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  let blankReads = 0
+  let refoldSink: ((sessionId: string, reason?: 'recovery') => void) | undefined
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async presentation => {
+      await host.ctx.sessionController.prompt({
+        requestId: 'rbs-h1-refold-seed-request' as never,
+        sessionId: SessionId(seedId),
+        mode: 'queue',
+        content: [{ type: 'text', text: seedPrompt }] as never,
+      }, new AbortController().signal)
+      await waitFor('the refold directory seed was accepted durably', () =>
+        hostEventTexts(host, seedId, 'agent/inbox/spliced').some(value => value.includes(seedPrompt)), 20_000)
+      await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      for (const sessionId of [seedId, mainId]) {
+        const session = host.ctx.sessions.get(SessionId(sessionId))
+        assert.ok(session)
+        assert.equal(await host.ctx.sessions.flush(session), true)
+      }
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readBlankDirectoryRecall(request: { readonly sessionId: string; readonly cwd: string }, signal: AbortSignal): Promise<unknown>
+      }
+      const realBlankRead = port.readBlankDirectoryRecall
+      if (realBlankRead === undefined) throw new Error('the real optional blank-directory read is unavailable')
+      port.readBlankDirectoryRecall = async function countedBlankRead(this: unknown, request, signal) {
+        const answer = await realBlankRead.call(this, request, signal)
+        if (request.sessionId === mainId) blankReads += 1
+        return answer
+      }
+      const ingress = presentation.liveIngress
+      const realSubscribe = ingress.subscribe
+      ingress.subscribe = function observedIngress(sessionId, sinks, hydrate) {
+        if (sessionId === mainId) refoldSink = sinks.onWindowRefoldRequired
+        return realSubscribe.call(this, sessionId, sinks, hydrate)
+      }
+      life.defer(() => {
+        port.readBlankDirectoryRecall = realBlankRead
+        ingress.subscribe = realSubscribe
+      })
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  try {
+    await waitFor('the real borrow is installed before the refold', () =>
+      recall.directoryPreference()?.sessionId === mainId
+      && editor.getInputHistory().length === 1
+      && editor.getInputHistory()[0] === seedPrompt, 20_000)
+    assert.equal(blankReads, 1)
+    const requestRefold = refoldSink
+    if (requestRefold === undefined) throw new Error('the live ingress refold sink was not subscribed')
+    requestRefold(mainId, 'recovery')
+    await waitFor('the measured refold retires the installed borrow', () =>
+      recall.directoryPreference() === undefined
+      && !editor.getInputHistory().includes(seedPrompt), 20_000)
+    await waitFor('the current ACK reproofs only the real borrow', () =>
+      blankReads >= 2
+      && recall.directoryPreference()?.sessionId === mainId
+      && editor.getInputHistory().length === 1
+      && editor.getInputHistory()[0] === seedPrompt, 20_000)
+  } finally {
+    await fixture.dispose()
+  }
+})
+
+test('a same-carrier recovery during pending borrow admission cannot revive a stale ready', async (t) => {
+  const life = testLifecycle(t)
+  const seedId = 'rbs-h1-pending-recovery-seed'
+  const mainId = 'rbs-h1-pending-recovery-main'
+  const presetId = 'rbs-h1-pending-recovery-preset'
+  const seedPrompt = 'directory seed held before the recovery'
+  const acceptedPrompt = 'accepted during the same-carrier recovery gap'
+  const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
+  await host.harness.create(SessionId(seedId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve })
+  life.defer(() => releaseFirst())
+  let firstHeld = false
+  let firstReturned = false
+  let blankReads = 0
+  let sessionSeedReads = 0
+  let suppressed = false
+  let refoldSink: ((sessionId: string, reason?: 'recovery') => void) | undefined
+  let carrierToken: unknown
+  let mainAgent: { readonly session: object } | undefined
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: mainId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async presentation => {
+      await host.ctx.sessionController.prompt({
+        requestId: 'rbs-h1-pending-seed-request' as never,
+        sessionId: SessionId(seedId),
+        mode: 'queue',
+        content: [{ type: 'text', text: seedPrompt }] as never,
+      }, new AbortController().signal)
+      await waitFor('the pending-recovery directory seed was accepted durably', () =>
+        hostEventTexts(host, seedId, 'agent/inbox/spliced').some(value => value.includes(seedPrompt)), 20_000)
+      mainAgent = await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      for (const sessionId of [seedId, mainId]) {
+        const session = host.ctx.sessions.get(SessionId(sessionId))
+        assert.ok(session)
+        assert.equal(await host.ctx.sessions.flush(session), true)
+      }
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+        readBlankDirectoryRecall(request: { readonly sessionId: string; readonly cwd: string }, signal: AbortSignal): Promise<unknown>
+      }
+      const realSessionRead = port.readSessionRecall
+      port.readSessionRecall = async function countedSessionRead(this: unknown, request, signal) {
+        const answer = await realSessionRead.call(this, request, signal)
+        if (request.sessionId === mainId) {
+          sessionSeedReads += 1
+          carrierToken = presentation.sessionFacts.captureTransportToken(mainId)
+        }
+        return answer
+      }
+      const realBlankRead = port.readBlankDirectoryRecall
+      if (realBlankRead === undefined) throw new Error('the real optional blank-directory read is unavailable')
+      port.readBlankDirectoryRecall = async function heldFirstBlankRead(this: unknown, request, signal) {
+        const answer = await realBlankRead.call(this, request, signal)
+        if (request.sessionId !== mainId) return answer
+        blankReads += 1
+        if (blankReads === 1) {
+          firstHeld = true
+          await firstGate
+          firstReturned = true
+        }
+        return answer
+      }
+      const ingress = presentation.liveIngress
+      const realSubscribe = ingress.subscribe
+      ingress.subscribe = function suppressingIngress(sessionId, sinks, hydrate) {
+        if (sessionId !== mainId) return realSubscribe.call(this, sessionId, sinks, hydrate)
+        refoldSink = sinks.onWindowRefoldRequired
+        const wrapped = {
+          ...sinks,
+          onDurableEvent: (id: string, event: unknown) => {
+            const record = event as { readonly type?: unknown; readonly data?: { readonly content?: readonly { readonly text?: unknown }[] } }
+            const text = record.type === 'user/message'
+              ? record.data?.content?.map(item => String(item.text ?? '')).join(' ') ?? ''
+              : ''
+            if (id === mainId && text.includes(acceptedPrompt)) {
+              suppressed = true
+              return
+            }
+            return sinks.onDurableEvent(id, event as Parameters<typeof sinks.onDurableEvent>[1])
+          },
+        }
+        return realSubscribe.call(this, sessionId, wrapped, hydrate)
+      }
+      life.defer(() => {
+        port.readSessionRecall = realSessionRead
+        port.readBlankDirectoryRecall = realBlankRead
+        ingress.subscribe = realSubscribe
+      })
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  try {
+    await waitFor('the first positive Directory answer is held before any proof is installed', () =>
+      firstHeld && recall.directoryPreference() === undefined, 20_000)
+    const mainAppend = (mainAgent as unknown as {
+      readonly session: { append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void }
+    }).session
+    mainAppend.append('user/message', {
+      id: 'u-rbs-h1-pending-recovery',
+      role: 'user',
+      content: [{ type: 'text', text: acceptedPrompt }],
+      source: { kind: 'user' },
+    }, { surfaceOp: 'append' })
+    await waitFor('the accepted event was withheld from incremental delivery', () => suppressed, 20_000)
+    const requestRefold = refoldSink
+    if (requestRefold === undefined) throw new Error('the live ingress refold sink was not subscribed')
+    requestRefold(mainId, 'recovery')
+    await waitFor('the current refold ACK started one fresh Session seed containing the accepted input', () =>
+      sessionSeedReads >= 2 && fixture.override.presentation.sessionFacts.isTransportTokenCurrent(mainId, carrierToken), 20_000)
+    releaseFirst()
+    await waitFor('the stale first answer returned', () => firstReturned, 10_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(recall.directoryPreference(), undefined, 'the stale pending ready never installs a preference')
+    assert.ok(recall.snapshot().includes(acceptedPrompt), 'the current seed owns the accepted input')
+    assert.ok(!recall.snapshot().includes(seedPrompt), 'the stale Directory rows never enter the root')
+    assert.ok(!editor.getInputHistory().includes(seedPrompt), 'the stale Directory rows never reach the editor')
+    assert.equal(fixture.override.presentation.sessionFacts.isTransportTokenCurrent(mainId, carrierToken), true,
+      'the recovery happened on the SAME transport carrier, not a reconnect surrogate')
+  } finally {
+    releaseFirst()
+    await fixture.dispose()
+  }
+})
+
+test('a blank Session fails closed against a real old Host descriptor set without borrowing', async (t) => {
+  const life = testLifecycle(t)
+  const sourceId = 'rbs-h1-old-host-source'
+  const blankId = 'rbs-h1-old-host-blank'
+  const presetId = 'rbs-h1-old-host-preset'
+  const sourcePrompt = 'old Host source row in the exact directory'
+  let omittedBlankDescriptor = false
+  const host = await mountRemotePresentationHost(life, presetId, {
+    pluginManagerProfile: true,
+    beforeHostRuntime: async ctx => {
+      // Fixture-local registration control: preserve the real contribution,
+      // registry, service and transport; omit ONLY the fourth history method.
+      const registry = ctx.typert as unknown as {
+        register(contribution: {
+          readonly invocations?: readonly { readonly id?: string }[]
+        }): () => void
+      }
+      const realRegister = registry.register.bind(registry)
+      registry.register = contribution => {
+        const invocations = (contribution.invocations ?? [])
+          .filter(descriptor => descriptor.id !== PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.id)
+        omittedBlankDescriptor = invocations.length !== (contribution.invocations?.length ?? 0)
+        return realRegister({ ...contribution, invocations })
+      }
+    },
+  })
+  assert.equal(omittedBlankDescriptor, true, 'the Host registered the base-equivalent descriptor set')
+  assert.equal(host.ctx.typert.local.get('piTuiHistorySearch/readBlankDirectoryRecall'), undefined,
+    'the real Host registry has no fourth descriptor')
+  assert.ok(host.ctx.typert.local.get('piTuiHistorySearch/readSessionRecall') !== undefined,
+    'the three original history descriptors remain registered')
+
+  let blankAttempted = false
+  let blankSettled = false
+  let blankFailed = false
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: blankId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: async presentation => {
+      const sourceAgent = await host.harness.create(SessionId(sourceId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      await host.ctx.sessionController.prompt({
+        requestId: 'rbs-h1-old-host-source-request' as never,
+        sessionId: SessionId(sourceId),
+        mode: 'queue',
+        content: [{ type: 'text', text: sourcePrompt }] as never,
+      }, new AbortController().signal)
+      await waitFor('the old-descriptor Host accepted the source prompt', () =>
+        hostEventTexts(host, sourceId, 'agent/inbox/spliced').some(value => value.includes(sourcePrompt)), 20_000)
+      assert.equal(sourceAgent.session.header.cwd, host.anchorDir)
+      await host.harness.create(SessionId(blankId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+      for (const sessionId of [sourceId, blankId]) {
+        const session = host.ctx.sessions.get(SessionId(sessionId))
+        assert.ok(session)
+        assert.equal(await host.ctx.sessions.flush(session), true)
+      }
+      const historyService = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
+        verifySources(): Promise<void>
+      }
+      await historyService.verifySources()
+      const port = presentation.historySearch as unknown as {
+        readBlankDirectoryRecall(
+          request: { readonly sessionId: string; readonly cwd: string },
+          signal: AbortSignal,
+        ): Promise<unknown>
+        readSessionRecall(
+          request: { readonly sessionId: string },
+          signal: AbortSignal,
+        ): Promise<unknown>
+      }
+      const realBlankRead = port.readBlankDirectoryRecall
+      assert.equal(typeof realBlankRead, 'function')
+      port.readBlankDirectoryRecall = async function observedBlankRead(this: unknown, request, signal) {
+        if (request.sessionId !== blankId) return realBlankRead.call(this, request, signal)
+        blankAttempted = true
+        try {
+          return await realBlankRead.call(this, request, signal)
+        } catch (error) {
+          blankFailed = error instanceof Error
+          throw error
+        } finally {
+          blankSettled = true
+        }
+      }
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const recall = fixture.override.inputRecall
+  assert.ok(recall)
+  const viewport = (): string => fixture.vt.getViewport().join('\n')
+  const remoteView = (): {
+    scope: string
+    query: string
+    status: string
+    rows: readonly unknown[]
+  } | undefined => (editor as unknown as {
+    historyPanel?: { remote?: { view(): { scope: string; query: string; status: string; rows: readonly unknown[] } } }
+  }).historyPanel?.remote?.view()
+  try {
+    await waitFor('the real blank seed admitted the optional Directory read and it settled', () =>
+      blankAttempted && blankSettled && blankFailed, 20_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual([...recall.snapshot()], [], 'the missing route never creates borrowed rows')
+    assert.deepEqual([...editor.getInputHistory()], [], 'the real editor never mirrors borrowed rows')
+    assert.equal(recall.directoryPreference(), undefined, 'no Directory preference survives the missing route')
+
+    fixture.vt.sendInput('\x12')
+    await waitFor('a new Ctrl+R seat defaults to and paints the actual Session scope', () => {
+      const view = remoteView()
+      return view?.scope === 'session' && view.status === 'ready' && viewport().includes('Current Session')
+    }, 20_000)
+    fixture.vt.sendInput('\t')
+    await waitFor('manual Directory scope is admitted on the same blank target', () =>
+      remoteView()?.scope === 'current', 20_000)
+    fixture.vt.sendInput(sourcePrompt)
+    await waitFor('manual Directory search returns the real same-directory row', () => {
+      const view = remoteView()
+      return view?.scope === 'current' && view.query === sourcePrompt && view.status === 'ready'
+        && view.rows.some(row => JSON.stringify(row).includes(sourcePrompt))
+    }, 20_000)
+
+    const port = fixture.override.presentation.historySearch as unknown as {
+      readSessionRecall(request: { readonly sessionId: string }, signal: AbortSignal): Promise<unknown>
+    }
+    const sessionAnswer = await port.readSessionRecall({ sessionId: sourceId }, new AbortController().signal)
+    assert.equal((sessionAnswer as { kind?: string }).kind, 'ready')
+    assert.ok(JSON.stringify(sessionAnswer).includes(sourcePrompt),
+      'the unchanged Session recall method still retrieves the source Session own row')
+  } finally {
     await fixture.dispose()
   }
 })
@@ -1512,6 +2734,10 @@ test('an edit tool card renders from RAW durable call/result facts (no Host pres
   session.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
 
   const fixture = await mountRemoteRunner(life, { presetId: hostPreset, resumeSessionId: mainId, host: seedHost })
+  const app = await waitForApp(fixture)
+  assert.ok(app instanceof TuiApp)
+  // This case verifies individual card bodies, not Work disclosure.
+  app.setDisplayPreset('full')
   // The transcript renders (the proven baseline) …
   // The transcript renders (the proven baseline) …
   await waitFor('the seeded conversation rendered', () =>
@@ -1832,6 +3058,9 @@ test('navigation: switch, same-id rollover and reconnect re-init the presentatio
       statusStore: { snapshot(): { composition?: { model?: { id?: string } } } }
     }).statusStore.snapshot().composition?.model?.id === 'offline-model'
   }, 20_000)
+  // History PR2-C supersedes the PR2-A process-global recall claim: the recall
+  // list is now scoped to the current carrier+Session (proved by the dedicated
+  // recall cases above), so this navigation case asserts only presentation.
 
   // ── /fork: the Host forks the current session at its latest completed
   // prefix and the TUI ADOPTS the child. The inherited prefix alone cannot
@@ -1977,6 +3206,565 @@ test('a real Remote /new leaves the running old turn alive while it commits the 
     'the old Session remains persisted (a Client detach is not a delete)')
   void app
 })
+
+test('explicit Remote New dispatches one Host create and keeps the current exact blank binding', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-1-same-binding-preset'
+  const sessionId = 'rbs-1-same-binding-blank'
+  const host = await mountRemotePresentationHost(life, presetId)
+  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke-model' } as never, { cwd: host.anchorDir })
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ attachSession(id: unknown): Promise<void> }>
+  }
+  const workspace = await registry.create(host.anchorDir)
+  await workspace.attachSession(SessionId(sessionId))
+  const listEntered = testGate()
+  const listRelease = testGate()
+  life.defer(listRelease.open)
+  let holdList = false
+  observeSharedFetch(life, async (pathname, response) => {
+    if (holdList && pathname.endsWith('/session/list')) {
+      holdList = false
+      listEntered.open()
+      await listRelease.promise
+    }
+    return response
+  })
+  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: sessionId, host, productionSerializer: true })
+  const sessions = fixture.aggregate.wire.client.sessions
+  const bindingBefore = sessions.binding(SessionId(sessionId))
+  assert.ok(bindingBefore !== undefined, 'the current blank Session has one official exact binding')
+  const refsBefore = sessions.retainInfo(SessionId(sessionId)).getSnapshot().referenceCount
+  const calls = countOfficialSessionCalls(life, fixture)
+  const reader = fixture.override.presentation.presentationReader as unknown as {
+    read(id: string, signal?: AbortSignal): Promise<unknown>
+  }
+  const originalRead = reader.read
+  let hydrateReads = 0
+  reader.read = function countedRead(this: unknown, id: string, signal?: AbortSignal): Promise<unknown> {
+    hydrateReads += 1
+    return originalRead.call(this, id, signal)
+  }
+  life.defer(() => { reader.read = originalRead })
+  const editor = mountedEditor(fixture)
+  const app = fixture.runnerApp() as unknown as {
+    draftImageStoreForTest?: {
+      add(input: { readonly recalledRef: { readonly attachmentId: string; readonly mediaType: 'image/png'; readonly bytes: number; readonly width: number; readonly height: number }; readonly mediaType: 'image/png'; readonly width: number; readonly height: number }): { readonly id: number; readonly placeholder: string }
+      values(): readonly unknown[]
+      remove(id: number): boolean
+    }
+    draftFileStoreForTest?: {
+      add(input: { readonly name: string; readonly byteLength: number; readonly source: { readonly type: 'recalled'; readonly ref: { readonly attachmentId: string; readonly name: string; readonly bytes: number } } }): { readonly id: number; readonly placeholder: string }
+      values(): readonly unknown[]
+      remove(id: number): boolean
+    }
+  }
+  assert.ok(app.draftImageStoreForTest !== undefined && app.draftFileStoreForTest !== undefined)
+  const image = app.draftImageStoreForTest.add({
+    recalledRef: { attachmentId: 'rbs-same-image', mediaType: 'image/png', bytes: 1, width: 1, height: 1 },
+    mediaType: 'image/png', width: 1, height: 1,
+  })
+  const file = app.draftFileStoreForTest.add({
+    name: 'rbs-same.txt', byteLength: 3,
+    source: { type: 'recalled', ref: { attachmentId: 'rbs-same-file', name: 'rbs-same.txt', bytes: 3 } },
+  })
+  const stagedDraft = `draft survives same-binding New ${image.placeholder} ${file.placeholder}`
+
+  await openCurrentWorkspace(fixture, '')
+  const recallBefore = editor.getInputHistory()
+  holdList = true
+  await activateCurrentFolderNew(fixture)
+  await waitForGate(listEntered, 'the same-binding raw list response')
+  editor.setDraft(stagedDraft)
+  listRelease.open()
+  try {
+    await waitFor('same-binding New closes the Browser', () =>
+      fixture.vt.getViewport().join('\n').includes('Sessions ·') === false, 20_000)
+  } catch (error) {
+    throw new Error(`${error instanceof Error ? error.message : String(error)}\nlast frame:\n${fixture.vt.getViewport().join('\n')}`)
+  }
+
+  assert.equal(calls.creates.length, 1, 'same exact binding still goes through exactly one Host create')
+  assert.equal(calls.retains.length, 1, 'the Host result is retained exactly once for the main surface')
+  assert.equal(hydrateReads, 0, 'same owner performs no ordinary reset or hydrate')
+  assert.strictEqual(sessions.binding(SessionId(sessionId)), bindingBefore, 'the official binding object is unchanged')
+  assert.equal(sessions.retainInfo(SessionId(sessionId)).getSnapshot().referenceCount, refsBefore)
+  assert.equal(editor.getDraft(), stagedDraft, 'the active draft stays byte-identical')
+  assert.strictEqual(app.draftImageStoreForTest.values()[0], image, 'the staged image reference survives same-owner New')
+  assert.strictEqual(app.draftFileStoreForTest.values()[0], file, 'the staged file reference survives same-owner New')
+  assert.deepEqual(editor.getInputHistory(), recallBefore, 'the same recall scope is not reset')
+  await waitFor('the same-owner live catalog is ready after official create', () =>
+    fixture.aggregate.presentation.sessionFacts.sessionStatus(sessionId)?.preset === presetId, 20_000)
+
+  app.draftImageStoreForTest.remove(image.id)
+  app.draftFileStoreForTest.remove(file.id)
+  editor.setDraft('next prompt on same binding')
+  editor.submitDraft()
+  await waitForHostText(host, sessionId, 'user/message', 'next prompt on same binding')
+  assert.equal(hostEventTexts(host, sessionId, 'user/message').filter(value => value.includes('next prompt on same binding')).length, 1,
+    'the mounted composer submits through the reused owner exactly once')
+})
+
+test('sessionless explicit Remote New commits the first actual owner through the mounted composer', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-1-first-owner-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const fixture = await mountRemoteRunner(life, { presetId, host, productionSerializer: true })
+  await waitFor('the sessionless composer is mounted', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+  const sessions = fixture.aggregate.wire.client.sessions
+  const calls = countOfficialSessionCalls(life, fixture)
+  const editor = mountedEditor(fixture)
+  const app = fixture.runnerApp() as unknown as {
+    draftImageStoreForTest?: {
+      add(input: { readonly recalledRef: { readonly attachmentId: string; readonly mediaType: 'image/png'; readonly bytes: number; readonly width: number; readonly height: number }; readonly mediaType: 'image/png'; readonly width: number; readonly height: number }): { readonly id: number; readonly placeholder: string }
+      values(): readonly unknown[]
+      remove(id: number): boolean
+    }
+    draftFileStoreForTest?: {
+      add(input: { readonly name: string; readonly byteLength: number; readonly source: { readonly type: 'recalled'; readonly ref: { readonly attachmentId: string; readonly name: string; readonly bytes: number } } }): { readonly id: number; readonly placeholder: string }
+      values(): readonly unknown[]
+      remove(id: number): boolean
+    }
+  }
+  assert.ok(app.draftImageStoreForTest !== undefined && app.draftFileStoreForTest !== undefined)
+  const image = app.draftImageStoreForTest.add({
+    recalledRef: { attachmentId: 'rbs-first-image', mediaType: 'image/png', bytes: 1, width: 1, height: 1 },
+    mediaType: 'image/png', width: 1, height: 1,
+  })
+  const file = app.draftFileStoreForTest.add({
+    name: 'rbs-first.txt', byteLength: 3,
+    source: { type: 'recalled', ref: { attachmentId: 'rbs-first-file', name: 'rbs-first.txt', bytes: 3 } },
+  })
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let observedGate: SessionTransitionGate | undefined
+  let observedIntents = 0
+  const originalBeginIntent = SessionTransitionGate.prototype.beginIntent
+  SessionTransitionGate.prototype.beginIntent = function observedBeginIntent(this: SessionTransitionGate) {
+    observedGate = this
+    observedIntents += 1
+    return originalBeginIntent.call(this)
+  }
+  life.defer(() => { SessionTransitionGate.prototype.beginIntent = originalBeginIntent })
+  editor.setDraft('/new')
+  assert.equal(editor.getDraft(), '/new', 'the mounted editor retains the /new command draft before submission')
+  editor.submitDraft()
+  let actualId: string | undefined
+  await waitFor('the first actual Session is mounted and settled', () => {
+    if (observedIntents < 1 || observedGate === undefined || observedGate.pending) return false
+    const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+    if (created === undefined) return false
+    actualId = created
+    return sessions.binding(SessionId(created)) !== undefined
+      && fixture.aggregate.presentation.sessionFacts.sessionStatus(created)?.preset === presetId
+  }, 20_000)
+  assert.equal(observedIntents, 1, 'explicit sessionless /new registers one navigation intent')
+  assert.ok(actualId !== undefined)
+  assert.equal(calls.creates.length, 1)
+  assert.deepEqual(calls.creates[0], { workspaceId: expectWorkspaceId(host, actualId), agentPreset: presetId },
+    'a sessionless first owner creates without a fabricated candidate id')
+  assert.equal(sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+  assert.strictEqual(app.draftImageStoreForTest.values()[0], image, 'first-owner New preserves the staged image reference')
+  assert.strictEqual(app.draftFileStoreForTest.values()[0], file, 'first-owner New preserves the staged file reference')
+  assert.equal(editor.getInputHistory().includes('/new'), false, 'the sessionless New command is not imported into Session recall')
+
+  app.draftImageStoreForTest.remove(image.id)
+  app.draftFileStoreForTest.remove(file.id)
+  await waitFor('the first actual owner composer is ready', () =>
+    fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+  editor.setDraft('first owner composer prompt')
+  assert.equal(editor.getDraft(), 'first owner composer prompt', 'the mounted editor retains the first prompt after /new settlement')
+  editor.submitDraft()
+  await waitForHostText(host, actualId, 'user/message', 'first owner composer prompt')
+  assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('first owner composer prompt')).length, 1)
+  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1,
+    'first prompt after /new reuses the committed Session without creating a second one')
+  assert.equal(calls.creates.length, 1, 'first prompt after /new dispatches no second official create')
+})
+
+test('explicit Remote New adopts the actual Host id and closes pre-retain and hydrate-to-ingress gaps exactly once', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-1-actual-id-preset'
+  const oldId = 'rbs-1-actual-id-old'
+  const candidateId = 'rbs-1-actual-id-candidate'
+  const adapter = new StubStreamingLlmAdapter()
+  const host = await mountRemotePresentationHost(life, presetId, { llmAdapter: adapter })
+  await host.harness.create(SessionId(oldId), { provider: 'smoke', model: 'smoke-model' } as never, { cwd: host.anchorDir })
+  await host.harness.create(SessionId(candidateId), { provider: 'smoke', model: 'smoke-model' } as never, { cwd: host.anchorDir })
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ attachSession(id: unknown): Promise<void> }>
+  }
+  const workspace = await registry.create(host.anchorDir)
+  await workspace.attachSession(SessionId(oldId))
+  await workspace.attachSession(SessionId(candidateId))
+
+  const listEntered = testGate()
+  const listRelease = testGate()
+  const createEntered = testGate()
+  const createRelease = testGate()
+  const hydrateEntered = testGate()
+  const hydrateRelease = testGate()
+  life.defer(listRelease.open)
+  life.defer(createRelease.open)
+  life.defer(hydrateRelease.open)
+  let armList = false
+  let armCreate = false
+  let actualId: string | undefined
+  observeSharedFetch(life, async (pathname, response) => {
+    if (armList && pathname.endsWith('/session/list')) {
+      armList = false
+      listEntered.open()
+      await listRelease.promise
+    }
+    if (armCreate && pathname.endsWith('/session/create')) {
+      armCreate = false
+      const envelope = await response.clone().json() as {
+        readonly result?: { readonly ok?: boolean; readonly value?: { readonly sessionId?: unknown } }
+      }
+      const published = envelope.result?.value?.sessionId
+      if (envelope.result?.ok !== true || typeof published !== 'string' || published === '') {
+        throw new Error('the real session/create response did not name its published Session')
+      }
+      actualId = published
+      createEntered.open()
+      await createRelease.promise
+    }
+    return response
+  })
+
+  let hydrateTarget: string | undefined
+  let hydrateArmed = false
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    resumeSessionId: oldId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: presentation => {
+      const reader = presentation.presentationReader as unknown as {
+        read(id: string, signal?: AbortSignal): Promise<unknown>
+      }
+      const realRead = reader.read
+      reader.read = async function heldHydrate(this: unknown, id: string, signal?: AbortSignal): Promise<unknown> {
+        const snapshot = await realRead.call(this, id, signal)
+        if (hydrateArmed && id === hydrateTarget) {
+          hydrateArmed = false
+          hydrateEntered.open()
+          await hydrateRelease.promise
+        }
+        return snapshot
+      }
+      life.defer(() => { reader.read = realRead })
+    },
+  })
+  await waitFor('the old owner is mounted', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+  const sessions = fixture.aggregate.wire.client.sessions
+  const oldBinding = sessions.binding(SessionId(oldId)) as unknown as {
+    session: {
+      getSnapshot(): { readonly running: boolean }
+      prompt(content: readonly { readonly type: 'text'; readonly text: string }[], mode: 'queue' | 'steer'): Promise<unknown>
+    }
+  }
+  assert.ok(oldBinding !== undefined)
+  const releaseOldTurn = adapter.hold(oldId)
+  life.defer(releaseOldTurn)
+  await oldBinding.session.prompt([{ type: 'text', text: 'old turn stays busy' }], 'queue')
+  await waitFor('the old Host turn is running', () => oldBinding.session.getSnapshot().running, 20_000)
+  await waitFor('the old model request entered the selective hold', () => adapter.heldStreamCount >= 1, 20_000)
+
+  const peer = await mountOfficialPeer(life, fixture)
+  const calls = countOfficialSessionCalls(life, fixture)
+  armList = true
+  armCreate = true
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/new')
+  editor.submitDraft()
+
+  await waitForGate(listEntered, 'the real raw list response before candidate dispatch')
+  const candidateReference = await retainPeerSession(peer, candidateId)
+  const candidatePrompt = await candidateReference.binding.session.prompt([{ type: 'text', text: 'candidate started after selection' }], 'queue')
+  assert.equal((candidatePrompt as { readonly ok?: boolean }).ok, true, `the live blank candidate refused its peer prompt: ${JSON.stringify(candidatePrompt)}`)
+  await waitForHostText(host, candidateId, 'user/message', 'candidate started after selection')
+  listRelease.open()
+
+  await waitForGate(createEntered, 'the real session/create response before main retain')
+  assert.ok(actualId !== undefined)
+  const publishedId = actualId
+  assert.notEqual(publishedId, candidateId, 'the Host declined the now-started candidate and published another actual id')
+  hydrateTarget = publishedId
+  hydrateArmed = true
+  const actualReference = await retainPeerSession(peer, publishedId)
+  await actualReference.binding.session.prompt([{ type: 'text', text: 'peer event before main retain' }], 'queue')
+  await waitForHostText(host, publishedId, 'user/message', 'peer event before main retain')
+  await waitFor('the pre-retain peer turn settles', () =>
+    actualReference.binding.session.getSnapshot().running === false, 20_000)
+  createRelease.open()
+
+  await waitFor('the actual Host id is retained by the main Client', () =>
+    sessions.binding(SessionId(publishedId)) !== undefined, 20_000)
+  await waitForGate(hydrateEntered, 'the actual-id hydrate snapshot before ingress subscription')
+  await actualReference.binding.session.prompt([{ type: 'text', text: 'peer event during hydrate gap' }], 'queue')
+  await waitForHostText(host, publishedId, 'user/message', 'peer event during hydrate gap')
+  await waitFor('the hydrate-gap peer turn settles', () =>
+    actualReference.binding.session.getSnapshot().running === false, 20_000)
+  hydrateRelease.open()
+
+  const renderedCount = (text: string): number => fixture.vt.getViewport().join('\n').split('\n')
+    .filter(line => line.trimStart().startsWith('❯ ') && line.includes(text)).length
+  await waitFor('the pre-retain event paints', () => renderedCount('peer event before main retain') >= 1, 20_000)
+  await waitFor('the hydrate-gap event paints', () => renderedCount('peer event during hydrate gap') >= 1, 20_000)
+  assert.equal(renderedCount('peer event before main retain'), 1,
+    `the pre-retain event is rendered exactly once\n${fixture.vt.getViewport().join('\n')}`)
+  assert.equal(renderedCount('peer event during hydrate gap'), 1,
+    `the hydrate-gap event is rendered exactly once\n${fixture.vt.getViewport().join('\n')}`)
+  assert.equal(hostEventTexts(host, publishedId, 'user/message').filter(value => value.includes('peer event before main retain')).length, 1,
+    'the pre-retain peer event is durable exactly once')
+  assert.equal(hostEventTexts(host, publishedId, 'user/message').filter(value => value.includes('peer event during hydrate gap')).length, 1,
+    'the hydrate-gap peer event is durable exactly once')
+  assert.equal(calls.creates.length, 1, 'the real Host decision comes from exactly one create dispatch')
+  assert.deepEqual(calls.creates[0], { workspaceId: expectWorkspaceId(host, oldId), sessionId: candidateId, agentPreset: presetId })
+  assert.equal(sessions.retainInfo(SessionId(oldId)).getSnapshot().referenceCount, 0,
+    'the old Client reference is released only after the actual child commits')
+  assert.equal(sessions.retainInfo(SessionId(publishedId)).getSnapshot().referenceCount, 1,
+    'the main Client owns one reference to the actual id')
+  assert.equal(peer.sessions.retainInfo(SessionId(publishedId)).getSnapshot().referenceCount, 1,
+    'the independent official peer owns its separate reference to the actual id')
+  assert.equal((host.ctx.get('agents') as unknown as { get(id: unknown): { status: string } | undefined }).get(SessionId(oldId))?.status, 'running',
+    'the busy old Host owner is never cancelled')
+  assert.equal(hostEventTexts(host, oldId, 'turn/end').length, 0, 'the old Host turn has no durable end')
+
+  candidateReference.reference.release()
+  actualReference.reference.release()
+  editor.setDraft('next prompt on actual id')
+  editor.submitDraft()
+  await waitForHostText(host, publishedId, 'user/message', 'next prompt on actual id')
+  assert.equal(hostEventTexts(host, publishedId, 'user/message').filter(value => value.includes('next prompt on actual id')).length, 1)
+})
+
+test('a generation rollover inside the mapped-owner handoff releases the actual-id acquisition without adoption or stale notice', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-1-post-retain-rollover-preset'
+  const oldId = 'rbs-1-post-retain-old'
+  const candidateId = 'rbs-1-post-retain-candidate'
+  const host = await mountRemotePresentationHost(life, presetId)
+  await host.harness.create(SessionId(oldId), undefined, { cwd: host.anchorDir })
+  await seedBlankWorkspaceSessions(host, [candidateId])
+  const oldSession = host.ctx.sessions.get(SessionId(oldId)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+  }
+  seedTurns(oldSession, 1, 1, 'old owner remains after rollover')
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ attachSession(id: unknown): Promise<void> }>
+  }
+  const workspace = await registry.create(host.anchorDir)
+  await workspace.attachSession(SessionId(oldId))
+  await workspace.attachSession(SessionId(candidateId))
+  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: oldId, host, productionSerializer: true })
+  await waitFor('the old owner hydrates before the controlled rollover', () =>
+    fixture.vt.getViewport().join('\n').includes('old owner remains after rollover'), 20_000)
+  const sessions = fixture.aggregate.wire.client.sessions
+  const calls = countOfficialSessionCalls(life, fixture)
+  const connection = fixture.aggregate.wire.client.connection as unknown as {
+    generation: { getSnapshot(): { readonly id: number } | undefined }
+    reconnect(): void
+  }
+  const owners = fixture.aggregate.selected.owners
+  const originalFromHandle = owners.fromHandle
+  let armRollover = false
+  let rolled = false
+  owners.fromHandle = function countedFromHandle(this: unknown, handle: Parameters<typeof originalFromHandle>[0]): ReturnType<typeof originalFromHandle> {
+    const owner = originalFromHandle.call(this, handle)
+    if (armRollover && handle.session.id === candidateId) {
+      armRollover = false
+      connection.reconnect()
+      rolled = true
+    }
+    return owner
+  }
+  life.defer(() => { owners.fromHandle = originalFromHandle })
+  const generationBefore = connection.generation.getSnapshot()?.id
+  const editor = mountedEditor(fixture)
+  const noticeBefore = editor.notifyTextForTest()
+  armRollover = true
+  editor.setDraft('/new')
+  editor.submitDraft()
+  await waitFor('the official Client generation rolls over after retain', () => {
+    const id = connection.generation.getSnapshot()?.id
+    return rolled && id !== undefined && id !== generationBefore
+  }, 20_000)
+  await waitFor('the uncommitted actual-id reference is released', () =>
+    sessions.retainInfo(SessionId(candidateId)).getSnapshot().referenceCount === 0, 20_000)
+  assert.equal(calls.creates.length, 1)
+  assert.deepEqual(calls.creates[0], { workspaceId: expectWorkspaceId(host, oldId), sessionId: candidateId, agentPreset: presetId })
+  assert.equal(calls.retains.length, 1)
+  assert.ok(sessions.binding(SessionId(oldId)) !== undefined, 'the prior exact owner remains the mounted Client owner')
+  assert.ok(fixture.vt.getViewport().join('\n').includes('old owner remains after rollover'), 'no stale actual-id adoption replaces the visible owner')
+  await waitFor('the superseded /new command settles without a notice', () =>
+    editor.getDraft() === '' && editor.notifyTextForTest() === noticeBefore, 20_000)
+  assert.doesNotMatch(editor.notifyTextForTest(), /superseded|failed|Session ready|Session committed/u,
+    'a locally superseded actual-id commit must not surface a stale error or ownership claim')
+})
+
+test('a real raw Session-list response loss cannot authorize create from the ready Client snapshot', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-1-raw-list-failure-preset'
+  const oldId = 'rbs-1-raw-list-failure-old'
+  const blankId = 'rbs-1-raw-list-failure-blank'
+  const host = await mountRemotePresentationHost(life, presetId)
+  await host.harness.create(SessionId(oldId), undefined, { cwd: host.anchorDir })
+  const append = host.ctx.sessions.get(SessionId(oldId)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+  }
+  seedTurns(append, 1, 1, 'old raw-list owner')
+  await seedBlankWorkspaceSessions(host, [blankId])
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ attachSession(id: unknown): Promise<void> }>
+  }
+  const workspace = await registry.create(host.anchorDir)
+  await workspace.attachSession(SessionId(oldId))
+
+  let failList = false
+  observeSharedFetch(life, async (pathname, response) => {
+    if (failList && pathname.endsWith('/session/list')) {
+      failList = false
+      throw new Error('controlled raw Session-list response loss after the Host answered')
+    }
+    return response
+  })
+  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: oldId, host, productionSerializer: true })
+  await waitFor('the old owner hydrates before the raw-read negative', () =>
+    fixture.vt.getViewport().join('\n').includes('old raw-list owner answer 1'), 20_000)
+  const sessions = fixture.aggregate.wire.client.sessions
+  const oldBinding = sessions.binding(SessionId(oldId))
+  const calls = countOfficialSessionCalls(life, fixture)
+  const editor = mountedEditor(fixture)
+
+  failList = true
+  await openCurrentWorkspace(fixture, 'draft survives raw-list failure')
+  await activateCurrentFolderNew(fixture)
+  await waitFor('the real raw-list failure is visible', () =>
+    fixture.vt.getViewport().join('\n').includes('Host Session list is unavailable'), 20_000)
+  assert.equal(calls.creates.length, 0, 'a cached ready list never authorizes create after the raw read fails')
+  assert.strictEqual(sessions.binding(SessionId(oldId)), oldBinding, 'the prior exact owner remains current')
+  assert.equal(editor.getDraft(), 'draft survives raw-list failure')
+  assert.ok(fixture.vt.getViewport().join('\n').includes('Sessions ·'), 'the failed Folder New leaves the Browser open')
+
+  const connection = fixture.aggregate.wire.client.connection as unknown as {
+    generation: { getSnapshot(): { readonly id: number } | undefined }
+    reconnect(): void
+  }
+  const generationBefore = connection.generation.getSnapshot()?.id
+  connection.reconnect()
+  await waitFor('the Client reaches a fresh generation', () => {
+    const id = connection.generation.getSnapshot()?.id
+    return id !== undefined && id !== generationBefore
+  }, 20_000)
+  await waitFor('the official Client list is ready again', () =>
+    sessions.list.getSnapshot().phase === 'ready', 20_000)
+  await openCurrentWorkspace(fixture, '')
+  await activateCurrentFolderNew(fixture)
+  try {
+    await waitFor('the fresh user gesture adopts the eligible blank', () =>
+      sessions.binding(SessionId(blankId)) !== undefined, 20_000)
+  } catch (error) {
+    throw new Error(`${error instanceof Error ? error.message : String(error)}\ncreates=${JSON.stringify(calls.creates)}\nnotice=${editor.notifyTextForTest()}\nlast frame:\n${fixture.vt.getViewport().join('\n')}`)
+  }
+  assert.equal(calls.creates.length, 1, 'only the deliberate post-reconnect gesture dispatches create')
+  assert.deepEqual(calls.creates[0], { workspaceId: expectWorkspaceId(host, oldId), sessionId: blankId, agentPreset: presetId })
+})
+
+test('a controlled create response loss is indeterminate, never replayed on reconnect, and a new gesture may reuse the published blank', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-1-create-response-loss-preset'
+  const oldId = 'rbs-1-create-response-loss-old'
+  const blankId = 'rbs-1-create-response-loss-blank'
+  const host = await mountRemotePresentationHost(life, presetId)
+  await host.harness.create(SessionId(oldId), undefined, { cwd: host.anchorDir })
+  const append = host.ctx.sessions.get(SessionId(oldId)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+  }
+  seedTurns(append, 1, 1, 'old response-loss owner')
+  await seedBlankWorkspaceSessions(host, [blankId])
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ attachSession(id: unknown): Promise<void> }>
+  }
+  const workspace = await registry.create(host.anchorDir)
+  await workspace.attachSession(SessionId(oldId))
+
+  let loseCreateResponse = false
+  let publishedWitness: string | undefined
+  observeSharedFetch(life, async (pathname, response) => {
+    if (loseCreateResponse && pathname.endsWith('/session/create')) {
+      loseCreateResponse = false
+      const envelope = await response.clone().json() as {
+        readonly result?: { readonly ok?: boolean; readonly value?: { readonly sessionId?: unknown } }
+      }
+      const published = envelope.result?.value?.sessionId
+      if (envelope.result?.ok !== true || typeof published !== 'string' || published === '') {
+        throw new Error('the real session/create response did not name its published Session')
+      }
+      publishedWitness = published
+      throw new Error('controlled create response loss after Host publication')
+    }
+    return response
+  })
+  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: oldId, host, productionSerializer: true })
+  await waitFor('the old owner hydrates before the create-loss negative', () =>
+    fixture.vt.getViewport().join('\n').includes('old response-loss owner answer 1'), 20_000)
+  const sessions = fixture.aggregate.wire.client.sessions
+  const oldBinding = sessions.binding(SessionId(oldId))
+  const calls = countOfficialSessionCalls(life, fixture)
+  const editor = mountedEditor(fixture)
+
+  await waitFor('the real New command is installed', () =>
+    (editor as unknown as { commandCompletionsForTest(): readonly { readonly name?: string }[] }).commandCompletionsForTest()
+      .some(command => command.name === 'new'), 20_000)
+  loseCreateResponse = true
+  editor.setDraft('/new')
+  editor.submitDraft()
+  await waitFor('the official Client create rejects after the controlled response loss', () =>
+    calls.createFailures.length === 1, 20_000)
+  assert.match(String(calls.createFailures[0]), /controlled create response loss after Host publication/u)
+  assert.equal(publishedWitness, blankId, 'the real Host published/reused the requested blank before its reply was lost')
+  assert.equal(calls.creates.length, 1, 'the lost reply causes no automatic second create')
+  assert.strictEqual(sessions.binding(SessionId(oldId)), oldBinding, 'the prior owner is not replaced by an unproven result')
+  assert.equal(sessions.binding(SessionId(blankId)), undefined, 'the Client never guesses adoption from the Host-side witness')
+  assert.ok(host.ctx.sessions.get(SessionId(blankId)) !== undefined, 'the authoritative Host Session really exists')
+
+  const connection = fixture.aggregate.wire.client.connection as unknown as {
+    generation: { getSnapshot(): { readonly id: number } | undefined }
+    reconnect(): void
+  }
+  const generationBefore = connection.generation.getSnapshot()?.id
+  connection.reconnect()
+  await waitFor('the Client reaches a fresh generation after the lost reply', () => {
+    const id = connection.generation.getSnapshot()?.id
+    return id !== undefined && id !== generationBefore
+  }, 20_000)
+  await waitFor('the official Client list is ready after reconnect', () =>
+    sessions.list.getSnapshot().phase === 'ready', 20_000)
+  assert.equal(calls.creates.length, 1, 'reconnect alone never replays the indeterminate create')
+
+  await waitFor('the main composer is ready for the deliberate retry', () =>
+    fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+  editor.setDraft('/new')
+  editor.submitDraft()
+  await waitFor('a new user gesture adopts the already-published blank', () =>
+    sessions.binding(SessionId(blankId)) !== undefined, 20_000)
+  assert.equal(calls.creates.length, 2, 'the second dispatch belongs only to the deliberate new gesture')
+  assert.deepEqual(calls.creates[1], { workspaceId: expectWorkspaceId(host, oldId), sessionId: blankId, agentPreset: presetId })
+  const recoveredRows = await fixture.aggregate.selected.backend.sessionReader.list(undefined)
+  assert.ok(recoveredRows !== undefined)
+  assert.equal(recoveredRows.filter(row => row.id === blankId).length, 1,
+    'the recovered blank is one official row, not a duplicate Session')
+})
+
+function expectWorkspaceId(host: Awaited<ReturnType<typeof mountRemotePresentationHost>>, sessionId: string): string {
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    list(): readonly { readonly id?: unknown; readonly sessionIds: readonly unknown[] }[]
+  }
+  const workspace = registry.list().find(item => item.sessionIds.some(id => String(id) === sessionId))
+  assert.ok(workspace !== undefined, `the official Workspace containing ${sessionId} exists`)
+  return String(workspace.id)
+}
 
 test('pending: accepted queued -> queue pane, accepted steering -> official status, and the echo -> durable identity handoff', async (t) => {
   const life = testLifecycle(t)
@@ -2471,6 +4259,9 @@ test('LIVE: a mounted Remote surface renders the tool call as it executes on the
 
   const fixture = await mountRemoteRunner(life, { presetId: hostPreset, resumeSessionId: mainId, host, productionSerializer: true })
   const app = await waitForApp(fixture)
+  assert.ok(app instanceof TuiApp)
+  // Observe individual live and settled cards rather than the Work preview.
+  app.setDisplayPreset('full')
   const editor = fixture.runnerApp() as unknown as { setDraft(text: string): void; submitDraft(): void; getDraft(): string }
   const eventsOf = (): Array<{ type: string; data: unknown }> => (host.ctx.sessions.get(SessionId(mainId)) as unknown as {
     snapshotEvents(): Array<{ type: string; data: unknown }>
@@ -3515,23 +5306,20 @@ test('Remote production lane: /settings → real About panel → [Copy All] clic
     await waitFor('the content focus took the keyboard', () =>
       mountedFixture.vt.getViewport().join('\n').includes('c copy fact'), 15_000)
 
-    // NEGATIVE CONTROL for the completion rule: a short 100×12 frame makes the
-    // CWD fact's FIRST row the last row of the About content area, so its value
-    // is clipped while the pinned action bar still paints as the last row. A
-    // bar row after the group must never be read as "the value ended".
-    mountedFixture.vt.resize(100, 12)
-    await waitFor('the short About frame paints the clipped CWD fact', () =>
-      mountedFixture.vt.getViewport().join('\n').includes('CWD  '), 15_000)
-    const clippedCwd = mountedFixture.vt.getViewport()
+    // NEGATIVE CONTROL for the completion rule: use the REAL painted CWD first
+    // row as the final body row and retain the REAL pinned action row beneath
+    // it. This isolates the parser's content-bottom contract from viewport
+    // auto-scroll; a bar row after the group is never "the value ended".
+    const completionRows = mountedFixture.vt.getViewport()
+    const cwdRow = completionRows.findIndex(line => line.includes('CWD  '))
+    const completionActionRow = completionRows.findIndex(line => line.includes('c copy fact'))
+    assert.ok(cwdRow >= 0 && completionActionRow > cwdRow)
+    const clippedCwd = [...completionRows.slice(0, cwdRow + 1), completionRows[completionActionRow]!]
     const clipped = aboutCwdPaintedValue(clippedCwd)
     assert.equal(clipped.complete, false,
       `a CWD group clipped by the content bottom is never complete:\n${clippedCwd.join('\n')}`)
     assert.ok(clipped.value !== '' && seedHost.anchorDir.startsWith(clipped.value),
       `the clipped CWD paints a non-empty prefix of the official value: ${JSON.stringify(clipped.value)}`)
-    // Restore the production 100×30 surface the rest of the lane drives.
-    mountedFixture.vt.resize(100, 30)
-    await waitFor('the full-size About frame is restored', () =>
-      /Turns\s+1/.test(mountedFixture.vt.getViewport().join('\n')), 15_000)
 
     mountedFixture.vt.sendInput('\x1b[6~') // PageDown: scroll the painted rows to the bottom.
     await waitFor('the scrolled frame settled', () => {
@@ -3574,6 +5362,8 @@ test('Remote production lane: /settings → real About panel → [Copy All] clic
     // THE EXACT official cwd (not just any line).
     assert.ok(lines.includes(`CWD: ${seedHost.anchorDir}`), `the official cwd rides the payload: ${lines.filter(l => l.startsWith('CWD'))}`)
     assert.match(decoded, /Backend: Remote/u)
+    assert.ok(lines.includes('Provider: smoke'), 'the effective provider rides the About payload')
+    assert.ok(lines.includes('Model: smoke'), 'the effective model rides the About payload')
     // The official lifetime + token groups of the seeded turn.
     assert.ok(lines.includes('Turns: 1'), `the lifetime rides the payload: ${lines.filter(l => /^(Turns|Steps|LLM)/.test(l))}`)
     assert.ok(lines.includes('Steps: 1'))
@@ -4267,4 +6057,1241 @@ test('M6 compatible cross-build: a startup Session Browser refusal keeps priorit
   } finally {
     await fixture.dispose()
   }
+})
+
+test('an uncommitted Remote hydrate is diagnosed and keeps the committed Host owner', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-1-not-ready-hydrate-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const diagnosticsPath = join(host.workRoot, 'r2-f3-hydrate-diag.log')
+  const previousLog = process.env.DSH_PI_TUI_LOG
+  process.env.DSH_PI_TUI_LOG = diagnosticsPath
+  life.defer(() => {
+    if (previousLog === undefined) delete process.env.DSH_PI_TUI_LOG
+    else process.env.DSH_PI_TUI_LOG = previousLog
+  })
+  const diagnosticsText = (): string => {
+    try { return readFileSync(diagnosticsPath, 'utf8') } catch { return '' }
+  }
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    beforeRunnerMount: presentation => {
+      const reader = presentation.presentationReader as { read(sessionId: string, signal?: AbortSignal): Promise<unknown> }
+      reader.read = async () => undefined
+    },
+  })
+  await waitFor('the sessionless composer is mounted', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/new')
+  editor.submitDraft()
+  let actualId: string | undefined
+  await waitFor('the committed but non-ready first owner is published', () => {
+    const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+    if (created === undefined) return false
+    actualId = created
+    return diagnosticsText().includes('remote live hydration was not committed')
+  }, 20_000)
+  assert.ok(actualId !== undefined)
+  assert.equal(fixture.aggregate.wire.client.sessions.binding(SessionId(actualId)) !== undefined, true,
+    'the committed Host identity is retained even though hydration was not committed')
+})
+
+for (const kind of ['failed', 'superseded'] as const) {
+  test(`a ${kind} Remote catalog outcome is diagnosed and keeps the committed Host owner`, async (t) => {
+    const life = testLifecycle(t)
+    const presetId = `rbs-1-not-ready-${kind}-catalog-preset`
+    const host = await mountRemotePresentationHost(life, presetId)
+    const diagnosticsPath = join(host.workRoot, `r2-f3-${kind}-diag.log`)
+    const previousLog = process.env.DSH_PI_TUI_LOG
+    process.env.DSH_PI_TUI_LOG = diagnosticsPath
+    life.defer(() => {
+      if (previousLog === undefined) delete process.env.DSH_PI_TUI_LOG
+      else process.env.DSH_PI_TUI_LOG = previousLog
+    })
+    const diagnosticsText = (): string => {
+      try { return readFileSync(diagnosticsPath, 'utf8') } catch { return '' }
+    }
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      beforeRunnerMount: presentation => {
+        const commandSource = presentation.commandSource as {
+          captureTransportToken(sessionId: string): unknown
+          isTransportTokenCurrent(sessionId: string, token: unknown): boolean
+        }
+        if (kind === 'failed') {
+          commandSource.captureTransportToken = () => { throw new Error('controlled Remote catalog identity failure') }
+        } else {
+          commandSource.isTransportTokenCurrent = () => false
+        }
+      },
+    })
+    await waitFor('the sessionless composer is mounted', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+    const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+    const editor = mountedEditor(fixture)
+    editor.setDraft('/new')
+    editor.submitDraft()
+    let actualId: string | undefined
+    await waitFor(`the committed first owner reports ${kind} catalog readiness`, () => {
+      const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+      if (created === undefined) return false
+      actualId = created
+      return diagnosticsText().includes(`catalog refresh ${kind}`)
+    }, 20_000)
+    assert.ok(actualId !== undefined)
+    assert.equal(fixture.aggregate.wire.client.sessions.binding(SessionId(actualId)) !== undefined, true,
+      'a non-ready catalog must not roll back the committed Host identity')
+  })
+}
+
+test('normal public Remote launch joins the first prompt while the model-directory consumer is pending', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-normal-launch-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const createEntered = testGate()
+  const createRelease = testGate()
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let officialCreateDispatches = 0
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          officialCreateDispatches += 1
+          createEntered.open()
+          await createRelease.promise
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origLoadDirectory = models.loadDirectory
+        models.loadDirectory = async function patchedModelDirectory(this: unknown, signal?: AbortSignal) {
+          catalogEntered.open()
+          await catalogRelease.promise
+          return origLoadDirectory.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoadDirectory })
+      },
+    })
+    await waitForGate(createEntered, 'activation create is held')
+    await waitForGate(catalogEntered, 'model-directory consumer read is held')
+    await waitFor('composer is painted while activation create and model-directory consumer are held', () =>
+      fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+    assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
+      'no Session or prompt exists while activation create and directory consumer are held')
+    const editor = mountedEditor(fixture)
+    editor.setDraft('early prompt during activation')
+    assert.equal(editor.getDraft(), 'early prompt during activation', 'the mounted editor retains the early prompt')
+    editor.submitDraft()
+    assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 0,
+      'no Session or prompt exists while activation create is still held')
+
+    createRelease.open()
+    let actualId: string | undefined
+    await waitFor('activation commits one Session and delivers the joined prompt before directory consumer settles', () => {
+      const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+      if (created === undefined) return false
+      actualId = created
+      return hostEventTexts(host, created, 'user/message').some(value => value.includes('early prompt during activation'))
+    }, 20_000)
+    assert.equal(catalogRelease.entered(), false,
+      'the joined first prompt must become durable before the model-directory consumer read settles')
+    assert.ok(actualId !== undefined)
+    assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1,
+      'normal launch plus joined first prompt creates exactly one Session')
+    assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+    assert.equal(hostEventTexts(host, actualId, 'user/message').filter(value => value.includes('early prompt during activation')).length, 1)
+    assert.equal(officialCreateDispatches, 1, 'exactly one official create was dispatched across normal launch and joined first prompt')
+    catalogRelease.open()
+  } finally {
+    createRelease.open()
+    catalogRelease.open()
+  }
+})
+
+test('a held Remote activation refuses the model UI entry, waits the typed model, then opens only the live picker', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-model-admission-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let officialCreateDispatches = 0
+  let directoryReads = 0
+  let defaultSaves = 0
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (presentation, aggregate) => {
+        // Hold the activation's LIVE catalog read: the owner is published at C,
+        // hydrate may settle, but readiness (and therefore the first-activation
+        // pending fact) is still unsettled. This is the post-C not-ready window.
+        const commandSource = presentation.commandSource as {
+          readCommands(sessionId: string, signal?: AbortSignal): Promise<unknown>
+        }
+        const origRead = commandSource.readCommands
+        let heldOnce = false
+        commandSource.readCommands = async function patchedRead(this: unknown, sessionId: string, signal?: AbortSignal) {
+          if (!heldOnce) {
+            heldOnce = true
+            catalogEntered.open()
+            await catalogRelease.promise
+          }
+          return origRead.call(this, sessionId, signal)
+        }
+        life.defer(() => { commandSource.readCommands = origRead })
+
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          officialCreateDispatches += 1
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origLoadDirectory = models.loadDirectory
+        models.loadDirectory = async function patchedModelDirectory(this: unknown, signal?: AbortSignal) {
+          directoryReads += 1
+          return origLoadDirectory.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoadDirectory })
+
+        const origSaveDefault = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSaveDefault(this: unknown, selection: never) {
+          defaultSaves += 1
+          return origSaveDefault.call(this, selection)
+        }
+        life.defer(() => { models.saveDefaultSelection = origSaveDefault })
+      },
+    })
+    await waitForGate(catalogEntered, 'the live catalog read is held (post-C not-ready)')
+    let actualId: string | undefined
+    await waitFor('the activation publishes one Session while readiness is held', () => {
+      const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+      if (created === undefined) return false
+      actualId = created
+      return true
+    }, 20_000)
+    const app = fixture.runnerApp() as unknown as {
+      setFullscreen(on: boolean): void
+      setDraft(text: string): void
+      submitDraft(): void
+    }
+    app.setFullscreen(true)
+    await fixture.vt.waitForRender()
+    await fixture.vt.waitForRender()
+    const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    const footerModelCell = (): { readonly column: number; readonly row: number } | undefined => modelFooterCellOf(fixture.vt)
+    await waitFor('the fullscreen footer paints the real model placement', () => footerModelCell() !== undefined, 20_000)
+    const readsBefore = directoryReads
+    const cell = footerModelCell()!
+    // The REAL pointer route: press + release on the painted footer model cell.
+    fixture.vt.sendInput(`\x1b[<0;${cell.column + 1};${cell.row + 1}M`)
+    fixture.vt.sendInput(`\x1b[<0;${cell.column + 1};${cell.row + 1}m`)
+    await waitFor('the gesture-specific preparing refusal', () =>
+      plain().includes('open model selection again when ready'), 20_000)
+    await fixture.vt.waitForRender()
+    assert.equal(plain().includes('Loading models'), false, 'the refused gesture opens no picker/loading panel')
+    assert.equal(directoryReads, readsBefore, 'the refused gesture starts no picker directory read')
+    assert.equal(defaultSaves, 0, 'the refused gesture dispatches no global-default save')
+    assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 1,
+      'the refused gesture creates no second Session')
+
+    // The typed /model binds to the EXACT in-flight activation: it waits, it
+    // does not open a sessionless Save-default panel behind the activation.
+    app.setDraft('/model')
+    app.submitDraft()
+    await fixture.vt.waitForRender()
+    assert.equal(defaultSaves, 0, 'the waiting typed /model dispatches no default save')
+    assert.equal(plain().includes('Loading models'), false, 'the waiting typed /model opens no panel')
+
+    catalogRelease.open()
+    await waitFor('the typed /model opens the live picker after the exact settlement', () =>
+      plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+    assert.equal(officialCreateDispatches, 1, 'exactly one official create across launch and typed /model')
+    assert.equal(defaultSaves, 0, 'the live picker never uses the private sessionless default RPC')
+    assert.ok(actualId !== undefined)
+
+    // A real model selection through the live picker: move to the non-default
+    // row and commit. It is one OFFICIAL Session model write, never a default.
+    fixture.vt.sendInput('\x1b[B') // ↓ to Alt Model
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await fixture.vt.waitForRender()
+    if (fixture.vt.getViewport().join('\n').includes('←→ effort')) fixture.vt.sendInput('\r')
+    await waitFor('the exact Session modelSelection is durable', () =>
+      hostEventTexts(host, actualId!, 'model/selection').some(value => value.includes('smoke-alt')), 20_000)
+    assert.equal(defaultSaves, 0, 'a live model selection never writes the global default')
+    assert.equal(hostEventTexts(host, actualId!, 'model/selection').length, 1, 'exactly one durable Session model selection')
+  } finally {
+    catalogRelease.open()
+  }
+})
+test('a held accepted sessionless /new refuses the reachable model UI entry before the gate starts', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-new-preselection-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  const workspaceGate = testGate()
+  const workspaceRelease = testGate()
+  let creates = 0
+  let directoryReads = 0
+  let defaultSaves = 0
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      // No normal launch activation: this is a genuinely sessionless surface
+      // whose /new is accepted and held in its PRE-GATE Workspace resolution.
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const lifecycle = aggregate.selected.backend.sessionLifecycle as unknown as {
+          resolveWorkspace(intent: unknown, signal?: AbortSignal, capture?: unknown): Promise<unknown>
+        }
+        const origResolve = lifecycle.resolveWorkspace
+        lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: [unknown, AbortSignal?, unknown?]) {
+          // Only an accepted /new carries a New-conversation capture; the
+          // mount's own Workspace preflight has none, so this park cannot be
+          // attributed to the wrong producer.
+          if (args[2] !== undefined) {
+            workspaceGate.open()
+            await workspaceRelease.promise
+          }
+          return origResolve.apply(this, args)
+        }
+        life.defer(() => { lifecycle.resolveWorkspace = origResolve })
+
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          creates += 1
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origLoad = models.loadDirectory
+        models.loadDirectory = async function patchedLoad(this: unknown, signal?: AbortSignal) {
+          directoryReads += 1
+          return origLoad.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoad })
+
+        const origSave = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
+          defaultSaves += 1
+          return origSave.call(this, selection)
+        }
+        life.defer(() => { models.saveDefaultSelection = origSave })
+      },
+    })
+    const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    const app = fixture.runnerApp() as unknown as {
+      setFullscreen(on: boolean): void
+      setDraft(text: string): void
+      submitDraft(): void
+    }
+    await waitFor('the sessionless composer is mounted', () => plain().includes('❯'), 20_000)
+    app.setFullscreen(true)
+    await waitFor('the fullscreen footer paints the real model placement', () =>
+      modelFooterCellOf(fixture.vt) !== undefined, 20_000)
+    app.setDraft('/new')
+    app.submitDraft()
+    await waitForGate(workspaceGate, 'the accepted /new is held in its pre-gate Workspace resolution')
+    assert.equal(creates, 0, 'the accepted /new has not dispatched a create')
+    assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0)
+
+    // The REAL fullscreen Footer pointer route while the navigation intent is
+    // accepted but the gate has not started. This is the EXT-1012-01 window.
+    const readsBefore = directoryReads
+    const cell = modelFooterCellOf(fixture.vt)
+    assert.ok(cell, `the model footer cell must be painted while /new is held:\n${plain()}`)
+    fixture.vt.sendInput(`\x1b[<0;${cell!.column + 1};${cell!.row + 1}M`)
+    fixture.vt.sendInput(`\x1b[<0;${cell!.column + 1};${cell!.row + 1}m`)
+    await waitFor('one visible preparing notice', () => plain().includes('Preparing session'), 20_000)
+    await fixture.vt.waitForRender()
+    assert.equal(plain().includes('Loading models'), false, 'the refused gesture opens no picker')
+    assert.equal(directoryReads, readsBefore, 'the refused gesture starts no model-directory read')
+    assert.equal(defaultSaves, 0, 'the refused gesture dispatches no global-default save')
+    assert.equal(creates, 0, 'the refused gesture dispatches no Session create')
+
+    // Release the accepted navigation: normal /new must still work.
+    workspaceRelease.open()
+    let actualId: string | undefined
+    await waitFor('the accepted /new commits one Session after release', () => {
+      const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+      if (created === undefined) return false
+      actualId = created
+      return true
+    }, 25_000)
+    assert.equal(creates, 1, 'exactly one official create across the held navigation')
+    await waitFor('the published owner is bound and visible', () =>
+      fixture.aggregate.wire.client.sessions.binding(SessionId(actualId!)) !== undefined
+      && plain().includes('❯'), 20_000)
+
+    // Ready control: the same reachable footer entry now opens the LIVE picker.
+    // Wait past the fork's same-cell double-click window from the refused press.
+    await new Promise(resolve => setTimeout(resolve, 700))
+    await waitFor('the footer model cell returns after the commit', () =>
+      modelFooterCellOf(fixture.vt) !== undefined, 20_000)
+    const readyCell = modelFooterCellOf(fixture.vt)!
+    fixture.vt.sendInput(`\x1b[<0;${readyCell.column + 1};${readyCell.row + 1}M`)
+    fixture.vt.sendInput(`\x1b[<0;${readyCell.column + 1};${readyCell.row + 1}m`)
+    await waitFor('the live model picker opens after the navigation settled', () =>
+      plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+  } finally {
+    workspaceRelease.open()
+  }
+})
+
+test('a typed /model waiting on an unknown activation settlement refuses instead of saving a sessionless default', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-model-unknown-settlement-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const createEntered = testGate()
+  const createRelease = testGate()
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let officialCreateDispatches = 0
+  let defaultSaves = 0
+  let directoryReads = 0
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          officialCreateDispatches += 1
+          createEntered.open()
+          await createRelease.promise
+          // A DISPATCHED create can never be classified as a proven pre-create
+          // refusal: the activation settlement is `unknown`, not `refused`.
+          throw new Error('controlled post-dispatch create failure')
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origLoad = models.loadDirectory
+        models.loadDirectory = async function patchedLoad(this: unknown, signal?: AbortSignal) {
+          directoryReads += 1
+          return origLoad.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoad })
+
+        const origSaveDefault = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSaveDefault(this: unknown, selection: never) {
+          defaultSaves += 1
+          return origSaveDefault.call(this, selection)
+        }
+        life.defer(() => { models.saveDefaultSelection = origSaveDefault })
+      },
+    })
+    await waitForGate(createEntered, 'activation create is held')
+    await waitFor('composer is painted while the activation is held', () =>
+      fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+    const editor = mountedEditor(fixture)
+    // A sessionless mount may already have its OWN standing model read; the
+    // observation below is about a NEW picker-directory read caused by the
+    // waiting gesture, not that unrelated mount subscription.
+    const readsBefore = directoryReads
+    editor.setDraft('/model')
+    editor.submitDraft()
+    await fixture.vt.waitForRender()
+    assert.equal(defaultSaves, 0, 'the waiting typed /model dispatches no default save')
+
+    createRelease.open()
+    await waitFor('the unknown activation settlement is reported', () => {
+      const text = fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+      return text.includes('outcome is unconfirmed')
+    }, 20_000)
+    await fixture.vt.waitForRender()
+    const text = fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    assert.equal(defaultSaves, 0, 'an unknown create outcome NEVER degrades into a global-default Save')
+    assert.equal(directoryReads, readsBefore, 'the typed command settled without a picker-directory read')
+    assert.equal(text.includes('Loading models'), false, 'no sessionless model picker was opened')
+    assert.equal(text.includes('Save default'), false, 'the unknown settlement offers no Save-default path')
+    assert.equal(text.includes('Smoke Model'), false, 'no hydrated picker rows are present after the decision')
+    assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0,
+      'the controlled failure created no Session')
+    assert.equal(officialCreateDispatches, 1, 'exactly one dispatched create attempt, never retried')
+  } finally {
+    createRelease.open()
+  }
+})
+
+test('a typed /model captured during a held activation is the SAME gesture that opens the sessionless picker after refusal', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-refused-held-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  const workspaceGate = testGate()
+  const workspaceRelease = testGate()
+  let creates = 0
+  let defaultSaves = 0
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const lifecycle = aggregate.selected.backend.sessionLifecycle as unknown as {
+          resolveWorkspace(intent: unknown, signal?: AbortSignal): Promise<unknown>
+        }
+        const origResolve = lifecycle.resolveWorkspace
+        lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: [unknown, AbortSignal?]) {
+          workspaceGate.open()
+          await workspaceRelease.promise
+          // A PROVEN pre-dispatch refusal: no Host create is dispatched, so the
+          // activation settlement is `refused`, never `unknown`.
+          throw new Error('controlled pre-dispatch workspace refusal')
+        }
+        life.defer(() => { lifecycle.resolveWorkspace = origResolve })
+
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          creates += 1
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origSave = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
+          defaultSaves += 1
+          return origSave.call(this, selection)
+        }
+        life.defer(() => { models.saveDefaultSelection = origSave })
+      },
+    })
+    const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    const app = fixture.runnerApp() as unknown as {
+      setDraft(text: string): void
+      submitDraft(): void
+      getDraft(): string
+    }
+    await waitFor('the composer is mounted while the activation is held', () =>
+      plain().includes('❯'), 20_000)
+    await waitForGate(workspaceGate, 'the activation is held at Workspace resolution')
+    assert.equal(creates, 0)
+
+    // The typed gesture is captured by the controller WHILE the activation is
+    // pending. It must not run locally yet.
+    app.setDraft('/model')
+    app.submitDraft()
+    await fixture.vt.waitForRender()
+    assert.equal(defaultSaves, 0, 'the waiting gesture has not reached the default writer')
+    assert.equal(plain().includes('Loading models'), false, 'the waiting gesture opens no sessionless picker')
+
+    // Settle the activation as refused. The SAME held gesture must now run the
+    // registered sessionless /model fallback and open the explicit Save-default
+    // panel; zero creates remain.
+    workspaceRelease.open()
+    await waitFor('the SAME gesture opens the sessionless Save-default picker after refusal', () =>
+      plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+    assert.equal(creates, 0, 'the refused activation dispatched no create')
+    assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0)
+    assert.equal(defaultSaves, 0, 'opening the fallback panel dispatches no default write')
+    fixture.vt.sendInput('\r')
+    await waitFor('the explicit Save default reaches the global-default adapter once', () => defaultSaves === 1, 20_000)
+    assert.equal(creates, 0, 'the fallback default write creates no Session')
+    assert.equal(app.getDraft(), '', 'the held command line was consumed exactly once')
+  } finally {
+    workspaceRelease.open()
+  }
+})
+
+test('normal public Remote activation displays the real Host model before the first prompt', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-effective-model-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+  })
+  let actualId: string | undefined
+  await waitFor('activation retains an open Session', () => {
+    actualId = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+    const binding = actualId === undefined ? undefined : fixture.aggregate.wire.client.sessions.binding(SessionId(actualId))
+    return binding?.session.getSnapshot().openState === 'open'
+      && fixture.vt.getViewport().join('\n').includes('❯')
+  }, 20_000)
+  assert.ok(actualId !== undefined)
+  assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 1)
+  const binding = fixture.aggregate.wire.client.sessions.binding(SessionId(actualId))
+  assert.ok(binding !== undefined, 'activation retains the exact ordinary Session binding')
+  assert.equal(binding.session.getSnapshot().openState, 'open', 'the retained subject is officially open')
+  assert.deepEqual(binding.session.projections.faceOf('modelSelection').getSnapshot(),
+    { lastUsed: null, next: null }, 'the activated blank has no recorded model selection')
+  const agent = host.ctx.agents.get(SessionId(actualId)) as unknown as {
+    model: { current(): { provider: string; model: string } }
+  }
+  assert.deepEqual(agent.model.current(), { provider: 'smoke', model: 'smoke' },
+    'the real Host Agent exposes the effective default model before any prompt')
+  const app = fixture.runnerApp() as unknown as {
+    statusStore: { snapshot(): { composition?: { model?: { provider?: string; id?: string } } } }
+    welcomeCard: { render(width: number): readonly string[] }
+  }
+  try {
+    await waitFor('structured status, Welcome facts, and bounded Footer display the real Agent model before any prompt', () => {
+      const model = app.statusStore.snapshot().composition?.model
+      const footerLines = fixture.vt.getViewport().filter(line => line.trim() !== '').slice(-3).join('\n')
+      return model?.provider === 'smoke'
+        && model.id === 'smoke'
+        && app.welcomeCard.render(120).join('\n').includes('smoke/smoke')
+        && footerLines.includes('smoke/smoke')
+    }, 20_000)
+  } catch (error) {
+    const model = app.statusStore.snapshot().composition?.model
+    const frame = fixture.vt.getViewport().join('\n')
+    throw new Error(`${error instanceof Error ? error.message : String(error)}\nstructured model: ${JSON.stringify(model)}\nlast frame:\n${frame}`)
+  }
+  assert.equal(host.ctx.sessions.list().filter(s => !before.has(String(s.id))).length, 1)
+  assert.strictEqual(fixture.aggregate.wire.client.sessions.binding(SessionId(actualId)), binding,
+    'the retained Session binding remains the exact same instance after Footer paint')
+  assert.deepEqual(binding.session.projections.faceOf('modelSelection').getSnapshot(),
+    { lastUsed: null, next: null }, 'model display must leave raw modelSelection empty')
+  for (const event of ['user/message', 'turn/start', 'request/header', 'model/selection'] as const) {
+    assert.equal(hostEventTexts(host, actualId, event).length, 0,
+      `${event} must not be invented by configuration observation`)
+  }
+})
+
+test('normal public Remote launch activates an unselected workspace zero times and reuses an eligible blank on warm launch', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-warm-reuse-preset'
+
+  // Negative control: unverified workspace never triggers automatic activation.
+  const unselectedHost = await mountRemotePresentationHost(life, presetId)
+  const beforeUnselected = new Set(unselectedHost.ctx.sessions.list().map(session => String(session.id)))
+  const unselected = await mountRemoteRunner(life, {
+    presetId,
+    host: unselectedHost,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: { kind: 'unverified', reason: 'controlled unverified launch cwd' },
+  })
+  await waitFor('unselected composer paints', () => unselected.vt.getViewport().join('\n').includes('❯'), 20_000)
+  assert.equal(unselectedHost.ctx.sessions.list().filter(s => !beforeUnselected.has(String(s.id))).length, 0,
+    'unselected normal launch creates zero Sessions')
+  await unselected.runnerFiber.dispose()
+  await unselected.aggregate.selected.disposeTransport()
+
+  // Warm normal launch in a Host Workspace with an existing eligible blank reuses it.
+  const host = await mountRemotePresentationHost(life, presetId)
+  const existingBlankId = 'rbs-2-existing-eligible-blank'
+  await host.harness.create(SessionId(existingBlankId), { provider: 'smoke', model: 'smoke-model' } as never, { cwd: host.anchorDir })
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ attachSession(id: unknown): Promise<void> }>
+  }
+  const workspace = await registry.create(host.anchorDir)
+  await workspace.attachSession(SessionId(existingBlankId))
+  const beforeWarm = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+
+  const warmCreates: Array<{ readonly input: unknown; readonly result: unknown }> = []
+  const warm = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as {
+        create(input: unknown): Promise<unknown>
+      }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        const result = await origCreate.call(this, input)
+        warmCreates.push({ input, result })
+        return result
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
+  })
+  await waitFor('warm normal launch finishes its activation create', () => warmCreates.length > 0, 20_000)
+  await waitFor('warm normal launch binds the existing eligible blank', () =>
+    warm.aggregate.wire.client.sessions.binding(SessionId(existingBlankId)) !== undefined, 20_000)
+  assert.equal(warmCreates.length, 1, 'warm normal launch dispatches one official create')
+  assert.equal(warmCreates[0]?.result, existingBlankId, 'Host returns the reused eligible blank id')
+  assert.deepEqual(
+    host.ctx.sessions.list().map(session => String(session.id)).filter(id => !beforeWarm.has(id)),
+    [],
+    'warm normal launch reuses the eligible blank without creating a second Session',
+  )
+  assert.equal(hostEventTexts(host, existingBlankId, 'user/message').length, 0, 'activation starts zero user turns')
+  // Prove the warm reused blank reached genuine readiness (not just binding):
+  // a prompt submits directly to existingBlankId with zero second create.
+  const warmEditor = mountedEditor(warm)
+  warmEditor.setDraft('warm reused prompt')
+  warmEditor.submitDraft()
+  await waitFor('warm reused blank accepts prompt when ready', () =>
+    hostEventTexts(host, existingBlankId, 'user/message').some(value => value.includes('warm reused prompt')), 20_000)
+  assert.equal(warmCreates.length, 1, 'prompt on ready warm blank dispatches zero second creates')
+})
+
+test('normal public Remote launch holds live-only /plan until live catalog applies and executes on the Host', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-live-catalog-plan-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const planInvocations: Array<{ readonly sessionId: string; readonly rawInput: string }> = []
+  const commandsService = host.ctx.get('commands') as unknown as {
+    register(def: {
+      name: string
+      description: string
+      handler: (inv: { agent: { session: { id: string } }; rawInput: string }) => { kind: 'success'; text: string }
+    }, scope?: unknown): () => void
+  }
+  const agentsService = host.ctx.get('agents') as unknown as {
+    get(id: unknown): unknown
+  }
+  const hostSessions = host.ctx.sessions as unknown as {
+    list(): Array<{ id: unknown }>
+  }
+  const registeredPlanAgents = new Set<string>()
+  const ensureHostScopedPlan = (sessionId: string): void => {
+    if (registeredPlanAgents.has(sessionId)) return
+    const agent = agentsService.get(SessionId(sessionId))
+    if (agent === undefined) return
+    registeredPlanAgents.add(sessionId)
+    const dispose = commandsService.register({
+      name: 'plan',
+      description: 'Enter plan mode (live-only Host command)',
+      handler: (inv) => {
+        planInvocations.push({ sessionId: String(inv.agent.session.id), rawInput: inv.rawInput })
+        return { kind: 'success', text: 'Plan mode enabled' }
+      },
+    }, agent)
+    life.defer(dispose)
+  }
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  const before = new Set(hostSessions.list().map(session => String(session.id)))
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (presentation) => {
+      const commandSource = presentation.commandSource as {
+        readCommands(sessionId: string, signal?: AbortSignal): Promise<unknown>
+      }
+      const origRead = commandSource.readCommands
+      let heldOnce = false
+      commandSource.readCommands = async function patchedRead(this: unknown, sessionId: string, signal?: AbortSignal) {
+        ensureHostScopedPlan(sessionId)
+        if (!heldOnce) {
+          heldOnce = true
+          catalogEntered.open()
+          await catalogRelease.promise
+        }
+        return origRead.call(this, sessionId, signal)
+      }
+      life.defer(() => { commandSource.readCommands = origRead })
+    },
+  })
+  life.defer(() => catalogRelease.open())
+  await catalogEntered.promise
+  const actualId = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+  assert.ok(actualId !== undefined, 'actual owner is already published while live catalog is held')
+  assert.equal(fixture.aggregate.wire.client.sessions.binding(SessionId(actualId)) !== undefined, true)
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/plan')
+  editor.submitDraft()
+  assert.equal(planInvocations.length, 0, 'live-only /plan waits for live catalog before dispatching')
+  assert.equal(hostEventTexts(host, actualId, 'user/message').length, 0,
+    'live-only /plan is not dispatched as a model prompt while catalog is pending')
+
+  catalogRelease.open()
+  await waitFor('live-only /plan executes on the Host after live catalog applies', () =>
+    planInvocations.length === 1, 20_000)
+  assert.deepEqual(planInvocations, [{ sessionId: actualId, rawInput: '' }])
+  assert.equal(hostEventTexts(host, actualId, 'user/message').length, 0,
+    '/plan executed as a Host command with zero model prompt leakage')
+})
+
+test('immediate /exit and global /keybindings bypass a pending normal Remote activation', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-immediate-controls-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const createEntered = testGate()
+  const createRelease = testGate()
+  const exits: number[] = []
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    onExit: (code) => { exits.push(code) },
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as {
+        create(input: unknown): Promise<unknown>
+      }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        createEntered.open()
+        await createRelease.promise
+        return origCreate.call(this, input)
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
+  })
+  // Register AFTER mountRemoteRunner so LIFO teardown releases the gate BEFORE runnerFiber.dispose().
+  life.defer(() => createRelease.open())
+  await createEntered.promise
+  await waitFor('composer paints while activation is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/settings')
+  editor.submitDraft()
+  await waitFor('global /settings opens without waiting for activation create', () =>
+    fixture.vt.getViewport().join('\n').includes('Settings'), 10_000)
+  // Close the workspace via Esc, then verify /exit reaches ExitIntentCoordinator immediately.
+  fixture.vt.sendInput('\x1b')
+  await waitFor('composer returns after closing /settings', () => fixture.vt.getViewport().join('\n').includes('❯'), 10_000)
+
+  editor.setDraft('/exit')
+  editor.submitDraft()
+  await waitFor('/exit commits through ExitIntentCoordinator without waiting for activation create', () =>
+    exits.length > 0, 10_000)
+  assert.deepEqual(exits, [0])
+  // Release the held create so runnerFiber.dispose()'s retirement drain settles cleanly.
+  createRelease.open()
+})
+
+test('competing explicit /new during a pending normal Remote launch supersedes the automatic activation', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-competing-new-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const firstEntered = testGate()
+  const firstRelease = testGate()
+  const createdIds: string[] = []
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as {
+        create(input: unknown): Promise<unknown>
+      }
+      const origCreate = sessions.create
+      let callIndex = 0
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        callIndex += 1
+        if (callIndex === 1) {
+          firstEntered.open()
+          await firstRelease.promise
+        }
+        const id = await origCreate.call(this, input)
+        if (typeof id === 'string') createdIds.push(id)
+        return id
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
+  })
+  life.defer(() => firstRelease.open())
+  await firstEntered.promise
+  await waitFor('composer paints while initial activation is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/new')
+  editor.submitDraft()
+  firstRelease.open()
+
+  await waitFor('explicit /new completes and owns the surface', () =>
+    createdIds.length >= 2
+    && fixture.aggregate.wire.client.sessions.binding(SessionId(createdIds[createdIds.length - 1]!)) !== undefined, 20_000)
+  const winnerId = createdIds[createdIds.length - 1]!
+  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(winnerId)).getSnapshot().referenceCount, 1,
+    'explicit /new owns exactly one active reference')
+})
+
+test('explicit CLI launch intents and non-public launches do not eagerly activate a Remote Session', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-explicit-launch-negative-preset'
+
+  // 1. Non-public / reexec launch (`normalPublicLaunch: false`) creates zero Sessions.
+  const host1 = await mountRemotePresentationHost(life, presetId)
+  const host1Sessions = host1.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  let nonPublicCreates = 0
+  const nonPublic = await mountRemoteRunner(life, {
+    presetId,
+    host: host1,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: false },
+    launchWorkspace: launchProof(host1.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as { create(input: unknown): Promise<unknown> }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        nonPublicCreates += 1
+        return origCreate.call(this, input)
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
+  })
+  await waitFor('non-public composer paints', () => nonPublic.vt.getViewport().join('\n').includes('❯'), 20_000)
+  assert.equal(nonPublicCreates, 0, 'non-public/reexec launch dispatches zero creates')
+  assert.equal(host1Sessions.list().length, 0, 'non-public/reexec launch creates zero Sessions')
+  await nonPublic.runnerFiber.dispose()
+
+  // 2. Explicit `--session` browse (`sessionLaunch: { kind: 'browse' }`) creates zero Sessions.
+  const host2 = await mountRemotePresentationHost(life, presetId)
+  const host2Sessions = host2.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  let browseCreates = 0
+  const browseLaunch = await mountRemoteRunner(life, {
+    presetId,
+    host: host2,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    sessionLaunch: { kind: 'browse' },
+    launchWorkspace: launchProof(host2.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const sessions = aggregate.wire.client.sessions as unknown as { create(input: unknown): Promise<unknown> }
+      const origCreate = sessions.create
+      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        browseCreates += 1
+        return origCreate.call(this, input)
+      }
+      life.defer(() => { sessions.create = origCreate })
+    },
+  })
+  await waitFor('browse launch opens Session Browser', () => browseLaunch.vt.getViewport().join('\n').includes('Sessions'), 20_000)
+  assert.equal(browseCreates, 0, 'explicit browse launch dispatches zero creates')
+  assert.equal(host2Sessions.list().length, 0, 'explicit browse launch creates zero Sessions')
+})
+
+test('degraded live catalog during normal Remote activation rejects input with draft preserved and recovers without a second create', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-degraded-catalog-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  const recoveredGate = testGate()
+  let failCatalog = true
+  const before = new Set(hostSessions.list().map(session => String(session.id)))
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (presentation) => {
+      const commandSource = presentation.commandSource as {
+        readCommands(sessionId: string, signal?: AbortSignal): Promise<unknown>
+        isTransportTokenCurrent(sessionId: string, token: unknown): boolean
+      }
+      const origRead = commandSource.readCommands
+      const origCurrent = commandSource.isTransportTokenCurrent
+      commandSource.readCommands = async function patchedRead(this: unknown, sessionId: string, signal?: AbortSignal) {
+        if (failCatalog) {
+          catalogEntered.open()
+          await catalogRelease.promise
+        }
+        const result = await origRead.call(this, sessionId, signal)
+        if (!failCatalog) recoveredGate.open()
+        return result
+      }
+      commandSource.isTransportTokenCurrent = function patchedCurrent(this: unknown, sessionId: string, token: unknown) {
+        if (failCatalog) return false
+        return origCurrent.call(this, sessionId, token)
+      }
+      life.defer(() => {
+        commandSource.readCommands = origRead
+        commandSource.isTransportTokenCurrent = origCurrent
+      })
+    },
+  })
+  life.defer(() => catalogRelease.open())
+  await catalogEntered.promise
+  const actualId = hostSessions.list().map(session => String(session.id)).find(id => !before.has(id))
+  assert.ok(actualId !== undefined, 'actual owner is published before catalog fails')
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('held during degraded catalog')
+  editor.submitDraft()
+  catalogRelease.open()
+
+  await waitFor('degraded catalog rejects held prompt and surfaces not-ready notice', () =>
+    /not\s+ready|is\s+active/i.test(fixture.vt.getViewport().join(' ')), 15_000)
+  assert.ok(fixture.vt.getViewport().join('\n').includes('held during degraded catalog'),
+    'rejected draft is preserved in the composer')
+  assert.equal(hostEventTexts(host, actualId, 'user/message').length, 0, 'degraded catalog dispatches zero prompts')
+  assert.equal(hostSessions.list().length, 1, 'degraded catalog triggers zero second creates')
+
+  // Recover catalog via `/reload` and submit a fresh prompt: succeeds on the same actual owner, no replay.
+  failCatalog = false
+  editor.setDraft('/reload')
+  editor.submitDraft()
+  await waitFor('catalog refresh recovers the degraded owner', () =>
+    recoveredGate.entered() && fixture.vt.getViewport().join('\n').includes('commands'), 10_000)
+
+  editor.setDraft('fresh prompt after catalog recovery')
+  editor.submitDraft()
+  await waitFor('fresh prompt lands on the same actual owner', () =>
+    hostEventTexts(host, actualId, 'user/message').some(entry => entry.includes('fresh prompt after catalog recovery')), 20_000)
+  const userMessages = hostEventTexts(host, actualId, 'user/message')
+  assert.equal(userMessages.some(entry => entry.includes('held during degraded catalog')), false,
+    'old rejected draft is never auto-replayed')
+  assert.equal(hostSessions.list().length, 1, 'recovery creates no second Session')
+})
+
+test('RBS-2 F3: no-owner prompt bound to an earlier connection supersedes on reconnect and never writes to the next Session', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-f3-queued-no-owner-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  const resolveEntered = testGate()
+  const resolveRelease = testGate()
+  let heldOnce = false
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const lifecycle = aggregate.selected.backend.sessionLifecycle
+      const origResolve = lifecycle.resolveWorkspace
+      lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: Parameters<typeof origResolve>) {
+        if (!heldOnce) {
+          heldOnce = true
+          resolveEntered.open()
+          await resolveRelease.promise
+        }
+        return origResolve.apply(this, args)
+      }
+      life.defer(() => { lifecycle.resolveWorkspace = origResolve })
+    },
+  })
+  life.defer(() => resolveRelease.open())
+  await resolveEntered.promise
+  await waitFor('composer paints while activation resolve is held', () => fixture.vt.getViewport().join('\n').includes('❯'), 15_000)
+
+  // Submit one accepted prompt while no owner exists yet.
+  const editor = mountedEditor(fixture)
+  editor.setDraft('stale no-owner prompt')
+  editor.submitDraft()
+
+  // Roll over the official Connection generation before the held resolve finishes.
+  const connection = fixture.aggregate.wire.client.connection as unknown as { reconnect(): void }
+  connection.reconnect()
+  resolveRelease.open()
+
+  await waitFor('superseded no-owner prompt restores draft and reports change', () =>
+    /session\s+changed|try\s+again/i.test(fixture.vt.getViewport().join(' ')), 15_000)
+  assert.ok(fixture.vt.getViewport().join('\n').includes('stale no-owner prompt'),
+    'superseded no-owner draft is restored in the composer')
+  assert.equal(hostSessions.list().length, 0, 'superseded pre-dispatch activation creates zero Sessions')
+
+  // A fresh explicit prompt on the new connection creates a live owner and succeeds.
+  editor.setDraft('fresh prompt on new connection')
+  editor.submitDraft()
+  let activeId: string | undefined
+  await waitFor('fresh prompt after reconnect lands on a live Session', () => {
+    for (const session of hostSessions.list()) {
+      const id = String(session.id)
+      if (hostEventTexts(host, id, 'user/message').some(m => m.includes('fresh prompt on new connection'))) {
+        activeId = id
+        return true
+      }
+    }
+    return false
+  }, 20_000)
+  assert.ok(activeId !== undefined)
+  assert.equal(hostEventTexts(host, activeId, 'user/message').some(m => m.includes('stale no-owner prompt')), false)
+})
+
+test('RBS-2 R3-F2: retained ingress recovers across a mid-activation Connection rollover via window refold ack without a second create', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-r3-f2-refold-recovery-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  const catalogEntered = testGate()
+  const catalogRelease = testGate()
+  let heldOnce = false
+  const before = new Set(hostSessions.list().map(session => String(session.id)))
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (presentation) => {
+      const commandSource = presentation.commandSource as {
+        readCommands(sessionId: string, signal?: AbortSignal): Promise<unknown>
+      }
+      const origRead = commandSource.readCommands
+      commandSource.readCommands = async function patchedRead(this: unknown, sessionId: string, signal?: AbortSignal) {
+        if (!heldOnce) {
+          heldOnce = true
+          catalogEntered.open()
+          await catalogRelease.promise
+        }
+        return origRead.call(this, sessionId, signal)
+      }
+      life.defer(() => { commandSource.readCommands = origRead })
+    },
+  })
+  life.defer(() => catalogRelease.open())
+  await catalogEntered.promise
+
+  // Commit C + hydrate/ingress on Connection A have already completed; catalog A is held.
+  const actualId = hostSessions.list().map(session => String(session.id)).find(id => !before.has(id))
+  assert.ok(actualId !== undefined, 'actual owner is already published on Connection A')
+  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+
+  const editor = mountedEditor(fixture)
+  editor.setDraft('held during rollover')
+  editor.submitDraft()
+
+  // Roll over the official Connection from A to B while catalog A is still held.
+  const connection = fixture.aggregate.wire.client.connection as unknown as {
+    generation: { getSnapshot(): { readonly id: number } | undefined }
+    reconnect(): void
+  }
+  const genBefore = connection.generation.getSnapshot()?.id
+  connection.reconnect()
+  catalogRelease.open()
+
+  // Old joined input is rejected with draft preserved, zero dispatch, zero second create.
+  await waitFor('mid-activation rollover rejects held prompt with draft preserved', () =>
+    /not\s+ready|is\s+active/i.test(fixture.vt.getViewport().join(' ')), 15_000)
+  assert.ok(fixture.vt.getViewport().join('\n').includes('held during rollover'),
+    'rejected draft is preserved in the composer')
+  assert.equal(hostEventTexts(host, actualId, 'user/message').length, 0,
+    'rejected prompt dispatches zero messages')
+  assert.equal(hostSessions.list().length, 1, 'rollover triggers zero second creates')
+  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+
+  // Wait for official Connection B to attach, republish/refold-ack the retained ingress, and apply catalog B.
+  await waitFor('official Connection rolled over to generation B', () => {
+    const id = connection.generation.getSnapshot()?.id
+    return id !== undefined && id !== genBefore
+  }, 20_000)
+
+  // Append a durable Host turn on Connection B and wait for the real
+  // retained-ingress refold ack to paint generation B's authoritative baseline.
+  const appendOf = (id: string) =>
+    (host.ctx.sessions as unknown as { get(sid: unknown): { append(type: string, data: unknown): void } | undefined })
+      .get(SessionId(id))!
+  seedTurns(appendOf(actualId), 1, 1, 'refold-recovered')
+  await waitFor('retained ingress refold painted generation B baseline', () =>
+    fixture.vt.getViewport().join('\n').includes('refold-recovered answer 1'), 20_000)
+  await waitFor('refold acknowledgement re-admits the exact current model display', () => {
+    const app = fixture.runnerApp() as unknown as {
+      statusStore: { snapshot(): { composition?: { model?: { provider?: string; id?: string } } } }
+    }
+    const model = app.statusStore.snapshot().composition?.model
+    return model?.provider === 'smoke' && model.id === 'smoke'
+  }, 20_000)
+
+  // Now submit ONE fresh prompt: succeeds on the SAME actual owner via real
+  // refold ack + B catalog (no /new, no /reload, no replay of the old prompt).
+  editor.setDraft('fresh after refold recovery')
+  editor.submitDraft()
+  await waitFor('fresh prompt after retained-ingress refold recovery lands on the same actual owner', () =>
+    hostEventTexts(host, actualId, 'user/message').some(m => m.includes('fresh after refold recovery')), 20_000)
+  const userMessages = hostEventTexts(host, actualId, 'user/message')
+  assert.equal(userMessages.filter(m => m.includes('fresh after refold recovery')).length, 1)
+  assert.equal(userMessages.some(m => m.includes('held during rollover')), false,
+    'old rejected prompt is never auto-replayed')
+  assert.equal(hostSessions.list().length, 1, 'retained-ingress recovery creates zero second Sessions')
+  assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
+})
+
+test('RBS-2 F4: normal AUTO launch whose create fails after workspace resolution recovers standing skill catalog without a second resolve', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-2-f4-standing-recovery-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
+  let resolveCalls = 0
+  let standingCalls = 0
+  const standingCalled = testGate()
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+    launchWorkspace: launchProof(host.anchorDir),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const lifecycle = aggregate.selected.backend.sessionLifecycle
+      const origResolve = lifecycle.resolveWorkspace
+      const origCreate = lifecycle.create
+      lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: Parameters<typeof origResolve>) {
+        resolveCalls += 1
+        return origResolve.apply(this, args)
+      }
+      lifecycle.create = async function patchedCreate() {
+        return {
+          ownership: 'current',
+          outcome: { kind: 'rejected', error: { code: 'session/refused', message: 'controlled create refusal after resolve' } },
+        }
+      }
+      const skills = aggregate.selected.backend.catalog.skills
+      const origStanding = skills.standing
+      skills.standing = async function patchedStanding(this: unknown, ...args: Parameters<typeof origStanding>) {
+        if (args[1]?.kind === 'host-workspace') {
+          standingCalls += 1
+          standingCalled.open()
+        }
+        return origStanding.apply(this, args)
+      }
+      life.defer(() => {
+        lifecycle.resolveWorkspace = origResolve
+        lifecycle.create = origCreate
+        skills.standing = origStanding
+      })
+    },
+  })
+  await standingCalled.promise
+  await waitFor('create refusal notice appears while standing catalog recovers', () =>
+    /controlled\s+create\s+refusal/i.test(fixture.vt.getViewport().join(' ')), 15_000)
+  assert.equal(hostSessions.list().length, 0, 'refused create leaves zero live Sessions')
+  assert.equal(resolveCalls, 1, 'standing recovery reuses the verified Workspace without a second resolve RPC')
+  assert.equal(standingCalls >= 1, true, 'standing skill catalog runs with the confirmed host-workspace id')
 })

@@ -5,13 +5,18 @@ import { connect, type PickerGroup } from '@stencil-hq/tern'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
 import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
 import type { SessionBrowserOpenOptions, SessionBrowserReadOwnerOptions } from '../../src/app/command/session-browser-read.ts'
+import type {
+  SessionBrowserPanelRequest,
+  SessionBrowserReadSnapshot,
+} from '../../src/app/command/session-browser-presentation.ts'
+import { TspSessionBrowser } from '../../src/tui/tsp/session-browser.ts'
 import type { SessionContentSearchPage, SessionProjectionSummary, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import { findSessionMatch, formatSessionAge } from '../../src/tui/pickers/sessions.ts'
+import { findSessionMatch, formatSessionAge, shortSessionId } from '../../src/tui/pickers/sessions.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
-import type { SessionWorkspaceFactsPort } from '../../src/runtime/session-workspace-facts-port.ts'
+import type { SessionInspectorData, SessionWorkspaceFactsPort } from '../../src/runtime/session-workspace-facts-port.ts'
 import {
   layerNodes,
   pickerActionByBase,
@@ -26,6 +31,52 @@ import {
   sendSelect,
   type WireNode,
 } from '../support/tsp-picker-wire.ts'
+import { inertActivityObservation } from '../support/session-workspace-facts-fake.ts'
+import type { ActivityObservation } from '../../src/runtime/session-workspace-facts-port.ts'
+
+/** An observation that publishes the given facts for every roster commit. */
+function fixedActivityObservation(
+  factsFor: (rows: readonly SessionSummary[]) => readonly import('../../src/runtime/session-workspace-facts-port.ts').SessionActivityFact[],
+): ActivityObservation {
+  let rosterRevision = 0
+  let revision = 0
+  let facts: readonly import('../../src/runtime/session-workspace-facts-port.ts').SessionActivityFact[] = []
+  const listeners = new Set<() => void>()
+  return {
+    setRoster(rows, nextRosterRevision) {
+      rosterRevision = nextRosterRevision
+      facts = factsFor(rows)
+      revision += 1
+      for (const listener of [...listeners]) listener()
+    },
+    getSnapshot: () => ({ rosterRevision, revision, facts }),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose: () => { listeners.clear() },
+  }
+}
+
+/** An observation that publishes ONE whole-observation failure. */
+function failingActivityObservation(message: string): ActivityObservation {
+  let rosterRevision = 0
+  let error: string | undefined
+  const listeners = new Set<() => void>()
+  return {
+    setRoster(_rows, nextRosterRevision) {
+      rosterRevision = nextRosterRevision
+      error = message
+      for (const listener of [...listeners]) listener()
+    },
+    getSnapshot: () => ({ rosterRevision, revision: 1, facts: [], ...(error === undefined ? {} : { error }) }),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose: () => { listeners.clear() },
+  }
+}
 
 const BROWSER = 'session-browser-'
 const props = (pane: TspPane): Record<string, unknown> => pickerProps(pane, BROWSER)
@@ -170,12 +221,23 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
   let presentedInitialDirectoryPath: string | undefined
   let presentedHandleDisposed: boolean | undefined
   let latestPresentedHandle: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelHandle | undefined
+  const inspectorSelections: Array<import('../../src/app/command/session-browser-presentation.ts').SessionInspectorSelection | undefined> = []
   const readPresentation = {
     open: (request: Parameters<typeof browserPresentation.open>[0]) => {
       presentedDirectoryEntry = request.initialDirectoryChooser
       presentedInitialDirectoryEntry = request.initialDirectoryEntry
       presentedInitialDirectoryPath = request.initialDirectoryPath
-      const handle = browserPresentation.open(request)
+      // Record what the REAL native Presenter itself reports (its committed
+      // renderLayer), while still forwarding every report to the read owner.
+      const own = request.onInspectorSelection
+      const observed = own === undefined ? request : {
+        ...request,
+        onInspectorSelection: (selection: import('../../src/app/command/session-browser-presentation.ts').SessionInspectorSelection | undefined) => {
+          inspectorSelections.push(selection)
+          own(selection)
+        },
+      }
+      const handle = browserPresentation.open(observed)
       latestPresentedHandle = handle
       presentedHandleDisposed = handle.isDisposed()
       return handle
@@ -226,6 +288,11 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     presentedInitialDirectoryPath: () => presentedInitialDirectoryPath,
     presentedHandleDisposed: () => presentedHandleDisposed,
     presentedHandleIsDisposed: () => latestPresentedHandle?.isDisposed(),
+    publishSnapshot: (
+      snapshot: SessionBrowserReadSnapshot,
+      options?: { readonly initialQuery?: string; readonly inspectorOnly?: boolean },
+    ) => { latestPresentedHandle?.setSnapshot(snapshot, options) },
+    inspectorSelections,
     moveSubject: () => { current = false },
   }
 }
@@ -300,6 +367,7 @@ test('whitespace-only input while typed Resume loads suppresses the native direc
 
 test('workspace-first TSP browse uses official Workspace ids and emits real folder items', async (t) => {
   const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -328,6 +396,7 @@ test('workspace-first TSP browse uses official Workspace ids and emits real fold
 test('keyboard Enter toggles the selected Folder and reveals selected Show more rows, never resuming a stale Session', async (t) => {
   const sessionRows = [row('session-current', { live: true }), ...Array.from({ length: 10 }, (_, index) => row(`session-history-${index}`, { updatedAt: 900 - index }))]
   const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -361,6 +430,7 @@ test('expanding a non-current TSP folder reveals its first five history rows', a
   const history = Array.from({ length: 7 }, (_, index) => row(`session-tsp-history-${index}`, { updatedAt: 900 - index }))
   const allRows = [row('session-current', { live: true }), ...history]
   const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -391,6 +461,7 @@ test('expanding a non-current TSP folder reveals its first five history rows', a
 test('sessionless TSP Browse prioritizes the Host-confirmed next-create Workspace without claiming Session membership', async (t) => {
   const nextRows = Array.from({ length: 10 }, (_, index) => row(`session-next-${index}`, { updatedAt: 1000 - index }))
   const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -420,6 +491,7 @@ test('Welcome chooser lists official folders and Add directory retains rejected 
   const settlements: Array<(outcome: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void> = []
   let selectedWorkspace: { readonly id: string; readonly path: string } | undefined
   const workspaceFacts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -467,7 +539,8 @@ test('Welcome chooser lists official folders and Add directory retains rejected 
 
 test('a failed Activity sample is ONE low-noise diagnostic and never fabricates idle facts', async (t) => {
   const facts: SessionWorkspaceFactsPort = {
-    readActivity: async () => { throw new Error('activity sample refused') },
+    observeActivity: () => failingActivityObservation('activity sample refused'),
+    readActivity: async () => { throw new Error('the Browser never takes a whole-roster sample') },
     followWorkspaces: (signal) => ({
       dispose() {},
       isCurrent: () => true,
@@ -493,7 +566,7 @@ test('a failed Activity sample is ONE low-noise diagnostic and never fabricates 
   await waitUntil('the row is selected', () => props(pane).selected === 'session:session-current')
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [Enter]')))
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   const grids = detailGroups(pane)
@@ -507,6 +580,7 @@ test('a failed Activity sample is ONE low-noise diagnostic and never fabricates 
 test('a Folder or Show more selection never inherits the previous Session actions', async (t) => {
   const history = Array.from({ length: 12 }, (_, index) => row(`session-history-${index}`, { updatedAt: 80 - index }))
   const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -527,12 +601,13 @@ test('a Folder or Show more selection never inherits the previous Session action
   await waitUntil('the Folder and its children are listed', () => items(pane).some(item => item.id === 'workspace:ws-folder'))
   sendSelect(pane, 'workspace:ws-folder', picker(pane)!.id)
   await waitUntil('the Folder is the typed selection', () => props(pane).selected === 'workspace:ws-folder')
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.',
-    'Resume never targets the Session selected before the Folder')
-  assert.equal(pickerActionByBase(pane, 'details', BROWSER)?.disabled, 'Select a session to read its details.')
-  sendPickerAction(pane, 'resume', BROWSER)
-  await new Promise<void>(resolve => setImmediate(resolve))
-  assert.deepEqual(m.resumeIntents, [], 'a disabled Folder-era Resume dispatches nothing')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'the inapplicable Resume button is omitted, never targeting the Session selected before the Folder')
+  assert.equal(pickerActionByBase(pane, 'details', BROWSER), undefined,
+    'the inapplicable Details button is omitted with a Folder selection')
+  assert.ok(pickerActionByBase(pane, 'add-directory', BROWSER) !== undefined,
+    'the existing Add directory action remains')
+  assert.deepEqual(m.resumeIntents, [], 'an omitted Folder-era Resume dispatches nothing')
   // A real re-expanded Folder exposes Show more; selecting it has the same rule.
   pane.key('\r')
   await waitUntil('Enter collapses the currently expanded Folder', () =>
@@ -541,7 +616,8 @@ test('a Folder or Show more selection never inherits the previous Session action
   await waitUntil('Enter expands the Folder and reveals Show more', () => items(pane).some(item => item.id === 'more:ws-folder'))
   sendSelect(pane, 'more:ws-folder', picker(pane)!.id)
   await waitUntil('Show more is the typed selection', () => props(pane).selected === 'more:ws-folder')
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.',
+    'Show more keeps the existing disabled Resume action; only a Folder omits session actions')
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('a Session row is selected again', () => props(pane).selected === 'session:session-other')
   await waitUntil('Resume is enabled for that Session', () => pickerActionByBase(pane, 'resume', BROWSER)?.disabled === undefined)
@@ -549,6 +625,7 @@ test('a Folder or Show more selection never inherits the previous Session action
 
 test('synthetic Unassigned/ambiguous groups never authorize a Host create or directory adoption', async (t) => {
   const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -563,7 +640,7 @@ test('synthetic Unassigned/ambiguous groups never authorize a Host create or dir
     }),
   }
   const m = await mounted(t, reader({
-    list: async () => [row('session-unassigned')],
+    list: async () => [row('session-unassigned', { title: '\u001b[31m', cwd: '/synthetic/source' })],
   }), false, 'ready', {}, { sessionBrowser: true }, facts, {
     onUseDirectory: () => { throw new Error('synthetic groups must never adopt a directory') },
     onWorkspaceNewSession: () => { throw new Error('synthetic groups must never create a Session') },
@@ -572,6 +649,15 @@ test('synthetic Unassigned/ambiguous groups never authorize a Host create or dir
   await waitUntil('the synthetic Unassigned group is listed', () => items(pane).some(item => item.id === 'workspace:unassigned'))
   sendSelect(pane, 'workspace:unassigned', picker(pane)!.id)
   await waitUntil('the synthetic group is selected', () => props(pane).selected === 'workspace:unassigned')
+  if (!items(pane).some(item => item.id === 'session:session-unassigned')) {
+    sendActivate(pane, 'workspace:unassigned', picker(pane)!.id)
+  }
+  await waitUntil('the synthetic child is listed', () => items(pane).some(item => item.id === 'session:session-unassigned'))
+  const syntheticChild = items(pane).find(item => item.id === 'session:session-unassigned')!
+  assert.equal(syntheticChild.label, shortSessionId('session-unassigned'),
+    'a control-only title falls back to the canonical short id')
+  assert.match(String(syntheticChild.detail), /synthetic\/source/u,
+    'a synthetic group keeps its real cwd source hint')
   assert.equal(pickerActionByBase(pane, 'new-session', BROWSER)?.disabled, 'Select an official Workspace folder first.')
   assert.equal(pickerActionByBase(pane, 'use-directory', BROWSER)?.disabled, 'Select an official Workspace while sessionless.')
   sendPickerAction(pane, 'new-session', BROWSER)
@@ -591,7 +677,8 @@ test('the same Activity facts paint the compact row status and the complete Deta
     },
   ]
   const facts: SessionWorkspaceFactsPort = {
-    readActivity: async () => activity,
+    observeActivity: () => fixedActivityObservation(rows => activity.filter(fact => rows.some(row => row.id === fact.sessionId))),
+    readActivity: async () => { throw new Error('the Browser never takes a whole-roster sample') },
     followWorkspaces: (signal) => ({
       dispose() {},
       isCurrent: () => true,
@@ -623,7 +710,7 @@ test('the same Activity facts paint the compact row status and the complete Deta
   // the just-published Activity frame cannot invalidate it.
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [Enter]')))
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   const grids = detailGroups(pane)
@@ -636,6 +723,7 @@ test('the same Activity facts paint the compact row status and the complete Deta
 
 test('global Cards search never keeps a Folder-only Footer action target', async (t) => {
   const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -651,7 +739,7 @@ test('global Cards search never keeps a Folder-only Footer action target', async
   }
   const m = await mounted(t, reader({
     list: async () => [row('session-current'), row('session-other', { updatedAt: 90 })],
-  }), false, 'ready', {}, { sessionBrowser: true }, facts)
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, { onWorkspaceNewSession: () => {} })
   const { pane } = m
   await waitUntil('the Folder is listed', () => items(pane).some(item => item.id === 'workspace:ws-folder'))
   sendSelect(pane, 'workspace:ws-folder', picker(pane)!.id)
@@ -672,6 +760,7 @@ test('global Cards search never keeps a Folder-only Footer action target', async
 test('the Folder New session action delegates its exact Workspace and retires only on the commit continuation', async (t) => {
   const requests: Array<{ readonly workspaceId: string; readonly close: () => void }> = []
   const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -749,6 +838,7 @@ test('a failed first-submit chooser opens the same TSP Browser prefilled in Host
 test('Use directory selects a canonical official Workspace and closes the sessionless chooser', async (t) => {
   let selectedWorkspace: { readonly id: string; readonly path: string } | undefined
   const workspaceFacts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
     followWorkspaces: (signal) => ({
       dispose() {},
@@ -860,6 +950,142 @@ test('native Browser flat fallback keeps all listed Sessions, then a global card
   assert.equal(m.fatals.length, 0)
 })
 
+test('a hidden quiet current blank re-anchors on its proved current Folder', async (t) => {
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'baseline' as const, items: [
+          { workspaceId: 'ws-current', path: '/srv/current', title: 'Project', sessionIds: ['session-current', 'session-other'] },
+        ] }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, reader({
+    list: async () => [row('session-current', { blank: true }), row('session-other', { updatedAt: 90 })],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, { onWorkspaceNewSession: () => {} })
+  const { pane } = m
+  await waitUntil('the current Folder is listed', () => items(pane).some(item => item.id === 'workspace:ws-current'))
+  await waitUntil('the hidden current blank re-anchors on the Folder', () => props(pane).selected === 'workspace:ws-current')
+  assert.ok(!items(pane).some(item => item.id === 'session:session-current'),
+    'the quiet current blank has no synthetic item')
+  assert.deepEqual(props(pane).current, [], 'no item carries a fabricated current marker')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER)?.label, 'New session · Current',
+    'the existing New action of the proved Folder carries Current')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'the inapplicable Resume button is omitted rather than pushing Add out')
+  assert.equal(pickerActionByBase(pane, 'details', BROWSER), undefined,
+    'the inapplicable Details button is omitted in the Folder state')
+  assert.ok(pickerActionByBase(pane, 'add-directory', BROWSER) !== undefined,
+    'the existing Add directory action remains in the Folder state')
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the ordinary sibling Session stays selectable', () => props(pane).selected === 'session:session-other')
+})
+
+test('native flat fallback filters quiet blanks and revokes Details/action/Inspector targets', async (t) => {
+  const rows = [
+    row('session-current', { title: 'Current visible', blank: false }),
+    row('session-quiet', { title: 'Quiet blank', blank: true }),
+    row('session-unknown', { title: 'Unknown visible' }),
+  ]
+  const m = await mounted(t, reader({ list: async () => rows }), false)
+  const { pane } = m
+  assert.deepEqual(items(pane).map(entry => entry.id), ['session:session-current', 'session:session-unknown'],
+    'all flat fallback item paths consume the eligible corpus')
+
+  const pickerId = picker(pane)!.id
+  sendActivate(pane, 'session:session-quiet', pickerId)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(m.resumeIntents.length, 0, 'a hidden flat-fallback row cannot be activated')
+
+  sendSelect(pane, 'session:session-unknown', pickerId)
+  await waitUntil('the unknown row is selected', () => props(pane).selected === 'session:session-unknown')
+  sendPickerAction(pane, 'details', BROWSER)
+  await waitUntil('Details opens for the eligible row', () => details(pane) !== undefined)
+
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [rows[0]!, { ...rows[2]!, blank: true, title: 'Unknown now quiet' }],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+  })
+  await waitUntil('the hidden Details target exits', () => details(pane) === undefined)
+  assert.equal(props(pane).selected, 'session:session-current', 'selection re-anchors on an eligible survivor')
+  assert.notEqual(m.inspectorSelections.at(-1)?.sessionId, 'session-unknown', 'the hidden target is not reported')
+
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: rows.map(entry => ({ ...entry, blank: true })),
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 3,
+  })
+  await waitUntil('the committed current quiet blank is filtered with the rest',
+    () => items(pane).length === 0)
+  assert.deepEqual(props(pane).current, [], 'no item carries a fabricated Current marker')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'without a proved Workspace no New action/Current target is fabricated')
+  assert.equal(props(pane).state, 'ready', 'the hidden current blank does not fabricate a Host empty/error state')
+})
+
+test('TSP F2: an exact unmodified F2 opens the SAME admitted Details reading', async (t) => {
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'baseline' as const, items: [
+          { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
+        ] }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, reader({
+    list: async () => [row('session-current'), row('session-other', { updatedAt: 90 })],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts)
+  const { pane } = m
+  await waitUntil('the Folder baseline is listed', () => items(pane).some(item => item.id === 'workspace:ws-folder'))
+  await waitUntil('the initial Session row is selected', () => props(pane).selected === 'session:session-current')
+
+  pane.key('\x1bOQ')
+  await waitUntil('exact F2 opens the same Details reading', () => details(pane) !== undefined)
+  pane.key('\x1b')
+  await waitUntil('Esc returns to the same Browser', () => details(pane) === undefined
+    && props(pane).selected === 'session:session-current')
+
+  // A Folder target has no Session reading to open.
+  sendSelect(pane, 'workspace:ws-folder', picker(pane)!.id)
+  await waitUntil('the Folder is selected', () => props(pane).selected === 'workspace:ws-folder')
+  pane.key('\x1bOQ')
+  await new Promise<void>(resolve => setTimeout(resolve, 50))
+  assert.equal(details(pane), undefined, 'F2 on a Folder dispatches no reading')
+
+  // A typed query with no accepted result target is inert.
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('a Session row is selected before the query', () => props(pane).selected === 'session:session-other')
+  pane.key('needle')
+  await waitUntil('typing enters the Cards query', () => props(pane).layout === 'cards')
+  pane.key('\x1bOQ')
+  await new Promise<void>(resolve => setTimeout(resolve, 50))
+  assert.equal(details(pane), undefined, 'F2 in a typed query without a legal target dispatches no reading')
+})
+
 test('Current keyboard Enter closes the native Browser with no Resume intent', async (t) => {
   const m = await mounted(t)
   const { pane } = m
@@ -938,16 +1164,16 @@ test('footer keyboard focus visits only enabled actions', async (t) => {
     .map((action) => String(action.label))
 
   pane.key('\t')
-  await waitUntil('the first Tab focuses enabled Footer actions', () => props(pane).focus !== 'list' && actionLabels().includes('Details [Enter]'))
-  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [Enter]'])
+  await waitUntil('the first Tab focuses enabled Footer actions', () => props(pane).focus !== 'list' && actionLabels().includes('Details [F2] [Enter]'))
+  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [F2] [Enter]'])
   assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'The current session is already active.')
 
   pane.key('\u001b[C')
   await waitUntil('ArrowRight skips disabled Resume and wraps to Close', () => actionLabels().includes('Close [Enter]'))
   assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Close [Enter]'])
   pane.key('\u001b[C')
-  await waitUntil('the enabled footer ring returns to Details', () => actionLabels().includes('Details [Enter]'))
-  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [Enter]'])
+  await waitUntil('the enabled footer ring returns to Details', () => actionLabels().includes('Details [F2] [Enter]'))
+  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [F2] [Enter]'])
 })
 
 test('empty Browser footer focus falls back to enabled Close', async (t) => {
@@ -1156,6 +1382,26 @@ test('projection failure remains secondary to loading and hasMore search status'
   assert.deepEqual(items(pane).map((item) => item.id), ['session:needle-session'])
 })
 
+test('native compact preview clamps a long Host excerpt to three lines while Details keeps it complete', async (t) => {
+  const longSnippet = Array.from({ length: 60 }, (_, index) => `word${index}`).join(' ')
+  const m = await mounted(t, reader({
+    list: async () => [row('session-current'), row('session-content', { cwd: '/workspace/other' })],
+    projectionBatch: async (rows) => new Map(rows.map(entry => [entry.id, { title: entry.id === 'session-content' ? 'Content title' : 'Current title' }])),
+    search: async () => ({ items: [{ sessionId: 'session-content', snippet: longSnippet }], hasMore: false }),
+  }), false, 'ready')
+  const { pane } = m
+  pane.key('needle')
+  await waitUntil('the native cards search is ready', () => props(pane).layout === 'cards' && props(pane).state === 'ready')
+  sendSelect(pane, 'session:session-content', picker(pane)!.id)
+  await waitUntil('the content result is selected', () => props(pane).selected === 'session:session-content')
+  const excerpt = layerNodes(pane, BROWSER).find(node =>
+    node.k === 'text' && node.p.lines === 3 && String(node.p.text ?? '').startsWith('word0'))
+  assert.ok(excerpt !== undefined, 'the compact preview sends the Host excerpt through the native three-line clamp')
+  assert.ok(String(excerpt.p.text).includes('word59'), 'the clamp keeps the complete accepted value; the client owns the visual cut')
+  // The existing complete-Details excerpt proof covers the full page; this
+  // focused case owns only the compact bound.
+})
+
 test('no Workspace baseline renders a flat fallback; official baseline has a dedicated folder-item proof above', async (t) => {
   const m = await mounted(t)
   const { pane } = m
@@ -1177,34 +1423,45 @@ test('Details preserves search state, scrolls its own body, and emits read-only 
   assert.equal(layerNodes(pane, BROWSER).filter((node) => node.k === 'overlay').length, 1)
   assert.ok(detailBody(pane))
   const firstDetails = sheetText(pane, BROWSER)
-  // The four fact groups reach the pane as grids, so the text sheet carries only
-  // what is genuinely text here: the overlay head, the Back row, each group head
-  // and the Host excerpt. The FACTS are read from the grids' own props below.
+  // The identity/short-fact groups reach the pane as grids; only the overlay
+  // head, Back row, group heads and the Host excerpt are genuinely text. The
+  // FACTS are read from the grids' own props below. No count/id roster is
+  // frozen here: the surviving contract is the complete field set and order.
   assert.match(firstDetails, /Identity/u)
-  assert.match(firstDetails, /Host content excerpt/u, 'the excerpt source names the group in its head')
+  assert.match(firstDetails, /Host search excerpt · (Content|Both)/u, 'the excerpt source names the group in its head')
   assert.match(firstDetails, /Matching content/u, 'and the excerpt label stays a text row')
   const grids = detailGroups(pane)
-  assert.deepEqual([...grids.keys()], ['identity', 'activity', 'relationship', 'configuration'],
-    'each group is exactly ONE grid, in the reading order, and the excerpt is not one')
   assert.deepEqual(grids.get('identity'), [
     ['Session ID', 'session-content'],
     ['Title', 'Unrelated title'],
     ['State', 'Persisted session'],
-    ['Created in', '/workspace/other'],
-  ], 'Identity carries the row\'s own complete facts in order')
+  ], 'Identity carries the row\'s own complete identity in order')
+  assert.deepEqual(grids.get('session'), [
+    ['Model', '—'],
+    ['Effort', '—'],
+    ['Preset', 'reviewer (roster)'],
+    ['Context', '—'],
+  ], 'a missing Inspector cut leaves roster-only facts explicitly unknown')
   assert.deepEqual(grids.get('activity'), [
-    ['Created', new Date(10).toISOString()],
-    ['Updated', new Date(100).toISOString()],
+    ['Turns', '—'],
+    ['Steps', '—'],
     ['Running', 'Unknown'],
     ['Pending', 'Unknown'],
     ['Source', 'unknown'],
-  ], 'Activity is the ISO stamps plus the complete, unproven-by-default activity facts')
-  assert.deepEqual(grids.get('relationship'), [['Parent session', 'session-other']],
+  ], 'Activity is the complete, unproven-by-default activity truth')
+  assert.deepEqual(grids.get('workspace'), [
+    ['Workspace', 'Unknown'],
+    ['Created in', '/workspace/other'],
+    ['Effective cwd', 'Unknown'],
+    ['Created', new Date(10).toISOString()],
+    ['Updated', new Date(100).toISOString()],
+  ], 'Workspace/dates keep the header cwd, the ISO stamps and no membership guess')
+  assert.deepEqual(grids.get('lineage'), [['Parent session', 'session-other']],
     'Lineage is the projection\'s own parent')
-  assert.deepEqual(grids.get('configuration'), [['Agent preset', 'reviewer']],
-    'Configuration is the projected preset')
-  for (const [, value] of [...grids.get('identity')!, ...grids.get('activity')!]) {
-    assert.doesNotMatch(value, /\u001b/u, `no grid value carries a control sequence: ${value}`)
+  for (const group of grids.values()) {
+    for (const [, value] of group) {
+      assert.doesNotMatch(value, /\u001b/u, `no grid value carries a control sequence: ${value}`)
+    }
   }
   // The excerpt is matched CONTENT, so it is one complete wrapped text node and not
   // a grid pair — even on a pane that negotiated `kv`.
@@ -1333,12 +1590,9 @@ test('Details reports Unknown rather than inferring an absent createdAt', async 
   sendPickerAction(pane, 'details', BROWSER)
   await waitUntil('Details opens for row without createdAt', () => details(pane) !== undefined)
   const grids = detailGroups(pane)
-  assert.deepEqual(grids.get('activity'), [
+  assert.deepEqual(grids.get('workspace')?.filter(([label]) => label === 'Created' || label === 'Updated'), [
     ['Created', 'Unknown'],
     ['Updated', new Date(3_000).toISOString()],
-    ['Running', 'Unknown'],
-    ['Pending', 'Unknown'],
-    ['Source', 'unknown'],
   ], `the absent stamp stays Unknown while the real one keeps its full ISO value: ${JSON.stringify([...grids])}`)
 })
 
@@ -1402,7 +1656,7 @@ test('Model, Browser, and Preset retire one another through the shared TSP layer
   const preset = renderer.presetPresentation!.open({
     subject: { sessionless: false },
     apply: async () => ({ kind: 'rejected', message: 'unused' }),
-    setDefault: async () => ({ kind: 'saved', preset: 'unused' }),
+    setDefault: async () => ({ kind: 'saved', preset: 'unused', sync: { kind: 'not-applicable' } }),
     retry() {},
     isCurrent: () => true,
     runOwned: () => assert.fail('the exclusivity test must not submit a preset operation'),
@@ -1467,7 +1721,7 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   // the just-published Activity frame cannot invalidate it.
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [Enter]')))
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   assert.equal(kvNodes(pane).length, 0, 'not one `kv` node reached a pane that cannot draw one')
@@ -1476,10 +1730,13 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   // Every original fact, in the original order, complete — the pre-`kv` shape.
   for (const fact of [
     'Identity', 'Session ID', 'session-current', 'Title', 'Current title',
-    'State', 'Current session', 'Created in', '/workspace/project',
-    'Activity', 'Created', new Date(10).toISOString(), 'Updated', new Date(100).toISOString(),
-    'Lineage', 'Parent session', 'No parent session',
-    'Configuration', 'Agent preset', 'reviewer',
+    'State', 'Current session',
+    'Whole session', 'Preset', 'reviewer (roster)',
+    'Activity', 'Running', 'Unknown', 'Pending', 'Source', 'unknown',
+    'Token usage', 'Performance',
+    'Workspace & dates', 'Created in', '/workspace/project', 'Created', new Date(10).toISOString(),
+    'Updated', new Date(100).toISOString(),
+    'Goal & todo', 'Lineage', 'Parent session', 'No parent session',
   ]) {
     assert.ok(runs.includes(fact), `the degraded Details still carries ${JSON.stringify(fact)}: ${JSON.stringify(runs)}`)
   }
@@ -1508,10 +1765,11 @@ test('native Session: a KV re-render and a resize never remount the Reader body'
   // the just-published Activity frame cannot invalidate it.
   pane.key('\t')
   await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [Enter]')))
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
   pane.key('\r')
   await waitUntil('Details opens', () => details(pane) !== undefined)
-  assert.equal(kvNodes(pane).length, 4, 'each of the four fact groups is one grid')
+  assert.ok(kvNodes(pane).length > 0, 'the short-fact groups paint native grids on a kv-capable pane')
+  assert.ok(detailGroups(pane).size >= 1, 'the grids carry group facts')
   const bodyId = detailBody(pane)!.id
   const gridIds = kvNodes(pane).map((node) => node.id)
   const factsBefore = detailGroups(pane)
@@ -1535,4 +1793,335 @@ test('native Session: a KV re-render and a resize never remount the Reader body'
   assert.notEqual(detailBody(pane)!.id, bodyId, 'a new reading gets its own scroll body')
   assert.deepEqual(detailGroups(pane), factsBefore, 'and it reads the same facts again')
   assert.equal(m.resumeIntents.length, 0, 'nothing on this page wrote or resumed')
+})
+
+// ── Session Workspace PR2: the real native Presenter selection report ───────
+
+test('TSP PR3: the real presenter reports its typed Session row and keeps it through Details', async (t) => {
+  const facts: SessionWorkspaceFactsPort = {
+    readActivity: async () => [],
+    observeActivity: () => inertActivityObservation(),
+    followWorkspaces: (signal) => ({
+      isCurrent: () => true,
+      dispose() {},
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: 'baseline' as const,
+          items: [{
+            workspaceId: 'ws-current',
+            path: '/workspace/project',
+            title: 'Workspace',
+            sessionIds: ['session-current', 'session-other'],
+          }],
+        }
+        // Keep the observation OPEN: a normal stream end is a truthful
+        // membership loss, not a baseline this case is testing.
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, reader({
+    list: async () => [row('session-current'), row('session-other', { updatedAt: 90 })],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts)
+  const { pane } = m
+  await waitUntil('the baseline Folder row', () => items(pane).some(item => item.id === 'workspace:ws-current'))
+  await waitUntil('the initial typed selection report', () => m.inspectorSelections.at(-1)?.sessionId === 'session-current')
+
+  sendSelect(pane, 'workspace:ws-current', picker(pane)!.id)
+  await waitUntil('the Folder selection report', () => m.inspectorSelections.at(-1) === undefined)
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the Session selection report', () => m.inspectorSelections.at(-1)?.sessionId === 'session-other')
+
+  pane.key('\t')
+  await waitUntil('the Footer focuses Details', () =>
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>)
+      .some(action => String(action.label).includes('Details [F2] [Enter]')))
+  pane.key('\r')
+  await waitUntil('the Details Reader opens', () => details(pane) !== undefined)
+  assert.deepEqual(m.inspectorSelections.at(-1), { sessionId: 'session-other', origin: 'browse' },
+    'Details keeps the SAME admitted typed Session alive; it neither clears nor reopens it')
+  pane.key('\x1b')
+  await waitUntil('the Details Reader closes', () => details(pane) === undefined && picker(pane) !== undefined)
+  await waitUntil('the restored native selection report', () => m.inspectorSelections.at(-1)?.sessionId === 'session-other')
+
+  // A resize repaints the SAME typed selection; it never reports a different one.
+  const reports = m.inspectorSelections.length
+  sendResize(pane, 90)
+  await waitUntil('the resized frame publishes', () => m.inspectorSelections.length > reports)
+  assert.deepEqual(m.inspectorSelections.at(-1), { sessionId: 'session-other', origin: 'browse' })
+  assert.equal(m.resumeIntents.length, 0, 'reporting a selection never resumes or opens a Session')
+})
+
+test('TSP PR2: inspector-only data never invalidates a painted native action', async (t) => {
+  let reads = 0
+  let invalidate: ((reason: 'changed' | 'source-replaced') => void) | undefined
+  const pending: Array<(result: { readonly kind: 'ready'; readonly data: SessionInspectorData }) => void> = []
+  const data: SessionInspectorData = {
+    sessionId: 'session-current',
+    asOfSeq: 1,
+    stats: { turns: 1, steps: 1, llmMs: 10, toolMs: 0 },
+  }
+  const facts: SessionWorkspaceFactsPort = {
+    readActivity: async () => [],
+    observeActivity: () => inertActivityObservation(),
+    followWorkspaces: (signal) => ({
+      isCurrent: () => true,
+      dispose() {},
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: 'baseline' as const,
+          items: [{
+            workspaceId: 'ws-current',
+            path: '/workspace/project',
+            title: 'Workspace',
+            sessionIds: ['session-current', 'session-other'],
+          }],
+        }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+    openInspector: (_sessionId, onInvalidated) => {
+      invalidate = onInvalidated
+      return {
+        read: async () => {
+          reads += 1
+          return new Promise(resolve => pending.push(resolve))
+        },
+        dispose() {},
+      }
+    },
+  }
+  const m = await mounted(t, reader({
+    list: async () => [row('session-current'), row('session-other', { updatedAt: 90 })],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts)
+  const { pane } = m
+  await waitUntil('the baseline Folder row', () => items(pane).some(item => item.id === 'workspace:ws-current'))
+  await waitUntil('the initial typed selection report', () =>
+    m.inspectorSelections.at(-1)?.sessionId === 'session-current')
+  const pickerId = picker(pane)!.id
+  const detailsAction = pickerActionByBase(pane, 'details', BROWSER)
+  assert.ok(detailsAction !== undefined, 'the committed native details action exists')
+  const token = String(detailsAction.id)
+  assert.match(token, /#\d+$/u, 'the native action token embeds the committed revision')
+
+  await waitUntil('the first read is pending', () => reads === 1 && pending.length === 1)
+  pending.shift()!({ kind: 'ready', data })
+  // Read the ACTUAL native preview wire value, not an intermediate variable.
+  const previewFact = (label: string): unknown => {
+    for (const kv of kvNodes(pane)) {
+      const items = (kv.p.items ?? []) as Array<{ readonly k?: unknown; readonly v?: unknown }>
+      const found = items.find(item => String(item.k) === label)
+      if (found !== undefined) return found.v
+    }
+    return undefined
+  }
+  await waitUntil('the preview paints the settled wire fact', () => String(previewFact('Turns')) === '1')
+  assert.equal(String(pickerActionByBase(pane, 'details', BROWSER)?.id), token,
+    'inspector-only data must not advance the native action revision')
+
+  // A same-id invalidation performs ONE trailing read and repaints its newer
+  // value on the same Picker/Details reading identity.
+  assert.ok(invalidate)
+  invalidate('changed')
+  await waitUntil('the trailing read is pending', () => reads === 2 && pending.length === 1)
+  pending.shift()!({ kind: 'ready', data: { ...data, asOfSeq: 2, stats: { ...data.stats!, turns: 2 } } })
+  await waitUntil('the preview paints the newer same-id wire fact', () => String(previewFact('Turns')) === '2')
+  assert.equal(String(pickerActionByBase(pane, 'details', BROWSER)?.id), token,
+    'the same-id refresh must not advance the native action revision')
+
+  sendAction(pane, token, undefined, pickerId)
+  await waitUntil('the painted native details action is admitted', () => details(pane) !== undefined)
+  const detailFacts = [...detailGroups(pane).values()].flat()
+  assert.equal(detailFacts.find(([label]) => label === 'Turns')?.[1], '2',
+    'Details reads the same source\'s newer cut')
+  const body = detailBody(pane)
+  assert.ok(body !== undefined, 'the Details body is really painted')
+  pane.key('\u001b[B')
+  await waitUntil('the body scrolls its own id', () => scrollOps(pane).length > 0)
+  pane.key('\u001b')
+  await waitUntil('Back returns to the same Picker', () => details(pane) === undefined && picker(pane) !== undefined)
+  assert.equal(m.resumeIntents.length, 0, 'the read-only Inspector never resumes')
+})
+
+test('TSP PR2: a Search-result snapshot reports Search provenance', () => {
+  const reports: Array<import('../../src/app/command/session-browser-presentation.ts').SessionInspectorSelection | undefined> = []
+  const presenter = new TspSessionBrowser({
+    surfaceId: 'session-browser-pr2-search',
+    render() {},
+    canInteract: () => true,
+    notify() {},
+    nativeScroll() {},
+    scrollSupported: false,
+    nativeKv: false,
+  })
+  const request: SessionBrowserPanelRequest = {
+    subject: { currentSessionId: 'session-current', currentCwd: '/workspace/project', isCurrent: () => true },
+    onQueryChange() {},
+    onResumeIntent() {},
+    onInspectorSelection: selection => { reports.push(selection) },
+    onClose() {},
+  }
+  const handle = presenter.presentation.open(request)
+  handle.setSnapshot({
+    listState: 'ready',
+    rows: [row('session-current'), row('session-other')],
+    query: 'needle',
+    resumePending: false,
+    searchState: 'ready',
+    searchResults: [{ row: row('session-other'), source: 'Content', snippet: 'hit' }],
+    hasMore: false,
+    listRevision: 1,
+  })
+  presenter.renderLayer()
+  assert.deepEqual(reports.at(-1), { sessionId: 'session-other', origin: 'search' },
+    'the native query layer, not an id guess, supplies Search provenance')
+  presenter.retire()
+})
+
+test('TSP PR2: suspend clears the reported target before hiding; the next resume re-reports it', () => {
+  const reports: Array<import('../../src/app/command/session-browser-presentation.ts').SessionInspectorSelection | undefined> = []
+  const presenter = new TspSessionBrowser({
+    surfaceId: 'session-browser-pr2-suspend',
+    render() {},
+    canInteract: () => true,
+    notify() {},
+    nativeScroll() {},
+    scrollSupported: false,
+    nativeKv: false,
+  })
+  const request: SessionBrowserPanelRequest = {
+    subject: { currentSessionId: 'session-current', currentCwd: '/workspace/project', isCurrent: () => true },
+    onQueryChange() {},
+    onResumeIntent() {},
+    onInspectorSelection: selection => { reports.push(selection) },
+    onClose() {},
+  }
+  const handle = presenter.presentation.open(request)
+  const snapshot: SessionBrowserReadSnapshot = {
+    listState: 'ready',
+    rows: [row('session-current'), row('session-other', { updatedAt: 90 })],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 1,
+  }
+  handle.setSnapshot(snapshot)
+  presenter.renderLayer()
+  assert.equal(reports.at(-1)?.sessionId, 'session-current', 'the committed browse frame reports its typed Session')
+  presenter.suspend()
+  assert.equal(reports.at(-1), undefined, 'a suspended/hidden page reports no live Session target')
+  presenter.renderLayer()
+  assert.equal(reports.at(-1)?.sessionId, 'session-current', 'the resumed frame re-reports the same typed Session')
+  presenter.retire()
+})
+
+test('TSP PR3: an accepted Search result removal exits Details and a late exact cut stays inert', async (t) => {
+  const m = await mounted(t)
+  const { pane } = m
+  pane.key('needle')
+  await waitUntil('global cards search is ready', () => props(pane).layout === 'cards' && props(pane).state === 'ready')
+  sendSelect(pane, 'session:session-content', picker(pane)!.id)
+  await waitUntil('content hit selected', () => props(pane).selected === 'session:session-content')
+  sendPickerAction(pane, 'details', BROWSER)
+  await waitUntil('Details opens', () => details(pane) !== undefined)
+  assert.deepEqual(m.inspectorSelections.at(-1), { sessionId: 'session-content', origin: 'search' },
+    'Details keeps the same admitted Search target')
+
+  // The owner accepts a page with NO matching result while the roster row still
+  // exists: the Details reading must exit and clear the vanished target.
+  const rows = [row('session-current', { live: true }), row('session-content', { cwd: '/workspace/other' })]
+  m.publishSnapshot({
+    listState: 'ready',
+    rows,
+    query: 'needle',
+    resumePending: false,
+    searchState: 'ready',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+  })
+  await waitUntil('the removed accepted result exits Details', () => details(pane) === undefined)
+  await waitUntil('the vanished target is cleared', () => m.inspectorSelections.at(-1) === undefined)
+
+  // A late exact cut for the vanished result is stored but paints nowhere.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows,
+    query: 'needle',
+    resumePending: false,
+    searchState: 'ready',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+    inspector: {
+      sessionId: 'session-content',
+      state: 'ready',
+      data: {
+        sessionId: 'session-content',
+        asOfSeq: 9,
+        stats: { turns: 9, steps: 9, llmMs: 1, toolMs: 0 },
+      },
+      refreshing: false,
+    },
+  }, { inspectorOnly: true })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(details(pane), undefined, 'the late cut opens no reading')
+  assert.equal(m.inspectorSelections.at(-1), undefined, 'the late cut revives no target')
+  assert.ok(!sheetText(pane, BROWSER).includes('Turns'), 'the late cut paints no fact on the emptied page')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('TSP F2: Details revocation re-anchors ONE coherent surviving selection', async (t) => {
+  let roster = [row('session-current', { live: true }), row('session-other', { updatedAt: 90 }), row('session-content', { cwd: '/workspace/other' })]
+  const m = await mounted(t, reader({
+    list: async () => roster,
+    projectionBatch: async (rows) => new Map(rows.map((entry) => [entry.id, {
+      title: entry.id === 'session-current' ? 'Current title' : `${entry.id} title`,
+      preset: 'reviewer',
+    }])),
+    search: async () => ({
+      items: [
+        { sessionId: 'session-other', snippet: 'other host hit' },
+        { sessionId: 'session-content', snippet: 'content host hit' },
+      ],
+      hasMore: false,
+    }),
+  }), false)
+  const { pane } = m
+  pane.key('needle')
+  await waitUntil('global cards search is ready', () => props(pane).layout === 'cards' && props(pane).state === 'ready')
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the X result is selected', () => props(pane).selected === 'session:session-other')
+  pane.key('\t')
+  await waitUntil('the Footer focuses Details', () =>
+    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>)
+      .some(action => String(action.label).includes('Details [F2] [Enter]')))
+  pane.key('\r')
+  await waitUntil('Details opens for X', () => details(pane) !== undefined)
+
+  // The official roster loses X while Y (session-content) remains accepted and
+  // listed. This is the real acceptance boundary: the Details reading exits and
+  // BOTH halves of the typed selection must become the one surviving row.
+  roster = [roster[0]!, roster[2]!]
+  m.owner.refresh()
+  await waitUntil('the removed Details target exits its reading', () => details(pane) === undefined)
+  await waitUntil('Y is the ONE typed selection', () => props(pane).selected === 'session:session-content' && picker(pane) !== undefined)
+  assert.deepEqual(m.inspectorSelections.at(-1), { sessionId: 'session-content', origin: 'search' },
+    'the surviving selection is reported, never the vanished X')
+  assert.equal(
+    ((pickerProps(pane, BROWSER).items ?? []) as Array<{ readonly id?: unknown }>).filter((item) => item.id === 'session:session-content').length,
+    1,
+    'the frame and the hidden typed item agree on the surviving Session',
+  )
+
+  // Enter is admitted for the selection the frame really paints, not a stale
+  // session id hidden beside it.
+  pane.key('\r')
+  await waitUntil('Enter emits exactly the visible selection resume', () => m.resumeIntents.length === 1)
+  assert.equal(m.resumeIntents[0]!.sessionId, 'session-content')
+  assert.notEqual(m.resumeIntents[0]!.sessionId, 'session-other')
 })

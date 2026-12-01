@@ -64,6 +64,7 @@ import type { HistoryScopeSettlement } from '../../src/client/history/recall-sco
 import { historyFilePath, loadHistoryRecords } from '../../src/client/history/store.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
+import { createInputMemoryRecall, type InputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 
 const ENCODER = new TextEncoder()
 const DECODER = new TextDecoder()
@@ -292,6 +293,9 @@ async function mountTspHarness(options: {
    *  composition root wires it. Absent keeps the historical standalone mount
    *  (no renderer displayState) that every older case asserts. */
   displayState?: { preset: 'focus' | 'compact' | 'full' }
+  /** The Split Client root recall memory, exactly as the composition injects
+   *  it into the production renderer. */
+  inputRecall?: InputMemoryRecall
   /** Observe the production mount's authorized image-read port. */
   readImage?: (ref: ImageAttachmentRefLike, scope: unknown) => Promise<{ ref: unknown; data: Uint8Array }>
   imageScope?: unknown
@@ -411,6 +415,7 @@ async function mountTspHarness(options: {
         },
         ...(options.onFatal === undefined ? {} : { onFatal: options.onFatal }),
         ...(options.displayState === undefined ? {} : { displayState: options.displayState }),
+        ...(options.inputRecall === undefined ? {} : { inputRecall: options.inputRecall }),
       })
       // TSP-7 PR-A: the status reader is bound BEFORE the image binding, like
       // the production mount — a renderer that fails its image bind still
@@ -1628,6 +1633,9 @@ test('the interaction owner registers fail-closed answerers on a modal-less rend
     resetSessionFacts: () => {},
     resetInputHistory: () => {},
     beginInputHistoryScope: () => {},
+    bindInputRecallScope: () => {},
+    reseedInputRecall: () => {},
+    resetInputRecallScope: () => {},
     settleScopeInput: () => {},
     setSearchResult: () => {},
     setWelcomeCard: () => {},
@@ -1758,6 +1766,9 @@ test('the surface withdraws the interaction owner BEFORE it starts the renderer 
     retainsStaleDraftRestore: () => false,
     resetInputHistory: () => {},
     beginInputHistoryScope: () => {},
+    bindInputRecallScope: () => {},
+    reseedInputRecall: () => {},
+    resetInputRecallScope: () => {},
     settleScopeInput: () => {},
     setSearchResult: () => {},
     notify: () => {},
@@ -2055,6 +2066,50 @@ test('the SurfaceRuntime input binding carries the recall occurrence into the ap
     assert.equal(typeof submitted[0]!.scopeToken, 'number',
       'the occurrence token rides the EXISTING third argument through the composition')
     assert.equal(submitted[0]!.request, 'enter', 'the gesture is untouched by the wider signature')
+  } finally {
+    await harness.dispose()
+    await harness.session.close()
+  }
+})
+
+test('the real Tern SDK ↑ sink reads the root and a carrier scope reset retires the TSP browse', async () => {
+  const scopeA = { carrier: { connection: { id: 'carrier-a' }, binding: { id: 'binding-a' } }, sessionId: 'session-a' }
+  const scopeB = { carrier: { connection: { id: 'carrier-b' }, binding: { id: 'binding-b' } }, sessionId: 'session-b' }
+  const recall = createInputMemoryRecall()
+  recall.bindScope(scopeA)
+  recall.applySeed([
+    { messageId: 'host-a-new', text: 'A newest original' },
+    { messageId: 'host-a-old', text: 'A older original' },
+  ], 'session-a')
+  const harness = await mountTspHarness({ inputRecall: recall })
+  try {
+    harness.surface.bindRendererInput()
+    harness.tern.input.type('\x1b[A')
+    await waitUntil('the real SDK ↑ recalls the root newest row', () =>
+      harness.surface.composer.getDraft() === 'A newest original')
+    harness.tern.input.type('\x1b[A')
+    await waitUntil('the real SDK ↑ continues to the older root row', () =>
+      harness.surface.composer.getDraft() === 'A older original')
+
+    // A real carrier/Session scope change clears the root and invalidates the
+    // positional browse. The DOWN observation keeps the current row; the
+    // DISCRIMINATING step is the B reseed below (probe: with the reset omitted,
+    // the stale browse/bookmark state makes B's first ↑ never reach B only).
+    assert.equal(recall.bindScope(scopeB), true)
+    harness.surface.display.resetInputRecallScope()
+    harness.tern.input.type('\x1b[B')
+    // Bounded key-drain window: an inert reset key produces no repaint to await.
+    await settle()
+    assert.equal(harness.surface.composer.getDraft(), 'A older original',
+      'the outgoing browse position did not advance into a stale row')
+
+    // The new scope's seed reaches the same real ↑ sink from an empty draft.
+    recall.applySeed([{ messageId: 'host-b', text: 'B only original' }], 'session-b')
+    harness.surface.display.reseedInputRecall()
+    harness.surface.composer.setDraft('')
+    harness.tern.input.type('\x1b[A')
+    await waitUntil('the real SDK ↑ recalls the new scope seed', () =>
+      harness.surface.composer.getDraft() === 'B only original')
   } finally {
     await harness.dispose()
     await harness.session.close()
@@ -5316,6 +5371,74 @@ test('R13 L4-F: an adopted nested Preparing repaints through the journal on a st
       'the nested adopted Preparing row at C')
     assert.ok(!mountedNodes(harness).some(node => node.p['text'] === ' · src/a.ts'),
       'the journal did not retain the stale B-relative nested row')
+  } finally {
+    await harness.dispose()
+    await harness.session.close()
+  }
+})
+
+// ── C3: the Loading frame retires the previous subject's legacy dock facts ──
+
+test('C3: beginSessionHydration clears the retired title/todo/compaction facts before the Loading frame', async () => {
+  const harness = await mountTspHarness()
+  try {
+    // The CURRENT live node set (flat): a top-level node's `c` snapshot still
+    // carries children the wire deleted later, so a tree walk would resurrect
+    // retired lines. The flat folded set is the committed visible truth.
+    const liveText = (): string => wireNodes(harness.tern.pane)
+      .map(node => typeof node.p.text === 'string' ? node.p.text : '')
+      .join('\n')
+
+    // Owner A commits every legacy dock fact.
+    harness.surface.display.commitStatusFacts({
+      sessionTitle: 'OWNER_A_TITLE',
+      todos: [{ content: 'a todo', status: 'pending' }],
+      compactionPhase: 'summarizing',
+    })
+    await awaitWireFact(() => liveText().includes('OWNER_A_TITLE'), 'owner A title on the committed frame')
+    const before = liveText()
+    assert.ok(before.includes('OWNER_A_TITLE'), 'owner A title is on the wire')
+    assert.ok(before.includes('todos 0/1'), 'owner A todo summary is on the wire')
+    assert.ok(before.includes('compacting (summarizing)'), 'owner A compaction label is on the wire')
+
+    // The generation bump opens the hydration window: the CURRENT frame is the
+    // explicit Loading state and carries no retired fact.
+    harness.surface.display.beginSessionHydration()
+    await awaitWireFact(() => liveText().includes('Loading session'), 'the Loading frame after the generation bump')
+    const loading = liveText()
+    assert.ok(!loading.includes('OWNER_A_TITLE'), 'the retired title is absent from the Loading frame')
+    assert.ok(!loading.includes('todos 0/1'), 'the retired todo summary is absent from the Loading frame')
+    assert.ok(!loading.includes('compacting (summarizing)'), 'the retired compaction label is absent from the Loading frame')
+
+    // Owner B's own commit repopulates every fact, and the hydrate-tail reset
+    // is a same-subject clear: it must NOT drop B's values.
+    harness.surface.display.commitStatusFacts({
+      sessionTitle: 'OWNER_B_TITLE',
+      todos: [{ content: 'b done', status: 'completed' }],
+      compactionPhase: 'applying',
+    })
+    await awaitWireFact(() => liveText().includes('OWNER_B_TITLE'), 'owner B title on the committed frame')
+    const afterB = liveText()
+    assert.ok(afterB.includes('OWNER_B_TITLE'), 'owner B title is visible')
+    assert.ok(afterB.includes('todos 1/1'), 'owner B todo summary is visible')
+    assert.ok(afterB.includes('compacting (applying)'), 'owner B compaction label is visible')
+    harness.surface.display.resetSessionFacts()
+    await awaitWireFact(() => liveText().includes('OWNER_B_TITLE'), 'the hydrate-tail reset frame')
+    const kept = liveText()
+    assert.ok(kept.includes('OWNER_B_TITLE') && kept.includes('todos 1/1') && kept.includes('compacting (applying)'),
+      'the hydrate-tail reset keeps the NEW subject facts')
+
+    // A repeated Begin never resurrects either owner's facts. The Loading row
+    // from the FIRST window is still mounted here, so the authoritative wait is
+    // the retirement of B's facts, not the (already-present) Loading row.
+    harness.surface.display.beginSessionHydration()
+    await awaitWireFact(() => !liveText().includes('OWNER_B_TITLE'), 'the repeated Loading frame retires the B facts')
+    const second = liveText()
+    assert.ok(second.includes('Loading session'), 'the repeated window is Loading again')
+    assert.ok(!second.includes('OWNER_A_TITLE') && !second.includes('OWNER_B_TITLE'),
+      'no retired title survives a repeated hydration window')
+    assert.ok(!second.includes('todos 1/1') && !second.includes('compacting (applying)'),
+      'no retired todo/compaction fact survives a repeated hydration window')
   } finally {
     await harness.dispose()
     await harness.session.close()

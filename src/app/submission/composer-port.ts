@@ -64,5 +64,11 @@ export interface SubmissionComposerPort {
    * the freeze; `'not-accepted'` and `'unknown'` release the freeze with
    * the draft intact. Settling an unknown attempt id is a no-op.
    */
-  settleSubmission?(attemptId: string, result: 'accepted' | 'not-accepted' | 'unknown'): void
+  settleSubmission?(
+    attemptId: string,
+    result: 'accepted' | 'not-accepted' | 'unknown',
+    officialRequestId?: string,
+    /** False only for the local-command handover, which is not Host acceptance. */
+    hostAccepted?: boolean,
+  ): void
 }

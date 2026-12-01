@@ -1,0 +1,253 @@
+# Native Client public entry
+
+`@xmoon76/dsh-pi-tui/native-client` is the typed, headless ESM entry for a
+same-user local process that attaches to an already-running PiTUI daemon Host.
+It is supported on Node 24, Linux and macOS with the exact qualified DSH
+`0.2.2-rc.5` runtime and the existing `local/2` Host/Client contract. It does not
+change the package-wide DSH floor or the Windows/TUI/ACP support matrix.
+
+The entry imports inertly. It does not start a TUI, PTY, Web frontend, ACP
+listener or Host, and it does not expose a Context, Store, Remote, Cookie,
+registry path or filesystem credential.
+
+## Attach and identity
+
+```ts
+import { attachNativeClient, NATIVE_CLIENT_API_VERSION } from '@xmoon76/dsh-pi-tui/native-client'
+
+const client = await attachNativeClient({
+  dshAnchor: '/absolute/path/to/node_modules/@deepseek-ai/dsh/package.json',
+  profile: 'pi-tui',
+  expectedScopeId: persistedScopeId,
+  expectedInstanceId: persistedInstanceId,
+  signal,
+  onQuestion: async request => ({ answers: [{ id: request.questions[0].id, selected: ['Proceed'] }] }),
+  onApproval: async () => 'allowed-once',
+})
+```
+
+`NATIVE_CLIENT_API_VERSION` is `1`; it is independent of the Host wire version.
+The DSH anchor must be the real installed `@deepseek-ai/dsh/package.json` for
+the qualified runtime. The package root is derived from the installed Native
+entry, not accepted from the caller. A missing Host, wrong scope/instance,
+unsupported platform/runtime or pre-aborted signal fails before authentication.
+One Node realm may have one pending or established Native Client; a second
+attach fails with `NATIVE_CLIENT_REALM_BUSY`.
+
+The returned identity contains the scope, instance, Host PID, real kernel birth
+discriminator, protocol and DSH/PiTUI build facts. `status()` and
+`subscribeStatus()` expose only connection/generation and identity facts; they
+never return the Host home, origin, token, registry or credentials.
+
+## Owned Session handles
+
+```ts
+const opened = await client.openSession(sessionId)
+if (opened.kind !== 'ok') throw new Error('Session open failed')
+const session = opened.value
+const current = session.snapshot()
+const page = await session.history({ maxMessages: 20 })
+const skills = await session.skills()
+let unsubscribe = () => {}
+unsubscribe = session.subscribe(change => {
+  if (change.kind === 'ok' && change.value.reconcileRequired) unsubscribe()
+})
+const accepted = await session.prompt({
+  content: [
+    { type: 'text', text: 'Inspect this image' },
+    { type: 'image', mediaType: 'image/png', bytes: pngBytes },
+  ],
+  mode: 'queue',
+  signal,
+})
+if (accepted.kind !== 'accepted') throw new Error(accepted.message)
+await session.close()
+await client.close()
+```
+
+Every `openSession` call owns an independent retained reference. Closing one
+handle never closes another handle for the same Session and never cancels or
+stops the Host. `close()` is idempotent and returns the same settlement; a
+failed Client-owned cleanup keeps the realm reservation occupied rather than
+allowing a second composition over a partially disposed resolver.
+
+The public operations are:
+
+- `status`, `subscribeStatus`, `close`
+- `listSessions`, `searchSessions`, `readSessionInfo`, `readSessionState`,
+  `waitSession`, `readSession`, `readConfiguration`, `readSessionPolicy`
+- `listWorkspaces`, `createWorkspace`, `createSession`, `openSession`
+- `modelCatalog`, `listPresets`, `permissionCatalog`
+- `NativeSession.snapshot`, `history`, `subscribe`
+- `prompt`, `resolvePrompt`, `cancel`, `updateQueue`, `rename`
+- `selectModel`, `selectPreset`, `selectPermissionPreset`, `selectPlanMode`
+- `commands`, `command`, `skills`, `readFile`, `readAttachment`
+- `observeJobs`, `observeSubagents`
+
+The root passive reads never open, retain or activate a Session.
+`readSessionInfo` consumes one real official `follow` opening as metadata: its
+header preset is the immutable creation fact, not the current dynamic
+configuration, and the opening observation is disposed after its first
+snapshot. `readSessionState` and `waitSession` expose the official passive state
+and wait samples: `queue` is `null` for a Session with no live Agent, and a wait
+reports the official `idle`, `input-required` or `timeout` stopping reason, never
+a prompt or Turn outcome. `searchSessions` is the official literal, host-bounded
+message-content search. `readConfiguration` consumes only exact sequenced
+projections; a cached migration hint or an absent baseline stays unavailable.
+`readSessionPolicy` is the separate live-only policy read: a cold Session is
+`unavailable`, a Host that does not expose the optional method is `unsupported`,
+a missing individual policy service stays a ready read with that side
+`unavailable`, and no policy read gates configuration. `listSessions` projects
+the official row's raw `agentAvailable` fact and title hint without turning a
+missing title into an identity.
+
+The cancellable root reads accept an `AbortSignal`. A signal aborted before
+admission is `not-dispatched`; a cancellation after dispatch is `unavailable`;
+the Client root's generation replacement and close still take precedence over a
+late result. Cancelling a read never cancels or stops the Agent.
+
+`prompt` accepts ordered text, image and file bytes. Staging uses the official
+Host upload/receipt path inside the same authorized request; there is no public
+generic upload-receipt maker. Attachment reads accept only references from the
+current Host Session's native content.
+
+`resolvePrompt(requestId, { maxMessages?, pageLimit? })` is the read-only
+reconciliation path for an ordinary root Session. It returns `accepted` only
+when the current pending echo or a complete fixed history cut contains the
+exact official request evidence; fork-inherited copies are excluded. A bounded
+scan that cannot prove acceptance returns `unknown`, never `rejected`. It does
+not resend, queue, cancel or prove Turn completion. The defaults are 200
+messages per page and 20 pages including the first; `pageLimit` bounds the
+whole scan. Subagent Session handles are not supported by this method.
+
+`readSession()` and `NativeSession.history()` also read a currently discovered
+native child through its official direct-parent address. These reads are
+passive and do not activate the child; arbitrary ids, external executions and
+stale generations are not guaranteed to resolve. `observeSubagents()` reports
+`unavailable` for a known child whose activity cannot be proven from the current
+Session roster or an official passive state sample; it does not turn missing
+activity evidence into `inactive`. A superseded Session aggregate stays stale
+and a fresh attach must rediscover the child.
+
+`skills()` reads the official Session-addressed human-invocable catalog: each
+entry carries only its identifier, description, optional `whenToUse` and
+`modelInvocable` flag. It is independent of `commands()`, never returns skill
+bodies or paths, and does not select or execute a skill. To invoke one, send
+its literal `/name ...` prompt; the Host owns skill-body admission.
+
+## Results and currentness
+
+Each operation family returns its own truthful outcome; there is no universal
+result type.
+
+- `NativeReadResult<T>` is `ok(value)` plus the actual `rejected`,
+  `unsupported`, `unavailable`, `stale` or `closed` failure. Status, roster,
+  Session snapshot/history/projection reads, root configuration, commands,
+  skills, file/attachment reads, catalog reads and observations use it. A read
+  is never `accepted`, `committed` or `unknown`.
+- `NativeCancellableReadResult<T>` is `NativeReadResult<T>` plus the real
+  `not-dispatched` arm used only by a root passive read whose caller signal was
+  already aborted before admission. `NativeSession.configuration()` and the
+  former aggregate `policy` field are retired: consumers call
+  `client.readConfiguration(sessionId)` and `client.readSessionPolicy(sessionId)`
+  independently.
+- `NativeMutationResult<T>` is `committed(value)` plus the actual write
+  failures. Workspace create, rename, model/preset/permission/Plan selection
+  and command execution use it. `cancel` and `updateQueue` return
+  `NativeAdmissionResult<undefined>`: `accepted` is an official admission
+  acknowledgement, not proof that a Turn stopped or queue content changed.
+- `createSession` returns `NativeCreateResult`: `committed({sessionId})` for an
+  actual official identity; `published-with-error` when the official
+  `session/workspace-attach-failed` error carries the actual, non-empty
+  published Session id; or a truthful failure. An `unknown` create never
+  invents a published id, never retries and may be reconciled through the
+  Session roster.
+- `openSession` returns `NativeOpenResult` (`ok(NativeSession)` or the actual
+  open failure). Prompt and prompt resolution keep their accepted / unknown
+  request-id contract.
+
+`modelCatalog()`, `listPresets()` and `permissionCatalog()` are three
+independent one-shot reads. Each dispatches exactly its own official service
+call; none depends on the other two, and there is no aggregate catalog entry.
+Each captures the actual current Connection generation and root lifetime before
+dispatch: a close before publication is `closed`, a replaced generation is
+`stale`, and a later call on a new current generation may succeed. A held
+successful response never revives a superseded read. Independent calls make no
+cross-namespace atomicity promise.
+
+A committed `rename`, `selectModel` or `selectPreset` result is the historical
+Host commit acknowledged by that call; a later configuration change or failed
+independent read does not rewrite it. `selectPermissionPreset` and
+`selectPlanMode` return the real matching projection, including a legitimately
+queued Plan target, and remain `unknown` when that target cannot be confirmed;
+such an unknown may retain the already-settled official `commandId` for
+correlation. An `unknown` result is never retried automatically.
+
+A successful prompt acceptance is not a Turn terminal. Durable history and live
+events carry the authoritative message/turn/seq join. Old generations, foreign
+bindings and late answers are dropped; a missing history/live cut requires
+reconciliation rather than a fabricated event. Calls never auto-retry.
+
+A Native Session aggregate is current only during its Client root's first
+continuous authenticated Connection generation. Loss or replacement of that
+generation terminally stales the existing Session subscribers and stateful
+Session methods; opening the same Session again on that stale root also returns
+`stale`. Previously returned DTOs may be retained as last-known data, but they
+are not current. To recover, keep the original `expectedScopeId`,
+`expectedInstanceId` and `sessionId`, await `client.close()`, attach to the same
+Host identity and open the Session again. `connected` describes the carrier,
+not aggregate freshness. The Client never restarts the Host or replays a
+mutation.
+
+Independent root reads and creates (`listSessions`, `searchSessions`,
+`readSessionInfo`, `readSessionState`, `waitSession`, `readSession`,
+`readConfiguration`, `readSessionPolicy`, `listWorkspaces`, `createWorkspace`,
+`createSession`) and actual Job observation keep their own official
+generation/stream contracts. A live forwarded
+Question/Approval is likewise governed by its actual invocation identity and
+signal. Continued Questions from a stale aggregate are not offered, and a late
+old answer is revoked.
+
+For a normally opened Session on its first continuous Connection generation,
+Session or projection state can change without a new journal revision. The
+subscriber reports that change as an empty append at the same revision, not as a
+durable event. A projection load-state of `idle` does not mean already-arrived
+values are absent, and it is not a global readiness or permission claim. Full
+`window.entries` remain readable; consumers do not need to know whether the
+implementation materialized them eagerly or lazily.
+
+`listSessions()` returns one actual Host list sample in the Host's order. A
+failed or superseded read never turns an older cached roster into a successful
+result. `listWorkspaces()` likewise returns one Host Workspace-registry sample
+in Host order, including each Workspace's official Session membership. That
+membership is not a running, writable, or unarchived-Session list. Select a
+returned `workspaceId` and pass it to the existing `createSession()` when a new
+Session is needed. Loss or Client close never publishes an older Workspace
+roster as a fresh success. A Job observer that loses its Connection generation
+reports stale and recovers from the official replacement roster; a non-carrier
+terminal failure remains a failure. Job recovery does not revive a stale
+Session aggregate.
+
+Question requests use the official `question/detail/header/options/multiSelect/
+intent` fields and answers use `selected` plus optional `custom`. Approval
+callbacks return one of `allowed-once`, `rejected`, `cancelled` or `unavailable`.
+Pending requests retain the native `callId`; close/abort/generation rollover
+revokes late delivery.
+
+## Official semantics and limits
+
+- DSH owns API Peer issuance and socket claim/release. An unclaimed lightweight
+  Peer issued before a lost `/connect` response may remain until Host shutdown.
+  The Native entry does not compensate with an extra WebSocket, retry an unknown
+  authentication exchange, maintain a Peer registry or claim global quiescence.
+- Official `loadProfileDirectory` / runtime resolution may perform
+  installation-owned profile normalization. Native attach does not initialize
+  a profile, install dependencies, edit user configuration, credentials, plugin
+  selection or Sessions, and does not alter the TUI's profile-loading path.
+- `selectModel` uses official rc.5 Session selection. Its best-effort default
+  model save is an accepted intrinsic side effect; API success means the Session
+  selection was accepted, not that the global default save succeeded. PiTUI does
+  not add a no-save option, restore the old default or perform unrelated global
+  writes.
+- Job and subagent APIs are read-only observations. They do not expose arbitrary
+  job/child control, global subagent-settings writes or a new administration API.

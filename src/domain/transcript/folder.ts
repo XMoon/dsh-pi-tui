@@ -52,6 +52,7 @@ import { isGroupableRead } from './grouping.ts'
 import {
   isSurfacedInteractionToolName,
   markPostTurnReplayEvidence,
+  transcriptTurnOf,
 } from './semantics.ts'
 import {
   resolveSearchSource,
@@ -193,6 +194,17 @@ export function assistantLatestStepOf(activity: TurnActivity): number | undefine
 
 /** Whether an Assistant crossed an admitted human-steer boundary and is
  * therefore a persistent conversation answer rather than Focus process. */
+/** Whether the exact Assistant row's step has authoritative continuation
+ * evidence in the Fold: a real tool/call or step boundary after its
+ * settlement, or a later output that confirmed its streaming candidate. The
+ * Focus projection holds a latest-step settled Assistant back as the pending
+ * final ONLY when this fact is absent; presentation row kind/order never
+ * answers that question. */
+export function assistantStepIntermediateOf(activity: TurnActivity, message: TranscriptMessage): boolean {
+  const step = assistantStepOf(message)
+  return step !== undefined && (activity as MutableTurnActivity).intermediateAssistantSteps.has(step)
+}
+
 export function assistantCommittedBeforeSteer(
   activity: TurnActivity,
   message: TranscriptMessage,
@@ -738,9 +750,15 @@ interface NextStepInboxIdentity {
 
 export class TranscriptFolder {
   private readonly items: TranscriptMessage[] = []
-  /** Durable next-step identities awaiting a claim or replacement. */
+  /** The observed valid positional prefix of the durable next-step queue,
+   * awaiting a claim, cancellation or replacement. A fragment that cannot
+   * address this prefix exactly discards it (fail open); JS splice clamping is
+   * never positional evidence. */
   private readonly pendingNextSteps: NextStepInboxIdentity[] = []
-  /** Claimed next-step identities, including their insertion time. */
+  /** Unconsumed positive claim candidates: removed from next-step by an
+   * official full-drain claim in this same open turn, awaiting the actual
+   * `user/message` append. Retired at the owning turn's step/turn end and when
+   * a newer open turn is accepted. */
   private readonly claimedNextStepTurns = new Map<string, NextStepInboxIdentity>()
   /** The assistant message object per (turn, step); streaming text lands in place. */
   private readonly assistantEntries = new Map<string, Extract<TranscriptMessage, { kind: 'assistant' }>>()
@@ -887,21 +905,15 @@ export class TranscriptFolder {
    * turn 0 itself is a perfectly legal first turn (an in-turn-0 command
    * anchored to 0 must NOT be re-anchored away by turn 1). */
   private seenAcceptedTurnStart = false
-  /** The placement-anchor AUTHORITY for turn-less standalone rows (plan
-   * §8.1/§9): one anchor per command object, written at append time and
-   * re-anchored with the leading prefix. Search navigation, the fast
-   * indexed window's physical ranges and the non-monotonic defensive window
-   * all derive placement from this ONE sidecar — never a semantic `turn` on
-   * the row. */
-  private readonly commandPlacementTurns = new WeakMap<TranscriptCommandMessage, number>()
-  /** The placement anchor a fused command HANDS OVER to its combined
-   * manual-compaction owner: the visible representative of a manual
-   * `/compact` is the compaction card, so its window/search placement must
-   * inherit the command's anchor (a pre-turn or replayed manual compaction
-   * would otherwise keep the legacy `currentTurn` and anchor the wrong
-   * bounded window). Written at fuse time; re-anchored with the leading
-   * prefix exactly like the command sidecar. */
-  private readonly manualCompactionPlacementTurns = new WeakMap<Extract<TranscriptMessage, { kind: 'compaction' }>, number>()
+  /** The placement-anchor AUTHORITY for standalone rows (plan §4.3): one
+   * anchor per command object, per compaction WITHOUT an admitted numeric
+   * model-turn owner, and per successfully fused compaction representative.
+   * Written at append time and re-anchored with the leading prefix. Search
+   * navigation, the fast indexed window's physical ranges and the
+   * non-monotonic defensive window all derive placement from this ONE sidecar
+   * — never a semantic `turn` on the row, never a second dedicated map, and
+   * never the reverse (an anchor is not ownership). */
+  private readonly standalonePlacementTurns = new WeakMap<TranscriptMessage, number>()
   /** Manual-compaction correlation legs (post-PR166 plan §7): bounded direct
    * lookups so `command/done.sourceEventSeq` and compaction
    * `sourceCommandId` never scan history. */
@@ -1083,6 +1095,7 @@ export class TranscriptFolder {
         tools: new Map(),
         thinkingTail: '',
         confirmedSteps: new Set(),
+        intermediateAssistantSteps: new Set(),
         settledSteps: new Set(),
         firstVisibleAssistantTimes: new Map(),
         committedAnswerSteps: new Set(),
@@ -1434,6 +1447,9 @@ export class TranscriptFolder {
       : text.slice(-TranscriptFolder.MESSAGE_TAIL_CAP)
     activity.messageConfirmedStep = candidate.step
     activity.confirmedSteps.add(candidate.step)
+    // The candidate is now authoritatively intermediate: a real later
+    // tool/call, step boundary or later output proved the turn continues.
+    activity.intermediateAssistantSteps.add(candidate.step)
     activity.messageCandidate = undefined
   }
 
@@ -1503,60 +1519,64 @@ export class TranscriptFolder {
   }
 
   /** The FIRST REAL model turn (turn/start) adopts the leading standalone
-   * prefix (pre-turn commands): their anchors — 0 until now — re-anchor to
-   * the first turn value, so an anchored search window that contains the
-   * first turn reveals them (the raw prefix itself renders from index 0).
-   * Only turn/start adopts the prefix: a GHOST legacy turn (a pre-turn
-   * manual compaction registering the initial currentTurn) is not a real
-   * turn and must not consume it. */
+   * prefix (pre-turn commands AND pre-turn standalone compactions): their
+   * anchors — 0 until now — re-anchor to the first accepted turn value, so an
+   * anchored search window that contains the first turn reveals them (the raw
+   * prefix itself renders from index 0). Only a REAL turn/start adopts the
+   * prefix. A fused representative is skipped: its command was already
+   * re-anchored through the ONE hand-over path, so the command stays the only
+   * independent anchor authority regardless of fusion order. */
   private adoptLeadingAnchors(turn: number): void {
     if (this.seenAcceptedTurnStart) return
     this.seenAcceptedTurnStart = true
     if (this.pendingAnchorEntries.length === 0) return
     for (const index of this.pendingAnchorEntries) {
       const item = this.items[index]
-      if (item !== undefined && item.kind === 'command') this.setPlacementAnchor(item, index, turn)
+      if (item === undefined) continue
+      // A fused representative follows its command's anchor (see
+      // setPlacementAnchor); never re-anchor it independently.
+      if (item.kind === 'compaction' && item.sourceCommand !== undefined) continue
+      if (item.kind === 'command' || item.kind === 'compaction') this.setPlacementAnchor(item, index, turn)
     }
     this.pendingAnchorEntries.length = 0
   }
 
-  /** The PRESENTATION placement anchor of one turn-less standalone row: the
-   * turn currently open, else the latest known turn, else 0 while the log
-   * still has no turn (re-anchored by {@link appendTurnIndex}). This anchor
-   * drives window/search navigation ONLY — it is never stored on the row as
-   * a semantic `turn` (post-PR166 plan §8.1). */
+  /** The PRESENTATION placement anchor of one standalone row: the turn
+   * currently open, else the latest registered log-order turn, else 0 while
+   * the log still has no turn (re-anchored by {@link adoptLeadingAnchors}).
+   * This anchor drives window/search navigation ONLY — it is never stored on
+   * the row as a semantic `turn`, and a numeric owner never consumes it. */
   private placementAnchorTurn(): number {
     if (this.openTurn !== undefined) return this.openTurn
     return this.turnValues.length > 0 ? this.turnValues[this.turnValues.length - 1]! : 0
   }
 
-  /** Write one command's placement anchor and hand it over to an already
-   * fused manual-compaction owner: the owner is the VISIBLE representative,
-   * so its sidecar and search entry must follow the same anchor. */
-  private setPlacementAnchor(message: TranscriptCommandMessage, index: number, turn: number): void {
-    this.commandPlacementTurns.set(message, turn)
+  /** Write one standalone row's placement anchor and hand a COMMAND's anchor
+   * over to an already fused manual-compaction representative: the card is
+   * the VISIBLE owner, so its sidecar and search entry follow the same
+   * anchor. This is the ONE write path — the anchor is never inferred back
+   * into semantic ownership. */
+  private setPlacementAnchor(message: TranscriptMessage, index: number, turn: number): void {
+    this.standalonePlacementTurns.set(message, turn)
     const entry = this.searchEntries[index]
     if (entry !== undefined) entry.turn = turn
+    if (message.kind !== 'command') return
     const owner = this.compactionOwnerByCommandId.get(message.commandId)
     if (owner === undefined) return
     const compaction = this.items[owner]
     if (compaction !== undefined && compaction.kind === 'compaction') {
-      this.manualCompactionPlacementTurns.set(compaction, turn)
+      this.standalonePlacementTurns.set(compaction, turn)
       const ownerEntry = this.searchEntries[owner]
       if (ownerEntry !== undefined) ownerEntry.turn = turn
     }
   }
 
-  /** The placement anchor of one turn-less standalone row from the shared
-   * authority sidecar (undefined for turn-owned rows): a plain command, or
-   * the COMBINED manual-compaction owner inheriting its fused command's
-   * anchor. */
+  /** The placement anchor of one standalone row from the shared authority
+   * sidecar (undefined for numeric-turn-owned rows): a plain command, a
+   * compaction with no admitted numeric owner, or a fused representative
+   * inheriting its command's anchor. Never semantic ownership. */
   private placementAnchorOf(message: TranscriptMessage): number | undefined {
-    if (message.kind === 'command') return this.commandPlacementTurns.get(message)
-    if (message.kind === 'compaction' && message.sourceCommand !== undefined) {
-      return this.manualCompactionPlacementTurns.get(message)
-    }
-    return undefined
+    return this.standalonePlacementTurns.get(message)
   }
 
   /** Append one folded message, maintaining the window projections. Returns
@@ -1564,21 +1584,33 @@ export class TranscriptFolder {
   private appendItem(message: TranscriptMessage): number {
     this.items.push(message)
     const index = this.items.length - 1
+    // A real command row proves its OWN first-visible instant: the
+    // `command/run` time, or the done-only fallback row's real event time.
+    // The Activity lifetime consumer reads this sidecar as a proven structural
+    // boundary; the command stays control evidence — never Work/Action input.
+    if (message.kind === 'command') setTranscriptTiming(message, pointTiming(message.time))
     // The searchable projection mirrors the item's own text (eager at
     // append — the cold path); later mutations mark the entry dirty and
     // re-normalize lazily at the next search.
     const corpus = transcriptSearchCorpus(message)
-    const ownsTurn = 'turn' in message
-    const anchorTurn = ownsTurn ? message.turn : this.placementAnchorTurn()
-    if (!ownsTurn && message.kind === 'command') this.commandPlacementTurns.set(message, anchorTurn)
+    // A row OWNS a model turn only when it carries a real numeric semantic
+    // turn. A standalone compaction (absent optional turn) is a real row with
+    // NO owner: it gets the placement anchor instead, and never registers a
+    // turn value / grouped turn from that anchor.
+    const turn = transcriptTurnOf(message)
+    const anchorTurn = turn ?? this.placementAnchorTurn()
     this.searchEntries.push({
       turn: anchorTurn,
       normalizedText: corpus.normalizedText,
       spans: corpus.spans,
     })
-    if (!ownsTurn && !this.seenAcceptedTurnStart) this.pendingAnchorEntries.push(index)
+    // Standalone placement goes through the ONE write path (which also keeps
+    // the search entry in sync); the anchor is never semantic ownership.
+    if (turn === undefined && (message.kind === 'command' || message.kind === 'compaction')) {
+      this.setPlacementAnchor(message, index, anchorTurn)
+    }
+    if (turn === undefined && !this.seenAcceptedTurnStart) this.pendingAnchorEntries.push(index)
     this.searchRevisionCounter += 1
-    const turn = ownsTurn ? message.turn : undefined
     if (turn !== undefined) {
       if (this.turnValues.length === 0) {
         this.appendTurnIndex(turn)
@@ -1654,9 +1686,10 @@ export class TranscriptFolder {
       // is the authority (post-PR166 plan §8.1/§9), and resetting it to 0
       // would point an inter-turn search match at the wrong bounded window.
       // A fused manual compaction keeps its HANDED-OVER anchor for the same
-      // reason — its legacy `turn` is not the placement authority.
-      if ('turn' in card && !(card.kind === 'compaction' && card.sourceCommand !== undefined)) {
-        entry.turn = card.turn
+      // reason — a defensive numeric `turn` is never its placement authority.
+      const cardTurn = transcriptTurnOf(card)
+      if (cardTurn !== undefined && !(card.kind === 'compaction' && card.sourceCommand !== undefined)) {
+        entry.turn = cardTurn
       }
       const corpus = transcriptSearchCorpus(card)
       entry.normalizedText = corpus.normalizedText
@@ -1838,7 +1871,8 @@ export class TranscriptFolder {
       }
       const item = this.items[index]
       // Tombstoned failed-attempt text is never visible output.
-      if (item !== undefined && 'turn' in item && this.isVisible(item)) this.addGroupedTurn(item.turn)
+      const turn = item === undefined ? undefined : transcriptTurnOf(item)
+      if (item !== undefined && turn !== undefined && this.isVisible(item)) this.addGroupedTurn(turn)
     }
    this.groupedTurnIndexDirty = false
   }
@@ -2069,7 +2103,8 @@ export class TranscriptFolder {
       // card. The `groupable` guard narrows the negative branch, so read the
       // kind structurally instead of through the narrowed union.
       if ((item as { kind: string }).kind === 'tool' && absoluteCounts) this.groupedToolCount += 1
-      if ('turn' in item) this.addGroupedTurn(item.turn)
+      const turn = transcriptTurnOf(item)
+      if (turn !== undefined) this.addGroupedTurn(turn)
     }
     flush()
   }
@@ -2233,7 +2268,7 @@ export class TranscriptFolder {
   /** The turn value of one raw row, when it carries one. */
   private turnOfRaw(index: number): number | undefined {
     const item = this.items[index]
-    return item !== undefined && 'turn' in item ? item.turn : undefined
+    return item === undefined ? undefined : transcriptTurnOf(item)
   }
 
   /** Re-group one LOCAL span from the display order: detach its existing groups,
@@ -2540,7 +2575,8 @@ export class TranscriptFolder {
       if (members === undefined) return false
       const meta = this.groupMeta.get(previousGroup)
       const firstMember = this.items[members[0]!]
-      const firstTurn = meta?.firstTurn ?? (firstMember !== undefined && 'turn' in firstMember ? firstMember.turn : previous.turn)
+      const firstTurn = meta?.firstTurn
+        ?? (firstMember === undefined ? previous.turn : transcriptTurnOf(firstMember) ?? previous.turn)
       const wasCross = meta?.spansTurns ?? this.crossTurn(members)
       this.removeGroupedTurn(previousGroup.turn)
        this.removeGroupedTurn(item.turn)
@@ -2621,10 +2657,10 @@ export class TranscriptFolder {
   private crossTurn(members: readonly number[]): boolean {
     if (members.length <= 1) return false
     const first = this.items[members[0]!]!
-    const turn = 'turn' in first ? first.turn : undefined
+    const turn = transcriptTurnOf(first)
     for (let i = 1; i < members.length; i += 1) {
       const member = this.items[members[i]!]!
-      if (('turn' in member ? member.turn : undefined) !== turn) return true
+      if (transcriptTurnOf(member) !== turn) return true
     }
     return false
   }
@@ -3496,6 +3532,28 @@ export class TranscriptFolder {
   private isDeclaredToolCall(turn: number, step: number, callId: string): boolean {
     return this.declaredToolCallsByStep.get(stepKey(turn, step))?.has(callId) === true
   }
+  /** Whether this step's durable evidence owns a same-step ACTUAL tool call
+   * that the lane convergence places on the Assistant's FOLLOWING display side
+   * (text-then-call). A cold fold can observe the call event BEFORE the
+   * settlement; the existing lane relation is the display authority, and a
+   * conformant raw row needs no relation. A call on the preceding side, a
+   * requested-but-never-started call (no card) and an older-step call are not
+   * continuation. */
+  private assistantStepHasFollowingActualCall(turn: number, step: number): boolean {
+    const declared = this.declaredToolCallsByStep.get(stepKey(turn, step))
+    if (declared === undefined) return false
+    for (const callId of declared) {
+      if (!this.toolCardIndexOf.has(toolCallKey(turn, step, callId))) continue
+      // PURE order evidence: an actual card plus its proven start time on the
+      // following side of the visible Conversation. Display reachability
+      // (whether the lane row can be relocated across a boundary) is a separate
+      // invariant and must never decide causal qualification; an unprovable or
+      // equal order is not "following".
+      if (this.toolRowEvidence(turn, step, callId)?.position === 'after') return true
+    }
+    return false
+  }
+
 
   /** Whether a proven Tool row already sits on the physical side its evidence
    *  asks for (so it keeps its own slot and needs no relation). */
@@ -4248,7 +4306,9 @@ export class TranscriptFolder {
        if (anchor !== undefined) anchoredRows.set(message, anchor)
        else windowInput.push(message)
       }
-      const allTurns = [...new Set(windowInput.filter(message => 'turn' in message).map(message => message.turn))]
+      const allTurns = [...new Set(windowInput
+        .map(message => transcriptTurnOf(message))
+        .filter((turn): turn is number => turn !== undefined))]
        .sort((a, b) => a - b)
 
       const windowed = windowMessages(windowInput, maxTurns, options.endTurn)
@@ -4270,7 +4330,8 @@ export class TranscriptFolder {
       }
       const visibleSet = new Set<number>()
       for (const message of messages) {
-        if ('turn' in message) visibleSet.add(message.turn)
+        const turn = transcriptTurnOf(message)
+        if (turn !== undefined) visibleSet.add(turn)
       }
        const visibleTurnValues = [...visibleSet].sort((a, b) => a - b)
        const firstTurn = visibleTurnValues[0] ?? this.turnValues[range.start]
@@ -4314,8 +4375,8 @@ export class TranscriptFolder {
     }
 
     const visibleTurns = projected.messages
-      .filter(message => 'turn' in message)
-      .map(message => message.turn)
+      .map(message => transcriptTurnOf(message))
+      .filter((turn): turn is number => turn !== undefined)
     const firstTurn = visibleTurns[0] ?? this.turnValues[range.start]
      const lastTurn = visibleTurns[visibleTurns.length - 1] ?? this.turnValues[range.end]
      const facts = this.crossTurnGroups > 0
@@ -4675,8 +4736,18 @@ export class TranscriptFolder {
     const compactionId = typeof data.compactionId === 'string' ? data.compactionId : undefined
     let index = compactionId === undefined ? undefined : this.compacting.get(compactionId)
     if (index === undefined) {
+      // First-visible admission (PR2 C02): ONLY the official lifecycle end
+      // points carry a model-turn owner, and only a real numeric one is
+      // admitted. The official `turn: null` is a standalone maintenance
+      // transaction; a summary-first / missing / invalid fragment admits no
+      // owner either. `currentTurn`/`openTurn` are NEVER consulted — a
+      // standalone compaction is a real row that belongs to no model turn.
+      const ownerTurn = kind === 'compaction/start' || kind === 'compaction/end'
+        ? compactionOwnerTurnOf(data.turn)
+        : undefined
       const created: Extract<TranscriptMessage, { kind: 'compaction' }> = {
-        kind: 'compaction', turn: this.currentTurn, text: '', items: 0, tokens: 0, running: true,
+        kind: 'compaction', text: '', items: 0, tokens: 0, running: true,
+        ...(ownerTurn === undefined ? {} : { turn: ownerTurn }),
       }
       this.appendItem(created)
       index = this.items.length - 1
@@ -4685,6 +4756,12 @@ export class TranscriptFolder {
       // Context boundary; the point sidecar is display-only and never enters
       // the Process member walk).
       setTranscriptTiming(created, pointTiming(event.time))
+      // A numeric card that materializes after its own turn already completed
+      // is replay evidence: it stays readable but never opens or joins a
+      // historical Thought root.
+      if (ownerTurn !== undefined && this.activityByTurn.get(ownerTurn)?.completed === true) {
+        markPostTurnReplayEvidence(created)
+      }
       if (compactionId !== undefined) this.compacting.set(compactionId, index)
     }
     const entry = this.items[index]
@@ -4785,27 +4862,24 @@ export class TranscriptFolder {
     compaction.sourceCommand = message
     this.fusedCommands.add(message)
     this.compactionOwnerByCommandId.set(message.commandId, target)
+    // The ONE visible representative must carry the earliest PROVEN
+    // first-visible point of both exact-correlated rows: the retained card's
+    // own admission time and the fused command's real run (or done-only)
+    // time. Only a succeeded fusion reconciles them; a failed/contradictory
+    // correlation never touches either side's clock, and a later completion
+    // never rewrites the point.
+    const compactionPoint = transcriptTimingOf(compaction)?.startedAt
+    const commandPoint = transcriptTimingOf(message)?.startedAt
+    const earliestPoint = compactionPoint === undefined
+      ? commandPoint
+      : commandPoint === undefined ? compactionPoint : Math.min(compactionPoint, commandPoint)
+    if (earliestPoint !== undefined) setTranscriptTiming(compaction, pointTiming(earliestPoint))
     // The combined owner INHERITS the command's placement anchor: the card is
-    // the visible/searchable representative now, and its legacy `turn` (the
-    // fold-time currentTurn, which never regresses for replays and is 0 for
-    // a pre-turn manual compaction) must not steer the anchored window.
-    const anchor = this.commandPlacementTurns.get(message)
+    // the visible/searchable representative now. A standalone card has no
+    // semantic turn at all; a defensive numeric card keeps its real owner for
+    // registration while the anchor still steers window/search placement.
+    const anchor = this.placementAnchorOf(message)
     if (anchor !== undefined) this.setPlacementAnchor(message, index, anchor)
-    // A fused owner whose legacy turn is a GHOST singleton (that turn's only
-    // raw item is this very card — e.g. a pre-turn manual compaction
-    // registering the initial currentTurn) drops the ghost turn
-    // registration: the card is placement-anchored now, and the ghost would
-    // otherwise claim the leading raw prefix and push the first REAL turn's
-    // segment past it, hiding the card from the first-turn window.
-    const ghostIndex = this.turnValues.indexOf(compaction.turn)
-    if (ghostIndex >= 0 && this.turnStarts[ghostIndex] === target
-      && this.activityByTurn.get(compaction.turn)?.startedAt === undefined
-      && (ghostIndex + 1 >= this.turnStarts.length || this.turnStarts[ghostIndex + 1]! === target + 1)) {
-      this.turnValues.splice(ghostIndex, 1)
-      this.turnStarts.splice(ghostIndex, 1)
-      this.turnValueSet.delete(compaction.turn)
-      this.removeGroupedTurn(compaction.turn)
-    }
     // The card's corpus now carries the command fields and the raw command
     // entry stops producing hits — both entries re-normalize lazily.
     this.markSearchEntryDirty(target)
@@ -4905,18 +4979,55 @@ export class TranscriptFolder {
         inserted: readonly { id: string }[]
         outcome?: 'canceled'
       }
-      const inserted = data.inserted.map(message => ({ id: message.id, insertionTurn: this.openTurn, insertionTime: event.time }))
-      let removed: NextStepInboxIdentity[] = []
-      if (data.target === 'next-step') {
-        removed = this.pendingNextSteps.splice(
-          data.start,
-          data.removedCount ?? 0,
-          ...inserted,
-        )
+      const insertedSource = data.inserted
+      const inserted = Array.isArray(insertedSource)
+        ? insertedSource.map(message => ({ id: message.id, insertionTurn: this.openTurn, insertionTime: event.time }))
+        : []
+      const validInserted = Array.isArray(insertedSource)
+        && inserted.every(identity => typeof identity.id === 'string' && identity.id !== '')
+      // A reinserted identity is a NEW pending occurrence: any earlier claim
+      // for that id (from either target) is no longer evidence.
+      if (validInserted) for (const { id } of inserted) this.claimedNextStepTurns.delete(id)
+      // Only the observed next-step prefix is modelled positionally. A
+      // next-turn move is not a claim shape and never touches this prefix.
+      if (data.target !== 'next-step') return
+      // One boundary validation of the official normalized splice. The durable
+      // log may be replayed from a cut, so the observed prefix can be shorter
+      // than the real queue: a fragment that cannot address it exactly must
+      // discard the positional proof (fail open) instead of clamping JS splice
+      // arguments or guessing identities.
+      const removedCount = data.removedCount ?? 0
+      const validSplice = validInserted
+        && Number.isSafeInteger(data.start)
+        && data.start >= 0
+        && Number.isSafeInteger(removedCount)
+        && removedCount >= 0
+        && data.start <= this.pendingNextSteps.length
+        && data.start + removedCount <= this.pendingNextSteps.length
+      if (!validSplice) {
+        this.pendingNextSteps.length = 0
+        this.claimedNextStepTurns.clear()
+        return
       }
-      for (const { id } of inserted) this.claimedNextStepTurns.delete(id)
-      if (data.target === 'next-step' && data.outcome !== 'canceled') {
-        for (const identity of removed) this.claimedNextStepTurns.set(identity.id, identity)
+      const priorObservedLength = this.pendingNextSteps.length
+      const removed = this.pendingNextSteps.splice(data.start, removedCount, ...inserted)
+      // The official claim is exactly: drain the WHOLE observed next-step list
+      // from offset 0, insert nothing, and carry no outcome. Anything else is a
+      // cancellation, replacement, insertion or partial mutation and proves no
+      // delivery.
+      const officialClaim = data.start === 0
+        && removedCount > 0
+        && removedCount === priorObservedLength
+        && inserted.length === 0
+        && data.outcome === undefined
+      if (!officialClaim) return
+      for (const identity of removed) {
+        // Only a same-open-turn identity can prove a same-turn delivery. A
+        // cross-turn (or turn-less) identity is a real delivery fact for its
+        // own turn, but it is not THIS open turn's claim.
+        if (identity.insertionTurn !== undefined && identity.insertionTurn === this.openTurn) {
+          this.claimedNextStepTurns.set(identity.id, identity)
+        }
       }
       return
     }
@@ -5018,6 +5129,16 @@ export class TranscriptFolder {
           }
         }
         this.usage.onStepStart(event.data.turn, event.data.step)
+        // A real NEW step after the latest settled Assistant proves that
+        // Assistant intermediate. This is step provenance, not a display-row
+        // guess; same-step retry/attempt fixes do not mark it.
+        const latestSettled = activity.lastAssistantStep
+        if (latestSettled !== undefined && event.data.step > latestSettled
+          && activity.settledSteps.has(latestSettled)
+          && !activity.intermediateAssistantSteps.has(latestSettled)) {
+          activity.intermediateAssistantSteps.add(latestSettled)
+          activity.revision += 1
+        }
         const candidate = activity.messageCandidate
         if (candidate !== undefined && candidate.step < event.data.step) {
           this.confirmMessageCandidate(activity)
@@ -5036,6 +5157,14 @@ export class TranscriptFolder {
         // a late step/end (replay artifact) is a no-op (review finding).
         const activity = this.activityFor(event.data.turn)
         if (activity.completed) break
+        // An unconsumed claim candidate of this open step was never appended
+        // (ordinary appends happen after step/start and before step/end): the
+        // official lifecycle proves it rejected/removed, so retire the proof.
+        if (event.data.turn === this.openTurn) {
+          for (const identity of this.claimedNextStepTurns.values()) {
+            if (identity.insertionTurn === this.openTurn) this.claimedNextStepTurns.delete(identity.id)
+          }
+        }
         // A failed attempt closes at step/end even when the turn continues;
         // expose its preserved evidence without waiting for turn/end.
         this.markAttemptEvidenceInterrupted(event.data.turn, event.data.step)
@@ -5070,6 +5199,11 @@ export class TranscriptFolder {
         activity.completed = false
         activity.reason = undefined
         if (event.data.turn === this.currentTurn) {
+          // A new current open turn retires leftover claim candidates from an
+          // earlier turn: a missed turn/end must never carry proof forward.
+          for (const identity of this.claimedNextStepTurns.values()) {
+            if (identity.insertionTurn !== event.data.turn) this.claimedNextStepTurns.delete(identity.id)
+          }
           this.openTurn = event.data.turn
         }
         activity.revision += 1
@@ -5077,13 +5211,23 @@ export class TranscriptFolder {
       }
       case 'user/message': {
         const claimedIdentity = this.claimedNextStepTurns.get(event.data.id)
-        const wasClaimedFromNextStep = this.claimedNextStepTurns.delete(event.data.id)
+        this.claimedNextStepTurns.delete(event.data.id)
+        // Pure delivery provenance: was this exact identity inserted into the
+        // next-step inbox and then claimed by THIS still-open turn before its
+        // actual user/message materialized? The source/form/content never
+        // restricts the fact; the presentation policy decides separately which
+        // rows it may carry. A next-turn wakeup, a claim carried across turns,
+        // a replaced/rejected identity and a turn-less fragment stay absent
+        // (fail open) instead of claiming "not delivered".
+        const openTurn = this.openTurn
+        const deliveredThisTurn = claimedIdentity !== undefined
+          && openTurn !== undefined
+          && claimedIdentity.insertionTurn === openTurn
+          && this.currentTurn === openTurn
         // Only a next-step identity inserted during this admission turn is a
         // mid-turn steer; an idle wake or a claim carried across turns is an
         // ordinary opening/follow-up user message.
-        const isMidTurnSteer = wasClaimedFromNextStep
-          && claimedIdentity !== undefined
-          && claimedIdentity.insertionTurn === this.currentTurn
+        const isMidTurnSteer = deliveredThisTurn
         const blocks = event.data.content
         // User messages keep known attachment markers at their original
         // positions in the FLAT text; the ordered `content` blocks stay the
@@ -5098,25 +5242,8 @@ export class TranscriptFolder {
         // foreign log that records a null/undefined/non-object source folds
         // as standalone injected Context instead of crashing the whole fold.
         const sourcePresentation = contextPresentation(event.data.source)
-        // Narrow Working delivery provenance: a Context row claimed from the
-        // SAME turn's next-step inbox is the one delivery the presentation may
-        // carry with that turn's Work, and only for the three exact Working
-        // pairs — a tool-jobs Notice, an Agent relay or a subagent settlement
-        // Notice. It is derived ONLY from the durable insert/claim identity
-        // chain above (no Agent.status sampling, no summary/wording
-        // inference); next-turn wakeups, foreign/legacy logs, crossed
-        // source/form pairs and every other producer stay absent and therefore
-        // fail open as independent Context. The settlement body stays an
-        // opaque producer payload: this branch never parses or synthesizes a
-        // stop reason.
-        const claimedInThisTurn = wasClaimedFromNextStep === true
-          && claimedIdentity !== undefined
-          && claimedIdentity.insertionTurn === this.currentTurn
-        const sameTurnNextStepDelivery = claimedInThisTurn && (
-          (sourcePresentation.sourceKind === 'tool-jobs' && sourcePresentation.form === 'notice')
-          || (sourcePresentation.sourceKind === 'agent-message' && sourcePresentation.form === 'relay')
-          || (sourcePresentation.sourceKind === 'subagent-settled' && sourcePresentation.form === 'notice')
-        )
+        // The settlement/relay/notice body stays an opaque producer payload:
+        // this branch never parses or synthesizes a stop reason.
         if (sourcePresentation.sourceKind === 'user') {
           if (!userBlocksVisibleNow(blocks)) break
           const activity = this.activityFor(this.currentTurn)
@@ -5162,12 +5289,23 @@ export class TranscriptFolder {
             // context (never orchestration like llm/retry or max-tokens),
             // so Focus may treat it as turn foundation.
             context: true as const,
+            // Structured media projection: a PTC-context delivery whose
+            // producer content really carries image blocks keeps the ORIGINAL
+            // ordered block array for display. This is the same durable
+            // `user/message` content, never a rewrite: the flat `text` above
+            // stays the search/preview projection and text-only Context keeps
+            // no content at all. Whether the row may be carried by Work is a
+            // separate presentation question decided below.
+            ...sourcePresentation.sourceKind === 'ptc-mode' && blocks.some(block => block.type === 'image')
+              ? { content: blocks }
+              : {},
             // Presentation-only provenance (form/kind/sender) for the
             // form-aware Context roles Compact and Focus present. The
-            // semantic marker above stays the surfaced authority. The narrow
-            // same-turn next-step flag is added only for a proven Working
-            // delivery pair (see above); it never changes the source facts.
-            contextPresentation: sameTurnNextStepDelivery
+            // semantic marker above stays the surfaced authority. The
+            // same-turn next-step flag is a pure positive DELIVERY fact (any
+            // source/form); the presentation policy decides separately
+            // whether the row may be carried.
+            contextPresentation: deliveredThisTurn
               ? { ...sourcePresentation, sameTurnNextStep: true as const }
               : sourcePresentation,
           }
@@ -5332,6 +5470,15 @@ export class TranscriptFolder {
         // (review finding).
         activity.settledSteps.add(event.data.step)
         const staleForFocus = event.data.step < priorLast
+        // The SAME durable facts can reach the Fold in either order: live text
+        // before the call, cold call before the settlement. The settlement's
+        // own convergence has now placed every ACTUAL same-step call on its
+        // proven side; a following call records the exact same text-then-call
+        // authority as the live call-first branch. Unprovable/equal/older-step
+        // orders and requested-only blocks stay unmarked.
+        if (!staleForFocus && this.assistantStepHasFollowingActualCall(event.data.turn, event.data.step)) {
+          activity.intermediateAssistantSteps.add(event.data.step)
+        }
         if (!staleForFocus) {
           // A message of a DIFFERENT step than the open candidate proves the
           // earlier step's output was intermediate: confirm it first (plan
@@ -5342,6 +5489,13 @@ export class TranscriptFolder {
         // last assistant step — the final-answer dedup depends on it
         // (review finding).
         activity.lastAssistantStep = Math.max(priorLast, event.data.step)
+        if (priorLast !== undefined && event.data.step > priorLast
+          && activity.settledSteps.has(priorLast)
+          && !activity.intermediateAssistantSteps.has(priorLast)) {
+          // A newer step's authoritative output proves the previous step
+          // intermediate; the latest step keeps its own decision.
+          activity.intermediateAssistantSteps.add(priorLast)
+        }
         if (staleForFocus) {
           // A stale durable settlement cannot reclaim candidate or final
           // ownership. It may still update the confirmed slot when that exact
@@ -5504,7 +5658,35 @@ export class TranscriptFolder {
               status: 'running',
             }
           }
-          this.confirmMessageCandidate(activity)
+          // A real tool/call proves the candidate intermediate ONLY when it is
+          // not a late event for an older step. A MATERIALLY PROVEN same-step
+          // call on the preceding side is not continuation even though its
+          // formal event arrives after the text settlement; an unproven/equal
+          // same-step order keeps the historical observed-order compatibility
+          // (the pure evidence proves neither side). A later-step call is
+          // continuation by step identity.
+          const provenPrecedingSameStepCall = (step: number): boolean =>
+            event.data.step === step
+            && this.toolRowEvidence(callTurn, event.data.step, key)?.position === 'before'
+          const candidate = activity.messageCandidate
+          if (candidate !== undefined) {
+            if (event.data.step > candidate.step
+              || (event.data.step === candidate.step && !provenPrecedingSameStepCall(candidate.step))) {
+              this.confirmMessageCandidate(activity)
+            }
+          } else {
+            const latest = activity.lastAssistantStep
+            if (latest !== undefined && event.data.step > latest
+              && activity.settledSteps.has(latest)
+              && !activity.intermediateAssistantSteps.has(latest)) {
+              activity.intermediateAssistantSteps.add(latest)
+            } else if (latest !== undefined && event.data.step === latest
+              && activity.settledSteps.has(latest)
+              && !provenPrecedingSameStepCall(latest)
+              && !activity.intermediateAssistantSteps.has(latest)) {
+              activity.intermediateAssistantSteps.add(latest)
+            }
+          }
           this.syncMessage(activity)
           activity.revision += 1
         }
@@ -5715,6 +5897,12 @@ export class TranscriptFolder {
         // synthetic cards or re-settle the activity (review finding).
         const endTurn = event.data.turn
         if (this.openTurn === endTurn) this.openTurn = undefined
+        // Unconsumed claim candidates of the closing turn are rejected/removed:
+        // an actual append is the only way they can be consumed. Replayed old
+        // ends cannot clear a newer turn's live candidates (identity turn).
+        for (const identity of this.claimedNextStepTurns.values()) {
+          if (identity.insertionTurn === endTurn) this.claimedNextStepTurns.delete(identity.id)
+        }
         const endActivity = this.activityFor(endTurn)
         endActivity.pendingPreSteerAnswerStep = undefined
         if (endActivity.completed) break
@@ -5914,6 +6102,15 @@ export class TranscriptFolder {
         break
     }
   }
+}
+
+/** The official compaction lifecycle's admitted model-turn owner: a safe
+ * non-negative integer from `compaction/start` or an end-only `compaction/end`.
+ * The official `null` (standalone maintenance) and every missing/invalid value
+ * admit NO numeric owner — never fall back to the fold's current/open turn.
+ * Zero is a legal owner; this is a numeric test, never truthiness. */
+function compactionOwnerTurnOf(turn: unknown): number | undefined {
+  return typeof turn === 'number' && Number.isSafeInteger(turn) && turn >= 0 ? turn : undefined
 }
 
 /** Validate and retain the official `command/done` outcome (post-PR166 plan

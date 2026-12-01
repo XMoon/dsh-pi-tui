@@ -19,16 +19,18 @@ import type {
   SessionBrowserPresentation,
   SessionBrowserReadSnapshot,
   SessionBrowserDirectorySettlement,
+  SessionInspectorSelection,
 } from '../../app/command/session-browser-presentation.ts'
 import { TransitionInProgressError } from '../../app/session/operation-barrier.ts'
 import { SessionScopeSupersededError, type SessionScope } from '../../app/session/scope.ts'
-import { SessionNavigationStopError, type NavigationIntent } from '../../app/session/transition.ts'
+import { SessionNavigationStopError, type NavigationIntent, type TransitionOutcome } from '../../app/session/transition.ts'
 import type { SessionSwitchOutcome } from '../../app/session/runtime.ts'
 import { cancellationError, isCancellation, runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { createWorkspaceNextIntentOwner } from '../../app/session/workspace-next-intent.ts'
 import { recoverableWorkspaceSelection } from '../../app/session/workspace-selection-recovery.ts'
-import { LifecycleError, WorkspaceSelectionError, type ResolvedWorkspaceSelection, type WorkspaceSelectionIntent } from '../../runtime/session-lifecycle-port.ts'
+import { LifecycleError, WorkspaceSelectionError, type ResolvedWorkspaceSelection, type WorkspaceSelectionIntent, type WorkspaceNewConversationCapture } from '../../runtime/session-lifecycle-port.ts'
+import { ModelDefaultWritePendingError } from '../../app/command/model-default-write-barrier.ts'
 import {
   findSessionMatch,
   sanitizeTerminalText,
@@ -46,8 +48,10 @@ import type {
 /** The runner operations the session commands consume. */
 type SessionCommandRunner = Pick<
   TuiCommandRunner,
+  | 'activateFirstSession'
   | 'agents'
   | 'awaitPendingDefaultWrite'
+  | 'backendKind'
   | 'awaitWorkspacePreflight'
   | 'captureSessionScope'
   | 'catalog'
@@ -66,14 +70,18 @@ type SessionCommandRunner = Pick<
   | 'refreshStandingCatalog'
   | 'sessionCwd'
   | 'sessionReader'
+  | 'sessionMarkdown'
   | 'sessionWorkspaceFacts'
+  | 'sessionBrowserStatus'
   | 'hostDirectoryBrowse'
   | 'sessionBrowserPresentation'
   | 'sessionWriter'
   | 'signal'
+  | 'supersedeFirstActivation'
   | 'switchSession'
   | 'switchSessionOutcome'
   | 'transitionTo'
+  | 'transitionToActualId'
   | 'withSessionTransition'
   | 'withWriter'
   | 'workspaceNextIntent'
@@ -241,20 +249,20 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       let key: string
       let text: string
       let kind: 'info' | 'error' = 'info'
-      if (snapshot.searchState === 'unavailable') {
-        key = 'search-unavailable'
-        text = 'content search unavailable'
-      } else if (snapshot.searchState === 'error') {
+      // Routine search health (`Metadata only`, loading, hasMore) belongs to
+      // the panel's fixed context row; only a REAL failure reaches the app's
+      // transient notice, so a normal capability boundary is never an alert.
+      if (snapshot.searchState === 'error') {
         key = `search-error:${snapshot.searchError ?? ''}`
         text = sessionBrowserErrorNotice('search', snapshot.searchError ?? 'unknown error')
         kind = 'error'
-      } else if (snapshot.hasMore) {
-        key = `search-more:${snapshot.query}`
-        text = 'More content matches exist — refine the search.'
       } else if (snapshot.projectionError !== undefined) {
         key = 'projection-error'
         text = sessionBrowserErrorNotice('projection', snapshot.projectionError)
       } else {
+        // A healthy/normal snapshot must not leave an older fault key behind:
+        // the NEXT real occurrence of the same failure still has to notify.
+        open.lastNotice = undefined
         return
       }
       if (open.lastNotice === key) return
@@ -294,6 +302,32 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             source: 'enter',
           })
         },
+        // PR2: the renderer's committed-frame typed selection crosses the SAME
+        // per-open lease; the shared read owner owns the debounce/read/fences.
+        ...(request.onInspectorSelection === undefined ? {} : {
+          onInspectorSelection: (selection: SessionInspectorSelection | undefined) => {
+            if (!state.disposed) request.onInspectorSelection?.(selection)
+          },
+        }),
+        readMarkdown: async (sessionId, signal) => {
+          if (state.disposed || active !== state) {
+            throw new Error('the Session Workspace was released')
+          }
+          try {
+            return await runner.sessionMarkdown.read(
+              sessionId,
+              AbortSignal.any([signal, state.controller.signal, runner.signal]),
+            )
+          } catch (error) {
+            if (!isCancellation(error)) {
+              runner.diag.warn('session transcript read', {
+                sessionId,
+                error: safeErrorMessage(error),
+              })
+            }
+            throw error
+          }
+        },
         onClose: () => {
           if (state.disposed) return
           release(state, false)
@@ -316,8 +350,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           },
         }),
         ...(request.onAddDirectory === undefined ? {} : {
-          onAddDirectory: (path: string, settle: (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => {
-            if (!state.disposed) request.onAddDirectory?.(path, settle)
+          onAddDirectory: (
+            path: string,
+            settle: (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
+            addOptions?: import('../../app/command/session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
+          ) => {
+            if (!state.disposed) request.onAddDirectory?.(path, settle, addOptions)
           },
         }),
         // PR3: the optional Host browse read crosses only when this request
@@ -338,7 +376,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         isDisposed: () => state.disposed || handle.isDisposed(),
         setSnapshot: (snapshot, snapshotOptions) => {
           if (state.disposed) return
-          handle.setSnapshot(snapshot, snapshotOptions?.initialQuery)
+          handle.setSnapshot(snapshot, snapshotOptions === undefined ? undefined : {
+            ...(snapshotOptions.initialQuery === undefined ? {} : { initialQuery: snapshotOptions.initialQuery }),
+            ...(snapshotOptions.inspectorOnly === true ? { inspectorOnly: true } : {}),
+          })
           const workspace = snapshot.workspace
           if (workspace?.state === 'unavailable' && workspace.revision !== state.workspaceRevision) {
             state.workspaceRevision = workspace.revision
@@ -412,6 +453,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       diag: runner.diag,
       sessionId: () => runner.currentSessionId,
       sessionWorkspaceFacts: runner.sessionWorkspaceFacts,
+      sessionBrowserStatus: runner.sessionBrowserStatus,
        forwardedAnswerEligibility: runner.forwardedAnswerEligibility,
        subscribeForwardedAnswerEligibility: runner.subscribeForwardedAnswerEligibility,
        onWorkspaceNewSession: (workspaceId, closeAfterCommit, settle) => {
@@ -473,6 +515,28 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
          workspaceNextIntent.setResolvedWorkspace(workspaceId, canonicalPath)
          runner.updateWelcomeCard()
          if (runner.currentSessionId !== undefined) return
+         if (runner.backendKind === 'remote' && runner.activateFirstSession !== undefined) {
+           // Register the activation flight SYNCHRONOUSLY before chooser close/focus
+           // callbacks run, so any immediate input joins this same attempt.
+           const attempt = runner.activateFirstSession('use')
+           notify('Preparing session…', 'info')
+           runOwned('workspace use activation', () => attempt.promise, {
+             diag: runner.diag,
+             sessionId: () => runner.currentSessionId,
+             isCancellation: () => runner.signal.aborted,
+             onResult: (settled) => {
+               runner.updateWelcomeCard()
+               if (settled.kind === 'ready' || settled.kind === 'superseded') return
+               if (settled.joinedByInput === true) return
+               notify(sanitizeTerminalText(settled.message), 'error')
+             },
+             onError: (error) => {
+               runner.updateWelcomeCard()
+               notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
+             },
+           })
+           return
+         }
          runOwned(
            'workspace standing catalog refresh',
            () => runner.refreshStandingCatalog(runner.effectivePresetId, 'invalidation'),
@@ -486,7 +550,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
            },
          )
        },
-       onAddDirectory: (path, settle) => {
+       onAddDirectory: (path, settle, addOptions) => {
          const token = workspaceNextIntent.beginPathVerification(path)
          let settled = false
          const finish = (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement): void => {
@@ -502,6 +566,30 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
              if (!token.isCurrent()) return
              workspaceNextIntent.commitVerifiedPath(token, resolved.workspaceId, resolved.path)
              runner.updateWelcomeCard()
+             if (addOptions?.activateOnSuccess === true
+               && runner.backendKind === 'remote'
+               && runner.currentSessionId === undefined
+               && runner.activateFirstSession !== undefined) {
+               const attempt = runner.activateFirstSession('use')
+               finish({ kind: 'registered', workspaceId: resolved.workspaceId, path: resolved.path })
+               notify('Preparing session…', 'info')
+               runOwned('workspace verify activation', () => attempt.promise, {
+                 diag: runner.diag,
+                 sessionId: () => runner.currentSessionId,
+                 isCancellation: () => runner.signal.aborted,
+                 onResult: (result) => {
+                   runner.updateWelcomeCard()
+                   if (result.kind === 'ready' || result.kind === 'superseded') return
+                   if (result.joinedByInput === true) return
+                   notify(sanitizeTerminalText(result.message), 'error')
+                 },
+                 onError: (error) => {
+                   runner.updateWelcomeCard()
+                   notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
+                 },
+               })
+               return
+             }
              finish({ kind: 'registered', workspaceId: resolved.workspaceId, path: resolved.path })
              if (runner.currentSessionId !== undefined) return
              runOwned(
@@ -534,6 +622,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           settle({ kind: 'cancelled' })
           return
         }
+        runner.supersedeFirstActivation?.('navigation')
         const direct = intent.source === 'direct'
         const fail = (text: string): void => {
           // A closed/replaced INTERACTIVE panel must never paint its late
@@ -944,6 +1033,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           return done({ kind: 'error', text: 'a fresh session is already starting' })
         }
         freshSessionInFlight = true
+        // Explicit New outranks any unpublished automatic first-owner
+        // activation: revoke its takeover synchronously before capturing the
+        // navigation scope or awaiting preflight.
+        runner.supersedeFirstActivation?.('navigation')
         // The ORIGINAL session generation/navigation identity, captured
         // SYNCHRONOUSLY: a Direct (`stop-and-quiesce`) navigation stop must
         // address exactly the owner the user chose to leave, never a
@@ -956,6 +1049,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           scope: runner.captureSessionScope(),
           admission: { oldStopAccepted: false },
         }
+        // Remote explicit New pins the official Connection generation at the
+        // gesture. Direct keeps the ordinary pre-generated fresh-id path.
+        const workspaceNewCapture: WorkspaceNewConversationCapture | undefined =
+          runner.backendKind === 'remote' ? runner.agents.captureWorkspaceNewConversation?.() : undefined
         // The quiesce callback is the ONLY proof that the old Turn reached
         // idle. An accepted stop is just a REQUEST until then.
         let oldOwnerQuiesced = false
@@ -965,7 +1062,23 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             ? '; old turn stopped (cannot resume)'
             : '; turn stop requested (not yet confirmed)'
         }
+        // Returned AND thrown typed settlements share ONE command translation.
+        // A locally superseded create owns nothing: no error card, no success
+        // text, no commit callback and no attachment consumption. The machine
+        // cause (including a published Host id) stays in diagnostics.
+        const typedCreateSettlement = (error: LifecycleError): CommandResult | undefined => {
+          runner.diag.warn('fresh session create did not own the surface', {
+            settlement: error.settlement,
+            ownership: error.ownership,
+            publishedSessionId: error.publishedSessionId,
+            requestedSessionId: error.requestedSessionId,
+          })
+          return error.ownership === 'superseded' ? { kind: 'success' } : undefined
+        }
         try {
+          if (runner.backendKind === 'remote' && workspaceNewCapture === undefined) {
+            return done({ kind: 'error', text: 'fresh session creation failed: the remote connection is not connected' })
+          }
           // WS-2 Workspace pre-selection BEFORE the navigation transition: a
           // refused directory, an unknown Workspace or an offline Host must not
           // stop the old owner, flush/consume drafts or dispatch a Session.
@@ -1023,7 +1136,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           }
           let workspace: ResolvedWorkspaceSelection
           try {
-            workspace = await runner.agents.resolveWorkspace(intent, signal)
+            workspace = await runner.agents.resolveWorkspace(intent, signal, workspaceNewCapture)
           } catch (error) {
             // A cancellation-shaped resolution rejection is NOT a user-visible
             // failure: it propagates to the owned task's cancellation
@@ -1060,12 +1173,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             // fresh session is created, the commit is synchronous, and a failure
             // anywhere before the create leaves the current session untouched
             // (no published child to roll back).
-            const sessionId = newSessionId()
             // The concrete preset id is resolved ONCE and rides the create (a
             // rejected create is NEVER retried — the old session stays current).
             // The preset COMPOSITION (setup callback) is resolved inside the
             // Direct session lifecycle from this id — the command surface only
             // ever sees the identity (migration M1.11).
+            const freshSessionId = workspaceNewCapture === undefined ? newSessionId() : undefined
             let resolved
             try {
               resolved = await runner.catalog.presets.resolve(runner.effectivePresetId, runner.signal)
@@ -1085,17 +1198,24 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             try {
               await runner.awaitPendingDefaultWrite(signal)
             } catch (error) {
+              // The Remote bounded wait expired with a raw default write still
+              // pending: this is the ONE pre-dispatch create refusal, stated
+              // with its own wording (not a generic create failure and never
+              // an unknown create outcome). The raw write/intent stays owned.
+              if (error instanceof ModelDefaultWritePendingError) return { kind: 'error', text: error.message }
               // The lifetime signal aborted while waiting for the default write:
               // no create is dispatched (the old session stays current) and the
               // owned task settles the abort as a cancellation.
               if (isCancellation(error) || runner.signal.aborted) throw error
               return { kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}${stopNote()}` }
             }
-            const result = await runner.transitionTo({
-              // The Host-verified canonical Workspace directory is a display
-              // hint only; the durable header cwd is resolved by the Host from
-              // the Workspace id below.
-              target: { id: String(sessionId), header: { cwd: workspace.path } },
+            const steps = {
+              // Remote explicit New has no candidate-owned identity: the Host's
+              // returned id is the only committed target. Direct keeps its
+              // pre-generated fresh id and existing opening journal.
+              target: freshSessionId === undefined
+                ? { header: { cwd: workspace.path } }
+                : { id: String(freshSessionId), header: { cwd: workspace.path } },
               onOldOwnerQuiesced: () => { oldOwnerQuiesced = true },
               create: async () => {
                 // Re-wait immediately before dispatch: a newer sessionless /model may
@@ -1125,8 +1245,17 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
                 if (nextIntentCapture !== undefined && !nextIntentCapture.isCurrent()) {
                   throw new WorkspaceSelectionError('superseded', 'workspace selection changed before fresh session creation')
                 }
+                if (workspaceNewCapture !== undefined) {
+                  return runner.agents.create({
+                    workspaceId: workspace.workspaceId,
+                    agentPreset: resolved.id,
+                    capture: workspaceNewCapture,
+                    signal,
+                  })
+                }
+                if (freshSessionId === undefined) throw new Error('fresh Session id was not generated')
                 return runner.agents.create({
-                  sessionId: String(sessionId),
+                  sessionId: String(freshSessionId),
                   // The official Host Workspace identity is the ONE directory
                   // authority; no cwd crosses this request. The Host resolves
                   // the durable directory from its own registry.
@@ -1137,22 +1266,27 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
                   agentPreset: resolved.id,
                 })
               },
-            })
+            }
+            let result: TransitionOutcome<unknown>
+            if (freshSessionId === undefined) {
+              const transition = runner.transitionToActualId
+              if (transition === undefined) throw new Error('actual-id session transition is unavailable')
+              result = await transition({
+                ...steps,
+                target: { header: { cwd: workspace.path } },
+                isCommitCurrent: () => !signal.aborted
+                  && !runner.signal.aborted
+                  && runner.isSessionScopeCurrent(navigation.scope)
+                  && (nextIntentCapture?.isCurrent() ?? true)
+                  && (workspaceNewCapture?.isCurrent?.() ?? true),
+              })
+            } else {
+              result = await runner.transitionTo({ ...steps, target: { id: String(freshSessionId), header: { cwd: workspace.path } } })
+            }
             if (!result.ok) {
               if (result.error instanceof LifecycleError) {
-                // Preserve the machine-readable cause (incl. a published identity for
-                // D2.4 reconciliation) even on the UI-silent superseded path.
-                runner.diag.warn('fresh session create did not own the surface', {
-                  settlement: result.error.settlement,
-                  ownership: result.error.ownership,
-                  publishedSessionId: result.error.publishedSessionId,
-                  requestedSessionId: result.error.requestedSessionId,
-                })
-                // A locally SUPERSEDED create emits no error notice and NO
-                // user-visible success text (§0.2.1): the surface moved, so this
-                // result owns nothing. The machine-readable cause (incl. any
-                // published id) is already recorded in the diagnostic above.
-                if (result.error.ownership === 'superseded') return { kind: 'success' }
+                const settled = typedCreateSettlement(result.error)
+                if (settled !== undefined) return settled
               }
               return { kind: 'error', text: `${result.message}${stopNote()}` }
             }
@@ -1164,12 +1298,20 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
               workspaceNextIntent.consumeAfterCommittedCreate(nextIntentCapture)
             }
             // The transaction COMMITTED: staged drafts are per-TUI-run UI state —
-            // drop the unpinned ones now, never before (a failed create keeps
-            // the current session and its drafts intact; in-flight submissions
-            // keep their pinned drafts — review finding 2).
-            runner.imageStore.clearUnpinned()
-            runner.fileStore?.clearUnpinned()
-            return { kind: 'success', text: 'started a fresh session' }
+            // drop the unpinned ones only when this was a genuine owner change.
+            // Exact-binding reuse and the sessionless first-owner path keep the
+            // active draft and staged attachments. Direct fresh New keeps its
+            // pre-PR successful-cleanup condition; `ownerReplaced` is Remote-only.
+            if (freshSessionId !== undefined || result.ownerReplaced === true) {
+              runner.imageStore.clearUnpinned()
+              runner.fileStore?.clearUnpinned()
+            }
+            return {
+              kind: 'success',
+              text: freshSessionId === undefined
+                ? result.degraded === true ? 'Session committed' : 'Session ready'
+                : 'started a fresh session',
+            }
           }, navigation))
         } catch (error) {
           if (error instanceof SessionNavigationStopError) {
@@ -1182,6 +1324,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             return done({ kind: 'error', text: `fresh session creation failed: ${error.message}` })
           }
           if (isCancellation(error) || runner.signal.aborted) throw error
+          if (error instanceof LifecycleError) {
+            const settled = typedCreateSettlement(error)
+            if (settled !== undefined) return done(settled)
+          }
           // The transition can THROW after the quiesce (a synchronous commit
           // seam): keep the phase fact in the user-visible failure instead of
           // letting the generic command path drop it.

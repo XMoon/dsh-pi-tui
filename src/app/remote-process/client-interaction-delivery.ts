@@ -49,6 +49,8 @@ import type {
   SplitClientInteractionDelivery,
   SplitClientSurfaceInteraction,
 } from '../../runtime/remote/interaction-remote.ts'
+import type { RemoteConnectionGenerationSource } from '../../runtime/remote/session-reader-remote.ts'
+import { questionIntentSubtype } from '../../runtime/interaction-port.ts'
 import { runSyncDisposalSteps } from '../../runtime/process/disposal.ts'
 
 export type { ForwardedAnswerEligibility, NavigationHoldRelease } from '../../runtime/remote/interaction-remote.ts'
@@ -98,6 +100,7 @@ export interface SplitClientInteractionSessionsSource {
 export interface SplitClientInteractionDeliveryOptions {
   readonly remote: SplitClientInteractionEventsSource
   readonly sessions: SplitClientInteractionSessionsSource
+  readonly generation: RemoteConnectionGenerationSource
 }
 
 interface SurfaceAttachment extends SplitClientSurfaceInteraction {
@@ -188,7 +191,13 @@ export function createSplitClientInteractionDelivery(
    * by its own callback stack and removed when that SAME invocation settles,
    * aborts or the root disposes — never a Host pending copy.
    */
-  const eligibleRequests = new Set<ForwardedAnswerEligibility>()
+  interface EligibleEntry {
+    readonly token: ForwardedAnswerEligibility
+    readonly generation: unknown
+    readonly signal: AbortSignal | undefined
+    offAbort: (() => void) | undefined
+  }
+  const eligibleRequests = new Map<ForwardedAnswerEligibility, EligibleEntry>()
   const eligibilityListeners = new Set<() => void>()
   const rootLifetime = new AbortController()
 
@@ -210,15 +219,59 @@ export function createSplitClientInteractionDelivery(
     }
   }
 
-  const addEligible = (sessionId: string, kind: 'question' | 'approval'): ForwardedAnswerEligibility => {
-    const token: ForwardedAnswerEligibility = { sessionId, kind, live: true }
-    eligibleRequests.add(token)
+  const removeEligible = (token: ForwardedAnswerEligibility): void => {
+    const entry = eligibleRequests.get(token)
+    if (entry === undefined) return
+    eligibleRequests.delete(token)
+    entry.offAbort?.()
+    notifyEligibility()
+  }
+
+  const addEligible = (
+    sessionId: string,
+    kind: 'question' | 'approval',
+    subtype: 'plan-review' | undefined,
+    signal: AbortSignal | undefined,
+  ): ForwardedAnswerEligibility => {
+    const token: ForwardedAnswerEligibility = {
+      sessionId,
+      kind,
+      ...(subtype === undefined ? {} : { subtype }),
+      live: true,
+    }
+    const generation = options.generation.getSnapshot()
+    if (generation === undefined || signal?.aborted === true) return token
+    const entry: EligibleEntry = {
+      token,
+      generation,
+      signal,
+      offAbort: undefined,
+    }
+    eligibleRequests.set(token, entry)
+    if (signal !== undefined && !signal.aborted) {
+      const onAbort = (): void => { removeEligible(token) }
+      signal.addEventListener('abort', onAbort, { once: true })
+      entry.offAbort = () => { signal.removeEventListener('abort', onAbort) }
+    }
     notifyEligibility()
     return token
   }
 
-  const removeEligible = (token: ForwardedAnswerEligibility): void => {
-    if (eligibleRequests.delete(token)) notifyEligibility()
+  /** The getter and notification view always use the LIVE official generation
+   *  and request signal. A lost/replaced generation retires its tokens even if
+   *  the original invocation's finally has not run yet. */
+  const pruneEligible = (): void => {
+    const generation = options.generation.getSnapshot()
+    let changed = false
+    for (const [token, entry] of [...eligibleRequests]) {
+      if (generation !== undefined
+        && Object.is(entry.generation, generation)
+        && entry.signal?.aborted !== true) continue
+      eligibleRequests.delete(token)
+      entry.offAbort?.()
+      changed = true
+    }
+    if (changed) notifyEligibility()
   }
 
   /** The combined official lifetime plus the root lifetime. */
@@ -368,7 +421,12 @@ export function createSplitClientInteractionDelivery(
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     }
     const nextOnce = onceNext(next)
-    const eligible = addEligible(sessionId, 'question')
+    const eligible = addEligible(
+      sessionId,
+      'question',
+      questionIntentSubtype(request.questions) === 'plan-review' ? 'plan-review' : undefined,
+      request.signal,
+    )
     try {
       return await presentWhenAdmissible(sessionId, request.signal, attachment => attachment.onQuestion(view, nextOnce))
     } finally {
@@ -391,7 +449,7 @@ export function createSplitClientInteractionDelivery(
       sessionId,
     }
     const nextOnce = onceNext(next as () => unknown)
-    const eligible = addEligible(sessionId, 'approval')
+    const eligible = addEligible(sessionId, 'approval', undefined, request.signal)
     try {
       return await presentWhenAdmissible(sessionId, request.signal, attachment => attachment.onApproval(view, nextOnce))
     } finally {
@@ -400,6 +458,7 @@ export function createSplitClientInteractionDelivery(
   }
 
   const owned: Array<() => void> = []
+  owned.push(options.generation.subscribe(pruneEligible))
   owned.push(options.remote.$on('user-questions/request', deliverQuestion))
   owned.push(options.remote.$on('approval/request', deliverApproval))
 
@@ -416,7 +475,8 @@ export function createSplitClientInteractionDelivery(
       }
     },
     currentEligibleRequests(): readonly ForwardedAnswerEligibility[] {
-      return [...eligibleRequests]
+      pruneEligible()
+      return [...eligibleRequests.values()].map(entry => entry.token)
     },
     subscribeEligibility(listener): () => void {
       eligibilityListeners.add(listener)
@@ -478,6 +538,7 @@ export function createSplitClientInteractionDelivery(
       bindingToken = undefined
       const binding = bindingDisposal
       bindingDisposal = undefined
+      for (const entry of eligibleRequests.values()) entry.offAbort?.()
       eligibleRequests.clear()
       notifyEligibility()
       rootLifetime.abort(disposedReason())

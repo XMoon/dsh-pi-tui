@@ -16,20 +16,36 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
+  AcpStdioRunner,
   DaemonControlRunner,
   DaemonCoordinator,
+  buildAcpStdioEnvironment,
   encodeLaunchEnvelope,
   buildChildEnvironment,
+  resolveAcpStdioEntry,
   resolveClientEntry,
   writeQualificationDump,
   createLoaderDumpScheduler,
 } from '../../src/app/remote-process/daemon-launcher.ts'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { PROGRAM_RESUME_HANDOFF_ENV, PROGRAM_RESUME_TOKEN_ENV } from '../../src/client/program-resume/handoff.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+
+/** Force `process.platform` for the duration of an async test (the launcher
+ *  chooses its direct-child stop semantics from the live platform). */
+async function withPlatform<T>(platform: NodeJS.Platform, fn: () => Promise<T>): Promise<T> {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true })
+  try {
+    return await fn()
+  } finally {
+    Object.defineProperty(process, 'platform', descriptor)
+  }
+}
 
 const silentDiag = {
   debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {},
@@ -70,6 +86,22 @@ test('buildChildEnvironment strips SPLIT_PROCESS_* and role markers, sets the fo
   assert.equal(env.DSH_PI_TUI_PRESET, 'keep-me', 'the preset env is preserved')
 })
 
+test('the public child builder strips both OSC 7577 fields; ACP does too', () => {
+  const source = {
+    PATH: '/bin',
+    [PROGRAM_RESUME_TOKEN_ENV]: 'inherited-token',
+    [PROGRAM_RESUME_HANDOFF_ENV]: '{"stale":true}',
+  }
+  const plain = buildChildEnvironment(PROFILE, 'ENVELOPE', source)
+  assert.equal(plain[PROGRAM_RESUME_TOKEN_ENV], undefined)
+  assert.equal(plain[PROGRAM_RESUME_HANDOFF_ENV], undefined)
+  assert.equal(source[PROGRAM_RESUME_TOKEN_ENV], 'inherited-token', 'the source environment is not mutated')
+
+  const acp = buildAcpStdioEnvironment('/private/acp.sock', source)
+  assert.equal(acp[PROGRAM_RESUME_TOKEN_ENV], undefined)
+  assert.equal(acp[PROGRAM_RESUME_HANDOFF_ENV], undefined)
+})
+
 test('resolveClientEntry keeps the named dist entry for legal shared-store and symlinked layouts', (t: TestContext) => {
   const life = testLifecycle(t)
   const root = life.tempDir('m62a-pkg-')
@@ -103,6 +135,55 @@ test('resolveClientEntry keeps the named dist entry for legal shared-store and s
   assert.throws(() => resolveClientEntry(directory), /regular file/u)
 })
 
+test('resolveAcpStdioEntry resolves only the installed internal acp-stdio artifact', (t: TestContext) => {
+  const life = testLifecycle(t)
+  const root = life.tempDir('m62a-acp-pkg-')
+  mkdirSync(join(root, 'dist'), { recursive: true })
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.8' }))
+  assert.throws(() => resolveAcpStdioEntry(root), /ACP stdio entry .* missing/u)
+  const entry = join(root, 'dist', 'acp-stdio.mjs')
+  writeFileSync(entry, 'export {}\n')
+  assert.equal(resolveAcpStdioEntry(root), entry)
+  unlinkSync(entry)
+  mkdirSync(entry)
+  assert.throws(() => resolveAcpStdioEntry(root), /regular file/u)
+})
+
+test('buildAcpStdioEnvironment strips every internal role fact and overwrites the socket target', () => {
+  const source: NodeJS.ProcessEnv = {
+    SPLIT_PROCESS_CLIENT_LAUNCH_V1: 'ENVELOPE',
+    SPLIT_PROCESS_DSH_ANCHOR: '/x/@deepseek-ai/dsh/package.json',
+    SPLIT_PROCESS_PROFILE: 'pi-tui',
+    DSH_PI_TUI_ROLE: 'host',
+    DSH_PI_TUI_HOST_ENTRY: '/x/local-host.mjs',
+    DSH_PI_TUI_BACKEND: 'daemon',
+    DSH_PI_TUI_ACP_STDIO_SOCKET_V1: '/foreign/acp.sock',
+    split_process_client_launch_v1: 'ENVELOPE',
+    dsh_pi_tui_role: 'host',
+    dsh_pi_tui_acp_stdio_socket_v1: '/stale/lowercase.sock',
+    DSH_PI_TUI_PRESET: 'keep-me',
+    PATH: '/usr/bin',
+  }
+  const env = buildAcpStdioEnvironment('/profile/run/acp.sock', source)
+  assert.equal(env.SPLIT_PROCESS_CLIENT_LAUNCH_V1, undefined)
+  assert.equal(env.SPLIT_PROCESS_DSH_ANCHOR, undefined)
+  assert.equal(env.SPLIT_PROCESS_PROFILE, undefined)
+  assert.equal(env.DSH_PI_TUI_ROLE, undefined)
+  assert.equal(env.DSH_PI_TUI_HOST_ENTRY, undefined)
+  assert.equal(env.DSH_PI_TUI_BACKEND, undefined)
+  assert.equal(env.DSH_PI_TUI_PRESET, 'keep-me', 'ordinary ambient environment is preserved')
+  assert.equal(env.DSH_PI_TUI_ACP_STDIO_SOCKET_V1, '/profile/run/acp.sock', 'the Parent-supplied target wins')
+  assert.equal(env.dsh_pi_tui_acp_stdio_socket_v1, undefined, 'a lowercase target variant must not survive the copy')
+  assert.equal(env.split_process_client_launch_v1, undefined, 'the SPLIT_PROCESS_ prefix is stripped case-insensitively')
+  assert.equal(env.dsh_pi_tui_role, undefined, 'internal role facts are stripped case-insensitively')
+  assert.deepEqual(
+    Object.keys(env).filter(key => key.toLowerCase() === 'dsh_pi_tui_acp_stdio_socket_v1'),
+    ['DSH_PI_TUI_ACP_STDIO_SOCKET_V1'],
+    'exactly one canonical target key remains',
+  )
+  assert.equal(env.PATH, '/usr/bin')
+})
+
 test('a real child process locates the package root from a symlinked dist invoked path', (t: TestContext) => {
   const life = testLifecycle(t)
   const root = life.tempDir('m62a-child-root-')
@@ -128,14 +209,27 @@ test('a real child process locates the package root from a symlinked dist invoke
 // ── the single child lifecycle ───────────────────────────────────────────
 
 class FakeChild extends EventEmitter {
+  /** A successful spawn has a pid; an asynchronous spawn failure has none. */
+  pid: number | undefined = 1234
   exitCode: number | null = null
   signalCode: NodeJS.Signals | null = null
-  readonly kills: NodeJS.Signals[] = []
+  readonly kills: (NodeJS.Signals | undefined)[] = []
   autoExitSignal: NodeJS.Signals | undefined
-  kill(signal: NodeJS.Signals): boolean {
+  /** Windows `kill()` carries no signal: the OS forcibly terminates. */
+  autoExitForced = false
+  /** A refused OS kill: emits `error`, never `exit`, and leaves the child live. */
+  killError = false
+  kill(signal?: NodeJS.Signals): boolean {
     this.kills.push(signal)
-    if (this.autoExitSignal === signal && this.exitCode === null && this.signalCode === null) {
-      this.exitCode = signal === 'SIGKILL' ? 1 : 0
+    if (this.killError) {
+      setImmediate(() => this.emit('error', Object.assign(new Error('kill failed'), { code: 'EACCES' })))
+      return false
+    }
+    const forced = signal === undefined
+    const signalExit = this.autoExitSignal !== undefined && this.autoExitSignal === signal
+    if (((forced && this.autoExitForced) || signalExit)
+      && this.exitCode === null && this.signalCode === null) {
+      this.exitCode = signal === 'SIGKILL' || forced ? 1 : 0
       setImmediate(() => this.emit('exit', this.exitCode, null))
     }
     return true
@@ -144,10 +238,11 @@ class FakeChild extends EventEmitter {
   finishSignal(signal: NodeJS.Signals): void { this.signalCode = signal; this.emit('exit', null, signal) }
 }
 
-function fakeSpawn(): { spawnImpl: typeof import('node:child_process').spawn; children: FakeChild[] } {
+function fakeSpawn(withPid = true): { spawnImpl: typeof import('node:child_process').spawn; children: FakeChild[] } {
   const children: FakeChild[] = []
   const spawnImpl = (() => {
     const child = new FakeChild()
+    if (!withPid) child.pid = undefined
     children.push(child)
     return child
   }) as unknown as typeof import('node:child_process').spawn
@@ -297,6 +392,73 @@ test('an unresponsive child is an ABNORMAL cleanup result, never success', async
   assert.deepEqual(children[0].kills, ['SIGTERM', 'SIGKILL'], 'the whole budget is used, then SIGKILL')
   assert.equal(fatalLines.length, 1)
   assert.match(fatalLines[0], /did not exit after SIGKILL/u)
+})
+
+test('Windows dispose forcibly terminates the direct child once and waits for its real exit', async () => {
+  const { spawnImpl, children } = fakeSpawn()
+  const c = coordinator(children, [], spawnImpl, { shutdownBudgetMs: 200 })
+  c.start()
+  children[0].autoExitForced = true
+  const disposition = await withPlatform('win32', () => c.dispose())
+  assert.equal(disposition, true)
+  assert.deepEqual(children[0].kills, [undefined], 'the OS forced termination is requested exactly once; no POSIX SIGTERM/SIGKILL sequence')
+})
+
+test('an unresponsive Windows child is an abnormal result, never a graceful claim', async () => {
+  const { spawnImpl, children } = fakeSpawn()
+  const fatalLines: string[] = []
+  const c = coordinator(children, [], spawnImpl, {
+    shutdownBudgetMs: 60,
+    reportFatal: (line: string) => { fatalLines.push(line) },
+  })
+  c.start()
+  const disposition = await withPlatform('win32', () => c.dispose())
+  assert.equal(disposition, false)
+  assert.deepEqual(children[0].kills, [undefined], 'one forced termination request, no fabricated escalation')
+  assert.equal(fatalLines.length, 1)
+  assert.match(fatalLines[0], /forced process termination/u)
+  assert.doesNotMatch(fatalLines[0], /SIGKILL|SIGTERM/u)
+})
+
+test('an asynchronous spawn error still takes the spawn-failure path', () => {
+  const { spawnImpl, children } = fakeSpawn(false)
+  const fatalLines: string[] = []
+  const exitCodes: number[] = []
+  const c = coordinator(children, exitCodes, spawnImpl, { reportFatal: (line: string) => { fatalLines.push(line) } })
+  c.start()
+  children[0].emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }))
+  assert.deepEqual(exitCodes, [1], 'a never-spawned child still requests the spawn-failure exit')
+  assert.equal(fatalLines.length, 1)
+  assert.match(fatalLines[0], /could not start the daemon Client process \(ENOENT\)/u)
+  assert.match(fatalLines[0], /Host was not started/u)
+})
+
+test('a refused Windows kill is not mistaken for an actual exit', async () => {
+  const { spawnImpl, children } = fakeSpawn()
+  const fatalLines: string[] = []
+  const exitCodes: number[] = []
+  const c = coordinator(children, exitCodes, spawnImpl, {
+    shutdownBudgetMs: 60,
+    reportFatal: (line: string) => { fatalLines.push(line) },
+  })
+  c.start()
+  children[0].killError = true
+  const disposition = await withPlatform('win32', () => c.dispose())
+  assert.equal(disposition, false, 'an error event is not the actual exit required by the shutdown budget')
+  assert.deepEqual(children[0].kills, [undefined], 'one forced termination request')
+  assert.ok(!fatalLines.some(line => /could not start|Host was not started/u.test(line)), 'a post-spawn kill error is not a spawn failure')
+  assert.deepEqual(exitCodes, [], 'the supervisor is not asked to exit on a post-spawn cleanup error')
+  assert.ok(fatalLines.some(line => /did not exit after forced process termination/u.test(line)), 'the abnormal result is reported')
+})
+
+test('a Windows spawn throw prints the PowerShell environment hint, never the POSIX one', async () => {
+  const spawnImpl = (() => { throw Object.assign(new Error('spawn EPERM'), { code: 'EPERM' }) }) as unknown as typeof import('node:child_process').spawn
+  const fatalLines: string[] = []
+  const c = coordinator([], [], spawnImpl, { reportFatal: (line: string) => { fatalLines.push(line) } })
+  await withPlatform('win32', async () => { c.start() })
+  assert.equal(fatalLines.length, 1)
+  assert.match(fatalLines[0], /\$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile pi-tui/u)
+  assert.doesNotMatch(fatalLines[0], /DSH_PI_TUI_BACKEND=daemon dsh/u)
 })
 
 test('the Coordinator installs no second SIGTERM/SIGINT handler (single stop owner)', () => {
@@ -451,6 +613,178 @@ test('the web-control runner uses its fixed WEB prefix for an unexpected throw',
   assert.deepEqual(exitCodes, [4])
   assert.match(stderr.join(''), /^dsh-pi-tui web: WEB_CLI_UNAVAILABLE: /u)
   assert.doesNotMatch(stderr.join(''), /daemon:|raw secret|\/home\/u/u)
+})
+
+test('the acp-control runner uses its fixed ACP prefix for an unexpected throw', async () => {
+  const exitCodes: number[] = []
+  const stderr: string[] = []
+  let exited: (() => void) | undefined
+  const settled = new Promise<void>(resolve => { exited = resolve })
+  const runner = new DaemonControlRunner({
+    run: async () => { throw new Error('raw secret at /home/u/.dsh') },
+    appExit: code => { exitCodes.push(code); exited?.() },
+    writeStdout: () => {},
+    writeStderr: text => { stderr.push(text) },
+    fallback: {
+      code: 4,
+      stdout: '',
+      stderr: 'dsh-pi-tui acp: ACP_CLI_UNAVAILABLE: an unexpected local ACP CLI failure occurred\n',
+    },
+  })
+  runner.start()
+  await settled
+  assert.deepEqual(exitCodes, [4])
+  assert.match(stderr.join(''), /^dsh-pi-tui acp: ACP_CLI_UNAVAILABLE: /u)
+  assert.doesNotMatch(stderr.join(''), /daemon:|acp stdio:|WEB_|raw secret|\/home\/u/u)
+  assert.equal(stderr.join(''), 'dsh-pi-tui acp: ACP_CLI_UNAVAILABLE: an unexpected local ACP CLI failure occurred\n')
+})
+
+// ── trusted-profile ACP stdio launch lifecycle ────────────────────────────
+
+function acpRunner(
+  children: FakeChild[],
+  exits: number[],
+  stderr: string[],
+  preflight: () => Promise<import('../../src/app/remote-process/local-daemon-control.ts').AcpStdioTarget>,
+  extra: Partial<ConstructorParameters<typeof AcpStdioRunner>[0]> = {},
+): AcpStdioRunner {
+  const { spawnImpl } = fakeSpawn()
+  return new AcpStdioRunner({
+    profileName: 'pi-tui',
+    preflight: async () => preflight(),
+    resolveEntry: () => '/x/pkg/dist/acp-stdio.mjs',
+    spawnImpl: extra.spawnImpl ?? spawnImpl,
+    appExit: code => { exits.push(code) },
+    diag: silentDiag,
+    writeStderr: line => { stderr.push(line) },
+    ...extra,
+  })
+}
+
+async function waitForCondition(predicate: () => boolean, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (predicate()) return
+    await sleep(10)
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+test('AcpStdioRunner spawns exactly one ACP Adapter only after the cold-ready gate', async () => {
+  const { spawnImpl, children } = fakeSpawn()
+  const exits: number[] = []
+  const stderr: string[] = []
+  let preflightCalls = 0
+  const runner = acpRunner(children, exits, stderr, async () => {
+    preflightCalls += 1
+    return { kind: 'ready', socketPath: '/scope/acp.sock', instanceId: 'instance-1' }
+  }, { spawnImpl })
+  runner.prepare()
+  await sleep(30)
+  assert.equal(preflightCalls, 0, 'the read-only preflight must wait for the real cold-ready gate')
+  runner.start()
+  runner.start()
+  await waitForCondition(() => children.length === 1, 'the ONE ACP Adapter child')
+  assert.equal(preflightCalls, 1)
+  assert.equal(children.length, 1, 'a second start never spawns a second Adapter')
+  children[0].finish(0)
+  assert.deepEqual(exits, [0], 'the child exit maps to one appExit')
+})
+
+test('AcpStdioRunner dispose before readiness aborts the preflight and never spawns', async () => {
+  const { spawnImpl, children } = fakeSpawn()
+  const exits: number[] = []
+  const stderr: string[] = []
+  let preflightCalls = 0
+  const runner = acpRunner(children, exits, stderr, async () => {
+    preflightCalls += 1
+    return { kind: 'ready', socketPath: '/scope/acp.sock', instanceId: 'instance-1' }
+  }, { spawnImpl })
+  runner.prepare()
+  assert.equal(await runner.dispose(), true)
+  runner.start()
+  await sleep(30)
+  assert.equal(preflightCalls, 0, 'a disposed runner never starts the preflight')
+  assert.equal(children.length, 0, 'a disposed runner never spawns')
+  assert.deepEqual(exits, [])
+})
+
+test('AcpStdioRunner maps each read-only target rejection to a stderr-only exit 3', async () => {
+  const cases = [
+    ['host-unavailable', 'ACP_STDIO_HOST_NOT_READY'],
+    ['acp-disabled', 'ACP_STDIO_LISTENER_DISABLED'],
+    ['acp-unavailable', 'ACP_STDIO_LISTENER_UNAVAILABLE'],
+  ] as const
+  for (const [kind, code] of cases) {
+    const { spawnImpl, children } = fakeSpawn()
+    const exits: number[] = []
+    const stderr: string[] = []
+    const runner = acpRunner(children, exits, stderr, async () => ({ kind }), { spawnImpl })
+    runner.prepare()
+    runner.start()
+    await waitForCondition(() => exits.length === 1, `${kind} result`)
+    assert.deepEqual(exits, [3], `${kind} must exit 3`)
+    assert.equal(children.length, 0, `${kind} must not spawn a child`)
+    assert.equal(stderr.length, 1)
+    assert.match(stderr[0], new RegExp(`^dsh-pi-tui acp stdio: ${code}`, 'u'))
+    assert.ok(!stderr[0].includes('/scope'), 'no private path is printed')
+  }
+})
+
+test('AcpStdioRunner maps an unexpected preflight throw to ACP_STDIO_STATUS_UNAVAILABLE', async () => {
+  const { spawnImpl, children } = fakeSpawn()
+  const exits: number[] = []
+  const stderr: string[] = []
+  const runner = acpRunner(children, exits, stderr, async () => { throw new Error('raw secret at /home/private') }, { spawnImpl })
+  runner.prepare()
+  runner.start()
+  await waitForCondition(() => exits.length === 1, 'status-unavailable result')
+  assert.deepEqual(exits, [3])
+  assert.equal(children.length, 0)
+  assert.match(stderr.join(''), /ACP_STDIO_STATUS_UNAVAILABLE/u)
+  assert.doesNotMatch(stderr.join(''), /raw secret|\/home\/private/u)
+})
+
+test('AcpStdioRunner maps a missing installed Adapter entry to ACP_STDIO_ENTRY_MISSING exit 4', async () => {
+  const { spawnImpl, children } = fakeSpawn()
+  const exits: number[] = []
+  const stderr: string[] = []
+  const runner = acpRunner(children, exits, stderr, async () => ({ kind: 'ready', socketPath: '/scope/acp.sock', instanceId: 'i' }), {
+    spawnImpl,
+    resolveEntry: () => { throw new Error('missing at /private/package/dist/acp-stdio.mjs') },
+  })
+  runner.prepare()
+  runner.start()
+  await waitForCondition(() => exits.length === 1, 'missing entry result')
+  assert.deepEqual(exits, [4])
+  assert.equal(children.length, 0)
+  assert.match(stderr.join(''), /ACP_STDIO_ENTRY_MISSING/u)
+  assert.doesNotMatch(stderr.join(''), /private\/package/u)
+})
+
+test('AcpStdioRunner maps a spawn throw to ACP_STDIO_SPAWN_FAILED exit 4', async () => {
+  const exits: number[] = []
+  const stderr: string[] = []
+  const spawnImpl = (() => { throw Object.assign(new Error('spawn at /private/bin'), { code: 'ENOENT' }) }) as unknown as typeof import('node:child_process').spawn
+  const runner = acpRunner([], exits, stderr, async () => ({ kind: 'ready', socketPath: '/scope/acp.sock', instanceId: 'i' }), { spawnImpl })
+  runner.prepare()
+  runner.start()
+  await waitForCondition(() => exits.length === 1, 'spawn failure result')
+  assert.deepEqual(exits, [4])
+  assert.match(stderr.join(''), /ACP_STDIO_SPAWN_FAILED/u)
+  assert.doesNotMatch(stderr.join(''), /private\/bin|spawn at/u)
+})
+
+test('AcpStdioRunner disposal after a live child uses the ONE coordinator stop owner', async () => {
+  const { spawnImpl, children } = fakeSpawn()
+  const exits: number[] = []
+  const stderr: string[] = []
+  const runner = acpRunner(children, exits, stderr, async () => ({ kind: 'ready', socketPath: '/scope/acp.sock', instanceId: 'i' }), { spawnImpl })
+  runner.prepare()
+  runner.start()
+  await waitForCondition(() => children.length === 1, 'the live ACP child')
+  children[0].autoExitSignal = 'SIGTERM'
+  assert.equal(await runner.dispose(), true)
+  assert.deepEqual(children[0].kills, ['SIGTERM'], 'dispose asks the ONE child to stop once')
 })
 
 // ── B3: the budget deadline is a fallback, never a lingering referenced timer ──

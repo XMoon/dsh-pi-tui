@@ -386,6 +386,19 @@ const OTHER_HOST_SUBSCRIPTIONS: ReadonlyArray<readonly [string, string]> = [
   // Workspace registry after each committed Workspace domain write (it never
   // derives an increment from the event payload and keeps no second table).
   ['domain/changed', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  // Session Workspace PR1: the Direct incremental Activity observation is
+  // INVALIDATED by the official Agent lifecycle. It re-derives the fact from
+  // the exact live Agent (never from the event payload) and keeps no second
+  // status registry; these are observers of the SAME Host events.
+  ['agent/status', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  ['agent/created', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  ['agent/disposed', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  // SB-2: the ONE root-lifetime status view is the second legitimate consumer
+  // of the same official Direct lifecycle events. It catches completion while
+  // no Browser is open; the per-open Activity observer above remains unchanged.
+  ['agent/status', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  ['agent/created', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  ['agent/disposed', 'src/runtime/direct/session-workspace-facts-direct.ts'],
   // The Direct Account adapter invalidates local observations immediately when
   // Cordis replaces the official Host binding; this is not a business Account event.
   ['internal/service', 'src/runtime/direct/config-direct.ts'],
@@ -431,6 +444,18 @@ const REMOTE_BRANCH_SUBSCRIPTIONS: ReadonlyArray<readonly [string, string]> = [
   ['agent/created', 'src/app/host/features/agent-prompt.ts'],
   ['agent/disposed', 'src/app/host/features/agent-prompt.ts'],
   ['session/event', 'src/app/host/features/agent-prompt.ts'],
+  // The private Host accepted-input history search observes the official
+  // durable lifecycle planes ONCE: the event stream fills its bounded live
+  // buffer, `session/created` registers a new live id and `session/disposed`
+  // schedules the durability re-verification of already accepted rows.
+  ['session/event', 'src/app/host/features/history-search.ts'],
+  ['session/created', 'src/app/host/features/history-search.ts'],
+  ['session/disposed', 'src/app/host/features/history-search.ts'],
+  // Session Workspace PR2: the Direct Inspector source observes the selected
+  // Session's REAL attached lifecycle identity to revoke a stale exact cut; it
+  // subscribes to no other Host event plane.
+  ['session/created', 'src/runtime/direct/session-workspace-facts-direct.ts'],
+  ['session/disposed', 'src/runtime/direct/session-workspace-facts-direct.ts'],
 ]
 
 /** Dynamic (non-literal event) `ctx.on` bridges: the Direct config port only. */

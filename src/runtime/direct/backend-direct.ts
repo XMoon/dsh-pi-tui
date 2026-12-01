@@ -40,7 +40,9 @@ import { DirectHostCommandPort } from './host-command-direct.ts'
 import { DirectPluginManagerPort } from './plugin-manager-direct.ts'
 import { DirectJobObservationPort } from './job-observation-direct.ts'
 import { DirectHostUserShellPort } from './host-user-shell-direct.ts'
+import type { HostShellServiceLike } from '../host-shell-capability.ts'
 import { DirectHostShellCompletionPort, type DirectShellCandidateReader } from './host-shell-completion-direct.ts'
+import { createHostShellPathCompletionBridge } from '../remote/pi-tui-host-user-shell-host-bridge.ts'
 import type { WorkingDirectoryServiceLike } from './working-directory-direct.ts'
 import { DirectDeliveredFileReadPort } from './deliverables-direct.ts'
 import { DirectSessionWorkspaceFacts } from './session-workspace-facts-direct.ts'
@@ -118,6 +120,15 @@ class DirectUnavailableWebAccess implements WebAccessPort {
   async getAuthenticatedUrl(): Promise<WebAccessUrl> {
     throw new Error(DIRECT_WEB_ACCESS_REASON)
   }
+
+  /** Direct owns no transport generation. */
+  currentGeneration(): unknown {
+    return undefined
+  }
+
+  subscribeGeneration(): () => void {
+    return () => {}
+  }
 }
 
 /** The ONE statement of the Direct capability gap (presentation reads it). */
@@ -163,9 +174,19 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
   // verdict can never be mixed with another generation's roster.
   const mcpServers = new DirectMcpServerPort(deps.ctx)
   const cuaAccess = new DirectCuaAccessPort(deps.ctx)
+  // Session Workspace PR2: the selected-Session Inspector reads are supplied by
+  // the EXISTING Direct read owners (the session reader owns the exact attached
+  // projection cut/change feed; the Markdown owner owns the official cold
+  // stat/observeSession primitives). The facts adapter stays free of new Host
+  // service coupling.
+  const sessionReader = new DirectSessionReader(deps.ctx, deps.liveResolvers, deps.modelSelections)
+  const sessionMarkdown = new DirectSessionMarkdown(deps.ctx)
+  // The Direct Windows Host shell completion reuses the SAME Host path bridge
+  // as the split Host; POSIX Direct keeps its existing fork path provider.
+  const hostPathCompletion = createHostShellPathCompletionBridge()
   return createDirectBackend(
     new DirectSubagentPort(deps.ctx),
-    new DirectSessionReader(deps.ctx, deps.liveResolvers, deps.modelSelections),
+    sessionReader,
     new DirectPendingInputReader(deps.queueAgentFor),
     new DirectSessionWriter(deps.ctx, deps.agentFor, deps.queueAgentFor),
     new DirectSessionLifecycle(deps.ctx, deps.compose, deps.ownerPool),
@@ -177,7 +198,7 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
     // S5-PR3: the official Markdown read is a separate semantic capability
     // from the ZIP archive; the Host Session Query snapshot and the official
     // formatter are resolved/consumed in-process, never in the Client.
-    new DirectSessionMarkdown(deps.ctx),
+    sessionMarkdown,
     new DirectHostCommandPort(deps.ctx, deps.agentFor),
     new DirectPluginManagerPort(deps.ctx),
     new DirectJobObservationPort(deps.ctx, deps.diag),
@@ -201,8 +222,17 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
         return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
       },
       shellPolicy: () => deps.tuiSettings?.get().localShellSandbox === 'sandbox' ? 'sandbox' : 'bypass',
+      // The live official local shell capability and the official profile
+      // install anchor are resolved lazily on EVERY attempt; a composition
+      // without them keeps running and answers a truthful unavailable on a
+      // Windows Host instead of dropping the normal application start.
+      shell: () => deps.ctx.get('shell') as HostShellServiceLike | undefined,
+      installAnchor: () => {
+        const profileContext = deps.ctx.get('profileContext') as { readonly installAnchor?: unknown } | undefined
+        return typeof profileContext?.installAnchor === 'string' ? profileContext.installAnchor : undefined
+      },
     }),
-    new DirectHostShellCompletionPort(deps.sessionCwd, deps.agentFor, deps.shellCandidates),
+    new DirectHostShellCompletionPort(deps.sessionCwd, deps.agentFor, deps.shellCandidates, hostPathCompletion),
     // Delivered files PR2: the official Host file service read in-process,
     // under the same Session-derived scope the official Remote lookup uses.
     new DirectDeliveredFileReadPort(deps.ctx),
@@ -214,8 +244,20 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
     new DirectUnavailableAcpAccess(),
     // M5-U-A: the ONE read-authority port. Direct reads the live Agent status
     // and the official Workspace registry it already owns; it never fabricates
-    // a cross-Session pending fact.
-    new DirectSessionWorkspaceFacts(deps.ctx, deps.agentFor),
+    // a cross-Session pending fact. PR2 injects the exact Inspector reads from
+    // the two existing Direct read owners above.
+    new DirectSessionWorkspaceFacts(
+      deps.ctx,
+      deps.agentFor as unknown as (sessionId: string) => import('./session-workspace-facts-direct.ts').DirectFactsAgentLike | undefined,
+      ((sessionId: string) => deps.liveResolvers.agentOf(sessionId as never)) as unknown as (sessionId: string) => import('./session-workspace-facts-direct.ts').DirectFactsAgentLike | undefined,
+      {
+        liveSession: sessionId => sessionReader.inspectorLiveSession(sessionId),
+        snapshot: (session, keys) => sessionReader.inspectorSnapshot(session, keys),
+        onProjectionChanged: listener => sessionReader.inspectorOnChanged(listener) ?? (() => {}),
+        stat: (sessionId, signal) => sessionMarkdown.inspectorStat(sessionId, signal),
+        observe: (sessionId, signal) => sessionMarkdown.inspectorObservation(sessionId, signal),
+      },
+    ),
     // S5-PR4: the official Host Schedule domain, resolved per operation from
     // the SAME Host Context. Never a Client task store and never a
     // `runner.ctx.schedule` shortcut around this port.

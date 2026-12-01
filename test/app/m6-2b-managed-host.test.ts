@@ -5,7 +5,7 @@
  * profile unit name/content encoder (including the real `systemd-analyze`
  * parser check), the atomic no-overwrite unit install, the explicit
  * `installProfileHostUnit` flow (manager UnitPath gate, idempotent install,
- * foreign/build conflict) and the public start orchestration (no unit means an
+ * foreign/scope conflict) and the public start orchestration (no unit means an
  * immediate detached Host with NO systemctl call; an installed loaded unit
  * starts through systemd without a fallback). A real systemd user-manager L6
  * run lives in the split-process smoke, not here.
@@ -32,8 +32,6 @@ import {
   inspectOwnedProfileUnit,
   inspectTrustedDshAnchor,
   inspectTrustedExecutable,
-  prepareOwnedProfileUnitForCurrentInstall,
-  profileIdentityDigest,
   profileUnitSlug,
   renderUnitContent,
   resolveStableProfileHostEntry,
@@ -49,7 +47,7 @@ import {
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const DSH_VERSION = '0.2.2-rc.3'
 
-/** The systemd user-manager install/start/migration path is Linux-only; macOS
+/** The systemd user-manager install/start path is Linux-only; macOS
  *  exercises the launchd adapter through its own tests. */
 const LINUX_MANAGER_ONLY = Object.freeze({
   skip: process.platform !== 'linux' ? 'the systemd user-manager path requires Linux' : false,
@@ -98,7 +96,6 @@ function unitFacts(overrides: Partial<UnitFacts> = {}): UnitFacts {
     profileRealpath: '/home/u/.dsh/profiles/pi-tui',
     profile: 'pi-tui',
     scopeId: 'a'.repeat(64),
-    buildId: 'b'.repeat(64),
     nodePath: '/usr/bin/node',
     hostEntryPath: '/opt/pkg/dist/local-host.mjs',
     dshAnchor: '/opt/dsh/package.json',
@@ -120,19 +117,20 @@ test('a control character or newline in a unit value fails closed', () => {
   assert.throws(() => renderUnitContent(unitFacts({ profile: 'a\u0000b' })), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
 })
 
-test('the unit carries only owner metadata and the minimal startup facts, with no secret or enable', () => {
+test('the unit carries owner metadata, full scope, the minimal startup facts and a default.target install stanza, with no secret or implicit enable', () => {
   const content = renderUnitContent(unitFacts())
   assert.match(content, /^X-DshPiTuiOwner=local-host-manager-v1$/mu)
   assert.match(content, new RegExp(`^X-DshPiTuiScopeId=${'a'.repeat(64)}$`, 'mu'))
-  assert.match(content, new RegExp(`^X-DshPiTuiProfileIdentity=${profileIdentityDigest('/home/u/.dsh/profiles/pi-tui')}$`, 'mu'))
-  assert.match(content, new RegExp(`^X-DshPiTuiInstallBuild=${'b'.repeat(64)}$`, 'mu'))
+  assert.doesNotMatch(content, /^X-DshPiTui(?:ProfileIdentity|InstallBuild)=/mu)
   assert.match(content, /^WorkingDirectory=\/home\/u\/\.dsh\/profiles\/pi-tui$/mu)
   assert.match(content, /^Environment="DSH_HOME=\/home\/u\/\.dsh"$/mu)
   assert.match(content, /^Environment="SPLIT_PROCESS_DSH_ANCHOR=\/opt\/dsh\/package\.json"$/mu)
   assert.match(content, /^Environment="SPLIT_PROCESS_PROFILE=pi-tui"$/mu)
   assert.match(content, /^Type=exec$/mu)
   assert.match(content, /^Restart=on-failure$/mu)
-  for (const forbidden of ['WantedBy', 'enable', 'DSH_PI_TUI_BACKEND', 'SPLIT_PROCESS_EXTRA_PATCH', 'EnvironmentFile', 'Type=notify', 'ExecStop', 'token', 'cookie']) {
+  assert.match(content, /^\[Install\]$/mu)
+  assert.match(content, /^WantedBy=default\.target$/mu)
+  for (const forbidden of ['enable', 'DSH_PI_TUI_BACKEND', 'SPLIT_PROCESS_EXTRA_PATCH', 'EnvironmentFile', 'Type=notify', 'ExecStop', 'token', 'cookie']) {
     assert.equal(content.includes(forbidden), false, `the unit must not carry ${forbidden}`)
   }
 })
@@ -431,7 +429,6 @@ function writeUnit(fx: ManagedFixture, dir: string, content?: string): { readonl
     profileRealpath: fx.scope.profileRealpath,
     profile: 'pi-tui',
     scopeId: fx.scope.scopeId,
-    buildId: fx.scope.buildId,
     nodePath: process.execPath,
     hostEntryPath: fx.entry,
     dshAnchor: fx.anchor,
@@ -527,11 +524,13 @@ test('install creates one unit with the stable Profile entry, reloads once and n
   assert.equal(result.unitName, unitName)
   assert.equal(result.unitPath, finalPath)
   const content = readFileSync(finalPath, 'utf8')
+  assert.match(content, /^X-DshPiTuiOwner=local-host-manager-v1$/mu)
   assert.match(content, new RegExp(`^X-DshPiTuiScopeId=${fx.scope.scopeId}$`, 'mu'))
-  // The generated unit must launch the STABLE lexical Profile entry, not the
-  // physical install path the official resolution currently happens to expose.
-  assert.equal(content.includes(` ${encodeUnitValue(fx.stableEntry, 'Host entry path', true)}`), true,
-    'a fresh unit must launch the stable lexical Profile entry')
+  assert.doesNotMatch(content, /^X-DshPiTui(?:ProfileIdentity|InstallBuild)=/mu)
+  // The generated unit must launch the real Node interpreter and the STABLE
+  // lexical Profile entry, not the physical install path currently exposed.
+  const expectedCommand = `ExecStart=${encodeUnitValue(realpathSync(process.execPath), 'node path', true)} ${encodeUnitValue(fx.stableEntry, 'Host entry path', true)}`
+  assert.equal(content.includes(expectedCommand), true, 'a fresh unit must launch Node with the stable lexical Profile entry')
   assert.equal(content.includes(fx.entry), false, 'a fresh unit must not freeze the current physical package path')
   const flattened = systemctl.calls.map(args => args.join(' '))
   assert.equal(flattened.filter(call => call.includes('daemon-reload')).length, 1, 'a fresh unit needs exactly one reload')
@@ -760,7 +759,6 @@ test('install preserves an existing same-identity customized unit and never rewr
     profileRealpath: fx.scope.profileRealpath,
     profile: 'pi-tui',
     scopeId: fx.scope.scopeId,
-    buildId: fx.scope.buildId,
     nodePath: process.execPath,
     hostEntryPath: fx.entry,
     dshAnchor: fx.anchor,
@@ -785,12 +783,12 @@ test('install explicitly reloads an existing but not-loaded unit and verifies Fr
   assert.equal(systemctl.calls.filter(args => args.includes('daemon-reload')).length, 1)
 })
 
-test('install refuses a foreign unit and a wrong DSH anchor, and reuses a same-Profile other-build unit', LINUX_MANAGER_ONLY, async t => {
+test('install refuses a foreign unit and a wrong DSH anchor without writing', LINUX_MANAGER_ONLY, async t => {
   const fx = managedFixture(t)
   const foreignDir = testLifecycle(t).tempDir('m62b-install-foreign-')
   const foreign = writeUnit(fx, foreignDir, renderUnitContent({
     dshHome: fx.scope.dshHome, profileRealpath: fx.scope.profileRealpath, profile: 'pi-tui', scopeId: fx.scope.scopeId,
-    buildId: fx.scope.buildId, nodePath: process.execPath, hostEntryPath: fx.entry, dshAnchor: fx.anchor,
+    nodePath: process.execPath, hostEntryPath: fx.entry, dshAnchor: fx.anchor,
   }).replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'))
   await assert.rejects(
     installProfileHostUnit(hostOptions(fx), {
@@ -800,21 +798,6 @@ test('install refuses a foreign unit and a wrong DSH anchor, and reuses a same-P
     error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'),
   )
   assert.equal(readFileSync(foreign.path, 'utf8'), foreign.content)
-
-  // A same-Profile unit from a HISTORICAL install build is this Profile's unit:
-  // `install` only confirms/reuses it, never rewrites it and never rejects it.
-  const oldBuildDir = testLifecycle(t).tempDir('m62b-install-oldbuild-')
-  const oldBuild = writeUnit(fx, oldBuildDir, renderUnitContent({
-    dshHome: fx.scope.dshHome, profileRealpath: fx.scope.profileRealpath, profile: 'pi-tui', scopeId: fx.scope.scopeId,
-    buildId: 'c'.repeat(64), nodePath: process.execPath, hostEntryPath: fx.entry, dshAnchor: fx.anchor,
-  }))
-  const reused = await installProfileHostUnit(hostOptions(fx), {
-    unitDir: () => oldBuildDir,
-    systemctl: fakeManager({ finalPath: oldBuild.path, unitPath: oldBuildDir, loaded: true }).run,
-  })
-  assert.equal(reused.created, false, 'a same-Profile other-build unit is reused, never replaced')
-  assert.equal(reused.reloaded, false, 'an already loaded other-build unit is not reloaded')
-  assert.equal(readFileSync(oldBuild.path, 'utf8'), oldBuild.content, 'a same-Profile other-build unit is byte-preserved')
 
   const wrongDir = testLifecycle(t).tempDir('m62b-install-wronganchor-')
   const wrongAnchor = join(dirname(fx.anchor), 'wrong.json')
@@ -1026,319 +1009,19 @@ test('a public start with a broken manager or an unloaded unit never falls back 
   assert.equal(existsSync(fx.markerPath), false)
 })
 
-test('a public start starts an owner-verified other-build unit once and never rewrites it', LINUX_MANAGER_ONLY, async t => {
+test('a public start accepts arbitrary retired metadata on an owned unit and never rewrites it', LINUX_MANAGER_ONLY, async t => {
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-start-oldbuild-')
-  const unit = writeUnit(fx, unitDir, renderUnitContent({
+  const unitDir = testLifecycle(t).tempDir('m62b-start-old-format-')
+  const unit = writeUnit(fx, unitDir, `${renderUnitContent({
     dshHome: fx.scope.dshHome, profileRealpath: fx.scope.profileRealpath, profile: 'pi-tui', scopeId: fx.scope.scopeId,
-    buildId: 'c'.repeat(64), nodePath: process.execPath, hostEntryPath: fx.entry, dshAnchor: fx.anchor,
-  }))
+    nodePath: process.execPath, hostEntryPath: fx.entry, dshAnchor: fx.anchor,
+  })}X-DshPiTuiProfileIdentity=retired-profile-value\nX-DshPiTuiInstallBuild=not-a-build\n`)
   const systemctl = fakeManager({ finalPath: unit.path, unitPath: unitDir, loaded: true })
   const observation = await startPublicHostCandidate(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
   assert.equal(observation(), undefined)
   assert.equal(systemctl.calls.filter(args => args.includes('start')).length, 1,
-    'an owner/manager-verified other-build unit is started exactly once')
+    'an owner/manager-verified old-format unit is started exactly once')
   assert.equal(readFileSync(unit.path, 'utf8'), unit.content, 'a public start never rewrites the user unit')
-})
-
-// ── Generated-field migration for explicit CLI start/restart ─────────────────
-
-/** The historical physical store entry shape a pre-PR1 install generated. */
-function storeStyleHostEntry(root: string): string {
-  return join(root, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
-}
-
-/** One pre-PR1 generated unit plus user-owned runtime directives. */
-function legacyGeneratedUnit(fx: ManagedFixture, storeRoot: string, buildId = 'c'.repeat(64)): string {
-  return renderUnitContent({
-    dshHome: fx.scope.dshHome,
-    profileRealpath: fx.scope.profileRealpath,
-    profile: 'pi-tui',
-    scopeId: fx.scope.scopeId,
-    buildId,
-    nodePath: process.execPath,
-    hostEntryPath: storeStyleHostEntry(storeRoot),
-    dshAnchor: fx.anchor,
-  }).replace('RestartSec=2s', 'RestartSec=7s')
-    + 'ExecStartPre=/usr/bin/true\nEnvironment="MY_CUSTOM_FLAG=1"\n'
-}
-
-/** A fake manager that keeps answering the same loaded, inactive unit. */
-function migrationManager(path: string, calls: string[][], loaded = true) {
-  return async (args: readonly string[]): Promise<SystemctlResult> => {
-    calls.push([...args])
-    if (args.includes('daemon-reload')) return exited(0)
-    if (args.includes('show')) {
-      return exited(0, [
-        `LoadState=${loaded ? 'loaded' : 'not-found'}`,
-        'ActiveState=inactive',
-        `FragmentPath=${loaded ? path : ''}`,
-        'DropInPaths=',
-        'MainPID=0',
-        'UnitFileState=disabled',
-        '',
-      ].join('\n'))
-    }
-    return exited(0)
-  }
-}
-
-test('a recognized generated legacy unit is migrated field-only, revalidated and becomes a no-op', LINUX_MANAGER_ONLY, async t => {
-  const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-migrate-')
-  const path = join(unitDir, buildUnitName('pi-tui', fx.scope.scopeId))
-  const storeRoot = testLifecycle(t).tempDir('m62b-old-store-')
-  const legacy = legacyGeneratedUnit(fx, storeRoot)
-  writeFileSync(path, legacy, { mode: 0o644 })
-  chmodSync(path, 0o644)
-  const dropInDir = join(unitDir, `${buildUnitName('pi-tui', fx.scope.scopeId)}.d`)
-  mkdirSync(dropInDir, { recursive: true, mode: 0o700 })
-  writeFileSync(join(dropInDir, '50-user.conf'), '[Service]\nRestart=no\n', { mode: 0o600 })
-  const calls: string[][] = []
-  const systemctl = migrationManager(path, calls)
-  const deps = { unitDir: () => unitDir, systemctl }
-  const base = { scope: fx.scope, profile: 'pi-tui', hostEntryPath: fx.entry }
-
-  const inspected = await prepareOwnedProfileUnitForCurrentInstall({ ...base, mode: 'inspect' }, deps)
-  assert.equal(inspected.kind, 'migration-required')
-  assert.equal(readFileSync(path, 'utf8'), legacy, 'inspect must never write the unit')
-  assert.equal(calls.some(args => args.includes('daemon-reload')), false, 'inspect must never reload the manager')
-
-  const migrated = await prepareOwnedProfileUnitForCurrentInstall({ ...base, mode: 'apply' }, deps)
-  assert.equal(migrated.kind, 'migrated')
-  const content = readFileSync(path, 'utf8')
-  const expectedExecStart = `ExecStart=${encodeUnitValue(process.execPath, 'node path', true)} ${encodeUnitValue(fx.stableEntry, 'Host entry path', true)}`
-  assert.equal(content.includes(expectedExecStart), true, 'the generated ExecStart must launch the stable Profile entry')
-  assert.equal(content.includes(storeStyleHostEntry(storeRoot)), false, 'the frozen physical store path must be gone')
-  assert.equal(content.includes(`X-DshPiTuiInstallBuild=${fx.scope.buildId}`), true, 'the generated install build is refreshed')
-  for (const preserved of [
-    'Description=dsh-pi-tui local Host (profile-scoped)',
-    'Restart=on-failure',
-    'RestartSec=7s',
-    'ExecStartPre=/usr/bin/true',
-    'Environment="MY_CUSTOM_FLAG=1"',
-    'TimeoutStopSec=15s',
-  ]) {
-    assert.equal(content.includes(preserved), true, `the migration must preserve ${preserved}`)
-  }
-  assert.equal(lstatSync(path).mode & 0o777, 0o644, 'the original unit mode must be preserved')
-  assert.equal(readFileSync(join(dropInDir, '50-user.conf'), 'utf8'), '[Service]\nRestart=no\n', 'a user drop-in is never touched')
-  const reloadAt = calls.findIndex(args => args.includes('daemon-reload'))
-  assert(reloadAt > 0, 'the migration must reload the manager')
-  assert(calls.slice(reloadAt + 1).some(args => args.includes('show')), 'the manager source must be revalidated after the reload')
-
-  const reloads = calls.filter(args => args.includes('daemon-reload')).length
-  const again = await prepareOwnedProfileUnitForCurrentInstall({ ...base, mode: 'apply' }, deps)
-  assert.equal(again.kind, 'unchanged', 'an already stable unit is a no-op')
-  assert.equal(readFileSync(path, 'utf8'), content, 'a repeated preparation must not rewrite the unit')
-  assert.equal(calls.filter(args => args.includes('daemon-reload')).length, reloads, 'a no-op must not reload the manager')
-})
-
-test('user-custom commands, symlinked units and unwritable units are never rewritten', LINUX_MANAGER_ONLY, async t => {
-  const fx = managedFixture(t)
-  const base = { scope: fx.scope, profile: 'pi-tui', hostEntryPath: fx.entry }
-  const storeRoot = testLifecycle(t).tempDir('m62b-old-store-')
-  const legacy = legacyGeneratedUnit(fx, storeRoot)
-
-  // A wrapper command that merely names the product entry is user configuration.
-  const wrapperDir = testLifecycle(t).tempDir('m62b-migrate-wrapper-')
-  const wrapperPath = join(wrapperDir, buildUnitName('pi-tui', fx.scope.scopeId))
-  const wrapper = legacy.replace(
-    /^ExecStart=.*$/mu,
-    `ExecStart=${encodeUnitValue('/bin/sh', 'shell', true)} ${encodeUnitValue(join(wrapperDir, 'wrapper.sh'), 'wrapper', true)}`,
-  )
-  writeFileSync(wrapperPath, wrapper, { mode: 0o600 })
-  const wrapperCalls: string[][] = []
-  const wrapperResult = await prepareOwnedProfileUnitForCurrentInstall(
-    { ...base, mode: 'apply' },
-    { unitDir: () => wrapperDir, systemctl: migrationManager(wrapperPath, wrapperCalls) },
-  )
-  assert.equal(wrapperResult.kind, 'unchanged', 'a user wrapper is not a generated entry')
-  assert.equal(readFileSync(wrapperPath, 'utf8'), wrapper, 'a user wrapper is never rewritten')
-  assert.equal(wrapperCalls.some(args => args.includes('daemon-reload')), false, 'a user wrapper needs no reload')
-
-  // A user-owned symlink unit is a configuration link: a needed migration is
-  // refused and the source bytes stay untouched.
-  const linkDir = testLifecycle(t).tempDir('m62b-migrate-link-')
-  const sourcePath = join(linkDir, 'source.service')
-  const linkPath = join(linkDir, buildUnitName('pi-tui', fx.scope.scopeId))
-  writeFileSync(sourcePath, legacy, { mode: 0o644 })
-  symlinkSync(sourcePath, linkPath)
-  const linkCalls: string[][] = []
-  await assert.rejects(
-    prepareOwnedProfileUnitForCurrentInstall(
-      { ...base, mode: 'inspect' },
-      { unitDir: () => linkDir, systemctl: migrationManager(linkPath, linkCalls) },
-    ),
-    error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT') && /symlink/u.test(String(error)),
-  )
-  assert.equal(readFileSync(sourcePath, 'utf8'), legacy, 'a symlinked unit source is never rewritten')
-
-  // A unit this user cannot write is refused before any stop or reload.
-  const readOnlyDir = testLifecycle(t).tempDir('m62b-migrate-readonly-')
-  const readOnlyPath = join(readOnlyDir, buildUnitName('pi-tui', fx.scope.scopeId))
-  writeFileSync(readOnlyPath, legacy, { mode: 0o400 })
-  chmodSync(readOnlyPath, 0o400)
-  const readOnlyCalls: string[][] = []
-  await assert.rejects(
-    prepareOwnedProfileUnitForCurrentInstall(
-      { ...base, mode: 'inspect' },
-      { unitDir: () => readOnlyDir, systemctl: migrationManager(readOnlyPath, readOnlyCalls) },
-    ),
-    error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT') && /not writable/u.test(String(error)),
-  )
-  assert.equal(readOnlyCalls.some(args => args.includes('daemon-reload')), false)
-})
-
-test('the apply path re-proves the stopped state and file identity before committing a rewrite', LINUX_MANAGER_ONLY, async t => {
-  const fx = managedFixture(t)
-  const base = { scope: fx.scope, profile: 'pi-tui', hostEntryPath: fx.entry }
-
-  // (a) The unit starts between the caller's snapshot and the write: no rewrite.
-  const activeDir = testLifecycle(t).tempDir('m62b-guard-active-')
-  const activePath = join(activeDir, buildUnitName('pi-tui', fx.scope.scopeId))
-  const activeLegacy = legacyGeneratedUnit(fx, join(activeDir, 'store'))
-  writeFileSync(activePath, activeLegacy, { mode: 0o600 })
-  const activeCalls: string[][] = []
-  let activeShows = 0
-  const activeManager = async (args: readonly string[]): Promise<SystemctlResult> => {
-    activeCalls.push([...args])
-    if (args.includes('daemon-reload')) return exited(0)
-    if (args.includes('show')) {
-      activeShows += 1
-      // First show is the plan query; the second is the pre-write re-proof.
-      const started = activeShows > 1
-      return exited(0, [
-        'LoadState=loaded',
-        `ActiveState=${started ? 'active' : 'inactive'}`,
-        `FragmentPath=${activePath}`,
-        'DropInPaths=',
-        `MainPID=${started ? '4242' : '0'}`,
-        'UnitFileState=disabled',
-        '',
-      ].join('\n'))
-    }
-    return exited(0)
-  }
-  await assert.rejects(
-    prepareOwnedProfileUnitForCurrentInstall(
-      { ...base, mode: 'apply' },
-      { unitDir: () => activeDir, systemctl: activeManager },
-    ),
-    error => isCode(error, 'HOST_MANAGER_START_FAILED') && /not stopped/u.test(String(error)),
-  )
-  assert.equal(readFileSync(activePath, 'utf8'), activeLegacy, 'a unit that became active must not be rewritten')
-  assert.equal(activeCalls.some(args => args.includes('daemon-reload')), false, 'a refused write must not reload')
-
-  // (b) User bytes change between the plan query and the write: no overwrite.
-  const changedDir = testLifecycle(t).tempDir('m62b-guard-changed-')
-  const changedPath = join(changedDir, buildUnitName('pi-tui', fx.scope.scopeId))
-  const changedLegacy = legacyGeneratedUnit(fx, join(changedDir, 'store'))
-  writeFileSync(changedPath, changedLegacy, { mode: 0o600 })
-  const replacement = `${changedLegacy}# user edit after the snapshot\n`
-  const changedCalls: string[][] = []
-  let changedShows = 0
-  const changedManager = async (args: readonly string[]): Promise<SystemctlResult> => {
-    changedCalls.push([...args])
-    if (args.includes('daemon-reload')) return exited(0)
-    if (args.includes('show')) {
-      changedShows += 1
-      if (changedShows === 2) writeFileSync(changedPath, replacement, { mode: 0o600 })
-      return exited(0, [
-        'LoadState=loaded',
-        'ActiveState=inactive',
-        `FragmentPath=${changedPath}`,
-        'DropInPaths=',
-        'MainPID=0',
-        'UnitFileState=disabled',
-        '',
-      ].join('\n'))
-    }
-    return exited(0)
-  }
-  await assert.rejects(
-    prepareOwnedProfileUnitForCurrentInstall(
-      { ...base, mode: 'apply' },
-      { unitDir: () => changedDir, systemctl: changedManager },
-    ),
-    error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT') && /changed during the transition/u.test(String(error)),
-  )
-  assert.equal(readFileSync(changedPath, 'utf8'), replacement, 'a changed unit file must never be overwritten')
-  assert.equal(changedCalls.some(args => args.includes('daemon-reload')), false)
-})
-
-test('a committed migration reports an unconfirmed result when the reload or manager source fails', LINUX_MANAGER_ONLY, async t => {
-  const fx = managedFixture(t)
-  const base = { scope: fx.scope, profile: 'pi-tui', hostEntryPath: fx.entry }
-
-  // A failed reload AFTER the atomic write leaves the committed rewrite in place.
-  const reloadDir = testLifecycle(t).tempDir('m62b-guard-reload-')
-  const reloadPath = join(reloadDir, buildUnitName('pi-tui', fx.scope.scopeId))
-  const reloadLegacy = legacyGeneratedUnit(fx, join(reloadDir, 'store'))
-  writeFileSync(reloadPath, reloadLegacy, { mode: 0o600 })
-  const reloadManager = async (args: readonly string[]): Promise<SystemctlResult> => {
-    if (args.includes('daemon-reload')) return exited(1, '', 'reload failed')
-    if (args.includes('show')) {
-      return exited(0, [
-        'LoadState=loaded',
-        'ActiveState=inactive',
-        `FragmentPath=${reloadPath}`,
-        'DropInPaths=',
-        'MainPID=0',
-        'UnitFileState=disabled',
-        '',
-      ].join('\n'))
-    }
-    return exited(0)
-  }
-  await assert.rejects(
-    prepareOwnedProfileUnitForCurrentInstall(
-      { ...base, mode: 'apply' },
-      { unitDir: () => reloadDir, systemctl: reloadManager },
-    ),
-    error => isCode(error, 'HOST_MANAGER_START_FAILED') && /written but systemctl daemon-reload failed/u.test(String(error)),
-  )
-  const committed = readFileSync(reloadPath, 'utf8')
-  assert.notEqual(committed, reloadLegacy, 'the atomic rewrite is committed before the reload attempt')
-  assert.equal(committed.includes(encodeUnitValue(fx.stableEntry, 'Host entry path', true)), true)
-
-  // A manager that loaded a DIFFERENT file after the reload is a committed
-  // uncertainty: the new file is not rolled back and the real failure is raised.
-  const fragmentDir = testLifecycle(t).tempDir('m62b-guard-fragment-')
-  const fragmentPath = join(fragmentDir, buildUnitName('pi-tui', fx.scope.scopeId))
-  const fragmentLegacy = legacyGeneratedUnit(fx, join(fragmentDir, 'store'))
-  writeFileSync(fragmentPath, fragmentLegacy, { mode: 0o600 })
-  const elsewhere = join(fragmentDir, 'elsewhere.service')
-  writeFileSync(elsewhere, '[Unit]\n', { mode: 0o600 })
-  let reloaded = false
-  const fragmentManager = async (args: readonly string[]): Promise<SystemctlResult> => {
-    if (args.includes('daemon-reload')) {
-      reloaded = true
-      return exited(0)
-    }
-    if (args.includes('show')) {
-      return exited(0, [
-        'LoadState=loaded',
-        'ActiveState=inactive',
-        `FragmentPath=${reloaded ? elsewhere : fragmentPath}`,
-        'DropInPaths=',
-        'MainPID=0',
-        'UnitFileState=disabled',
-        '',
-      ].join('\n'))
-    }
-    return exited(0)
-  }
-  await assert.rejects(
-    prepareOwnedProfileUnitForCurrentInstall(
-      { ...base, mode: 'apply' },
-      { unitDir: () => fragmentDir, systemctl: fragmentManager },
-    ),
-    error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT') && /different unit file/u.test(String(error)),
-  )
-  assert.equal(reloaded, true, 'the reload is committed before the source is revalidated')
-  assert.equal(readFileSync(fragmentPath, 'utf8').includes(encodeUnitValue(fx.stableEntry, 'Host entry path', true)), true,
-    'the committed rewrite stays in place when the manager source cannot be confirmed')
 })
 
 test('a detached Host entry under an external dist symlink locates its package root', async t => {
@@ -1419,7 +1102,7 @@ interface ControlUnitFixture extends ManagedFixture {
   readonly content: string
 }
 
-function controlledUnitFixture(t: TestContext, buildId?: string): ControlUnitFixture {
+function controlledUnitFixture(t: TestContext): ControlUnitFixture {
   const fx = managedFixture(t)
   const unitDir = testLifecycle(t).tempDir('m62b-control-unit-')
   const content = renderUnitContent({
@@ -1427,7 +1110,6 @@ function controlledUnitFixture(t: TestContext, buildId?: string): ControlUnitFix
     profileRealpath: fx.scope.profileRealpath,
     profile: 'pi-tui',
     scopeId: fx.scope.scopeId,
-    buildId: buildId ?? fx.scope.buildId,
     nodePath: process.execPath,
     hostEntryPath: fx.entry,
     dshAnchor: fx.anchor,
@@ -1458,25 +1140,32 @@ test('inspectOwnedProfileUnit reports none for an empty unit directory without c
   assert.equal(existsSync(emptyDir), true)
 })
 
-test('inspectOwnedProfileUnit accepts the exact owned definition and reports its install build', t => {
+test('inspectOwnedProfileUnit accepts a fresh-format owned definition', t => {
   const fx = controlledUnitFixture(t)
   const result = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
   assert.equal(result.kind, 'owned')
   if (result.kind === 'owned') {
     assert.equal(result.unitName, buildUnitName('pi-tui', fx.scope.scopeId))
-    assert.equal(result.installBuild, fx.scope.buildId)
     assert.equal(result.content, fx.content)
   }
 })
 
-test('unit inspection refuses foreign, wrong-scope, wrong-Profile, invalid and duplicate metadata', t => {
+test('inspectOwnedProfileUnit ignores arbitrary retired metadata on an old-format owned definition', t => {
+  const fx = controlledUnitFixture(t)
+  const content = `${fx.content}X-DshPiTuiProfileIdentity=retired-profile-value\nX-DshPiTuiInstallBuild=not-a-build\n`
+  writeFileSync(fx.unitPath, content, { mode: 0o600 })
+  const result = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
+  assert.equal(result.kind, 'owned')
+  if (result.kind === 'owned') assert.equal(result.content, content)
+})
+
+test('unit inspection refuses wrong owner, wrong full scope and duplicate true authority', t => {
   const fx = controlledUnitFixture(t)
   for (const content of [
     fx.content.replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=other'),
     fx.content.replace(`X-DshPiTuiScopeId=${fx.scope.scopeId}`, `X-DshPiTuiScopeId=${'0'.repeat(64)}`),
-    fx.content.replace(`X-DshPiTuiProfileIdentity=${profileIdentityDigest(fx.scope.profileRealpath)}`, `X-DshPiTuiProfileIdentity=${'0'.repeat(64)}`),
-    fx.content.replace(`X-DshPiTuiInstallBuild=${fx.scope.buildId}`, 'X-DshPiTuiInstallBuild=unknown'),
     `${fx.content}X-DshPiTuiOwner=local-host-manager-v1\n`,
+    `${fx.content}X-DshPiTuiScopeId=${fx.scope.scopeId}\n`,
   ]) {
     writeFileSync(fx.unitPath, content, { mode: 0o600 })
     assert.throws(() => inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
@@ -1497,7 +1186,7 @@ test('user runtime directives, 0644 units and linked configuration retain Profil
   const linked = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
   if (linked.kind !== 'owned') return assert.fail('expected linked owned unit')
   assert.equal(linked.resolvedPath, realpathSync(source))
-  uninstallOwnedProfileUnit(linked, fx.scope, 'pi-tui')
+  uninstallOwnedProfileUnit(linked)
   assert.equal(existsSync(fx.unitPath), false)
   assert.equal(readFileSync(source, 'utf8'), content, 'uninstall removes only the link, never its configuration source')
 })
@@ -1512,7 +1201,7 @@ test('a named unit changed after inspection is refused before stop or unlink', a
   const manager = managerState(fx.unitPath, 'active', 4242)
   await assert.rejects(() => stopOwnedProfileUnit(unit, undefined, manager.run), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
   assert.equal(manager.calls.some(args => args.includes('stop')), false)
-  assert.throws(() => uninstallOwnedProfileUnit(unit, fx.scope, 'pi-tui'), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
+  assert.throws(() => uninstallOwnedProfileUnit(unit), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
   assert.equal(existsSync(fx.unitPath), true)
 })
 
@@ -1526,7 +1215,7 @@ test('dangling/non-file links fail identity inspection, and a retargeted link ca
   unlinkSync(fx.unitPath)
   symlinkSync(fx.unitDir, fx.unitPath)
   assert.throws(() => inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
-  assert.throws(() => uninstallOwnedProfileUnit(unit, fx.scope, 'pi-tui'), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
+  assert.throws(() => uninstallOwnedProfileUnit(unit), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
   unlinkSync(fx.unitPath)
   symlinkSync(join(fx.unitDir, 'missing.service'), fx.unitPath)
   assert.throws(() => inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
@@ -1614,7 +1303,7 @@ test('uninstallOwnedProfileUnit removes only the verified profile unit file', t 
   const fx = controlledUnitFixture(t)
   const unit = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
   if (unit.kind !== 'owned') return assert.fail('expected an owned unit')
-  uninstallOwnedProfileUnit(unit, fx.scope, 'pi-tui')
+  uninstallOwnedProfileUnit(unit)
   assert.equal(existsSync(fx.unitPath), false)
   assert.equal(existsSync(join(fx.scope.dir, 'instance.json')), false)
 })

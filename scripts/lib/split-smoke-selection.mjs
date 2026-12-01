@@ -42,11 +42,14 @@ import { runOfficialWebComposition } from '../smoke/split-process/official-web-c
 import { runPtySessionWriteRecovery } from '../smoke/split-process/pty-session-write-recovery.mjs'
 import { runSessionlessHostFileF5B } from '../smoke/split-process/sessionless-host-file-f5b.mjs'
 import { runSessionlessDefaultModel } from '../smoke/split-process/sessionless-default-model.mjs'
+import { runSessionlessDefaultPreset } from '../smoke/split-process/sessionless-default-preset.mjs'
+import { runBlankSessionDefaultSync } from '../smoke/split-process/blank-session-default-sync.mjs'
 import { runRemoteGitBranchLocality } from '../smoke/split-process/remote-git-branch-locality.mjs'
 import { runSharedSessionInteractions } from '../smoke/split-process/shared-session-interactions.mjs'
 import { runPromptSessionFocusTurnParity } from '../smoke/split-process/prompt-session-focus-turn-parity.mjs'
 import { runHostRuntimeDisabled } from '../smoke/split-process/host-runtime-disabled.mjs'
 import { runHostUserShellF1 } from '../smoke/split-process/host-user-shell-f1.mjs'
+import { runHostHistorySearch } from '../smoke/split-process/host-history-search.mjs'
 import { runSessionlessShellCompletionG14 } from '../smoke/split-process/sessionless-shell-completion-g14.mjs'
 import { runGenericFileUploadF4 } from '../smoke/split-process/generic-file-upload-f4.mjs'
 import { runHostCommandFileReceipt } from '../smoke/split-process/host-command-file-receipt.mjs'
@@ -74,30 +77,40 @@ import { runAcpPo1 } from '../smoke/split-process/acp-po1.mjs'
 import { runPublicDaemonEntry } from '../smoke/split-process/public-daemon-entry-m6-2a.mjs'
 import { runAcpPo1bOptInControl } from '../smoke/split-process/acp-po1b.mjs'
 import { runAcpPo2SessionView } from '../smoke/split-process/acp-po2-session-view.mjs'
+import { runAcpStdioA1 } from '../smoke/split-process/acp-stdio-a1.mjs'
+import { runAcpCli } from '../smoke/split-process/acp-cli.mjs'
 import {
   runManagedHostAuthFailureNegative,
   runManagedHostConcurrentColdStart,
   runManagedHostCrashRestart,
   runManagedHostFallback,
-  runManagedHostManagerError,
   runManagedHostSystemd,
   runManagedHostTwoProfileIsolation,
 } from '../smoke/split-process/managed-host-m6-2b.mjs'
+import { runAcpTransientStreamSettlement } from '../smoke/split-process/acp-transient-stream-settlement.mjs'
+import { runAcpNativeQuestionForm } from '../smoke/split-process/acp-native-question-form.mjs'
 import { runAcpPo3aTurnEvents } from '../smoke/split-process/acp-po3a-turn-events.mjs'
 import { runAcpPo3bCancelApproval } from '../smoke/split-process/acp-po3b-cancel-approval.mjs'
 import { runAcpPo4aContentInput } from '../smoke/split-process/acp-po4a-content-input.mjs'
 import { runAcpPo4cContentOutput } from '../smoke/split-process/acp-po4c-content-output.mjs'
 import { runAcpSdkContentInteroperability } from '../smoke/split-process/acp-sdk-content-interoperability.mjs'
+import { runAcpSystemPromptAppend } from '../smoke/split-process/acp-system-prompt-append.mjs'
 import { runAcpScopedMcpB0 } from '../smoke/split-process/acp-scoped-mcp-b0.mjs'
+import { runAcpScopedMcpB1 } from '../smoke/split-process/acp-scoped-mcp-b1.mjs'
+import { runAcpMultiSessionB2 } from '../smoke/split-process/acp-multi-session-b2.mjs'
+import { runAcpV1ConformanceB3 } from '../smoke/split-process/acp-v1-conformance-b3.mjs'
+import { runAcpProtocolProjection } from '../smoke/split-process/acp-protocol-projection.mjs'
+import { runAcpCommandInvocation } from '../smoke/split-process/acp-command-invocation.mjs'
+import { runAcpSessionConfig } from '../smoke/split-process/acp-session-config.mjs'
 import {
   runDaemonControlConcurrentControls,
   runDaemonControlInflightStop,
-  runDaemonControlManagerError,
   runDaemonControlOwnerAndMultiProfile,
   runDaemonControlProcessFallback,
   runDaemonControlStatusSafety,
   runDaemonControlSystemdLifecycle,
 } from '../smoke/split-process/daemon-controls-m6-2c.mjs'
+import { runHostDefaultEnvironment } from '../smoke/split-process/host-default-environment.mjs'
 import { SplitSmokeInputError } from './split-smoke-diagnostics.mjs'
 
 /** The evidence scope every selected result declares. */
@@ -162,6 +175,14 @@ const CASE_REGISTRY = Object.freeze([
   }),
   Object.freeze({
     suite: 'surface',
+    id: 'surface.host-history-search-pr1',
+    title: 'a real Split Client searches and recovers the exact accepted input another Client submitted through the private Host accepted-history index, including keyset pages, stale cursors, the bounded session-recall window with cancellation, fork inheritance, event-time cwd, queue mutation stability, qualified cold-proof restart recovery across real Host processes and one-changed-source rebuild after an offline official append',
+    platforms: LINUX_DARWIN,
+    defaultLane: false,
+    run: runHostHistorySearch,
+  }),
+  Object.freeze({
+    suite: 'surface',
     id: 'surface.sessionless-shell-completion-g14',
     title: 'two real sessionless TUIs complete the Shell from their own Host Workspace environment and never from the Client or a Session',
     run: runSessionlessShellCompletionG14,
@@ -197,6 +218,20 @@ const CASE_REGISTRY = Object.freeze([
     id: 'surface.sessionless-default-model',
     title: 'a real sessionless /model Save default persists the Host default, survives an independent Host restart and becomes the next Session fallback — with two Clients saving in real receive order',
     run: runSessionlessDefaultModel,
+  }),
+  Object.freeze({
+    suite: 'surface',
+    id: 'surface.sessionless-default-preset',
+    title: 'a real sessionless /preset reads the Host Catalog and stages the pending preset / persists the future default through the TWO explicit actions, survives an independent Host restart and creates no Session',
+    platforms: LINUX_DARWIN,
+    run: runSessionlessDefaultPreset,
+  }),
+  Object.freeze({
+    suite: 'surface',
+    id: 'surface.blank-session-default-sync',
+    title: 'a real Split blank Session /preset Set default saves the real Config owner, synchronizes that exact Session once, and a new Client after an independent Host restart reads the default back',
+    platforms: LINUX_DARWIN,
+    run: runBlankSessionDefaultSync,
   }),
   Object.freeze({
     suite: 'surface',
@@ -377,7 +412,7 @@ const CASE_REGISTRY = Object.freeze([
   Object.freeze({
     suite: 'host-settings',
     id: 'host-settings.fr5b',
-    title: 'two authenticated Split Clients save the migrated General preferences, the session-log switch, the Agent-loop page and the active-shell caps, and refuse a stale two-Client revision',
+    title: 'two authenticated Split Clients save the Host category next-start preferences, the session-log switch, the single-value Agent-loop page and the active-shell caps, and refuse a stale two-Client revision',
     run: runHostNumericSettingsFr5B,
   }),
   Object.freeze({
@@ -488,8 +523,32 @@ const CASE_REGISTRY = Object.freeze([
   Object.freeze({
     suite: 'acp',
     id: 'acp.po2-session-view',
-    title: 'one live Host-owned ACP Session View shares a real TUI Session with one ACP connection, refuses a second attach, releases only its own View on close/teardown/Off, and creates a real Host Workspace Session',
+    title: 'one live Host-owned ACP Session View shares a real TUI Session with one ACP connection, refuses a second attach, releases only its own View on close/teardown, and creates a real Host Workspace Session',
     run: runAcpPo2SessionView,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    defaultLane: false,
+    id: 'acp.stdio-bridge-a1',
+    title: 'the public trusted-profile acp stdio command relays an official ACP v1 client to the existing Host-owned Session View and fails closed without a ready enabled Host',
+    platforms: LINUX_DARWIN,
+    run: runAcpStdioA1,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    defaultLane: false,
+    // PR-C headless ACP CLI: the public installed `acp status|enable|disable`
+    // management grammar against ONE packed Host, the real external ACP client
+    // over the public stdio relay, the peer disconnect caused by `acp disable`,
+    // the Owner-only route's real admission/shape refusals and a live second
+    // Profile's independence. It drives only the shared Split harness (public
+    // CLI + per-platform scope/identity APIs) plus the shared loopback HTTP
+    // contract, with a real packed-candidate Darwin selected run; no
+    // Linux-only process primitive is involved.
+    id: 'acp.headless-cli',
+    title: 'the real installed dsh acp CLI reads, enables and disables ONE Host local ACP listener, serves and disconnects a real external ACP client, keeps the same Host identity and refuses unauthenticated/foreign-instance/cross-profile control',
+    platforms: LINUX_DARWIN,
+    run: runAcpCli,
   }),
   Object.freeze({
     suite: 'managed-host',
@@ -509,7 +568,7 @@ const CASE_REGISTRY = Object.freeze([
     suite: 'managed-host',
     defaultLane: false,
     id: 'managed-host.m6-2b-concurrent-cold-start',
-    title: 'two public daemon Clients cold-start with NO installed unit and a reachable user manager, converge to exactly one independent authenticated Host, create no unit and report manager=process with user-manager=not-checked',
+    title: 'two public daemon Clients cold-start with NO installed unit and no manager prerequisite, converge to exactly one independent authenticated Host, create no unit and report manager=process with user-manager=not-checked',
     run: runManagedHostConcurrentColdStart,
   }),
   Object.freeze({
@@ -523,7 +582,7 @@ const CASE_REGISTRY = Object.freeze([
     suite: 'managed-host',
     defaultLane: false,
     id: 'managed-host.m6-2b-two-profile-isolation',
-    title: 'two real Profile installations under one isolated account stay isolated: distinct scopes, Host instances and explicitly installed units, and stopping one profile never affects the other',
+    title: 'two real Profile installations under one current user account stay isolated: distinct scopes, Host instances and explicitly installed units, and stopping one profile never affects the other',
     run: runManagedHostTwoProfileIsolation,
   }),
   Object.freeze({
@@ -534,11 +593,18 @@ const CASE_REGISTRY = Object.freeze([
     run: runManagedHostFallback,
   }),
   Object.freeze({
-    suite: 'managed-host',
-    defaultLane: false,
-    id: 'managed-host.m6-2b-manager-error',
-    title: 'an installed profile unit beside a genuinely broken user manager makes the public start/install/status/logs fail closed with a manager error and starts no fallback Host',
-    run: runManagedHostManagerError,
+    suite: 'acp',
+    id: 'acp.native-question-form',
+    title: 'a real native ask_user_question reaches a standard ACP v1 form on its own connection, the accepted answer is the official tool result, a timed question stays answerable through the official continued reply and a declined form fails the tool closed',
+    platforms: LINUX_DARWIN,
+    run: runAcpNativeQuestionForm,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    id: 'acp.transient-stream-settlement',
+    title: 'a real controlled provider streams deltas to the ACP client before the durable commit, the exact-seq settlement never re-sends them, a rewritten block fails closed and a sibling Session sees none of it',
+    platforms: LINUX_DARWIN,
+    run: runAcpTransientStreamSettlement,
   }),
   Object.freeze({
     suite: 'acp',
@@ -583,22 +649,15 @@ const CASE_REGISTRY = Object.freeze([
   Object.freeze({
     suite: 'daemon-control',
     defaultLane: false,
-    id: 'daemon-control.m6-2c-manager-error',
-    title: 'an installed unit beside a reachable but unusable user manager makes daemon status/start/restart/install/logs/uninstall fail closed without a process fallback, Host or unit rewrite',
-    run: runDaemonControlManagerError,
-  }),
-  Object.freeze({
-    suite: 'daemon-control',
-    defaultLane: false,
     id: 'daemon-control.m6-2c-owner-and-multi-profile',
-    title: 'two real Profiles keep independent Hosts and installed units; management of one never affects the other, a foreign unit is refused, and a same-Profile historical-build unit is adopted by the explicit restart with a bounded generated-field rewrite, then removable by uninstall',
+    title: 'two real Profiles keep independent Hosts and installed units; management of one never affects the other, a foreign unit is refused, and a same-Profile old-format unit keeps its bytes through explicit restart and uninstall',
     run: runDaemonControlOwnerAndMultiProfile,
   }),
   Object.freeze({
     suite: 'daemon-control',
     defaultLane: false,
     id: 'daemon-control.m6-2c-concurrent-controls',
-    title: 'the short-lived admin seat refuses a second profile-scoped management command with BUSY, leaves another Profile independent, and two concurrent starts converge on ONE Host',
+    title: 'with no installed units or manager prerequisite, the short-lived admin seat refuses a second profile-scoped management command with BUSY, leaves another Profile independent, and two concurrent starts converge on ONE Host',
     run: runDaemonControlConcurrentControls
   }),
   Object.freeze({
@@ -609,10 +668,18 @@ const CASE_REGISTRY = Object.freeze([
     run: runDaemonControlInflightStop,
   }),
   Object.freeze({
+    suite: 'daemon-control',
+    defaultLane: false,
+    id: 'daemon-control.host-default-environment',
+    title: 'the managed Host augments its inherited PATH before the official boot, keeps explicit same-name precedence, never leaks Client state, honours inherit on a cold start and preserves its service definition across warm reuse and restart',
+    platforms: LINUX_DARWIN,
+    run: runHostDefaultEnvironment,
+  }),
+  Object.freeze({
     suite: 'acp',
     defaultLane: false,
     id: 'acp.po4c-content-output',
-    title: 'one real Host and TUI project committed assistant text/image/text, image-only output and one ordered tool_call_update with verified Host Store bytes, carry a standard image frame above 256 KiB, fail an absent image reference closed and isolate a slow reader from the sibling ACP connection and the real TUI',
+    title: 'one real Host and TUI project committed assistant text/image/text and one large ordered tool_call_update with verified Host Store bytes, carry a standard image frame above 256 KiB, and isolate a slow reader from the sibling ACP connection and the real TUI',
     run: runAcpPo4cContentOutput,
   }),
   Object.freeze({
@@ -625,10 +692,65 @@ const CASE_REGISTRY = Object.freeze([
   Object.freeze({
     suite: 'acp',
     defaultLane: false,
+    id: 'acp.system-prompt-append',
+    title: 'a standard ACP v1 client append is one ordinary scoped section in the exact shared Agent, reaches the TUI and ACP model sinks, stays sibling-isolated, is retired by close/reattach/null/Off, has no cold-load carrier, and remains suppressed by a complete preset',
+    platforms: LINUX_DARWIN,
+    run: runAcpSystemPromptAppend,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    defaultLane: false,
     id: 'acp.scoped-mcp-b0',
     title: 'one live Host Agent mounts the official Agent-scoped MCP client, a real model turn executes its stdio tool, another Agent never sees it, and a real ACP close defers retirement until the in-flight TUI result settles',
     platforms: LINUX_DARWIN,
     run: runAcpScopedMcpB0,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    defaultLane: false,
+    id: 'acp.scoped-mcp-b1',
+    title: 'a standard ACP session/new|resume.mcpServers request mounts the official Agent-scoped MCP client, a real model turn executes its stdio tool, another Agent never sees it, and Close/EOF/Off retire the exact lease only after the live Host terminal settles',
+    platforms: LINUX_DARWIN,
+    run: runAcpScopedMcpB1,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    defaultLane: false,
+    id: 'acp.multi-session-b2',
+    title: 'one official ACP SDK connection concurrently borrows a TUI Session and creates another, routes prompts/cancel/close/MCP per Session and survives Off/On with the one Host',
+    platforms: LINUX_DARWIN,
+    run: runAcpMultiSessionB2,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    defaultLane: false,
+    id: 'acp.v1-conformance-b3',
+    title: 'an installed Host negotiates the ACP v1 entry, advertises only real Session capabilities, serves a standard prompt and refuses unadvertised methods without Host side effects',
+    platforms: LINUX_DARWIN,
+    run: runAcpV1ConformanceB3,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    id: 'acp.command-invocation',
+    title: 'one real packed Host advertises the exact official command and human Skill catalog, executes /feedback through the official command runtime, runs /compact through the exact retained maintenance engine and injects a native project Skill through the ordinary prompt path',
+    platforms: LINUX_DARWIN,
+    run: runAcpCommandInvocation,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    defaultLane: false,
+    id: 'acp.session-config',
+    title: 'one real packed Host serves standard session modes and the negotiated boolean Agent Team option on the official PlanModeController and root Agent Team authority, across a held and rejected official flush, the public stdio bridge and a cold Host restart',
+    platforms: LINUX_DARWIN,
+    run: runAcpSessionConfig,
+  }),
+  Object.freeze({
+    suite: 'acp',
+    defaultLane: false,
+    id: 'acp.protocol-projection',
+    title: 'one real Host projects its official Session roster, canonical history, todo plan, occupancy, compaction and verified subagent child onto the stable ACP v1 wire, replaying a full load only after the drain and never sending a supplemental frame to an unnegotiated client',
+    platforms: LINUX_DARWIN,
+    run: runAcpProtocolProjection,
   }),
 ])
 

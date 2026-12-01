@@ -52,6 +52,7 @@ import {
   waitFor,
 } from '../support/direct-tsp-fixture.ts'
 import { DirectModelCatalog } from '../../src/runtime/direct/catalog-direct.ts'
+import { launchProof, mountRemotePresentationHost, mountRemoteRunner } from '../support/runner-remote-presentation-fixture.ts'
 
 const STACK_ID = 'dock.quiet-composer.composer-controls.composer-right.composer-model-stack'
 const MENU_PREFIX = `${STACK_ID}.composer-quick-menu-`
@@ -1276,6 +1277,14 @@ function commandOwner(options: {
    * surface or a private RPC — would not compile.
    */
   readonly port?: QuickPort,
+  /** The Remote first-owner activation pending fact (the shared admission). */
+  readonly activationPending?: () => boolean
+  /** The session transition pending fact (the sessionless opener refusal). */
+  readonly transitionPending?: () => boolean
+  /** The selected backend kind (Direct overlapping default writes). */
+  readonly backendKind?: 'direct' | 'remote'
+  /** The model default-write barrier's narrow pending fact. */
+  readonly defaultWritePending?: () => boolean
 }): OwnerProbe {
   const calls = {
     loads: 0,
@@ -1332,6 +1341,10 @@ function commandOwner(options: {
     defaultIntentRecord: undefined,
     trackDefaultWrite() {},
     settleIntent() {},
+    ...(options.activationPending === undefined ? {} : { isFirstActivationPending: options.activationPending }),
+    sessionNavigationPending: () => options.transitionPending?.() === true,
+    backendKind: options.backendKind ?? 'direct',
+    modelDefaultWritePending: () => options.defaultWritePending?.() === true,
   }
   const presentation: ModelPresentation = {
     open: (request) => { opened.push('full'); return options.presentation.open(request) },
@@ -1543,4 +1556,274 @@ test('the typed /model route never takes the quick presentation', async () => {
   const probe = commandOwner({ sessionless: false, presentation: recorder.presentation })
   await probe.commands.openModel('models')
   assert.deepEqual(probe.opened, ['full'], '/model keeps the original Catalogue + Details contract')
+})
+
+/* ===================== shared admission / duplicate default write ===================== */
+
+test('the shared /model admission refuses every entry while the Remote activation is pending', async () => {
+  const recorder = recordingPresenter()
+  const probe = commandOwner({
+    sessionless: true,
+    presentation: recorder.presentation,
+    activationPending: () => true,
+  })
+  // Both the registered/typed body and the TSP combined quick/full entry run
+  // THIS one handler: neither may mount a loading panel, read the directory or
+  // arm an intent while the activation is unsettled.
+  assert.deepEqual(await probe.commands.openModel('models'), { kind: 'success' })
+  assert.deepEqual(await probe.commands.openModelQuick(), { kind: 'success' })
+  assert.deepEqual(probe.opened, [], 'no presentation was opened')
+  assert.equal(probe.calls.loads, 0, 'no model-directory read was started')
+  assert.equal(probe.calls.notices.length, 2, 'exactly one notice per gesture, never a command-result duplicate')
+  assert.ok(probe.calls.notices.every(message => message.includes('Preparing session')), probe.calls.notices.join('\n'))
+})
+
+test('a sessionless transition refuses the opener while a live picker keeps its writer fence', async () => {
+  const blockedRecorder = recordingPresenter()
+  const blocked = commandOwner({
+    sessionless: true,
+    presentation: blockedRecorder.presentation,
+    transitionPending: () => true,
+  })
+  await blocked.commands.openModel('models')
+  assert.deepEqual(blocked.opened, [], 'no picker opens on a sessionless surface while a transition is in progress')
+  assert.equal(blocked.calls.loads, 0)
+
+  const liveRecorder = recordingPresenter()
+  const live = commandOwner({
+    sessionless: false,
+    presentation: liveRecorder.presentation,
+    transitionPending: () => true,
+  })
+  await live.commands.openModel('models')
+  assert.deepEqual(live.opened, ['full'],
+    'a live picker still opens: its model write is admitted (or refused) by the writer barrier')
+})
+
+test('a sessionless apply is refused before dispatch when a transition starts after the panel opened', async () => {
+  let transitionPending = false
+  let saves = 0
+  const port: QuickPort = {
+    available: () => true,
+    loadDirectory: async () => ({
+      default: { provider: 'p', model: 'one' },
+      routableProviders: ['p'],
+      groups: [],
+      failures: [],
+    }),
+    sessionSelection: () => undefined,
+    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
+    saveDefaultSelection: async () => {
+      saves += 1
+      return { kind: 'committed', value: undefined }
+    },
+  }
+  const recorder = recordingPresenter()
+  const probe = commandOwner({
+    sessionless: true,
+    presentation: recorder.presentation,
+    port,
+    transitionPending: () => transitionPending,
+  })
+  await probe.commands.openModel('models')
+  const request = recorder.lastRequest()
+  assert.ok(request)
+  // The panel was legally opened while sessionless; a transition now replaces
+  // that surface (still unpublished). The apply must refuse BEFORE the write.
+  transitionPending = true
+  assert.equal(await request!.apply({ provider: 'p', model: 'one' }), 'cancelled')
+  assert.equal(saves, 0, 'no default write was dispatched')
+  assert.equal(probe.calls.notices.length, 1)
+  assert.ok(probe.calls.notices[0]!.includes('Preparing session'), probe.calls.notices.join('\n'))
+})
+
+test('a second sessionless Remote apply is refused while the raw default write is unsettled', async () => {
+  let saves = 0
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const port: QuickPort = {
+    available: () => true,
+    loadDirectory: async () => ({
+      default: { provider: 'p', model: 'one' },
+      routableProviders: ['p'],
+      groups: [],
+      failures: [],
+    }),
+    sessionSelection: () => undefined,
+    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
+    saveDefaultSelection: async () => {
+      saves += 1
+      await held
+      return { kind: 'committed', value: undefined }
+    },
+  }
+  const recorder = recordingPresenter()
+  const probe = commandOwner({
+    sessionless: true,
+    presentation: recorder.presentation,
+    port,
+    backendKind: 'remote',
+    defaultWritePending: () => saves > 0,
+  })
+  await probe.commands.openModel('models')
+  const request = recorder.lastRequest()
+  assert.ok(request)
+  const first = request!.apply({ provider: 'p', model: 'one' })
+  // The first raw write is registered synchronously before any await: a second
+  // gesture must be refused BEFORE a new token/intent/marker/dispatch.
+  assert.equal(await request!.apply({ provider: 'p', model: 'two' }), 'cancelled')
+  assert.equal(saves, 1, 'no second raw default write was dispatched')
+  assert.deepEqual(probe.calls.notices, ['A model default save is still pending — wait for the Host to confirm it'])
+  release()
+  assert.equal(await first, 'committed', 'the admitted first write keeps its own settlement')
+})
+
+test('the Direct backend keeps its overlapping sessionless default writes', async () => {
+  let saves = 0
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const port: QuickPort = {
+    available: () => true,
+    loadDirectory: async () => ({
+      default: { provider: 'p', model: 'one' },
+      routableProviders: ['p'],
+      groups: [],
+      failures: [],
+    }),
+    sessionSelection: () => undefined,
+    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
+    saveDefaultSelection: async () => {
+      saves += 1
+      if (saves === 1) await held
+      return { kind: 'committed', value: undefined }
+    },
+  }
+  const recorder = recordingPresenter()
+  const probe = commandOwner({
+    sessionless: true,
+    presentation: recorder.presentation,
+    port,
+    backendKind: 'direct',
+    defaultWritePending: () => true,
+  })
+  await probe.commands.openModel('models')
+  const request = recorder.lastRequest()
+  assert.ok(request)
+  // Direct intentionally allows overlapping writes (the fenced correction owns
+  // their ordering); the Remote duplicate refusal must not leak here.
+  const first = request!.apply({ provider: 'p', model: 'one' })
+  assert.equal(await request!.apply({ provider: 'p', model: 'two' }), 'committed')
+  assert.equal(saves, 2)
+  release()
+  // The newer operation owns the display token, so the older settlement reports
+  // `superseded` presentation ownership — while both raw writes really settled.
+  assert.equal(await first, 'superseded')
+})
+
+/* ================= native capable entry → shared activation admission */
+
+test('the capable native TSP model control refuses the held pre-C activation, then opens the live quick menu', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-tsp-pre-c-admission'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let entered = false
+  let releaseWorkspace!: () => void
+  const workspaceHeld = new Promise<void>((resolve) => { releaseWorkspace = resolve })
+  let creates = 0
+  let directoryReads = 0
+  let defaultSaves = 0
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      renderer: 'tsp',
+      modelControls: true,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const lifecycle = aggregate.selected.backend.sessionLifecycle as unknown as {
+          resolveWorkspace(intent: unknown, signal?: AbortSignal): Promise<unknown>
+        }
+        const origResolve = lifecycle.resolveWorkspace
+        lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: [unknown, AbortSignal?]) {
+          entered = true
+          await workspaceHeld
+          return origResolve.apply(this, args)
+        }
+        life.defer(() => { lifecycle.resolveWorkspace = origResolve })
+
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          creates += 1
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origLoad = models.loadDirectory
+        models.loadDirectory = async function patchedLoad(this: unknown, signal?: AbortSignal) {
+          directoryReads += 1
+          return origLoad.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoad })
+
+        const origSave = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
+          defaultSaves += 1
+          return origSave.call(this, selection)
+        }
+        life.defer(() => { models.saveDefaultSelection = origSave })
+      },
+    })
+    const pane = fixture.pane
+    assert.ok(pane, 'the TSP renderer is mounted')
+    const trigger = (): WireNode | undefined => wireNodes(pane!).find(node => nodeKey(node).startsWith('composer-model-quick'))
+    await waitUntil('the capable native composer mounted', () =>
+      wireNodes(pane!).some(node => node.id === 'dock.quiet-composer'), 20_000)
+    await waitUntil('the native model trigger painted', () => trigger() !== undefined, 20_000)
+    await waitUntil('the activation is held at workspace resolution', () => entered, 20_000)
+    const readsBefore = directoryReads
+    clickTrigger(pane!)
+    await waitUntil('the gesture-specific preparing refusal is visible', () =>
+      pane!.output.text().includes('open model selection again when ready'), 20_000)
+    await settle(80)
+    assert.equal(menuMounted(pane!), false, 'no quick menu mounts during the held pre-C activation')
+    assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
+      'no full model pane mounts during the held pre-C activation')
+    assert.equal(directoryReads, readsBefore, 'the refused native entry starts no model-directory read')
+    assert.equal(defaultSaves, 0, 'the refused native entry writes no default')
+    assert.equal(creates, 0, 'the held activation dispatched no create')
+
+    releaseWorkspace()
+    await waitFor('the activation publishes one Session', () =>
+      host.ctx.sessions.list().some(session => !before.has(String(session.id))), 25_000)
+    await waitUntil('the live model projection paints on the trigger', () => {
+      const node = trigger()
+      return node !== undefined && /smoke/iu.test(text(pane!, node))
+    }, 20_000)
+    const readsReady = directoryReads
+    // The activation's readiness settlement has no exposed UI event; the
+    // production notice tells the user to open the control again when ready.
+    // Retry the SAME native gesture at a bounded human-plausible cadence.
+    let readyMenu = menuMounted(pane!)
+    for (let attempt = 0; attempt < 25 && !readyMenu; attempt += 1) {
+      clickTrigger(pane!)
+      await new Promise(resolve => setTimeout(resolve, 200)) // bounded retry window after the Preparing notice
+      readyMenu = menuMounted(pane!)
+    }
+    assert.ok(readyMenu, `the ready native entry opens the quick menu:\n${pane!.output.text().slice(-400)}`)
+    await waitUntil('the native quick menu hydrates on the live Session', () =>
+      menuMounted(pane!) && menuBodyRows(pane!).length >= 1, 20_000)
+    assert.equal(directoryReads, readsReady + 1, 'the ready native entry reads the directory once')
+    assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
+      'a live Session uses the quick menu, never the full pane')
+    assert.equal(creates, 1, 'exactly one create across the held activation')
+  } finally {
+    releaseWorkspace()
+  }
 })

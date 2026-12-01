@@ -1,0 +1,870 @@
+/**
+ * Public headless entry contract for NAF-1.
+ *
+ * The package subpath is the compatibility surface: a consumer must be able to
+ * import the typed factory from `@xmoon76/dsh-pi-tui/native-client` without
+ * reaching the TUI, a second Store closure or a Host-owned service object.
+ * Runtime business evidence belongs to the installed integration candidate.
+ */
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import test, { describe } from 'node:test'
+import ts from 'typescript'
+import type {
+  NativeAdmissionResult,
+  NativeAttachOptions,
+  NativeApprovalOutcome,
+  NativeCancellableReadResult,
+  NativeClient,
+  NativeClientStatus,
+  NativeCreateResult,
+  NativeHostIdentity,
+  NativeJsonValue,
+  NativeModelCatalog,
+  NativeMutationResult,
+  NativeOpenResult,
+  NativePendingSubmission,
+  NativePermissionCatalog,
+  NativePresetRoster,
+  NativePromptInput,
+  NativePromptResolutionOptions,
+  NativePromptResolutionResult,
+  NativePromptResult,
+  NativeQuestionAnswer,
+  NativeQuestionItem,
+  NativeQuestionRequest,
+  NativeReadFailure,
+  NativeReadOptions,
+  NativeReadResult,
+  NativeRootHistoryOptions,
+  NativeSession,
+  NativeSessionConfiguration,
+  NativeSessionEvent,
+  NativeSessionEventEntry,
+  NativeSessionInfo,
+  NativeSessionPolicyRead,
+  NativeSessionQueuedItem,
+  NativeSessionSearchResult,
+  NativeSessionState,
+  NativeSessionSummary,
+  NativeSessionWaitResult,
+  NativeSkillDescriptor,
+  NativeUnknownFailure,
+  NativeWaitOptions,
+  NativeWorkspaceSummary,
+} from '../../src/app/remote-process/native-client.ts'
+import { attachNativeClient, NATIVE_CLIENT_API_VERSION } from '../../src/app/remote-process/native-client.ts'
+import { createNativeContinuedQuestionReceiver } from '../../src/app/remote-process/native-client-continued.ts'
+import { abortable } from '../../src/app/remote-process/native-client-operations.ts'
+import { completeNativeClientRealm, reserveNativeClientRealm } from '../../src/app/remote-process/native-client-realm.ts'
+import { readNativeWorkspaceBaseline } from '../../src/app/remote-process/native-client-workspace.ts'
+import { nativePromptWriteFailure, nativeWriteFailure } from '../../src/app/remote-process/native-client-write-result.ts'
+import { publishedSessionIdOfCreateError } from '../../src/app/remote-process/session-create-facts.ts'
+import { classifyRemoteWriteFailure } from '../../src/runtime/remote/write-failure.ts'
+
+const packageRoot = join(import.meta.dirname, '..', '..')
+
+type AssertAssignable<A, B> = A extends B ? true : never
+type AssertEqual<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never
+type UnknownOf<T> = Extract<T, { readonly kind: 'unknown' }>
+
+const _attachOptionsShape: AssertAssignable<NativeAttachOptions, {
+  readonly dshAnchor: string
+  readonly profile: string
+  readonly expectedScopeId?: string
+  readonly expectedInstanceId?: string
+  readonly signal?: AbortSignal
+}> = true
+const _packageRootRemoved: AssertEqual<'packageRoot' extends keyof NativeAttachOptions ? true : false, false> = true
+const _clientShape: AssertAssignable<NativeClient, {
+  status(): NativeReadResult<NativeClientStatus>
+  subscribeStatus(listener: (result: NativeReadResult<NativeClientStatus>) => void): () => void
+  listSessions(options?: NativeReadOptions): Promise<NativeCancellableReadResult<readonly NativeSessionSummary[]>>
+  searchSessions(query: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionSearchResult>>
+  readSessionInfo(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionInfo>>
+  readSessionState(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionState>>
+  waitSession(sessionId: string, options?: NativeWaitOptions): Promise<NativeCancellableReadResult<NativeSessionWaitResult>>
+  listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
+  readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<unknown>>
+  createWorkspace(path: string): Promise<NativeMutationResult<unknown>>
+  createSession(input?: { readonly workspaceId?: string; readonly sessionId?: string; readonly agentPreset?: string }): Promise<NativeCreateResult>
+  openSession(sessionId: string): Promise<NativeOpenResult>
+  readConfiguration(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionConfiguration>>
+  readSessionPolicy(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionPolicyRead>>
+  modelCatalog(): Promise<NativeReadResult<NativeModelCatalog>>
+  listPresets(): Promise<NativeReadResult<NativePresetRoster>>
+  permissionCatalog(): Promise<NativeReadResult<NativePermissionCatalog>>
+  close(): Promise<void>
+}> = true
+const _sessionShape: AssertAssignable<NativeSession, {
+  snapshot(): NativeReadResult<unknown>
+  history(): Promise<NativeReadResult<unknown>>
+  subscribe(listener: (result: NativeReadResult<unknown>) => void): () => void
+  prompt(input: NativePromptInput): Promise<NativePromptResult>
+  resolvePrompt(requestId: string, options?: NativePromptResolutionOptions): Promise<NativePromptResolutionResult>
+  cancel(): Promise<NativeAdmissionResult<undefined>>
+  updateQueue(itemId: string, action: { readonly kind: 'remove' }): Promise<NativeAdmissionResult<undefined>>
+  rename(title: string): Promise<NativeMutationResult<{ readonly title: string; readonly seq: number }>>
+  selectModel(input: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }): Promise<NativeMutationResult<unknown>>
+  selectPreset(presetId: string): Promise<NativeMutationResult<string>>
+  selectPermissionPreset(presetId: string): Promise<NativeMutationResult<unknown>>
+  selectPlanMode(active: boolean): Promise<NativeMutationResult<unknown>>
+  commands(): Promise<NativeReadResult<unknown>>
+  command(line: string): Promise<NativeMutationResult<unknown>>
+  skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
+  readFile(input: { readonly path: string }): Promise<NativeReadResult<unknown>>
+  readAttachment(attachment: unknown): Promise<NativeReadResult<unknown>>
+  observeJobs(listener: (result: NativeReadResult<unknown>) => void): () => void
+  observeSubagents(listener: (result: NativeReadResult<unknown>) => void): () => void
+  close(): Promise<void>
+}> = true
+const _skillDescriptorShape: AssertAssignable<NativeSkillDescriptor, {
+  readonly name: string
+  readonly description: string
+  readonly whenToUse?: string
+  readonly modelInvocable: boolean
+}> = true
+const _workspaceSummaryShape: AssertAssignable<NativeWorkspaceSummary, {
+  readonly workspaceId: string
+  readonly path: string
+  readonly title: string
+  readonly sessionIds: readonly string[]
+}> = true
+const _readKinds: AssertEqual<NativeReadResult<string>['kind'],
+  'ok' | 'rejected' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
+const _mutationKinds: AssertEqual<NativeMutationResult<string>['kind'],
+  'committed' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
+const _admissionKinds: AssertEqual<NativeAdmissionResult<undefined>['kind'],
+  'accepted' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
+const _readHasNoWriteKinds:
+  AssertEqual<Extract<NativeReadResult<string>, { readonly kind: 'accepted' | 'committed' | 'unknown' }>, never> = true
+const _mutationHasNoOk: AssertEqual<Extract<NativeMutationResult<string>, { readonly kind: 'ok' }>, never> = true
+const _admissionHasNoCommitted:
+  AssertEqual<Extract<NativeAdmissionResult<undefined>, { readonly kind: 'ok' | 'committed' }>, never> = true
+const _createPartialIdRequired: AssertAssignable<
+  Extract<NativeCreateResult, { readonly kind: 'published-with-error' }>,
+  { readonly sessionId: string; readonly code: string; readonly message: string }
+> = true
+const _baseUnknownHasNoCorrelation: AssertEqual<
+  Extract<'requestedSessionId' | 'commandId', keyof NativeUnknownFailure>,
+  never
+> = true
+const _createUnknownRequiresRequestedId: AssertEqual<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string } extends NativeCreateResult ? true : false,
+  false
+> = true
+const _openUnknownRequiresRequestedId: AssertEqual<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string } extends NativeOpenResult ? true : false,
+  false
+> = true
+const _createUnknownRequestedShape: AssertAssignable<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly requestedSessionId: string },
+  NativeCreateResult
+> = true
+const _openUnknownRequestedShape: AssertAssignable<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly requestedSessionId: string },
+  NativeOpenResult
+> = true
+const _mutationUnknownHasNoRequestedId: AssertEqual<
+  Extract<'requestedSessionId', keyof UnknownOf<NativeMutationResult<unknown>>>,
+  never
+> = true
+const _mutationUnknownHasNoCommandId: AssertEqual<
+  Extract<'commandId', keyof UnknownOf<NativeMutationResult<unknown>>>,
+  never
+> = true
+const _permissionUnknownExposesCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectPermissionPreset']>>> ? true : false,
+  true
+> = true
+const _permissionUnknownCommandIdType: AssertEqual<
+  UnknownOf<Awaited<ReturnType<NativeSession['selectPermissionPreset']>>>['commandId'],
+  string | undefined
+> = true
+const _planUnknownExposesCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectPlanMode']>>> ? true : false,
+  true
+> = true
+const _planUnknownCommandIdType: AssertEqual<
+  UnknownOf<Awaited<ReturnType<NativeSession['selectPlanMode']>>>['commandId'],
+  string | undefined
+> = true
+const _renameUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['rename']>>> ? true : false,
+  false
+> = true
+const _modelUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectModel']>>> ? true : false,
+  false
+> = true
+const _presetUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectPreset']>>> ? true : false,
+  false
+> = true
+const _workspaceUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeClient['createWorkspace']>>> ? true : false,
+  false
+> = true
+const _cancelUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['cancel']>>> ? true : false,
+  false
+> = true
+const _queueUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['updateQueue']>>> ? true : false,
+  false
+> = true
+const _catalogEntryRemoved: AssertEqual<'catalog' extends keyof NativeClient ? true : false, false> = true
+const _sessionConfigurationRemoved: AssertEqual<'configuration' extends keyof NativeSession ? true : false, false> = true
+const _configurationHasNoPolicy: AssertEqual<'policy' extends keyof NativeSessionConfiguration ? true : false, false> = true
+const _policyIsReadyOnly: AssertEqual<NativeSessionPolicyRead['kind'], 'ready'> = true
+const _cancellableReadKinds: AssertEqual<NativeCancellableReadResult<string>['kind'],
+  'ok' | 'rejected' | 'unsupported' | 'unavailable' | 'stale' | 'closed' | 'not-dispatched'> = true
+const _plainReadHasNoNotDispatched:
+  AssertEqual<Extract<NativeReadResult<string>, { readonly kind: 'not-dispatched' }>, never> = true
+const _readOptionsShape: AssertAssignable<NativeReadOptions, { readonly signal?: AbortSignal }> = true
+const _waitOptionsShape: AssertAssignable<NativeWaitOptions, {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+  readonly afterSeq?: number
+  readonly maxMessages?: number
+}> = true
+const _rootHistoryOptionsShape: AssertAssignable<NativeRootHistoryOptions, {
+  readonly beforeSeq?: number
+  readonly throughSeq?: number
+  readonly maxMessages?: number
+  readonly signal?: AbortSignal
+}> = true
+const _summaryHasAgentAvailable: AssertAssignable<NativeSessionSummary, { readonly agentAvailable: boolean }> = true
+const _sessionInfoShape: AssertAssignable<NativeSessionInfo, {
+  readonly sessionId: string
+  readonly createdAt: number
+  readonly cwd?: string
+  readonly parentSessionId?: string
+  readonly isSeeded: boolean
+  readonly origin?: 'subagent'
+  readonly delegationDepth?: number
+  readonly agentPreset?: string
+}> = true
+const _searchShape: AssertAssignable<NativeSessionSearchResult, {
+  readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
+  readonly hasMore: boolean
+}> = true
+const _queuedItemShape: AssertAssignable<NativeSessionQueuedItem, {
+  readonly id: string
+  readonly placement: 'queued' | 'steering' | 'context'
+  readonly rpcId?: string
+  readonly content: readonly NativeJsonValue[]
+}> = true
+const _sessionStateShape: AssertAssignable<NativeSessionState, {
+  readonly cursor: number
+  readonly active: boolean
+  readonly running: boolean
+  readonly queue: readonly NativeSessionQueuedItem[] | null
+  readonly pendingInput: readonly ('approval' | 'question' | 'other')[]
+}> = true
+const _waitResultShape: AssertAssignable<NativeSessionWaitResult, {
+  readonly reason: 'idle' | 'input-required' | 'timeout'
+  readonly state: NativeSessionState
+  readonly output: { readonly records: readonly NativeSessionEventEntry[]; readonly truncated: boolean }
+}> = true
+const _configurationShape: AssertAssignable<NativeSessionConfiguration, {
+  readonly modelSelection?: { readonly lastUsed: unknown; readonly next: unknown }
+  readonly currentModel?: unknown
+  readonly agentPreset?: string | null
+  readonly title?: string | null
+  readonly permissions?: { readonly currentValue: string }
+  readonly plan?: { readonly active: boolean; readonly pending: boolean }
+}> = true
+const _promptResolutionOptionsShape: AssertAssignable<NativePromptResolutionOptions, {
+  readonly maxMessages?: number
+  readonly pageLimit?: number
+}> = true
+const _promptResolutionResultShape: AssertAssignable<NativePromptResolutionResult, {
+  readonly kind: 'accepted' | 'unknown' | 'not-dispatched' | 'rejected' | 'unsupported' | 'unavailable' | 'stale' | 'closed'
+  readonly requestId?: string
+}> = true
+const _questionShape: AssertAssignable<NativeQuestionItem, {
+  readonly id: string
+  readonly question: string
+  readonly detail?: string
+  readonly header?: string
+  readonly options?: readonly { readonly label: string; readonly description?: string }[]
+  readonly multiSelect?: boolean
+}> = true
+const _questionHasNoPrompt: AssertEqual<'prompt' extends keyof NativeQuestionItem ? true : false, false> = true
+const _questionAnswerShape: AssertAssignable<NativeQuestionAnswer, {
+  readonly answers: readonly { readonly id: string; readonly selected: readonly string[]; readonly custom?: string }[]
+}> = true
+const _questionAnswerHasNoText: AssertEqual<'text' extends keyof NativeQuestionAnswer['answers'][number] ? true : false, false> = true
+const _questionRequestShape: AssertAssignable<NativeQuestionRequest, {
+  readonly sessionId: string
+  readonly callId?: string
+  readonly timed?: boolean
+  readonly questions: readonly NativeQuestionItem[]
+  readonly signal?: AbortSignal
+}> = true
+const _approvalOutcomes: AssertEqual<NativeApprovalOutcome, 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'> = true
+const _promptBytes: AssertAssignable<NativePromptInput['content'][number], {
+  readonly type: 'text'; readonly text: string
+} | {
+  readonly type: 'image'; readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; readonly bytes: Uint8Array; readonly name?: string
+} | {
+  readonly type: 'file'; readonly name: string; readonly bytes: Uint8Array
+}> = true
+const _pendingImagePreviewOptional: AssertEqual<{} extends Pick<Extract<NativePendingSubmission['attachments'][number], { readonly type: 'image' }>['value'], 'previewUrl'> ? true : false, true> = true
+const _eventDataTyped: AssertAssignable<NativeSessionEvent['data'], NativeJsonValue> = true
+const _identityKernel: AssertAssignable<NativeHostIdentity['kernel'], {
+  readonly platform: 'linux'; readonly hostStarttime: string
+} | {
+  readonly platform: 'darwin'; readonly pid: number; readonly bootUUID: string; readonly uniqueId: string
+}> = true
+
+test('package.json publishes one typed native-client subpath', () => {
+  const manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')) as {
+    exports?: Record<string, { types?: string; default?: string } | string>
+  }
+  const entry = manifest.exports?.['./native-client']
+  assert.ok(entry !== undefined && typeof entry !== 'string', 'the public subpath must exist')
+  assert.equal(entry.types, './dist/native-client.d.mts')
+  assert.equal(entry.default, './dist/native-client.mjs')
+})
+
+test('the Native Client guide Session example typechecks against the public contract', () => {
+  const guide = readFileSync(join(packageRoot, 'docs', 'guides', 'native-client.md'), 'utf8')
+  const section = guide.slice(guide.indexOf('## Owned Session handles'))
+  const example = /```ts\n([\s\S]*?)\n```/u.exec(section)?.[1]
+  assert.ok(example !== undefined, 'the Native Client guide must contain a Session example')
+  const virtualPath = join(packageRoot, 'test', 'app', 'native-client-guide-example.ts')
+  const source = [
+    "import type { NativeClient } from '../../src/app/remote-process/native-client.ts'",
+    'declare const client: NativeClient',
+    'declare const sessionId: string',
+    'declare const pngBytes: Uint8Array',
+    'declare const signal: AbortSignal',
+    example,
+  ].join('\n')
+  const options: ts.CompilerOptions = {
+    noEmit: true,
+    strict: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    allowImportingTsExtensions: true,
+    skipLibCheck: true,
+    types: ['node'],
+  }
+  const host = ts.createCompilerHost(options)
+  const getSourceFile = host.getSourceFile.bind(host)
+  const fileExists = host.fileExists.bind(host)
+  const readFile = host.readFile.bind(host)
+  host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => fileName === virtualPath
+    ? ts.createSourceFile(fileName, source, languageVersion, true)
+    : getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile)
+  host.fileExists = fileName => fileName === virtualPath || fileExists(fileName)
+  host.readFile = fileName => fileName === virtualPath ? source : readFile(fileName)
+  const program = ts.createProgram([virtualPath], options, host)
+  const diagnostics = ts.getPreEmitDiagnostics(program).filter(diagnostic => diagnostic.file?.fileName === virtualPath)
+  assert.deepEqual(diagnostics.map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')), [])
+})
+
+test('the headless entry exports the frozen API version and attach factory', () => {
+  assert.equal(NATIVE_CLIENT_API_VERSION, 1)
+  assert.equal(typeof attachNativeClient, 'function')
+  assert.ok(_attachOptionsShape)
+  assert.ok(_packageRootRemoved)
+  assert.ok(_clientShape)
+  assert.ok(_sessionShape)
+  assert.ok(_skillDescriptorShape)
+  assert.ok(_workspaceSummaryShape)
+  assert.ok(_readKinds)
+  assert.ok(_mutationKinds)
+  assert.ok(_admissionKinds)
+  assert.ok(_readHasNoWriteKinds)
+  assert.ok(_mutationHasNoOk)
+  assert.ok(_admissionHasNoCommitted)
+  assert.ok(_createPartialIdRequired)
+  assert.ok(_baseUnknownHasNoCorrelation)
+  assert.ok(_createUnknownRequiresRequestedId)
+  assert.ok(_openUnknownRequiresRequestedId)
+  assert.ok(_createUnknownRequestedShape)
+  assert.ok(_openUnknownRequestedShape)
+  assert.ok(_mutationUnknownHasNoRequestedId)
+  assert.ok(_mutationUnknownHasNoCommandId)
+  assert.ok(_permissionUnknownExposesCommandId)
+  assert.ok(_permissionUnknownCommandIdType)
+  assert.ok(_planUnknownExposesCommandId)
+  assert.ok(_planUnknownCommandIdType)
+  assert.ok(_renameUnknownHasNoCommandId)
+  assert.ok(_modelUnknownHasNoCommandId)
+  assert.ok(_presetUnknownHasNoCommandId)
+  assert.ok(_workspaceUnknownHasNoCommandId)
+  assert.ok(_cancelUnknownHasNoCommandId)
+  assert.ok(_queueUnknownHasNoCommandId)
+  assert.ok(_catalogEntryRemoved)
+  assert.ok(_sessionConfigurationRemoved)
+  assert.ok(_configurationHasNoPolicy)
+  assert.ok(_policyIsReadyOnly)
+  assert.ok(_cancellableReadKinds)
+  assert.ok(_plainReadHasNoNotDispatched)
+  assert.ok(_readOptionsShape)
+  assert.ok(_waitOptionsShape)
+  assert.ok(_rootHistoryOptionsShape)
+  assert.ok(_summaryHasAgentAvailable)
+  assert.ok(_sessionInfoShape)
+  assert.ok(_searchShape)
+  assert.ok(_queuedItemShape)
+  assert.ok(_sessionStateShape)
+  assert.ok(_waitResultShape)
+  assert.ok(_configurationShape)
+  assert.ok(_promptResolutionOptionsShape)
+  assert.ok(_promptResolutionResultShape)
+  assert.ok(_questionShape)
+  assert.ok(_questionHasNoPrompt)
+  assert.ok(_questionAnswerShape)
+  assert.ok(_questionAnswerHasNoText)
+  assert.ok(_questionRequestShape)
+  assert.ok(_approvalOutcomes)
+  assert.ok(_promptBytes)
+  assert.ok(_eventDataTyped)
+  assert.ok(_identityKernel)
+  assert.ok(_pendingImagePreviewOptional)
+})
+
+describe('shared Session create fact decoder', () => {
+  test('recognizes only the exact official partial error with a non-empty actual id', () => {
+    assert.equal(publishedSessionIdOfCreateError({
+      code: 'session/workspace-attach-failed',
+      details: { sessionId: 'session-real', workspaceId: 'workspace-real' },
+    }), 'session-real')
+    assert.equal(publishedSessionIdOfCreateError({ code: 'session/workspace-attach-failed', details: { sessionId: '' } }), undefined)
+    assert.equal(publishedSessionIdOfCreateError({ code: 'session/workspace-attach-failed' }), undefined)
+    assert.equal(publishedSessionIdOfCreateError({ code: 'session/workspace-attach-failed', details: { sessionId: 1 } }), undefined)
+    assert.equal(publishedSessionIdOfCreateError({
+      code: 'agent-preset/invalid',
+      details: { sessionId: 'session-real' },
+    }), undefined)
+    assert.equal(publishedSessionIdOfCreateError(null), undefined)
+  })
+})
+
+describe('one-shot Workspace baseline reader', () => {
+  const unavailable = (error: unknown): NativeReadFailure => ({
+    kind: 'unavailable', code: 'TEST_READ_FAILURE', message: String(error),
+  })
+
+  test('an empty official baseline is a successful empty roster', async () => {
+    const generation = { id: 1 }
+    const listeners = new Set<() => void>()
+    let disposed = 0
+    const result = await readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() { yield { type: 'baseline', value: { items: [] } } },
+        dispose: () => { disposed += 1 },
+      }),
+      generation: {
+        getSnapshot: () => generation,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    assert.deepEqual(result, { kind: 'ok', value: [] })
+    assert.equal(disposed, 1)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('preserves Host order and detached membership while ignoring unexposed fields', async () => {
+    const generation = { id: 1 }
+    const listeners = new Set<() => void>()
+    const membership = ['session-b', 'session-a']
+    const rows = [
+      { workspaceId: 'workspace-b', path: '/host/b', title: '', sessionIds: membership, archivedSessionIds: ['archived'], updatedAt: 1 },
+      { workspaceId: 'workspace-a', path: '/host/a', title: 'A', sessionIds: [], pinnedSessionIds: ['pinned'] },
+    ]
+    let disposed = 0
+    const result = await readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() { yield { type: 'baseline', value: { items: rows } } },
+        dispose: () => { disposed += 1 },
+      }),
+      generation: {
+        getSnapshot: () => generation,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    assert.deepEqual(result, {
+      kind: 'ok',
+      value: [
+        { workspaceId: 'workspace-b', path: '/host/b', title: '', sessionIds: ['session-b', 'session-a'] },
+        { workspaceId: 'workspace-a', path: '/host/a', title: 'A', sessionIds: [] },
+      ],
+    })
+    membership.push('late-host-mutation')
+    assert.deepEqual(result.kind === 'ok' ? result.value[0].sessionIds : undefined, ['session-b', 'session-a'])
+    assert.equal(disposed, 1)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('a non-baseline, missing baseline, or malformed consumed row never becomes success', async () => {
+    const generation = { id: 1 }
+    const cases: readonly unknown[] = [
+      { type: 'replace', value: { items: [] } },
+      { type: 'baseline' },
+      { type: 'baseline', value: { items: [null] } },
+      { type: 'baseline', value: { items: [{ workspaceId: '', path: '/host', title: 'x', sessionIds: [] }] } },
+      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '', title: 'x', sessionIds: [] }] } },
+      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '/host', title: 1, sessionIds: [] }] } },
+      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '/host', title: 'x', sessionIds: [''] }] } },
+    ]
+    for (const frame of cases) {
+      const result = await readNativeWorkspaceBaseline({
+        follow: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield frame as { readonly type: string; readonly value?: unknown }
+            yield { type: 'baseline', value: { items: [] } }
+          },
+          dispose: () => {},
+        }),
+        generation: { getSnapshot: () => generation, subscribe: () => () => {} },
+        lifetime: new AbortController().signal,
+        isClosed: () => false,
+      }, unavailable)
+      assert.equal(result.kind, 'unavailable')
+      assert.equal(result.kind === 'unavailable' ? result.code : undefined, 'NATIVE_INVALID_RESPONSE')
+    }
+    const ended = await readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {},
+        dispose: () => {},
+      }),
+      generation: { getSnapshot: () => generation, subscribe: () => () => {} },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    assert.equal(ended.kind, 'unavailable')
+    assert.equal(ended.kind === 'unavailable' ? ended.code : undefined, 'NATIVE_WORKSPACES_UNAVAILABLE')
+  })
+
+  test('closed or disconnected admission dispatches no Workspace follow', async () => {
+    let follows = 0
+    let current: object | undefined
+    let closed = false
+    const source = {
+      follow: () => {
+        follows += 1
+        return {
+          [Symbol.asyncIterator]() {
+            return { next: async () => ({ done: true as const, value: undefined }) }
+          },
+          dispose: () => {},
+        }
+      },
+      generation: { getSnapshot: () => current, subscribe: () => () => {} },
+      lifetime: new AbortController().signal,
+      isClosed: () => closed,
+    }
+    const disconnected = await readNativeWorkspaceBaseline(source, unavailable)
+    assert.equal(disconnected.kind, 'unavailable')
+    assert.equal(disconnected.kind === 'unavailable' ? disconnected.code : undefined, 'NATIVE_DISCONNECTED')
+    current = { id: 1 }
+    closed = true
+    const closedResult = await readNativeWorkspaceBaseline(source, unavailable)
+    assert.equal(closedResult.kind, 'closed')
+    assert.equal(follows, 0)
+  })
+
+  test('a generation change aborts the pending iterator and settles stale only after teardown', async () => {
+    let current: object | undefined = { id: 1 }
+    const listeners = new Set<() => void>()
+    let entered!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    let finalized = false
+    let disposed = false
+    let readSignal: AbortSignal | undefined
+    const pending = readNativeWorkspaceBaseline({
+      follow: signal => {
+        readSignal = signal
+        return {
+          async *[Symbol.asyncIterator]() {
+            try {
+              entered()
+              await new Promise<void>((_resolve, reject) => {
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+              })
+              yield { type: 'baseline', value: { items: [] } }
+            } finally {
+              finalized = true
+            }
+          },
+          dispose: () => { disposed = true },
+        }
+      },
+      generation: {
+        getSnapshot: () => current,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    await started
+    current = { id: 2 }
+    for (const listener of [...listeners]) listener()
+    const result = await pending
+    assert.equal(result.kind, 'stale')
+    assert.equal(readSignal?.aborted, true)
+    assert.equal(finalized, true)
+    assert.equal(disposed, true)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('close during asynchronous iterator teardown overrides a selected baseline', async () => {
+    const generation = { id: 1 }
+    const listeners = new Set<() => void>()
+    let closed = false
+    let teardownStarted!: () => void
+    const started = new Promise<void>(resolve => { teardownStarted = resolve })
+    let releaseTeardown!: () => void
+    const teardown = new Promise<void>(resolve => { releaseTeardown = resolve })
+    let disposed = false
+    const pending = readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {
+          try {
+            yield { type: 'baseline', value: { items: [] } }
+          } finally {
+            teardownStarted()
+            await teardown
+          }
+        },
+        dispose: () => { disposed = true },
+      }),
+      generation: {
+        getSnapshot: () => generation,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => closed,
+    }, unavailable)
+    try {
+      await started
+      closed = true
+    } finally {
+      releaseTeardown()
+    }
+    const result = await pending
+    assert.equal(result.kind, 'closed')
+    assert.equal(disposed, true)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('generation replacement during asynchronous iterator teardown overrides a selected baseline', async () => {
+    let current: object | undefined = { id: 1 }
+    const listeners = new Set<() => void>()
+    let teardownStarted!: () => void
+    const started = new Promise<void>(resolve => { teardownStarted = resolve })
+    let releaseTeardown!: () => void
+    const teardown = new Promise<void>(resolve => { releaseTeardown = resolve })
+    let disposed = false
+    const pending = readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {
+          try {
+            yield { type: 'baseline', value: { items: [] } }
+          } finally {
+            teardownStarted()
+            await teardown
+          }
+        },
+        dispose: () => { disposed = true },
+      }),
+      generation: {
+        getSnapshot: () => current,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    try {
+      await started
+      current = { id: 2 }
+      for (const listener of [...listeners]) listener()
+    } finally {
+      releaseTeardown()
+    }
+    const result = await pending
+    assert.equal(result.kind, 'stale')
+    assert.equal(disposed, true)
+    assert.equal(listeners.size, 0)
+  })
+})
+
+test('one Node realm rejects a concurrent composition and releases only its own reservation', () => {
+  const release = reserveNativeClientRealm()
+  assert.throws(() => reserveNativeClientRealm(), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'NATIVE_CLIENT_REALM_BUSY')
+    return true
+  })
+  release()
+  const releaseAfterFailure = reserveNativeClientRealm()
+  releaseAfterFailure()
+  const releaseAfterClose = reserveNativeClientRealm()
+  releaseAfterClose()
+})
+
+test('failed Client-owned cleanup retains the realm until a successful settlement', async () => {
+  const release = reserveNativeClientRealm()
+  await assert.rejects(completeNativeClientRealm(release, async () => { throw new Error('cleanup failed') }), /cleanup failed/u)
+  assert.throws(() => reserveNativeClientRealm(), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'NATIVE_CLIENT_REALM_BUSY')
+    return true
+  })
+  await completeNativeClientRealm(release, async () => {})
+  const releaseAfterSuccessfulSettlement = reserveNativeClientRealm()
+  releaseAfterSuccessfulSettlement()
+})
+
+test('service-reported cancellation after dispatch stays unknown with the prompt request id', () => {
+  const classified = classifyRemoteWriteFailure({ code: 'gateway/cancelled', message: 'cancelled after invocation' })
+  assert.equal(classified.kind, 'cancelled')
+  assert.deepEqual(nativeWriteFailure(classified), {
+    kind: 'unknown',
+    code: 'NATIVE_OPERATION_CANCELLED_AFTER_DISPATCH',
+    message: 'The official call was cancelled after it entered the dispatch path.',
+  })
+  assert.deepEqual(nativePromptWriteFailure(classified, 'request-1'), {
+    kind: 'unknown',
+    code: 'NATIVE_OPERATION_CANCELLED_AFTER_DISPATCH',
+    message: 'The official prompt call was cancelled after it entered the dispatch path.',
+    requestId: 'request-1',
+  })
+})
+
+test('abortable observes an already-started callback before rejecting', async () => {
+  const controller = new AbortController()
+  controller.abort(new Error('closed'))
+  const callback = Promise.reject(new Error('callback rejection'))
+  await assert.rejects(abortable(callback, controller.signal), /closed/u)
+  await new Promise(resolve => setTimeout(resolve, 0))
+})
+
+test('production continued receiver follows both official fact faces', () => {
+  const generation = { id: 1 }
+  const generationListeners = new Set<() => void>()
+  const factListeners = new Set<() => void>()
+  const facts = {
+    active: [{ callId: 'call-1', questions: [{ id: 'q1', question: 'continue?' }], state: 'continued' as const }],
+    settled: [] as string[],
+    queued: false,
+  }
+  const source = {
+    getSnapshot: () => generation as object | undefined,
+    subscribe(listener: () => void): () => void {
+      generationListeners.add(listener)
+      return () => { generationListeners.delete(listener) }
+    },
+  }
+  const binding = {}
+  const handle = {
+    sessionId: 'session-1',
+    isClosed: false,
+    bindingIdentity: () => binding,
+    isCurrentBinding: () => true,
+    continuedCalls: () => facts.active,
+    continuedEligible: (callId: string) => facts.active.some(call => call.callId === callId && call.state === 'continued')
+      && !facts.settled.includes(callId) && !facts.queued,
+    observeOfficialQuestionFacts(listener: () => void): () => void {
+      factListeners.add(listener)
+      listener()
+      return () => { factListeners.delete(listener) }
+    },
+  }
+  const notifyFacts = (): void => { for (const listener of [...factListeners]) listener() }
+  const handles = new Set([handle])
+  const offers: AbortController[] = []
+  const receiver = createNativeContinuedQuestionReceiver({
+    generation: source,
+    handles,
+    handlesBySession: new Map([['session-1', handles]]),
+    handleListeners: new Set(),
+    isClosed: () => false,
+    onInvalidProjection: error => { throw error },
+    onOffer: reservation => { offers.push(reservation.controller); return true },
+  })
+  assert.equal(offers.length, 1)
+  facts.queued = true
+  notifyFacts()
+  assert.equal(offers[0]?.signal.aborted, true)
+  assert.equal(offers.length, 1)
+  facts.queued = false
+  notifyFacts()
+  assert.equal(offers.length, 2)
+  assert.equal(offers[1]?.signal.aborted, false)
+  facts.settled.push('call-1')
+  notifyFacts()
+  assert.equal(offers[1]?.signal.aborted, true)
+  notifyFacts()
+  assert.equal(offers.length, 2)
+  receiver.dispose()
+  assert.equal(generationListeners.size, 0)
+  assert.equal(factListeners.size, 0)
+})
+
+test('continued receiver reserves delivery before a reentrant close', () => {
+  const generation = { id: 1 }
+  let receiver: ReturnType<typeof createNativeContinuedQuestionReceiver> | undefined
+  let offeredController: AbortController | undefined
+  let notifyFacts: (() => void) | undefined
+  let continued = false
+  const source = {
+    getSnapshot: () => generation as object | undefined,
+    subscribe: () => () => {},
+  }
+  const binding = {}
+  const handle = {
+    sessionId: 'session-1',
+    isClosed: false,
+    bindingIdentity: () => binding,
+    isCurrentBinding: () => true,
+    continuedCalls: () => continued ? [{ callId: 'call-1', questions: [], state: 'continued' as const }] : [],
+    continuedEligible: () => true,
+    observeOfficialQuestionFacts(listener: () => void): () => void {
+      notifyFacts = listener
+      return () => {}
+    },
+  }
+  const handles = new Set([handle])
+  receiver = createNativeContinuedQuestionReceiver({
+    generation: source,
+    handles,
+    handlesBySession: new Map([['session-1', handles]]),
+    handleListeners: new Set(),
+    isClosed: () => false,
+    onInvalidProjection: error => { throw error },
+    onOffer: reservation => {
+      offeredController = reservation.controller
+      receiver?.dispose()
+      return true
+    },
+  })
+  continued = true
+  notifyFacts?.()
+  assert.equal(offeredController?.signal.aborted, true)
+})
+
+test('separate module instances share the same Node-realm reservation', async () => {
+  const moduleUrl = pathToFileURL(join(import.meta.dirname, '..', '..', 'src', 'app', 'remote-process', 'native-client-realm.ts')).href
+  const first = await import(`${moduleUrl}?review-copy=a`) as typeof import('../../src/app/remote-process/native-client-realm.ts')
+  const second = await import(`${moduleUrl}?review-copy=b`) as typeof import('../../src/app/remote-process/native-client-realm.ts')
+  const release = first.reserveNativeClientRealm()
+  assert.throws(() => second.reserveNativeClientRealm(), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'NATIVE_CLIENT_REALM_BUSY')
+    return true
+  })
+  release()
+  const releaseSecond = second.reserveNativeClientRealm()
+  releaseSecond()
+})

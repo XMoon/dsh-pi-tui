@@ -53,7 +53,7 @@ import { TUI_STARTUP_SERVICE } from '../startup.ts'
 import { createSessionPresentation } from './surface/session-presentation.ts'
 import { createStatusRuntime, type StatusRuntime } from './surface/status-runtime.ts'
 import { createSessionPolicyObservation } from './command/session-policy-observation.ts'
-import { createInputHistory } from './surface/input-history.ts'
+import { createInputHistory, type InputHistory } from './surface/input-history.ts'
 import { createSettingsRuntime } from './surface/settings-runtime.ts'
 import { QueueManagerController, queueManagerCommandResult } from './queue/manager.ts'
 import { createApplicationEvents, type ApplicationEventsOwner } from './surface/application-events.ts'
@@ -94,8 +94,18 @@ import { runDetached, runOwned } from '../runtime/process/tasks.ts'
 import { captureScheduleSessionSwitch, openScheduleWorkspace } from './schedule/runtime.ts'
 import { FileHistorySearchSource } from '../client/history/search.ts'
 import { createHerdrReporter } from '../client/herdr/reporter.ts'
+import { createProgramResumeReporter, createProgramResumeWithdrawalReporter, type ProgramResumeReporter } from '../client/program-resume/reporter.ts'
+import {
+  directProgramResumeCapability,
+  type ProgramResumeCapability,
+  type ProgramResumeLaunchEnvironment,
+  type ProgramResumeProfileContext,
+  type ProgramResumeWithdrawal,
+} from '../client/program-resume/target.ts'
 import { herdrSessionProjection, type HerdrResumeTarget } from '../client/herdr/session.ts'
 import { safeErrorMessage } from '../runtime/process/errors.ts'
+import type { HistorySearchReadPort } from '../runtime/history-search-read-port.ts'
+import { RemoteHistorySearchSupersededError } from '../runtime/remote/history-search-remote.ts'
 import { DraftImageStore } from '../client/media/image/draft-store.ts'
 import { DraftFileStore } from '../client/media/attachment/file-draft.ts'
 import { openExternalUrl } from '../client/url/open.ts'
@@ -123,6 +133,7 @@ import { createPromptPresenceClient, type PromptPresenceClient } from './remote/
 import { installTuiPromptTurnLatch } from './agent/turn-policy.ts'
 import { createProfileDaemonAdmin, profileDaemonAdminRun, resolveDirectDaemonAdminProfile } from '../app/remote-process/local-profile-daemon-admin.ts'
 import type { ModelSelectionDto } from '../runtime/catalog-port.ts'
+import { SupersededReadError } from '../runtime/read-error.ts'
 import { selectApplicationRuntime } from './bootstrap/runtime-selection.ts'
 import { createPresentationBridge } from './bootstrap/presentation-bridge.ts'
 import { createTaskSource } from './bootstrap/task-source.ts'
@@ -143,6 +154,7 @@ import { createSessionOwnershipCore } from '../app/session/ownership-core.ts'
 import { bindSessionRuntime } from '../app/session/runtime.ts'
 import type { LaunchWorkspaceVerdict } from './remote-process/local-workspace-equivalence.ts'
 import { createWorkspaceNextIntentOwner } from '../app/session/workspace-next-intent.ts'
+import { createRemoteHistoryOpenScope } from './remote/history-scope.ts'
 import { createSessionScopeAuthority, SessionScopeSupersededError, type LiveSessionScope } from '../app/session/scope.ts'
 import type { NavigationIntent } from '../app/session/transition.ts'
 import { bindSubmissionRuntime, type SubmissionRuntime } from '../app/submission/runtime.ts'
@@ -152,6 +164,7 @@ import { createClientExtensionMountOwner, type ClientExtensionMountOwner } from 
 import { createVisualEventSnapshotProvider, type VisualEventSnapshotProvider } from './bootstrap/visual-snapshot.ts'
 import type { SurfaceRendererMount } from '../app/surface/runtime.ts'
 import { productionTspConnector, selectRendererMount, tspRequested } from './bootstrap/renderer-selection.ts'
+import { admitProgramResume } from './program-resume-admission.ts'
 import { createTerminalOutputGate } from './bootstrap/terminal-output.ts'
 import {
   createPluginManagerWorkspacePanel,
@@ -627,6 +640,9 @@ export function applyRunnerWithRuntime(
         // closes the physical tenant through the app's ONE revalidation path
         // without changing the owner or fabricating a Session commit.
         surface.retireStaleHistorySeat()
+        // The same synchronous owner/generation invalidation retires a mounted
+        // PiTui /model panel whose captured subject is no longer current.
+        surface.retireStaleModelPicker()
       },
     })
     // Split-Client only: bind the ROOT interaction delivery to this
@@ -930,6 +946,54 @@ export function applyRunnerWithRuntime(
       }, { once: true })
       observeCurrentSession()
     }
+    /**
+     * OSC 7577 is a Client-local terminal capability. Direct proves it from the
+     * official launch snapshot/profile context; a Split Client receives the
+     * already-admitted private handoff through the in-process composition.
+     * An absent/unsupported provenance creates no reporter, no writer and no
+     * background resource. The reporter observes the SAME committed ownership
+     * source as the Herdr projection.
+     */
+    const clientProgramResume = override === undefined ? undefined : startupSettlement?.programResume
+    const programResumeCapability: ProgramResumeCapability | undefined = override === undefined
+      ? admitProgramResume(process.env, () => {
+          const profileContext = ctx.get('profileContext') as ProgramResumeProfileContext | undefined
+          const launchEnvironment = ctx.get('launchEnvironment') as ProgramResumeLaunchEnvironment | undefined
+          if (profileContext === undefined || launchEnvironment === undefined) return undefined
+          return directProgramResumeCapability({
+            profileContext,
+            launch: launchEnvironment,
+            presetId: (startup as { readonly presetId?: string }).presetId,
+            env: process.env,
+            execArgv: process.execArgv,
+            argv: process.argv,
+            execPath: process.execPath,
+            stdinIsTTY: process.stdin.isTTY === true,
+            stdoutIsTTY: process.stdout.isTTY === true,
+            platform: process.platform,
+          })
+        })
+      : clientProgramResume?.capability
+    const programResumeWithdrawal: ProgramResumeWithdrawal | undefined = override === undefined
+      ? undefined
+      : clientProgramResume?.withdrawal
+    const programResumeReporter: ProgramResumeReporter | undefined = programResumeCapability !== undefined
+      ? createProgramResumeReporter({
+          capability: programResumeCapability,
+          currentSessionId: () => ownership.currentSessionId(),
+          canWrite: () => terminalOutput.applicationOwnsTerminal(),
+          write: (frame, callback) => { notificationWriter.write(frame, callback) },
+          diag,
+        })
+      : programResumeWithdrawal === undefined
+        ? undefined
+        : createProgramResumeWithdrawalReporter({
+            withdrawal: programResumeWithdrawal,
+            canWrite: () => terminalOutput.applicationOwnsTerminal(),
+            write: (frame, callback) => { notificationWriter.write(frame, callback) },
+            diag,
+          })
+    if (programResumeReporter !== undefined) clientProgramResume?.attach(programResumeReporter)
     const surface = createSurfaceRuntime<SessionEvent>({
       tuiVersion: bundleVersion(),
       notificationPresentation,
@@ -1136,6 +1200,49 @@ export function applyRunnerWithRuntime(
      */
     const remoteSources = override === undefined ? undefined : override.presentation
     /**
+     * Feature History PR2-A: the Split Client root's process-lifetime input
+     * recall memory (absent on Direct). The SAME object is forwarded to the
+     * PiTui mount options and to the TSP connector below; the Direct branch
+     * keeps its scoped kernel and never receives one.
+     */
+    const inputRecall = override?.inputRecall
+    // SB-2: the ONE committed-Session authority is borrowed as a READ-ONLY
+    // binding. The root view owns its data across revisions/HMR; this revision
+    // only lends its getter and payload-less invalidation, and its detach is
+    // identity-fenced so an older revision cannot clear the newer binding.
+    const rootStatus = override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus
+    const statusCurrentLease = rootStatus?.bindCurrent({
+      getSessionId: () => ownership.currentSessionId(),
+      subscribe: listener => ownership.subscribeScopeInvalidation(listener),
+    })
+    if (statusCurrentLease !== undefined) {
+      lifecycleController.signal.addEventListener('abort', () => {
+        statusCurrentLease.detach()
+        // The Remote root owns its view across revisions and disposes it at the
+        // Client root. A Direct runtime's view dies with this runner.
+        if (override?.sessionBrowserStatus === undefined) rootStatus?.dispose()
+      }, { once: true })
+    }
+    /**
+     * Feature History PR2-C: the exact recall ROOT scope of this Client root —
+     * the authenticated carrier identity (Connection generation + exact binding
+     * object) plus the published Session id. The Session runtime binds it at
+     * every synchronous publication seam (including the pre-mount resume), and
+     * the seed read below re-proves the same facts before committing.
+     */
+    const recallCarrierOf = (sessionId: string | undefined): { readonly connection: unknown; readonly binding: unknown } => {
+      if (remoteSources === undefined) return { connection: undefined, binding: undefined }
+      const token = sessionId === undefined
+        ? undefined
+        : remoteSources.sessionFacts.captureTransportToken(sessionId) as { readonly binding?: unknown } | undefined
+      return {
+        connection: remoteSources.commandSource.connectionGeneration(),
+        binding: token?.binding,
+      }
+    }
+    const bindRecallScope = (owner: string | undefined): boolean =>
+      inputRecall?.bindScope({ sessionId: owner, carrier: recallCarrierOf(owner) }) ?? false
+    /**
      * The lazy Direct-only accessor: the Direct helpers below read the ONE
      * Direct runtime the selection seam constructed. On the Direct branch
      * (the only branch bootstrap selects in PR1) it is already constructed.
@@ -1249,6 +1356,9 @@ export function applyRunnerWithRuntime(
         : detachedModelSelection(backend.catalog.models.defaultSelection()),
       currentOf: (agent) => directRuntime()?.modelSelections.current(agent as Agent),
       setCurrentOf: (agent, next) => { directRuntime()?.modelSelections.select(agent as Agent, next as ModelSelection) },
+      // Only the Remote backend adopts the bounded pre-create wait (see
+      // ModelSelectionOwner); Direct keeps its abort-aware wait-all contract.
+      boundedDefaultWriteWait: remoteSources !== undefined,
     })
     const sessionRuntime = bindSessionRuntime(ownership, {
       // M3-4 PR1: the common session-runtime inputs come from the selected
@@ -1262,6 +1372,11 @@ export function applyRunnerWithRuntime(
       // M6-1/F5-B: the AUTO launch-cwd candidate's live re-proof (absent for a
       // Direct/sessionless launch proposal, whose cwd IS this Host process's).
       ...(autoWorkspaceRevalidate === undefined ? {} : { autoWorkspaceRevalidate }),
+      ...(remoteSources === undefined ? {} : {
+        isConnectionGenerationCurrent: (connectionGeneration: unknown) =>
+          connectionGeneration !== undefined
+          && Object.is(remoteSources.commandSource.connectionGeneration(), connectionGeneration),
+      }),
       surface: {
         warnRetirement: (report) => {
           // The SEMANTIC outcome decides the wording; the backend's phase labels
@@ -1302,8 +1417,11 @@ export function applyRunnerWithRuntime(
         // Phase 3B / B3-B: the publication-commit History retirement (see the
         // three `publishOwner` seams in app/session/runtime.ts).
         retireStaleHistorySeat: () => surface.retireStaleHistorySeat(),
+        // The same synchronous publication seam retires a stale PiTui /model
+        // panel before the new owner's first editable frame.
+        retireStaleModelPicker: () => surface.retireStaleModelPicker(),
         setCompletionOwner: (identity) => surface.setCompletionOwner(identity),
-        initLiveSession: (owner) => {
+        initLiveSession: (owner, readiness) => {
           // PR3-B B3 (findings C/F6): the committed owner takes the
           // presentation BEFORE its first frame. A replaced subject's live
           // Question form AND live approval prompt are withdrawn from the modal
@@ -1318,22 +1436,33 @@ export function applyRunnerWithRuntime(
             // ingress — never a Direct Agent read. Absent remote sources
             // (a non-Remote selection without a Direct attachment) stay the
             // M3-2 staging no-op.
-            if (remoteSources === undefined) return Promise.resolve()
+            if (remoteSources === undefined) {
+              readiness?.notReady('remote live surface sources are unavailable')
+              return Promise.resolve()
+            }
             const sessionId = selectedRuntime.owners.sessionId(owner)
-            return initRemoteLiveSurface(sessionId)
+            return initRemoteLiveSurface(sessionId, readiness)
           }
           return presentation.initLiveSession(agent)
         },
-        refreshLiveCatalog: (owner) => {
+        refreshLiveCatalog: (owner, readiness) => {
           const agent = directAgentOfOwner(owner)
           // PR4 §2.2: the Remote branch refreshes the catalog through the
           // command source keyed by the committed session id (the coordinator
           // target wraps it; no Direct Agent exists to resolve).
           if (agent === undefined) {
             const sessionId = selectedRuntime.owners.sessionId(owner)
-            return sessionId === undefined
-              ? Promise.resolve()
-              : command.refreshLiveCatalogById(sessionId)
+            if (sessionId === undefined) {
+              readiness?.notReady('committed Remote owner has no session id')
+              return Promise.resolve()
+            }
+            return command.refreshLiveCatalogById(sessionId).then(outcome => {
+              if (outcome === undefined) {
+                readiness?.notReady('catalog refresh unavailable')
+              } else if (outcome.kind !== 'applied') {
+                readiness?.notReady(`catalog refresh ${outcome.kind}`)
+              }
+            })
           }
           return command.refreshLiveCatalog(agent)
         },
@@ -1356,14 +1485,22 @@ export function applyRunnerWithRuntime(
           // hydration), never only at the later `initLiveSession` reconcile.
           surface.withdrawReplacedPresentation()
         },
+        bindInputRecallScope: (owner) => {
+          // PR2-C: bind the Split Client's ONE recall root to the exact
+          // publication BEFORE any renderer projects it. Direct passes no root.
+          bindRecallScope(owner)
+        },
         beginInputHistoryScope: (owner) => {
-          // The editor-recall scope of the owner this commit section publishes
-          // or creates: the owner's hydration reseeds ↕ recall from its
-          // session-scoped disk rows afterwards, while a submission accepted in
-          // between has its own append ordered behind the transition (submit
-          // FIFO turn + ensureSession), so the row can land after that read.
-          // Recording the scope-bound temporary submissions lets the reseed
-          // reconcile them instead of dropping them (PiTui editor history).
+          // The editor-recall projection of the owner this commit section
+          // publishes or creates. On Direct the owner's hydration reseeds ↕
+          // recall from its session-scoped disk rows afterwards, while a
+          // submission accepted in between has its own append ordered behind the
+          // transition (submit FIFO turn + ensureSession), so the row can land
+          // after that read; recording the scope-bound temporary submissions
+          // lets the reseed reconcile them instead of dropping them (PiTui
+          // editor history). The Split Client's root scope was bound above; the
+          // renderer only retires its outgoing browse bookmark and re-projects
+          // the (already scoped) list.
           surface.display.beginInputHistoryScope(owner)
         },
         dropOutgoingActiveDraft: () => {
@@ -1424,6 +1561,7 @@ export function applyRunnerWithRuntime(
       },
       isScopeCurrent: (scope) => sessionScope.isCurrent(scope),
       captureScope: () => sessionScope.capture(),
+      captureLiveScope: () => sessionScope.captureLive(),
       diag,
     })
     // The fatal startup catch reaches the ONE memoized retirement through this
@@ -1526,7 +1664,11 @@ export function applyRunnerWithRuntime(
           // Opening the official stream can itself fail closed (for example a
           // replaced Remote Connection generation): that is an unavailable
           // membership, never a crash and never an empty Workspace.
-          facts = backend.sessionWorkspaceFacts.followWorkspaces(lifecycleController.signal)
+          // The startup `-c` pairing is a ONE-SHOT decision: it must never adopt
+        // a replacement generation's membership, so it requests the explicit
+        // single-generation contract even though the Browser defaults to the
+        // recovering one.
+        facts = backend.sessionWorkspaceFacts.followWorkspaces(lifecycleController.signal, 'single-generation')
           const first = await facts[Symbol.asyncIterator]().next()
           if (first.done !== true && first.value.type === 'baseline') baseline = first.value.items
         } catch (error) {
@@ -1718,6 +1860,7 @@ export function applyRunnerWithRuntime(
       currentPreset,
       sessionBlank,
       currentWorkingFromLog,
+      observeWorkingTurnBoundary,
       seedWorkingFold,
       invalidateWorkingFold,
     } = createSessionStartupHelpers({
@@ -1994,18 +2137,18 @@ export function applyRunnerWithRuntime(
       initialSkills = resolution.skills
       surfaceNotice = resolution.notice
     }
-    // Ctrl+R input-history search AND the cold cross-cwd session-recall
-    // reader: ONE Client-local FileHistorySearchSource instance per
-    // composition. It is constructed here (before the presentation owner) so
-    // the SAME object backs both the History panel source and the editor
-    // hydration seed; never a second reader authority.
-    const historySearchSource = new FileHistorySearchSource({
-      dshHome: dshHome(process.env),
-      // A RESOLVER, not a snapshot: the all-scope search must see the newest
-      // known cwds (sessions created/switched after startup).
-      knownCwds: () => history.knownCwds(),
-      diagnostics: event => diag.warn('history source diagnostic', { ...event }),
-    })
+    // Feature History PR2-B: the file-backed input-history owner and Ctrl+R
+    // source are the DIRECT backend's contract only. The Split Client has no
+    // JSONL writer, dedupe anchor, known-cwd set or file read; its ↑/↓ recall
+    // is the process memory and Ctrl+R is the Host accepted-history read. The
+    // owner is constructed here (before the presentation owner) so the SAME
+    // object backs both the Direct History panel source and the hydration seed.
+    // Late-bound Direct-only file owners: their construction needs the live
+    // surface/status/cwd, which are created later in this composition. The
+    // presentation capability below only closes over these slots; on the Split
+    // Client both stay undefined and no file capability is injected at all.
+    let history: InputHistory | undefined
+    let historySearchSource: FileHistorySearchSource | undefined
     // A5b-1: the live-session presentation owner (main transcript/stats folds,
     // the main presentation target, the generation reset and the ONE cold
     // hydration path) is constructed here, where its folds used to live.
@@ -2047,25 +2190,39 @@ export function applyRunnerWithRuntime(
         markContextDirty: () => status.markContextDirty(),
         refreshContextMeasurement: (reason: ContextMeasureReason) => status.refreshContextMeasurement(reason),
       },
-      history: {
-        rememberCwd: (cwd) => history.rememberCwd(cwd),
-        currentCwd: () => status.sessionCwd(),
-        records: (cwd) => history.records(cwd),
-        setLastContent: (content) => history.setLastContent(content),
-        readSessionRecall: (sessionId, signal) => historySearchSource.readSessionRecall(sessionId, signal),
-      },
+      // The Direct-only file capability is late-bound to the owners created
+      // after the surface/status/cwd exist. On the Split Client this property
+      // is absent, so hydration never remembers a cwd, reads a file or
+      // schedules a cold recall.
+      ...(override === undefined ? {
+        history: {
+          rememberCwd: (dir) => {
+            if (history === undefined) throw new Error('the Direct input-history owner is not constructed')
+            history.rememberCwd(dir)
+          },
+          currentCwd: () => status.sessionCwd(),
+          records: (dir) => {
+            if (history === undefined) throw new Error('the Direct input-history owner is not constructed')
+            return history.records(dir)
+          },
+          setLastContent: (content) => {
+            if (history === undefined) throw new Error('the Direct input-history owner is not constructed')
+            history.setLastContent(content)
+          },
+          // The cold cross-cwd session recall read is the DIRECT backend's
+          // contract only; the Split Client has no file capability at all.
+          readSessionRecall: (sessionId, signal) => {
+            if (historySearchSource === undefined) throw new Error('the Direct history source is not constructed')
+            return historySearchSource.readSessionRecall(sessionId, signal)
+          },
+        },
+      } : {}),
       // The exact ownership fence for the asynchronous cold recall read. The
-      // generation is captured before the read and re-checked after it; on the
-      // Remote branch the transport token adds the Connection/binding identity.
+      // generation is captured before the read and re-checked after it.
       currentness: {
         captureGeneration: () => ownership.generation(),
         isStillCurrent: (sessionId, generation) =>
           ownership.currentSessionId() === sessionId && ownership.generation() === generation,
-        ...(remoteSources === undefined ? {} : {
-          captureTransportToken: (sessionId) => remoteSources.sessionFacts.captureTransportToken(sessionId),
-          isTransportTokenCurrent: (sessionId, token) =>
-            remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token),
-        }),
       },
       commands: { register: () => command.register({ snapshot: initialSnapshot, skills: initialSkills }) },
       submission: { clearPending: () => submission.clearPending() },
@@ -2191,6 +2348,268 @@ export function applyRunnerWithRuntime(
       remoteInitRetryHandle?.dispose()
       remoteInitRetryHandle = undefined
     }
+    /**
+     * PR2-C: the ONE cancellable Host recall-seed flight of the current Remote
+     * scope. A `loading` Host answer retries with 1s/2s/4s/8s… capped at 10s;
+     * `ready` commits the merged projection, and any terminal/fault answer
+     * stops the flight. The timer belongs to the same flight and is cancelled
+     * with it by scope replacement, carrier rollover or disposal.
+     */
+    let recallSeedAbort: AbortController | undefined
+    let recallSeedFlight = 0
+    /** Optional Directory admission is fenced separately from the Session seed. */
+    let recallBorrowAbort: AbortController | undefined
+    let recallBorrowGeneration = 0
+    let recallRecoveryPending = false
+    /** One deferred reproof, consumed by the next seed admission. */
+    let recallReseedAfterFlight = false
+    let recallSeedGenerationUnsubscribe: (() => void) | undefined
+    let remoteDirectoryPreference: {
+      readonly capture: ReturnType<typeof createRemoteHistoryOpenScope>
+      readonly unsubscribeCapture: () => void
+      readonly unsubscribePreference: () => void
+    } | undefined
+    const retireRemoteDirectoryPreference = (reseat = true): void => {
+      const lease = remoteDirectoryPreference
+      if (lease === undefined) return
+      remoteDirectoryPreference = undefined
+      const revoked = inputRecall?.revokeDirectory(false) === true
+      lease.unsubscribePreference()
+      lease.unsubscribeCapture()
+      lease.capture.dispose()
+      if (revoked && reseat && !cleanedUp) surface.display.reseedInputRecall()
+    }
+    const cancelRemoteRecallSeed = (reseat = true): void => {
+      retireRemoteDirectoryPreference(reseat)
+      recallBorrowAbort?.abort()
+      recallBorrowAbort = undefined
+      recallSeedAbort?.abort()
+      recallSeedAbort = undefined
+    }
+    /**
+     * A measured recovery invalidates BOTH an installed borrow and an admission
+     * still in flight, without cancelling the original Session seed. Only the
+     * current ACK may admit one fresh reproof.
+     */
+    const invalidateRecallBorrowForRecovery = (): void => {
+      recallBorrowGeneration += 1
+      recallBorrowAbort?.abort()
+      recallBorrowAbort = undefined
+      retireRemoteDirectoryPreference()
+      recallRecoveryPending = true
+      recallReseedAfterFlight = true
+    }
+    const waitRecallRetry = async (delayMs: number, signal: AbortSignal): Promise<void> => {
+      signal.throwIfAborted()
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort)
+          resolve()
+        }, delayMs)
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          reject(signal.reason instanceof Error ? signal.reason : new Error('session recall retry aborted'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+    const isAcceptedHostInput = (event: unknown): boolean => {
+      if (typeof event !== 'object' || event === null) return false
+      const record = event as { readonly type?: unknown; readonly data?: unknown }
+      if (record.type === 'turn/start') return true
+      if (record.type !== 'user/message' && record.type !== 'agent/inbox/spliced') return false
+      if (typeof record.data !== 'object' || record.data === null) return false
+      const data = record.data as { readonly source?: { readonly kind?: unknown }; readonly inserted?: unknown }
+      if (record.type === 'user/message') return data.source?.kind === 'user'
+      return Array.isArray(data.inserted) && data.inserted.some(item =>
+        typeof item === 'object' && item !== null
+        && (item as { readonly source?: { readonly kind?: unknown } }).source?.kind === 'user')
+    }
+    const scheduleRemoteRecallSeed = (sessionId: string): void => {
+      const port = remoteSources?.historySearch as HistorySearchReadPort | undefined
+      const sessionFacts = remoteSources?.sessionFacts
+      if (inputRecall === undefined || port === undefined || sessionFacts === undefined
+        || cleanedUp || lifecycleController.signal.aborted) return
+      if (recallRecoveryPending) {
+        recallReseedAfterFlight = true
+        return
+      }
+      cancelRemoteRecallSeed()
+      // A deferred reproof from a refold or an in-flight acceptance is consumed
+      // by THIS admission, never scheduled again when the old flight settles.
+      recallReseedAfterFlight = false
+      const flight = ++recallSeedFlight
+      const ownerGeneration = ownership.generation()
+      const carrier = recallCarrierOf(sessionId)
+      const borrowGeneration = recallBorrowGeneration
+      const acceptedEpoch = inputRecall.hostAcceptanceEpoch()
+      const controller = new AbortController()
+      recallSeedAbort = controller
+      const signal = AbortSignal.any([controller.signal, lifecycleController.signal])
+      // The ORIGINAL Session seed keeps the existing same-scope merge contract:
+      // owner/carrier currentness only. Acceptance disqualifies only the OPTIONAL
+      // directory borrow below, never already-admitted Host history.
+      const isOwnerCurrent = (): boolean => !cleanedUp
+        && ownership.currentSessionId() === sessionId
+        && ownership.generation() === ownerGeneration
+        && Object.is(recallCarrierOf(sessionId).connection, carrier.connection)
+        && Object.is(recallCarrierOf(sessionId).binding, carrier.binding)
+      const isBorrowCurrent = (): boolean => isOwnerCurrent()
+        && recallBorrowGeneration === borrowGeneration
+        && acceptedEpoch === 0
+        && inputRecall.hostAcceptanceEpoch() === acceptedEpoch
+        && sessionFacts.mainViewRetained(sessionId)
+      const isCurrent = (): boolean => isOwnerCurrent()
+        && recallSeedAbort === controller
+        && flight === recallSeedFlight
+      runDetached('remote session recall seed', async () => {
+        let retryMs = 1000
+        let directoryCapture: ReturnType<typeof createRemoteHistoryOpenScope> | undefined
+        let unsubscribeDirectory: (() => void) | undefined
+        let borrowController: AbortController | undefined
+        try {
+          for (;;) {
+            const answer = await port.readSessionRecall({ sessionId }, signal)
+            signal.throwIfAborted()
+            if (!isCurrent()) return
+            if (answer.kind === 'ready') {
+              // A ready answer that addresses another Session is never used.
+              if (answer.sessionId !== sessionId) {
+                diag.error('remote session recall answered for another Session', {})
+                return
+              }
+              inputRecall.applySeed(answer.items, sessionId)
+              surface.display.reseedInputRecall()
+              if (answer.items.length === 0 && port.readBlankDirectoryRecall !== undefined && isBorrowCurrent()) {
+                borrowController = new AbortController()
+                recallBorrowAbort = borrowController
+                const borrowSignal = AbortSignal.any([signal, borrowController.signal])
+                directoryCapture = createRemoteHistoryOpenScope({
+                  sessionId,
+                  isScopeCurrent: isBorrowCurrent,
+                  sessionFacts,
+                  workspaceFacts: backend.sessionWorkspaceFacts,
+                  workspaceIntent: undefined,
+                  inputRecall,
+                  diag,
+                })
+                const capture = directoryCapture
+                await new Promise<void>((resolve, reject) => {
+                  const cleanup = (): void => {
+                    borrowSignal.removeEventListener('abort', onAbort)
+                    unsubscribeDirectory?.()
+                    unsubscribeDirectory = undefined
+                  }
+                  const onAbort = (): void => {
+                    cleanup()
+                    reject(borrowSignal.reason instanceof Error ? borrowSignal.reason : new Error('directory recall capture aborted'))
+                  }
+                  const settled = (): void => {
+                    const state = capture.directory()
+                    // Only `directory-checking` is a pending state. A terminal
+                    // unavailable reason must settle the wait, not hold the
+                    // flight and its observations until an unrelated abort.
+                    if (!state.available && state.reason === 'directory-checking' && capture.isCurrent()) return
+                    cleanup()
+                    resolve()
+                  }
+                  borrowSignal.addEventListener('abort', onAbort, { once: true })
+                  unsubscribeDirectory = capture.subscribe(settled)
+                  settled()
+                })
+                if (!isCurrent() || !capture.isCurrent()) return
+                const cwd = capture.directory().cwd
+                if (cwd === undefined) return
+                for (;;) {
+                  const directory = await port.readBlankDirectoryRecall({ sessionId, cwd }, borrowSignal)
+                  borrowSignal.throwIfAborted()
+                  if (!isCurrent() || !capture.isCurrent()) return
+                  if (directory.kind === 'ready') {
+                    if (directory.sessionId !== sessionId || directory.cwd !== cwd) {
+                      diag.error('remote blank directory recall answered for another scope', {})
+                      return
+                    }
+                    const unsubscribeCapture = capture.subscribe(() => {
+                      if (!capture.isCurrent() && inputRecall.revokeDirectory(false)) {
+                        surface.display.reseedInputRecall()
+                      }
+                    })
+                    const unsubscribePreference = inputRecall.subscribe(() => {
+                      if (inputRecall.directoryPreference() === undefined) retireRemoteDirectoryPreference(false)
+                    })
+                    remoteDirectoryPreference = { capture, unsubscribeCapture, unsubscribePreference }
+                    directoryCapture = undefined
+                    if (!isCurrent() || !isBorrowCurrent() || !capture.isCurrent()) return
+                    inputRecall.applyDirectory(directory.items, sessionId, cwd)
+                    if (recallBorrowAbort === borrowController) recallBorrowAbort = undefined
+                    surface.display.reseedInputRecall()
+                    return
+                  }
+                  if (directory.kind !== 'loading') return
+                  await waitRecallRetry(retryMs, borrowSignal)
+                  retryMs = Math.min(retryMs * 2, 10_000)
+                }
+              }
+              return
+            }
+            if (answer.kind !== 'loading') {
+              // Terminal incomplete/unavailable/missing capability: stop
+              // silently (an older Host is not an error-spam path).
+              diag.debug('remote session recall stopped', { reason: answer.kind })
+              return
+            }
+            await waitRecallRetry(retryMs, signal)
+            retryMs = Math.min(retryMs * 2, 10_000)
+          }
+        } catch (error) {
+          if (signal.aborted || error instanceof RemoteHistorySearchSupersededError) return
+          diag.warn('remote session recall read failed', { session: sessionId, error: safeErrorMessage(error) })
+        } finally {
+          const reproofNeeded = recallReseedAfterFlight && recallSeedAbort === controller
+          if (recallSeedAbort === controller) recallSeedAbort = undefined
+          if (recallBorrowAbort === borrowController) recallBorrowAbort = undefined
+          unsubscribeDirectory?.()
+          directoryCapture?.dispose()
+          if (reproofNeeded && !cleanedUp && ownership.currentSessionId() === sessionId
+            && ownership.generation() === ownerGeneration) scheduleRemoteRecallSeed(sessionId)
+        }
+      }, { diag, sessionId: () => sessionId })
+    }
+    const ensureRemoteRecallGenerationWatch = (): void => {
+      if (remoteSources === undefined || recallSeedGenerationUnsubscribe !== undefined) return
+      recallSeedGenerationUnsubscribe = remoteSources.commandSource.subscribeConnectionGeneration(() => {
+        const sessionId = ownership.currentSessionId()
+        if (cleanedUp || lifecycleController.signal.aborted) return
+        // A carrier rollover is a DIFFERENT scope even while sessionless: the
+        // old carrier's local rows and the mounted mirror are discarded before
+        // the new generation is read (never inferred same Host).
+        const rebound = bindRecallScope(sessionId)
+        if (rebound) {
+          recallBorrowGeneration += 1
+          recallRecoveryPending = false
+          surface.display.resetInputRecallScope()
+        }
+        if (sessionId !== undefined && remoteIngressHandle !== undefined) scheduleRemoteRecallSeed(sessionId)
+      })
+    }
+    ensureRemoteRecallGenerationWatch()
+
+    /** Release the recall generation subscription without letting a throwing
+     *  surface disposer truncate the remaining owner teardown. */
+    const retireRemoteRecallGenerationWatch = (): void => {
+      const unsubscribe = recallSeedGenerationUnsubscribe
+      recallSeedGenerationUnsubscribe = undefined
+      if (unsubscribe === undefined) return
+      try {
+        unsubscribe()
+      } catch (error) {
+        try {
+          diag.error('session recall generation unsubscribe failed', { error: safeErrorMessage(error) })
+        } catch {
+          // No lower sink.
+        }
+      }
+    }
     const disposeRemoteLiveSurface = (): void => {
       // H1: a retired Remote live surface (owner switch, generation rollover,
       // watch re-init, teardown) no longer proves the Host Agent state. Stop
@@ -2199,6 +2618,14 @@ export function applyRunnerWithRuntime(
       // old watch is still the authority (never a fabricated `idle`).
       herdrReporter?.setQualified(false)
       disposeRemoteInitRetry()
+      cancelRemoteRecallSeed()
+      recallBorrowGeneration += 1
+      recallRecoveryPending = false
+      recallReseedAfterFlight = false
+      // Keep the generation observer alive across owner/init replacement: it
+      // IS the root's rollover signal. It is released only at the final
+      // lifecycle abort, where the same disposal also runs.
+      if (lifecycleController.signal.aborted) retireRemoteRecallGenerationWatch()
       retireRemoteProgressGeneration()
       remoteIngressHandle?.dispose()
       remoteIngressHandle = undefined
@@ -2254,7 +2681,14 @@ export function applyRunnerWithRuntime(
             remoteRefoldPending = false
             const handle = remoteIngressHandle
             const sessionId = ownership.currentSessionId()
-            if (cleanedUp || handle === undefined || sessionId === undefined) return
+            const refoldOwner = ownership.owner()
+            const refoldGeneration = ownership.generation()
+            if (cleanedUp || handle === undefined || sessionId === undefined || refoldOwner === undefined) return
+            // A recovery reconcile can reveal facts the early Session seed
+            // never saw. Invalidate an INSTALLED borrow and any pending borrow
+            // admission now; the original Session seed merge stays intact.
+            // A paging reconcile must not revoke a valid borrow.
+            if (remoteRefoldRequest.measure) invalidateRecallBorrowForRecovery()
             // The old window's working-fold proof is VOID: rehydrateFromWindow
             // re-seeds it from the NEW window's fold.
             invalidateWorkingFold()
@@ -2270,6 +2704,18 @@ export function applyRunnerWithRuntime(
             if (outcome === undefined) continue
             if (handle.acknowledgeWindowRefold(outcome.proof)) {
               surface.setTranscriptSearchCoverage(outcome.hasMore ? 'loaded-history-with-more' : 'loaded-history')
+              // R3-F2: a retained ingress recovers across a Connection rollover
+              // via window refold ack rather than destructive re-init; hand the
+              // exact acknowledged transport generation to first-owner readiness
+              // (a no-op once the owner is already ready).
+              if (ownership.owner() === refoldOwner
+                && ownership.currentSessionId() === sessionId
+                && ownership.generation() === refoldGeneration) {
+                sessionRuntime.markLiveHydrateReady(refoldOwner, refoldGeneration, outcome.proof.generation)
+                backend.catalog.models.markSessionCurrent?.(sessionId)
+                recallRecoveryPending = false
+                if (recallReseedAfterFlight) scheduleRemoteRecallSeed(sessionId)
+              }
               return
             }
           }
@@ -2300,21 +2746,40 @@ export function applyRunnerWithRuntime(
     /** The newest init attempt: an older in-flight init bails before it installs
      *  an ingress, so two attempts can never become two publishers. */
     let remoteInitAttempt = 0
-    const initRemoteLiveSurface = async (sessionId: string): Promise<void> => {
-      if (remoteSources === undefined || cleanedUp) return
+    const initRemoteLiveSurface = async (
+      sessionId: string,
+      readiness?: { notReady(reason: string): void },
+    ): Promise<void> => {
+      if (remoteSources === undefined || cleanedUp) {
+        readiness?.notReady(cleanedUp ? 'surface disposed before live hydration' : 'remote live surface sources are unavailable')
+        return
+      }
       const attempt = ++remoteInitAttempt
       disposeRemoteLiveSurface()
+      // Re-bind the root scope with the CURRENT carrier (a reconnect may have
+      // replaced it) before this init reads anything.
+      ensureRemoteRecallGenerationWatch()
+      if (bindRecallScope(sessionId)) surface.display.resetInputRecallScope()
       // §6.5 lifecycle fence (subscribe side): the token is captured BEFORE
       // the hydrate await; a superseded owner (switch/new/fork or a same-id
       // rollover — every commit shape bumps the generation) must not install
       // its ingress over the newer owner's surface.
       const initGeneration = ownership.generation()
       const hydrate = await presentation.initLiveRemoteSession(sessionId)
-      if (cleanedUp) return
+      if (cleanedUp) {
+        readiness?.notReady('surface disposed during live hydration')
+        return
+      }
       // A newer attempt (a same-id owner commit, another retry) superseded this
       // one while it hydrated: it must not install anything.
-      if (attempt !== remoteInitAttempt) return
-      if (ownership.currentSessionId() !== sessionId || ownership.generation() !== initGeneration) return
+      if (attempt !== remoteInitAttempt) {
+        readiness?.notReady('live hydration attempt was superseded')
+        return
+      }
+      if (ownership.currentSessionId() !== sessionId || ownership.generation() !== initGeneration) {
+        readiness?.notReady('live owner changed during hydration')
+        return
+      }
       // An uncommitted hydrate means either a superseded owner (fenced above)
       // or an unavailable transport. The latter must NOT complete as a healthy
       // init: without a transcript and without an ingress, only an unrelated
@@ -2322,6 +2787,7 @@ export function applyRunnerWithRuntime(
       // retry instead (plan §2.2/§2.5: an explicit not-ready state completed by
       // a real signal, never a poll).
       if (hydrate === undefined) {
+        readiness?.notReady('remote live hydration was not committed')
         const liveGeneration = remoteSources.commandSource.connectionGeneration()
         if (liveGeneration === undefined) {
           // The transport is absent right now: wait for the OFFICIAL generation.
@@ -2368,6 +2834,20 @@ export function applyRunnerWithRuntime(
       })
       remoteIngressHandle = remoteSources.liveIngress.subscribe(sessionId, {
         onDurableEvent: (id, event) => {
+          if (id === sessionId && isAcceptedHostInput(event)) {
+            if (inputRecall?.revokeDirectory() === true) surface.display.reseedInputRecall()
+            if (inputRecall?.takeReseedNeeded() === true) {
+              // Do not cancel an original Host seed just because acceptance
+              // landed: it still owns legitimate older rows. Let it settle,
+              // then run exactly one replacement read with the new facts.
+              if (recallSeedAbort === undefined) scheduleRemoteRecallSeed(sessionId)
+              else recallReseedAfterFlight = true
+            }
+          }
+          // The discardable working fold advances FIRST: the SAME event's
+          // matched compaction settle (inside routeSessionEvent) must observe
+          // the live turn boundary synchronously, not a stale hydrate value.
+          observeWorkingTurnBoundary(id, event)
           surface.routeSessionEvent({ id }, event as SessionEvent)
           // The live routing just handled (and measured) this event: record the
           // measure boundary so a later window reconcile never re-measures one
@@ -2408,6 +2888,7 @@ export function applyRunnerWithRuntime(
           if (changedKeys.includes('title') || changedKeys.includes('goal') || changedKeys.includes('todos')) {
             presentation.applySessionCurrentFacts(id)
           }
+          if (changedKeys.includes('modelSelection')) backend.catalog.models.markSessionCurrent?.(id)
           status.refresh()
           status.updateWelcomeCard()
           // The effective working directory owns the OSC 0 identity fallback:
@@ -2435,6 +2916,19 @@ export function applyRunnerWithRuntime(
           requestRemoteWindowRefold(id, reason)
         },
       }, { revision: hydrate.revision, transportToken: hydrate.transportToken })
+      const hydratedOwner = ownership.owner()
+      const hydratedConnGen = remoteSources.commandSource.connectionGeneration()
+      if (hydratedOwner !== undefined
+        && ownership.currentSessionId() === sessionId
+        && ownership.generation() === initGeneration
+        && hydratedConnGen !== undefined
+        && remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, hydrate.transportToken)) {
+        sessionRuntime.markLiveHydrateReady(hydratedOwner, initGeneration, hydratedConnGen)
+        // Projection faces have no public generation watermark and can retain
+        // pre-reset values during reconnect. This fenced official hydration is
+        // the model catalog's proof that the current binding may answer again.
+        backend.catalog.models.markSessionCurrent?.(sessionId)
+      }
       // S3-R0: the Remote ingress now owns event delivery for this committed
       // owner (it is subscribed and its own hydrate→subscribe gap recovery is
       // armed), so the opening journal's pre-commit buffering window is OVER.
@@ -2443,6 +2937,9 @@ export function applyRunnerWithRuntime(
       // already live, so nothing merges the cut) — a real lost-event window that
       // a reconnect's fresh generation can land in.
       surface.openingJournal.close(sessionId)
+      // PR2-C: the post-hydration detached recall-seed tail. Same-scope local
+      // recall stays available while this read is in flight.
+      scheduleRemoteRecallSeed(sessionId)
       // R2 §7.1/§7.2/§7.3: the Remote terminal-progress authority. The Host
       // evidence stream is the ONLY writer of the main interval on this branch
       // (the durable ingress above keeps feeding the transcript and is gated
@@ -2673,6 +3170,7 @@ export function applyRunnerWithRuntime(
       // surface getter.
       acpPresentation: () => surface.acpPresentation,
               sessionBrowserPresentation: () => surface.sessionBrowserPresentation,
+      sessionBrowserStatus: () => override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus,
       presetPresentation: () => surface.presetPresentation,
       // PR3-A: registration/refresh failures are background-reachable under a
       // read-only TSP renderer; the notice goes through the display seam.
@@ -2805,6 +3303,10 @@ export function applyRunnerWithRuntime(
       backend: {
         kind: selectedRuntime.kind,
         sessionReader: backend.sessionReader,
+        // Session Workspace PR2: the SAME selected backend's official
+        // committed-Markdown read port `/transcript` already consumes. The
+        // read-only Reader never wraps, caches or re-formats it here.
+        sessionMarkdown: backend.sessionMarkdown,
         // PR-5/MAC-09 v2: the official CUA access port and the official
         // Plugin Manager roster the Settings Computer Use page reuses.
         cuaAccess: backend.cuaAccess,
@@ -2864,6 +3366,24 @@ export function applyRunnerWithRuntime(
       session: {
         workspaceNextIntent,
         ensureSession: () => sessionRuntime.ensureSession(),
+        // The COMPLETE navigation-pending observation for UX admission: an
+        // accepted /new still in its pre-gate Workspace resolution, a queued or
+        // executing transition, and an in-transition barrier. `gate.busy`
+        // alone would miss the accepted-intent window.
+        navigationPending: () => ownership.gate.pending || ownership.barrier.inTransition,
+        ...(remoteSources === undefined ? {} : {
+          activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
+          supersedeFirstActivation: (reason) => sessionRuntime.supersedeFirstActivation(reason),
+          // The READ-ONLY first-activation pending fact the shared `/model`
+          // command admission consumes (Remote only; Direct has no activation).
+          isFirstActivationPending: () => sessionRuntime.isFirstActivationPending(),
+          onLiveCatalogApplied: (generation, connectionGeneration) => {
+            const owner = ownership.owner()
+            if (owner !== undefined && ownership.generation() === generation && connectionGeneration !== undefined) {
+              sessionRuntime.markLiveCatalogReady(owner, generation, connectionGeneration)
+            }
+          },
+        }),
         awaitWorkspacePreflight: () => sessionRuntime.awaitWorkspacePreflight(),
         // M6-1/F5-B (review P2): the create-side AUTO evidence check the `/new`
         // path consults at its own consumption boundary.
@@ -2877,6 +3397,7 @@ export function applyRunnerWithRuntime(
         // second epoch counter.
         isNavigationCurrent: (expected) => sessionRuntime.isNavigationCurrent(expected),
         transitionTo: (steps) => sessionRuntime.transitionTo(steps),
+        transitionToActualId: (steps) => sessionRuntime.transitionTo(steps),
       },
       status: {
         forceContextMeasurement: () => status.forceContextMeasurement(),
@@ -2990,6 +3511,9 @@ export function applyRunnerWithRuntime(
       // and the sink, so no new local input can slip in).
       requestClientReload: createClientReloadCommandRequest({
         facts: {
+          // Windows reload is DEFERRED_BY_OWNER (2026-11-27): the reexec spawn
+          // context cannot start a replacement; refuse before any intent/teardown.
+          supported: () => process.platform !== 'win32',
           capable: () => startupSettlement?.requestClientReload !== undefined && remoteSources !== undefined,
           ready: () => !cleanedUp && !lifecycleController.signal.aborted,
           draftText: () => surface.composer.getDraft(),
@@ -3169,6 +3693,12 @@ export function applyRunnerWithRuntime(
       model: {
         selection: () => model.selected.current,
         currentOf: (agent) => model.currentOf(agent),
+        ...(remoteSources === undefined ? {} : {
+          effectiveSelection: (sessionId: string) => detachedModelSelection(
+            backend.catalog.models.displaySessionSelection?.(sessionId),
+          ),
+          displayEffort: (selection) => backend.catalog.models.displayEffort?.(selection),
+        }),
         defaultSelection: () => model.currentDefault(),
         defaultUnavailable: () => model.defaultUnavailable(),
         marker: () => model.currentMarker(),
@@ -3195,6 +3725,28 @@ export function applyRunnerWithRuntime(
         },
       }),
     })
+    if (override === undefined) {
+      // Feature History PR2-B: the file-backed owner and Ctrl+R source are the
+      // DIRECT backend's contract only. The Split Client has no JSONL writer,
+      // dedupe anchor, known-cwd set or file read; its ↑/↓ recall is the
+      // process memory and Ctrl+R is the Host accepted-history read.
+      history = createInputHistory({
+        // Late-bound: the seam exists only after `surface.start`; the owner
+        // reads it inside `activateBootRecall` (a post-mount step).
+        surface: { get display() { return surface.display } },
+        clientCwd: cwd,
+        sessionCwd: () => status.sessionCwd(),
+        diag,
+        isCleanedUp: () => cleanedUp,
+      })
+      historySearchSource = new FileHistorySearchSource({
+        dshHome: dshHome(process.env),
+        // A RESOLVER, not a snapshot: the all-scope search must see the newest
+        // known cwds (sessions created/switched after startup).
+        knownCwds: () => history?.knownCwds() ?? new Map(),
+        diagnostics: event => diag.warn('history source diagnostic', { ...event }),
+      })
+    }
     // TSP-7 PR-E: arm the Permission UI owner BEFORE `bindRendererInput()`
     // can deliver the first click/key. The renderer only reaches this owner
     // through the narrow surface seam above.
@@ -3202,19 +3754,6 @@ export function applyRunnerWithRuntime(
     // M6-1 F8: the observation owner's repaint hook now points at the live
     // status runtime (declared late to avoid a creation-order cycle).
     statusRuntimeRef = status
-    // A5b-2: the client-local input-history owner (known cwds, the canonical
-    // last row and the per-session recall projection). Constructed before the
-    // mount; it only touches the display seam inside `activateBootRecall`.
-    const history = createInputHistory({
-      // Late-bound: the seam exists only after `surface.start` below; the
-      // owner reads it inside `activateBootRecall` (a post-mount step).
-      surface: { get display() { return surface.display } },
-      clientCwd: cwd,
-      sessionCwd: () => status.sessionCwd(),
-      diag,
-      isCleanedUp: () => cleanedUp,
-    })
-
     // Surface lifetime fence: every callback below can outlive the TUI
     // surface, so the guard is initialized before any refresh callback exists.
     let cleanedUp = false
@@ -3357,7 +3896,8 @@ export function applyRunnerWithRuntime(
       // The /new pre-selection: the SAME backend lifecycle port resolves the
       // Host Workspace. This bridge adds no second Workspace owner and no
       // composition-root registry query.
-      resolveWorkspace: (intent, signal) => backend.sessionLifecycle.resolveWorkspace(intent, signal),
+      resolveWorkspace: (intent, signal, capture) => backend.sessionLifecycle.resolveWorkspace(intent, signal, capture),
+      captureWorkspaceNewConversation: () => backend.sessionLifecycle.captureWorkspaceNewConversation?.(),
       create: async (options) => requireCreated(await backend.sessionLifecycle.create({ ...options, signal })),
       open: async (options) => requireOpened(await backend.sessionLifecycle.open({ ...options, signal })),
     }
@@ -3429,6 +3969,9 @@ export function applyRunnerWithRuntime(
      * failure before that assignment has nothing to retire.
      */
     let exitIntentDisposeRef: (() => void) | undefined
+    /** Remote model-directory observer, installed only after the runner's
+     *  surface wiring and released with that mounted surface. */
+    let disposeModelDirectory: (() => void) | undefined
     const surfaceLifecycle = createSurfaceLifecycle({
       diag,
       isCleanedUp: () => cleanedUp,
@@ -3446,6 +3989,7 @@ export function applyRunnerWithRuntime(
       // Late-bound: the coordinator is created beside the exit controller
       // below; a startup failure before that assignment has nothing to retire.
       disposeExitIntent: () => exitIntentDisposeRef?.(),
+      disposeModelDirectory: () => disposeModelDirectory?.(),
       disposeViewer: () => viewerRef?.dispose(),
       clearDraftImages: () => draftImages.clear(),
       clearDraftFiles: () => draftFiles.clear(),
@@ -3457,6 +4001,7 @@ export function applyRunnerWithRuntime(
       // H1: the ONE Client-local Pane reporter is released inside the same
       // ordered, non-truncating surface batch (before the mounted app dies).
       disposeHerdrReporter: () => { herdrReporter?.dispose() },
+      disposeProgramResume: () => { programResumeReporter?.dispose() },
       disposeRemoteProgressGeneration: retireRemoteProgressGeneration,
       retireOwnedSession: sessionRuntime.retireOwnedSession,
       disposeSelectedTransport,
@@ -3684,6 +4229,10 @@ export function applyRunnerWithRuntime(
       }),
       commit: ({ workStopped, hostStopRequested }) => {
         exitWorkStopped = workStopped
+        // The ONE human-exit clear: BEFORE the exit controller latches and
+        // before the generic disposal chain (which never clears). A signal,
+        // PTY EOF, fatal, HMR or Client reexec never reaches this callback.
+        programResumeReporter?.humanExit()
         requestExit(hostStopRequested === true ? { hostStopRequested: true } : undefined)
       },
       presenter: () => surface.exitChoice,
@@ -3823,6 +4372,12 @@ export function applyRunnerWithRuntime(
       },
       session: {
         ensureSession: () => sessionRuntime.ensureSession(),
+        ...(remoteSources === undefined ? {} : {
+          activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
+          capturePendingFirstActivation: (options) => sessionRuntime.capturePendingFirstActivation(options),
+          isFirstActivationPending: () => sessionRuntime.isFirstActivationPending(),
+          isFirstOwnerDegraded: () => sessionRuntime.isFirstOwnerDegraded(),
+        }),
         beginCommandSettlement: () => sessionRuntime.beginCommandSettlement(),
         abortCommandSettlement: () => sessionRuntime.abortCommandSettlement(),
         settleCommandSettlement: () => sessionRuntime.settleCommandSettlement(),
@@ -3885,11 +4440,18 @@ export function applyRunnerWithRuntime(
               initialDirectoryPath: workspaceNextIntent.snapshot().displayPath,
             })
           },
+         promptWorkspaceSelection: () => {
+           if (workspaceChooserPrompted) return
+           workspaceChooserPrompted = true
+           openRegisteredSessionBrowser?.()
+         },
        },
-      history: {
-        persist: (record) => history.persist(record),
-        persistAfterSession: (resolveSession, persist) => history.persistAfterSession(resolveSession, persist),
-      },
+      ...(history === undefined ? {} : {
+        history: {
+          persist: (record) => history.persist(record),
+          persistAfterSession: (resolve, persist) => history.persistAfterSession(resolve, persist),
+        },
+      }),
       viewer: { isViewing: () => viewer.isViewing() },
       extensions: {
         findContribution: (name) => extensionService?.commands.find(name),
@@ -3901,6 +4463,7 @@ export function applyRunnerWithRuntime(
       },
       artifacts: { start: (name, agent) => artifacts.start(name, agent) },
       shell: {
+        isAvailable: () => localShell.isAvailable(),
         capturePlacement: () => localShell.capturePlacement(),
         run: (text, ackToken, endWrite, placement) => localShell.run(text, ackToken, endWrite, placement),
         interrupt: () => localShell.interrupt(),
@@ -4277,6 +4840,10 @@ export function applyRunnerWithRuntime(
           // visual's authoritative payload. Clipboard policy stays in
           // ClientActions; the renderer only forwards the exact payload.
           copyVisual: text => clientActions.copySelection(text),
+          // Feature History PR2-A: the SAME process recall memory the PiTui
+          // branch receives, injected before the renderer selection so the TSP
+          // mount never creates a mount-local kernel on the Split Client.
+          ...(inputRecall === undefined ? {} : { inputRecall }),
         }),
         env: process.env,
       })
@@ -4350,12 +4917,25 @@ export function applyRunnerWithRuntime(
     // Direct external `./tui` entries must exist before the first surface
     // attach; later refreshes reconcile through the Plugin Manager callback.
     if (directClientExtensionActivation !== undefined) await directClientExtensionActivation
+    // The concrete seat module is deliberately loaded only on the Remote
+    // branch and never statically from the public runner facade.
+    const historySeatFactory = remoteSources === undefined
+      ? undefined
+      : (await import('../runtime/history-search-seat.ts')).createRemoteHistorySeat
     try {
       surface.start({
       // M6 UX PR1: the LIVE authoritative activity fact for the renderer-level
       // exit key rule. It is a read, never a cache, and is shared by PiTui and
       // the TSP input binding.
       events: { ...applicationEvents.events, sessionActivity: () => exitIntent.activity() },
+      ...(programResumeReporter === undefined
+        ? {}
+        : {
+            onTerminalOwnership: (owned: boolean) => {
+              if (owned) programResumeReporter.resume()
+              else programResumeReporter.suspend()
+            },
+          }),
       terminalPastedPath: pastedImageIntake,
       ...(rendererMount === undefined ? {} : { renderer: rendererMount }),
       workspaceRoot: cwd,
@@ -4369,6 +4949,13 @@ export function applyRunnerWithRuntime(
       // panel lifecycle (plan §27 — TuiApp never touches the filesystem). The
       // SAME source instance also backs the cold session-recall reader above.
       historySearchSource,
+      ...(remoteSources === undefined ? {} : { historySearchRead: remoteSources.historySearch }),
+      ...(historySeatFactory === undefined ? {} : { historySeatFactory }),
+      ...(remoteSources === undefined ? {} : { historySearchDiag: diag }),
+      // Feature History PR2-A: the Split Client's process recall memory. The
+      // surface forwards it to the PiTui mount options; Direct passes nothing
+      // and keeps its scoped kernel.
+      ...(inputRecall === undefined ? {} : { inputRecall }),
       // The durable-image read (plan M8/M10): history images resolve through
       // `ctx.attachments.readImage` only — never the draft store. The read
       // callback is a late-bound service access (AGENTS.md: never a bare
@@ -4469,7 +5056,23 @@ export function applyRunnerWithRuntime(
       // session has no Direct agent), never `agentNow()`.
       captureHistoryScope: () => {
         const scope = sessionScope.capture()
-        return { sessionId: scope.sessionId, isCurrent: () => sessionScope.isCurrent(scope) }
+        if (remoteSources === undefined) {
+          return { sessionId: scope.sessionId, isCurrent: () => sessionScope.isCurrent(scope) }
+        }
+        // The Remote branch adds the exact Host scope (the per-open cwd face and
+        // the sessionless confirmed Workspace baseline). The capture owns its
+        // subscriptions and is disposed by the seat; `isCurrent` includes the
+        // ONE SessionScopeAuthority pair.
+        const remote = createRemoteHistoryOpenScope({
+          sessionId: scope.sessionId,
+          isScopeCurrent: () => sessionScope.isCurrent(scope),
+          sessionFacts: remoteSources.sessionFacts,
+          workspaceFacts: backend.sessionWorkspaceFacts,
+          workspaceIntent: scope.sessionId === undefined ? workspaceNextIntent : undefined,
+          inputRecall,
+          diag,
+        })
+        return { sessionId: scope.sessionId, isCurrent: () => sessionScope.isCurrent(scope), remote }
       },
       // M5: a material width change refreshes the command surface (the runner
       // coalesces to its interval).
@@ -4588,6 +5191,24 @@ export function applyRunnerWithRuntime(
     // Host handshake at the top of this root — is the split Client's real
     // surface-readiness proof.
     startupSettlement?.surfaceReady()
+    // OSC 7577 starts only at the REAL mounted PiTUI boundary. The initial
+    // sample covers a startup Resume that committed before this subscription;
+    // the payload-less ownership notifications may be generation-only, so the
+    // reporter re-reads the committed id every time.
+    if (programResumeReporter !== undefined && rendererMount === undefined) {
+      if (lifecycleController.signal.aborted) {
+        programResumeReporter.dispose()
+      } else {
+        const unsubscribe = ownership.subscribeScopeInvalidation(() => { programResumeReporter.observe() })
+        let observing = true
+        lifecycleController.signal.addEventListener('abort', () => {
+          if (!observing) return
+          observing = false
+          unsubscribe()
+        }, { once: true })
+        programResumeReporter.install()
+      }
+    }
     // The mounted surface is now live. On the PiTui branch the runner borrows
     // the TuiApp reference (the surface owner keeps the lifetime); the TSP
     // renderer branch has NO TuiApp (the slot stays undefined: command
@@ -4643,7 +5264,7 @@ export function applyRunnerWithRuntime(
     // this point, so the guard keeps the cwd pool out of a live-session reseed
     // window. A fresh/sessionless start has no owner and receives the launch
     // cwd's recall seed.
-    if (ownership.currentSessionId() === undefined) history.activateBootRecall()
+    if (ownership.currentSessionId() === undefined) history?.activateBootRecall()
     // Fresh/deferred startup title: no session yet — cwd identity only. The
     // terminal-local cwd is published alongside it (OSC 7; no-op off Tern).
     status.refreshTerminalTitle()
@@ -4810,7 +5431,8 @@ export function applyRunnerWithRuntime(
               const child = viewer.read()
               if (child === undefined || child.id !== sessionId) return
               // The viewer owns the child's presentation: page the child's
-              // exact retained generation and re-fold THAT window.
+              // exact retained generation. The official publication drives the
+              // ONE refold pump; settlement alone never rebuilds the fold.
               await viewer.extendViewedChildHistory()
               return
             }
@@ -5090,6 +5712,17 @@ export function applyRunnerWithRuntime(
           backend.sessionWriter.prompt(sessionId, message, 'queue', options),
       },
     })
+    // RBS-2: normal public daemon launch eligibility is derived solely from
+    // the Client root's launch provenance and the ORIGINAL CLI/config inputs
+    // (never from `startupResumeSessionId === undefined` after a failed/missed
+    // explicit launch or from `programResume` capability).
+    const normalRemoteActivationEligible = remoteSources !== undefined
+      && startupSettlement?.normalPublicLaunch === true
+      && configuredExactSessionId === undefined
+      && sessionLaunch === undefined
+    const shouldActivateRemoteOnLaunch = normalRemoteActivationEligible
+      && ownership.currentSessionId() === undefined
+      && workspaceNextIntent.snapshot().intent !== undefined
     // The startup surface: a resumed session initializes everything; the
     // deferred path shows the pre-session invitation until the first message.
     const startupAgent = agentNow()
@@ -5109,10 +5742,12 @@ export function applyRunnerWithRuntime(
         status.refresh()
         status.refreshTerminalTitle()
         status.refreshTerminalCwd()
-        runDetached('first workspace preflight', async () => {
-          await sessionRuntime.preflightWorkspace()
-          status.updateWelcomeCard()
-        }, { diag, sessionId: () => ownership.currentSessionId() })
+        if (!shouldActivateRemoteOnLaunch) {
+          runDetached('first workspace preflight', async () => {
+            await sessionRuntime.preflightWorkspace()
+            status.updateWelcomeCard()
+          }, { diag, sessionId: () => ownership.currentSessionId() })
+        }
       }
     } else if (startupAgent !== undefined) {
       // The initial owner's catalog was prefetched before mount: no
@@ -5134,12 +5769,32 @@ export function applyRunnerWithRuntime(
     // The pre-mount snapshot installs SYNCHRONOUSLY inside registration —
     // the first terminal input cannot arrive before this call stack unwinds.
     command.register({ snapshot: initialSnapshot, skills: initialSkills })
+    if (remoteSources !== undefined) {
+      // The model directory is a mounted-surface observation, not a startup or
+      // activation barrier. Its adapter installs event subscriptions before the
+      // initial asynchronous read; this seam supplies only task ownership.
+      disposeModelDirectory = backend.catalog.models.subscribeDirectoryChanges?.(() => {
+        if (cleanedUp) return
+        status.refresh()
+        status.updateWelcomeCard()
+      }, (label, task) => {
+        runOwned(label, task, {
+          diag,
+          sessionId: () => ownership.currentSessionId(),
+          isCancellation: error => error instanceof SupersededReadError || lifecycleController.signal.aborted,
+          onResult: () => {},
+        })
+      })
+    }
     // Remote sessionless startup: the FIRST standing read waits for the Host
     // Workspace preflight to commit the confirmed WorkspaceId, then runs the
     // SAME coordinator refresh the Sessions directory actions use. Without a
     // confirmed Workspace the read stays a local incomplete projection (the
     // command surface never sends the Client cwd to the Host).
-    if (remoteSources !== undefined && ownership.currentSessionId() === undefined) {
+    // RBS-2: skip the standing refresh on normal launch activation — the
+    // activation transaction itself installs the live catalog for the actual
+    // committed owner.
+    if (remoteSources !== undefined && ownership.currentSessionId() === undefined && !shouldActivateRemoteOnLaunch) {
       runOwned('sessionless standing catalog refresh', async () => {
         await sessionRuntime.awaitWorkspacePreflight()
         // A Session committed while the preflight awaited owns the live
@@ -5380,6 +6035,55 @@ export function applyRunnerWithRuntime(
     // wiring is installed. The Question/Approval attach just below is NOT a
     // prerequisite — it owns modals, not the input projection. A no-op on the
     // PiTui branch.
+    // RBS-2: arm the ONE normal-launch Remote first-owner activation flight
+    // SYNCHRONOUSLY after command registration and event wiring and BEFORE
+    // `bindRendererInput()`, without awaiting Host IO in the startup path.
+    if (shouldActivateRemoteOnLaunch
+      && ownership.currentSessionId() === undefined
+      && !lifecycleController.signal.aborted
+      && !cleanedUp) {
+      const launchActivation = sessionRuntime.activateFirstSession('launch')
+      if (!(compatibleOtherBuild && startupSettlement?.authenticatedBuilds?.initialSurface === true)) {
+        surface.display.notify('Preparing session…', 'info')
+      }
+      runOwned('first session activation', () => launchActivation.promise, {
+        diag,
+        sessionId: () => ownership.currentSessionId(),
+        isCancellation: () => lifecycleController.signal.aborted,
+        onResult: (settled) => {
+          if (cleanedUp || lifecycleController.signal.aborted) return
+          status.updateWelcomeCard()
+          status.refresh()
+          if (settled.kind === 'ready' || settled.kind === 'superseded') return
+          // If normal launch activation refused/failed before creating a live
+          // owner while a confirmed Host Workspace exists, restore the standing
+          // catalog path once so true sessionless capability stays available.
+          if (ownership.currentSessionId() === undefined
+            && workspaceNextIntent.snapshot().intent?.kind === 'workspace-id') {
+            runOwned('refused activation standing catalog refresh', () => command.runner().refreshStandingCatalog(
+              command.runner().effectivePresetId,
+              'invalidation',
+            ), {
+              diag,
+              sessionId: () => ownership.currentSessionId(),
+              onResult: (outcome) => {
+                if (outcome !== undefined && outcome.kind === 'applied' && outcome.notice !== undefined) {
+                  surface.display.notify(outcome.notice, 'error')
+                }
+              },
+            })
+          }
+          if (settled.joinedByInput === true) return
+          surface.display.notify(settled.message, 'error')
+        },
+        onError: (error) => {
+          if (cleanedUp || lifecycleController.signal.aborted) return
+          status.updateWelcomeCard()
+          status.refresh()
+          surface.display.notify(safeErrorMessage(error), 'error')
+        },
+      })
+    }
     surface.bindRendererInput()
     // The approval/question presentation providers are A4-7 surface-owned
     // (`surface.attachInteraction`, plan §13.3/§16). The runner injects only

@@ -111,6 +111,7 @@ function setup(mode: Mode): Harness {
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
     ...sessionScopeFacts(() => agent, () => 1, skillSource as never),
     sessionPolicy: unconfiguredSessionPolicyPort(),
+    sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
     backendKind: 'remote',
     currentSessionId: 'session-a',
@@ -136,7 +137,7 @@ function setup(mode: Mode): Harness {
     commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -216,6 +217,7 @@ function setup(mode: Mode): Harness {
     beginClientWrite: () => owner.controller.beginClientWrite(),
     requestClientReload: createClientReloadCommandRequest({
       facts: {
+        supported: () => true,
         capable: () => true,
         ready: () => true,
         draftText: () => app.getDraft(),

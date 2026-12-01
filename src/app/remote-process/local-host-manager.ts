@@ -9,11 +9,8 @@
  * start`. On macOS no plist keeps the same detached path; an owned plist means
  * one verified launchd bootstrap/kickstart through the Darwin adapter. The
  * Linux `installProfileHostUnit()` and macOS `installLaunchdUnit()` are the ONLY
- * paths that create a service definition; the ONE bounded exception is
- * `prepareOwnedProfileUnitForCurrentInstall()`, which an EXPLICIT CLI
- * `start`/`restart` uses to migrate a recognized pre-existing generated unit
- * field pair to the stable Profile entry. None of them starts, stops, enables,
- * auto-restarts or migrates a Host.
+ * paths that create a service definition. They never start, stop, enable or
+ * auto-restart a Host, and never rewrite an existing definition.
  *
  * `systemctl`/`journalctl` and `/bin/launchctl` are invoked through fixed
  * argument arrays. A missing command can only affect the explicit service-
@@ -31,12 +28,10 @@
  */
 
 import { spawn } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import {
-  accessSync,
   closeSync,
   constants,
-  existsSync,
   fchmodSync,
   fsyncSync,
   linkSync,
@@ -45,7 +40,6 @@ import {
   openSync,
   readFileSync,
   realpathSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -53,11 +47,14 @@ import {
 import { userInfo } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { installedPackageRootFromEntry, LocalScopeError, type LocalScope } from './local-scope.ts'
+import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
+import { installedPackageRootFromEntry, LocalScopeError, materializeBuild, type LocalScope, type LocalScopeIdentity } from './local-scope.ts'
+import { win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
 import {
   inspectOwnedLaunchdUnit,
   startLaunchdService,
   type LaunchdAdapterDeps,
+  type LaunchdProfileFacts,
   type LaunchdUnitFacts,
 } from './local-host-launchd.ts'
 
@@ -89,7 +86,7 @@ export type SystemctlResult =
 
 /** The installed facts a managed Host start needs; the same shape the process fallback reads. */
 export interface HostStartOptions {
-  readonly scope: LocalScope
+  readonly scope: LocalScopeIdentity
   /** Installed `dist/local-host.mjs` of this same package. */
   readonly hostEntryPath: string
   /** Installed `@deepseek-ai/dsh/package.json` anchor. */
@@ -107,7 +104,6 @@ export interface UnitFacts {
   readonly profileRealpath: string
   readonly profile: string
   readonly scopeId: string
-  readonly buildId: string
   readonly nodePath: string
   readonly hostEntryPath: string
   readonly dshAnchor: string
@@ -131,8 +127,13 @@ export function selectRuntimeDir(uid: number): string | undefined {
 }
 
 function systemctlEnv(runtimeDir: string | undefined): NodeJS.ProcessEnv {
-  if (runtimeDir === undefined) return { ...process.env }
-  return { ...process.env, XDG_RUNTIME_DIR: runtimeDir }
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  // The OSC capability belongs to the foreground Client process only. A
+  // manager helper is an independent process and must never inherit it.
+  scrubProgramResumeEnvironment(env)
+  if (runtimeDir === undefined) return env
+  env.XDG_RUNTIME_DIR = runtimeDir
+  return env
 }
 
 /**
@@ -253,11 +254,6 @@ function encodeEnvironment(key: string, value: string): string {
   return `Environment=${encodeUnitValue(`${key}=${value}`, `environment ${key}`, false)}`
 }
 
-/** The deterministic profile-identity digest stored in the unit owner metadata. */
-export function profileIdentityDigest(profileRealpath: string): string {
-  return createHash('sha256').update(`dsh-pi-tui/profile-identity/1\0${profileRealpath}`).digest('hex')
-}
-
 /**
  * Build the readable, ASCII-safe profile slug used ONLY in the unit file name.
  * Full scopeId ownership is always validated separately; the slug never grants
@@ -285,8 +281,6 @@ export function renderUnitContent(facts: UnitFacts): string {
     'Description=dsh-pi-tui local Host (profile-scoped)',
     `X-DshPiTuiOwner=${UNIT_OWNER_MARKER}`,
     `X-DshPiTuiScopeId=${facts.scopeId}`,
-    `X-DshPiTuiProfileIdentity=${profileIdentityDigest(facts.profileRealpath)}`,
-    `X-DshPiTuiInstallBuild=${facts.buildId}`,
     'StartLimitIntervalSec=60s',
     'StartLimitBurst=3',
     '',
@@ -303,6 +297,9 @@ export function renderUnitContent(facts: UnitFacts): string {
     'KillMode=control-group',
     'StandardOutput=journal',
     'StandardError=journal',
+    '',
+    '[Install]',
+    'WantedBy=default.target',
     '',
   ]
   return lines.join('\n')
@@ -386,6 +383,24 @@ export function inspectTrustedDshAnchor(path: string): string {
   return real
 }
 
+/** Validate the DSH install anchor and its exact runtime version once. */
+function readVerifiedDshAnchor(path: string, dshVersion: string): string {
+  const dshAnchor = inspectTrustedDshAnchor(path)
+  let manifest: unknown
+  try {
+    manifest = JSON.parse(readFileSync(dshAnchor, 'utf8'))
+  } catch (error) {
+    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the DSH anchor manifest is unreadable', error)
+  }
+  if (manifest === null || typeof manifest !== 'object' || (manifest as { readonly name?: unknown }).name !== '@deepseek-ai/dsh') {
+    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the DSH anchor is not @deepseek-ai/dsh')
+  }
+  if ((manifest as { readonly version?: unknown }).version !== dshVersion) {
+    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the DSH anchor version does not match the installed runtime pin')
+  }
+  return dshAnchor
+}
+
 /** Collect and validate the exact installed facts one service definition is rendered from. */
 export function collectUnitFacts(options: HostStartOptions): UnitFacts {
   // The Node interpreter is a system executable: trust absolute + executable.
@@ -398,28 +413,15 @@ export function collectUnitFacts(options: HostStartOptions): UnitFacts {
   }
   inspectOwnedRegular(options.hostEntryPath, 'Host entry')
   assertEntrySelfLocation(options.hostEntryPath, 'HOST_MANAGER_UNIT_CONFLICT', 'Host entry')
-  const dshAnchor = inspectTrustedDshAnchor(options.dshAnchor)
-  let manifest: unknown
-  try {
-    manifest = JSON.parse(readFileSync(dshAnchor, 'utf8'))
-  } catch (error) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the DSH anchor manifest is unreadable', error)
-  }
-  if (manifest === null || typeof manifest !== 'object' || (manifest as { readonly name?: unknown }).name !== '@deepseek-ai/dsh') {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the DSH anchor is not @deepseek-ai/dsh')
-  }
-  if ((manifest as { readonly version?: unknown }).version !== options.scope.dshVersion) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the DSH anchor version does not match the installed runtime pin')
-  }
+  const dshAnchor = readVerifiedDshAnchor(options.dshAnchor, options.scope.dshVersion)
   return {
     dshHome: options.scope.dshHome,
     profileRealpath: options.scope.profileRealpath,
     profile: options.profile,
     scopeId: options.scope.scopeId,
-    buildId: options.scope.buildId,
     nodePath,
-    // Keep the INVOKED named entry (<root>/dist/local-host.mjs) so the Host can
-    // locate its package root through a legal dist/entry symlink.
+    // Keep the invoked named entry so the Host can locate its package root
+    // through a legal dist/entry symlink.
     hostEntryPath: options.hostEntryPath,
     dshAnchor,
   }
@@ -431,7 +433,7 @@ export function collectUnitFacts(options: HostStartOptions): UnitFacts {
  * CURRENT install, so this path survives a package update where a frozen pnpm
  * store path does not.
  */
-function stableProfileHostEntry(scope: LocalScope): string {
+function stableProfileHostEntry(scope: LocalScopeIdentity): string {
   return join(scope.profileRealpath, 'node_modules', PROFILE_PACKAGE_NAME, ...PROFILE_HOST_ENTRY)
 }
 
@@ -441,7 +443,7 @@ function stableProfileHostEntry(scope: LocalScope): string {
  * launcher's real `createRequire` resolution result; a different real target
  * means this profile layout is not the official one and must not be written.
  */
-export function resolveStableProfileHostEntry(scope: LocalScope, installedHostEntryPath: string): string {
+export function resolveStableProfileHostEntry(scope: LocalScopeIdentity, installedHostEntryPath: string): string {
   const namedEntry = stableProfileHostEntry(scope)
   let installedReal: string
   let namedReal: string
@@ -688,8 +690,9 @@ async function waitForUnitLoaded(unitName: string, runtimeDir: string | undefine
 //
 // These are the ONLY management writes of the Host supervision boundary. They
 // never create a Host, never run a Session/Agent and never replace the official
-// Host shutdown owner: stop sends the manager's SIGTERM, uninstall removes only
-// the verified profile unit path. Runtime configuration is never rewritten.
+// Host shutdown owner: stop sends the manager's SIGTERM, enable/disable submit
+// one native install-state request, and uninstall removes only the verified
+// profile unit path. Runtime configuration is never rewritten.
 
 /** One profile unit path whose identity metadata belongs to this scope/profile. */
 export interface OwnedProfileUnit {
@@ -699,8 +702,6 @@ export interface OwnedProfileUnit {
   readonly filePath: string
   readonly content: string
   readonly resolvedPath: string
-  /** The install build the unit file declares; may differ from the current build. */
-  readonly installBuild: string
   /** Canonical target identity captured for TOCTOU re-checks. */
   readonly device: number
   readonly inode: number
@@ -811,8 +812,8 @@ function readUnitFileIdentity(filePath: string): {
   }
 }
 
-/** Runtime directives belong to the user and systemd; only metadata proves scope. */
-function inspectUnitIdentity(content: string, scope: LocalScope): string {
+/** Runtime directives belong to the user and systemd; only owner and full scope prove identity. */
+function inspectUnitIdentity(content: string, scope: LocalScopeIdentity): void {
   const lines = content.split('\n')
   if (readUnitMetadata(lines, 'X-DshPiTuiOwner') !== UNIT_OWNER_MARKER) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit is not owned by this product')
@@ -820,14 +821,6 @@ function inspectUnitIdentity(content: string, scope: LocalScope): string {
   if (readUnitMetadata(lines, 'X-DshPiTuiScopeId') !== scope.scopeId) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit belongs to another profile scope')
   }
-  if (readUnitMetadata(lines, 'X-DshPiTuiProfileIdentity') !== profileIdentityDigest(scope.profileRealpath)) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit belongs to another canonical profile')
-  }
-  const installBuild = readUnitMetadata(lines, 'X-DshPiTuiInstallBuild')
-  if (!/^[0-9a-f]{64}$/u.test(installBuild)) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit has no valid install build identity')
-  }
-  return installBuild
 }
 
 /** Compare this operation's observation, never the generated default template. */
@@ -842,7 +835,7 @@ function assertUnitFileIdentity(unit: OwnedProfileUnit): void {
 }
 
 /** Inspect the exact Profile unit path, following a user-created configuration link. */
-export function inspectOwnedProfileUnit(scope: LocalScope, profile: string, unitDir?: string): OwnedProfileUnitInspection {
+export function inspectOwnedProfileUnit(scope: LocalScopeIdentity, profile: string, unitDir?: string): OwnedProfileUnitInspection {
   const dir = unitDir ?? inspectExistingUserUnitDir()
   if (dir === undefined) return { kind: 'none' }
   const unitName = buildUnitName(profile, scope.scopeId)
@@ -854,8 +847,8 @@ export function inspectOwnedProfileUnit(scope: LocalScope, profile: string, unit
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the profile unit path is not accessible', error)
   }
   const file = readUnitFileIdentity(filePath)
-  return { kind: 'owned', unitName, unitDir: dir, filePath,
-    installBuild: inspectUnitIdentity(file.content, scope), ...file }
+  inspectUnitIdentity(file.content, scope)
+  return { kind: 'owned', unitName, unitDir: dir, filePath, ...file }
 }
 
 /**
@@ -939,18 +932,34 @@ export async function stopOwnedProfileUnit(
  * independent Host is not unit-supervised and is never stopped by uninstall. The
  * caller owns the `daemon-reload` that follows.
  */
-export function uninstallOwnedProfileUnit(unit: OwnedProfileUnit, scope: LocalScope, profile: string): void {
-  const current = inspectOwnedProfileUnit(scope, profile, unit.unitDir)
-  if (current.kind !== 'owned' || current.filePath !== unit.filePath
-    || current.device !== unit.device || current.inode !== unit.inode) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the profile unit file changed during the transition')
-  }
+export function uninstallOwnedProfileUnit(unit: OwnedProfileUnit): void {
   assertUnitFileIdentity(unit)
   try {
     unlinkSync(unit.filePath)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the profile unit file could not be removed', error)
+  }
+}
+
+/**
+ * Submit ONE native `systemctl --user enable|disable <unit>` for an already
+ * verified owned profile unit. Enablement, install links and the manager's
+ * reload are systemd's responsibility: this adapter never parses Install
+ * directives, edits user configuration, retries or reports a Host transition.
+ */
+export async function setOwnedProfileUnitEnablement(
+  unit: OwnedProfileUnit,
+  verb: 'enable' | 'disable',
+  runtimeDir: string | undefined,
+  systemctl: SystemctlRunner,
+): Promise<void> {
+  assertUnitFileIdentity(unit)
+  const result = await systemctl(
+    ['--user', '--no-pager', '--no-ask-password', verb, unit.unitName], runtimeDir,
+  )
+  if (result.kind !== 'exited' || result.code !== 0) {
+    throw new LocalScopeError('HOST_MANAGER_ERROR', `managed Host: systemctl could not ${verb} the unit`)
   }
 }
 
@@ -1049,7 +1058,7 @@ function requireLinuxUid(): number {
  * path that writes a unit: it proves the user manager is reachable before any
  * write (an empty target directory is legitimately absent from `UnitPath`),
  * installs the rendered file atomically (never overwriting user content),
- * re-verifies the same-profile metadata/build identity and reloads/verifies the
+ * re-verifies the same-profile owner/scope identity and reloads/verifies the
  * manager's real `LoadState`/`FragmentPath`. It never starts, stops,
  * enables or restarts a unit and never creates a Client/Host.
  */
@@ -1200,277 +1209,12 @@ function rollbackFreshUnit(unit: OwnedProfileUnit): Error | undefined {
   }
 }
 
-// ── Explicit CLI start/restart: bounded generated-field migration ─────────────
-//
-// A unit written by a PRE-PR1 install records the physical pnpm store path it
-// ran from. That path can disappear on the next official `dsh plugin` update.
-// Only an EXACTLY recognized two-token PiTui `ExecStart` in `[Service]` plus the
-// same-Profile owner metadata is rewritten — and only to the stable lexical
-// Profile entry. Every other `ExecStart` is user configuration: it is used by
-// systemd as-is and is never rewritten.
-
-/** One recognized historical PiTui-generated `ExecStart=` command line. */
-interface GeneratedExecStart {
-  /** The complete original line, replaced at its own position only. */
-  readonly line: string
-  /** The raw (still encoded) Node executable token, preserved byte-for-byte. */
-  readonly nodeToken: string
-  /** The decoded historical physical Host entry. */
-  readonly hostEntryPath: string
-}
-
-/** Decode ONE canonical `encodeUnitValue(..., commandLine: true)` double-quoted token. */
-function decodeCommandToken(
-  text: string,
-  start: number,
-): { readonly raw: string; readonly value: string; readonly end: number } | undefined {
-  if (text[start] !== '"') return undefined
-  let value = ''
-  let index = start + 1
-  for (; index < text.length; index += 1) {
-    const character = text[index] as string
-    if (character === '"') return { raw: text.slice(start, index + 1), value, end: index + 1 }
-    if (character === '\\') {
-      const escaped = text[index + 1]
-      if (escaped !== '\\' && escaped !== '"') return undefined
-      value += escaped
-      index += 1
-      continue
-    }
-    if (character === '%' || character === '$') {
-      if (text[index + 1] !== character) return undefined
-      value += character
-      index += 1
-      continue
-    }
-    value += character
-  }
-  return undefined
-}
-
-/**
- * Recognize the ONE generated command line: exactly two canonical encoded
- * tokens (absolute Node executable and a physical PiTui `local-host.mjs`). The
- * historical root may already be gone; then only the recognizable published
- * layout is required. A root that is still accessible must declare this exact
- * package. Anything else is user configuration and returns `undefined`.
- */
-function parseGeneratedExecStart(value: string): GeneratedExecStart | undefined {
-  const node = decodeCommandToken(value, 0)
-  if (node === undefined || value[node.end] !== ' ') return undefined
-  const host = decodeCommandToken(value, node.end + 1)
-  if (host === undefined || host.end !== value.length) return undefined
-  if (!isAbsolute(node.value) || !isAbsolute(host.value)) return undefined
-  const publishedSuffix = '/node_modules/@xmoon76/dsh-pi-tui/dist/local-host.mjs'
-  if (!host.value.endsWith(publishedSuffix)) return undefined
-  if (existsSync(host.value)) {
-    try {
-      installedPackageRootFromEntry(pathToFileURL(host.value).href)
-    } catch {
-      return undefined
-    }
-  }
-  return { line: `ExecStart=${value}`, nodeToken: node.raw, hostEntryPath: host.value }
-}
-
-/** Find the single PiTui-generated `ExecStart=` of one unit, if it is recognized. */
-function inspectGeneratedExecStart(content: string): GeneratedExecStart | undefined {
-  let section = ''
-  let found: { readonly line: string; readonly value: string } | undefined
-  let count = 0
-  for (const line of content.split('\n')) {
-    const sectionMatch = /^\[([^\]]+)\]$/u.exec(line)
-    if (sectionMatch !== null) {
-      section = sectionMatch[1] as string
-      continue
-    }
-    if (!/^\s*ExecStart\s*=/u.test(line)) continue
-    count += 1
-    // A reset/duplicate, a non-canonical spelling or a directive outside
-    // `[Service]` is user configuration, not the generated shape.
-    if (count > 1 || section !== 'Service' || !line.startsWith('ExecStart=')) return undefined
-    found = { line, value: line.slice('ExecStart='.length) }
-  }
-  if (found === undefined) return undefined
-  return parseGeneratedExecStart(found.value)
-}
-
-/** The current user may replace this regular main unit file in place. */
-function inspectMigrationWriteAdmission(unit: OwnedProfileUnit, uid: number): number {
-  let info
-  try {
-    info = lstatSync(unit.filePath)
-  } catch (error) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the profile unit changed during the migration plan', error)
-  }
-  if (info.isSymbolicLink()) {
-    throw new LocalScopeError(
-      'HOST_MANAGER_UNIT_CONFLICT',
-      'managed Host: the profile unit is a user-managed symlink; its configuration source is never rewritten',
-    )
-  }
-  if (!info.isFile()) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the profile unit is not a regular file')
-  }
-  if (info.uid !== uid) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the profile unit is not owned by the current user')
-  }
-  if ((info.mode & 0o200) === 0) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the profile unit is not writable by the current user')
-  }
-  try {
-    accessSync(unit.unitDir, constants.W_OK)
-  } catch (error) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the user unit directory is not writable', error)
-  }
-  return info.mode & 0o777
-}
-
-/** Rewrite exactly the two generated fields; every other byte is preserved. */
-function migrateGeneratedUnitContent(
-  content: string,
-  generated: GeneratedExecStart,
-  namedEntry: string,
-  buildId: string,
-): string {
-  const execStart = `ExecStart=${generated.nodeToken} ${encodeUnitValue(namedEntry, 'Host entry path', true)}`
-  let execStartReplaced = false
-  let buildReplaced = false
-  const migrated = content.split('\n').map(line => {
-    if (line === generated.line) {
-      execStartReplaced = true
-      return execStart
-    }
-    if (line.startsWith('X-DshPiTuiInstallBuild=')) {
-      buildReplaced = true
-      return `X-DshPiTuiInstallBuild=${buildId}`
-    }
-    return line
-  })
-  // Both generated fields were proven present exactly once by inspection; a
-  // lost field here means the planned rewrite would not be the bounded one.
-  if (!execStartReplaced || !buildReplaced) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the generated unit fields are not the planned shape')
-  }
-  return migrated.join('\n')
-}
-
-/** Atomically replace the OWNED main unit file, preserving its original mode. */
-function replaceOwnedUnitFile(unit: OwnedProfileUnit, content: string, mode: number): void {
-  const tempPath = join(unit.unitDir, `.${unit.unitName}.${String(process.pid)}.${randomUUID()}.tmp`)
-  let fd: number | undefined
-  try {
-    fd = openSync(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode)
-    fchmodSync(fd, mode)
-    const buffer = Buffer.from(content, 'utf8')
-    let offset = 0
-    while (offset < buffer.length) offset += writeSync(fd, buffer, offset, buffer.length - offset)
-    fsyncSync(fd)
-    closeSync(fd)
-    fd = undefined
-    // Re-prove the exact file this plan inspected immediately before the rename.
-    assertUnitFileIdentity(unit)
-    renameSync(tempPath, unit.filePath)
-  } catch (error) {
-    if (fd !== undefined) closeSync(fd)
-    try { unlinkSync(tempPath) } catch { /* temp may not exist */ }
-    if (error instanceof LocalScopeError) throw error
-    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the migrated unit could not be written', error)
-  } finally {
-    try { unlinkSync(tempPath) } catch { /* renamed or already removed */ }
-  }
-}
-
-/** The bounded preparation answer for the current installed package. */
-export type ProfileUnitPreparation =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'unchanged' }
-  | { readonly kind: 'not-loaded' }
-  | { readonly kind: 'migration-required' }
-  | { readonly kind: 'migrated' }
-
-/** One bounded CLI start/restart unit preparation. */
-export interface ProfileUnitPreparationOptions {
-  readonly scope: LocalScope
-  readonly profile: string
-  /** The current official installed Host entry (`packageRoot/dist/local-host.mjs`). */
-  readonly hostEntryPath: string
-  /** `inspect` is read-only; `apply` may rewrite the one generated field block. */
-  readonly mode: 'inspect' | 'apply'
-}
-
-/**
- * Prepare the Profile unit for the CURRENT installed package, for the explicit
- * CLI `start`/`restart` paths only. `inspect` never writes and proves whether the
- * `apply` rewrite is possible before a Host is stopped; `apply` performs the one
- * bounded atomic rewrite plus manager reload and re-verifies the manager source.
- * A user-custom `ExecStart` and a unit already pointing at the stable entry are
- * byte-preserved no-ops. There is no upgrade state, parser or manager here.
- */
-export async function prepareOwnedProfileUnitForCurrentInstall(
-  options: ProfileUnitPreparationOptions,
-  deps: HostManagerDeps = {},
-): Promise<ProfileUnitPreparation> {
-  const uid = requireLinuxUid()
-  const unitDir = deps.unitDir !== undefined ? deps.unitDir(uid) : inspectExistingUserUnitDir()
-  if (unitDir === undefined) return { kind: 'none' }
-  const inspected = inspectOwnedProfileUnit(options.scope, options.profile, unitDir)
-  if (inspected.kind === 'none') return { kind: 'none' }
-  const systemctl = deps.systemctl ?? runSystemctl
-  const runtimeDir = selectRuntimeDir(uid)
-  // The manager's own `FragmentPath` is the source authority: this query refuses
-  // a loaded unit whose file is not this exact Profile path.
-  const state = await queryOwnedProfileUnit(inspected, runtimeDir, systemctl)
-  if (state.loadState === 'not-found') return { kind: 'not-loaded' }
-  const generated = inspectGeneratedExecStart(inspected.content)
-  if (generated === undefined) return { kind: 'unchanged' }
-  if (generated.hostEntryPath === stableProfileHostEntry(options.scope)) return { kind: 'unchanged' }
-  const namedEntry = resolveStableProfileHostEntry(options.scope, options.hostEntryPath)
-  const mode = inspectMigrationWriteAdmission(inspected, uid)
-  if (options.mode === 'inspect') return { kind: 'migration-required' }
-  const content = migrateGeneratedUnitContent(inspected.content, generated, namedEntry, options.scope.buildId)
-  // Re-prove BOTH authorities immediately before the committed write: the exact
-  // inspected file and the manager source of that same unit. A unit that started
-  // a Host between the caller's snapshot and this point is never rewritten while
-  // it may still be coming up.
-  assertUnitFileIdentity(inspected)
-  const beforeWrite = await queryOwnedProfileUnit(inspected, runtimeDir, systemctl)
-  if (beforeWrite.loadState === 'not-found') {
-    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the installed unit is not loaded by the manager')
-  }
-  if (beforeWrite.activeState !== 'inactive' && beforeWrite.activeState !== 'failed') {
-    throw new LocalScopeError(
-      'HOST_MANAGER_START_FAILED',
-      'managed Host: the profile unit is not stopped; refusing to rewrite its command while it may start a Host',
-    )
-  }
-  replaceOwnedUnitFile(inspected, content, mode)
-  const reload = await systemctl(['--user', '--no-pager', '--no-ask-password', 'daemon-reload'], runtimeDir)
-  if (reload.kind !== 'exited' || reload.code !== 0) {
-    throw new LocalScopeError(
-      'HOST_MANAGER_START_FAILED',
-      'managed Host: the migrated unit was written but systemctl daemon-reload failed; the manager load state is unconfirmed',
-    )
-  }
-  // The committed file is a NEW inode: re-read it instead of reusing the plan.
-  const refreshed = inspectOwnedProfileUnit(options.scope, options.profile, unitDir)
-  if (refreshed.kind !== 'owned' || refreshed.filePath !== inspected.filePath || refreshed.content !== content) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the migrated unit could not be confirmed')
-  }
-  const after = await queryOwnedProfileUnit(refreshed, runtimeDir, systemctl)
-  if (after.loadState === 'not-found') {
-    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the migrated unit is not loaded by the manager')
-  }
-  return { kind: 'migrated' }
-}
-
 /**
  * Start the public daemon Host candidate. The ONE decision input is the
  * installed unit fact: no unit means the basic detached Host immediately, with
  * no user-manager probe and no systemctl call; an installed unit must be loaded
  * by the real manager with a matching FragmentPath, and is then started through
- * exactly one `systemctl --user start`. A different installed build is a
- * diagnostic fact, never an ownership verdict. A manager failure or unit
+ * exactly one `systemctl --user start`. A manager failure or unit
  * conflict is thrown and NEVER degrades to a detached process; this function
  * never writes a unit.
  */
@@ -1498,15 +1242,31 @@ export async function startPublicHostCandidate(
 }
 
 /**
- * Collect the same validated installed facts for BOTH manager renderers; the
- * profile identity digest is the shared canonical-profile owner.
+ * Validate only the canonical DSH anchor and profile facts needed to read an
+ * installed LaunchAgent. This deliberately does not validate the current Node,
+ * Host entry or build.
  */
-function collectLaunchdUnitFacts(options: HostStartOptions): LaunchdUnitFacts {
+export function collectLaunchdProfileFacts(
+  scope: LocalScopeIdentity,
+  profile: string,
+  dshAnchor: string,
+): LaunchdProfileFacts {
+  return {
+    dshHome: scope.dshHome,
+    scopeDir: scope.dir,
+    profileRealpath: scope.profileRealpath,
+    profile,
+    scopeId: scope.scopeId,
+    dshAnchor: readVerifiedDshAnchor(dshAnchor, scope.dshVersion),
+  }
+}
+
+/** Collect the validated installed facts needed to render a new LaunchAgent. */
+export function collectLaunchdUnitFacts(options: HostStartOptions): LaunchdUnitFacts {
   const facts = collectUnitFacts(options)
   return {
     ...facts,
     scopeDir: options.scope.dir,
-    profileIdentity: profileIdentityDigest(options.scope.profileRealpath),
   }
 }
 
@@ -1524,20 +1284,45 @@ export async function startManagedHostCandidate(
   options: HostStartOptions,
   deps: HostManagerDeps = {},
 ): Promise<HostStartObservation> {
+  if (process.platform === 'win32') {
+    // Windows has no OS service-manager owner in PR2: the public start is the
+    // same detached process path as the internal qualification/peer path.
+    return spawnHostCandidate(options)
+  }
   if (process.platform === 'darwin') {
     if (options.hostStartPolicy !== 'public') return spawnHostCandidate(options)
     const launchdDeps = deps.launchd ?? {}
-    const facts = collectLaunchdUnitFacts(options)
+    const facts = collectLaunchdProfileFacts(options.scope, options.profile, options.dshAnchor)
     const inspected = inspectOwnedLaunchdUnit(facts, launchdDeps)
     if (inspected.kind === 'none') return spawnHostCandidate(options)
-    // An owned plist of the SAME profile may carry an older install build: the
-    // build metadata is a recorded fact, never the plist owner (label + owner
-    // markers + canonical profile already proved above). The start below
-    // verifies the loaded source and the profile anchors itself.
     await startLaunchdService(facts, inspected.unit, launchdDeps)
     return () => undefined
   }
   return startPublicHostCandidate(options, deps)
+}
+
+/**
+ * The exact environment of one detached Host candidate. The Host is never an
+ * OSC 7577 reporter: the protocol capability and its private handoff are
+ * removed even if an older caller left them ambient.
+ */
+export function hostCandidateEnvironment(
+  options: { readonly dshAnchor: string; readonly profile: string },
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...source,
+    SPLIT_PROCESS_DSH_ANCHOR: options.dshAnchor,
+    SPLIT_PROCESS_PROFILE: options.profile,
+  }
+  scrubProgramResumeEnvironment(env)
+  delete env.SPLIT_PROCESS_EXTRA_PATCH
+  delete env.DSH_PI_TUI_ROLE
+  delete env.DSH_PI_TUI_HOST_ENTRY
+  // A one-shot public backend selector belongs to the launching Client only; it
+  // must never reach the Host process this fallback starts.
+  delete env.DSH_PI_TUI_BACKEND
+  return env
 }
 
 /**
@@ -1563,23 +1348,32 @@ export function spawnHostCandidate(options: HostStartOptions): HostStartObservat
     throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry must be a regular file')
   }
   assertEntrySelfLocation(options.hostEntryPath, 'HOST_START_FAILED', 'installed Host entry')
-  const logPath = join(options.scope.dir, 'host.log')
+  const scope = 'buildId' in options.scope
+    ? options.scope as LocalScope
+    : materializeBuild(options.scope, installedPackageRootFromEntry(pathToFileURL(options.hostEntryPath).href))
+  const logPath = join(scope.dir, 'host.log')
   let fd: number | undefined
   try {
-    fd = openSync(logPath, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600)
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      SPLIT_PROCESS_DSH_ANCHOR: options.dshAnchor,
-      SPLIT_PROCESS_PROFILE: options.profile,
+    let logFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND
+    let win32LogMissing = false
+    if (process.platform === 'win32') {
+      const status = win32PrivateFileStatus(logPath)
+      if (status === 'unsafe') {
+        throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'managed Host: the existing Host log is not a private regular file')
+      }
+      win32LogMissing = status === 'missing'
+    } else {
+      logFlags |= constants.O_NOFOLLOW
     }
-    delete env.SPLIT_PROCESS_EXTRA_PATCH
-    delete env.DSH_PI_TUI_ROLE
-    delete env.DSH_PI_TUI_HOST_ENTRY
-    // A one-shot public backend selector belongs to the launching Client only; it
-    // must never reach the Host process this fallback starts.
-    delete env.DSH_PI_TUI_BACKEND
+    fd = openSync(logPath, logFlags, 0o600)
+    // Only a newly created log needs its inherited private boundary proved
+    // before spawn; an already proven existing target is not re-verified.
+    if (win32LogMissing && win32PrivateFileStatus(logPath) !== 'private') {
+      throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'managed Host: the Host log did not inherit a private boundary')
+    }
+    const env = hostCandidateEnvironment(options)
     const child = spawn(process.execPath, [options.hostEntryPath], {
-      cwd: options.scope.profileRealpath,
+      cwd: scope.profileRealpath,
       detached: true,
       stdio: ['ignore', fd, fd],
       env,

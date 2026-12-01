@@ -114,6 +114,7 @@ import {
   selectedNotVerifiedLine,
   selectedPassLine,
 } from './lib/split-smoke-selection.mjs'
+import { pinnedSdkVersion } from './lib/split-smoke-sdk.mjs'
 import { ENTRY_ADMISSION_MUTATIONS } from './smoke/split-process/entry-admission.mjs'
 
 // Re-exported for the tooling guards that drive the bounded condition wait.
@@ -166,6 +167,22 @@ let diagnostics
 const { EntryProcess, SurfaceEntryProcess, activeProcesses, createdProcesses, darwinScope, darwinHostSeatFileFree } = createSplitProcessScope()
 /** Detached processes this round owns: PID -> its kernel starttime (if known). */
 const trackedProcesses = new Map()
+/** Optional DSH_HOME association for a tracked process, supplied by native cases. */
+const trackedScopes = new Map()
+
+/** Decide the outer selected-run backstop without overriding a case cleanup refusal. */
+export function planRunCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes }) {
+  return {
+    activeProcesses: [...activeProcesses].filter(run => run.role !== 'host'
+      || run.scopeHome === undefined || !retainedScopes.has(run.scopeHome)),
+    trackedProcesses: [...trackedProcesses].filter(([pid]) => {
+      const scopeHome = trackedScopes.get(pid)
+      return scopeHome === undefined || !retainedScopes.has(scopeHome)
+    }),
+    isolatedHomes: dshHome !== undefined && !retainedScopes.has(dshHome) ? [dshHome] : [],
+    preserveWorkDir: retainedScopes.size > 0,
+  }
+}
 
 /**
  * One business milestone: its bounded NAME is announced on stderr by default
@@ -271,6 +288,8 @@ async function main(explicitPath) {
   // whatever root was already created, instead of escaping past the cleanup.
   let workDir
   let dshHome
+  /** Case-level cleanup refusals that the outer full-lane backstop must not override. */
+  const retainedScopes = new Map()
   // The setup itself is inside the same failure boundary: a `mkdtemp`, `mkdir`
   // or `writeFileSync` failure must still leave the safe report AND still remove
   // whatever root was already created, instead of escaping past the cleanup.
@@ -330,7 +349,16 @@ async function main(explicitPath) {
       // diagnostics collector; the runner adds the enclosing case scope.
       runStep: (name, operation) => diagnostics.runStep(name, operation),
       // Backstop only: the case kills its own detached processes first.
-      trackDetachedPid: (pid, starttime) => trackedProcesses.set(pid, starttime),
+      trackDetachedPid: (pid, identity, scopeHome) => {
+        trackedProcesses.set(pid, identity)
+        if (scopeHome === undefined) trackedScopes.delete(pid)
+        else trackedScopes.set(pid, scopeHome)
+      },
+      untrackDetachedPid: pid => {
+        trackedProcesses.delete(pid)
+        trackedScopes.delete(pid)
+      },
+      retainScope: (scopeHome, reason) => retainedScopes.set(scopeHome, reason),
       // The case id a boundary report names (the full lane sets it per scene).
       currentCaseId: undefined,
       /** @see emitBoundaryNotVerified */
@@ -458,17 +486,18 @@ async function main(explicitPath) {
     })
     throw error
   } finally {
+    const cleanupPlan = planRunCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes })
     // A failed assertion must not leave a live Host/Client probe behind; each
     // entry is its own process group leader (`detached: true`). A Darwin
     // surface has NO child process group: its pane is torn down by its own
     // `dispose`, so only Linux entries enter this kill channel.
-    for (const run of [...activeProcesses]) {
+    for (const run of cleanupPlan.activeProcesses) {
       if (run.platform === 'darwin') continue
       try { process.kill(-run.child.pid, 'SIGKILL') } catch { /* already gone */ }
     }
-    for (const [pid, starttime] of trackedProcesses) killTracked(pid, starttime, 'SIGKILL')
-    if (dshHome !== undefined) killIsolatedProcesses(dshHome)
-    if (FAILPOINT !== undefined && dshHome !== undefined) {
+    for (const [pid, starttime] of cleanupPlan.trackedProcesses) killTracked(pid, starttime, 'SIGKILL')
+    for (const scopeHome of cleanupPlan.isolatedHomes) killIsolatedProcesses(scopeHome)
+    if (FAILPOINT !== undefined && dshHome !== undefined && !retainedScopes.has(dshHome)) {
       // The failpoint proof reads this run's isolated scene: with no scene (a
       // setup failure before the root existed) there is nothing to prove.
       await proveFailpointCleanup(dshHome)
@@ -480,9 +509,16 @@ async function main(explicitPath) {
     await stopDarwinSurfaceServer()
     if (workDir === undefined) {
       // Nothing was created: setup failed before the work root existed.
-    } else if (!KEEP) rmSync(workDir, { recursive: true, force: true })
-    else console.error(`preserved split-process environment: ${workDir}`)
+    } else if (!KEEP && !cleanupPlan.preserveWorkDir) rmSync(workDir, { recursive: true, force: true })
+    else {
+      console.error(`preserved split-process environment: ${workDir}`)
+      for (const [scopeHome, reason] of retainedScopes) {
+        console.error(`retained split-process scope: ${scopeHome}: ${reason}`)
+      }
+    }
   }
+  assert(retainedScopes.size === 0,
+    `NOT_QUIESCED: case cleanup refused scope reclamation; preserved split-process environment: ${String(workDir)}`)
 }
 
 /**
@@ -597,12 +633,92 @@ export function assertSelectedVerdict(caseId, result) {
       && result?.closeKeepsSessionResumable === true
       && result?.coldRestartResume === true
       && result?.disconnectReleasesView === true
-      && result?.runtimeToggleDisconnects === true
       && result?.negativesRejected === true
       && result?.hostIdentityKept === true
       && result?.originalSplitClientIntact === true
       && result?.l6EvidenceRecorded === true,
     `selected ${caseId}: the ACP shared Session View verdict ended as ${String(result?.status ?? 'missing')}/${String(result?.scope ?? 'missing')}`)
+    return
+  }
+  if (caseId === 'acp.stdio-bridge-a1') {
+    assert(result?.status === 'PASS'
+      && result?.scope === 'REAL_SPLIT_PROCESS_L6'
+      && result?.acpVersionFromInstalledDsh === true
+      && result?.publicCommandFromInstalledProfile === true
+      && result?.protocolOnlyStdout === true
+      && result?.singleAdapterChild === true
+      && result?.sameHostIdentity === true
+      && result?.tuiSessionShared === true
+      && result?.promptUpdateClose === true
+      && result?.newSessionViaHostWorkspace === true
+      && result?.cancelAndPermissionReachable === true
+      && result?.largePayloadDrained === true
+      && result?.outputBackpressureObserved === true
+      && result?.staleSocketFailClosed === true
+      && result?.changingStateClassified === true
+      && result?.hostMissingDisabledForeignAndMissingEntryFailClosed === true
+      && result?.runtimeOffDisconnectsOnlyAdapter === true
+      && result?.hostRestartObserved === true
+      && result?.commandFamilyStable === true
+      && result?.hostTuiKept === true
+      && result?.quiesced === true
+      && typeof result?.evidence?.candidateSha256 === 'string'
+      && /^[0-9a-f]{64}$/u.test(result.evidence.candidateSha256)
+      && typeof result?.evidence?.stdoutSha256 === 'string'
+      && /^[0-9a-f]{64}$/u.test(result.evidence.stdoutSha256)
+      && Number.isInteger(result?.evidence?.pressurePayloadBytes)
+      && result.evidence.pressurePayloadBytes > 0
+      && typeof result?.evidence?.pressurePayloadSha256 === 'string'
+      && /^[0-9a-f]{64}$/u.test(result.evidence.pressurePayloadSha256)
+      && result.evidence.observedPayloadBytes === result.evidence.pressurePayloadBytes
+      && result.evidence.observedPayloadSha256 === result.evidence.pressurePayloadSha256
+      && Number.isInteger(result?.evidence?.stdoutFrames)
+      && result.evidence.stdoutFrames > 0,
+    `selected ${caseId}: the trusted-profile ACP stdio verdict ended as ${String(result?.status ?? 'missing')}/${String(result?.scope ?? 'missing')}`)
+    return
+  }
+  if (caseId === 'acp.headless-cli') {
+    assert(result?.status === 'PASS'
+      && result?.headlessCli === 'PASS'
+      && result?.noHostRefusal === true
+      && result?.statusPureRead === true
+      && result?.enableDisableRoundTrip === true
+      && result?.sameHostIdentity === true
+      && result?.stdioProtocolClean === true
+      && result?.disableClosesPeer === true
+      && result?.anonymousPostRefused === true
+      && result?.authenticatedStrictRefusals === true
+      && result?.crossProfileIsolated === true,
+    `selected ${caseId}: the headless ACP CLI verdict ended as ${String(result?.status ?? 'missing')}/${String(result?.headlessCli ?? 'missing')}`)
+    return
+  }
+  if (caseId === 'acp.native-question-form') {
+    assert(result?.status === 'PASS'
+      && result?.scope === 'REAL_SPLIT_PROCESS_L6'
+      && result?.acpProtocolVersion === 1
+      && result?.nativeQuestionToolResult === true
+      && result?.continuedReplySteered === true
+      && result?.declineFailsClosed === true
+      && result?.hostIdentityKept === true
+      && result?.forms === 3
+      && result?.l6EvidenceRecorded === true,
+    `selected ${caseId}: the native-question verdict ended as ${String(result?.status ?? 'missing')}/${String(result?.scope ?? 'missing')}`)
+    return
+  }
+  if (caseId === 'acp.transient-stream-settlement') {
+    assert(result?.status === 'PASS'
+      && result?.scope === 'REAL_SPLIT_PROCESS_L6'
+      && result?.firstChunkBeforeCommit === true
+      && result?.noDuplicateAfterJoin === true
+      && result?.committedTextMatches === true
+      && result?.streamDivergenceFailClosed === true
+      && result?.noRewriteResend === true
+      && result?.siblingSessionIsolated === true
+      && result?.hostIdentityKept === true
+      && result?.acpProtocolVersion === 1
+      && result?.stopReason === 'end_turn'
+      && result?.l6EvidenceRecorded === true,
+    `selected ${caseId}: the transient-stream settlement verdict ended as ${String(result?.status ?? 'missing')}/${String(result?.scope ?? 'missing')}`)
     return
   }
   if (caseId === 'acp.po3a-turn-events') {
@@ -695,13 +811,15 @@ export function assertSelectedVerdict(caseId, result) {
     return
   }
   if (caseId === 'acp.po4c-content-output') {
+    const evidence = result?.evidence
+    const imageRefs = evidence?.imageRefs
+    const isDigest = value => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value)
+    const isRef = value => typeof value === 'string' && /^sha256:[0-9a-f]{64}$/u.test(value)
+    const isName = value => typeof value === 'string' && value.length > 0
     assert(result?.status === 'PASS'
       && result?.scope === 'REAL_SPLIT_PROCESS_L6'
       && result?.assistantTextImageTextOrdered === true
-      && result?.assistantImageOnlyAccepted === true
-      && result?.toolResultOrderedContent === true
-      && result?.toolFailedStatus === true
-      && result?.missingImageRejected === true
+      && result?.largeToolImageCapacity === true
       && result?.largeImageFrameAboveLegacyCap === true
       && result?.capacityPositive === true
       && result?.capacityNegative === true
@@ -714,72 +832,141 @@ export function assertSelectedVerdict(caseId, result) {
       && result?.hostIdentityKept === true
       && result?.readImageVerified === true
       && result?.l6EvidenceRecorded === true
-      && typeof result?.evidence?.sessionId === 'string'
-      && result.evidence.sessionId.length > 0
-      && Number.isInteger(result?.evidence?.hostPid)
-      && typeof result?.evidence?.hostInstanceId === 'string'
-      && result.evidence.hostInstanceId.length > 0
-      && Number.isInteger(result?.evidence?.assistant?.turn)
-      && typeof result?.evidence?.assistant?.messageId === 'string'
-      && result.evidence.assistant.messageId.length > 0
-      && typeof result?.evidence?.assistant?.attachmentId === 'string'
-      && /^sha256:[0-9a-f]{64}$/u.test(result.evidence.assistant.attachmentId)
-      && Number.isInteger(result?.evidence?.assistant?.storedBytes)
-      && result.evidence.assistant.storedBytes > 0
-      && Number.isInteger(result?.evidence?.assistant?.wireFrameBytes)
-      && result.evidence.assistant.wireFrameBytes > 256 * 1024
-      && result.evidence.assistant.legacyFrameBytes === 256 * 1024
-      && Array.isArray(result?.evidence?.assistant?.blockSha256)
-      && result.evidence.assistant.blockSha256.length === 2
-      && result.evidence.assistant.blockSha256.every(digest => typeof digest === 'string' && /^[0-9a-f]{64}$/u.test(digest))
-      && Number.isInteger(result?.evidence?.tool?.turn)
-      && typeof result?.evidence?.tool?.callId === 'string'
-      && result.evidence.tool.callId.length > 0
-      && typeof result?.evidence?.tool?.resultAttachmentId === 'string'
-      && /^sha256:[0-9a-f]{64}$/u.test(result.evidence.tool.resultAttachmentId)
-      && /^[0-9a-f]{64}$/u.test(result?.evidence?.tool?.a2uiSha256 ?? '')
-      && Number.isInteger(result?.evidence?.failedTool?.turn)
-      && result?.evidence?.failedTool?.isError === true
-      && Number.isInteger(result?.evidence?.missingImage?.turn)
-      && result?.evidence?.missingImage?.hostCode === 'ATTACHMENT_NOT_FOUND'
-      && result?.evidence?.missingImage?.acpCode === 'LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED'
-      && result?.evidence?.slowPeer?.backpressureCode === 'LOCAL_ACP_OUTPUT_BACKPRESSURE'
-      && typeof result?.evidence?.slowPeer?.siblingSessionId === 'string'
-      && result.evidence.slowPeer.siblingSessionId !== result.evidence.sessionId
-      && Number.isInteger(result?.evidence?.slowPeer?.tuiTurn)
-      && Number.isInteger(result?.evidence?.slowPeer?.reattachAttempts)
-      && result.evidence.slowPeer.reattachAttempts >= 1
-      && result?.evidence?.slowPeer?.lateRead?.releasedAfterDisconnect === true
-      && result?.evidence?.slowPeer?.lateRead?.claimHeldBeforeRelease === true
-      && result.evidence.slowPeer.lateRead.attachmentId === result.evidence.assistant.attachmentId
-      && Number.isInteger(result?.evidence?.slowPeer?.lateRead?.hostCloseConnections)
-      && result.evidence.slowPeer.lateRead.hostCloseConnections >= 1
-      && Number.isInteger(result?.evidence?.slowPeer?.lateRead?.lateAttempts)
-      && result.evidence.slowPeer.lateRead.lateAttempts >= 1
-      && Number.isInteger(result?.evidence?.capacity?.maxImageBytes)
-      && Number.isInteger(result?.evidence?.capacity?.maxImagesPerMessage)
-      && Number.isInteger(result?.evidence?.capacity?.maxMessageImageBytes)
-      && result.evidence.capacity.maxImageBytes > result.evidence.capacity.maxMessageImageBytes
-      && Number.isInteger(result?.evidence?.capacity?.storedBytes)
-      && result.evidence.capacity.storedBytes > result.evidence.capacity.maxMessageImageBytes
-      && result.evidence.capacity.storedBytes <= result.evidence.capacity.maxImageBytes
-      && Number.isInteger(result?.evidence?.capacity?.deliveredFrameBytes)
-      && result.evidence.capacity.deliveredFrameBytes > 256 * 1024
-      && Number.isInteger(result?.evidence?.capacity?.derivedBudget)
-      && result.evidence.capacity.deliveredFrameBytes <= Math.max(256 * 1024, result.evidence.capacity.derivedBudget)
-      && result?.evidence?.boundedTransport?.overBudgetCode === 'LOCAL_ACP_OUTPUT_FRAME_TOO_LARGE'
-      && result.evidence.boundedTransport.noContentOrStopReason === true
-      && result.evidence.boundedTransport.siblingAfterOverflow === true
-      && result.evidence.boundedTransport.tuiAlive === true
-      && Number.isInteger(result?.evidence?.memory?.rssBaselineBytes)
-      && Number.isInteger(result?.evidence?.memory?.rssPeakBytes)
-      && result.evidence.memory.rssPeakBytes >= result.evidence.memory.rssBaselineBytes
-      && result.evidence.memory.hostPid === result.evidence.hostPid
-      && result.evidence.memory.sdkFrameBytes === result.evidence.assistant.wireFrameBytes
-      && result.evidence.memory.writerBacklogBoundBytes === 256 * 1024
-      && Array.isArray(result?.evidence?.imageProbes)
-      && result.evidence.imageProbes.length === 2,
+      && isName(evidence?.sessionId)
+      && Number.isInteger(evidence?.hostPid)
+      && isName(evidence?.hostInstanceId)
+      && Number.isInteger(evidence?.assistant?.turn)
+      && isName(evidence?.assistant?.messageId)
+      && isRef(evidence?.assistant?.attachmentId)
+      && Number.isInteger(evidence?.assistant?.storedBytes)
+      && evidence.assistant.storedBytes > 0
+      && Number.isInteger(evidence?.assistant?.wireFrameBytes)
+      && evidence.assistant.wireFrameBytes > 256 * 1024
+      && evidence.assistant.legacyFrameBytes === 256 * 1024
+      && Array.isArray(evidence?.assistant?.blockSha256)
+      && evidence.assistant.blockSha256.length === 2
+      && evidence.assistant.blockSha256.every(isDigest)
+      && Number.isInteger(evidence?.tool?.turn)
+      && isName(evidence?.tool?.callId)
+      && isRef(evidence?.tool?.resultAttachmentId)
+      && Number.isInteger(evidence?.tool?.resultStoredBytes)
+      && evidence.tool.resultStoredBytes > 0
+      && isName(evidence?.tool?.resultMimeType)
+      && Number.isInteger(evidence?.tool?.resultFrameBytes)
+      && evidence.tool.resultFrameBytes > 256 * 1024
+      && isName(imageRefs?.mixed?.name)
+      && isName(imageRefs?.tool?.name)
+      && imageRefs.mixed.attachmentId === evidence.assistant.attachmentId
+      && imageRefs.tool.attachmentId === evidence.tool.resultAttachmentId
+      && imageRefs.mixed.attachmentId !== imageRefs.tool.attachmentId
+      && imageRefs.mixed.attachmentId === `sha256:${imageRefs.mixed.sha256}`
+      && imageRefs.tool.attachmentId === `sha256:${imageRefs.tool.sha256}`
+      && isDigest(imageRefs.mixed.sha256)
+      && isDigest(imageRefs.tool.sha256)
+      && Number.isInteger(imageRefs.mixed.bytes)
+      && Number.isInteger(imageRefs.tool.bytes)
+      && imageRefs.mixed.bytes > 0
+      && imageRefs.tool.bytes > 0
+      && imageRefs.mixed.bytes === evidence.assistant.storedBytes
+      && imageRefs.tool.bytes === evidence.tool.resultStoredBytes
+      && isName(imageRefs.mixed.mediaType)
+      && isName(imageRefs.tool.mediaType)
+      && imageRefs.tool.mediaType === evidence.tool.resultMimeType
+      && imageRefs.mixed.writerPid === evidence.hostPid
+      && imageRefs.tool.writerPid === evidence.hostPid
+      && evidence?.slowPeer?.backpressureCode === 'LOCAL_ACP_OUTPUT_BACKPRESSURE'
+      && isName(evidence?.slowPeer?.siblingSessionId)
+      && evidence.slowPeer.siblingSessionId !== evidence.sessionId
+      && Number.isInteger(evidence?.slowPeer?.tuiTurn)
+      && Number.isInteger(evidence?.slowPeer?.reattachAttempts)
+      && evidence.slowPeer.reattachAttempts >= 1
+      && evidence?.slowPeer?.lateRead?.releasedAfterDisconnect === true
+      && evidence?.slowPeer?.lateRead?.claimHeldBeforeRelease === true
+      && evidence.slowPeer.lateRead.attachmentId === evidence.assistant.attachmentId
+      && Number.isInteger(evidence?.slowPeer?.lateRead?.hostCloseConnections)
+      && evidence.slowPeer.lateRead.hostCloseConnections >= 1
+      && Number.isInteger(evidence?.slowPeer?.lateRead?.lateAttempts)
+      && evidence.slowPeer.lateRead.lateAttempts >= 1
+      && Number.isInteger(evidence?.capacity?.maxImageBytes)
+      && Number.isInteger(evidence?.capacity?.maxImagesPerMessage)
+      && Number.isInteger(evidence?.capacity?.maxMessageImageBytes)
+      && evidence.capacity.maxImageBytes > evidence.capacity.maxMessageImageBytes
+      && Number.isInteger(evidence?.capacity?.storedBytes)
+      && evidence.capacity.storedBytes > evidence.capacity.maxMessageImageBytes
+      && evidence.capacity.storedBytes <= evidence.capacity.maxImageBytes
+      && evidence.tool.resultStoredBytes > evidence.capacity.maxMessageImageBytes
+      && evidence.tool.resultStoredBytes <= evidence.capacity.maxImageBytes
+      && Number.isInteger(evidence?.capacity?.deliveredFrameBytes)
+      && evidence.capacity.deliveredFrameBytes > 256 * 1024
+      && Number.isInteger(evidence?.capacity?.derivedBudget)
+      && evidence.capacity.deliveredFrameBytes <= Math.max(256 * 1024, evidence.capacity.derivedBudget)
+      && evidence.tool.resultFrameBytes <= Math.max(256 * 1024, evidence.capacity.derivedBudget)
+      && evidence?.boundedTransport?.overBudgetCode === 'LOCAL_ACP_OUTPUT_FRAME_TOO_LARGE'
+      && evidence.boundedTransport.noContentOrStopReason === true
+      && evidence.boundedTransport.siblingAfterOverflow === true
+      && evidence.boundedTransport.tuiAlive === true
+      && Number.isInteger(evidence?.memory?.rssBaselineBytes)
+      && Number.isInteger(evidence?.memory?.rssPeakBytes)
+      && evidence.memory.rssPeakBytes >= evidence.memory.rssBaselineBytes
+      && evidence.memory.hostPid === evidence.hostPid
+      && evidence.memory.sdkFrameBytes === evidence.assistant.wireFrameBytes
+      && evidence.memory.writerBacklogBoundBytes === 256 * 1024,
     `selected ${caseId}: the ACP committed content-output verdict ended as ${String(result?.status ?? 'missing')}/${String(result?.scope ?? 'missing')}`)
+    return
+  }
+  if (caseId === 'acp.system-prompt-append') {
+    const evidence = result?.evidence
+    const zero = request => ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I']
+      .every(id => (request?.markers?.[id] ?? 0) === 0)
+    assert(result?.status === 'PASS'
+      && result?.scope === 'REAL_SPLIT_PROCESS_L6'
+      && result?.officialSdkClient === true
+      && result?.appendAdvertised === true
+      && result?.overrideNotAdvertised === true
+      && result?.invalidValuesRejected === true
+      && result?.tuiSharedAgent === true
+      && result?.acpOwnedPrompt === true
+      && result?.siblingIsolated === true
+      && result?.closeRetired === true
+      && result?.foreignTurnHeld === true
+      && result?.formalChildIsolated === true
+      && result?.reattachReplaced === true
+      && result?.nullCleared === true
+      && result?.coldLoadNoCarrier === true
+      && result?.explicitResendApplied === true
+      && result?.coldHostRestart === true
+      && result?.coldResumeNoCarrier === true
+      && result?.coldResendOnce === true
+      && result?.completePresetSuppressed === true
+      && result?.offRetired === true
+      && result?.onFreshView === true
+      && result?.hostIdentityKept === true
+      && evidence?.sharedA?.markers?.A === 1
+      && evidence.sharedA.literalPreserved === true
+      && evidence.sharedA.harnessIdentity === true
+      && evidence?.acpA?.markers?.A === 1
+      && evidence?.requestB?.markers?.B === 1
+      && evidence.requestB.markers.A === 0
+      && evidence?.afterClose?.markers?.A === 0
+      && evidence?.requestC?.markers?.C === 1
+      && evidence.requestC.markers.A === 0
+      && evidence?.heldRequest?.markers?.A === 1
+      && zero(evidence?.postHold)
+      && zero(evidence?.childRequest)
+      && evidence?.requestH?.markers?.H === 1
+      && evidence.requestH.markers.C === 0
+      && zero(evidence?.cleared)
+      && zero(evidence?.coldRequest)
+      && evidence?.resendRequest?.markers?.D === 1
+      && evidence?.coldBootRequest?.sessionId === result?.sessionA
+      && zero(evidence?.coldBootRequest)
+      && evidence.coldBootRequest.harnessIdentity === true
+      && evidence?.coldResendRequest?.markers?.I === 1
+      && evidence.coldResendRequest.markers.A === 0
+      && evidence?.completeRequest?.markers?.E === 0
+      && evidence.completeRequest.harnessIdentity === false
+      && evidence?.offRequest?.markers?.G === 1,
+    `selected ${caseId}: the ACP system-prompt-append verdict ended as ${String(result?.status ?? 'missing')}/${String(result?.scope ?? 'missing')}`)
     return
   }
   if (caseId === 'acp.sdk-content-interoperability') {
@@ -797,6 +984,7 @@ export function assertSelectedVerdict(caseId, result) {
       && result?.inputResourceLinkExact === true
       && result?.inputImageStoredVerified === true
       && result?.inputLargeImageViaSdk === true
+      && result?.inputFileViaSdk === true
       && result?.markdownBlocksExact === true
       && result?.workspaceLocalityProven === true
       && result?.negativeAdmissionNoHostMessage === true
@@ -808,9 +996,15 @@ export function assertSelectedVerdict(caseId, result) {
       && result?.missingStoreObjectFailedClosed === true
       && result?.healthyAfterFailure === true
       && result?.tuiHostSurvivedClientClose === true
+      && result?.tuiFileCommitted === true
+      && result?.assistantFileProjected === true
+      && result?.toolFileProjected === true
+      && result?.loadFileReplayVerified === true
+      && result?.missingStoreFileFailedClosed === true
       && isDigest(evidence?.candidateSha256)
-      && evidence?.sdkVersion === '1.4.0'
+      && evidence?.sdkVersion === pinnedSdkVersion()
       && evidence?.protocolVersion === 1
+      && isName(evidence?.actualDshVersion)
       && isHostPid(input?.hostPid)
       && isName(input?.hostInstanceId)
       && isName(input?.sessionId)
@@ -827,6 +1021,20 @@ export function assertSelectedVerdict(caseId, result) {
       && input?.missingPathErrno === 'ENOENT'
       && input?.unreadablePathErrno === 'EACCES'
       && input?.negativeRejectedBeforeMessage === true
+      && isRef(input?.po4eFileAttachmentId)
+      && isDigest(input?.po4eFileSha256)
+      && input.po4eFileAttachmentId === `sha256:${input.po4eFileSha256}`
+      && Number.isInteger(input?.po4eFileBytes)
+      && input.po4eFileBytes > 0
+      && isTurn(input?.po4eFileTurn)
+      && isName(input?.po4eFileRpcId)
+      && input?.po4eModelHandleCount === 1
+      && isDigest(input?.po4eToolSha256)
+      && isName(input?.po4eNegativeRetiredReceipt)
+      && isName(input?.po4eHeldRetiredReceipt)
+      && input?.po4eHeldCloseStopped === true
+      && isName(input?.po4eQueuedRetiredReceipt)
+      && input?.po4eQueuedTuiTurnCompleted === true
       && isHostPid(output?.hostPid)
       && isName(output?.hostInstanceId)
       && isName(output?.sessionId)
@@ -849,6 +1057,39 @@ export function assertSelectedVerdict(caseId, result) {
       && output?.failedStatus === 'failed'
       && output?.missingObjectCode === 'ATTACHMENT_NOT_FOUND'
       && output?.acpErrorCode === 'LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED'
+      && isName(output?.tuiFile?.messageId)
+      && isTurn(output?.tuiFile?.turn)
+      && isRef(output?.tuiFile?.attachmentId)
+      && isName(output?.tuiFile?.name)
+      && isDigest(output?.tuiFile?.sha256)
+      && output.tuiFile.attachmentId === `sha256:${output.tuiFile.sha256}`
+      && Number.isInteger(output?.tuiFile?.bytes)
+      && output.tuiFile.bytes > 0
+      && output?.tuiFile?.uri
+        === `dsh-attachment://sha256/${output.tuiFile.sha256}/${encodeURIComponent(output.tuiFile.name)}`
+      && isTurn(output?.assistantFileTurn)
+      && isName(output?.assistantFileMessageId)
+      && isRef(output?.assistantFileAttachmentId)
+      && isDigest(output?.assistantFileSha256)
+      && output.assistantFileAttachmentId === `sha256:${output.assistantFileSha256}`
+      && Number.isInteger(output?.assistantFileBytes)
+      && output.assistantFileBytes > 0
+      && isTurn(output?.toolFileTurn)
+      && isName(output?.toolFileCallId)
+      && isRef(output?.toolFileAttachmentId)
+      && isDigest(output?.toolFileSha256)
+      && output.toolFileAttachmentId === `sha256:${output.toolFileSha256}`
+      && Number.isInteger(output?.toolFileBytes)
+      && output.toolFileBytes > 0
+      && output?.loadFileResourceCount === 3
+      && Array.isArray(output?.loadFileSha256)
+      && output.loadFileSha256.length === 3
+      && output.loadFileSha256.every(isDigest)
+      && output.loadFileSha256[0] === output.tuiFile.sha256
+      && output.loadFileSha256[1] === output.assistantFileSha256
+      && output.loadFileSha256[2] === output.toolFileSha256
+      && output?.missingFileCode === 'ATTACHMENT_NOT_FOUND'
+      && output?.missingFileAcpErrorCode === 'LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED'
       && isTurn(output?.healthyTurn)
       && output?.hostIdentityKept === true,
     `selected ${caseId}: the independent SDK content verdict ended as ${String(result?.status ?? 'missing')}/${String(result?.scope ?? 'missing')}`)
@@ -952,7 +1193,10 @@ export function assertSelectedVerdict(caseId, result) {
   if (caseId === 'web.headless-cli') {
     assert(result?.status === 'PASS' && result?.headlessCli === 'PASS'
       && result?.hostPidUnchanged === true && result?.tokenExchanged === true
-      && result?.anonymousPostRefused === true && result?.crossSitePostRefused === true,
+      && result?.anonymousPostRefused === true && result?.crossSitePostRefused === true
+      && (process.platform === 'linux'
+        ? result?.ds01DamagedPayload === 'PASS'
+        : result?.ds01DamagedPayload === 'NOT_RUN'),
     `selected ${caseId}: the headless CLI verdict ended as ${String(result?.headlessCli ?? 'missing')}/${String(result?.status ?? 'missing')}`)
     return
   }
@@ -962,9 +1206,10 @@ export function assertSelectedVerdict(caseId, result) {
     return
   }
   if (caseId.startsWith('managed-host.') || caseId.startsWith('daemon-control.')) {
-    // These native cases are environment-gated: a real PASS needs the isolated
-    // systemd/absent test environment, and an honest NOT_VERIFIED is a valid
-    // selected outcome. Anything else (FAIL/BLOCKED/unknown) is a rejected
+    // These native cases are environment-gated: manager cases need current-user
+    // opt-in and a reachable manager, while basic-daemon cases need neither. An
+    // honest NOT_VERIFIED is a valid selected outcome. Anything else
+    // (FAIL/BLOCKED/unknown) is a rejected
     // verdict. The selected runner must never turn NOT_VERIFIED into
     // SELECTED_PASS.
     assert(result?.status === 'PASS' || result?.status === 'NOT_VERIFIED',
@@ -1024,6 +1269,8 @@ async function runSelectedCases(selection) {
   let dshHome
   /** Collected verdicts, printed ONLY after the scoped cleanup finished. */
   let verdictReport
+  /** Case-level cleanup refusals that the outer backstop must not override. */
+  const retainedScopes = new Map()
   try {
     workDir = mkdtempSync(join(tmpdir(), 'dsh-split-process-'))
     // The cleanup scans this exact DSH_HOME even when the profile installation
@@ -1065,7 +1312,22 @@ async function runSelectedCases(selection) {
       // Same lifecycle owner as the full lane: one collector, nested scopes.
       runStep: (name, operation) => diagnostics.runStep(name, operation),
       // Backstop only: the case kills its own detached processes first.
-      trackDetachedPid: (pid, starttime) => trackedProcesses.set(pid, starttime),
+      trackDetachedPid: (pid, identity, scopeHome) => {
+        trackedProcesses.set(pid, identity)
+        if (scopeHome === undefined) trackedScopes.delete(pid)
+        else trackedScopes.set(pid, scopeHome)
+      },
+      untrackDetachedPid: pid => {
+        trackedProcesses.delete(pid)
+        trackedScopes.delete(pid)
+      },
+      retainScope: (scopeHome, reason) => retainedScopes.set(scopeHome, reason),
+      // A selected case may drive a process through a PUBLIC command instead of
+      // this lane's constructors (for example the installed `daemon start`).
+      // Such a case reports the authoritative identity facts here so the
+      // machine-readable SELECTED_FACTS line and the quiescence check cover that
+      // process exactly like a lane-created child.
+      recordProcessIdentity: identity => { createdProcesses.push({ identityFacts: () => identity }) },
       // The current selected case id + the shared boundary reporter: a selected
       // case must be able to publish the same NOT_VERIFIED line as a full-lane
       // scene, and the line has to name the case it belongs to.
@@ -1103,15 +1365,16 @@ async function runSelectedCases(selection) {
     })
     throw error
   } finally {
-    for (const run of [...activeProcesses]) {
+    const cleanupPlan = planRunCleanup({ activeProcesses, trackedProcesses, trackedScopes, dshHome, retainedScopes })
+    for (const run of cleanupPlan.activeProcesses) {
       if (run.platform === 'darwin') continue
       try { process.kill(-run.child.pid, 'SIGKILL') } catch { /* already gone */ }
     }
     // The backstop for detached processes a case created and registered: the
     // case's own `finally` already killed them, and a stale entry is a no-op.
-    for (const [pid, starttime] of trackedProcesses) killTracked(pid, starttime, 'SIGKILL')
-    if (dshHome !== undefined) killIsolatedProcesses(dshHome)
-    if (FAILPOINT !== undefined && dshHome !== undefined) {
+    for (const [pid, starttime] of cleanupPlan.trackedProcesses) killTracked(pid, starttime, 'SIGKILL')
+    for (const scopeHome of cleanupPlan.isolatedHomes) killIsolatedProcesses(scopeHome)
+    if (FAILPOINT !== undefined && dshHome !== undefined && !retainedScopes.has(dshHome)) {
       // The failpoint proof reads this run's isolated scene: with no scene (a
       // setup failure before the root existed) there is nothing to prove.
       await proveFailpointCleanup(dshHome)
@@ -1120,7 +1383,7 @@ async function runSelectedCases(selection) {
     // Quiescence is decided BEFORE the private work root is removed: a
     // NOT_QUIESCED run must keep its scene for diagnosis, and no verdict may be
     // printed for a run that still owns a live process.
-    if (verdictReport !== undefined) {
+    if (verdictReport !== undefined && !cleanupPlan.preserveWorkDir) {
       await assertSelectedQuiesced(verdictReport)
       const evidencePath = process.env.SPLIT_PROCESS_B0_EVIDENCE
       const evidence = selectedEvidenceFor(verdictReport, 'acp.scoped-mcp-b0')
@@ -1131,9 +1394,16 @@ async function runSelectedCases(selection) {
     }
     if (workDir === undefined) {
       // Nothing was created: setup failed before the work root existed.
-    } else if (!KEEP) rmSync(workDir, { recursive: true, force: true })
-    else console.error(`preserved split-process environment: ${workDir}`)
+    } else if (!KEEP && !cleanupPlan.preserveWorkDir) rmSync(workDir, { recursive: true, force: true })
+    else {
+      console.error(`preserved split-process environment: ${workDir}`)
+      for (const [scopeHome, reason] of retainedScopes) {
+        console.error(`retained split-process scope: ${scopeHome}: ${reason}`)
+      }
+    }
   }
+  assert(retainedScopes.size === 0,
+    `NOT_QUIESCED: case cleanup refused scope reclamation; preserved split-process environment: ${String(workDir)}`)
   // The scoped cleanup finished: only now may the lane name what it proved.
   // A surviving entry process means the run is NOT quiesced, so it cannot
   // print a PASS at all.

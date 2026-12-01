@@ -8,6 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { inertActivityObservation } from '../support/session-workspace-facts-fake.ts'
 import test from 'node:test'
 import { CAPABILITIES, DIRECT_IMPLEMENTED_CAPABILITIES } from '../../src/runtime/capability.ts'
 import { createDirectBackend } from '../../src/runtime/backend.ts'
@@ -195,30 +196,32 @@ test('the Direct backend is the current production surface and serves EXACTLY th
     web: {
       available: () => false,
       read: async () => undefined,
-      setSearchProvider: async () => {},
-      setFetchProvider: async () => {},
-      restoreSearchProvider: async () => {},
-      restoreFetchProvider: async () => {},
-      setSearchApiCount: async () => {},
-      setSendOriginalQuestion: async () => {},
-      setSearchBilling: async () => {},
-      setFetchBilling: async () => {},
+      readFresh: async () => undefined,
+      isObservationCurrent: () => false,
+      setSearchProvider: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
+      setFetchProvider: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
+      restoreSearchProvider: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
+      restoreFetchProvider: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
+      setSearchApiCount: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
+      setSendOriginalQuestion: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
+      setSearchBilling: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
+      setFetchBilling: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
     },
     visualTools: {
       read: () => undefined,
-      setEnabled: async (_enabled: boolean, _revision: number) => {},
+      setEnabled: async (_enabled: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
     },
     webStartupPreference: {
       read: () => undefined,
-      setAutoStart: async (_value: boolean, _revision: number) => {},
+      setAutoStart: async (_value: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
     },
     backendStartupPreference: {
       read: () => undefined, readFresh: async () => undefined,
-      setBackend: async (_value: 'direct' | 'daemon', _revision: number) => {},
+      setBackend: async (_value: 'direct' | 'daemon', _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
     },
     acpStartupPreference: {
       read: () => undefined,
-      setAutoStart: async (_value: boolean, _revision: number) => {},
+      setAutoStart: async (_value: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
     },
     extensionConfigs: {
       read: () => ({ kind: 'unavailable' as const, reason: 'no Host settings in this fixture' }),
@@ -287,6 +290,8 @@ test('the Direct backend is the current production surface and serves EXACTLY th
     getStatus: async () => ({ state: 'unavailable', reason: 'test' }),
     setEnabled: async () => ({ state: 'unavailable', reason: 'test' }),
     getAuthenticatedUrl: async () => { throw new Error('test') },
+    currentGeneration: () => undefined,
+    subscribeGeneration: () => () => {},
   }
   const acpAccess: import('../../src/runtime/acp-access-port.ts').AcpAccessPort = {
     getStatus: async () => ({ state: 'unavailable', reason: 'test' }),
@@ -296,6 +301,7 @@ test('the Direct backend is the current production surface and serves EXACTLY th
   }
   const sessionWorkspaceFacts: import('../../src/runtime/session-workspace-facts-port.ts').SessionWorkspaceFactsPort = {
     readActivity: async () => [],
+    observeActivity: () => inertActivityObservation(),
     followWorkspaces: () => {
       throw new Error('the fixture never follows Workspaces')
     },
@@ -354,7 +360,7 @@ test('the Direct backend is the current production surface and serves EXACTLY th
   // read-authority facts, the Host Schedule management surface and the
   // read-only Host directory browse. All stay wired and asserted below; none
   // replaces another.
-  const backend = createDirectBackend(subagent, sessionReader, pendingInputReader, sessionWriter, sessionLifecycle, interaction, catalog, config, hostFile, sessionArchive, sessionMarkdown, hostCommand, pluginManager, jobObservation, hostUserShell, { pathAuthority: 'client', complete: async () => ({ kind: 'ok', candidates: [] }) }, deliveredFileRead, webAccess, acpAccess, sessionWorkspaceFacts, schedule, hostDirectoryBrowse, sessionPolicy, teamMode, teamBoard, mcpServers, cuaAccess)
+  const backend = createDirectBackend(subagent, sessionReader, pendingInputReader, sessionWriter, sessionLifecycle, interaction, catalog, config, hostFile, sessionArchive, sessionMarkdown, hostCommand, pluginManager, jobObservation, hostUserShell, { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) }, deliveredFileRead, webAccess, acpAccess, sessionWorkspaceFacts, schedule, hostDirectoryBrowse, sessionPolicy, teamMode, teamBoard, mcpServers, cuaAccess)
   assert.equal(backend.kind, 'direct')
   assert.equal(backend.subagent, subagent)
   assert.equal(backend.sessionReader, sessionReader)

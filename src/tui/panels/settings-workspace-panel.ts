@@ -96,10 +96,9 @@ export type SettingsWorkspaceRowId =
   | 'notification-method'
   | 'terminal-progress'
   | 'visual-tools'
-  | 'web-autostart'
+  | 'web-ui'
   | 'startup-backend'
-  | 'acp-runtime'
-  | 'acp-autostart'
+  | 'acp-access'
   | 'web-settings'
   | 'approval'
   | 'default-permission'
@@ -137,7 +136,7 @@ export type SettingsWorkspaceFreshness = 'runtime' | 'ready' | 'last-known' | 'u
  */
 export type SettingsWorkspaceWritableField =
   | 'theme' | 'display-preset' | 'visual-tools' | 'web-autostart' | 'startup-backend'
-  | 'acp-runtime' | 'acp-autostart'
+  | 'acp-autostart'
   | 'icon-style' | 'expand' | 'thinking'
   | 'progress-updates' | 'response-style'
   | 'busy-enter' | 'git-attribution'
@@ -202,7 +201,9 @@ export interface SettingsWorkspaceEdit {
    *  writer is not revision-addressed omit it. */
   readonly revision?: number
   /** The opaque Host generation this candidate source was read at, for writers
-   *  that must also refuse a REPLACED Host authority (Session log upload). */
+   *  that must also refuse a REPLACED Host authority (Visual tools, the startup
+   *  backend, the Web startup preference, Session log upload). A generationless
+   *  projection of a last-known value is readable but never writable. */
   readonly generation?: object
   /** A risk statement that must be FULLY painted in the L2 confirmation frame
    *  before a Confirm may dispatch (keyboard and pointer alike). */
@@ -241,7 +242,7 @@ export interface SettingsWorkspaceRow {
    *  specialist page. */
   readonly specialist?:
     | 'subagent-settings' | 'web-settings' | 'footer-configurator' | 'keybindings' | 'mcp-servers'
-    | 'computer-use' | 'agent-loop-settings' | 'shell-execution-settings'
+    | 'computer-use' | 'agent-loop-settings' | 'shell-execution-settings' | 'web-ui' | 'acp-access'
   /** Whether the row's specialist page may be opened RIGHT NOW. Absent = yes.
    *  A non-current authority (a stale/unavailable backend) paints the row and
    *  its last-known facts but offers no Manage action, because the page could
@@ -305,6 +306,10 @@ export interface SettingsWorkspaceCommitRequest {
 export interface SettingsWorkspaceCommitOutcome {
   readonly outcome: 'verified' | 'not-saved' | 'unverified' | 'indeterminate'
   readonly reason?: string
+  /** The value the verified readback proved, for the Host-configuration
+   *  scalars. A receipt must not bind to a different current value even on
+   *  the same authority revision. */
+  readonly verifiedValue?: string
   /**
    * M6 UX PR2: the ONE verified-transition follow-up the command layer decided
    * this Client may offer in the SAME lease. It is a pure presentation hand-off:
@@ -329,8 +334,14 @@ export interface SettingsWorkspaceCommitOutcome {
  *  token (design language §3.2 / role 9). */
 interface SettingsCommitStatus {
   readonly word: string
-  readonly reason: string
+  readonly reason?: string
   readonly tone: 'success' | 'error' | 'warning' | 'muted'
+  /** The Host-config scalars paint the short user feedback without the generic
+   *  `Status` label instead of the workspace's internal settlement words. */
+  readonly plain?: true
+  /** An accepted-but-unattributable settlement: the user must know the change
+   *  MAY be saved and refresh before deciding anything else. */
+  readonly unknown?: true
 }
 
 /** The snapshot one open/refresh reads from the live authorities. */
@@ -424,11 +435,16 @@ export interface SettingsWorkspacePanelIntents {
     onAuthoritativeChange: () => void,
   ) => EmbeddedSpecialistPage | undefined
   /** FR5-B: the ONE numeric page shared by the Agent-loop and Shell-execution
-   *  rows, mounted in this workspace body under the SAME screen lease. */
+   *  rows, mounted in this workspace body under the SAME screen lease. SUX-01:
+   *  the Agent-loop route is the inline single-value Detail tenant and takes the
+   *  Root's explicit `change`/`details` entry intent. SUX-02: the Shell route is
+   *  the grouped Detail tenant (two fields, one Save) entered by its explicit
+   *  open. */
   readonly createHostNumericSettingsPage?: (
     kind: 'agent-loop' | 'shell-execution',
     done: () => void,
     onAuthoritativeChange: () => void,
+    entry?: 'change' | 'details',
   ) => EmbeddedSpecialistPage | undefined
   /**
    * C2-R4: the ONE Web Search / Fetch settings page factory. `done` returns to
@@ -478,6 +494,22 @@ export interface SettingsWorkspacePanelIntents {
     done: () => void,
     openPlugins: () => void,
   ) => EmbeddedSpecialistPage | undefined
+  /**
+   * PR-A: the ONE `Host → Web UI` page factory. It returns the per-open page
+   * over the EXISTING Web/runtime and Config writers; `done` returns to the row
+   * that opened it. The page reads the current Host status itself (only on the
+   * first frame that can really paint it), so the workspace snapshot starts no
+   * Host RPC.
+   */
+  readonly createWebUiPage?: (done: () => void) => EmbeddedSpecialistPage | undefined
+  /**
+   * PR-B: the ONE `Host → ACP access` page factory. It returns the per-open
+   * page over the EXISTING ACP runtime port and the existing
+   * `acp-autostart` Config writer; `done` returns to the row that opened it.
+   * The page reads the current Host status itself (only on the first frame
+   * that can really paint it), so the workspace snapshot starts no Host RPC.
+   */
+  readonly createAcpAccessPage?: (done: () => void) => EmbeddedSpecialistPage | undefined
   /** The live terminal row budget (the panel never reads the terminal itself). */
   readonly rows: () => number
   /** The live terminal column budget (the projection's width). */
@@ -538,6 +570,10 @@ type SettingsWorkspaceEditPhase =
       readonly requestId: number
       readonly attempted: string
       readonly registrationToken?: number
+      /** The Host-config authority identity the write was admitted against.
+       *  A replacement that lands before the post-write refresh must not let
+       *  the old verified outcome bind to the new authority. */
+      readonly authorityGeneration?: object
     }
   | {
       readonly kind: 'settled'
@@ -547,13 +583,19 @@ type SettingsWorkspaceEditPhase =
       readonly outcome: SettingsWorkspaceCommitOutcome['outcome']
       readonly reason?: string
       readonly registrationToken?: number
+      /** The post-write Host-config observation, captured only while the
+       *  authority still matches the one the write was admitted against and
+       *  the current value is the one the readback proved. */
+      readonly observation?: { readonly generation: object; readonly revision?: number }
+      readonly verifiedValue?: string
     }
 
 type SettingsLayout = 'wide' | 'medium' | 'narrow'
 
-/** The C2-R5 typed deeplink pages: the two professional editors that are
- *  mounted inside the ONE Settings screen lease instead of a second overlay. */
-export type SettingsWorkspaceSpecialistRoute = 'footer-configurator' | 'keybindings'
+/** The typed deeplink pages mounted inside the ONE Settings screen lease
+ *  instead of a second overlay: the two professional editors (C2-R5), the
+ *  `Host → Web UI` page (PR-A) and the `Host → ACP access` page (PR-B). */
+export type SettingsWorkspaceSpecialistRoute = 'footer-configurator' | 'keybindings' | 'web-ui' | 'acp-access'
 
 /** The settlement of ONE typed deeplink page: `ok` only after the page was
  *  really created on the leased screen; a failure is the command owner's real
@@ -567,6 +609,8 @@ export type SettingsInitialSpecialistSettlement =
 export const SETTINGS_SPECIALIST_ROUTE_ROW: Readonly<Record<SettingsWorkspaceSpecialistRoute, SettingsWorkspaceRowId>> = {
   'footer-configurator': 'footer-configurator',
   keybindings: 'keyboard-shortcuts',
+  'web-ui': 'web-ui',
+  'acp-access': 'acp-access',
 }
 
 /** The ONE per-frame row allocation the root paints (header, metadata, rule,
@@ -672,6 +716,23 @@ export interface SettingsAuthPage extends Component {
   dispose(): void
 }
 
+/**
+ * SUX-06B: the REAL Web-workbench grant the Root composes from ONE frame. The
+ * child paints its own local List/Detail regions inside these cells; the ONE
+ * physical Action Bar is a separate row that always starts at column 0 with the
+ * FULL frame width (`barWidth`), never the child body width.
+ */
+export interface WebWorkbenchGrant {
+  /** The child body columns (its own local List/Detail region). */
+  readonly width: number
+  /** The child body rows; the ONE physical Action Bar is NOT included. */
+  readonly rows: number
+  /** The complete physical last row's width. */
+  readonly barWidth: number
+  /** Whether the child may paint List and Detail side by side in `width`. */
+  readonly allowDual: boolean
+}
+
 /** The ONE embedded specialist page surface (C2-R3/C2-R4). It is an EXISTING
  *  interactive component (the subagent allowlist picker, the Web Search / Fetch
  *  settings page): the workspace root owns the screen/lease and gives it the
@@ -731,6 +792,66 @@ export interface EmbeddedSpecialistPage extends Component {
   /** Invoke one delegated last-row intent (the id came from
    *  {@link paintedBarSpans} of the same frame). */
   activateBarSpan?(id: string): void
+  /**
+   * SUX-01/02: the ONE guarded parent-navigation seam of a numeric Detail
+   * TENANT hosted inside the real Detail pane. It answers `allow`
+   * when nothing local would be lost, or `refuse` when the page keeps the keys
+   * (a raw input, a disclosure, a pending write) or opened its OWN question —
+   * in which case it invokes the captured continuation only after the user
+   * explicitly leaves. It never navigates or writes by itself.
+   */
+  requestParentLeave?(target: SpecialistParentLeaveTarget, leave: () => void): 'allow' | 'refuse'
+  /**
+   * SUX-06B/SUX-07: the shared Adaptive Workbench's ONE real body/bar grant for
+   * THIS frame (the Web Search / Fetch page and the MCP servers page). Every
+   * other specialist keeps its existing `setMaxRows` budget.
+   */
+  setWebWorkbenchGrant?(grant: WebWorkbenchGrant): void
+  /** SUX-06B/SUX-07: the mounted workbench's current LOCAL region. The Root
+   *  routes Tab and pointer focus between the rail and this region. */
+  webWorkbenchRegion?(): 'list' | 'detail'
+  /**
+   * SUX-08: whether THIS page's current sub-view is the Adaptive Workbench
+   * projection (the Computer Use Applications view or its ONE dangerous
+   * confirmation). The Root reads it live from the mounted page and keeps no
+   * second local view state; absent = the row-id projection.
+   */
+  embeddedWorkbenchActive?(): boolean
+  /**
+   * SUX-08: a workbench's LOCAL rail Back. `true` means the page returned to
+   * its own parent view inside the SAME instance (no dispose, remount or extra
+   * read); `false`/absent keeps the existing workbench close path.
+   */
+  leaveEmbeddedWorkbench?(): boolean
+  /**
+   * SUX-06B/SUX-07: whether a USER parent navigation may retire the workbench
+   * right now. The page owns this answer from its local region and phases: a
+   * saving write, an active choice/action, or a visible unknown outcome refuses;
+   * a clean browse or a truly read-only Detail allows the normal parent path.
+   */
+  webWorkbenchBlocksParentNavigation?(): boolean
+  /** SUX-06B/SUX-07: whether the Root may move the keyboard from the workbench
+   *  LIST to the visible Categories rail without retiring the mounted page.
+   *  Only the untouched list root may yield; a saving row or the active Detail
+   *  keeps it. */
+  webWorkbenchCanYieldToRail?(): boolean
+  /**
+   * SUX-07: whether the workbench's CURRENT sub-view must occupy the whole body
+   * (the MCP configuration form and every risk confirmation). The Root then
+   * paints no rail/list/detail background and publishes no target outside the
+   * child. The shared Web page never requires it.
+   */
+  workbenchRequiresFullWidth?(): boolean
+  /** Revoke one in-flight body press when another owner claims the gesture. */
+  cancelPointer?(): void
+}
+
+/** The exact destination one USER parent navigation asks for: typed captured
+ *  identity (category + row + focus level), never a row index or old cell. */
+export interface SpecialistParentLeaveTarget {
+  readonly categoryId: SettingsWorkspaceCategoryId
+  readonly rowId: SettingsWorkspaceRowId | undefined
+  readonly focus: SettingsWorkspaceFocus
 }
 
 /** One pane the current frame actually paints: its level and absolute geometry.
@@ -742,7 +863,7 @@ interface PaneLayout {
 }
 
 interface HitTarget {
-  readonly kind: 'category' | 'row' | 'pane' | 'change' | 'retry' | 'manage' | 'option' | 'confirm' | 'cancel' | 'about-action' | 'bar-escape' | 'bar-open' | 'bar-span' | 'service-install' | 'service-dismiss'
+  readonly kind: 'category' | 'row' | 'pane' | 'change' | 'details' | 'retry' | 'manage' | 'option' | 'confirm' | 'cancel' | 'about-action' | 'bar-escape' | 'bar-open' | 'bar-details' | 'bar-span' | 'service-install' | 'service-dismiss'
   /** The stable identity: a category id, a row id, the pane name, a candidate
    *  value or the button verb. */
   readonly id: string
@@ -761,6 +882,10 @@ interface PaintedBarLine {
   /** The painted OPEN hint's cell span (rail state): the pointer analogue of
    *  Enter/Right. Present only when every hint of that verb painted in full. */
   readonly openSpan?: { readonly startCol: number; readonly endCol: number }
+  /** The painted `Details [?]` hint's cell span (the scoped secondary
+   *  disclosure of the selected single-value row). Only a caller that really
+   *  admits that segment gets it. */
+  readonly detailsSpan?: { readonly startCol: number; readonly endCol: number }
 }
 
 /** The id every painted Esc affordance carries: it names the ONE semantic this
@@ -768,19 +893,32 @@ interface PaintedBarLine {
 const BAR_ESCAPE_ID = 'escape'
 /** The id the painted rail OPEN hint carries: it replays the Enter ladder. */
 const BAR_OPEN_ID = 'open'
+/** The id the painted `Details [?]` hint carries: it replays the scoped `?`
+ *  disclosure of the selected single-value row (never a forward Enter). */
+const BAR_DETAILS_ID = 'details'
 /** The ActionBar's OWN target kinds. EVERY gate that treats the physical last
  *  row as one bar gesture must use this predicate: the wheel-cancel rule and
  *  the root-owned release branch previously listed the kinds by hand, so a new
  *  bar kind could be half-wired (press armed, wheel cancel and release blind). */
 const isActionBarTargetKind = (kind: HitTarget['kind']): boolean =>
-  kind === 'bar-escape' || kind === 'bar-open' || kind === 'bar-span'
-/** The painted hint labels that mean "open/focus the selected rail entry". */
-const BAR_OPEN_HINTS: readonly string[] = ['Right open', 'Enter open', 'Enter/Right focus']
+  kind === 'bar-escape' || kind === 'bar-open' || kind === 'bar-details' || kind === 'bar-span'
+/** The painted forward hints that replay the Enter ladder: the category rail's
+ *  open/focus entry and the Rows level's truthful row action. Only a hint that
+ *  the LAST frame really painted whole becomes a pointer target; a dropped one
+ *  publishes no geometry. */
+const BAR_OPEN_HINTS: readonly string[] = [
+  'Right open', 'Enter open', 'Enter/Right focus',
+  'Right choose', 'Enter choose', 'Right change', 'Enter change',
+  'Right details', 'Enter details',
+]
+/** The painted scoped-disclosure hint of the selected single-value row. It is
+ *  the pointer analogue of the page-local `?` key, never of Enter. */
+const BAR_DETAILS_HINTS: readonly string[] = ['Details [?]']
 
 /** One painted Detail action. A button publishes a hit target ONLY when the
  *  frame really painted it inside the pane width. */
 interface DetailButton {
-  readonly verb: 'change' | 'retry' | 'manage' | 'confirm' | 'cancel' | 'service-install' | 'service-dismiss'
+  readonly verb: 'change' | 'details' | 'retry' | 'manage' | 'confirm' | 'cancel' | 'service-install' | 'service-dismiss'
   readonly text: string
   /** The identity the painted button acts on: the candidate it commits, or the
    *  selected row it belongs to. It is the painted hit target's id. */
@@ -797,7 +935,7 @@ interface DetailProjection {
   readonly lines: readonly string[]
   readonly content: readonly string[]
   readonly viewport: number
-  readonly buttons: readonly { readonly button: DetailButton; readonly startCol: number }[]
+  readonly buttons: readonly { readonly button: DetailButton; readonly startCol: number; readonly row: number }[]
   /** The candidate rows the choice projection really painted, as offsets inside
    *  the granted viewport: only these may publish an `option` hit target. */
   readonly optionRows: readonly { readonly value: string; readonly line: number; readonly endCol: number }[]
@@ -822,7 +960,9 @@ const FIXED_CATEGORY_ORDER = [
 
 const CATEGORY_LABELS: Record<SettingsWorkspaceCategoryId, string> = {
   about: 'About',
-  general: 'General',
+  // PR-A: the USER-visible title is `Host`; the internal category id stays
+  // `general` (serialization, ordering and every route keep speaking it).
+  general: 'Host',
   models: 'Models',
   account: 'Account',
   agent: 'Agent',
@@ -872,7 +1012,7 @@ function isWorkspaceRowId(id: string): id is SettingsWorkspaceRowId {
     || id === 'notification-method'
     || id === 'terminal-progress'
     || id === 'visual-tools'
-    || id === 'web-autostart'
+    || id === 'web-ui'
     || id === 'startup-backend'
     || id === 'web-settings'
     || id === 'approval'
@@ -881,8 +1021,7 @@ function isWorkspaceRowId(id: string): id is SettingsWorkspaceRowId {
     || id === 'agent-loop'
     || id === 'shell-execution'
     || id === 'session-log-upload'
-    || id === 'acp-runtime'
-    || id === 'acp-autostart'
+    || id === 'acp-access'
     || id === 'local-shell-sandbox'
     || id === 'footer-mode'
     || id === 'footer-configurator'
@@ -936,6 +1075,18 @@ function layoutForWidth(width: number): SettingsLayout {
 }
 
 /**
+ * The elastic Categories rail width of a WIDE frame: the frame's real integer
+ * cell grant buys at most 8 extra cells, one per completed 10-column step past
+ * the 120-column wide base. This is RAIL WIDTH ONLY — a pure projection of the
+ * live width. It never classifies a frame, reads focus/Host/current content or
+ * decides whether a child may split: medium/narrow/full-width layouts express
+ * their own real allocation through their existing branches.
+ */
+function wideCategoryWidth(width: number): number {
+  return WIDE_CATEGORY_WIDTH + Math.min(8, Math.floor(Math.max(0, width - 120) / 10))
+}
+
+/**
  * The ONE per-frame row allocation, in the frozen §4.4 priority order: the
  * Action Bar and the Header are granted first, then the BODY keeps at least one
  * real row (from three terminal rows on), then the optional notice (rows>=6,
@@ -947,12 +1098,15 @@ function layoutForWidth(width: number): SettingsLayout {
  * not an extra grant: `paneHeaderRows` is reserved INSIDE `bodyRows`, so a
  * multi-column frame spends its first body row on the header and leaves
  * `bodyRows - paneHeaderRows` real content rows.
+ *
+ * The inline-choice phase is NOT an input: the same width/height/notice grant
+ * applies while browsing and while choosing, so entering or leaving a choice
+ * never moves the root chrome. The choice body consumes the SAME real grant.
  */
 function planSettingsChrome(
   width: number,
   rows: number,
   noticeLive: boolean,
-  choosing = false,
 ): SettingsChromePlan {
   const safeRows = Math.max(1, Math.floor(rows))
   const layout = layoutForWidth(width)
@@ -962,9 +1116,9 @@ function planSettingsChrome(
   const base = Math.max(0, safeRows - headerRows - actionRows)
   // §4.4: the notice keeps the body at two rows; the metadata keeps it at three.
   const noticeRows = safeRows >= 6 && noticeLive && base - 1 >= 2 ? 1 : 0
-  const metaRows = !choosing && safeRows >= 8 && base - noticeRows - 1 >= 3 ? 1 : 0
+  const metaRows = safeRows >= 8 && base - noticeRows - 1 >= 3 ? 1 : 0
   const bodyWithoutRules = base - noticeRows - metaRows
-  const ruleRows = !choosing && bodyWithoutRules >= 5 ? 1 : 0
+  const ruleRows = bodyWithoutRules >= 5 ? 1 : 0
   const bodyRows = Math.max(0, bodyWithoutRules - ruleRows)
   const paneHeaderRows: 0 | 1 = layout !== 'narrow' && bodyRows >= 2 ? 1 : 0
   return {
@@ -1268,6 +1422,14 @@ export class SettingsWorkspacePanel implements Component {
    *  survives a category change, and it owns no settings authority. */
   private specialistPage: EmbeddedSpecialistPage | undefined
   private specialistRow: SettingsWorkspaceRowId | undefined
+  /** SUX-06B: the ONE real initiating level of the mounted Web workbench. It is
+   *  captured BEFORE `enterDetail` moves the focus to the Detail seat, so the
+   *  child's own Esc and the rail Back return to the level the user came from. */
+  private webReturnLevel: 'rows' | 'detail' | undefined
+  /** SUX-08: the REAL initiating level of the Computer Use Overview tenant. The
+   *  page's own Back retires the instance and returns HERE (Tools Rows for a
+   *  Plugin-origin entry; the pre-existing Detail preview otherwise). */
+  private cuaReturnLevel: 'rows' | 'detail' | undefined
   /** C2-R5: the typed deeplink page the FIRST real body grant consumes. The
    *  factory is invoked only after the workspace screen lease exists, never in
    *  this constructor. It is cleared before the factory call, so a synchronous
@@ -1297,6 +1459,10 @@ export class SettingsWorkspacePanel implements Component {
   /** The panel cells the LAST specialist frame granted the picker, and the
    *  press identity a release must still match. */
   private paintedSpecialistBox: ContentBox | undefined
+  /** SUX-01/02: the mounted numeric Detail tenant's local last line (its own
+   *  Action Bar). It becomes this frame's ONE physical last row at x=0, exactly
+   *  like a full-width hosted page's own bar. */
+  private tenantBarLine: string | undefined
   private specialistPressed: {
     readonly x: number
     readonly y: number
@@ -1305,6 +1471,10 @@ export class SettingsWorkspacePanel implements Component {
     readonly revision: number
     readonly box: ContentBox
   } | undefined
+  /** SUX-07: the last painted workbench's full-width requirement. A live change
+   *  (form/risk enter or leave) alters the whole frame projection; until that
+   *  frame paints, only the real Esc may act. */
+  private paintedWorkbenchFullWidth: boolean | undefined
   /** The active Models/Account direct page (at most one). */
   private authPage: SettingsAuthPage | undefined
   private authPageCategory: 'models' | 'account' | undefined
@@ -1740,7 +1910,6 @@ export class SettingsWorkspacePanel implements Component {
       this.intents.columns(),
       this.intents.rows(),
       this.intents.notice() !== undefined,
-      this.choiceField() !== undefined,
     )
     // The child is rendered into the body grant + the ONE physical action row:
     // its own pinned bar is the semantic source of the root bar, and its body
@@ -1823,8 +1992,42 @@ export class SettingsWorkspacePanel implements Component {
     return lines
   }
 
+  /** The hosted page's projection this frame really painted. The Root compares
+   *  it with the page's LIVE projection before admitting any new key/pointer
+   *  gesture: a Computer Use Overview↔Applications switch, a risk full-width
+   *  transition or an MCP full-width form changes the painted surface even when
+   *  the focus/width/row allocation stay identical. */
+  private paintedEmbeddedProjection: 'tenant' | 'workbench' | 'workbench-fullwidth' | 'body' | undefined
+  /** The projection the current paintFrameCore actually CHOSE, recorded at the
+   *  post-mount/pre-compose seam (not before deferred consumes, not after the
+   *  child render). */
+  private composedEmbeddedProjection: 'tenant' | 'workbench' | 'workbench-fullwidth' | 'body' | undefined
+
+  /** SUX-08: the live projection discriminator of the mounted page. The page
+   *  owns the sub-mode; the Root derives only the projection. */
+  private liveEmbeddedProjection(): 'tenant' | 'workbench' | 'workbench-fullwidth' | 'body' | undefined {
+    if (this.specialistPage === undefined) return undefined
+    if (this.webWorkbenchActive()) return this.workbenchLiveFullWidth() ? 'workbench-fullwidth' : 'workbench'
+    return this.detailTenantActive() ? 'tenant' : 'body'
+  }
+
   /** Compose ONE complete frame (the caller owns the directory sync/fence). */
   private paintFrame(width: number): string[] {
+    // The stamp is the projection paintFrameCore really chose at its post-mount/
+    // pre-compose seam. A mismatch with the live projection after the child
+    // render means this frame was composed for the previous projection; it is
+    // fenced for input and ONE coherent repaint is requested.
+    this.composedEmbeddedProjection = undefined
+    const lines = this.paintFrameCore(width)
+    this.paintedEmbeddedProjection = this.composedEmbeddedProjection
+    if (this.specialistPage !== undefined && this.paintedEmbeddedProjection !== undefined
+      && this.paintedEmbeddedProjection !== this.liveEmbeddedProjection()) {
+      this.intents.requestRender()
+    }
+    return lines
+  }
+
+  private paintFrameCore(width: number): string[] {
     const liveRows = this.intents.rows()
     // A terminal resize is a gesture boundary: a press recorded against the old
     // geometry must not resolve against the new one, even when the target's own
@@ -1838,13 +2041,11 @@ export class SettingsWorkspacePanel implements Component {
     // It must be committed BEFORE `direct` is chosen: `direct` would otherwise
     // still describe the retired Plugins category and paint the closed page.
     this.consumeComputerUseNavigation()
-    const choosing = this.choiceField() !== undefined
     const direct = this.paintsDirectPage(width)
     const plan = planSettingsChrome(
       width,
       liveRows,
       this.intents.notice() !== undefined,
-      choosing,
     )
     // A paint whose ROW ALLOCATION really changed is the same gesture boundary
     // as an unrepainted chrome change: the previous frame's press identity no
@@ -1871,6 +2072,14 @@ export class SettingsWorkspacePanel implements Component {
     // longer carries the row (or selects a direct category) therefore fails and
     // settles the command's promise instead of waiting forever.
     this.consumeInitialSpecialist()
+    // The projection THIS frame composes is fixed AFTER every deferred mount
+    // consume and BEFORE the projection branch: the child render must not change
+    // it again.
+    this.composedEmbeddedProjection = this.liveEmbeddedProjection()
+    // A child's painted body box/bar belongs to ONE frame: a frame that does not
+    // really host a page body must not keep the previous frame's grant.
+    this.paintedSpecialistBox = undefined
+    this.tenantBarLine = undefined
     if (direct) {
       // The content column is on screen: the SELECTED page must exist. A page
       // the rail selected without creating it is created now — once, and only
@@ -1893,7 +2102,14 @@ export class SettingsWorkspacePanel implements Component {
     // category, so it must be decided before the legacy panes project. While
     // it is mounted its hit map is the picker's own last-painted geometry and
     // the rows/detail panes publish nothing.
-    if (this.specialistPage !== undefined) return this.renderSpecialistPage(plan)
+    // SUX-01/02/04 EXCEPTION: a Detail TENANT (numeric/Subagent/Web UI) is
+    // hosted INSIDE the real Detail pane of the normal projection, so it keeps
+    // painting the parent rail and Rows. It never takes this full-width route.
+    // SUX-06B: the mounted Web Search / Fetch page is the ONE Adaptive
+    // Workbench: it keeps the REAL Categories rail beside its own local
+    // List/Detail projection under the SAME lease, header and physical bar.
+    if (this.webWorkbenchActive()) return this.renderWebWorkbench(plan)
+    if (this.specialistPage !== undefined && !this.detailTenantActive()) return this.renderSpecialistPage(plan)
     const lines: string[] = []
     const targets: HitTarget[] = []
     const panes: PaneBoxes = {}
@@ -1902,16 +2118,35 @@ export class SettingsWorkspacePanel implements Component {
     if (plan.ruleRows === 1) lines.push(color.border('─'.repeat(Math.max(1, plan.width))))
     if (plan.noticeRows === 1) lines.push(this.renderNotice(plan))
     if (plan.bodyRows > 0) lines.push(...this.renderBody(plan, chromeGeometry(plan).bodyTop, targets, panes))
+    if (this.detailTenantActive() && this.tenantBarLine === undefined) this.paintTenantBarOnly(plan.width)
     this.paintedPanes = panes
     if (plan.actionRows === 1) {
-      const bar = this.renderActionBar(plan)
-      lines.push(bar.line)
-      if (bar.span !== undefined) targets.push(this.barEscapeTarget(lines.length - 1, bar.span))
-      // The PAINTED open hint is a real pointer route on the single-pane frames:
-      // it replays the Enter ladder, so a pointer-only journey can leave the
-      // category rail without a keyboard step.
-      if (bar.openSpan !== undefined) {
-        targets.push({ kind: 'bar-open', id: BAR_OPEN_ID, row: lines.length - 1, startCol: bar.openSpan.startCol, endCol: bar.openSpan.endCol })
+      if (this.detailTenantActive()) {
+        // The tenant's OWN bar is the ONE physical last row of this frame: it is
+        // installed from column 0 (never offset by the Detail pane), padded to
+        // the full width, and its own painted spans are the only bar geometry.
+        lines.push(fit(this.tenantBarLine ?? '', plan.width))
+        const page = this.specialistPage
+        const escape = page?.paintedEscapeSpan?.()
+        if (escape !== undefined) targets.push(this.barEscapeTarget(lines.length - 1, escape))
+        for (const span of page?.paintedBarSpans?.() ?? []) {
+          targets.push({ kind: 'bar-span', id: span.id, row: lines.length - 1, startCol: span.startCol, endCol: span.endCol })
+        }
+      } else {
+        const bar = this.renderActionBar(plan)
+        lines.push(bar.line)
+        if (bar.span !== undefined) targets.push(this.barEscapeTarget(lines.length - 1, bar.span))
+        // The PAINTED open hint is a real pointer route on the single-pane frames:
+        // it replays the Enter ladder, so a pointer-only journey can leave the
+        // category rail without a keyboard step.
+        if (bar.openSpan !== undefined) {
+          targets.push({ kind: 'bar-open', id: BAR_OPEN_ID, row: lines.length - 1, startCol: bar.openSpan.startCol, endCol: bar.openSpan.endCol })
+        }
+        // The scoped secondary disclosure of the selected single-value row: it
+        // replays the page-local `?`, never the forward Enter ladder.
+        if (bar.detailsSpan !== undefined) {
+          targets.push({ kind: 'bar-details', id: BAR_DETAILS_ID, row: lines.length - 1, startCol: bar.detailsSpan.startCol, endCol: bar.detailsSpan.endCol })
+        }
       }
     }
     this.paintedTargets = targets
@@ -1972,7 +2207,7 @@ export class SettingsWorkspacePanel implements Component {
     if (plan.ruleRows === 1) lines.push(color.border('─'.repeat(Math.max(1, plan.width))))
     if (plan.noticeRows === 1) lines.push(this.renderNotice(plan))
     const narrow = plan.layout === 'narrow'
-    const categoryWidth = narrow ? 0 : plan.layout === 'wide' ? WIDE_CATEGORY_WIDTH : MEDIUM_CATEGORY_WIDTH
+    const categoryWidth = narrow ? 0 : plan.layout === 'wide' ? wideCategoryWidth(plan.width) : MEDIUM_CATEGORY_WIDTH
     const contentX = narrow ? 0 : categoryWidth + COLUMN_GAP
     const contentWidth = Math.max(1, plan.width - contentX)
     const geometry = chromeGeometry(plan)
@@ -2553,27 +2788,38 @@ export class SettingsWorkspacePanel implements Component {
    */
   private renderNavigationActionBar(width: number): PaintedBarLine {
     if (this.bodyFloor() < 1) return this.paintBar([{ text: 'Close [Esc]', priority: 8 }], width)
-    return this.paintBar(this.navigationActionBarSegments(), width, true)
+    return this.paintBar(this.navigationActionBarSegments(), width, BAR_OPEN_HINTS)
   }
 
   /** Paint the shared Settings row: the LAST (Esc) segment carries the scoped
    *  Fullscreen secondary-verb ink while every other hint and the separator stay
    *  `textMuted` (design language §7.1). The unpainted complete span of the Esc
    *  segment is the ONE pointer geometry this frame may publish; a truncated or
-   *  dropped segment publishes none. */
-  private paintBar(segments: readonly ActionBarSegment[], width: number, openHint: boolean = false): PaintedBarLine {
+   *  dropped segment publishes none. `openHints` admits which painted segments
+   *  are the caller's forward/Enter affordances (never every `Enter *` hint on
+   *  every level). */
+  private paintBar(
+    segments: readonly ActionBarSegment[],
+    width: number,
+    openHints: readonly string[] = [],
+    detailsHints: readonly string[] = [],
+  ): PaintedBarLine {
     const layout = layoutActionBarRow(segments, width)
     if (layout.truncated || layout.spans.length === 0) return { line: color.textMuted(layout.text) }
     const escapeIndex = segments.length - 1
     let span: { startCol: number; endCol: number } | undefined
-    // A pointer OPEN affordance exists only while EVERY open hint painted in
-    // full: a truncated or dropped hint publishes no geometry, exactly like the
-    // Esc affordance.
+    // A pointer OPEN affordance exists only for a hint this call admits AND
+    // that painted in full: a truncated or dropped hint publishes no geometry,
+    // exactly like the Esc affordance.
     let openSpan: { startCol: number; endCol: number } | undefined
+    let detailsSpan: { startCol: number; endCol: number } | undefined
     const openSpans: Array<{ startCol: number, endCol: number }> = []
     const painted = layout.spans.map(candidate => {
-      if (openHint && BAR_OPEN_HINTS.includes(candidate.text)) {
+      if (openHints.includes(candidate.text)) {
         openSpans.push({ startCol: candidate.startCol, endCol: candidate.endCol })
+      }
+      if (detailsHints.includes(candidate.text)) {
+        detailsSpan = { startCol: candidate.startCol, endCol: candidate.endCol }
       }
       if (candidate.inputIndex !== escapeIndex) return color.textMuted(candidate.text)
       span = { startCol: candidate.startCol, endCol: candidate.endCol }
@@ -2592,6 +2838,7 @@ export class SettingsWorkspacePanel implements Component {
       line: painted.join(color.textMuted(ACTION_BAR_SEPARATOR)) + ' '.repeat(padding),
       span,
       ...(openSpan === undefined ? {} : { openSpan }),
+      ...(detailsSpan === undefined ? {} : { detailsSpan }),
     }
   }
 
@@ -2809,11 +3056,17 @@ export class SettingsWorkspacePanel implements Component {
    *  addressable, and no second "visible window" state is stored. */
   private visiblePaneLayout(plan: SettingsChromePlan): readonly PaneLayout[] {
     if (plan.layout === 'wide') {
-      const rowsX = WIDE_CATEGORY_WIDTH + COLUMN_GAP
-      const detailX = rowsX + WIDE_ROWS_WIDTH + COLUMN_GAP
+      // The elastic wide allocation: Categories takes one bounded extra cell
+      // per 10 columns past 120 (max +8); Rows takes one bounded extra cell per
+      // 20/7 columns (max +28); the rest belongs to Details. The two 2-cell
+      // gutters are not owned by any pane.
+      const categoryWidth = wideCategoryWidth(plan.width)
+      const rowsWidth = WIDE_ROWS_WIDTH + Math.min(28, Math.floor(7 * Math.max(0, plan.width - 120) / 20))
+      const rowsX = categoryWidth + COLUMN_GAP
+      const detailX = rowsX + rowsWidth + COLUMN_GAP
       return [
-        { page: 'categories', x: 0, width: WIDE_CATEGORY_WIDTH },
-        { page: 'rows', x: rowsX, width: WIDE_ROWS_WIDTH },
+        { page: 'categories', x: 0, width: categoryWidth },
+        { page: 'rows', x: rowsX, width: rowsWidth },
         { page: 'detail', x: detailX, width: Math.max(1, plan.width - detailX) },
       ]
     }
@@ -2884,16 +3137,23 @@ export class SettingsWorkspacePanel implements Component {
           : visible.map(row => this.rowLine(row, pane.width)))
         continue
       }
+      if (this.detailTenantActive()) {
+        // SUX-01/02: the mounted numeric tenant IS the Detail projection: its
+        // body is painted here and its own bar becomes the physical last row.
+        // The legacy Detail (facts/buttons/options) is never composed for this
+        // frame, so no old choice/fact/manage target can be published.
+        paneLines.set('detail', this.detailTenantLines(pane.width, contentRows, pane.x, contentTop))
+        continue
+      }
       const detail = this.detailLines(pane.width, contentRows)
       detailProjection = detail
       this.paintedChoiceCandidateVisible = detail.confirmCandidateVisible
       this.paintedServiceInstallActions = detail.serviceInstallActionsVisible
-      const buttonRow = contentTop + Math.max(0, contentRows - 1)
       for (const painted of detail.buttons) {
         itemHits.push({
           kind: painted.button.verb,
           id: painted.button.id,
-          row: buttonRow,
+          row: contentTop + painted.row,
           startCol: pane.x + painted.startCol,
           endCol: pane.x + painted.startCol + visibleWidth(painted.button.text),
         })
@@ -2940,7 +3200,9 @@ export class SettingsWorkspacePanel implements Component {
     targets.push(...itemHits)
     // The pane fallback must cover the pane's WHOLE painted area (every content
     // row), so a click anywhere in a visible column can take that column's focus.
+    // The tenant's Detail cells are the CHILD's body, never a Root pane target.
     for (const pane of layout) {
+      if (pane.page === 'detail' && this.detailTenantActive()) continue
       for (let i = 0; i < contentRows; i += 1) {
         targets.push({ kind: 'pane', id: pane.page, row: contentTop + i, startCol: pane.x, endCol: pane.x + pane.width })
       }
@@ -3006,6 +3268,12 @@ export class SettingsWorkspacePanel implements Component {
       }
       return padBody(out, viewport, width)
     }
+    if (this.detailTenantActive()) {
+      // A narrow frame paints ONE region: with the tenant mounted that region is
+      // the Detail itself, so the parent rail/Rows publish no target at all.
+      panes.detail = { x: 0, width, contentTop: bodyTop, contentRows: viewport, maxOffset: 0 }
+      return padBody(this.detailTenantLines(width, viewport, 0, bodyTop), viewport, width)
+    }
     const detail = this.detailLines(width, viewport)
     this.paintedChoiceCandidateVisible = detail.confirmCandidateVisible
     this.paintedServiceInstallActions = detail.serviceInstallActionsVisible
@@ -3030,12 +3298,11 @@ export class SettingsWorkspacePanel implements Component {
         },
       }),
     }
-    const buttonRow = bodyTop + Math.max(0, viewport - 1)
     for (const painted of detail.buttons) {
       targets.push({
         kind: painted.button.verb,
         id: painted.button.id,
-        row: buttonRow,
+        row: bodyTop + painted.row,
         startCol: painted.startCol,
         endCol: painted.startCol + visibleWidth(painted.button.text),
       })
@@ -3058,7 +3325,12 @@ export class SettingsWorkspacePanel implements Component {
   private categoryLine(id: SettingsWorkspaceCategoryId | undefined): string {
     if (id === undefined) return ''
     const selected = id === this.categoryId
-    const marker = selected ? color.primary('> ') : '  '
+    // SUX-01/02/06B: while the Detail tenant or the Web child owns the active
+    // device, the parent rail is passive CONTEXT: the selected label stays bold
+    // textStrong but the primary navigation cursor is not painted on a pane the
+    // user is not driving.
+    const passive = this.detailTenantActive() || (this.webWorkbenchActive() && this.focus !== 'categories')
+    const marker = selected && !passive ? color.primary('> ') : '  '
     const label = CATEGORY_LABELS[id]
     // Cursor glyph = role 6 (`primary`), the selected row's own text = role 8
     // (bold textStrong): two anchors, one meaning each.
@@ -3087,25 +3359,29 @@ export class SettingsWorkspacePanel implements Component {
   private rowLine(row: SettingsWorkspaceRow | undefined, width: number): string {
     if (row === undefined) return ''
     const selected = row.id === this.rowId
-    const cursor = selected ? '> ' : '  '
+    // SUX-01: with the Detail tenant active the Rows list is passive context —
+    // the 2-cell gutter stays (layout) and the selected label keeps its bold
+    // textStrong, but the primary cursor belongs to the active Detail device.
+    const cursor = selected && !this.detailTenantActive() ? '> ' : '  '
     // The configured NAME is measured UNPADDED and owns its cells first (the
     // frozen hierarchy: the name stays identifiable, the list SUMMARY is what
     // truncates). Only a name that alone fills the pane drops the summary; the
     // remainder is then handed to the (truncatable) value, right-aligned.
     const lead = truncateToWidth(`${cursor}${sanitizedPhysicalLine(row.label)}`, width, '…', false)
     const leadCells = visibleWidth(lead)
-    const summaryCellRoom = Math.max(0, width - leadCells - 1)
+    const summaryCellRoom = Math.max(0, width - leadCells - 2)
     const value = summaryCellRoom >= 1
       ? truncateToWidth(sanitizedPhysicalLine(row.summary), summaryCellRoom, '…', false)
       : ''
-    const gap = Math.max(1, width - leadCells - visibleWidth(value))
+    const gap = Math.max(2, width - leadCells - visibleWidth(value))
     const pad = ' '.repeat(gap)
     // The cursor is the row's FIRST two cells whenever they survive truncation.
     const cursorText = leadCells >= 2 ? lead.slice(0, 2) : ''
     const rest = lead.slice(cursorText.length)
     if (selected) {
       // Role 8: the selected row is ONE emphasised run (label + value).
-      return `${color.primary(cursorText)}${color.textStrong(`${rest}${pad}${value}`)}`
+      const marker = this.detailTenantActive() ? cursorText : color.primary(cursorText)
+      return `${marker}${color.textStrong(`${rest}${pad}${value}`)}`
     }
     // Role 3/4: content in `text`, the secondary summary column in `textDim`.
     return `${cursorText}${color.text(`${rest}${pad}`)}${color.textDim(value)}`
@@ -3124,45 +3400,88 @@ export class SettingsWorkspacePanel implements Component {
     const includeTitle = this.currentLayout() !== 'narrow'
     const buttons = row === undefined ? [] : this.detailButtons(row)
     // A row without a write channel says so instead of looking editable. The
-    // note is NOT a button and grants nothing: it keeps its own pinned row
-    // when the row has no action left to carry it. The decoration is dropped
-    // WHOLE when it does not fit — a half-cut note would read as a different
-    // statement.
+    // note is NOT a button and grants nothing: it follows the primary facts in
+    // the same scroll region. The decoration is dropped WHOLE when it does not
+    // fit — a half-cut note would read as a different statement.
     const note =
-      // A specialist row whose page is refused right now (a non-current
-      // authority) must state WHAT is refused.
-      row?.specialist !== undefined && row.specialistAvailable === false
-        ? 'not editable while the backend is not current'
-        : row !== undefined && row.edit === undefined
-          // A read-only field has no writable owner: the note must not imply
-          // that a candidate exists when none does.
-          ? 'read-only here · no candidate is available right now'
-          : ''
-    const noteAloneFits = buttons.length === 0 && note !== '' && visibleWidth(note) <= width
-    const pinned = (buttons.length > 0 || noteAloneFits) && viewport >= 2 ? 1 : 0
-    const scrollViewport = Math.max(0, viewport - pinned)
+      // SUX-01/02: a hosted numeric row's own explicit entries already state
+      // what is possible; a generic "read-only here" note would contradict them.
+      this.detailTenantRow(row) ? ''
+        // A specialist row whose page is refused right now (a non-current
+        // authority) must state WHAT is refused.
+        : row?.specialist !== undefined && row.specialistAvailable === false
+          ? 'not editable while the backend is not current'
+          : row !== undefined && row.edit === undefined
+            // A read-only field has no writable owner: the note must not imply
+            // that a candidate exists when none does.
+            ? 'read-only here · no candidate is available right now'
+            : ''
+    const noteLine = buttons.length === 0 && note !== '' && visibleWidth(note) <= width
+      ? color.textMuted(note)
+      : undefined
     const directPage = this.categoryId === 'models'
       ? 'Models'
       : this.categoryId === 'account'
         ? 'Account'
         : 'this page'
-    const content = row === undefined
+    const projection = row === undefined
       // Two DIFFERENT absences: a direct category has no Rows level at all, while
       // a configuration category whose rows are all unavailable has no
       // SELECTABLE row (never "press Enter to open a page" — it has none).
       // BOTH go through the width-fitted wording so a narrow frame never paints
       // a truncated sentence.
-      ? [isDirectCategory(this.categoryId)
-          ? color.textDim(this.fittedLine(`This category is a direct page entry. Press Enter or Right to open ${directPage}.`, width, [
-            'Direct page. Press Enter to open.',
-            'Direct page.',
-          ]))
-          : color.textDim(this.fittedLine(
-            'No setting is available in this category right now.',
-            width,
-            ['No setting is available.', 'None available.'],
-          ))]
+      ? {
+          lines: [isDirectCategory(this.categoryId)
+            ? color.textDim(this.fittedLine(`This category is a direct page entry. Press Enter or Right to open ${directPage}.`, width, [
+              'Direct page. Press Enter to open.',
+              'Direct page.',
+            ]))
+            : color.textDim(this.fittedLine(
+              'No setting is available in this category right now.',
+              width,
+              ['No setting is available.', 'None available.'],
+            ))],
+          primaryCount: 1,
+        }
       : this.detailContent(row, width, includeTitle)
+    const projectionLines = [...projection.lines]
+    if (noteLine !== undefined) projectionLines.splice(Math.min(projection.primaryCount, projectionLines.length), 0, noteLine)
+    const content = projectionLines
+    // Normal browse: when the real content AND the existing action row fit the
+    // grant, the actions follow the primary facts directly (secondary prose
+    // follows, padding last). A long projection keeps the original bounded
+    // reserved action row and its scroll extent.
+    const flowActions = buttons.length > 0
+      && this.serviceInstall === undefined
+      && viewport >= 2
+      && content.length + 1 <= viewport
+    if (flowActions) {
+      const actionRow = Math.min(projection.primaryCount, content.length)
+      const painted = this.layoutButtons(width, buttons)
+      const noteInk = note === '' ? '' : color.textMuted(note)
+      const decorated = painted.text === '' ? noteInk : noteInk === '' ? painted.text : `${painted.text}  ${noteInk}`
+      const actionLine = fit(visibleWidth(decorated) <= width ? decorated : painted.text, width)
+      const lines = [
+        ...content.slice(0, actionRow),
+        actionLine,
+        ...content.slice(actionRow),
+      ]
+      while (lines.length < viewport) lines.push('')
+      // A fit grant has no scroll extent. Do not carry a previous short
+      // grant's offset back into the next shrinking frame.
+      this.detailOffset = 0
+      return {
+        lines,
+        content,
+        viewport,
+        buttons: painted.painted.map(entry => ({ ...entry, row: actionRow })),
+        optionRows: [],
+        confirmCandidateVisible: false,
+        serviceInstallActionsVisible: false,
+      }
+    }
+    const pinned = buttons.length > 0 && viewport >= 2 ? 1 : 0
+    const scrollViewport = Math.max(0, viewport - pinned)
     const offset = Math.min(Math.max(0, this.detailOffset), Math.max(0, content.length - scrollViewport))
     this.detailOffset = offset
     const lines: string[] = []
@@ -3211,7 +3530,7 @@ export class SettingsWorkspacePanel implements Component {
       lines,
       content,
       viewport: scrollViewport,
-      buttons: painted.painted,
+      buttons: painted.painted.map(entry => ({ ...entry, row: scrollViewport })),
       optionRows: [],
       confirmCandidateVisible: false,
       serviceInstallActionsVisible,
@@ -3256,7 +3575,7 @@ export class SettingsWorkspacePanel implements Component {
       }
       if (previousFactRows !== factRows || previousOptionRows !== optionViewport) this.detailOffset = 0
     }
-    const factContent = [...warningLines, ...this.detailContent(row, width, false, true)]
+    const factContent = [...warningLines, ...this.detailContent(row, width, false, true).lines]
     const factMaxOffset = Math.max(0, factContent.length - factRows)
     this.detailOffset = Math.min(Math.max(0, this.detailOffset), factMaxOffset)
     if (warning === undefined || this.detailOffset + factRows >= warningLines.length) {
@@ -3307,7 +3626,7 @@ export class SettingsWorkspacePanel implements Component {
       lines,
       content: factContent,
       viewport: factRows,
-      buttons: painted.painted,
+      buttons: painted.painted.map(entry => ({ ...entry, row: lines.length - 1 })),
       optionRows,
       ...(factRows === 0 ? {} : {
         factRegion: { lineStart: 0, rows: factRows, maxOffset: factMaxOffset },
@@ -3434,7 +3753,13 @@ export class SettingsWorkspacePanel implements Component {
     // for the row's own Enter/Right, and it exists only while the row really
     // carries the specialist page, the composition supplies its factory AND the
     // row has not been refused availability.
-    if (row.specialist !== undefined && row.specialistAvailable !== false) {
+    // SUX-01: the single-value Agent row has TWO explicit entries into the SAME
+    // Detail tenant — the writable `Change [Enter]` and the scoped read-only/
+    // Advanced `Details…`. Neither is a second page or a separate lease.
+    if (this.singleAgentRow(row)) {
+      if (row.freshness === 'ready') buttons.push({ verb: 'change', text: 'Change [Enter]', id: row.id })
+      buttons.push({ verb: 'details', text: 'Details…', id: row.id })
+    } else if (row.specialist !== undefined && row.specialistAvailable !== false) {
       const special = this.specialistEntryFor(row.specialist)
       if (special !== undefined) {
         buttons.push({ verb: 'manage', text: special.label, id: row.id })
@@ -3463,7 +3788,7 @@ export class SettingsWorkspacePanel implements Component {
   ): { readonly label: string } | undefined {
     switch (specialist) {
       case 'subagent-settings':
-        return this.intents.createSubagentSettingsPage === undefined ? undefined : { label: 'Configure subagent settings…' }
+        return this.intents.createSubagentSettingsPage === undefined ? undefined : { label: 'Open…' }
       case 'web-settings':
         return this.intents.createWebSettingsPage === undefined ? undefined : { label: 'Configure Web…' }
       case 'footer-configurator':
@@ -3475,9 +3800,20 @@ export class SettingsWorkspacePanel implements Component {
       case 'computer-use':
         return this.intents.createComputerUsePage === undefined ? undefined : { label: 'Manage Computer Use…' }
       case 'agent-loop-settings':
-        return this.intents.createHostNumericSettingsPage === undefined ? undefined : { label: 'Configure Agent loop…' }
+        // SUX-01: the single-value row paints NO `Manage…` button any more; its
+        // preview owns the explicit `Change [Enter]` / `Details…` actions.
+        return undefined
       case 'shell-execution-settings':
-        return this.intents.createHostNumericSettingsPage === undefined ? undefined : { label: 'Configure Shell execution…' }
+        return this.intents.createHostNumericSettingsPage === undefined ? undefined : { label: 'Open…' }
+      case 'web-ui':
+        // SUX-04: the Web UI page is a real Detail TENANT, so its ONE explicit
+        // entry uses the SAME `Open…` wording as the other hosted pages.
+        return this.intents.createWebUiPage === undefined ? undefined : { label: 'Open…' }
+      case 'acp-access':
+        // SUX-05: the ACP access page is a real Detail TENANT, so its ONE
+        // explicit entry uses the SAME `Open…` wording as the other hosted
+        // pages.
+        return this.intents.createAcpAccessPage === undefined ? undefined : { label: 'Open…' }
     }
   }
 
@@ -3503,6 +3839,13 @@ export class SettingsWorkspacePanel implements Component {
     return { text: paint, painted }
   }
 
+  /** The three Host-config scalars share one short, user-facing feedback
+   *  vocabulary with the hosted pages. Every other row keeps the workspace's
+   *  established settlement words. */
+  private hostConfigFeedbackField(field: SettingsWorkspaceWritableField): boolean {
+    return field === 'startup-backend' || field === 'visual-tools' || field === 'session-log-upload'
+  }
+
   /** The commit status of the row's own field, as the last settlement reported
    *  it. Only the row that owns the phase shows it — never a global banner.
    *  The WORD and its tone are separate from the explanation so the pane can
@@ -3514,25 +3857,76 @@ export class SettingsWorkspacePanel implements Component {
     // the previous record's pending/settled acknowledgement.
     const sameRegistration = phase.kind === 'browsing' || phase.registrationToken === row.extensionRegistrationToken
     if (!sameRegistration) return undefined
+    const hostConfig = this.hostConfigFeedbackField(field)
     if (phase.kind === 'pending' && phase.field === field) {
-      return { word: 'Saving…', reason: 'the Host has not confirmed yet', tone: 'muted' }
+      return hostConfig
+        ? { word: 'Saving…', tone: 'muted', plain: true }
+        : { word: 'Saving…', reason: 'the Host has not confirmed yet', tone: 'muted' }
     }
     if (phase.kind !== 'settled' || phase.field !== field) return undefined
-    if (phase.outcome === 'verified') return { word: 'Verified', reason: 'the authoritative read agrees', tone: 'success' }
-    if (phase.outcome === 'not-saved') return { word: 'Not saved', reason: phase.reason ?? 'the write was refused', tone: 'error' }
+    if (phase.outcome === 'verified') {
+      const currentValue = row.edit?.options.find(option => option.current)?.value
+      const observationMatches = hostConfig
+        && phase.observation !== undefined
+        && phase.verifiedValue !== undefined
+        && currentValue === phase.verifiedValue
+        && row.edit?.generation !== undefined
+        && Object.is(phase.observation.generation, row.edit.generation)
+        && phase.observation.revision === row.edit.revision
+      if (hostConfig && row.freshness !== 'ready') {
+        // The source is genuinely stale: keep the historical acknowledgement.
+        return {
+          word: 'Last-known · read-only',
+          reason: 'Previous save completed; refresh to review.',
+          tone: 'warning',
+          plain: true,
+        }
+      }
+      if (hostConfig && !observationMatches) {
+        // The source is READY but a different observation: the old receipt is
+        // obsolete, not read-only. Retire it and let the fresh row speak.
+        return undefined
+      }
+      return hostConfig
+        ? { word: 'Saved', tone: 'success', plain: true }
+        : { word: 'Verified', reason: 'the authoritative read agrees', tone: 'success' }
+    }
+    if (phase.outcome === 'not-saved') {
+      return {
+        word: hostConfig ? 'Could not save' : 'Not saved',
+        reason: phase.reason ?? 'the write was refused',
+        tone: 'error',
+        ...(hostConfig ? { plain: true as const } : {}),
+      }
+    }
     if (phase.outcome === 'indeterminate') {
-      return { word: 'Outcome unknown', reason: phase.reason ?? 'the write could not be attributed', tone: 'warning' }
+      return {
+        word: hostConfig ? 'Could not confirm save' : 'Outcome unknown',
+        reason: phase.reason ?? 'the write could not be attributed',
+        tone: 'warning',
+        ...(hostConfig ? { plain: true as const, unknown: true as const } : {}),
+      }
     }
     return {
-      word: 'Commit accepted',
-      reason: `verification unavailable${phase.reason === undefined ? '' : ` · ${phase.reason}`}`,
+      word: hostConfig ? 'Could not confirm save' : 'Commit accepted',
+      reason: hostConfig
+        ? phase.reason ?? 'the Host accepted the write, but its value could not be checked'
+        : `verification unavailable${phase.reason === undefined ? '' : ` · ${phase.reason}`}`,
       tone: 'warning',
+      ...(hostConfig ? { plain: true as const, unknown: true as const } : {}),
     }
   }
 
-  private detailContent(row: SettingsWorkspaceRow, width: number, includeTitle: boolean, inlineChoice = false): string[] {
+  private detailContent(
+    row: SettingsWorkspaceRow,
+    width: number,
+    includeTitle: boolean,
+    inlineChoice = false,
+  ): { lines: string[]; primaryCount: number } {
     const labelWidth = width >= 26 ? 12 : 8
     const bodyWidth = Math.max(1, width - labelWidth)
+    const fieldWidth = Math.min(bodyWidth, 64)
+    const proseWidth = Math.min(bodyWidth, 72)
     const lines: string[] = []
     // The follow-up block range is recomputed per projection (it may be absent).
     this.serviceInstallBlock = undefined
@@ -3545,23 +3939,24 @@ export class SettingsWorkspacePanel implements Component {
       value: string,
       ink: (text: string) => string = color.textDim,
       compact = false,
+      room = fieldWidth,
     ): void => {
       const head = fit(color.textDim(label), labelWidth)
       const escaped = escapedPhysicalLine(value)
       if (compact) {
-        const clipped = truncateToWidth(escaped, bodyWidth, '…', false)
+        const clipped = truncateToWidth(escaped, room, '…', false)
         lines.push(head + ink(clipped))
-        if (visibleWidth(escaped) > bodyWidth) {
+        if (visibleWidth(escaped) > room) {
           const fullLabel = `Full ${label.toLowerCase()}`
           const fullHead = fit(color.textDim(fullLabel), labelWidth)
-          const wrapped = wrapTextWithAnsi(escaped, bodyWidth)
+          const wrapped = wrapTextWithAnsi(escaped, room)
           const parts = wrapped.length === 0 ? [''] : wrapped
           fullFacts.push(fullHead + ink(parts[0]!))
           for (const extra of parts.slice(1)) fullFacts.push(' '.repeat(labelWidth) + ink(extra))
         }
         return
       }
-      const wrapped = wrapTextWithAnsi(escaped, bodyWidth)
+      const wrapped = wrapTextWithAnsi(escaped, room)
       const parts = wrapped.length === 0 ? [''] : wrapped
       lines.push(head + ink(parts[0]!))
       for (const extra of parts.slice(1)) lines.push(' '.repeat(labelWidth) + ink(extra))
@@ -3576,6 +3971,8 @@ export class SettingsWorkspacePanel implements Component {
       const body = reason === undefined
         ? paint(word)
         : `${paint(escapedPhysicalLine(word))}${color.textDim(` · ${escapedPhysicalLine(reason)}`)}`
+      // A settlement reason is primary exception information: it keeps the
+      // full pane width instead of the ordinary field cap.
       const wrapped = wrapTextWithAnsi(body, bodyWidth)
       const parts = wrapped.length === 0 ? [''] : wrapped
       lines.push(head + parts[0]!)
@@ -3599,15 +3996,15 @@ export class SettingsWorkspacePanel implements Component {
     } else {
       field('Value', row.summary, color.text)
     }
-    if (row.value !== undefined && row.value !== row.summary) field('Source', row.value)
+    if (row.value !== undefined && row.value !== row.summary) field('Source', row.value, color.textDim, false, bodyWidth)
     if (row.extensionOwner !== undefined) {
       // C2-R6: the registration's own facts. The Owner is the raw FULL owner
       // identity and the ID the raw registry id — never a display-name guess.
       // A registration with no selectable values is READ-ONLY and states it; a
       // current value outside the registered choices is reported instead of
       // being silently replaced or auto-selected.
-      field('Owner', row.extensionOwner)
-      field('ID', extensionSettingIdOf(row.id))
+      field('Owner', row.extensionOwner, color.textDim, false, bodyWidth)
+      field('ID', extensionSettingIdOf(row.id), color.textDim, false, bodyWidth)
       if (edit === undefined) field('Choices', 'No selectable values registered')
       else if (!edit.options.some(option => option.current)) field('Choices', 'Current value is not in selectable choices')
     }
@@ -3626,14 +4023,43 @@ export class SettingsWorkspacePanel implements Component {
           : status.tone === 'error' ? color.error
             : status.tone === 'warning' ? color.warning
               : color.textDim
-        statusField('Status', status.word, status.reason, paint)
+        if (status.plain === true) {
+          // The Host-config scalars paint the settlement as their own short
+          // line: no generic `Status` label and no internal outcome word.
+          for (const line of wrapTextWithAnsi(paint(escapedPhysicalLine(status.word)), Math.max(1, width))) {
+            lines.push(line)
+          }
+          if (status.reason !== undefined) {
+            const reason = escapedPhysicalLine(status.reason).trim()
+            const sentence = /[.!?]$/u.test(reason) ? reason : `${reason}.`
+            const detail = status.unknown === true
+              ? `The change may have been saved. Refresh and check. ${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}`
+              : reason
+            for (const line of wrapTextWithAnsi(color.textDim(detail), Math.max(1, width))) lines.push(line)
+          }
+        } else {
+          statusField('Status', status.word, status.reason, paint)
+        }
       }
       if (edit.options.length === 0) field('Choice', 'No candidate is available for this setting right now.')
     }
+    // Abnormal currentness and its necessary reason are PRIMARY facts: a fit
+    // grant must not put a read-only Open/Details action before the fact that
+    // explains why this row is stale/unavailable. Normal scope/description
+    // stay secondary and follow the actions.
+    const abnormalFreshness = row.freshness === 'last-known'
+      || row.freshness === 'unavailable'
+      || row.freshness === 'read-error'
+    if (abnormalFreshness) {
+      field('Freshness', freshnessText(row, this.snapshot.configReadiness))
+      if (row.freshness === 'read-error' && this.snapshot.readIssue !== undefined) {
+        field('Issue', this.snapshot.readIssue, color.textDim, false, bodyWidth)
+      }
+    }
+    const primaryCount = lines.length
     field('Scope', row.scope)
-    field('Freshness', freshnessText(row, this.snapshot.configReadiness))
-    field('Description', row.description)
-    if (row.freshness === 'read-error' && this.snapshot.readIssue !== undefined) field('Issue', this.snapshot.readIssue)
+    if (!abnormalFreshness) field('Freshness', freshnessText(row, this.snapshot.configReadiness))
+    field('Description', row.description, color.textDim, false, proseWidth)
     // M6 UX PR2: the ONE transient service-install follow-up, painted inside
     // the SAME Detail lease. The explanation and the truthfulness line are the
     // frozen copy; the actable candidate rows exist ONLY while the command
@@ -3697,7 +4123,32 @@ export class SettingsWorkspacePanel implements Component {
       // `detailLines` only when the WHOLE block (risk copy + both rows) really
       // lands on screen.
     }
-    return lines
+    return { lines, primaryCount }
+  }
+
+  /**
+   * The forward action a Rows-level Enter/Right really performs for the
+   * selected row: mount its embedded specialist page, start its transient
+   * choice, or enter the read-only Detail. It mirrors `enterDetail()` — a row
+   * whose page cannot be composed or opened keeps `details` (never a false
+   * `open`), and a pending commit cannot start a second choice so a writable
+   * row falls back to `details`. The Rows bar word and its pointer target use
+   * THIS one answer, so the painted action is the action.
+   */
+  private rowForwardAction(row: SettingsWorkspaceRow | undefined): 'open' | 'choose' | 'change' | 'details' {
+    if (row?.specialist !== undefined) {
+      // SUX-01: the single-value Agent row's forward verb is `change`: only a
+      // CURRENT authoritative value advertises a writable entry, while an
+      // unreadable/last-known row offers its truthful read-only `details`.
+      if (this.singleAgentRow(row)) {
+        return row.freshness === 'ready' ? 'change' : 'details'
+      }
+      return row.specialistAvailable === false || this.specialistEntryFor(row.specialist) === undefined
+        ? 'details'
+        : 'open'
+    }
+    if (row?.edit === undefined || row.edit.options.length === 0) return 'details'
+    return this.editPhase.kind === 'pending' ? 'details' : 'choose'
   }
 
   /** The pinned Action Bar (design language §7): the surface's own actions
@@ -3706,6 +4157,7 @@ export class SettingsWorkspacePanel implements Component {
    *  is never cut mid-word. */
   private renderActionBar(plan: SettingsChromePlan): PaintedBarLine {
     const row = this.selectedRow()
+    const rowAction = this.rowForwardAction(row)
     const back = this.focus === 'categories' ? 'Close [Esc]' : 'Back [Esc]'
     if (this.bodyFloor() < 1) return this.paintBar([{ text: back, priority: 8 }], plan.width)
     let segments: ActionBarSegment[]
@@ -3735,8 +4187,8 @@ export class SettingsWorkspacePanel implements Component {
         ...(this.focus === 'rows' ? [
           { text: 'Up/Down select', priority: 4 },
           { text: 'Left back', priority: 7 },
-          { text: 'Right details', priority: 6 },
-          { text: 'Enter details', priority: 5 },
+          { text: `Right ${rowAction}`, priority: 6 },
+          { text: `Enter ${rowAction}`, priority: 5 },
         ] : []),
         ...(this.focus === 'detail' && detailScroll ? [
           { text: 'Up/Down scroll', priority: 4 },
@@ -3748,21 +4200,34 @@ export class SettingsWorkspacePanel implements Component {
     } else if (this.focus === 'categories') {
       segments = this.navigationActionBarSegments()
     } else if (this.focus === 'rows') {
-      const rowAction = row?.edit === undefined || row.edit.options.length === 0 ? 'details' : 'choose'
+      const singleRow = this.singleAgentRow(row)
       // C2-R6: on the Extensions Rows level Tab/Shift+Tab cycle the PLUGIN
       // GROUPS, so the bar advertises that instead of the root's `Tab panes`
       // region hint (which would be a false hint there). One group keeps the
       // root's own region hint: its Tab really is the focus key.
-      const groupHints = this.extensionGroupActionBarSegments()
+      const groupHints = singleRow ? [] : this.extensionGroupActionBarSegments()
       segments = [
         { text: 'Up/Down select', priority: 4 },
         { text: 'Left back', priority: 7 },
-        { text: `Right ${rowAction}`, priority: 6 },
-        { text: `Enter ${rowAction}`, priority: 5 },
+        // SUX-01: the single-value row's forward verb and its scoped secondary
+        // disclosure are the TWO highest content hints after Back, and the two
+        // halves of the SAME forward verb stay adjacent.
+        ...singleRow
+          ? [
+            { text: `Enter ${rowAction}`, priority: 7.7 },
+            ...(rowAction === 'change' ? [{ text: 'Right change', priority: 7.5 }] : []),
+            { text: 'Details [?]', priority: 7.4 },
+          ]
+          : [
+            { text: `Right ${rowAction}`, priority: 6 },
+            { text: `Enter ${rowAction}`, priority: 5 },
+          ],
         { text: `${SETTINGS_LOCAL_KEYS.refresh} refresh`, priority: 2 },
-        ...(groupHints.length > 0
-          ? groupHints
-          : this.currentRows().length > 0 ? this.regionActionBarHints('panes', true) : []),
+        ...(singleRow
+          ? []
+          : groupHints.length > 0
+            ? groupHints
+            : this.currentRows().length > 0 ? this.regionActionBarHints('panes', true) : []),
         { text: back, priority: 8 },
       ]
     } else {
@@ -3770,6 +4235,9 @@ export class SettingsWorkspacePanel implements Component {
       const detailScroll = (this.paintedPanes.detail?.maxOffset ?? 0) > 0
       segments = [
         ...(editable ? [{ text: 'Enter choose', priority: 6 }] : []),
+        // SUX-01: the Detail preview of the single-value row publishes the SAME
+        // scoped disclosure; the body `Details…` action is its second route.
+        ...(this.singleAgentRow(row) ? [{ text: 'Details [?]', priority: 7.3 }] : []),
         ...(detailScroll ? [{ text: 'Up/Down scroll', priority: 4 }] : []),
         ...(detailScroll ? [{ text: 'PgUp/PgDn details', priority: 3 }] : []),
         { text: `${SETTINGS_LOCAL_KEYS.refresh} refresh`, priority: 2 },
@@ -3781,9 +4249,17 @@ export class SettingsWorkspacePanel implements Component {
     // Role 13: hints are the WEAKEST readable ink (`textMuted`), one step below
     // the diagnostic line, so the bar never competes with content. The shared
     // row layout already padded/truncated to the pane width.
-    // The open hints (`Right open` / `Enter open`) are REAL pointer targets in
-    // every state that paints them, not keyboard-only text.
-    const rendered = this.paintBar(segments, plan.width, true)
+    // Only the TWO BROWSE levels publish a painted forward target: the rail's
+    // open/focus entry and the Rows level's truthful row action. A Detail-level
+    // `Enter choose` is not a second pointer button (the Detail already paints
+    // its own Change…/Manage… affordance).
+    const openHints = this.focus === 'categories' || this.focus === 'rows' ? BAR_OPEN_HINTS : []
+    // The scoped disclosure is admitted ONLY for the selected single-value row's
+    // Rows/Detail browse levels; every other caller paints no such segment.
+    const detailsHints = this.singleAgentRow(row) && (this.focus === 'rows' || this.focus === 'detail')
+      ? BAR_DETAILS_HINTS
+      : []
+    const rendered = this.paintBar(segments, plan.width, openHints, detailsHints)
     const choosing = this.choiceField() !== undefined
     this.paintedChoiceNavigation = choosing && rendered.line.includes('Up/Down')
     this.paintedChoiceFactScroll = choosing && choiceFactScrollAvailable
@@ -3948,7 +4424,6 @@ export class SettingsWorkspacePanel implements Component {
       width,
       this.intents.rows(),
       this.intents.notice() !== undefined,
-      this.choiceField() !== undefined,
     ).bodyRows
   }
 
@@ -3970,6 +4445,30 @@ export class SettingsWorkspacePanel implements Component {
    *  the case the page-owned query cannot: at narrow widths a yield leaves no
    *  page grant to arm, yet the Categories frame has not been painted either. */
   private rootProjectionAwaitingPaint(): boolean {
+    // SUX-08: a hosted page's projection can change without touching the root
+    // focus/width (the Computer Use Overview↔Applications switch and its ONE
+    // full-width risk view). Until a frame composed against the NEW projection
+    // paints, no new key/pointer may act on the previous frame's surface.
+    if (this.specialistPage !== undefined && this.paintedEmbeddedProjection !== undefined) {
+      if (this.paintedEmbeddedProjection !== this.liveEmbeddedProjection()) return true
+      const live = this.paintedEmbeddedProjection
+      if ((live === 'tenant' || live === 'workbench' || live === 'workbench-fullwidth')
+        && this.paintedFocus !== this.focus) return true
+    }
+    // SUX-06B: a workbench rail<->child focus transfer repaints a DIFFERENT
+    // active device, bar wording and hit map. Until the destination frame
+    // paints, only the real Esc may act (never a key that would navigate or
+    // activate against the previous seat).
+    if (this.webWorkbenchActive()) {
+      if (this.paintedLayout === undefined) return false
+      if (this.paintedFocus !== this.focus) return true
+      // SUX-07: entering/leaving the MCP full-width form or a risk question
+      // repaints the whole body projection (rail/list/detail disappear) without
+      // a focus change. Until that frame paints, no new body target or business
+      // key may act against the previous geometry.
+      return this.paintedWorkbenchFullWidth !== undefined
+        && this.paintedWorkbenchFullWidth !== this.workbenchLiveFullWidth()
+    }
     // Scope: ONLY the embedded plugin page. It is the one direct page whose keys
     // the ROOT also intercepts (Shift+Tab) and whose yield swaps the narrow
     // projection; About/Models/Account own their gates and re-render synchronously,
@@ -4007,9 +4506,37 @@ export class SettingsWorkspacePanel implements Component {
       this.intents.columns(),
       this.intents.rows(),
       this.intents.notice() !== undefined,
-      this.choiceField() !== undefined,
     )
     return !sameChromeRows(painted, live)
+  }
+
+  /** Whether the ROOT-owned legacy hit map/panes belong to a state version that
+   *  has already moved. The inline-choice phase no longer participates in the
+   *  row allocation, so `chromeGeometryStale` cannot catch a phase transition by
+   *  itself any more; the existing `paintedRevision` is the map identity a fresh
+   *  press/release must still match. Auth/Plugin/tenant/Workbench pages keep
+   *  their own grant/currentness owners, and DIRECT pages (About/Models/Account/
+   *  Plugins) are excluded: they have no inline choice and their async fact
+   *  publication may bump the revision between a valid paint and the user's
+   *  click, which is not a stale hit map. */
+  private rootMapAwaitingPaint(): boolean {
+    return this.specialistPage === undefined
+      && this.authPage === undefined
+      && !isDirectCategory(this.categoryId)
+      && this.paintedRevision !== this.revision
+  }
+
+  /** Whether a wheel over the LEGACY projection would be interpreted against a
+   *  different phase or visible-pane set than the one the frame painted. A
+   *  candidate scroll bumps `revision` on every step, so `paintedRevision`
+   *  cannot gate a wheel burst; the painted option region (present exactly for a
+   *  content-row choice) and the narrow/medium focus projection are the
+   *  observable proofs instead. */
+  private legacyWheelProjectionStale(): boolean {
+    if (this.specialistPage !== undefined || this.authPage !== undefined || this.categoryId === 'plugins') return false
+    if (layoutForWidth(this.intents.columns()) !== 'wide'
+      && this.paintedFocus !== undefined && this.paintedFocus !== this.focus) return true
+    return (this.choiceField() !== undefined) !== (this.paintedPanes.detail?.optionRegion !== undefined)
   }
 
   /** The current projection (see {@link projectionWidth}). */
@@ -4020,6 +4547,96 @@ export class SettingsWorkspacePanel implements Component {
   // ── the embedded specialist page (C2-R3) ──────────────────────────────────
 
   /**
+   * SUX-06B/SUX-07: the ONE Adaptive Workbench authority. It is the mounted
+   * specialist SLOT plus its row route — never the selected row, the category
+   * name, a painted label or the factory's mere presence. The Web Search /
+   * Fetch page and the MCP servers page are the TWO real consumers.
+   */
+  private webWorkbenchActive(): boolean {
+    if (this.specialistPage === undefined) return false
+    // SUX-08: the Computer Use page switches between the Standard Detail tenant
+    // (Overview) and this SAME workbench (Applications / its ONE dangerous
+    // confirmation). The page owns that discriminator; the Root keeps no second
+    // local view state.
+    return this.specialistRow === 'web-settings'
+      || this.specialistRow === 'mcp-servers'
+      || this.specialistPage.embeddedWorkbenchActive?.() === true
+  }
+
+  /** SUX-07: whether the mounted workbench's CURRENT sub-view needs the whole
+   *  body (the MCP form and its confirmations). */
+  private workbenchLiveFullWidth(): boolean {
+    return this.webWorkbenchActive()
+      && this.specialistPage?.workbenchRequiresFullWidth?.() === true
+  }
+
+  /** Whether the workbench really paints a SECOND region beside the current
+   *  seat (the 76+ / 6+ pair). A full-width sub-view or a one-region grant
+   *  makes Tab/Shift+Tab inert. */
+  private webWorkbenchPairAvailable(): boolean {
+    return !this.workbenchLiveFullWidth()
+      && this.intents.columns() >= SETTINGS_WORKSPACE_MEDIUM_MIN_COLUMNS
+      && this.webWorkbenchLiveContentRows() >= 6
+  }
+
+  /** The REAL content rows the LIVE chrome grants the Web workbench. A zero
+   *  answer makes the frame a truthful Back row: no hidden body key is admitted. */
+  private webWorkbenchLiveContentRows(): number {
+    const plan = planSettingsChrome(
+      this.intents.columns(),
+      this.intents.rows(),
+      this.intents.notice() !== undefined,
+    )
+    return chromeGeometry(plan).contentRows
+  }
+
+  /** Retire the mounted Web workbench and restore the REAL initiating level. */
+  private closeWebWorkbench(): void {
+    const origin = this.webReturnLevel
+    this.closeSpecialist()
+    if (origin !== undefined) this.focus = origin
+    this.bumpRevision()
+    this.intents.requestRender()
+  }
+
+  /** Hand the keyboard from the visible Categories rail to the mounted Web
+   *  page WITHOUT re-mounting, re-reading or activating anything. */
+  private focusWebWorkbench(): void {
+    if (!this.webWorkbenchActive()) return
+    this.commitWebSeat('detail')
+    this.pressedGesture = undefined
+    this.specialistPressed = undefined
+    this.contentPressed = undefined
+    this.bumpRevision()
+    this.intents.requestRender()
+  }
+
+  /** Commit the mounted Web page's keyboard seat synchronously. The logical
+   *  owner changes NOW; the next frame merely publishes it. Used by every
+   *  transition where that instance survives: rail Open/Tab, an admitted
+   *  list-row pointer handoff, a same-category yield and the initial mount. */
+  private commitWebSeat(focus: SettingsWorkspaceFocus): void {
+    if (!this.webWorkbenchActive()) return
+    this.focus = focus
+    if (this.specialistPage !== undefined) this.specialistPage.focused = focus === 'detail'
+  }
+
+  /** Hand the keyboard from the untouched Web list back to the visible rail.
+   *  The page keeps its instance, list cursor, Detail draft and scroll. */
+  private yieldWebWorkbenchToRail(): void {
+    const page = this.specialistPage
+    if (page === undefined || !this.webWorkbenchActive()) return
+    if (page.webWorkbenchCanYieldToRail?.() !== true) return
+    page.cancelPointer?.()
+    this.commitWebSeat('categories')
+    this.pressedGesture = undefined
+    this.specialistPressed = undefined
+    this.contentPressed = undefined
+    this.bumpRevision()
+    this.intents.requestRender()
+  }
+
+  /**
    * Mount the ONE embedded specialist page for a row that carries
    * `specialist` (the existing subagent allowlist picker, the Web Search /
    * Fetch settings page). The factory runs only on an explicit Manage/Enter; a
@@ -4027,37 +4644,87 @@ export class SettingsWorkspacePanel implements Component {
    * retires the instance exactly once. The panel never reads or writes the
    * settings section itself.
    */
-  private openSpecialist(row: SettingsWorkspaceRow): void {
+  private openSpecialist(
+    row: SettingsWorkspaceRow,
+    entry?: 'change' | 'details',
+    /** SUX-06B: the REAL level the explicit entry started from, captured before
+     *  `enterDetail` moved the focus to the Detail seat. Only the Web workbench
+     *  consumes it; every other embedded page keeps its existing return. */
+    webOrigin?: 'rows' | 'detail',
+  ): void {
     if (row.specialist === undefined) return
     // A row whose page is refused right now never starts Host or catalog IO.
     if (row.specialistAvailable === false) return
     if (this.specialistPage !== undefined) return
+    // SUX-01/02/03/04/05: a Detail tenant is hosted inside the REAL Detail
+    // pane, so it must be entered only when that pane really grants a content
+    // row — a body row that the pane header would consume is not enough. The
+    // ACP page's typed `/acp` deeplink goes through this SAME floor, so it can
+    // never mount on the old full-width body grant.
+    if (row.specialist === 'agent-loop-settings' || row.specialist === 'shell-execution-settings'
+      || row.specialist === 'subagent-settings' || row.specialist === 'web-ui'
+      || row.specialist === 'acp-access' || row.specialist === 'computer-use') {
+      const plan = planSettingsChrome(
+        this.projectionWidth(),
+        this.intents.rows(),
+        this.intents.notice() !== undefined,
+      )
+      if (chromeGeometry(plan).contentRows < 1) return
+    }
     // A grant that cannot paint the page's real content never starts it: the
-    // allowlist picker needs a candidate row and the Web page needs one real row
-    // (its list or its detail) above the single Action Bar. The two C2-R5 pages
-    // may be mounted with ZERO content rows (bar-only) because a command
-    // deeplink must still land on them and their own bar keeps Esc reachable.
+    // allowlist picker needs a candidate row and the Web Search / Fetch page
+    // needs one real row (its list or its detail) above the single Action Bar.
+    // The two C2-R5 pages may be mounted with ZERO content rows (bar-only)
+    // because a command deeplink must still land on them and their own bar keeps
+    // Esc reachable. The Detail tenants (Agent/Shell/Subagent/Web UI) already
+    // required a REAL content row above.
     const floor = row.specialist === 'subagent-settings'
       || row.specialist === 'agent-loop-settings'
       || row.specialist === 'shell-execution-settings'
       ? 1
       : row.specialist === 'web-settings' || row.specialist === 'mcp-servers' || row.specialist === 'computer-use'
+        || row.specialist === 'web-ui' || row.specialist === 'acp-access'
         ? 1
         : 0
     if (this.bodyFloor() < floor) return
+    // SUX-04: a Detail TENANT is mounted into the Detail pane, so the keyboard
+    // focus must actually BE that pane. The row/Enter entry already transferred
+    // it via enterDetail; a typed `/web` deeplink opens the SAME tenant from the
+    // Rows level, so it lands here and must own the active device from its first
+    // frame instead of leaving the passive Rows header focused.
+    if (this.detailTenantRow(row)) this.focus = 'detail'
     let page: EmbeddedSpecialistPage | undefined
     // The page's own `done` closes THIS instance only: a stale late callback of a
     // retired page can never close a newer one (instance-identity fence).
     const done = (): void => {
       if (this.specialistPage !== page) return
+      // SUX-06B/SUX-07: the mounted workbench returns to the REAL level it was
+      // opened from (Rows or Detail), never to a guessed intermediate pane.
+      if (row.specialist === 'web-settings' || row.specialist === 'mcp-servers') {
+        this.closeWebWorkbench()
+        return
+      }
+      // SUX-08: the Overview tenant returns to the level the explicit entry
+      // started from (Tools Rows, or the pre-existing Detail preview). It never
+      // lands on an intermediary level the user never asked for.
+      const cuaReturn = row.specialist === 'computer-use' ? this.cuaReturnLevel : undefined
       this.closeSpecialist()
+      if (cuaReturn === 'detail') {
+        this.intents.requestRender()
+        return
+      }
+      if (cuaReturn === 'rows') {
+        if (this.focus === 'detail') this.leaveDetailTo('rows')
+        return
+      }
       // C2-R5: the two professional editors are opened FROM the row list and
       // closing one returns there — a second back key (Esc or `←`) steps to the
       // category rail like every other Settings level, instead of first landing
       // on a Detail summary the user never asked for. The other embedded pages
       // keep their documented `Detail → row` ladder.
       if ((row.specialist === 'footer-configurator' || row.specialist === 'keybindings' || row.specialist === 'subagent-settings'
-        || row.specialist === 'agent-loop-settings' || row.specialist === 'shell-execution-settings')
+        || row.specialist === 'agent-loop-settings' || row.specialist === 'shell-execution-settings' || row.specialist === 'web-ui'
+        || row.specialist === 'acp-access')
         && this.focus === 'detail') {
         this.leaveDetailTo('rows')
       }
@@ -4084,8 +4751,19 @@ export class SettingsWorkspacePanel implements Component {
       case 'computer-use':
         page = this.intents.createComputerUsePage?.(done, () => this.navigateComputerUseToPlugins())
         break
+      case 'web-ui':
+        page = this.intents.createWebUiPage?.(done)
+        break
+      case 'acp-access':
+        page = this.intents.createAcpAccessPage?.(done)
+        break
       case 'agent-loop-settings':
-        page = this.intents.createHostNumericSettingsPage?.('agent-loop', done, changed)
+        page = this.intents.createHostNumericSettingsPage?.(
+          'agent-loop',
+          done,
+          changed,
+          entry === 'details' ? 'details' : 'change',
+        )
         break
       case 'shell-execution-settings':
         page = this.intents.createHostNumericSettingsPage?.('shell-execution', done, changed)
@@ -4094,13 +4772,18 @@ export class SettingsWorkspacePanel implements Component {
     if (page === undefined) return
     // The factory may run a synchronous callback that already changed the
     // workspace (a stale request): a page built for a superseded state must not
-    // be mounted.
-    if (this.disposed || this.categoryId !== row.category || this.rowId !== row.id) {
+    // be mounted, and it may never replace an instance another owner mounted
+    // during that same callback.
+    if (this.disposed || this.specialistPage !== undefined
+      || this.categoryId !== row.category || this.rowId !== row.id) {
       page.dispose()
       return
     }
     this.specialistPage = page
     this.specialistRow = row.id
+    this.webReturnLevel = row.specialist === 'web-settings' || row.specialist === 'mcp-servers' ? (webOrigin ?? 'detail') : undefined
+    this.cuaReturnLevel = row.specialist === 'computer-use' ? (webOrigin ?? 'rows') : undefined
+    if (row.specialist === 'web-settings' || row.specialist === 'mcp-servers') this.commitWebSeat(this.focus)
     this.pressedGesture = undefined
     this.contentPressed = undefined
     this.bumpRevision()
@@ -4163,6 +4846,11 @@ export class SettingsWorkspacePanel implements Component {
     if (page === undefined) return
     this.specialistPage = undefined
     this.specialistRow = undefined
+    this.webReturnLevel = undefined
+    this.cuaReturnLevel = undefined
+    this.paintedSpecialistBox = undefined
+    this.paintedWorkbenchFullWidth = undefined
+    this.tenantBarLine = undefined
     page.focused = false
     page.dispose()
     this.pressedGesture = undefined
@@ -4190,6 +4878,128 @@ export class SettingsWorkspacePanel implements Component {
     this.snapshot = this.source.readSnapshot()
     this.bumpRevision()
     this.intents.requestRender()
+  }
+
+  // ── the Detail tenants (Agent single / Shell group / Subagent group / Web / ACP) ─
+
+  /**
+   * Whether the ONE mounted specialist is one of the real Detail TENANTS (the
+   * Agent single value, the Shell grouped fields, the Subagent grouped fields,
+   * the Web UI page or the ACP access page). The authority is the real mounted
+   * slot plus its row id — never the selected-but-not-entered row, the
+   * category, the terminal width or the mere presence of a factory.
+   */
+  private detailTenantActive(): boolean {
+    if (this.specialistPage === undefined) return false
+    if (this.specialistRow === 'computer-use') return this.specialistPage.embeddedWorkbenchActive?.() !== true
+    return this.specialistRow === 'agent-loop' || this.specialistRow === 'shell-execution'
+      || this.specialistRow === 'subagent-settings' || this.specialistRow === 'web-ui'
+      || this.specialistRow === 'acp-access'
+  }
+
+  /** Whether this ROW's visible route is a hosted Detail tenant. It is the
+   *  ENTRY-side question, while `singleAgentRow` below stays the Agent-only
+   *  presentation fact. Each tenant's own factory is its presence proof: the
+   *  Subagent tenant never depends on the numeric factory, the Web tenant
+   *  never depends on the Web Search / Fetch page's factory, and the ACP
+   *  tenant never depends on the Web factory. */
+  private detailTenantRow(row: SettingsWorkspaceRow | undefined): boolean {
+    if (row?.specialist === 'computer-use') return this.intents.createComputerUsePage !== undefined
+    if (row?.specialist === 'subagent-settings') return this.intents.createSubagentSettingsPage !== undefined
+    if (row?.specialist === 'web-ui') return this.intents.createWebUiPage !== undefined
+    if (row?.specialist === 'acp-access') return this.intents.createAcpAccessPage !== undefined
+    if (this.intents.createHostNumericSettingsPage === undefined) return false
+    return row?.specialist === 'agent-loop-settings' || row?.specialist === 'shell-execution-settings'
+  }
+
+  /** The ONE row whose visible route is the inline single-value Detail. */
+  private singleAgentRow(row: SettingsWorkspaceRow | undefined): boolean {
+    return row?.specialist === 'agent-loop-settings' && this.intents.createHostNumericSettingsPage !== undefined
+  }
+
+  /**
+   * Compose the tenant body inside the REAL Detail grant: the page receives the
+   * content rows PLUS this frame's ONE physical bar row, its own last line is
+   * captured as that bar, and its body is fitted/padded to the EXACT content
+   * rows. The painted box is the child's real body cells, so a press outside it
+   * can never reach the child.
+   */
+  private detailTenantLines(width: number, rows: number, x: number, top: number): string[] {
+    const page = this.specialistPage
+    if (page === undefined) return []
+    page.focused = true
+    page.setMaxRows(rows + 1)
+    const child = page.render(width).slice(0, rows + 1)
+    this.tenantBarLine = child[child.length - 1] ?? ''
+    this.paintedSpecialistBox = { x, top, width, rows }
+    const body: string[] = []
+    for (let index = 0; index < rows; index += 1) body.push(fit(child[index] ?? '', width))
+    return body
+  }
+
+  /** A frame with NO body row still grants the tenant its OWN bar: the real
+   *  Esc/wait of the current state stays reachable at the shortest terminals. */
+  private paintTenantBarOnly(width: number): void {
+    const page = this.specialistPage
+    if (page === undefined) return
+    page.focused = true
+    page.setMaxRows(1)
+    this.tenantBarLine = page.render(width)[0] ?? ''
+  }
+
+  /**
+   * The ONE user parent-leave gate of the mounted tenant. A clean page releases
+   * immediately; a page that holds a draft or an unknown outcome opens its own
+   * question and calls the captured continuation only after the user really
+   * confirms. The continuation re-proves the SAME mounted instance, the source
+   * selection and a still-legal destination before it retires anything.
+   */
+  private guardTenantLeave(target: SpecialistParentLeaveTarget, apply: () => void): boolean {
+    const page = this.specialistPage
+    if (page === undefined || !this.detailTenantActive()) { apply(); return true }
+    const instance = page
+    const sourceCategory = this.categoryId
+    const sourceRow = this.rowId
+    const continuation = (): void => {
+      if (this.disposed) return
+      if (this.specialistPage !== instance || this.specialistRow !== sourceRow) return
+      if (this.categoryId !== sourceCategory || this.rowId !== sourceRow) return
+      if (!this.legalLeaveTarget(target)) {
+        // The destination vanished while the question was open. The user already
+        // discarded, so the ONE safe disposition is the source level itself: the
+        // vanished target is refused (never applied, never requeued, never
+        // redirected to a same-named owner).
+        this.closeSpecialist()
+        this.leaveDetailTo('rows')
+        return
+      }
+      // The child already committed its question state and revoked its grants:
+      // this is the ONE retirement of the SAME instance before the transaction.
+      this.closeSpecialist()
+      apply()
+    }
+    if (page.requestParentLeave?.(target, continuation) === 'allow') {
+      this.closeSpecialist()
+      apply()
+      return true
+    }
+    return false
+  }
+
+  /** A destination is legal only if it is a member of the CURRENT directory and
+   *  one of the real focus levels (never a stale captured coordinate). */
+  private legalLeaveTarget(target: SpecialistParentLeaveTarget): boolean {
+    if (target.focus !== 'categories' && target.focus !== 'rows' && target.focus !== 'detail') return false
+    if (!this.isSelectableCategory(target.categoryId)) return false
+    if (isDirectCategory(target.categoryId)) return target.rowId === undefined
+    if (target.rowId === undefined) return false
+    return this.snapshot.rows.some(row => row.id === target.rowId && row.category === target.categoryId)
+  }
+
+  /** Whether the LAST frame really painted the scoped `Details` affordance of
+   *  the selected single-value row (the Rows bar span or its body action). */
+  private paintedDetailsAffordance(): boolean {
+    return this.paintedTargets.some(target => target.kind === 'bar-details' || target.kind === 'details')
   }
 
   /**
@@ -4262,6 +5072,248 @@ export class SettingsWorkspacePanel implements Component {
     return lines.slice(0, plan.rows)
   }
 
+  // ── SUX-06B: the Adaptive Web Search / Fetch Workbench ────────────────────
+
+  /**
+   * The frozen REAL projection of the Web workbench for THIS frame. Every cell
+   * derives from the live chrome grant, the root focus and the frozen §4.2
+   * thresholds — never from the terminal alone, the category name or the page's
+   * content. `paintChild` is false ONLY when the rail is the one current region
+   * (a narrow or short grant that cannot show a second pane).
+   */
+  private webWorkbenchProjection(plan: SettingsChromePlan): {
+    readonly railWidth: number
+    readonly childX: number
+    readonly childWidth: number
+    readonly childRows: number
+    readonly allowDual: boolean
+    readonly paintChild: boolean
+  } {
+    const width = plan.width
+    const rows = chromeGeometry(plan).contentRows
+    const railFocus = this.focus === 'categories'
+    if (rows < 1) {
+      return { railWidth: 0, childX: 0, childWidth: 0, childRows: 0, allowDual: false, paintChild: false }
+    }
+    // SUX-07: the MCP configuration form and every risk question own the whole
+    // body at every width. No rail/list/detail background is published, so a
+    // hidden parent cell can never be clicked behind the full-width view.
+    if (this.workbenchLiveFullWidth()) {
+      return { railWidth: 0, childX: 0, childWidth: width, childRows: rows, allowDual: false, paintChild: true }
+    }
+    // A short grant has one current logical region only: the rail, or the
+    // child's current local region. It never invents a second visible pane.
+    if (rows < 6) {
+      return railFocus
+        ? { railWidth: width, childX: 0, childWidth: 0, childRows: 0, allowDual: false, paintChild: false }
+        : { railWidth: 0, childX: 0, childWidth: width, childRows: rows, allowDual: false, paintChild: true }
+    }
+    // W >= 120: the rail stays beside the Web List and the Detail column. The
+    // child width is the full remaining grant, so its own 34-cell List split
+    // always leaves the 40-cell Detail floor.
+    if (width >= 120) {
+      const railWidth = wideCategoryWidth(width)
+      const childX = railWidth + COLUMN_GAP
+      return {
+        railWidth,
+        childX,
+        childWidth: Math.max(1, width - childX),
+        childRows: rows,
+        allowDual: true,
+        paintChild: true,
+      }
+    }
+    // 76..119: the adjacent pair moves with the keyboard. Rail focus shows
+    // `Categories | Web List`; child focus gives the whole frame to
+    // `Web List | Details`.
+    if (width >= SETTINGS_WORKSPACE_MEDIUM_MIN_COLUMNS) {
+      if (railFocus) {
+        const railWidth = MEDIUM_CATEGORY_WIDTH
+        const childX = railWidth + COLUMN_GAP
+        return {
+          railWidth,
+          childX,
+          childWidth: Math.max(1, width - childX),
+          childRows: rows,
+          allowDual: false,
+          paintChild: true,
+        }
+      }
+      return { railWidth: 0, childX: 0, childWidth: width, childRows: rows, allowDual: true, paintChild: true }
+    }
+    // Below 76 columns exactly ONE column is painted.
+    return railFocus
+      ? { railWidth: width, childX: 0, childWidth: 0, childRows: 0, allowDual: false, paintChild: false }
+      : { railWidth: 0, childX: 0, childWidth: width, childRows: rows, allowDual: false, paintChild: true }
+  }
+
+  /** The Web workbench's ONE physical bar while the Categories rail owns the
+   *  keyboard: the Root's painted Open is the pointer analogue of Enter/Right,
+   *  and Back leaves the workbench for the REAL initiating level. */
+  private renderWebWorkbenchRailBar(width: number): PaintedBarLine {
+    return this.paintBar([
+      { text: 'Up/Down select', priority: 4 },
+      { text: 'Enter open', priority: 5 },
+      { text: 'Right open', priority: 6 },
+      ...(this.webWorkbenchPairAvailable() ? this.regionActionBarHints('focus', false) : []),
+      { text: 'Back [Esc]', priority: 8 },
+    ], width, BAR_OPEN_HINTS)
+  }
+
+  /**
+   * Paint the Adaptive Web workbench inside the SHARED Settings chrome: the
+   * Root keeps the ONE Header/Metadata/rule/notice, the ONE real Categories rail
+   * projected by the existing elastic rules, the ONE physical last-row Action
+   * Bar and the ONE pointer gesture authority. The child page paints only its
+   * own List/Detail body and its semantic bar wording — it never registers a
+   * second physical row, focus owner or hit map outside its real grant.
+   */
+  private renderWebWorkbench(plan: SettingsChromePlan): string[] {
+    const page = this.specialistPage
+    const lines: string[] = []
+    const targets: HitTarget[] = []
+    if (plan.headerRows === 1) lines.push(...this.renderHeader(plan))
+    if (plan.metaRows === 1) lines.push(this.renderMetadata(plan))
+    if (plan.ruleRows === 1) lines.push(color.border('─'.repeat(Math.max(1, plan.width))))
+    if (plan.noticeRows === 1) lines.push(this.renderNotice(plan))
+    const geometry = chromeGeometry(plan)
+    const contentTop = geometry.contentTop
+    const contentRows = geometry.contentRows
+    const projection = this.webWorkbenchProjection(plan)
+    this.paintedViewport = Math.max(1, contentRows)
+    const childVisible = projection.paintChild && projection.childRows > 0 && page !== undefined
+    let child: readonly string[] = []
+    let childBar = ''
+    if (page !== undefined) {
+      // The child keeps the keyboard seat even on a zero-body frame: its own
+      // Esc ladder must still run through the real Back row. Every other body
+      // key is refused by the Root while the grant has no content row.
+      page.focused = this.focus === 'detail'
+      if (childVisible) {
+        page.setWebWorkbenchGrant?.({
+          width: projection.childWidth,
+          rows: projection.childRows,
+          barWidth: plan.width,
+          allowDual: projection.allowDual,
+        })
+        const rendered = page.render(projection.childWidth).slice(0, projection.childRows + 1)
+        child = rendered.slice(0, projection.childRows)
+        childBar = rendered[projection.childRows] ?? ''
+      }
+    }
+    if (plan.paneHeaderRows === 1) {
+      const railTitle = `Categories (${this.currentCategoryOrder().length})`
+      if (projection.railWidth > 0 && !projection.paintChild) {
+        // ONE current region: the rail's own header spans the frame; no empty
+        // second pane header is invented beside it.
+        lines.push(fit(this.paneHeader(railTitle, this.focus === 'categories'), plan.width))
+      } else {
+        const railHeader = projection.railWidth > 0
+          ? fit(this.paneHeader(railTitle, this.focus === 'categories'), projection.railWidth)
+          : ''
+        const childHeader = childVisible && page !== undefined
+          ? fit(page.paneHeader?.(projection.childWidth) ?? this.paneHeader(page.title, this.focus === 'detail'), projection.childWidth)
+          : ''
+        lines.push(projection.railWidth > 0
+          ? `${railHeader}${' '.repeat(COLUMN_GAP)}${childHeader}`
+          : fit(childHeader, plan.width))
+      }
+    }
+    const visible = projection.railWidth > 0 ? this.visibleCategories(contentRows) : []
+    for (let index = 0; index < contentRows; index += 1) {
+      const body = childVisible ? fit(child[index] ?? '', projection.childWidth) : ''
+      if (projection.railWidth === 0) {
+        lines.push(childVisible ? body : fit('', plan.width))
+        continue
+      }
+      const id = visible[index]
+      if (!projection.paintChild) {
+        // The rail is the ONE current region: it spans the whole frame width.
+        lines.push(fit(id === undefined ? '' : this.categoryLine(id), plan.width))
+        if (id !== undefined) {
+          targets.push({ kind: 'category', id, row: contentTop + index, startCol: 0, endCol: plan.width })
+        }
+        continue
+      }
+      const rail = fit(id === undefined ? '' : this.categoryLine(id), projection.railWidth)
+      lines.push(`${rail}${' '.repeat(COLUMN_GAP)}${body}`)
+      if (id !== undefined) {
+        targets.push({ kind: 'category', id, row: contentTop + index, startCol: 0, endCol: projection.railWidth })
+      }
+    }
+    // The ONE physical last row: the Root's rail bar while the rail owns the
+    // keyboard, otherwise the child's OWN semantic wording painted from column
+    // 0 at the FULL frame width. A child that painted no bar line leaves the
+    // truthful Back-only fallback (never an invented action).
+    if (plan.actionRows === 1 && contentRows < 1) {
+      // SUX-07: the MCP page owns a truthful zero-body bar for its CURRENT
+      // sub-view (Back/Cancel/Keep/Waiting). The Web page keeps the original
+      // Back-only Root fallback unchanged.
+      if (this.webWorkbenchActive()
+        && (this.specialistRow === 'mcp-servers' || this.specialistRow === 'computer-use')
+        && this.focus !== 'categories' && page !== undefined) {
+        page.focused = true
+        page.setWebWorkbenchGrant?.({ width: plan.width, rows: 0, barWidth: plan.width, allowDual: false })
+        const zeroBody = page.render(plan.width).slice(0, 1)
+        lines.push(fit(zeroBody[0] ?? '', plan.width))
+        const escape = page.paintedEscapeSpan?.()
+        if (escape !== undefined) targets.push(this.barEscapeTarget(lines.length - 1, escape))
+        for (const span of page.paintedBarSpans?.() ?? []) {
+          targets.push({ kind: 'bar-span', id: span.id, row: lines.length - 1, startCol: span.startCol, endCol: span.endCol })
+        }
+      } else {
+        const bar = this.paintBar([{ text: 'Back [Esc]', priority: 8 }], plan.width)
+        lines.push(bar.line)
+        if (bar.span !== undefined) targets.push(this.barEscapeTarget(lines.length - 1, bar.span))
+      }
+    } else if (plan.actionRows === 1) {
+      if (this.focus === 'categories') {
+        const bar = this.renderWebWorkbenchRailBar(plan.width)
+        lines.push(bar.line)
+        if (bar.span !== undefined) targets.push(this.barEscapeTarget(lines.length - 1, bar.span))
+        if (bar.openSpan !== undefined) {
+          targets.push({ kind: 'bar-open', id: BAR_OPEN_ID, row: lines.length - 1, startCol: bar.openSpan.startCol, endCol: bar.openSpan.endCol })
+        }
+      } else {
+        let barLine = childBar
+        let escape = childVisible ? page?.paintedEscapeSpan?.() : undefined
+        const delegated = childVisible ? (page?.paintedBarSpans?.() ?? []) : []
+        if (barLine === '') {
+          const fallback = this.paintBar([{ text: 'Back [Esc]', priority: 8 }], plan.width)
+          barLine = fallback.line
+          escape = fallback.span
+        }
+        lines.push(fit(barLine, plan.width))
+        if (escape !== undefined) targets.push(this.barEscapeTarget(lines.length - 1, escape))
+        for (const span of delegated) {
+          targets.push({ kind: 'bar-span', id: span.id, row: lines.length - 1, startCol: span.startCol, endCol: span.endCol })
+        }
+      }
+    }
+    // The child's REAL body cells are its only pointer grant; the rail cells
+    // above are the Root's own category targets. A hidden child publishes no box.
+    this.paintedSpecialistBox = childVisible
+      ? { x: projection.childX, top: contentTop, width: projection.childWidth, rows: projection.childRows }
+      : undefined
+    const categories = this.currentCategoryOrder()
+    this.paintedPanes = projection.railWidth > 0
+      ? {
+          categories: {
+            x: 0,
+            width: projection.paintChild ? projection.railWidth : plan.width,
+            contentTop,
+            contentRows: Math.min(categories.length, contentRows),
+            maxOffset: Math.max(0, categories.length - contentRows),
+          },
+        }
+      : {}
+    this.paintedContentBox = undefined
+    this.paintedTargets = targets
+    this.paintedWorkbenchFullWidth = this.workbenchLiveFullWidth()
+    this.paintedRevision = this.revision
+    return lines.slice(0, plan.rows)
+  }
+
   // ── the embedded Plugin Manager page (PR2) ────────────────────────────────
 
   /**
@@ -4274,7 +5326,7 @@ export class SettingsWorkspacePanel implements Component {
     view: PluginWorkspaceView,
     focus: SettingsWorkspaceFocus,
   ): {
-    readonly showCategories: boolean
+    readonly railWidth: number
     readonly contentX: number
     readonly contentWidth: number
     readonly allowDual: boolean
@@ -4283,24 +5335,27 @@ export class SettingsWorkspacePanel implements Component {
     // A business page (install/update/confirm/diagnostics) owns the FULL width:
     // its risk text and actions are never squeezed beside the Categories rail.
     if (view === 'install' || view === 'update' || view === 'confirm' || view === 'diagnostics') {
-      return { showCategories: false, contentX: 0, contentWidth: Math.max(1, width), allowDual: false }
+      return { railWidth: 0, contentX: 0, contentWidth: Math.max(1, width), allowDual: false }
     }
     if (width >= 120) {
-      // `Categories(22) · List · Details preview`: the rail always stays.
-      const contentX = WIDE_CATEGORY_WIDTH + COLUMN_GAP
-      return { showCategories: true, contentX, contentWidth: Math.max(1, width - contentX), allowDual: true }
+      // `Categories · List · Details preview`: the rail always stays and uses
+      // the SAME elastic Categories sizing rule as the Standard projection.
+      const railWidth = wideCategoryWidth(width)
+      const contentX = railWidth + COLUMN_GAP
+      return { railWidth, contentX, contentWidth: Math.max(1, width - contentX), allowDual: true }
     }
     if (width >= SETTINGS_WORKSPACE_MEDIUM_MIN_COLUMNS) {
       // 76..119: the adjacent pair moves with the owning focus.
       if (focus === 'categories') {
-        const contentX = MEDIUM_CATEGORY_WIDTH + COLUMN_GAP
-        return { showCategories: true, contentX, contentWidth: Math.max(1, width - contentX), allowDual: false }
+        const railWidth = MEDIUM_CATEGORY_WIDTH
+        const contentX = railWidth + COLUMN_GAP
+        return { railWidth, contentX, contentWidth: Math.max(1, width - contentX), allowDual: false }
       }
-      return { showCategories: false, contentX: 0, contentWidth: Math.max(1, width), allowDual: true }
+      return { railWidth: 0, contentX: 0, contentWidth: Math.max(1, width), allowDual: true }
     }
     // Narrow: ONE column. The root paints the Categories list alone until the
     // content takes the keyboard, so the page is never mounted there.
-    return { showCategories: false, contentX: 0, contentWidth: Math.max(1, width), allowDual: false }
+    return { railWidth: 0, contentX: 0, contentWidth: Math.max(1, width), allowDual: false }
   }
 
   /** The local viewport the plugin page is granted for THIS frame. */
@@ -4532,11 +5587,20 @@ export class SettingsWorkspacePanel implements Component {
       const navigation = this.focus === 'categories' ? this.renderNavigationActionBar(plan.width) : undefined
       const fallback = navigation ?? this.paintBar([{ text: 'Back [Esc]', priority: 8 }], plan.width)
       lines.push(fit(fallback.line, plan.width))
-      this.paintedTargets = fallback.span === undefined
+      const fallbackTargets: HitTarget[] = fallback.span === undefined
         ? []
         : [this.barEscapeTarget(lines.length - 1, navigation === undefined
           ? fallback.span
           : { startCol: fallback.span.startCol, endCol: fallback.span.endCol })]
+      // The rail's OWN forward hint is the pointer analogue of Enter/Right on
+      // every projection, including this unavailable-composition fallback: only
+      // the span the frame really painted is published, and activating it
+      // replays the existing Enter ladder (never a second focus transfer).
+      const fallbackOpen = navigation?.openSpan
+      if (fallbackOpen !== undefined) {
+        fallbackTargets.push({ kind: 'bar-open', id: BAR_OPEN_ID, row: lines.length - 1, startCol: fallbackOpen.startCol, endCol: fallbackOpen.endCol })
+      }
+      this.paintedTargets = fallbackTargets
       this.paintedPanes = {}
       this.paintedContentBox = undefined
       this.paintedRevision = this.revision
@@ -4552,18 +5616,18 @@ export class SettingsWorkspacePanel implements Component {
     const contentTop = geometry.contentTop
     const contentRows = geometry.contentRows
     if (plan.paneHeaderRows === 1) lines.push(this.renderPluginPaneHeader(plan, projection, layout, view))
-    const visible = projection.showCategories ? this.visibleCategories(contentRows) : []
+    const visible = projection.railWidth > 0 ? this.visibleCategories(contentRows) : []
     for (let index = 0; index < contentRows; index += 1) {
       const content = fit(child[index] ?? '', projection.contentWidth)
-      if (!projection.showCategories) {
+      if (projection.railWidth === 0) {
         lines.push(content)
         continue
       }
       const id = visible[index]
-      const rail = fit(id === undefined ? '' : this.categoryLine(id), WIDE_CATEGORY_WIDTH)
+      const rail = fit(id === undefined ? '' : this.categoryLine(id), projection.railWidth)
       lines.push(`${rail}${' '.repeat(COLUMN_GAP)}${content}`)
       if (id !== undefined) {
-        targets.push({ kind: 'category', id, row: contentTop + index, startCol: 0, endCol: WIDE_CATEGORY_WIDTH })
+        targets.push({ kind: 'category', id, row: contentTop + index, startCol: 0, endCol: projection.railWidth })
       }
     }
     // The page's semantic bar is its LOCAL last row; while the rail owns the
@@ -4576,13 +5640,20 @@ export class SettingsWorkspacePanel implements Component {
       // already in panel columns (never shifted by the content-column origin).
       targets.push(this.barEscapeTarget(lines.length - 1, barSpan))
     }
+    // The rail's painted forward hint is the pointer analogue of Enter/Right on
+    // THIS direct page too: the root replays its existing Enter ladder, never a
+    // second focus owner. A hint the frame dropped or truncated publishes none.
+    const openSpan = navigation?.openSpan
+    if (openSpan !== undefined) {
+      targets.push({ kind: 'bar-open', id: BAR_OPEN_ID, row: lines.length - 1, startCol: openSpan.startCol, endCol: openSpan.endCol })
+    }
     this.paintedContentBox = { x: projection.contentX, top: contentTop, width: projection.contentWidth, rows: contentRows }
     const categories = this.currentCategoryOrder()
-    this.paintedPanes = projection.showCategories
+    this.paintedPanes = projection.railWidth > 0
       ? {
           categories: {
             x: 0,
-            width: WIDE_CATEGORY_WIDTH,
+            width: projection.railWidth,
             contentTop,
             contentRows: Math.min(categories.length, contentRows),
             maxOffset: Math.max(0, categories.length - contentRows),
@@ -4614,13 +5685,13 @@ export class SettingsWorkspacePanel implements Component {
 
   private renderPluginPaneHeader(
     plan: SettingsChromePlan,
-    projection: { readonly showCategories: boolean; readonly contentWidth: number },
+    projection: { readonly railWidth: number; readonly contentWidth: number },
     layout: { readonly dual: boolean; readonly leftWidth: number; readonly rightWidth: number },
     view: PluginWorkspaceView,
   ): string {
     const parts: string[] = []
-    if (projection.showCategories) {
-      parts.push(fit(this.paneHeader(`Categories (${this.currentCategoryOrder().length})`, this.focus === 'categories'), WIDE_CATEGORY_WIDTH))
+    if (projection.railWidth > 0) {
+      parts.push(fit(this.paneHeader(`Categories (${this.currentCategoryOrder().length})`, this.focus === 'categories'), projection.railWidth))
       parts.push(' '.repeat(COLUMN_GAP))
     }
     if (layout.dual) {
@@ -4708,21 +5779,116 @@ export class SettingsWorkspacePanel implements Component {
     // transition) only the real Esc is admitted — a key must never act on a
     // body the user cannot see.
     if (this.specialistPage !== undefined) {
-      // RFL-016: the root chrome (an App notice/choice) can shrink the hosted
-      // grant without changing the terminal size. The pointer path already
-      // refuses a stale hit map; the keyboard path must revoke the specialist's
-      // old action grant too. Only the real Esc passes.
+      // RFL-016: the root chrome (an App notice / live chrome change) can
+      // shrink the hosted grant without changing the terminal size. The pointer
+      // path already refuses a stale hit map; the keyboard path must revoke the
+      // specialist's old action grant too. Only the real Esc passes.
       if (this.chromeGeometryStale() && !matchesKey(data, 'escape')) {
         this.cancelPointerOwners()
         this.intents.requestRender()
         return
       }
-      if (!matchesKey(data, 'escape') && this.specialistPage.grantAwaitingPaint?.() === true) return
-      this.specialistPage.handleInput(data)
-      // The child's own model changed THIS frame's business content; the root
-      // owns the physical paint, so it schedules the frame the next key reads.
-      this.intents.requestRender()
-      return
+      // SUX-06B/RF01: the seat handoff is synchronous, but its destination
+      // frame is not. Until that frame paints, ONLY the real Esc may run — and
+      // it runs against the CURRENT logical seat, never a stale passive paint
+      // flag. This gate precedes the rail Tab fast path and the child forward.
+      // BOTH directions of a hosted-page projection change are fenced: the
+      // workbench transition AND the reverse back to a tenant (a confirmation
+      // invalidated during render). A live-mode test would skip the reverse case.
+      if ((this.webWorkbenchActive() || this.specialistRow === 'computer-use') && this.rootProjectionAwaitingPaint()) {
+        if (!matchesKey(data, 'escape')) return
+        if (this.focus === 'categories') {
+          // SUX-08: while a hosted page's projection change is still awaiting
+          // its paint, the rail Esc runs the SAME local return the painted rail
+          // would (never a dispose of the mounted instance).
+          if (this.specialistPage.leaveEmbeddedWorkbench?.() === true) {
+            this.focus = 'detail'
+            this.pressedGesture = undefined
+            this.specialistPressed = undefined
+            this.contentPressed = undefined
+            this.bumpRevision()
+            this.intents.requestRender()
+            return
+          }
+          // A page that keeps the seat (its dangerous confirmation owns the
+          // pending projection) must not be disposed by this window.
+          if (this.specialistRow === 'computer-use') {
+            this.intents.requestRender()
+            return
+          }
+          this.closeWebWorkbench()
+        } else {
+          this.specialistPage.handleInput('\x1b')
+          this.intents.requestRender()
+        }
+        return
+      }
+      if (this.webWorkbenchActive() && this.focus === 'categories') {
+        // The visible Categories rail owns the keyboard: its normal root keys
+        // (Up/Down/Enter/Right/Esc) keep running below. Either Tab hands the
+        // keyboard back to the SAME mounted child region — never a remount, a
+        // Host read or an activation — but ONLY when a second region is really
+        // painted. A one-region/zero-body grant makes both keys inert.
+        if (matchesKey(data, 'tab') || matchesKey(data, 'shift+tab')) {
+          if (this.webWorkbenchPairAvailable()) this.focusWebWorkbench()
+          return
+        }
+      } else {
+        // A zero-body workbench frame has no visible action: only the real Esc
+        // may run the page's own Back ladder (never a hidden refresh/Tab/Open).
+        if (this.webWorkbenchActive() && !matchesKey(data, 'escape')
+          && this.webWorkbenchLiveContentRows() < 1) return
+        if (!matchesKey(data, 'escape')
+          && this.specialistPage.grantAwaitingPaint?.() === true) return
+        // SUX-06B: the untouched Web list yields the keyboard to the visible
+        // rail; the Detail keeps Tab as its own local List/Detail toggle, and
+        // a saving/active choice refuses the yield inside the page.
+        if (this.webWorkbenchActive()
+          && matchesKey(data, 'shift+tab')
+          && this.webWorkbenchPairAvailable()
+          && this.specialistPage.webWorkbenchRegion?.() === 'list') {
+          if (this.specialistPage.webWorkbenchCanYieldToRail?.() === true) this.yieldWebWorkbenchToRail()
+          return
+        }
+        // SUX-01/04/05: a pure region-focus Tab exit of the clean Agent single
+        // value, the clean Web UI page or the clean ACP access page is the ROOT's
+        // own focus transaction, so it runs through the tenant's ONE leave gate
+        // first. A page that keeps the keys (raw input, disclosure, saving, dirty,
+        // an open choice or a pending write) refuses and then consumes the key as
+        // its own local input.
+        // SUX-02: the Shell group's Tab is a LOCAL field move and is never taken
+        // by the Root — the child receives it (and refuses it at zero body rows).
+        if (this.detailTenantActive()
+          && (this.specialistRow === 'agent-loop' || this.specialistRow === 'web-ui'
+            || this.specialistRow === 'acp-access' || this.specialistRow === 'computer-use')
+          && (matchesKey(data, 'tab') || matchesKey(data, 'shift+tab'))) {
+          const tabForward = matchesKey(data, 'tab')
+          // A narrow frame paints ONE region: there is no second region to focus.
+          if (this.currentLayout() === 'narrow') return
+          const next: SettingsWorkspaceFocus = this.focus === 'categories'
+            ? (tabForward ? 'rows' : 'detail')
+            : this.focus === 'rows'
+              ? (tabForward ? 'detail' : 'categories')
+              : (tabForward ? 'categories' : 'rows')
+          // A frame that grants NO real content row at all (a wide OR medium
+          // zero-body grant) paints no parent pane and no body, so Tab could only
+          // focus an invisible region: refuse it. A frame that DOES grant content
+          // keeps the ordinary Tab path — a medium detail frame paints the sibling
+          // Rows pane even though the Categories destination belongs to the NEXT
+          // layout, so the check must be "does this frame grant any content row",
+          // never "is the destination pane painted in the CURRENT layout".
+          const granted = Object.values(this.paintedPanes)
+            .some(box => box !== undefined && box.contentRows >= 1)
+          if (!granted) { this.intents.requestRender(); return }
+          if (this.guardTenantLeave({ categoryId: this.categoryId, rowId: this.rowId, focus: next },
+            () => this.leaveDetailTo(next))) return
+        }
+        this.specialistPage.handleInput(data)
+        // The child's own model changed THIS frame's business content; the root
+        // owns the physical paint, so it schedules the frame the next key reads.
+        this.intents.requestRender()
+        return
+      }
     }
     // The CONTENT focus belongs to the direct page: the root never forwards a
     // navigation key to it, and the page never receives a key the root owns.
@@ -4794,6 +5960,21 @@ export class SettingsWorkspacePanel implements Component {
     // yet. Only the back keys above are admitted. The page is the ONE owner of
     // that state, so the root asks it instead of duplicating the rule.
     if (this.categoryId === 'plugins' && this.pluginPage?.grantAwaitingPaint() === true) return
+    // SUX-01: the selected single-value row's scoped secondary disclosure. It is
+    // a page-local key, admitted ONLY from the Rows/Detail browse of the ACTUAL
+    // current row with a really painted affordance; it never intercepts another
+    // category, an open choice, a pending write or the extension Tab contract.
+    if (data === '?') {
+      const row = this.selectedRow()
+      if ((this.focus === 'rows' || this.focus === 'detail')
+        && this.singleAgentRow(row)
+        && this.choiceField() === undefined
+        && this.editPhase.kind !== 'pending'
+        && this.paintedDetailsAffordance()) {
+        this.enterDetail('details')
+      }
+      return
+    }
     // Tab / Shift+Tab re-focus the ONE navigation owner (plan §2.2). The key is
     // matched semantically, so legacy `\t` and every protocol's Tab byte agree.
     const tabForward = matchesKey(data, 'tab')
@@ -4829,8 +6010,14 @@ export class SettingsWorkspacePanel implements Component {
     // its complete Action Bar hint. Fact paging follows the painted fact region's
     // scroll extent, even when its optional hint is dropped for width.
     if (this.choiceField() !== undefined) {
+      // The candidate/fact/confirm grants all describe the LAST painted choice
+      // frame. The App notice can change the real row allocation without a
+      // terminal resize (chromeGeometryStale), so navigation, paging and Enter
+      // wait for a frame composed against the CURRENT grant. Esc/Left/Backspace
+      // were already handled above and keep their cancel path.
       const paintedGeometryIsCurrent = this.lastRenderWidth === this.intents.columns()
         && this.lastRenderRows === this.intents.rows()
+        && !this.chromeGeometryStale()
       if (matchesKey(data, 'up')) {
         if (paintedGeometryIsCurrent && this.paintedChoiceNavigation) this.moveChoice(-1)
         return
@@ -4855,7 +6042,11 @@ export class SettingsWorkspacePanel implements Component {
         if (paintedGeometryIsCurrent && this.paintedChoiceNavigation) this.setChoice(this.choiceCount() - 1)
         return
       }
-      if (matchesKey(data, 'enter')) return this.confirmChoice('keyboard')
+      if (matchesKey(data, 'enter')) {
+        if (paintedGeometryIsCurrent) this.confirmChoice('keyboard')
+        else this.intents.requestRender()
+        return
+      }
       return
     }
     if (matchesKey(data, 'up')) return this.move(-1)
@@ -5119,11 +6310,29 @@ export class SettingsWorkspacePanel implements Component {
     // A category id that is not a member of the CURRENT directory can never be
     // selected — a painted id of a spent frame or a stale deep link included.
     if (!this.isSelectableCategory(category)) return
+    // SUX-01: while the Detail tenant is mounted, a user category/focus change
+    // is ONE guarded leave request (a pure same-target re-selection is not).
+    if (this.detailTenantActive()) {
+      if (category === this.categoryId && focus === this.focus) return
+      this.guardTenantLeave(
+        { categoryId: category, rowId: isDirectCategory(category) ? undefined : this.firstRowOf(category), focus },
+        () => this.applyCategorySelection(category, focus),
+      )
+      return
+    }
+    this.applyCategorySelection(category, focus)
+  }
+
+  private applyCategorySelection(category: SettingsWorkspaceCategoryId, focus: SettingsWorkspaceFocus): void {
     // C2-R5: a professional editor owns its own exit gradient. While it blocks
     // USER navigation (dirty Footer draft, in-flight save, Keybinding query/
     // detail/recorder/mutation) the rail — keyboard OR pointer — may not leave
     // the page behind its business confirmation. A forced teardown bypasses this.
     if (this.specialistPage?.blocksParentNavigation?.() === true) return
+    // SUX-07: the mounted MCP workbench owns its own leave guard (form, risk
+    // question, pending operation or an unconfirmed outcome). A parent category
+    // change must go through its explicit Back path, never silently retire it.
+    if (this.webWorkbenchActive() && this.specialistPage?.webWorkbenchBlocksParentNavigation?.() === true) return
     const changed = category !== this.categoryId
     // A Host mutation owns the page: user navigation may not abandon it. The
     // gate covers the MOUSE switch too: the keyboard may never leave a page
@@ -5164,7 +6373,15 @@ export class SettingsWorkspacePanel implements Component {
     // so the entry waits for the content to take the focus (enterContent /
     // the content-focus click), whose own hook admits exactly one read.
     if (category === 'about' && changed && this.paintsDirectContent()) this.intents.onAboutEnter?.()
+    // A same-category rail click is a YIELD request only while the mounted
+    // workbench really may yield (a clean List); an active Detail/form keeps
+    // the child seat, so it must be refused BEFORE the logical focus moves.
+    if (!changed && (this.specialistRow === 'mcp-servers' || this.specialistRow === 'computer-use') && focus === 'categories'
+      && this.specialistPage?.webWorkbenchCanYieldToRail?.() !== true) return
     this.focus = focus
+    // A same-category reselect keeps the mounted workbench: project the logical
+    // seat onto it synchronously, exactly like the explicit handoff helper.
+    if (!changed && this.webWorkbenchActive()) this.commitWebSeat(focus)
     // The direct page is mounted only when its content column is PAINTED: a
     // narrow terminal that still shows the category list has no right column,
     // and browsing an invisible category must not start a Host watch.
@@ -5213,7 +6430,33 @@ export class SettingsWorkspacePanel implements Component {
    *  A Host mutation owns the page: the workspace must not close (and the page
    *  must not be disposed) under an operation that is still in flight. */
   private goBack(): void {
+    // SUX-06B: from the visible workbench rail, Esc/Back leaves the WORKBENCH
+    // and restores the REAL initiating level — it is never the whole Settings
+    // close. The child's own Esc (Detail -> List -> origin) never reaches here.
+    if (this.webWorkbenchActive() && this.focus === 'categories') {
+      // SUX-08: the Computer Use Applications rail Back is a LOCAL return to
+      // the SAME mounted Overview instance (one controller/lease, no dispose or
+      // remount); every other workbench keeps its close-to-origin path.
+      if (this.specialistPage?.leaveEmbeddedWorkbench?.() === true) {
+        this.focus = 'detail'
+        this.pressedGesture = undefined
+        this.specialistPressed = undefined
+        this.contentPressed = undefined
+        this.bumpRevision()
+        this.intents.requestRender()
+        return
+      }
+      this.closeWebWorkbench()
+      return
+    }
     if (this.focus === 'detail') {
+      // The tenant's own Esc never reaches here (the mounted page owns it), but
+      // the ONE shared leave gate still applies if it ever does.
+      if (this.detailTenantActive()) {
+        this.guardTenantLeave({ categoryId: this.categoryId, rowId: this.rowId, focus: 'rows' },
+          () => this.leaveDetailTo('rows'))
+        return
+      }
       this.leaveDetailTo('rows')
       return
     }
@@ -5276,8 +6519,20 @@ export class SettingsWorkspacePanel implements Component {
 
   private selectRow(id: SettingsWorkspaceRowId, focus?: SettingsWorkspaceFocus): void {
     const changedRow = id !== this.rowId
-    if (changedRow && this.specialistPage !== undefined) this.closeSpecialist()
     const targetFocus = focus ?? (this.choiceField() === undefined ? this.focus : 'rows')
+    // SUX-01: any row/category/focus change while the Detail tenant is mounted is
+    // ONE guarded user leave (the same row re-clicked to return to Rows is one
+    // too: it is a real level change, never an implicit edit).
+    if (this.detailTenantActive() && (changedRow || targetFocus !== 'detail')) {
+      this.guardTenantLeave({ categoryId: this.categoryId, rowId: id, focus: targetFocus },
+        () => this.applyRowSelection(id, changedRow, targetFocus))
+      return
+    }
+    this.applyRowSelection(id, changedRow, targetFocus)
+  }
+
+  private applyRowSelection(id: SettingsWorkspaceRowId, changedRow: boolean, targetFocus: SettingsWorkspaceFocus): void {
+    if (changedRow && this.specialistPage !== undefined) this.closeSpecialist()
     if (changedRow || targetFocus !== this.focus || (this.choiceField() !== undefined && targetFocus !== 'detail')) {
       this.leaveDetailTo(targetFocus, () => {
         if (!changedRow) return
@@ -5300,6 +6555,12 @@ export class SettingsWorkspacePanel implements Component {
   }
 
   private confirm(): void {
+    // SUX-06B: the workbench rail's Open returns the keyboard to the SAME
+    // mounted child region; it never re-enters the row or starts a second page.
+    if (this.webWorkbenchActive() && this.focus === 'categories') {
+      this.focusWebWorkbench()
+      return
+    }
     if (this.focus === 'detail') {
       if (this.choiceField() !== undefined) return this.confirmChoice('keyboard')
       // C2-R3: the specialist row's ONLY action is its embedded page. It is
@@ -5307,7 +6568,7 @@ export class SettingsWorkspacePanel implements Component {
       // from the Rows level.
       const row = this.selectedRow()
       if (row?.specialist !== undefined) {
-        this.openSpecialist(row)
+        this.openSpecialist(row, this.singleAgentRow(row) ? 'change' : undefined, 'detail')
         return
       }
       return this.beginChoice()
@@ -5320,19 +6581,27 @@ export class SettingsWorkspacePanel implements Component {
       this.leaveDetailTo('rows')
       return
     }
-    this.enterDetail()
+    this.enterDetail(this.singleAgentRow(this.selectedRow()) && this.rowForwardAction(this.selectedRow()) === 'details'
+      ? 'details'
+      : 'change')
   }
 
   /** Enter the one Detail level. Writable rows start choosing in the same
    *  transition; focus is committed before the candidate source is re-read. */
-  private enterDetail(): void {
+  private enterDetail(entry: 'change' | 'details' = 'change'): void {
     const row = this.selectedRow()
     // C2-R3: the specialist row has no L2 choice of its own — its ONE action
-    // mounts the embedded page in this same lease.
+    // mounts the embedded page in this same lease. The tenant's typed entry
+    // intent is captured here and the Root level/revision is committed BEFORE
+    // the factory runs, so a synchronous callback never sees a stale state.
     if (row?.specialist !== undefined) {
+      // SUX-06B: capture the REAL initiating level BEFORE the focus moves to
+      // the Detail seat, so the workbench can return to the level the user
+      // came from (a Rows Enter vs an existing Detail Manage).
+      const origin = this.focus === 'detail' ? 'detail' : 'rows'
       this.focus = 'detail'
       this.bumpRevision()
-      this.openSpecialist(row)
+      this.openSpecialist(row, this.singleAgentRow(row) ? entry : undefined, origin)
       return
     }
     if (this.focus === 'detail') return
@@ -5397,12 +6666,27 @@ export class SettingsWorkspacePanel implements Component {
     const row = this.selectedRow()
     if (row?.edit === undefined || this.editPhase.kind === 'pending') return
     if (this.focus !== 'detail') return
+    const before = row.edit
     this.refresh(false)
     const fresh = this.selectedRow()
     const options = fresh?.id === row.id ? fresh.edit?.options ?? [] : []
     if (fresh?.id !== row.id || fresh.edit === undefined || options.length === 0) {
       this.intents.requestRender()
       return
+    }
+    // F4: a generation-addressed editor must still address the SAME Host
+    // authority after the refresh. The captured row's gesture can never be
+    // re-bound to a replacement Host (silent same-revision/same-value
+    // rollover included): the fresh frame stays a browse frame and the user
+    // must issue a NEW explicit Change against it.
+    if (before.generation !== undefined || fresh.edit.generation !== undefined) {
+      if (before.generation === undefined || fresh.edit.generation === undefined
+        || !Object.is(before.generation, fresh.edit.generation)
+        || before.revision === undefined || fresh.edit.revision === undefined
+        || before.revision !== fresh.edit.revision) {
+        this.intents.requestRender()
+        return
+      }
     }
     const current = options.findIndex(option => option.current)
     const index = current >= 0 ? current : 0
@@ -5506,6 +6790,14 @@ export class SettingsWorkspacePanel implements Component {
     const row = this.selectedRow()
     const edit = row?.edit
     if (phase.kind !== 'settled' || row === undefined || edit === undefined || edit.field !== phase.field) return
+    // The painted Retry availability rule is re-proven at THIS real entry: a
+    // stale release or a hidden action can never dispatch a retry the row no
+    // longer offers (a non-verified Host decision requires a fresh
+    // Change -> Confirm instead).
+    const retryAllowed = edit.options.length > 0
+      && edit.retryable !== false
+      && (edit.retryOnlyWhenDefinite !== true || phase.outcome === 'not-saved')
+    if (!retryAllowed || phase.outcome === 'verified') return
     // A retry is still the SAME registration's attempt: a replaced record must
     // not receive it (the registry would answer `gone`, but the panel must not
     // even dispatch it against the new owner's row).
@@ -5550,6 +6842,7 @@ export class SettingsWorkspacePanel implements Component {
       requestId,
       attempted: value,
       ...registrationToken === undefined ? {} : { registrationToken },
+      ...generation === undefined ? {} : { authorityGeneration: generation },
     }
     this.choiceOffset = 0
     this.bumpRevision()
@@ -5573,7 +6866,7 @@ export class SettingsWorkspacePanel implements Component {
     if (this.disposed) return
     const phase = this.editPhase
     if (phase.kind !== 'pending' || phase.requestId !== requestId) return
-    this.settle(phase.field, phase.attempted, outcome, phase.registrationToken)
+    this.settle(phase.field, phase.attempted, outcome, phase.registrationToken, phase.authorityGeneration)
 
   }
 
@@ -5584,6 +6877,7 @@ export class SettingsWorkspacePanel implements Component {
     attempted: string,
     outcome: SettingsWorkspaceCommitOutcome,
     registrationToken?: number,
+    authorityGeneration?: object,
   ): void {
     this.editPhase = {
       kind: 'settled',
@@ -5593,6 +6887,8 @@ export class SettingsWorkspacePanel implements Component {
       outcome: outcome.outcome,
       ...outcome.reason === undefined ? {} : { reason: outcome.reason },
       ...registrationToken === undefined ? {} : { registrationToken },
+      ...authorityGeneration === undefined ? {} : { authorityGeneration },
+      ...(outcome.verifiedValue === undefined ? {} : { verifiedValue: outcome.verifiedValue }),
     }
     this.editRequestId += 1
     this.choiceOffset = 0
@@ -5613,6 +6909,27 @@ export class SettingsWorkspacePanel implements Component {
       this.serviceInstallRiskSeen = new Set<number>()
     }
     this.refresh()
+    const settled = this.editPhase
+    if (settled.kind === 'settled' && settled.field === field) {
+      const row = this.snapshot.rows.find(candidate => candidate.edit?.field === field)
+      const generation = row?.edit?.generation
+      const currentValue = row?.edit?.options.find(option => option.current)?.value
+      // Capture the post-write observation ONLY while the authority is still
+      // the one the write was admitted against AND the current value is the
+      // one the readback proved. A replacement or a concurrent value change
+      // that landed before this refresh must not inherit the receipt.
+      if (row !== undefined && generation !== undefined
+        && authorityGeneration !== undefined && Object.is(generation, authorityGeneration)
+        && outcome.verifiedValue !== undefined && currentValue === outcome.verifiedValue) {
+        this.editPhase = {
+          ...settled,
+          observation: {
+            generation,
+            ...(row.edit?.revision === undefined ? {} : { revision: row.edit.revision }),
+          },
+        }
+      }
+    }
   }
 
   /** The ONE explicit install confirmation of the follow-up. The seat locks
@@ -5668,6 +6985,7 @@ export class SettingsWorkspacePanel implements Component {
     this.specialistPressed = undefined
     this.authPage?.cancelPointer?.()
     this.pluginPage?.cancelPointer()
+    this.specialistPage?.cancelPointer?.()
   }
 
   /** Wheel only: the pane under the pointer scrolls; everything else falls
@@ -5727,22 +7045,81 @@ export class SettingsWorkspacePanel implements Component {
       this.intents.requestRender()
       return undefined
     }
+    // A legacy wheel may only use the facts/option regions and visible panes
+    // the last frame really painted. A phase/focus transition refuses the stale
+    // wheel and asks for the fresh frame instead of scrolling the wrong box.
+    // `paintedRevision` must NOT gate this path: every real scroll bumps the
+    // revision, and a wheel burst is a windowed viewport capability, not a new
+    // press identity.
+    if (this.legacyWheelProjectionStale()) {
+      this.cancelPointerOwners()
+      this.intents.requestRender()
+      return { handled: true }
+    }
     if (this.specialistPage !== undefined) {
       const box = this.paintedSpecialistBox
-      if (box === undefined || !contentBoxContains(box, event.x, event.y)) return undefined
-      // A wheel may only scroll a body whose current grant really painted.
-      if (this.specialistPage.grantAwaitingPaint?.() === true) {
-        return event.type === 'wheel' ? { handled: true } : undefined
+      const inside = box !== undefined && contentBoxContains(box, event.x, event.y)
+      if (this.detailTenantActive()) {
+        // SUX-01: the tenant's BODY gestures are delivered through the cell
+        // press/click handlers with the BOX-sized event its painted grant uses.
+        // This screen-level handler owes it only the wheel INSIDE its painted
+        // body: re-delivering the terminal-sized press/click here would retire
+        // the child's admitted body press between its press and its release.
+        if (box !== undefined && inside) {
+          if (event.type !== 'wheel') return undefined
+          if (this.specialistPage.grantAwaitingPaint?.() === true) return { handled: true }
+          const result = this.specialistPage.handleMouse?.({
+            ...event,
+            x: event.x - box.x,
+            y: event.y - box.top,
+            screenX: event.screenX - box.x,
+            screenY: event.screenY - box.top,
+            width: box.width,
+            height: box.rows,
+          })
+          this.intents.requestRender()
+          return result
+        }
+        // Outside the tenant body the visible parent Categories/Rows keep their
+        // OWN wheel owner below (a hidden pane still owns nothing).
+      } else if (box !== undefined && inside) {
+        // SUX-06B: the workbench body's PRESS/CLICK are proved by the cell
+        // dispatcher (`onCellPress`/`onCellClick`), which alone owns the Root
+        // seat handoff. Forwarding the same click here would consume it before
+        // that admission and duplicate the press. Only the wheel is this
+        // handler's.
+        if (this.webWorkbenchActive() && event.type !== 'wheel') return undefined
+        // A wheel may only scroll a body whose current grant really painted.
+        if (this.specialistPage.grantAwaitingPaint?.() === true) {
+          return event.type === 'wheel' ? { handled: true } : undefined
+        }
+        const result = this.specialistPage.handleMouse?.({
+          ...event,
+          x: event.x - box.x,
+          y: event.y - box.top,
+          screenX: event.screenX - box.x,
+          screenY: event.screenY - box.top,
+          // SUX-07: the workbench receives ITS painted body grant, never the
+          // terminal frame size. The MCP wheel path checks this width.
+          ...(this.webWorkbenchActive() ? { width: box.width, height: box.rows } : {}),
+        })
+        this.intents.requestRender()
+        return result
+      } else if (this.webWorkbenchActive()) {
+        // SUX-06B: the workbench owns its whole frame for wheel input. The
+        // visible rail scrolls itself; the 2-cell gutter, the header and the
+        // blank bar row are inert (never a Detail scroll through the gutter).
+        if (event.type !== 'wheel') return undefined
+        const delta = event.wheelDelta ?? 0
+        if (delta === 0) return undefined
+        if (this.paneAt(event.x, event.y) === 'categories') {
+          this.scrollCategories(delta)
+          return { handled: true }
+        }
+        return { handled: true }
+      } else {
+        return undefined
       }
-      const result = this.specialistPage.handleMouse?.({
-        ...event,
-        x: event.x - box.x,
-        y: event.y - box.top,
-        screenX: event.screenX - box.x,
-        screenY: event.screenY - box.top,
-      })
-      this.intents.requestRender()
-      return result
     }
     if (this.categoryId === 'plugins') {
       const page = this.pluginPage
@@ -5869,6 +7246,15 @@ export class SettingsWorkspacePanel implements Component {
       this.intents.requestRender()
       return
     }
+    // A ROOT-owned legacy map must belong to the LIVE state version: entering or
+    // leaving a choice (or any other navigation/refresh) no longer changes the
+    // row allocation, so the map identity itself is the proof. Child pages keep
+    // their own grant/currentness owners and never take this gate.
+    if (this.rootMapAwaitingPaint()) {
+      this.cancelPointerOwners()
+      this.intents.requestRender()
+      return
+    }
     // A new press always supersedes the other owner's press state.
     this.pressedGesture = undefined
     this.contentPressed = undefined
@@ -5885,39 +7271,54 @@ export class SettingsWorkspacePanel implements Component {
       // configuration observation change that landed without repainting). The
       // release may never carry such a press onto the newer frame.
       if (this.specialistPage?.grantAwaitingPaint?.() === true) return
-      if (this.specialistPage?.pointerFrameCurrent?.() === false) return
+      // A child-derived bar span belongs to the child frame that painted it.
+      // The Root-owned rail and zero-body Back are proved by the Root's own
+      // painted map instead (an invisible child paints no body stamp).
+      if (this.specialistPage?.pointerFrameCurrent?.() === false) {
+        if (!this.webWorkbenchActive()) return
+        if (this.focus === 'detail' && this.webWorkbenchLiveContentRows() >= 1) return
+      }
       this.recordGesture(barTarget)
       return
     }
     if (this.specialistPage !== undefined) {
       const box = this.paintedSpecialistBox
       this.specialistPressed = undefined
-      if (box === undefined || !contentBoxContains(box, x, y)) return
-      // A press may only arm against a body whose CURRENT grant painted.
-      if (this.specialistPage.grantAwaitingPaint?.() === true) return
-      this.specialistPressed = {
-        x,
-        y,
-        columns: this.intents.columns(),
-        rows: this.intents.rows(),
-        revision: this.revision,
-        box,
+      // SUX-01: the tenant's parent panes stay addressable. A press OUTSIDE its
+      // painted body is simply not the child's (it falls through to the root's
+      // own category/row/pane map below); the gutters/header/blank bar publish
+      // no target there, so they stay inert.
+      if (box !== undefined && contentBoxContains(box, x, y)) {
+        // A press may only arm against a body whose CURRENT grant AND CURRENT
+        // painted frame still exist. A key/region change after paint retires
+        // the old hit map even though the grant geometry is unchanged.
+        if (this.specialistPage.grantAwaitingPaint?.() === true) return
+        if (this.webWorkbenchActive() && this.specialistPage.pointerFrameCurrent?.() === false) return
+        this.specialistPressed = {
+          x,
+          y,
+          columns: this.intents.columns(),
+          rows: this.intents.rows(),
+          revision: this.revision,
+          box,
+        }
+        this.specialistPage.handleMouse?.({
+          type: 'press',
+          button: 'left',
+          x: x - box.x,
+          y: y - box.top,
+          screenX: x,
+          screenY: y,
+          width: box.width,
+          height: box.rows,
+          shift: false,
+          alt: false,
+          ctrl: false,
+        })
+        this.intents.requestRender()
+        return
       }
-      this.specialistPage.handleMouse?.({
-        type: 'press',
-        button: 'left',
-        x: x - box.x,
-        y: y - box.top,
-        screenX: x,
-        screenY: y,
-        width: box.width,
-        height: box.rows,
-        shift: false,
-        alt: false,
-        ctrl: false,
-      })
-      this.intents.requestRender()
-      return
+      if (!this.detailTenantActive() && !this.webWorkbenchActive()) return
     }
     if (this.categoryId === 'plugins') {
       const page = this.pluginPage
@@ -6025,6 +7426,14 @@ export class SettingsWorkspacePanel implements Component {
       this.intents.requestRender()
       return
     }
+    // The release resolves against the ROOT-owned map under the SAME admission
+    // as the new press above; child pages keep their own grant/currentness
+    // owners.
+    if (this.rootMapAwaitingPaint()) {
+      this.cancelPointerOwners()
+      this.intents.requestRender()
+      return
+    }
     // A recorded last-row Esc gesture resolves against the ROOT's painted hit
     // map only (the child content owner is never consulted for it).
     if (this.pressedGesture !== undefined && isActionBarTargetKind(this.pressedGesture.target.kind)) {
@@ -6036,31 +7445,59 @@ export class SettingsWorkspacePanel implements Component {
       const pressed = this.specialistPressed
       this.specialistPressed = undefined
       const box = this.paintedSpecialistBox
-      if (pressed === undefined || box === undefined) return
-      // A release must resolve against the SAME painted cells under the SAME
-      // root state: a resize, a scroll, a snapshot refresh or a picker-driven
-      // repaint between press and release refuses the gesture.
-      if (pressed.columns !== this.intents.columns()
-        || pressed.rows !== this.intents.rows()
-        || pressed.revision !== this.revision
-        || !sameContentBox(pressed.box, box)
-        || !contentBoxContains(box, x, y)) return
-      if (this.specialistPage.grantAwaitingPaint?.() === true) return
-      this.specialistPage.handleMouse?.({
-        type: 'click',
-        button: 'left',
-        x: x - box.x,
-        y: y - box.top,
-        screenX: x,
-        screenY: y,
-        width: box.width,
-        height: box.rows,
-        shift: false,
-        alt: false,
-        ctrl: false,
-      })
-      this.intents.requestRender()
-      return
+      // SUX-01: a release of a press that the tenant's body really admitted is
+      // resolved against that SAME body only; a release outside it is refused,
+      // never handed to a parent target.
+      if (pressed !== undefined) {
+        if (box === undefined) return
+        // A release must resolve against the SAME painted cells under the SAME
+        // root state: a resize, a scroll, a snapshot refresh or a picker-driven
+        // repaint between press and release refuses the gesture.
+        if (pressed.columns !== this.intents.columns()
+          || pressed.rows !== this.intents.rows()
+          || pressed.revision !== this.revision
+          || !sameContentBox(pressed.box, box)
+          || !contentBoxContains(box, x, y)) return
+        if (this.specialistPage.grantAwaitingPaint?.() === true) return
+        const click = {
+          type: 'click' as const,
+          button: 'left' as const,
+          x: x - box.x,
+          y: y - box.top,
+          screenX: x,
+          screenY: y,
+          width: box.width,
+          height: box.rows,
+          shift: false,
+          alt: false,
+          ctrl: false,
+        }
+        if (!this.webWorkbenchActive()) {
+          this.specialistPage.handleMouse?.(click)
+          this.intents.requestRender()
+          return
+        }
+        // SUX-06B/RF02: the child's own click admission decides whether this
+        // gesture really selected a painted target. A gutter/blank/passive
+        // Detail miss, a stale revision or a row-to-row mismatch has NO Root
+        // focus or render side effect. A click that changed the LIVE owner
+        // (the credential Models deeplink) is never overwritten here.
+        const owner = this.specialistPage
+        const seat = this.focus
+        const accepted = owner?.handleMouse?.(click)
+        if (accepted?.handled === true && this.specialistPage === owner && this.focus === seat) {
+          if (seat === 'categories') {
+            // WP2 ordering: the child's admission moved the list selection;
+            // only now does the Root commit the child keyboard seat.
+            this.focusWebWorkbench()
+          } else {
+            this.bumpRevision()
+            this.intents.requestRender()
+          }
+        }
+        return
+      }
+      if (!this.detailTenantActive() && !this.webWorkbenchActive()) return
     }
     if (this.categoryId === 'plugins') {
       const page = this.pluginPage
@@ -6183,22 +7620,11 @@ export class SettingsWorkspacePanel implements Component {
       }
       case 'row': {
         if (!isWorkspaceRowId(target.id)) return
-        // The painted row IS the target: selecting it is the whole gesture
-        // (Enter/Right then decide between the Detail, the choice and the
-        // row's specialist page).
+        // The painted row IS the target: selecting it is the whole gesture.
+        // Enter/Right, the painted Rows forward hint or the Detail's explicit
+        // Manage/Open affordance are the ONLY ways into a row's page — a row
+        // click never mounts one (SUX-08; the Computer Use row click included).
         this.selectRow(target.id, 'rows')
-        // Pages whose row IS the whole gesture open on the click, exactly like
-        // Enter/Right. The Computer Use row belongs here: on the single-pane
-        // (narrow/medium) frame there is no Detail pane, so the Detail's Manage
-        // affordance does not exist and this click is the ONLY pointer route to
-        // the embedded page.
-        if (target.id === 'subagent-settings' || target.id === 'agent-loop' || target.id === 'shell-execution' || target.id === 'computer-use') {
-          const row = this.selectedRow()
-          const specialist = row?.specialist
-          if (row !== undefined
-            && (specialist === 'subagent-settings' || specialist === 'agent-loop-settings'
-              || specialist === 'shell-execution-settings' || specialist === 'computer-use')) this.openSpecialist(row)
-        }
         return
       }
       case 'about-action': {
@@ -6214,9 +7640,28 @@ export class SettingsWorkspacePanel implements Component {
         return
       }
       case 'change':
+        // SUX-01: the painted `Change [Enter]` of the single-value row IS the
+        // explicit writable entry into the SAME Detail tenant.
+        if (this.singleAgentRow(this.selectedRow())) { this.enterDetail('change'); return }
         if (this.focus === 'detail') this.beginChoice()
         else this.enterDetail()
         return
+      case 'details':
+        // The scoped secondary disclosure: read-only/Advanced entry of the SAME
+        // Detail tenant, never a second page and never the forward Enter route.
+        if (this.focus === 'detail') {
+          const row = this.selectedRow()
+          if (row?.id === target.id) this.openSpecialist(row, this.singleAgentRow(row) ? 'details' : undefined, 'detail')
+          return
+        }
+        this.enterDetail('details')
+        return
+      case 'bar-details': {
+        // The painted `Details [?]` is the pointer analogue of the page-local
+        // `?`; it replays the SAME scoped command, never the forward ladder.
+        this.handleInput('?')
+        return
+      }
       case 'retry':
         this.takeColumnFocus('detail')
         this.retryCommit(target.id)
@@ -6224,7 +7669,7 @@ export class SettingsWorkspacePanel implements Component {
       case 'manage': {
         this.takeColumnFocus('detail')
         const row = this.selectedRow()
-        if (row?.id === target.id) this.openSpecialist(row)
+        if (row?.id === target.id) this.openSpecialist(row, undefined, 'detail')
         return
       }
       case 'option': {
@@ -6273,8 +7718,21 @@ export class SettingsWorkspacePanel implements Component {
         // must never fabricate a level the keyboard cannot return from. Other
         // categories keep their normal column focus.
         if (this.categoryId === 'plugins' && page !== 'categories') return
-        if (page === 'detail' && this.focus !== 'detail') this.enterDetail()
-        else this.takeColumnFocus(page)
+        // SUX-01: a parent-pane switch while the tenant is mounted is the same
+        // guarded leave as the keyboard Tab/Left.
+        if (this.detailTenantActive() && page !== 'detail') {
+          this.guardTenantLeave({ categoryId: this.categoryId, rowId: this.rowId, focus: page },
+            () => this.leaveDetailTo(page))
+          return
+        }
+        if (page === 'detail' && this.focus !== 'detail') {
+          // SUX-01/02: an ordinary Detail cell of a hosted numeric PREVIEW is a
+          // PURE focus transfer. Only the explicit Change/Edit/Enter/Right/`?`
+          // gestures mount the tenant (and with it the page's own editor), so a
+          // passive click never starts the refresh or the raw Input.
+          if (this.detailTenantRow(this.selectedRow())) { this.leaveDetailTo('detail'); return }
+          this.enterDetail()
+        } else this.takeColumnFocus(page)
         return
       }
     }
@@ -6428,6 +7886,8 @@ export class SettingsWorkspacePanel implements Component {
     this.specialistPage = undefined
     this.specialistRow = undefined
     this.paintedSpecialistBox = undefined
+    this.paintedWorkbenchFullWidth = undefined
+    this.tenantBarLine = undefined
     this.specialistPressed = undefined
     // An external Settings teardown releases the hosted Plugin page's owner
     // exactly once; a focus yield never reaches this path.

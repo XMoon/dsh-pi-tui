@@ -1,5 +1,5 @@
 /**
- * Host-owned local ACP v1 front door over a pathname Unix domain socket.
+ * Host-owned local ACP v1 front door over a local endpoint (Unix socket or Windows Named Pipe).
  *
  * The one Host process that already owns a canonical profile scope opens a
  * bounded `acp.sock` on ONE platform-specific physical endpoint: Linux keeps the
@@ -7,7 +7,9 @@
  * pathname still fits the kernel `sun_path`; Darwin publishes the same
  * private-bind inode onto a short profile-scoped
  * `/private/tmp/dpt-<uid>-<scope40>/acp.sock` pathname that stays within the
- * Darwin `sockaddr_un.sun_path` byte limit. The listener speaks ACP v1 with
+ * Darwin `sockaddr_un.sun_path` byte limit; native Windows binds one local Named
+ * Pipe `\\.\pipe\dsh-pi-tui-acp-<scopeId>` whose pipe object carries the
+ * one-shot owner-only/NETWORK-deny DACL. The listener speaks ACP v1 with
  * the official `@agentclientprotocol/sdk` stream and request/notification
  * dispatch, but it owns NO Agent, Session or business method in this phase: a
  * valid `initialize` is answered with the installed bundle's own identity and
@@ -21,8 +23,10 @@
  * The SDK's default NDJSON stream uses an unbounded `LineBuffer` and no output
  * backpressure, so this module wraps the socket in TWO bounded streams: an
  * input reader that scans raw UTF-8 bytes for newlines under a per-frame and a
- * queued-byte cap, and an output writer that refuses a frame or a buffered
- * total above its cap. A cap breach closes only the offending connection.
+ * queued-byte cap, and an output writer that paces every frame under a fixed
+ * unwritten-backlog bound. A decoded-stream reply-debt admission also bounds
+ * the requests whose responses are still waiting for that transport; a breach
+ * closes only the offending connection.
  *
  * @module app/remote-process/local-acp-listener
  */
@@ -39,22 +43,50 @@ import {
   RequestError,
   type AgentConnection,
   type AgentContext,
+  type AnyMessage,
+  type Stream,
   type SessionConfigOption,
+  type SessionModeState,
 } from '@agentclientprotocol/sdk'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
-import { type LocalScope } from './local-scope.ts'
+import { type LocalScope, type LocalScopeIdentity } from './local-scope.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
+import { secureWin32AcpPipe } from '../../runtime/native-process/win32.ts'
+import { acpPipeAddress } from './local-acp-endpoint.ts'
 import {
   AcpSessionViewRegistry,
   LocalAcpViewError,
-  type AcpConfigOptionsNotifier,
+  type AcpConfigUpdate,
+  type AcpConfigUpdateNotifier,
+  type AcpElicitationRequester,
   type AcpImageLimits,
+  type AcpProjectionNotifier,
+  type AcpViewChannels,
   type ConnectionViewState,
   type HostAcpSessionAccess,
 } from './local-acp-session-view.ts'
+import {
+  readSessionListRequest,
+  selectSessionPage,
+  type AcpNegotiatedCapabilities,
+} from './local-acp-projections.ts'
+import { invalidPolicyOption, modeOfWireId } from './local-acp-session-policy.ts'
 
 /** The ACP agent identity this front door advertises (never a copied brand). */
 const AGENT_NAME = 'dsh-pi-tui'
+/** JSON-RPC invalid-request code for a Session request before the handshake completes. */
+const JSONRPC_INVALID_REQUEST = -32600
+/** JSON-RPC invalid-params code used by connection-local View admission refusals. */
+const JSONRPC_INVALID_PARAMS = -32602
+/**
+ * JSON-RPC resource-not-found code of the standard ACP v1 error table. A
+ * Session-scoped request for a Session this connection does not hold is a
+ * not-active Session (`-32002` with the requested `sessionId`), never a format
+ * rejection; `LOCAL_ACP_VIEW_ALREADY_ATTACHED` keeps its own conflict class.
+ */
+const JSONRPC_RESOURCE_NOT_FOUND = -32002
+/** JSON-RPC internal-error code used by a fail-closed reverse capability refusal. */
+const JSONRPC_INTERNAL_ERROR = -32603
 
 /** One input line (a single NDJSON frame) may not exceed one mebibyte. */
 const MAX_INPUT_FRAME_BYTES = 1024 * 1024
@@ -64,8 +96,29 @@ const MAX_INPUT_FRAME_BYTES = 1024 * 1024
  * the bounded ReadableStream. All three are summed in bytes against this cap.
  */
 const MAX_INPUT_UNCONSUMED_BYTES = 2 * 1024 * 1024
-/** At most this many requests may be dispatched concurrently on ONE connection. */
+/** At most this many prompt/ordinary requests may be dispatched concurrently on ONE connection. */
 const MAX_PENDING_REQUESTS = 8
+/**
+ * Session lifecycle controls have their own bounded headroom. They must stay
+ * reachable while all eight View prompt flights are open: otherwise a legal
+ * `session/close` (or a ninth-View capacity rejection) would be misclassified
+ * as a connection-wide flood.
+ */
+const MAX_PENDING_CONTROL_REQUESTS = 4
+/**
+ * At most this many Session Views may be active, attaching or retained by a
+ * terminal fence on ONE physical ACP connection. This is this product's own
+ * capacity policy, not an ACP v1 limit.
+ */
+const MAX_ACP_VIEWS_PER_CONNECTION = 8
+/**
+ * `session/close` is terminal work, not an ordinary lifecycle control: a
+ * close must remain reachable while the new/resume/config lane is occupied by
+ * legitimate Host awaits. At most one close per View is useful; the bound is
+ * the number of View slots, and an excess close is refused without destroying
+ * unrelated Views.
+ */
+const MAX_PENDING_CLOSE_REQUESTS = MAX_ACP_VIEWS_PER_CONNECTION
 /** Bytes reserved per image block for JSON metadata around its encoded data. */
 const IMAGE_METADATA_BYTES = 65_536
 /** Bytes reserved for the JSON-RPC envelope and its trailing newline. */
@@ -167,10 +220,19 @@ export function deriveImageOutputBounds(limits: AcpImageLimits | undefined): num
 const MAX_OUTPUT_FRAME_BYTES = 256 * 1024
 /** Total bytes buffered in the socket awaiting flush on ONE connection. */
 const MAX_OUTPUT_BUFFER_BYTES = 256 * 1024
-/** A frame above the legacy cap is written to the socket in bounded chunks. */
+/** The bounded output writer emits at most this many bytes per socket chunk. */
 const OUTPUT_WRITE_CHUNK_BYTES = 64 * 1024
-/** The longest ONE kernel-drain wait of a chunked frame may block the writer. */
+/** The longest one kernel-drain wait may block the output writer. */
 const OUTPUT_DRAIN_TIMEOUT_MS = 30_000
+
+/**
+ * One connection may hold at most this many response-producing records before
+ * a response has actually settled on the public SDK writable. The existing
+ * lanes admit at most 8 ordinary + 4 control + 8 close = 20 concurrent
+ * requests; the other 20 is completion/refusal headroom, so a healthy reader's
+ * transient socket backlog cannot turn into an unbounded reply queue.
+ */
+const REPLY_DEBT_LIMIT = 20 + 20
 /** How long a short stale-socket connect probe may run before it is treated as inert-unknown. */
 const CONNECT_PROBE_TIMEOUT_MS = 500
 /** The logical socket file name inside the 0700 scope directory. */
@@ -230,24 +292,27 @@ export class LocalAcpError extends Error {
 /** The one Host-entry-local lifecycle handle for the bound local ACP listener. */
 export interface LocalAcpListener {
   /**
-   * The PUBLIC contract socket pathname this listener published: Linux
-   * `<scope.dir>/acp.sock` and Darwin the short profile-scoped
-   * `/private/tmp/dpt-<uid>-<scope40>/acp.sock`. Never the private bind name and
-   * never a client-side fd-shortened alias.
+   * The PUBLIC contract endpoint this listener published: Linux
+   * `<scope.dir>/acp.sock`, Darwin the short profile-scoped
+   * `/private/tmp/dpt-<uid>-<scope40>/acp.sock`, and native Windows the local
+   * Named Pipe `\\.\pipe\dsh-pi-tui-acp-<scopeId>`. Never the private bind name
+   * and never a client-side fd-shortened alias.
    */
   readonly socketPath: string
   /** The number of live connections this listener currently owns. */
   readonly connectionCount: () => number
   /**
    * Read-only proof that THIS listener is still valid: the bound `net.Server`
-   * is listening AND the logical path still carries this process's exact saved
-   * socket inode. Never rebinds, never reclaims a foreign inode and never
-   * mutates state — it only observes the authoritative ownership facts.
+   * is listening and, on POSIX, the logical path still carries this process's
+   * exact saved socket inode; on Windows the bound server is listening and the
+   * one-shot ACL was applied. Never rebinds, never reclaims a foreign inode and
+   * never mutates state — it only observes the authoritative ownership facts.
    */
   isListening(): boolean
   /** Stop accepting, tear down every connection, then retire the server. Idempotent. */
   close(): Promise<void>
-  /** Synchronous, inode-identity-checked retirement of THIS process's own socket inode. */
+  /** Synchronous POSIX inode retirement of THIS process's own socket inode;
+   *  a no-op on Windows, where the kernel owns the Named Pipe name lifetime. */
   cleanupSync(): void
 }
 
@@ -293,9 +358,27 @@ export function parseAcpMaxConnections(raw: string | undefined): number {
 interface ConnectionState {
   initialized: boolean
   pendingRequests: number
+  pendingControlRequests: number
+  pendingCloseRequests: number
   closed: boolean
   /** Whether THIS connection negotiated inline image prompts during its initialize. */
   imageEnabled: boolean
+  /** Whether THIS connection negotiated standard embedded text/blob resources. */
+  resourceEnabled: boolean
+  /**
+   * Whether THIS connection was actually advertised the standard client
+   * `systemPrompt` append capability at `initialize`. It is frozen for the whole
+   * connection with the other capabilities and is the ONLY admission fact a
+   * non-null lifecycle `systemPrompt` is checked against.
+   */
+  systemPromptAppend: boolean
+  /**
+   * Whether THIS connection declared the standard ACP v1 form-based
+   * elicitation capability during its initialize. A connection that did not
+   * declare it never receives an `elicitation/create` request: an ACP-owned
+   * question then fails closed instead of being answered by another surface.
+   */
+  elicitationForm: boolean
   /** The input bounds derived from the Host image limits; text-only until negotiated. */
   inputBounds: ConnectionInputBounds
   /**
@@ -305,8 +388,18 @@ interface ConnectionState {
    * or narrows it, because output images are committed content, not prompts.
    */
   maxOutputFrameBytes: number
-  /** The connection-scoped Session View state; present only when Session View is installed. */
-  view?: ConnectionViewState
+  /**
+   * The client capabilities THIS connection declared at `initialize`, frozen
+   * once for its whole life. A read-only projection is produced only when the
+   * matching capability was declared; no later attach can widen or narrow it.
+   */
+  capabilities: AcpNegotiatedCapabilities
+  /**
+   * The bounded per-connection Session View roster; present only when Session
+   * View is installed. Each slot is routing/teardown state only — the one
+   * Registry claim remains the business authority for its Session.
+   */
+  views?: Set<ConnectionViewState>
 }
 
 /** The listener's accept-time facts shared by the connection factories. */
@@ -525,13 +618,13 @@ function waitForOutputDrain(socket: Socket, fail: (code: string) => void): Promi
 }
 
 /**
- * Write ONE frame above the legacy cap in bounded chunks. The connection's
- * unwritten backlog may never exceed `MAX_OUTPUT_BUFFER_BYTES`: before each
- * chunk the writer waits (bounded) for the kernel to drain, and a refused
- * `socket.write()` waits for its own `drain` before the next chunk. A reader
- * that never drains the socket therefore closes THIS connection on the existing
- * backpressure class; the Host, the Agent and every sibling connection are
- * untouched, and no Host prompt is retried.
+ * Write ONE frame in bounded chunks. The connection's unwritten backlog may
+ * never exceed `MAX_OUTPUT_BUFFER_BYTES`: before every chunk the writer waits
+ * (bounded) for the kernel to drain, and a refused `socket.write()` waits for
+ * its own `drain` before the next chunk. A reader that never drains the socket
+ * therefore closes THIS connection on the existing backpressure class; the
+ * Host, the Agent and every sibling connection are untouched, and no Host
+ * prompt is retried.
  */
 async function writeChunkedFrame(socket: Socket, frame: Uint8Array, fail: (code: string) => void): Promise<void> {
   let offset = 0
@@ -554,15 +647,14 @@ async function writeChunkedFrame(socket: Socket, frame: Uint8Array, fail: (code:
  *
  * Node reflects bytes accepted but not yet flushed to the kernel in
  * `socket.writableLength`, so the pre-write cap on `writableLength + frame` is
- * the enforced bound on "unwritten output": it closes a slow reader's
- * connection instead of letting the queue grow without limit. Frames up to the
- * legacy cap keep the original accept-then-resolve behavior. A larger frame —
- * only possible when the connection derived a bounded budget from the Host's
- * attachment limits — is written in 64 KiB chunks under the same backlog bound
- * and a bounded kernel drain, so ONE legal committed image can reach a reading
- * client without letting a stalled reader grow memory.
+ * the enforced bound on "unwritten output". Every frame — not only one above
+ * the legacy per-frame cap — is written through the same bounded chunk loop:
+ * `false` means the bytes were accepted but the writer must wait for drain,
+ * never that the current frame failed. A reader that does not drain is closed
+ * by the existing bounded wait; a healthy reader is not disconnected merely
+ * because a legal burst temporarily fills the kernel queue.
  */
-function createBoundedOutput(
+export function createBoundedOutput(
   socket: Socket,
   fail: (code: string) => void,
   maxOutputFrameBytes: number,
@@ -576,43 +668,258 @@ function createBoundedOutput(
         fail('LOCAL_ACP_OUTPUT_FRAME_TOO_LARGE')
         throw new Error('local acp: output frame exceeds the connection frame budget')
       }
-      if (frame.byteLength <= MAX_OUTPUT_FRAME_BYTES) {
-        if (socket.writableLength + frame.byteLength > MAX_OUTPUT_BUFFER_BYTES) {
-          fail('LOCAL_ACP_OUTPUT_BACKPRESSURE')
-          throw new Error('local acp: output backlog exceeds the connection cap')
-        }
-        socket.write(frame)
-        return
-      }
       await writeChunkedFrame(socket, frame, fail)
     },
   }, new ByteLengthQueuingStrategy({ highWaterMark: MAX_OUTPUT_BUFFER_BYTES }))
 }
 
+export interface ReplyDebtFailureDetail {
+  readonly reason: 'reply-debt-limit'
+  readonly limit: number
+  readonly observedCount: number
+}
+
+type ReplyDebtKind = 'request' | 'response' | 'notification'
+
+function replyDebtKind(message: AnyMessage): ReplyDebtKind {
+  const record = message as Record<string, unknown>
+  // Match the pinned SDK's envelope predicates exactly. In particular, a
+  // malformed record that merely contains a method string is NOT a
+  // notification, and a malformed record with a non-string method is NOT
+  // response-shaped. Both are invalid requests that the SDK answers with
+  // -32600, so they must consume one reply credit and release it on that write.
+  if (record.jsonrpc === '2.0' && typeof record.method === 'string' && !('id' in record)) return 'notification'
+  if (!('method' in record) && ('id' in record || 'result' in record || 'error' in record)) return 'response'
+  return 'request'
+}
+
+/**
+ * Bound the decoded SDK records that can produce a response before their
+ * response bytes have actually reached the transport. The wrapper is demand
+ * driven and does not parse or re-encode NDJSON: direct `ndJsonStream` parser
+ * errors bypass it exactly as they bypass the SDK application, so they can
+ * never release a credit they never held.
+ *
+ * A response is credited only after the underlying public SDK writable has
+ * settled. A reverse request, notification and response-shaped inbound record
+ * are not requests and do not consume credit. The 41st request-producing
+ * record is refused before it is handed to the SDK, closes this one connection
+ * through the existing failure owner, and never dispatches a handler.
+ *
+ * @internal Exported for the owner-level public-SDK Stream test, following
+ * `createBoundedInput`'s existing internal-test seam.
+ */
+export function createReplyDebtStream(
+  stream: Stream,
+  options: {
+    readonly isClosed: () => boolean
+    readonly fail: (code: string, detail: ReplyDebtFailureDetail) => void
+  },
+): Stream {
+  let debt = 0
+  let terminal = false
+  let inputDone = false
+  const reader = stream.readable.getReader()
+  let readerReleased = false
+  const releaseReader = (): void => {
+    if (readerReleased) return
+    readerReleased = true
+    try { reader.releaseLock() } catch { /* a settled reader may already be released */ }
+  }
+  const endInput = async (reason?: unknown): Promise<void> => {
+    if (inputDone) return
+    inputDone = true
+    try { await reader.cancel(reason) } catch { /* the underlying stream may already be gone */ }
+    releaseReader()
+  }
+
+  const readable = new ReadableStream<AnyMessage>({
+    async pull(controller) {
+      if (terminal || options.isClosed()) {
+        try { controller.close() } catch { /* already closed */ }
+        await endInput('closed')
+        return
+      }
+      let next: Awaited<ReturnType<typeof reader.read>>
+      try {
+        next = await reader.read()
+      } catch (error) {
+        terminal = true
+        try { controller.error(error) } catch { /* already errored */ }
+        await endInput(error)
+        return
+      }
+      if (terminal || options.isClosed()) {
+        try { controller.close() } catch { /* already closed */ }
+        await endInput('closed')
+        return
+      }
+      if (next.done) {
+        terminal = true
+        inputDone = true
+        try { controller.close() } catch { /* already closed */ }
+        releaseReader()
+        return
+      }
+      const kind = replyDebtKind(next.value)
+      if (kind === 'request') {
+        if (debt >= REPLY_DEBT_LIMIT) {
+          terminal = true
+          options.fail('LOCAL_ACP_OUTPUT_BACKPRESSURE', {
+            reason: 'reply-debt-limit',
+            limit: REPLY_DEBT_LIMIT,
+            observedCount: debt,
+          })
+          try { controller.error(new Error('local acp: reply debt limit exceeded')) } catch { /* already errored */ }
+          await endInput('reply-debt-limit')
+          return
+        }
+        debt += 1
+      }
+      try {
+        controller.enqueue(next.value)
+      } catch (error) {
+        terminal = true
+        await endInput(error)
+      }
+    },
+    cancel(reason) {
+      terminal = true
+      return endInput(reason)
+    },
+  }, { highWaterMark: 0 })
+
+  const writable = new WritableStream<AnyMessage>({
+    async write(message) {
+      if (terminal || options.isClosed()) throw new Error('local acp: reply stream already closed')
+      const response = replyDebtKind(message) === 'response'
+      // The SDK shutdown path cancels its receive reader but does not close
+      // this outer writable. Hold the public SDK writer only for the operation
+      // that needs it; a connection-long lock would survive the real terminal.
+      const writer = stream.writable.getWriter()
+      try {
+        await writer.write(message)
+      } finally {
+        try { writer.releaseLock() } catch { /* already released */ }
+      }
+      if (response) {
+        if (debt <= 0) throw new Error('local acp: reply debt underflow')
+        debt -= 1
+      }
+    },
+    async close() {
+      terminal = true
+      if (stream.writable.locked) return
+      const writer = stream.writable.getWriter()
+      try { await writer.close() } finally { try { writer.releaseLock() } catch { /* already released */ } }
+    },
+    async abort(reason) {
+      terminal = true
+      if (stream.writable.locked) return
+      const writer = stream.writable.getWriter()
+      try { await writer.abort(reason) } finally { try { writer.releaseLock() } catch { /* already released */ } }
+    },
+  })
+
+  return { readable, writable }
+}
+
+/** Drop routing-only slots that hold neither an operation nor a Host claim. */
+function pruneIdleViewSlots(slots: Set<ConnectionViewState>, views: AcpSessionViewRegistry): void {
+  for (const candidate of slots) {
+    if (candidate.phase === 'idle' && !views.hasClaimOwnedBy(candidate)) slots.delete(candidate)
+  }
+}
+
+/** Reserve ONE bounded connection-local View slot BEFORE the first Host await. */
+function createSessionViewSlot(
+  slots: Set<ConnectionViewState>,
+  views: AcpSessionViewRegistry,
+): ConnectionViewState {
+  pruneIdleViewSlots(slots, views)
+  if (slots.size >= MAX_ACP_VIEWS_PER_CONNECTION) {
+    throw new LocalAcpViewError(
+      'LOCAL_ACP_VIEW_BUSY',
+      'this ACP connection holds the maximum number of Session Views',
+      JSONRPC_INVALID_PARAMS,
+    )
+  }
+  const view = views.createConnection()
+  slots.add(view)
+  return view
+}
+
+/** Find the exact connection-local slot that owns one Session claim. */
+function routeOwnedView(
+  slots: Set<ConnectionViewState>,
+  views: AcpSessionViewRegistry,
+  sessionId: string,
+): ConnectionViewState | undefined {
+  for (const candidate of slots) {
+    if (views.ownsClaim(candidate, sessionId)) return candidate
+  }
+  return undefined
+}
+
+/** Release a handler's slot only when no attach operation or Host claim remains. */
+function releaseIdleViewSlot(
+  slots: Set<ConnectionViewState>,
+  views: AcpSessionViewRegistry,
+  view: ConnectionViewState,
+): void {
+  if (view.phase === 'idle' && !views.hasClaimOwnedBy(view)) slots.delete(view)
+}
+
 /** Build the per-connection ACP agent app whose handlers own only connection-local state. */
 function buildAgentApp(
   state: ConnectionState,
-  view: ConnectionViewState | undefined,
   context: ListenerContext,
   fail: (code: string) => void,
 ) {
   const app = agent({ name: AGENT_NAME })
   let initializeComplete = false
 
-  const beginRequest = (): void => {
-    state.pendingRequests += 1
-    if (state.pendingRequests > MAX_PENDING_REQUESTS) {
-      state.pendingRequests -= 1
-      fail('LOCAL_ACP_TOO_MANY_PENDING_REQUESTS')
-      throw new RequestError(
-        -32044,
-        'too many outstanding ACP requests on this connection',
-        { code: 'LOCAL_ACP_TOO_MANY_PENDING_REQUESTS' },
-      )
-    }
+  type RequestAdmission = 'ordinary' | 'control' | 'close'
+  const beginRequest = (mode: RequestAdmission = 'ordinary'): void => {
+    const count = mode === 'close'
+      ? state.pendingCloseRequests
+      : mode === 'control'
+        ? state.pendingControlRequests
+        : state.pendingRequests
+    const limit = mode === 'close'
+      ? MAX_PENDING_CLOSE_REQUESTS
+      : mode === 'control'
+        ? MAX_PENDING_CONTROL_REQUESTS
+        : MAX_PENDING_REQUESTS
+    if (mode === 'close') state.pendingCloseRequests += 1
+    else if (mode === 'control') state.pendingControlRequests += 1
+    else state.pendingRequests += 1
+    if (count + 1 <= limit) return
+    // A control/close refusal is per-request backpressure. It must not destroy
+    // the socket or unrelated Views; only the ordinary prompt/input lane keeps
+    // the connection-wide abuse fail-closed.
+    if (mode === 'close') state.pendingCloseRequests -= 1
+    else if (mode === 'control') state.pendingControlRequests -= 1
+    else state.pendingRequests -= 1
+    if (mode === 'ordinary') fail('LOCAL_ACP_TOO_MANY_PENDING_REQUESTS')
+    throw new RequestError(
+      -32044,
+      mode === 'close'
+        ? 'too many outstanding ACP close requests on this connection'
+        : mode === 'control'
+          ? 'too many outstanding ACP control requests on this connection'
+          : 'too many outstanding ACP requests on this connection',
+      { code: 'LOCAL_ACP_TOO_MANY_PENDING_REQUESTS' },
+    )
   }
 
-  app.onRequest(methods.agent.initialize, async request => {
+  const endRequest = (mode: RequestAdmission = 'ordinary'): void => {
+    if (mode === 'close') state.pendingCloseRequests -= 1
+    else if (mode === 'control') state.pendingControlRequests -= 1
+    else state.pendingRequests -= 1
+  }
+
+  app.onRequest(methods.agent.initialize, async ({ params }) => {
     beginRequest()
     try {
       if (state.initialized) {
@@ -622,20 +929,41 @@ function buildAgentApp(
           { code: 'LOCAL_ACP_ALREADY_INITIALIZED' },
         )
       }
-      const requested = request.params?.protocolVersion
-      if (requested !== PROTOCOL_VERSION) {
-        throw RequestError.invalidParams(
-          { code: 'LOCAL_ACP_PROTOCOL_UNSUPPORTED' },
-          `unsupported ACP protocol version ${String(requested)}; this endpoint supports ${String(PROTOCOL_VERSION)}`,
-        )
-      }
+      // ACP v1 version negotiation: this Host supports only v1, but a valid
+      // integer request for a different version is answered with v1 rather than
+      // rejected. The SDK schema remains the authority for the legal integer
+      // range; the client decides whether v1 is acceptable.
       // Commit the initialized state before the response leaves the handler so
       // a pipelined duplicate initialize is rejected deterministically. The
       // capability itself is resolved ONCE, before the response: the Host's own
       // exact default route and attachment store decide it, and the connection
       // keeps this frozen result for every later session/prompt.
       state.initialized = true
-      if (context.sessionAccess !== undefined && state.view !== undefined) {
+      // The client's standard form-based elicitation capability is negotiated
+      // ONCE for this connection. Supplying `{}` advertises it; an absent or
+      // null value does not, and no question Form is ever sent to such a client.
+      state.elicitationForm = params.clientCapabilities?.elicitation?.form != null
+      // The optional read-only projection capabilities are frozen HERE for the
+      // whole connection: a later attach can never widen what this client said
+      // it understands, and no notice is ever sent without a real producer.
+      state.capabilities = {
+        plan: params.clientCapabilities?.plan != null,
+        compaction: params.clientCapabilities?.session?.compaction != null,
+        subagents: params.clientCapabilities?.subagents != null,
+        notices: params.clientCapabilities?.session?.notices != null,
+        booleanConfigOptions: params.clientCapabilities?.session?.configOptions?.boolean != null,
+      }
+      state.resourceEnabled = context.sessionAccess !== undefined
+        && state.views !== undefined
+        && context.sessionAccess.supportsFileInput() === true
+      // The client append capability is frozen ONCE for this connection, exactly
+      // like the resource/image capabilities: the real shared Session View and
+      // the official scoped section seam must both exist, or the capability is
+      // never advertised and every non-null request stays invalid params.
+      state.systemPromptAppend = context.sessionAccess !== undefined
+        && state.views !== undefined
+        && context.sessionAccess.supportsSystemPromptAppend() === true
+      if (context.sessionAccess !== undefined && state.views !== undefined) {
         const imageEnabled = await context.sessionAccess.supportsImagePrompts()
         const bounds = imageEnabled ? deriveImageInputBounds(context.sessionAccess.imageLimits()) : undefined
         if (bounds !== undefined) {
@@ -644,31 +972,56 @@ function buildAgentApp(
         }
       }
       initializeComplete = true
+      // History/roster reads are advertised ONLY when the official Session
+      // Controller/Query read seams are all bound: a Host that cannot read the
+      // canonical log never claims `loadSession` and never claims `list`.
+      const sessionReadReady = context.sessionAccess?.supportsSessionRead() === true
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentInfo: { name: AGENT_NAME, title: AGENT_NAME, version: context.bundleVersion },
         agentCapabilities: {
-          loadSession: false,
-          promptCapabilities: { image: state.imageEnabled, audio: false, embeddedContext: false },
-          mcpCapabilities: { http: false, sse: false },
+          loadSession: sessionReadReady,
+          promptCapabilities: { image: state.imageEnabled, audio: false, embeddedContext: state.resourceEnabled },
+          // HTTP MCP support follows the REAL Session View composition: without
+          // Session access/View slots this listener cannot mount a scoped lease,
+          // so it must not advertise the transport. Legacy SSE has no official
+          // DSH transport and stays unsupported.
+          mcpCapabilities: {
+            http: context.sessionAccess !== undefined && state.views !== undefined,
+            sse: false,
+          },
           // Advertise the shared-Session capability ONLY when this Host really
-          // installed the connection-scoped View. `session/list`/`loadSession`
-          // stay unavailable, and image follows the Host capability above.
-          sessionCapabilities: context.sessionAccess !== undefined ? { resume: {}, close: {} } : {},
+          // installed the connection-scoped View; `list` joins it only when the
+          // authorized roster and canonical history read seams are ready.
+          sessionCapabilities: context.sessionAccess !== undefined
+            ? {
+              resume: {},
+              close: {},
+              ...(sessionReadReady ? { list: {} } : {}),
+              ...(state.systemPromptAppend ? { systemPrompt: {} } : {}),
+            }
+            : {},
         },
         authMethods: [],
       }
     } finally {
-      state.pendingRequests -= 1
+      endRequest()
     }
   })
 
   const rejectSessionOperation = (_request: { params: unknown }): never => {
-    beginRequest()
+    beginRequest('control')
     try {
+      if (!state.initialized || !initializeComplete) {
+        throw new RequestError(
+          JSONRPC_INVALID_REQUEST,
+          'ACP Session operations require a completed initialize',
+          { code: 'LOCAL_ACP_SESSION_NOT_READY' },
+        )
+      }
       rejectSessionNotReady()
     } finally {
-      state.pendingRequests -= 1
+      endRequest('control')
     }
   }
   // Register with a permissive params parser for the STILL-UNSUPPORTED methods:
@@ -679,14 +1032,15 @@ function buildAgentApp(
 
   const access = context.sessionAccess
   const views = context.views
-  if (access !== undefined && views !== undefined && view !== undefined) {
+  const slots = state.views
+  if (access !== undefined && views !== undefined && slots !== undefined) {
     // PO-2 shared Session View: the three lifecycle methods are decoded with the
     // SDK's STANDARD schema (typed params), and any View rejection is mapped
     // onto a JSON-RPC RequestError that keeps the stable data code.
     const requireInitialized = (): void => {
       if (!state.initialized || !initializeComplete) {
         throw new RequestError(
-          -32042,
+          JSONRPC_INVALID_REQUEST,
           'ACP Session operations require a completed initialize',
           { code: 'LOCAL_ACP_VIEW_NOT_INITIALIZED' },
         )
@@ -696,83 +1050,464 @@ function buildAgentApp(
       error instanceof LocalAcpViewError
         ? new RequestError(error.rpcCode, error.message, { ...error.data, code: error.code })
         : error
+    const listInvalidRequest = (): LocalAcpViewError => new LocalAcpViewError(
+      'LOCAL_ACP_LIST_INVALID_REQUEST',
+      'the session/list request cwd or cursor is not representable',
+      JSONRPC_INVALID_PARAMS,
+    )
+    const notOwned = (sessionId: string): LocalAcpViewError => new LocalAcpViewError(
+      'LOCAL_ACP_VIEW_NOT_OWNED',
+      'this ACP connection holds no view for that session',
+      JSONRPC_RESOURCE_NOT_FOUND,
+      { sessionId },
+    )
     /**
-     * Read the optional config options of an already-attached View. ONLY a real
-     * model-catalog unavailability may omit the optional display; a stale,
-     * closed or foreign View identity is a lifecycle failure and must propagate
-     * through the normal JSON-RPC error boundary instead of falsely confirming
-     * an attachment that no longer exists.
+     * The three View-borrowing methods keep the ACP request-shape contract: a
+     * Session id is opaque and non-empty, so an empty id is malformed
+     * parameters (`-32602`) before any routing or Host lookup — never the
+     * standard not-active Session, which names a real requested id.
      */
-    const readConfigOptionsOrLog = async (sessionId: string): Promise<SessionConfigOption[] | undefined> => {
-      try {
-        return await views.modelOptions(view, access, sessionId)
-      } catch (error) {
-        // Only the exact typed catalog-unavailable class may take the optional
-        // display fallback. Unexpected Host/projection errors must fail through
-        // the normal JSON-RPC boundary instead of becoming a false success.
-        if (!(error instanceof LocalAcpViewError && error.code === 'LOCAL_ACP_MODEL_UNAVAILABLE')) {
-          throw error
-        }
-        context.diag.warn('local-acp.model-catalog-unavailable', {
-          code: 'LOCAL_ACP_MODEL_CATALOG_UNAVAILABLE',
-          reason: error.code,
-        })
-        return undefined
+    const requireSessionId = (sessionId: string): void => {
+      if (sessionId.length === 0) {
+        throw new LocalAcpViewError(
+          'LOCAL_ACP_VIEW_INVALID_REQUEST',
+          'a non-empty sessionId is required',
+          JSONRPC_INVALID_PARAMS,
+        )
       }
     }
-    /** The transient notification sink of ONE connection's attached View. */
-    const configNotifierFor = (client: AgentContext): AcpConfigOptionsNotifier =>
-      async (sessionId, configOptions) => {
+    /**
+     * The listener-owned lifetime of the wire requests currently dispatched on
+     * ONE view slot: from request admission to the handler's `finally`,
+     * INCLUDING the post-attach initial config read. It is deliberately not a
+     * Host status mirror: a repeat request is only admitted when the target
+     * slot has no other unsettled request, and the exclusive `refreshing`
+     * marker makes competing same-slot requests refuse instead of being
+     * serialized behind an arbitrary Host await. Entries die with their slot.
+     */
+    interface SlotActivity {
+      pending: number
+      refreshing: boolean
+    }
+    const slotActivity = new WeakMap<ConnectionViewState, SlotActivity>()
+    const activityOf = (view: ConnectionViewState): SlotActivity => {
+      let activity = slotActivity.get(view)
+      if (activity === undefined) {
+        activity = { pending: 0, refreshing: false }
+        slotActivity.set(view, activity)
+      }
+      return activity
+    }
+    const slotBusy = (message: string): LocalAcpViewError => new LocalAcpViewError(
+      'LOCAL_ACP_VIEW_BUSY',
+      message,
+      JSONRPC_INVALID_PARAMS,
+    )
+    /** Record ONE admitted slot-scoped request for its whole handler lifetime. */
+    const beginSlotRequest = (view: ConnectionViewState): void => {
+      activityOf(view).pending += 1
+    }
+    const endSlotRequest = (view: ConnectionViewState): void => {
+      activityOf(view).pending -= 1
+    }
+    /**
+     * Admit ONE ordinary same-slot request (prompt/mode/config). It is refused
+     * only while a reattach owns the slot; ordinary requests are NOT serialized
+     * behind each other — the existing per-claim Host obligations do that. The
+     * lifetime count is recorded BEFORE the refusal so the caller's `finally`
+     * has exactly one matching decrement on every path (including a refusal);
+     * the refused entry never outlives this synchronous frame.
+     */
+    const admitSameSlotRequest = (view: ConnectionViewState): void => {
+      const activity = activityOf(view)
+      activity.pending += 1
+      if (activity.refreshing) throw slotBusy('this ACP connection is refreshing that session view')
+    }
+    /**
+     * Reserve the EXCLUSIVE same-slot reattach gate. It is taken synchronously
+     * before the first await when the target slot has no other unsettled
+     * request, so a competing prompt/config/mode/repeat can never interleave a
+     * request admitted against the outgoing claim generation.
+     */
+    const beginSlotRefresh = (view: ConnectionViewState): void => {
+      const activity = activityOf(view)
+      if (activity.pending !== 0 || activity.refreshing) {
+        throw slotBusy('this ACP connection has an unsettled request for that session view')
+      }
+      activity.pending = 1
+      activity.refreshing = true
+    }
+    const endSlotRefresh = (view: ConnectionViewState): void => {
+      const activity = activityOf(view)
+      activity.pending -= 1
+      activity.refreshing = false
+    }
+    /**
+     * Read the initial complete config state of the EXACT View just attached by
+     * this new/resume/load call. The optional model catalog omits only the
+     * complete config list (never a partial one) while the legacy mode list
+     * still comes from the SAME policy cut. A stale/closed View identity is a
+     * lifecycle failure and propagates instead of falsely confirming attach.
+     */
+    const readConfigStateOrLog = async (
+      sessionId: string,
+      view: ConnectionViewState,
+    ): Promise<{ modes?: SessionModeState; configOptions?: SessionConfigOption[] }> => {
+      try {
+        const snapshot = await views.sessionConfigState(view, access, sessionId)
+        if (snapshot.configOptions === undefined && snapshot.omitted === 'policy') {
+          context.diag.warn('local-acp.session-policy-unavailable', {
+            code: 'LOCAL_ACP_CONFIG_UNAVAILABLE',
+            reason: 'LOCAL_ACP_CONFIG_UNAVAILABLE',
+          })
+        } else if (snapshot.configOptions === undefined) {
+          context.diag.warn('local-acp.model-catalog-unavailable', {
+            code: 'LOCAL_ACP_MODEL_CATALOG_UNAVAILABLE',
+            reason: 'LOCAL_ACP_MODEL_UNAVAILABLE',
+          })
+        }
+        return {
+          ...(snapshot.modes === undefined ? {} : { modes: snapshot.modes }),
+          ...(snapshot.configOptions === undefined ? {} : { configOptions: [...snapshot.configOptions] }),
+        }
+      } catch (error) {
+        // A lifecycle failure (stale identity/replaced View) propagates; an
+        // optional display omission is already represented by the snapshot, so
+        // there is no catch-all that could falsely confirm an attach.
+        throw error
+      }
+    }
+    /** The transient config notification sink of ONE connection's attached View. */
+    const configNotifierFor = (client: AgentContext): AcpConfigUpdateNotifier =>
+      async (sessionId: string, update: AcpConfigUpdate) => {
+        if (update.kind === 'mode') {
+          await client.notify(methods.client.session.update, {
+            sessionId,
+            update: { sessionUpdate: 'current_mode_update', currentModeId: update.currentModeId },
+          })
+          return
+        }
         await client.notify(methods.client.session.update, {
           sessionId,
-          update: { sessionUpdate: 'config_option_update', configOptions: [...configOptions] },
+          update: { sessionUpdate: 'config_option_update', configOptions: [...update.configOptions] },
         })
       }
-    app.onRequest(methods.agent.session.new, async ({ params, client }) => {
-      beginRequest()
+    /**
+     * The ONE connection-scoped reverse elicitation channel of an attached View.
+     * It is built from the SAME SDK client context as the `session/new|resume`
+     * request (exactly like `configNotifierFor`), so it stays usable after that
+     * request settles while its connection lives — and only then: a torn-down
+     * connection refuses without touching a second socket or a Host Session.
+     */
+    const requestElicitationFor = (client: AgentContext): AcpElicitationRequester =>
+      async (request, options) => {
+        if (state.closed || !state.elicitationForm) {
+          throw new LocalAcpViewError(
+            'LOCAL_ACP_QUESTION_UNAVAILABLE',
+            'this ACP connection cannot receive a question form',
+            JSONRPC_INTERNAL_ERROR,
+          )
+        }
+        const response = await client.request(methods.client.elicitation.create, {
+          mode: 'form',
+          message: request.message,
+          sessionId: request.sessionId,
+          ...request.toolCallId === undefined ? {} : { toolCallId: request.toolCallId },
+          requestedSchema: request.requestedSchema,
+        }, { cancellationSignal: options.signal })
+        return 'content' in response
+          ? { action: response.action, content: response.content }
+          : { action: response.action }
+      }
+    /**
+     * The ONE read-only projection sink of an attached View. It is built from
+     * the SAME SDK client context as the attach request (exactly like the
+     * config-options notifier), so it stays usable after that request settles
+     * while this connection lives and never reaches another connection.
+     */
+    const projectionNotifierFor = (client: AgentContext): AcpProjectionNotifier =>
+      async (sessionId, update) => {
+        await client.notify(methods.client.session.update, { sessionId, update })
+      }
+    /** The per-connection transient channels an attached View may use. */
+    const viewChannelsFor = (client: AgentContext): AcpViewChannels => ({
+      notifyConfigUpdate: configNotifierFor(client),
+      notifyProjection: projectionNotifierFor(client),
+      capabilities: state.capabilities,
+      maxOutputFrameBytes: state.maxOutputFrameBytes,
+      systemPromptAppend: state.systemPromptAppend,
+      ...state.elicitationForm ? { requestElicitation: requestElicitationFor(client) } : {},
+    })
+    app.onRequest(methods.agent.session.new, async ({ params, client, signal }) => {
+      beginRequest('control')
+      let view: ConnectionViewState | undefined
       try {
         requireInitialized()
-        const result = await views.newSession(view, access, params, configNotifierFor(client))
-        const configOptions = await readConfigOptionsOrLog(result.sessionId)
-        return { ...result, ...(configOptions === undefined ? {} : { configOptions }) }
+        view = createSessionViewSlot(slots, views)
+        // The fresh attach owns the slot exclusively through its initial config
+        // read: no same-slot prompt/config can start on a generation whose
+        // attach response the client has not received yet.
+        beginSlotRefresh(view)
+        const result = await views.newSession(view, access, params, viewChannelsFor(client), signal)
+        const sessionId = result.sessionId
+        const attachedView = view
+        const onAbort = (): void => { views.retireFailedAttach(attachedView, sessionId, access) }
+        signal.addEventListener('abort', onAbort, { once: true })
+        try {
+          if (signal.aborted) {
+            views.retireFailedAttach(attachedView, sessionId, access)
+            signal.throwIfAborted()
+          }
+          const config = await readConfigStateOrLog(sessionId, attachedView)
+          if (signal.aborted) {
+            views.retireFailedAttach(attachedView, sessionId, access)
+            signal.throwIfAborted()
+          }
+          return { ...result, ...config }
+        } catch (error) {
+          // A committed fresh attach whose initial config terminal failed also
+          // retires exactly this generation; the client never saw a success.
+          views.retireFailedAttach(attachedView, sessionId, access)
+          throw error
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+        }
       } catch (error) {
         throw asRequestError(error)
       } finally {
-        state.pendingRequests -= 1
+        if (view !== undefined) {
+          if (activityOf(view).refreshing) endSlotRefresh(view)
+          else endSlotRequest(view)
+          releaseIdleViewSlot(slots, views, view)
+        }
+        views.clearAttachAbort(signal)
+        endRequest('control')
       }
     })
-    app.onRequest(methods.agent.session.resume, async ({ params, client }) => {
-      beginRequest()
+    app.onRequest(methods.agent.session.resume, async ({ params, client, signal }) => {
+      beginRequest('control')
+      let view: ConnectionViewState | undefined
       try {
         requireInitialized()
-        const result = await views.resumeSession(view, access, params, configNotifierFor(client))
-        const configOptions = await readConfigOptionsOrLog(params.sessionId)
-        return { ...result, ...(configOptions === undefined ? {} : { configOptions }) }
+        // The SAME physical connection may already hold this Session: reloading
+        // its own settled View is a reattach, not a conflict. It reuses the
+        // existing routing slot (never a ninth/ninth-new slot) and replaces only
+        // this connection's exact claim generation.
+        const existing = routeOwnedView(slots, views, params.sessionId)
+        if (existing !== undefined) {
+          beginSlotRefresh(existing)
+          view = existing
+          const result = await views.resumeSession(existing, access, params, viewChannelsFor(client), signal, true)
+          try {
+            const config = await readConfigStateOrLog(params.sessionId, existing)
+            signal.throwIfAborted()
+            return { ...result, ...config }
+          } catch (error) {
+            // The refresh already committed a fresh claim the client never saw
+            // succeed: a post-commit config failure or an abort retires ONLY
+            // that exact generation (never the old one, never a Host cancel or
+            // close). A concurrent close/EOF that already retired it is a no-op.
+            views.retireFailedRefresh(existing, params.sessionId)
+            signal.throwIfAborted()
+            throw error
+          }
+        }
+        view = createSessionViewSlot(slots, views)
+        beginSlotRefresh(view)
+        const result = await views.resumeSession(view, access, params, viewChannelsFor(client), signal)
+        const attachedView = view
+        const sessionId = params.sessionId
+        const onAbort = (): void => { views.retireFailedAttach(attachedView, sessionId, access) }
+        signal.addEventListener('abort', onAbort, { once: true })
+        try {
+          if (signal.aborted) {
+            views.retireFailedAttach(attachedView, sessionId, access)
+            signal.throwIfAborted()
+          }
+          const config = await readConfigStateOrLog(sessionId, attachedView)
+          if (signal.aborted) {
+            views.retireFailedAttach(attachedView, sessionId, access)
+            signal.throwIfAborted()
+          }
+          return { ...result, ...config }
+        } catch (error) {
+          // A committed fresh attach whose initial config terminal failed also
+          // retires exactly this generation; the client never saw a success.
+          views.retireFailedAttach(attachedView, sessionId, access)
+          throw error
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+        }
       } catch (error) {
         throw asRequestError(error)
       } finally {
-        state.pendingRequests -= 1
+        if (view !== undefined) {
+          if (activityOf(view).refreshing) endSlotRefresh(view)
+          else endSlotRequest(view)
+          releaseIdleViewSlot(slots, views, view)
+        }
+        views.clearAttachAbort(signal)
+        endRequest('control')
+      }
+    })
+    // `session/load` is `session/resume` PLUS the complete canonical history:
+    // the same official attach (one cold resume at most, same slot/MCP policy)
+    // and the View-owned replay barrier that answers only after the ordered
+    // drain. It is registered only when the Host read seams are all ready.
+    const sessionReadReady = access.supportsSessionRead()
+    app.onRequest(methods.agent.session.load, async ({ params, client, signal }) => {
+      beginRequest('control')
+      let view: ConnectionViewState | undefined
+      try {
+        requireInitialized()
+        if (!sessionReadReady) {
+          throw new LocalAcpViewError(
+            'LOCAL_ACP_LOAD_UNAVAILABLE',
+            'this Host cannot replay canonical Session history',
+            JSONRPC_INVALID_PARAMS,
+          )
+        }
+        // Same-connection reattach: the whole canonical history is re-read for
+        // THIS request on a fresh claim generation; no new slot is allocated.
+        const existing = routeOwnedView(slots, views, params.sessionId)
+        if (existing !== undefined) {
+          beginSlotRefresh(existing)
+          view = existing
+          const result = await views.loadSession(existing, access, params, viewChannelsFor(client), signal, true)
+          try {
+            const config = await readConfigStateOrLog(params.sessionId, existing)
+            signal.throwIfAborted()
+            return { ...result, ...config }
+          } catch (error) {
+            // A replay success followed by a failed/aborted post-attach config
+            // read is still this refresh's fresh generation: retire exactly it.
+            views.retireFailedRefresh(existing, params.sessionId)
+            signal.throwIfAborted()
+            throw error
+          }
+        }
+        view = createSessionViewSlot(slots, views)
+        beginSlotRefresh(view)
+        const result = await views.loadSession(view, access, params, viewChannelsFor(client), signal)
+        const attachedView = view
+        const sessionId = params.sessionId
+        const onAbort = (): void => { views.retireFailedAttach(attachedView, sessionId, access) }
+        signal.addEventListener('abort', onAbort, { once: true })
+        try {
+          if (signal.aborted) {
+            views.retireFailedAttach(attachedView, sessionId, access)
+            signal.throwIfAborted()
+          }
+          const config = await readConfigStateOrLog(sessionId, attachedView)
+          if (signal.aborted) {
+            views.retireFailedAttach(attachedView, sessionId, access)
+            signal.throwIfAborted()
+          }
+          return { ...result, ...config }
+        } catch (error) {
+          // A committed fresh attach whose initial config terminal failed also
+          // retires exactly this generation; the client never saw a success.
+          views.retireFailedAttach(attachedView, sessionId, access)
+          throw error
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+        }
+      } catch (error) {
+        throw asRequestError(error)
+      } finally {
+        if (view !== undefined) {
+          if (activityOf(view).refreshing) endSlotRefresh(view)
+          else endSlotRequest(view)
+          releaseIdleViewSlot(slots, views, view)
+        }
+        views.clearAttachAbort(signal)
+        endRequest('control')
+      }
+    })
+    // `session/list` reads ONLY the authorized official roster: it never
+    // creates a claim, resumes an Agent or touches a Session writer.
+    app.onRequest(methods.agent.session.list, async ({ params, signal }) => {
+      beginRequest('control')
+      try {
+        requireInitialized()
+        if (!sessionReadReady) {
+          throw new LocalAcpViewError(
+            'LOCAL_ACP_LIST_UNAVAILABLE',
+            'this Host has no authorized Session roster',
+            JSONRPC_INVALID_PARAMS,
+          )
+        }
+        let request: { readonly cwd?: string; readonly cursor?: string }
+        try {
+          request = readSessionListRequest(params)
+        } catch {
+          throw listInvalidRequest()
+        }
+        signal.throwIfAborted()
+        const rows = await access.readSessionList(signal)
+        signal.throwIfAborted()
+        let page: ReturnType<typeof selectSessionPage>
+        try {
+          page = selectSessionPage(rows, request)
+        } catch {
+          throw listInvalidRequest()
+        }
+        return {
+          sessions: page.sessions.map(row => ({
+            sessionId: row.sessionId,
+            cwd: row.cwd,
+            ...(row.title === undefined ? {} : { title: row.title }),
+            updatedAt: row.updatedAt,
+          })),
+          ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
+        }
+      } catch (error) {
+        // A roster read failure is never a fabricated empty page; a caller
+        // abort keeps its own transport classification.
+        signal.throwIfAborted()
+        throw asRequestError(error)
+      } finally {
+        endRequest('control')
       }
     })
     app.onRequest(methods.agent.session.close, async ({ params }) => {
-      beginRequest()
+      beginRequest('close')
+      let view: ConnectionViewState | undefined
       try {
         requireInitialized()
+        view = routeOwnedView(slots, views, params.sessionId)
+        // Unknown, inactive or foreign Session: the standard idempotent `{}`
+        // without any Host operation.
+        if (view === undefined) return {}
+        // Close is never blocked by the reattach marker: it must stay reachable
+        // while a refresh or another settled request holds the slot.
+        beginSlotRequest(view)
         return await views.closeSession(view, access, params.sessionId)
       } catch (error) {
         throw asRequestError(error)
       } finally {
-        state.pendingRequests -= 1
+        // Only this exact slot can become reclaimable; another Session's View
+        // is never observed or mutated.
+        if (view !== undefined) {
+          endSlotRequest(view)
+          releaseIdleViewSlot(slots, views, view)
+        }
+        endRequest('close')
       }
     })
     // PO-3B: ONE text prompt per attached View. The request's own SDK context
     // supplies the abort lifecycle and the ONLY notification + reverse-request
-    // sinks — this connection's client. Nothing here captures a mutable
-    // connection or invents a second sender.
+    // sinks — this connection's client. Routing selects the exact claiming slot;
+    // no last-active Session or mutable connection-wide view exists.
     app.onRequest(methods.agent.session.prompt, async ({ params, signal, client }) => {
       beginRequest()
+      let view: ConnectionViewState | undefined
       try {
         requireInitialized()
+        requireSessionId(params.sessionId)
+        view = routeOwnedView(slots, views, params.sessionId)
+        if (view === undefined) throw notOwned(params.sessionId)
+        admitSameSlotRequest(view)
         return await views.promptSession(view, access, params, signal, state.imageEnabled, async update => {
           await client.notify(methods.client.session.update, { sessionId: params.sessionId, update })
         }, async (permissionParams, options) => {
@@ -781,26 +1516,60 @@ function buildAgentApp(
             toolCall: permissionParams.toolCall,
             options: permissionParams.options,
           }, options === undefined ? undefined : { cancellationSignal: options.signal })
-        })
+        }, { enabled: state.resourceEnabled, budget: MAX_INPUT_FRAME_BYTES })
       } catch (error) {
         throw asRequestError(error)
       } finally {
+        if (view !== undefined) endSlotRequest(view)
         state.pendingRequests -= 1
       }
     })
-    // Host Session model subset: standard typed handler (the SDK parses the
-    // request against the pinned v1 schema); the View applies the exact-claim,
-    // View-idle and Agent-idle admission before any Session write.
-    app.onRequest(methods.agent.session.setConfigOption, async ({ params, signal }) => {
-      beginRequest()
+    // Standard ACP v1 session mode: the legacy `modes` list admitted at attach
+    // is the delivery eligibility fact; the View applies the exact-claim and
+    // official-maintenance admission before any Session write.
+    app.onRequest(methods.agent.session.setMode, async ({ params, signal }) => {
+      beginRequest('control')
+      let view: ConnectionViewState | undefined
       try {
         requireInitialized()
-        const configOptions = await views.setModelOption(view, access, params, signal)
+        // The standard mode vocabulary is validated as an ordinary shape
+        // refusal, independent of claim ownership: an unknown id must never
+        // become method-not-found or a Host side effect.
+        if (modeOfWireId(params.modeId) === undefined) {
+          const invalid = invalidPolicyOption('the requested session mode is not selectable')
+          throw new LocalAcpViewError(invalid.code, invalid.message, invalid.rpcCode)
+        }
+        requireSessionId(params.sessionId)
+        view = routeOwnedView(slots, views, params.sessionId)
+        if (view === undefined) throw notOwned(params.sessionId)
+        admitSameSlotRequest(view)
+        return await views.setMode(view, access, params.sessionId, params.modeId, signal)
+      } catch (error) {
+        throw asRequestError(error)
+      } finally {
+        if (view !== undefined) endSlotRequest(view)
+        endRequest('control')
+      }
+    })
+    // Session config-option subset: standard typed handler (the SDK parses the
+    // request against the pinned v1 schema); the View routes mode/Team to the
+    // official policy and model/thought_level to the existing model service.
+    app.onRequest(methods.agent.session.setConfigOption, async ({ params, signal }) => {
+      beginRequest('control')
+      let view: ConnectionViewState | undefined
+      try {
+        requireInitialized()
+        requireSessionId(params.sessionId)
+        view = routeOwnedView(slots, views, params.sessionId)
+        if (view === undefined) throw notOwned(params.sessionId)
+        admitSameSlotRequest(view)
+        const configOptions = await views.setConfigOption(view, access, params, signal)
         return { configOptions }
       } catch (error) {
         throw asRequestError(error)
       } finally {
-        state.pendingRequests -= 1
+        if (view !== undefined) endSlotRequest(view)
+        endRequest('control')
       }
     })
   } else {
@@ -810,14 +1579,15 @@ function buildAgentApp(
     app.onRequest(methods.agent.session.resume, acceptAnyParams, rejectSessionOperation)
     app.onRequest(methods.agent.session.close, acceptAnyParams, rejectSessionOperation)
     app.onRequest(methods.agent.session.prompt, acceptAnyParams, rejectSessionOperation)
+    app.onRequest(methods.agent.session.setMode, acceptAnyParams, rejectSessionOperation)
     app.onRequest(methods.agent.session.setConfigOption, acceptAnyParams, rejectSessionOperation)
+    app.onRequest(methods.agent.session.load, acceptAnyParams, rejectSessionOperation)
+    app.onRequest(methods.agent.session.list, acceptAnyParams, rejectSessionOperation)
   }
-  // `session/list` remains genuinely unimplemented regardless of the View.
-  app.onRequest(methods.agent.session.list, acceptAnyParams, rejectSessionOperation)
 
-  if (access !== undefined && views !== undefined && view !== undefined) {
+  if (access !== undefined && views !== undefined && slots !== undefined) {
     // A `session/cancel` notification carries no response. PO-3B scopes it to
-    // THIS connection's own unsettled View flight only: an idle View (or a
+    // the exact connection-local View that owns the Session: an idle View (or a
     // Session this connection does not hold) is a no-op that never touches a
     // Host Agent; a queued/running flight is addressed through the same scoped
     // cancellation the close path uses, and the request settles on the real
@@ -825,7 +1595,8 @@ function buildAgentApp(
     app.onNotification(methods.agent.session.cancel, ({ params }) => {
       if (!state.initialized) return
       if (typeof params?.sessionId !== 'string' || params.sessionId === '') return
-      views.cancelSession(view, access, params.sessionId)
+      const view = routeOwnedView(slots, views, params.sessionId)
+      if (view !== undefined) views.cancelSession(view, access, params.sessionId)
     })
   } else {
     // No Host Session View installed: a cancel notification stays a no-op.
@@ -837,25 +1608,31 @@ function buildAgentApp(
 
 /** Wire one accepted socket to its own SDK connection; only this connection is affected by a fault. */
 function serveConnection(socket: Socket, context: ListenerContext): void {
-  const view = context.views?.createConnection()
+  const viewRoster = context.views === undefined ? undefined : new Set<ConnectionViewState>()
   const state: ConnectionState = {
     initialized: false,
     pendingRequests: 0,
+    pendingControlRequests: 0,
+    pendingCloseRequests: 0,
     closed: false,
     imageEnabled: false,
+    resourceEnabled: false,
+    systemPromptAppend: false,
+    elicitationForm: false,
+    capabilities: { plan: false, compaction: false, subagents: false, notices: false, booleanConfigOptions: false },
     inputBounds: TEXT_ONLY_BOUNDS,
     maxOutputFrameBytes: deriveImageOutputBounds(context.sessionAccess?.imageLimits()) ?? MAX_OUTPUT_FRAME_BYTES,
-    ...(view === undefined ? {} : { view }),
+    ...(viewRoster === undefined ? {} : { views: viewRoster }),
   }
   context.connectionStates.set(socket, state)
 
   let tornDown = false
   let connection: AgentConnection | undefined
 
-  const fail = (code: string): void => {
+  const fail = (code: string, detail?: ReplyDebtFailureDetail): void => {
     if (state.closed) return
     state.closed = true
-    context.diag.warn('local-acp.error', { code, connections: context.connections.size })
+    context.diag.warn('local-acp.error', { code, ...(detail ?? {}), connections: context.connections.size })
     socket.destroy()
   }
 
@@ -864,11 +1641,16 @@ function serveConnection(socket: Socket, context: ListenerContext): void {
     tornDown = true
     state.closed = true
     // BOTH `session/close` and a physical socket end/error/destroy (or Host Off)
-    // release through the SAME idempotent View path. PO-3B: a claim with an
-    // open flight keeps its scoped cancellation running (late insertions
-    // included) and is released only by its proven settlement; no Host
-    // Agent/Session is disposed or flushed.
-    if (view !== undefined) context.views?.releaseConnection(view, context.sessionAccess)
+    // release through the SAME idempotent View path, once per view slot. A
+    // claim with an open flight keeps its scoped cancellation running (late
+    // insertions included) and is released only by its proven settlement; no
+    // Host Agent/Session is disposed or flushed. The snapshot is required
+    // because releaseConnection may retire claims for every slot.
+    if (viewRoster !== undefined) {
+      const snapshot = [...viewRoster]
+      for (const view of snapshot) context.views?.releaseConnection(view, context.sessionAccess)
+      viewRoster.clear()
+    }
     try {
       connection?.close()
     } catch {
@@ -891,8 +1673,11 @@ function serveConnection(socket: Socket, context: ListenerContext): void {
 
   const input = createBoundedInput(socket, state, fail)
   const output = createBoundedOutput(socket, fail, state.maxOutputFrameBytes)
-  const app = buildAgentApp(state, view, context, fail)
-  const stream = ndJsonStream(output, input)
+  const app = buildAgentApp(state, context, fail)
+  const stream = createReplyDebtStream(ndJsonStream(output, input), {
+    isClosed: () => state.closed || socket.destroyed,
+    fail: (code, detail) => fail(code, detail),
+  })
   connection = app.connect(stream)
   const connected = connection
   // Observe the SDK connection's own close so a peer close tears down this ONE
@@ -945,7 +1730,7 @@ export interface DarwinAcpSocketPaths {
  * @throws {LocalAcpError} `LOCAL_ACP_SOCKET_PATH_UNSUPPORTED` when a name exceeds
  *   the Darwin kernel path capacity.
  */
-export function darwinAcpSocketPaths(scope: LocalScope, uid: number): DarwinAcpSocketPaths {
+export function darwinAcpSocketPaths(scope: LocalScopeIdentity, uid: number): DarwinAcpSocketPaths {
   const privateRoot = join(DARWIN_SOCKET_PARENT, `${DARWIN_ROOT_PREFIX}${String(uid)}-${scope.scopeId.slice(0, DARWIN_SCOPE_PREFIX_HEX)}`)
   const publicPath = join(privateRoot, SOCKET_FILE)
   const privateBindPath = join(privateRoot, PRIVATE_DIR, SOCKET_FILE)
@@ -1050,6 +1835,169 @@ function readSavedInode(path: string, uid: number): SavedInode {
   return { dev: info.dev, ino: info.ino, uid: info.uid }
 }
 
+interface ListenerRuntime {
+  readonly context: ListenerContext
+  readonly releasePromptFacts: () => void
+  readonly disposeFactsWhenSettled: () => void
+}
+
+/**
+ * The ONE connection/fact runtime shared by the POSIX and Windows listeners.
+ * A BIND-LOCAL registry is owned by this listener and is disposed after its
+ * accepted work settles; a CONTROLLER-owned (shared) registry outlives listener
+ * rebinds and is disposed by the controller, so an Off -> On overlap never
+ * registers the same registry twice (R701-03). Installation is idempotent
+ * either way. Nothing here performs IO or binds a transport.
+ */
+function createListenerRuntime(options: StartLocalAcpListenerOptions): ListenerRuntime {
+  const { scope, diag, sessionAccess, views: sharedViews } = options
+  const context: ListenerContext = {
+    diag,
+    bundleVersion: scope.bundleVersion,
+    connections: new Set<Socket>(),
+    connectionStates: new Map<Socket, ConnectionState>(),
+    ...(sessionAccess === undefined
+      ? {}
+      : { sessionAccess, views: sharedViews ?? new AcpSessionViewRegistry(diag) }),
+  }
+  const views = context.views
+  const ownsFacts = views !== undefined && sessionAccess !== undefined && sharedViews === undefined
+  if (views !== undefined && sessionAccess !== undefined) views.observeFacts(sessionAccess)
+  const releasePromptFacts = (): void => {
+    if (!ownsFacts) return
+    views?.disposeFacts()
+  }
+  /**
+   * Dispose the ONE Host fact subscription once every ACCEPTED piece of work
+   * has settled on real Host facts (a pending admission inserted/classified,
+   * a queued removal committed, the owned turn's terminal drained, or a
+   * retired-turn fence ended). It never cancels work the ACP View may not
+   * cancel (D23 mixed turns) and never guesses with a timer: the registry's
+   * own settlement transitions resolve it. Detached, so retirement and Host
+   * shutdown are never blocked by a shared turn's duration.
+   */
+  const disposeFactsWhenSettled = (): void => {
+    if (views === undefined || !ownsFacts) return
+    runDetached('local acp: Host fact subscription retirement', async () => {
+      await views.whenHostWorkSettled()
+      releasePromptFacts()
+    }, { diag })
+  }
+  return { context, releasePromptFacts, disposeFactsWhenSettled }
+}
+
+/**
+ * The native Windows family of the ONE listener: a profile-scoped Named Pipe
+ * with the same accept callback, capacity bound, `serveConnection`, ACP SDK,
+ * View registry and fact subscription as the POSIX endpoint. The one-shot
+ * owner-only/NETWORK-deny DACL is applied BEFORE the handle can report
+ * `enabled`; retirement is kernel name lifetime only (no filesystem inode).
+ */
+async function startWin32LocalAcpListener(
+  options: StartLocalAcpListenerOptions,
+  runtime: ListenerRuntime,
+): Promise<LocalAcpListener> {
+  const { scope, maxConnections, diag } = options
+  const { context, releasePromptFacts, disposeFactsWhenSettled } = runtime
+  const pipeName = acpPipeAddress(scope.scopeId)
+  let server: Server | undefined
+  let stopping = false
+  let closed: Promise<void> | undefined
+  let secured = false
+
+  const retire = (): Promise<void> => {
+    if (closed !== undefined) return closed
+    stopping = true
+    closed = (async () => {
+      for (const socket of context.connections) socket.destroy()
+      if (server !== undefined) {
+        await new Promise<void>(resolveClose => {
+          server!.close(() => resolveClose())
+        })
+      }
+      disposeFactsWhenSettled()
+    })()
+    return closed
+  }
+
+  try {
+    server = createServer(socket => {
+      if (stopping) {
+        socket.destroy()
+        return
+      }
+      // The Node/libuv first instance exists with the process default DACL
+      // before the one-shot protected DACL can be written. A socket accepted in
+      // that short window is destroyed here and never enters the connection
+      // registry, `serveConnection`, the peer cap or any ACP byte stream.
+      if (!secured) {
+        socket.destroy()
+        return
+      }
+      if (context.connections.size >= maxConnections) {
+        diag.warn('local-acp.connection.reject', { code: 'LOCAL_ACP_CAPACITY_EXCEEDED', connections: context.connections.size })
+        socket.on('error', () => socket.destroy())
+        socket.end(CAPACITY_ERROR_LINE, () => socket.destroy())
+        return
+      }
+      context.connections.add(socket)
+      diag.info('local-acp.connection.open', { connections: context.connections.size })
+      serveConnection(socket, context)
+    })
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server!.once('error', rejectListen)
+      server!.listen(pipeName, () => {
+        server!.off('error', rejectListen)
+        resolveListen()
+      })
+    })
+    server.on('error', error => {
+      diag.warn('local-acp.error', { code: (error as NodeJS.ErrnoException).code ?? 'LOCAL_ACP_SERVER_ERROR' })
+    })
+    try {
+      secureWin32AcpPipe(pipeName)
+      // Deliver any connection accepted by the pre-ACL instance through the
+      // gate above (and destroy it) before reporting the listener enabled.
+      await new Promise<void>(resolve => setImmediate(resolve))
+      secured = true
+    } catch (error) {
+      throw new LocalAcpError('LOCAL_ACP_UNSAFE_SOCKET', 'local acp: the Windows named-pipe endpoint could not be secured', error)
+    }
+    diag.info('local-acp.listen', { connections: 0 })
+  } catch (error) {
+    for (const socket of context.connections) socket.destroy()
+    releasePromptFacts()
+    if (server !== undefined) {
+      try {
+        await new Promise<void>(resolveClose => {
+          server!.close(() => resolveClose())
+        })
+      } catch {
+        // The bind may never have completed; closing is best effort here.
+      }
+    }
+    if (error instanceof LocalAcpError) throw error
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'EADDRINUSE') {
+      throw new LocalAcpError('LOCAL_ACP_SOCKET_IN_USE', 'local acp: a live listener already answers on the named-pipe endpoint', error)
+    }
+    throw new LocalAcpError('LOCAL_ACP_SOCKET_PATH_UNSUPPORTED', 'local acp: the Windows named-pipe endpoint could not be bound', error)
+  }
+
+  const isListening = (): boolean => {
+    if (stopping || closed !== undefined || server === undefined || !server.listening) return false
+    return secured
+  }
+
+  return {
+    socketPath: pipeName,
+    connectionCount: () => context.connections.size,
+    isListening,
+    close: retire,
+    cleanupSync: () => {},
+  }
+}
+
 /**
  * Start the one Host-owned local ACP listener for this scope.
  *
@@ -1058,18 +2006,22 @@ function readSavedInode(path: string, uid: number): SavedInode {
  * responsible for committing Ready AFTER this resolves.
  */
 export async function startLocalAcpListener(options: StartLocalAcpListenerOptions): Promise<LocalAcpListener> {
-  const { scope, maxConnections, diag, sessionAccess, views: sharedViews } = options
-  const uid = process.getuid?.()
-  if (typeof uid !== 'number') {
-    throw new LocalAcpError('LOCAL_ACP_SOCKET_PATH_UNSUPPORTED', 'local acp: the current uid is unavailable')
-  }
+  const { scope, maxConnections, diag } = options
   if (!Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > 16) {
     throw new LocalAcpError('LOCAL_ACP_INVALID_MAX_CONNECTIONS', 'local acp: maxConnections must be an integer in 1..16')
   }
   const platform = process.platform
   const darwin = platform === 'darwin'
-  if (platform !== 'linux' && !darwin) {
-    throw new LocalAcpError('LOCAL_ACP_SOCKET_PATH_UNSUPPORTED', 'local acp: the local ACP endpoint is supported on Linux and macOS only')
+  if (platform !== 'linux' && !darwin && platform !== 'win32') {
+    throw new LocalAcpError('LOCAL_ACP_SOCKET_PATH_UNSUPPORTED', 'local acp: the local ACP endpoint is supported on Linux, macOS and Windows only')
+  }
+  if (platform === 'win32') {
+    const runtime = createListenerRuntime(options)
+    return await startWin32LocalAcpListener(options, runtime)
+  }
+  const uid = process.getuid?.()
+  if (typeof uid !== 'number') {
+    throw new LocalAcpError('LOCAL_ACP_SOCKET_PATH_UNSUPPORTED', 'local acp: the current uid is unavailable')
   }
   // ONE platform-specific physical endpoint: Linux keeps the scope directory and
   // shortens the bind through /proc/self/fd; Darwin publishes the inode onto the
@@ -1107,28 +2059,8 @@ export async function startLocalAcpListener(options: StartLocalAcpListenerOption
   let stopping = false
   let closed: Promise<void> | undefined
 
-  const context: ListenerContext = {
-    diag,
-    bundleVersion: scope.bundleVersion,
-    connections: new Set<Socket>(),
-    connectionStates: new Map<Socket, ConnectionState>(),
-    ...(sessionAccess === undefined
-      ? {}
-      : { sessionAccess, views: sharedViews ?? new AcpSessionViewRegistry(diag) }),
-  }
-
-  // The ONE Host fact/approval subscription. A BIND-LOCAL registry is owned by
-  // this listener and is disposed after its accepted work settles; a
-  // CONTROLLER-owned (shared) registry outlives listener rebinds and is
-  // disposed by the controller, so an Off -> On overlap never registers the
-  // same registry twice (R701-03). Installation is idempotent either way.
-  const views = context.views
-  const ownsFacts = views !== undefined && sessionAccess !== undefined && sharedViews === undefined
-  if (views !== undefined && sessionAccess !== undefined) views.observeFacts(sessionAccess)
-  const releasePromptFacts = (): void => {
-    if (!ownsFacts) return
-    views?.disposeFacts()
-  }
+  const runtime = createListenerRuntime(options)
+  const { context, releasePromptFacts, disposeFactsWhenSettled } = runtime
 
   const closeScopeDirFd = (): void => {
     if (scopeDirFdClosed || scopeDirFd === undefined) return
@@ -1207,23 +2139,6 @@ export async function startLocalAcpListener(options: StartLocalAcpListenerOption
       disposeFactsWhenSettled()
     })()
     return closed
-  }
-
-  /**
-   * Dispose the ONE Host fact subscription once every ACCEPTED piece of work
-   * has settled on real Host facts (a pending admission inserted/classified,
-   * a queued removal committed, the owned turn's terminal drained, or a
-   * retired-turn fence ended). It never cancels work the ACP View may not
-   * cancel (D23 mixed turns) and never guesses with a timer: the registry's
-   * own settlement transitions resolve it. Detached, so retirement and Host
-   * shutdown are never blocked by a shared turn's duration.
-   */
-  const disposeFactsWhenSettled = (): void => {
-    if (views === undefined || !ownsFacts) return
-    runDetached('local acp: Host fact subscription retirement', async () => {
-      await views.whenHostWorkSettled()
-      releasePromptFacts()
-    }, { diag })
   }
 
   try {

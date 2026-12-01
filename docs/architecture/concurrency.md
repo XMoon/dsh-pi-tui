@@ -11,16 +11,11 @@ Session writer ownership has exactly two layers on the master baseline:
    `SessionOperationBarrier`, and generation/stale fences keep the TUI's
    own surface consistent while it switches sessions.
 
-The in-process layer lives in the session layer (A2): the ownership core
-(`src/app/session/ownership-core.ts`) owns the ONE current-owner slot, the
-session generation, the navigation epoch, the transition gate, the operation
-barrier and the owner-release ledger; the bound runtime
-(`src/app/session/runtime.ts`) runs the four commit shapes
-(`src/app/session/commit-order.ts`) plus the retirement coordination; the
-consumer-owned ports are in `src/app/session/owner-access.ts`; and
-`src/app/direct/owner-registry.ts` + `src/app/direct/owner-retirement.ts` are
-the Direct adapters. The runner keeps the surface providers and the Direct
-composition root.
+The [session ownership core](../../src/app/session/ownership-core.ts) owns the
+current owner, generation, navigation epoch, transition gate, operation barrier
+and owner-release ledger. The bound session runtime coordinates commit and
+retirement through consumer-owned ports. The runner retains surface providers
+and Direct composition; backend adapters own their own retirement semantics.
 
 ## Host writer ownership: DSH SessionHandle + SessionWriteLease
 
@@ -162,6 +157,38 @@ On top of the gate, ordinary session transitions share ONE transaction shape
    surface/catalog work keep their positions (see "Command-backed transition
    settlement").
 
+### Actual-id create adoption and exact-binding reuse
+
+Remote explicit New may not know the child identity before dispatch. Its
+transition target therefore carries no candidate-owned opening id: the official
+create's returned identity is retained first and becomes the only committed
+Session id. The original capture/lifetime/scope is rechecked immediately before
+owner mapping and again after the synchronous wrapper transfer. A stale,
+untransferred acquisition is released without publication; a stale transferred
+current wrapper is left to its normal owner retirement. A pre-dispatch
+read/refusal creates nothing; a dispatched unknown outcome is never replayed.
+
+The authorized result has exactly three commit shapes. The same exact
+`SessionOwnerRef` keeps the current generation, surface, draft, attachments,
+recall and ingress; deferred recalls restore as non-replacement, no opening
+journal or switch report starts, and the existing live catalog refresh still
+runs. A different binding — including the same Session string with a new binding
+object — opens the actual returned identity before publication and follows the
+ordinary publish-new-before-release-old order. With no old owner, first
+publication commits owner and completion before the generation bump/init, never
+waits for the target Host Turn to become idle, and preserves the sessionless
+draft and staged references. Only a real owner replacement clears outgoing
+unpinned stores. On Remote, normal public launch activation, explicit chooser
+Use/Verify, and a first session-required input share this actual-id first-owner
+transaction (bound to the commit-time scope) and require both live hydration
+and an applied live catalog on the same transport generation before reporting
+ready. Post-commit readiness failure leaves the committed owner standing as
+degraded until a current live refresh (`/reload` or live invalidation) or a
+new explicit Session switch confirms a ready owner, without replaying rejected
+input or issuing a second create. Known-published or indeterminate create
+failures block implicit retries until an explicit Use or committed navigation.
+Direct keeps its deferred `commitFirstSession` path unchanged.
+
 ### Fork dispatch and adoption
 
 `/fork` and `/rewind` are deliberately not ordinary transition transactions.
@@ -213,7 +240,12 @@ of admission:
 
 The legacy `SessionTransitionGate.busy` pre-read survives ONLY as the
 attachment-intake UX fence (`sessionTransitionPending()`); no semantic writer
-re-reads it. The live `/preset` swap (the official
+re-reads it. The `/model` open/sessionless-apply admission does NOT read
+`busy`: it uses the COMPLETE navigation-pending observation
+(`gate.pending` — accepted intents held in the pre-gate Workspace preflight
+plus queued/executing tasks — together with `barrier.inTransition`), because an
+accepted sessionless `/new` can be held before the gate ever starts. The live
+`/preset` swap (the official
 `agentPresets.select` blank check + recompose transaction + durable
 `agent-preset/selected` commit) likewise runs INSIDE the transition gate,
 so the captured Session can never be quiesced mid-swap.
@@ -348,8 +380,13 @@ delivery, steer, queue pull-back, `HostCommandPort` submission, shell submit)
 admit through the bound runtime and, once admitted, carry only the
 surface-lifetime fence — an admitted writer is never truncated by a waiting
 transition. Reading `transitionGate.busy` is therefore NOT a writer-admission
-mechanism at all: it has exactly ONE production reader, the attachment-intake
-UX fence (`sessionTransitionPending()`, `src/tui/commands/artifacts.ts`). Every semantic
+mechanism at all, and it has exactly ONE production UX reader: the
+attachment-intake fence (`sessionTransitionPending()`,
+`src/tui/commands/artifacts.ts`), which refuses to START a read. The `/model`
+open/sessionless-apply admission reads the COMPLETE navigation-pending
+observation (accepted intents, queued/executing tasks and
+`barrier.inTransition`), never `busy` alone; it refuses to OPEN a picker or ARM
+a sessionless default write. Neither grants nor refuses a write. Every semantic
 writer — including the `HostCommandPort` submission — admits only through the
 bound runtime, and a `TransitionInProgressError` raised there is settled as a
 PROVEN pre-dispatch refusal (draft restored + the transition notice), never as
@@ -368,19 +405,11 @@ a generic command failure.
   the barrier keeps the barrier's own `TransitionInProgressError` (no automatic
   retry — the caller restores its draft). Collapsing them would misreport a
   stale owner as a frozen transition.
-- The `session/writer-held` caller/UI insertion point is
-  `src/app/submission/runtime.ts` (the lower-level writer admission owner):
-  it owns the submission-facing APPLICATION entrypoints (`submitPrompt`,
-  `deliverBusy`, `steer`, `pullBackQueue`, `executeHostCommandSubmission`,
-  `submitShell`) and, for each, the `WriteOutcome` classification plus the
-  draft/queue/card settlement. Since A5b the caller-side WORKFLOW (the submit
-  FIFO/ack/local-echo state, the dispatch and the shell card lifecycle) lives in
-  `src/app/submission/controller.ts` + `src/app/submission/user-shell.ts`, and
-  the one scope-fenced section helper is
-  `SubmissionController.withWriterSection` — ownership moved, the contract did
-  not. Every write they perform enters through `SessionRuntime.withWriter`, so
-  the future Remote writer-held recovery hangs off this ONE caller-side module
-  rather than every writer site.
+- The [submission runtime](../../src/app/submission/runtime.ts) owns write
+  outcome classification and draft/queue/card settlement. The caller workflow
+  owns ordering, acknowledgements, local echo, dispatch and shell card lifetime.
+  All semantic writes enter through `SessionRuntime.withWriter`; writer-held
+  handling belongs to the submission owner, not individual write sites.
 
 ### Control admission — Stop stays reachable during a transition
 
@@ -624,8 +653,11 @@ second Session after the first settled.
   the Session generation PLUS the exact session identity (including `undefined`
   for a sessionless surface) — and re-fence it after EVERY await and before any
   UI mutation; a same-generation Session-identity drift is `superseded` exactly
-  like a generation bump, so it is dropped (no repaint, no close/open decision,
-  no notice). A dropped live Session write also makes no default-intent claim:
+  like a generation bump, so the COMMAND drops the result (no repaint, no
+  notice, no marker/presentation decision against any OTHER surface). The
+  presenter retires ONLY its own stale panel through the slot-identity closer;
+  a successor is never touched. A dropped live Session write also makes no
+  default-intent claim:
   the sessionless global-default tracker is never entered by a live Session
   write, so nothing leaks into a later fresh create.
 - Preset selection stays inside the local transition gate as coordination
@@ -642,9 +674,10 @@ second Session after the first settled.
 - A sessionless `/model` choice is a global-default intent. The footer derives
   its sessionless marker from that single tracker: `(selecting…)` while the
   default write is in flight, an explicit `(unconfirmed)` once it settles
-  `indeterminate`, and NOTHING once an authoritative Host read reconciles it
-  (the persisted default either carries the choice — committed — or proves it
-  did not land); a reconciliation that restores an older still-pending intent
+  `indeterminate`, and NOTHING once an authoritative Host read MATCHES it
+  (a matching read confirms the committed choice; a NONMATCHING read is
+  confirm-only and leaves the unresolved intent in place — it never proves the
+  write did not land); a reconciliation that restores an older still-pending intent
   shows `(selecting…)` again. EVERY in-flight
   write (and its fenced correction) is tracked and a fresh create AWAITS their
   settle before dispatching, so the Direct adapter's Host-default activation
@@ -659,6 +692,16 @@ second Session after the first settled.
   global default is BEST-EFFORT Host state: a fencing correction
   that itself fails is warned and leaves the persisted default stale until the
   next save — it never becomes durable Session authority.
+- **Remote bounded pre-create wait.** The SAME barrier's Remote caller uses ONE
+  10-second total budget per `awaitPendingDefaultWrite` call (never per write,
+  never a Host RPC/HMR timeout). Expiry is a normal PRE-DISPATCH create refusal:
+  no Session is created, no workspace chooser opens, no sticky unknown is
+  recorded, and the raw write, barrier entry and default intent all stay owned
+  for their own settlement. The lifetime/navigation abort keeps its own
+  cancellation semantics and wins over a simultaneous expiry. Direct keeps its
+  existing abort-aware, unbounded wait-all. The barrier's `pending` fact is the
+  narrow read the sessionless apply admission uses; that admission itself is
+  owned by [surface-behavior.md](./surface-behavior.md#model-picker-model).
 - Fresh create has NO blind retry: one Host dispatch, and a post-publication
   create error is never reported as "the Session was never created" — the
   requested/published identity is preserved for later reconciliation. `/new`
@@ -1025,10 +1068,7 @@ mounted fatal:
 Surface cleanup is **non-truncating**: every independent surface-owned
 resource is attempted in its original order even when a sibling throws
 (`src/runtime/process/disposal.ts::runSyncDisposalSteps` runs every step, then rethrows the
-single failure by identity or an `AggregateError`). The same primitive
-hardens each owner's own `dispose()` chain (viewer, command catalog, footer
-settings, Plugin Manager, Question, OverlayBroker, `TuiApp.stop/dispose`,
-`SurfaceRuntime.dispose`, and the bootstrap `disposeSurface`). A cleanup
+single failure by identity or an `AggregateError`). Each surface owner applies this same non-truncating disposal rule. A cleanup
 error is recorded (or surfaced) but never reorders or replaces the Session
 retirement / selected-transport disposal: the surface failure is secondary,
 the retirement outcome stays the returned HMR result.

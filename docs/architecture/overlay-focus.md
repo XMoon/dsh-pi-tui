@@ -694,8 +694,9 @@ that grant instead of the whole terminal height.
   grant shorter than that view the compositor clamp applies. It keeps that
   degradation and adds no second scrollport; "every render branch fits the
   grant" holds for the panel's own assemblies, not for the recorder view.
-- `SettingsList` limits are retained deliberately for the independent consumers
-  (`/preset`, and `/web` / `/acp` on the Split backend): the list keeps
+- `SettingsList` limits are retained deliberately for that component's own
+  generic `TuiApp.openSettings` entry (no live command opens it any more since
+  the PiTui `/acp` shortcut menu was retired): the list keeps
   `SettingsList(items, 6, …)` and `configuredMaxHeight = 28`, so its overlay
   frame grants at most 26 content rows on any terminal taller than 30 rows. This
   is a viewport/grant rule of that component, NOT the Settings Workspace:
@@ -713,6 +714,13 @@ that grant instead of the whole terminal height.
   SettingsList still lacks filtered-state Home/End paging, and such a list still
   shows at most six visible rows. A blocking owner pre-empts by closure (§10.1
   above).
+- `/preset` is NOT a `SettingsList` consumer any more: its own root-owned
+  capturing overlay ([Agent preset picker](./surface-behavior.md#agent-preset-picker-preset))
+  uses the shared `ResponsiveOverlayFrame` at the design-language `88×28` wide
+  step and grants the one panel its own row budget. The physical frame is
+  re-created on a fullscreen swap/resize while the SAME panel keeps its
+  query/page/reading state; it opens no second modal, no settings submenu and
+  no second focus owner.
 
 ## 10. One-shot closure: output viewer and task browser
 
@@ -764,18 +772,8 @@ has exactly ONE per-open finalizer, and every close route funnels through it:
   retired browser's OWN token cannot express this: its `onRetired` legitimately
   clears it, so "the token is clear" cannot be told apart from "someone newer
   owns the slot". (This fence guards a synchronous open during the close.)
-- **The on-demand Task Quick is NOT an overlay**: it is the first-party
-  pinned accessory as the LAST pinned row of both roots — under the whole
-  footer — and `focused` (written by the TUI
-  focus transition) is its one visibility authority. Exiting restores the
-  current seat occupant and the band collapses to zero rows (the separator
-  rule is painted by the band itself and disappears with it). Entering it is a normal
-  `setFocus(taskQuick)` from the keymap-admitted `app.tasks.open`; leaving it
-  restores the CURRENT seat occupant. Every blocking owner terminates it at
-  its own composition commit — before the new owner takes focus — and an
-  ACTIVE projection that empties exits through the component's `onEmpty`
-  (guarded to the real focused component, so a hidden empty commit never
-  re-enters the host lifecycle).
+- **Task Quick is not an overlay**: its focus, exit and geometry contract is
+  owned by [§12](#12-the-on-demand-task-quick-accessory).
 - **The Job workspace closes before its parent browser's physical hide** on an
   explicit close; on a physical disposal the workspace's own finalizer releases
   it. Either way the observer is released exactly once (per-open `releaseOnce`),
@@ -861,21 +859,26 @@ workspace must return to.
   with the physical focus only moving between the panel root and the CURRENT
   page's Search row. `Esc` on the Command page returns to Output (a logical
   intent of the same panel), never a screen swap.
-- **The header's copy/reading affordances resolve against the LAST PAINTED
-  frame.** The Command summary row, its `↗ Command` entry, its `Copy All [C]`
-  button and the other reading page's tab are plain painted cells with no
-  mouse-handling component, so the alt screen's existing `onCellPress`/
-  `onCellClick` callbacks reach the panel. The panel reads its hit regions and the
-  header's painted top row at the frame-painted boundary (the same X054 geometry
-  query the Command selection uses) and a click acts only when the release
-  re-proves the press-time action, page, Command source identity AND the same
-  relative row/cell range; a repaint in between refuses it, and a row the frame
-  truncated keeps only the label cells it really painted (the ellipsis that
-  `truncateToWidth` substitutes is inert). The Command BODY is the one region that DOES own the
-  pointer: its published `MouseRegion` returns `capture: true` on a left press,
-  and the gesture, its selection and its timer are released on any page switch,
-  label change, resize, blur or dispose, so no ghost selection or timer can
-  outlive the frame it belonged to.
+- **Fixed chrome owns component pointer dispatch; bodies keep their own
+  selection.** The mounted fixed chrome children (Header with its passive
+  Command preview, SearchRow, reading-facts row, notice row and pinned Action
+  Bar) route `TuiMouseEvent` through the alt screen's standard component
+  dispatch into ONE panel gesture owner instead of the native-selection
+  `onCellPress`/`onCellClick` callbacks. A wheel over fixed chrome is always
+  consumed (never bubbles into `routeWheel` or pauses Output follow). A left
+  press on fixed chrome captures the gesture without requesting fork focus
+  (keeping inert chrome free of native word-copy); non-chrome-origin drags and
+  releases return unhandled so an Output-body native selection drag that
+  crosses into chrome still clamps and completes through the fork's native
+  ScrollView anchor. Only a same-cell synthetic `click` with `clickCount === 1`
+  that re-proves the press-time live terminal grant, painted boxes (X054),
+  viewport positions, action span and semantic state executes the handler;
+  truncation ellipses and clipped actions publish no hit, and terminal blur
+  revokes any in-flight gesture. The passive Command preview has no focus or
+  viewport of its own. The Command BODY keeps its `MouseRegion` (`capture: true`
+  on left press) for exact original-text selection and its short-lived edge
+  auto-scroll timer, released on page switch, label change, resize, blur or
+  dispose.
 - **Final dispose releases the lease first.** `TuiApp.dispose()` closes a still
   leased workspace before the overlay teardown and the screen stops, so no
   temporary screen keeps a terminal input handler into the dying surface.
@@ -954,6 +957,72 @@ owns only the lease, focus and write-lifecycle mechanics.
   Leaving the workspace is therefore always one reachable key (the Action Bar
   is pinned to the physical last row at every height, down to a one-row
   terminal).
+- **The Detail TENANTS keep the parent panes live under ONE leave gate.**
+  The Agent single value (`Agent → Parallel tool calls`), the Shell group
+  (`Tools → Shell execution`, two fields), the Subagent group
+  (`Agent → Subagent settings`, four fields across two official namespaces),
+  the Web UI page (`Host → Web UI` / `/web`), the ACP access page
+  (`Host → ACP access` / `/acp`) and the Computer Use `Overview`
+  (`Tools → Computer Use`) are mounted INSIDE the real Detail pane
+  instead of taking the whole body: the parent Categories/Rows stay painted,
+  the tenant's own painted bar becomes the ONE physical last row at column 0,
+  and only the tenant's body cells belong to the child (its painted body box is
+  the admission for every body press; the parent gutters/header/blank bar stay
+  inert). This is the documented exception to
+  "a mounted specialist owns the whole body": it is not a second screen, lease
+  or focus owner. The `Web Search / Fetch`, `MCP servers` and the Computer Use
+  `Applications` Adaptive Workbench pages are the SECOND documented exception
+  (one shared workbench contract); the Computer Use page switches between its
+  Standard Detail tenant and this workbench projection on the SAME instance, and
+  its workbench rail Back is a LOCAL return to that tenant: a page is mounted in the SAME lease while the REAL Categories rail
+  stays painted beside its own local List/Detail grant; the Root's ONE focus
+  state seats either the rail or the child's current region, and only the
+  page's last-painted body box admits a body press. A workbench page may also
+  declare its CURRENT sub-view FULL-WIDTH (the MCP configuration form, every
+  risk question, and the Computer Use confirmation are the shared rule): the
+  Root then paints no rail/List/Detail background and publishes no target
+  outside that child. While such a full-width transition, a page projection
+  change, a focus transfer or a grant change has not painted, only the real Esc
+  is admitted; no business action may run against the previous frame (the
+  Computer Use rail Back in that window still runs the page's local return, or
+  keeps the seat when the page's own confirmation owns the pending projection). A
+  legitimate MCP explicit read-only `R` re-observation is a page action only
+  when its current List/Detail or its current recovery question is actually
+  painted, never during that transition. The exact geometry, active device, explicit
+  Open separation, local `Tab`, full-width rule, parent leave/return and ONE
+  physical Action Bar grammar are owned by
+  [surface-settings.md](./surface-settings.md#settings-workspace); this section
+  owns only that shared seat rule. The pointer, `Tab`/`Shift+Tab` and
+  pane-activation parent paths ask the page's ONE leave query before any
+  selection/focus mutation; the first three tenants' own local key/draft rules
+  are owned by
+  [surface-settings.md](./surface-settings.md#host-numeric-pages-session-log-upload-and-the-host-category),
+  while the Web and ACP pages allow a clean/loading/settled leave, refuse
+  parent routes while a next-start choice or disable/save confirmation is open
+  (until the user's own local Cancel) and refuse parent clicks/Tab while a
+  dispatched runtime/config write (or the ACP page's Client-local copy) is
+  pending — their explicit page Back stays the documented pending exit and the
+  write/copy owner still settles and diagnoses it. The MCP workbench blocks a
+  parent route while its form/risk question, a dispatched operation or an
+  unconfirmed-outcome recovery owns the page; its explicit Back and `R`
+  re-observation path is owned by its own section in
+  [surface-settings.md](./surface-settings.md). The agent single value's Root-managed Tab is still a region-focus
+  transaction; the Shell and Subagent groups' Tab is a LOCAL field move that
+  the Root never takes (a zero-body frame refuses it inside the child), and the
+  Web and ACP pages' Tab is the same Root-managed transaction only while they
+  are clean and settled/browsing. The page's own Esc/Left gradient remains its back, and
+  a release of a body press is resolved against the same painted body only.
+  The page's refusal states, its own dirty/ambiguous question and the
+  continuation's instance/source/target re-proof are owned by
+  [surface-settings.md](./surface-settings.md#host-numeric-pages-session-log-upload-and-the-host-category),
+  including that contract's passive-preview click exception to the ordinary
+  L1→L2 click rule; the passive parent selection styling by
+  [design-language.md](./design-language.md) §5.1 rule 7. The Web and ACP pages'
+  own field/verb admission and complete-risk confirmation are owned by their
+  [Web UI](./surface-settings.md#web-ui-page-host) and
+  [ACP access](./surface-settings.md#acp-access-page-host) sections. A forced teardown
+  bypasses the gate: a write the page already admitted keeps its own owner and
+  can never be replayed or cancelled by the close.
 - **Width only projects panes.** Wide paints all three columns; medium derives its
   two columns purely from the current level (`categories + rows` at L0,
   `rows + details` otherwise); narrow paints the current level alone. A direct
@@ -1038,12 +1107,25 @@ owns only the lease, focus and write-lifecycle mechanics.
   requested value already in place or an unreadable authority yields
   `Outcome unknown`, a success whose readback could not be performed yields
   `Commit accepted · verification unavailable`, and a success whose readback readably
-  disagrees is a failure. The terminal detections and the live scheme listener are
-  fenced on the runtime owner's own deliberate-selection intent
-  (`TuiApp.noteThemeSelection()`), never on the asynchronous document; the leased
-  workspace screen joins that tracking sync while it owns the terminal, and a detection
-  released by a screen hand-off is re-sampled once on the surface that takes over when the
-  intent still follows the terminal. The Detail names the runtime and the
+  disagrees is a failure. Terminal appearance reports are change HINTS, never a palette
+  decision. `TuiApp` owns exactly ONE automatic observation: a report (including a
+  same-value one), a new `auto` selection/reload or a hand-off with an unfinished demand
+  supersedes the running observation and schedules one follow-up, and only the latest
+  demand may commit. The observed OSC 11 background is authoritative; a scheme report
+  only supplies a fallback for a scheme-only terminal with no confirmed background, and a
+  confirmed background is retained through a real query timeout. A released presentation
+  (screen stop, Fullscreen/workspace hand-off, `$EDITOR` suspend) invalidates the
+  observation as a CANCELLATION — never a timeout or `COLORFGBG` fallback. No
+  observation may start or commit while no live screen presentation owns the terminal
+  (`$EDITOR` owns the PTY during its dwell); the still-current demand is parked and the
+  existing hand-off completion point delivers it once on the screen that now owns the
+  terminal. A shared SIXEL/Zellij per-screen probe is drained before the app's own sample;
+  its colour is never a theme decision. The runtime intent (`noteThemeSelection()`) is the
+  admission fence, never the asynchronous document, and a deliberate selection commits
+  its intent, Auto invalidation, tracking and plugin record BEFORE the theme observers run.
+  The leased workspace screen joins that tracking sync while it owns the terminal, and a
+  detection released by a screen hand-off is re-sampled once on the surface that takes
+  over when the intent still follows the terminal. The Detail names the runtime and the
   persisted fact separately, and the panel keeps no second truth store.
 - **The Detail projection is ambiguity-free.** Terminal sequences and unknown
   controls are stripped at the display boundary, but CR/LF/TAB render as visible
@@ -1055,13 +1137,13 @@ owns only the lease, focus and write-lifecycle mechanics.
   under one freeze window before committing their own state. A Settings open that
   finds a blocking owner already active is refused.
 - **There is no second settings surface behind the workspace.** The retired
-  complete settings editor and its compatibility bridge no longer exist: no
-  Settings level hands the user off to another editor, so nothing can mount a
-  `SettingsList` under or after this lease. The independent `SettingsList`
-  consumers (`/preset`, `/web` and `/acp` on the
-  Split backend) are their
-  OWN overlays opened by their own commands, never a continuation of a Settings
-  workspace.
+  complete settings editor, its compatibility bridge and the retired PiTui
+  `/acp` shortcut menu no longer exist: no Settings level hands the user off to
+  another editor, so nothing can mount a `SettingsList` under or after this
+  lease. The one independent `/preset` capturing overlay is its OWN overlay
+  opened by its own command, never a continuation of a Settings workspace;
+  `/web` and `/acp` are typed same-lease Settings deeplinks (see
+  [surface-settings.md](./surface-settings.md)).
 - **Read projection, not a second store.** The panel holds no ConfigPort and no
   subscription: the `/settings` command assembles a detached snapshot at open and
   at the explicit `R` refresh, and the panel renders it. Its only write verb hands
@@ -1474,48 +1556,9 @@ becomes a second authority over them or over the editor seat.
   physical retirement are the contract in §11.1 below, which extends — never
   replaces — this seam.
 
-Evidence: `test/domain/editor-seat-optional-tenant.test.ts` (B-01…B-60: activation and
-real key delivery, the REFUSE gate, PARK/restore across Question, Save Location
-and Approval including both FIFOs with a REAL suspended overlay root, the
-host-classified protocol fence on both screens for CURRENT and STALE subjects, a
-capturing overlay opened from a restore callback, a completion-abort that
-cancels the superseding flow, an ACTIVE stale subject at the input and at both
-screen-swap entries, replacement and re-entrant-close identity, a plugin editor
-HMR while parked, regular↔fullscreen, resize cycles, final disposal,
-throwing-cleanup aggregation, a cleanup that preempts the presentation and opens
-a NEWER same-type modal, the failed state's released abort binding, a cancelled
-Save presentation that mounts no frame and hides no root, the Approval A→B
-handover refusing a fresh opener, a callback-created root handed back, the
-rollback's independent repaint and seat publish with identity-preserving
-aggregation, Save preemption by a Question and by an Approval, an Approval +
-Question overlap, a capturing-overlay handoff, the PARKED History tenant, the
-`↓ view` affordance withheld while an ACTIVE tenant owns the seat, a broker
-release that must not resurrect a just-retired tenant, a failed presentation that
-advances a QUEUED successor (Question handover and approval `showNext`), a
-DOUBLY-failing approval park that still presents its queued successor, a throwing
-handover step that cannot clear the successor it installed, a failed
-presentation that cannot dequeue over the newer successor that preempted it, a
-successor that takes its own initial suspension, an auto-focused overlay that
-keeps the keyboard against the seat fallback, a successor superseded INSIDE its
-own initial suspension (the inherited roots stay hidden and the live frame keeps
-the keyboard), a settled approval that never cancels the Save Location its own
-cleanup opened, a throwing seat projection that releases the failed approval and
-keeps the queue and the optional seat usable, the flat identity/order contract of
-multiple rollback failures, a real Advanced blur/reconciliation chain that
-escapes the mount (the registered node unwound, the surviving root intact and the
-healthy tenant restored afterwards), a QUEUED approval whose mount fails rejecting
-its own promise instead of waiting forever, a re-entrant fullscreen swap inside the
-failed mount (the failed Approval unwound on the swapped screen while the
-re-mounted surviving root is never popped as a ghost), a swap interleaved with the
-Approval seat projection itself (the sheet stays projected, focused and answerable
-on the new screen while the suppressed root stays suppressed), a callback's NEWER
-focus (and a capturing overlay it mounted) inside that swap window keeping the
-keyboard against the pre-swap snapshot, an Advanced lease whose OWN mount
-interleaved a swap being re-projected in logical order through the one
-registration authority, a newer capturing overlay mounted inside the Approval
-seat window staying suspended under the blocking sheet and taking the keyboard
-when the sheet releases it, a newer owner that leaves inside the window still
-handing the keyboard to the live Approval, and input routing).
+Evidence: `test/domain/editor-seat-optional-tenant.test.ts` exercises the
+seat ownership, live input, restoration, reentrancy and failure contracts above.
+The executable suite owns its case inventory.
 
 ### 11.1 Session currentness and publication retirement
 
@@ -1543,11 +1586,13 @@ second authority:
   tenant cleanup failure is routed to the owned-failure reporting channel and can
   never roll back or mask the already-published Session. The logical fence is the
   owner commit itself; this port only performs the physical close.
-- **Accept reentrancy.** `openHistorySearch`'s `onAccept` closes its OWN lease,
-  then re-reads the captured scope (not the now-closed panel instance) and the
-  live blocker / newer-optional-tenant / focused-capturing-overlay facts before
-  `setEditorText`; a newer owner that took the seat during the close keeps the
-  keyboard and the current editor.
+- **Accept reentrancy.** `openHistorySearch`'s `onAccept` retires the History
+  seat/request owner, keeps the exact Remote scope observation through the
+  close, then re-proves that scope plus the captured Session scope (not the
+  now-closed panel instance) and the live blocker / newer-optional-tenant /
+  focused-capturing-overlay facts before `setEditorText`; a newer owner or a
+  same-id transport/binding replacement in the close window keeps the keyboard
+  and writes no draft. The scope is released in a `finally` after the decision.
 
 Evidence: `test/app/history-seat-lifecycle.test.ts` (H3B-01…H3B-12: the real
 `SessionScopeAuthority` + ownership core + `bindSessionRuntime` publication over
@@ -1565,7 +1610,8 @@ behavior is owned by [surface-behavior.md](./surface-behavior.md#task-quick);
 this section records only the seat/geometry mechanics:
 
 - It is mounted on both roots in the same physical band as the public
-  `input.widget.below` zone. The public slot keeps its registration, ordering,
+  `input.widget.below` zone, as the last pinned row under the whole Footer.
+  The public slot keeps its registration, ordering,
   visible-text contract and lifecycle untouched.
 - It is `Focusable` and keyboard-driven through the normal focus transition:
   entering is a `setFocus(taskQuick)` from the keymap-admitted

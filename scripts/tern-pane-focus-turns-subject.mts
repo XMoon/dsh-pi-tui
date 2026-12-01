@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { Session } from '@deepseek-ai/dsh-session'
 import { registerHooks } from 'node:module'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 const paneRoot = process.env.TERN_PANE_DIR
 if (paneRoot === undefined) throw new Error('TERN_PANE_DIR is required by the Focus-turn subject')
@@ -16,16 +17,18 @@ const releaseToolStepPath = join(paneRoot, 'release-tool-step.json')
 const releaseToolArgumentsPath = join(paneRoot, 'release-tool-arguments.json')
 const turnEndReleasePath = join(paneRoot, 'release-turn-end.json')
 const scenarioPath = join(paneRoot, 'focus-scenario.json')
-const scenario = JSON.parse(readFileSync(scenarioPath, 'utf8')) as { readonly name: 'svg' | 'image' | 'question' }
+const scenario = JSON.parse(readFileSync(scenarioPath, 'utf8')) as { readonly name: 'svg' | 'image' | 'question' | 'command' }
 const scenarioName = scenario.name
-if (scenarioName !== 'svg' && scenarioName !== 'image' && scenarioName !== 'question') {
+if (scenarioName !== 'svg' && scenarioName !== 'image' && scenarioName !== 'question' && scenarioName !== 'command') {
   throw new Error(`unknown Focus Tern case ${scenarioName}`)
 }
 const prompt = scenarioName === 'svg'
   ? 'FOCUS-TURNS-01 Start the first operation, then inspect the standalone SVG result.'
   : scenarioName === 'image'
     ? 'FOCUS-RASTER-01 Render and inspect the registered durable image result.'
-    : 'FOCUS-WAIT-01 Ask for a decision, then report one concise result.'
+    : scenarioName === 'command'
+      ? 'FOCUS-COMMAND-01 Run the first operation, switch model mid-turn, then inspect the second result.'
+      : 'FOCUS-WAIT-01 Ask for a decision, then report one concise result.'
 const finalMarker = `${scenarioName.toUpperCase()}-DIRECT-FINAL`
 mkdirSync(workRoot, { recursive: true })
 process.env.DSH_HOME = workRoot
@@ -275,7 +278,53 @@ try {
             `Detail ${index + 1}: the final response follows the accepted steer and the SVG inspection.\n\n`),
           finalMarker,
         ]
-      : [`${scenarioName.toUpperCase()}-`, 'DIRECT-', 'FINAL'],
+      : scenarioName === 'command'
+        ? ['The first operation completed. ', ...Array.from({ length: 6 }, (_, index) =>
+            `Detail ${index + 1}: the command split the same Turn and the single summary survived.\n\n`), finalMarker]
+        : [`${scenarioName.toUpperCase()}-`, 'DIRECT-', 'FINAL'],
+    ...(scenarioName === 'command' ? {
+      scriptedToolCalls: [
+        {
+          text: 'Running the first operation before the mid-turn command.',
+          toolCall: {
+            callId: 'focus-command-a',
+            name: 'focus_command_a',
+            arguments: '{}',
+          },
+        },
+        {
+          text: 'The first result is ready; inspecting the second operation.',
+          toolCall: {
+            callId: 'focus-command-b',
+            name: 'focus_command_b',
+            arguments: '{}',
+          },
+        },
+      ],
+    } : {}),
+    ...(scenarioName === 'command' ? {
+      holdScriptedToolStep: async (stepIndex, signal) => {
+        if (stepIndex !== 1) return
+        note({ kind: 'subject.model-step.held', stepIndex })
+        signal?.throwIfAborted()
+        if (signal === undefined) {
+          await heldToolStep
+          return
+        }
+        let onAbort!: () => void
+        const aborted = new Promise<never>((_, reject) => {
+          onAbort = () => reject(signal.reason ?? new Error('the scripted model step was aborted'))
+          signal.addEventListener('abort', onAbort, { once: true })
+          if (signal.aborted) onAbort()
+        })
+        try {
+          await Promise.race([heldToolStep, aborted])
+          signal.throwIfAborted()
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+        }
+      },
+    } : {}),
     ...(scenarioName === 'svg' ? {
       scriptedToolCalls: [
         {
@@ -388,6 +437,126 @@ try {
       },
     }))
     note({ kind: 'fixture.tool-a-registered', tool: 'focus_qualification_a', authority: 'official Tools registry and real Agent execution' })
+  }
+  if (scenarioName === 'command') {
+    for (const suffix of ['a', 'b']) {
+      fixture.ctx.tools.register(defineTool({
+        name: `focus_command_${suffix}`,
+        description: `The ${suffix} canonical Work operation of the mid-turn command qualification.`,
+        parameters: {},
+        output: {
+          schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } },
+          render: () => [{ type: 'text', text: `Command qualification operation ${suffix} completed.` }],
+        },
+        async execute() {
+          note({ kind: `subject.tool-${suffix}.started` })
+          note({ kind: `subject.tool-${suffix}.completed` })
+          return { ok: true }
+        },
+      }))
+    }
+    note({
+      kind: 'fixture.command-tools-registered',
+      tools: ['focus_command_a', 'focus_command_b'],
+      authority: 'official Tools registry and real Agent execution',
+    })
+    const sessionPrototype = Session.prototype as unknown as {
+      append(this: { readonly id: unknown }, type: string, data: unknown, ...options: unknown[]): unknown
+    }
+    const originalAppend = sessionPrototype.append
+    let commandInjected = false
+    let standaloneInjected = false
+    sessionPrototype.append = function patched(this: { readonly id: unknown }, type, data, ...options) {
+      const result = originalAppend.call(this, type, data, ...options)
+      if (type === 'tool/call'
+        && (data as { readonly callId?: unknown } | undefined)?.callId === 'focus-command-a') {
+        note({ kind: 'subject.work-a-call', callId: 'focus-command-a', time: (result as { readonly time?: unknown }).time })
+      }
+      const toolCallId = (data as { readonly message?: { readonly toolCallId?: unknown } } | undefined)?.message?.toolCallId
+      if (!commandInjected && type === 'tool/result' && String(toolCallId) === 'focus-command-a') {
+        commandInjected = true
+        // One deterministic COMPLETE skill-catalog replacement between the Work A
+        // member and the delayed command boundary. It is a direct pre-step
+        // append (no inbox claim) and must be carried by Work A; its body marker
+        // is unique so a collapsed header can never satisfy the disclosure check.
+        const catalog = originalAppend.call(this, 'user/message', createUserMessage({
+          content: [{
+            type: 'text',
+            text: 'Skill catalog refresh for the Focus qualification.\nTERN-CATALOG-BODY-MARKER the complete replacement catalog row must trail Work A.',
+          }],
+          source: {
+            kind: 'skill-catalog',
+            form: 'catalog',
+            update: true,
+            entries: [{ name: 'focus-qualification-skill', description: 'deterministic qualification skill' }],
+          },
+        }), { surfaceOp: 'append' })
+        note({
+          kind: 'catalog.injected',
+          after: toolCallId,
+          time: (catalog as { readonly time?: unknown }).time,
+        })
+        // A measurable gap between the Work member and the real command
+        // boundary: the Activity duration must freeze at the command time, not
+        // at the member settle and not at a later event.
+        setTimeout(() => {
+          const commandRun = originalAppend.call(this, 'command/run', {
+            commandId: 'focus-command-mid-turn',
+            name: 'model',
+            args: 'switch',
+            source: { kind: 'user' },
+          })
+          originalAppend.call(this, 'command/done', {
+            commandId: 'focus-command-mid-turn',
+            kind: 'success',
+            // A genuinely FOLDABLE outcome: the collapsed card paints the bounded
+            // first line; the native detail body (the marker) only appears after
+            // the client's own command-detail toggle.
+            text: 'model switched mid-turn\nCOMMAND-DETAIL-MARKER the remaining steps continue with the newly selected model and the card body stays independently operable.',
+          })
+          note({
+            kind: 'command.injected',
+            commandId: 'focus-command-mid-turn',
+            after: toolCallId,
+            time: (commandRun as { readonly time?: unknown }).time,
+          })
+        }, 1_500)
+      }
+      if (!standaloneInjected && type === 'turn/end') {
+        standaloneInjected = true
+        // The REAL standalone maintenance shape between turns (official
+        // `turn: null`), seeded through the same official Session append path.
+        // A failed bracket is a valid readable lifecycle and never mutates the
+        // surface, so the standalone card is the only new row.
+        setTimeout(() => {
+          const start = originalAppend.call(this, 'compaction/start', {
+            compactionId: 'focus-standalone-compaction',
+            turn: null,
+          })
+          // The FAILURE's first line is the bounded collapsed preview and is
+          // also what the dock echo repeats; the diagnostic BODY marker lives
+          // only in the summary text, so neither the collapsed head nor the
+          // dock notification can satisfy the "detail is open" assertion.
+          originalAppend.call(this, 'compaction/summary', {
+            compactionId: 'focus-standalone-compaction',
+            summary: [{
+              type: 'text',
+              text: 'Standalone maintenance diagnostics\nSTANDALONE-DETAIL-MARKER the maintenance summary body stays independently operable.',
+            }],
+            shadowedSeqs: [0],
+            shadowedTokenCount: 10,
+          })
+          originalAppend.call(this, 'compaction/end', {
+            compactionId: 'focus-standalone-compaction',
+            turn: null,
+            error: 'Idle maintenance transaction failed',
+          })
+          note({ kind: 'standalone.injected', startTime: (start as { readonly time?: unknown }).time })
+        }, 100)
+      }
+      return result
+    }
+    restoreSessionAppend = () => { sessionPrototype.append = originalAppend }
   }
   if (scenarioName === 'question') {
     const sessionPrototype = Session.prototype as unknown as {

@@ -189,7 +189,7 @@ function makeRunner(
       }
     },
     backendKind,
-    hostShellCompletion: { pathAuthority: 'client', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     subscribeSessionScopeInvalidation: () => () => {},
     listScopedCommands: () => [],
@@ -320,8 +320,13 @@ test('/footer deeplinks into the same lease, edits and saves through the one Foo
   assert.equal(h.app.getFooterMode(), 'custom', 'the runtime applies the persisted layout')
   assert.match(h.view(), /Settings · Appearance · Rows/u,
     'the SAME lease returns to the Appearance Rows after the page completes')
-  assert.match(h.view(), /Configure footer layout…\s+custom · 2 rows/u,
-    'the source row re-reads the authoritative custom layout')
+  // The frozen row summary keeps a real 2-cell gap, so the 42-cell Rows pane
+  // may ellipsize this summary; the Detail's Value fact carries the complete
+  // authoritative layout in the SAME frame.
+  assert.match(h.view(), /Configure footer layout…\s+custom · 2 ro/u,
+    'the source row re-reads the custom layout within its 2-cell gap')
+  assert.match(h.view(), /Value\s+custom · 2 rows/u,
+    'the Detail keeps the complete authoritative layout')
   assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease,
     'the page open/save/close cycle never replaced the Settings lease')
   assert.doesNotMatch(h.view(), /Select row to edit/u, 'the page is gone; no overlay was stacked')
@@ -333,7 +338,7 @@ test('browsing and Esc write nothing; a compact Confirm persists both modes and 
   const h = setup({ fixture })
   await h.invoke('settings')
   await frames(h.vt)
-  for (let step = 0; step < 5; step += 1) await press(h.vt, '\x1b[B') // About -> General -> ... -> Appearance
+  for (let step = 0; step < 5; step += 1) await press(h.vt, '\x1b[B') // About -> Host -> ... -> Appearance
   await press(h.vt, '\r')
   await press(h.vt, '\x1b[B')
   await press(h.vt, '\x1b[B')
@@ -360,7 +365,7 @@ test('an unreadable USER footer layer refuses the mode write with zero calls', a
   const h = setup({ fixture, rawUnavailable: true })
   await h.invoke('settings')
   await frames(h.vt)
-  for (let step = 0; step < 5; step += 1) await press(h.vt, '\x1b[B') // About -> General -> ... -> Appearance
+  for (let step = 0; step < 5; step += 1) await press(h.vt, '\x1b[B') // About -> Host -> ... -> Appearance
   await press(h.vt, '\r')
   await press(h.vt, '\x1b[B')
   await press(h.vt, '\x1b[B')
@@ -380,7 +385,7 @@ test('the Footer mode writer seeds a custom layout and persists the restart fall
   const h = setup({ fixture })
   await h.invoke('settings')
   await frames(h.vt)
-  for (let step = 0; step < 5; step += 1) await press(h.vt, '\x1b[B') // About -> General -> ... -> Appearance
+  for (let step = 0; step < 5; step += 1) await press(h.vt, '\x1b[B') // About -> Host -> ... -> Appearance
   await press(h.vt, '\r') // rows
   await press(h.vt, '\x1b[B') // Icon style
   await press(h.vt, '\x1b[B') // Status line mode
@@ -986,7 +991,7 @@ test('a stored command-mode footer is reported as manual and never offered as a 
   await h.invoke('settings')
   await frames(h.vt)
   // Appearance -> Status line mode.
-  for (let step = 0; step < 5; step += 1) await press(h.vt, '\x1b[B') // About -> General -> ... -> Appearance
+  for (let step = 0; step < 5; step += 1) await press(h.vt, '\x1b[B') // About -> Host -> ... -> Appearance
   await press(h.vt, '\r')
   await press(h.vt, '\x1b[B')
   await press(h.vt, '\x1b[B')

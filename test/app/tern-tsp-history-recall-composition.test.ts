@@ -46,6 +46,7 @@ import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { historyFilePath, loadHistoryRecords } from '../../src/client/history/store.ts'
 import { FileHistorySearchSource } from '../../src/client/history/search.ts'
+import { createInputMemoryRecall, type InputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
 import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
@@ -161,6 +162,7 @@ interface ChainHarness {
   readonly historyOwner: ReturnType<typeof createInputHistory>
   readonly file: string
   readonly writes: Array<{ sessionId: string; message: unknown }>
+  readonly acceptances: string[]
   readonly submits: Array<{ text: string; request: string; token: number | undefined }>
   readonly images: DraftImageStore
   readonly rawLines: () => readonly string[]
@@ -186,6 +188,7 @@ function rowsOf(home: string) {
 async function mountChain(
   life: import('../support/temp-lifecycle.ts').TestLifecycle,
   home: string,
+  inputRecall?: InputMemoryRecall,
 ): Promise<ChainHarness> {
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -266,6 +269,7 @@ async function mountChain(
   let controller!: ReturnType<typeof createSubmissionController<AgentLike>>
   let historyOwner!: ReturnType<typeof createInputHistory>
   const writes: Array<{ sessionId: string; message: unknown }> = []
+  const acceptances: string[] = []
   const submitting: Array<{ text: string; request: string; token: number | undefined }> = []
   let mountedRenderer: TspRenderer | undefined
   const rendererMount: SurfaceRendererMount = {
@@ -273,6 +277,7 @@ async function mountChain(
       mountedRenderer = mountTspRenderer(session, {
         copyVisual: async () => false,
         requestExit: () => {},
+        ...(inputRecall === undefined ? {} : { inputRecall }),
       })
       mountedRenderer.bindStatusReader(statusReader)
       mountedRenderer.bindImages(binding)
@@ -287,6 +292,12 @@ async function mountChain(
         submitting.push({ text, request: String(request), token: scopeToken })
         controller.submit(text, request, scopeToken)
       },
+      // The Split Client's held-composer admission is the production TSP path.
+      // Keep the older Direct token-chain cases on their existing legacy entry.
+      ...(inputRecall === undefined ? {} : {
+        beginComposerSubmission: (text: string, request: ComposerSubmitRequest | 'steer', scopeToken?: number) =>
+          controller.beginComposerSubmission(text, request, scopeToken),
+      }),
       onExit: () => {},
       shouldRememberInput: (text: string) => !draftHasAttachments(text, images, files)
         && (pendingPastedPath === undefined || !text.includes(pendingPastedPath)),
@@ -300,6 +311,7 @@ async function mountChain(
     iconStyle: 'emoji',
     displayState: { preset: 'compact' },
     historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
+    ...(inputRecall === undefined ? {} : { inputRecall }),
     readImage: () => Promise.reject(new Error('not exercised')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
@@ -353,8 +365,15 @@ async function mountChain(
     notify: () => {},
     refuseByTransitionFence: (text) => { draft = mergeDraft(draft, text) },
     prepareMessage: async (text, requestId) => preparePrompt(SESSION_ID, text, { images, files }, requestId),
-    prompt: async (sessionId, message) => {
+    prompt: async (sessionId, message, options) => {
       writes.push({ sessionId, message })
+      // The declared Host stand-in fires the REAL writer acceptance seam. A
+      // committed Promise alone is intentionally not acceptance authority.
+      if (options?.onAccepted !== undefined) {
+        const requestId = `tsp-recall-request-${writes.length}`
+        acceptances.push(requestId)
+        options.onAccepted(requestId)
+      }
       return { kind: 'committed', value: undefined }
     },
   }
@@ -461,6 +480,7 @@ async function mountChain(
     historyOwner,
     file,
     writes,
+    acceptances,
     submits: submitting,
     images,
     setPendingPastedPath: (path) => { pendingPastedPath = path },
@@ -766,6 +786,75 @@ test('an in-flight pasted path blocks the browse without writing a row or losing
     await h.key(UP)
     assert.deepEqual(h.editor(), { text: 'a plain row', cursor: 0 },
       'the same key recalls once the read settled and the gate opened')
+  } finally {
+    await h.dispose()
+    await h.session.close()
+  }
+})
+
+test('borrowed Directory recall keeps the normal placeholder, restores the browse draft on revoke and yields to accepted own input', async (t) => {
+  const life = testLifecycle(t)
+  const home = life.tempDir('pi-tui-tsp-recall-directory-')
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: SESSION_ID })
+  const h = await mountChain(life, home, recall)
+  const borrowed = 'borrowed peer prompt for the TSP composer'
+  const own = 'main own accepted prompt for the TSP composer'
+  const placeholder = (): string => String(
+    wireNodes(h.tern.pane).find(node => node.id === 'dock.composer')?.p.placeholder ?? '',
+  )
+  try {
+    h.surface.display.beginInputHistoryScope(SESSION_ID)
+    recall.applyDirectory([
+      { sessionId: 'peer-session', messageId: 'peer-message', firstEventSeq: 1, text: borrowed },
+    ], SESSION_ID, home)
+    h.surface.display.reseedInputRecall()
+    assert.equal(placeholder(), 'Message', 'borrowing keeps the normal TSP editor placeholder')
+    assert.deepEqual(h.editor(), { text: '', cursor: 0 }, 'the borrowed seed does not overwrite the draft')
+    assert.deepEqual(recall.snapshot(), [borrowed])
+
+    const priorDraft = 'browse before draft'
+    await h.type(priorDraft)
+    h.tern.input.type('\u001b[D'.repeat(5))
+    const priorCursor = priorDraft.length - 5
+    await waitUntil('the prior draft has a non-zero exact cursor', () => h.editor().cursor === priorCursor)
+
+    await h.key(UP)
+    await waitUntil('the first real TSP ↑ reaches the logical-line boundary', () => h.editor().cursor === 0)
+    await h.key(UP)
+    await waitUntil('the real TSP ↑ recalls the borrowed peer prompt', () => h.editor().text === borrowed)
+    recall.revokeDirectory()
+    h.surface.display.reseedInputRecall()
+    await waitUntil('same-owner revocation restores the exact browse draft and caret', () => {
+      const editor = h.editor()
+      return editor.text === priorDraft && editor.cursor === priorCursor
+    })
+    assert.equal(recall.takeReseedNeeded(), true, 'the empty owner requests one Session-only reseed')
+    assert.equal(recall.takeReseedNeeded(), false, 'the reseed request is consumed once')
+
+    // Clear the restored draft through the real composer port before
+    // exercising a fresh accepted-settlement borrow.
+    h.surface.composer.setDraft('')
+    await waitUntil('the composer is empty before the fresh borrow', () => h.editor().text === '')
+    recall.applyDirectory([
+      { sessionId: 'peer-session', messageId: 'peer-message', firstEventSeq: 1, text: borrowed },
+    ], SESSION_ID, home)
+    h.surface.display.reseedInputRecall()
+    assert.deepEqual(recall.snapshot(), [borrowed], 'the fresh borrow is installed before submission')
+
+    // The real TSP Enter reaches the real SubmissionController. Its accepted
+    // settlement must revoke the preference before recording the own occurrence.
+    await h.enter(own)
+    assert.deepEqual(h.acceptances, ['tsp-recall-request-1'], 'the real writer acceptance callback fired exactly once')
+    await waitUntil('accepted own input removes the borrowed root projection', () =>
+      recall.directoryPreference() === undefined
+      && recall.snapshot().length === 1
+      && recall.snapshot()[0] === own)
+    assert.deepEqual(h.editor(), { text: '', cursor: 0 }, 'the accepted settlement clears the composer')
+    await h.key(UP)
+    await waitUntil('the real TSP ↑ recalls the accepted own prompt', () => h.editor().text === own)
+    assert.equal(recall.snapshot().includes(borrowed), false, 'the peer row never survives as own recall')
+    assert.equal(h.writes.length, 1, 'browse and revoke dispatched no business prompt')
   } finally {
     await h.dispose()
     await h.session.close()

@@ -48,6 +48,14 @@ export type TranscriptContextForm =
 export interface TranscriptContextPresentation {
   /** The producer-declared form; undefined for unknown/legacy producers. */
   readonly form?: TranscriptContextForm
+  /**
+   * True when the logged source CONTAINED a `form` member, even when its value
+   * was unknown or non-string. `form` stays the recognized semantic value only;
+   * this presence fact lets a consumer distinguish "the producer omitted
+   * form" from "the producer declared something this version does not
+   * understand" without retaining raw foreign values. Presentation-only.
+   */
+  readonly formDeclared?: true
   /** The raw source `kind` (who produced it), when readable. */
   readonly sourceKind?: string
   /** The sending session for relay/notice forms, when present. */
@@ -55,14 +63,23 @@ export interface TranscriptContextPresentation {
   /** recall for a cross-session reference; inject for everything else. */
   readonly role: 'inject' | 'recall'
   /**
-   * Durable delivery provenance: this injected row entered the agent inbox as
-   * a `next-step` item during the SAME turn it materialized in (derived by the
-   * fold from the `agent/inbox/spliced` insert/claim identity chain). Only the
-   * three exact Working-delivery pairs may carry it — a producer-declared
-   * `tool-jobs` / `notice`, `agent-message` / `relay` or `subagent-settled` /
-   * `notice` row; every other
-   * source and every missing/foreign claim stays absent and therefore fails
-   * open (independent Context). Presentation-only — never a Session fact.
+   * The producer declared one COMPLETE replacement of the available-skills
+   * catalog: exact `kind:'skill-catalog'` + `form:'catalog'` + `update:true`,
+   * no `incomplete` member, and a readable `entries` array (each entry a real
+   * name string plus a description string; an empty array is a valid complete
+   * revoke). This is ONE source fact, never a carriage boolean: the
+   * presentation policy decides separately whether the row may trail an
+   * already-established Work. Presentation-only; no entries are copied.
+   */
+  readonly completeCatalogUpdate?: true
+  /**
+   * Pure positive delivery provenance: this injected row entered the agent
+   * inbox as a `next-step` item during the SAME open turn it materialized in
+   * (derived by the fold from the `agent/inbox/spliced` insert/full-drain
+   * claim identity chain and the actual `user/message` append). It is
+   * independent of the source/form/content — any proven delivery carries it.
+   * Missing means unproven (not "not delivered"). Presentation-only — never a
+   * Session fact; the structure policy decides actual carriage separately.
    */
   readonly sameTurnNextStep?: true
 }
@@ -213,6 +230,15 @@ export type TranscriptMessage =
     context?: true
     origin?: TranscriptSystemOrigin
     /**
+     * Presentation-only structured content of an injected Context row, when
+     * the producer's message really carried non-text blocks (currently the
+     * image-bearing `ptc-mode` Context). This is the SAME durable
+     * `event.data.content` array projected for display — never a new Session,
+     * Host or wire field; the flat `text` remains the search/preview
+     * projection and is not rewritten. Absent for every text-only Context.
+     */
+    content?: readonly ContentBlock[]
+    /**
      * Presentation-only provenance for an injected Context row: the
      * producer-declared form, the raw source kind and a relay/notice
      * sender. Never part of the semantic class — `context` stays the
@@ -233,7 +259,18 @@ export type TranscriptMessage =
    */
   | {
     kind: 'compaction'
-    turn: number
+    /**
+     * The model-turn ownership ADMITTED when this row first became visible:
+     * the official `compaction/start` (or end-only) durable `data.turn` when
+     * it is a safe non-negative integer. Absent for a standalone transaction
+     * (`turn: null`) AND for an unprovable summary-first/legacy fragment — the
+     * card then belongs to no model turn's display region. Official `null` and
+     * unknown are the same PRESENTATION fact here (neither admits a numeric
+     * owner) without a second transaction-owner ledger. Zero is a legal owner;
+     * never test truthiness. This is FIRST-ADMISSION ownership, not a
+     * maintenance lock: later id-matched events never re-home the row.
+     */
+    turn?: number
     /** The summary body (markdown), filled when compaction/summary lands. */
     text: string
     /** Shadowed history items (the shadowedSeqs count). */
@@ -438,6 +475,12 @@ export interface MutableTurnActivity {
    * OLDER confirmed step is ignored (the slot shows the latest
    * intermediate) and never resurrects a candidate (review finding). */
   confirmedSteps: Set<number>
+  /** Every Assistant step the Fold has authoritatively seen become
+   * INTERMEDIATE: a real tool/call or step boundary after its settlement, or
+   * a later output that confirmed its streaming candidate. This is the
+   * Pending-Final/Intermediate fact the Focus projection reads; presentation
+   * row kind/order is never this authority. */
+  intermediateAssistantSteps: Set<number>
   /** Every step whose output was AUTHORITATIVELY settled by an
    * assistant/message: a later text-delta for it is a replay artifact and
    * is ignored — it must never corrupt the settled preview (review

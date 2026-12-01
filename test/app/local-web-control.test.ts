@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -21,6 +21,7 @@ import {
   inspectInstalledProfileScope,
   LOCAL_PROTOCOL,
   LocalScopeError,
+  materializeBuild,
   type LocalScope,
 } from '../../src/app/remote-process/local-scope.ts'
 import type { DaemonControlProfile } from '../../src/app/remote-process/local-daemon-control.ts'
@@ -61,7 +62,7 @@ function fixture(t: TestContext): Fixture {
     packageRoot,
     dshVersion: DSH_VERSION,
   }
-  const scope = inspectInstalledProfileScope({ dshHome: home, profileDir, packageRoot, dshVersion: DSH_VERSION })
+  const scope = materializeBuild(inspectInstalledProfileScope({ dshHome: home, profileDir, packageRoot, dshVersion: DSH_VERSION }), packageRoot)
   return { profile, scope }
 }
 
@@ -174,8 +175,9 @@ function assertSingleLine(text: string): void {
 
 // ── status ────────────────────────────────────────────────────────────────
 
-test('status prints exactly one legal state and keeps the authenticated Cookie in memory', async (t) => {
+test('status reaches the authenticated handler with a broken noncritical payload', async (t) => {
   const fx = fixture(t)
+  symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const server = await startServer(t, successState(UUID, 'disabled'))
   const record = recordOf(fx.scope, server.origin)
   const result = await run(fx, record, 'status')
@@ -517,30 +519,50 @@ test('open reports a spawn error as BROWSER_LAUNCH_UNAVAILABLE without argv', as
   assert.doesNotMatch(result.stderr, /ENOENT|token|xdg-open/u)
 })
 
-test('open reports an immediately observable non-zero opener exit as a failure', async (t) => {
+test('open reports non-zero opener exit, waiting for Windows even beyond the POSIX observation window', async (t) => {
   const fx = fixture(t)
   const server = await startServer(t, { status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: `${'http://127.0.0.1:4444'}/?token=x` }) })
   const realUrl = `${server.origin}/?token=opaque`
   server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
-  class FakeChild extends EventEmitter {
-    unref(): void {}
+  const systemRoot = process.env.SystemRoot
+  if (systemRoot === undefined) process.env.SystemRoot = 'D:\\Windows'
+  t.after(() => { if (systemRoot === undefined) delete process.env.SystemRoot })
+  for (const platform of ['linux', 'win32'] as const) {
+    let detached: boolean | undefined
+    let unrefs = 0
+    class FakeChild extends EventEmitter {
+      unref(): void { unrefs += 1 }
+    }
+    const fakeSpawn = ((_command: string, _args: readonly string[], options: { detached?: boolean }) => {
+      detached = options.detached
+      const child = new FakeChild()
+      setImmediate(() => {
+        child.emit('spawn')
+        if (platform === 'win32') {
+          // Deliver exit after the old zero-length POSIX observation timer would settle.
+          setTimeout(() => child.emit('exit', 3, null), 0)
+        } else {
+          child.emit('exit', 3, null)
+        }
+      })
+      return child
+    }) as unknown as typeof import('node:child_process').spawn
+    const result = await run(fx, recordOf(fx.scope, server.origin), 'open', {
+      deps: { platform, spawn: fakeSpawn, openerWaitMs: 0 },
+    })
+    assert.equal(result.code, 4)
+    assert.equal(result.stdout, '')
+    assert.match(result.stderr, /BROWSER_LAUNCH_UNAVAILABLE/u)
+    assert.equal(detached, platform !== 'win32')
+    assert.equal(unrefs, platform === 'win32' ? 0 : 1)
   }
-  const fakeSpawn = (() => {
-    const child = new FakeChild()
-    setImmediate(() => { child.emit('spawn'); child.emit('exit', 3, null) })
-    return child
-  }) as unknown as typeof import('node:child_process').spawn
-  const result = await run(fx, recordOf(fx.scope, server.origin), 'open', { deps: { spawn: fakeSpawn } })
-  assert.equal(result.code, 4)
-  assert.equal(result.stdout, '')
-  assert.match(result.stderr, /BROWSER_LAUNCH_UNAVAILABLE/u)
 })
 
 // ── unsupported platform ───────────────────────────────────────────────────
 
-test('a non-Linux/macOS platform fails closed with exit 3', async (t) => {
+test('a genuinely unsupported platform fails closed with exit 3', async (t) => {
   const fx = fixture(t)
-  const result = await runLocalWebControl({ verb: 'status' }, fx.profile, { platform: 'win32' })
+  const result = await runLocalWebControl({ verb: 'status' }, fx.profile, { platform: 'aix' })
   assert.equal(result.code, 3)
   assert.equal(result.stdout, '')
   assert.match(result.stderr, /UNSUPPORTED_PLATFORM/u)

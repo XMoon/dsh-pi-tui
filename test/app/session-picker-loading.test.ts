@@ -125,6 +125,7 @@ function harness(
     get defaultIntentOutcome() { return undefined },
     ...sessionScopeFacts(() => state.agent, () => 1),
     sessionPolicy: unconfiguredSessionPolicyPort(),
+    sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
     ...(nativePresentation === undefined ? {} : { sessionBrowserPresentation: nativePresentation }),
     get currentSessionId() { return state.agent?.session.id },
@@ -160,7 +161,7 @@ function harness(
     commandRegistry: ctx.get('commands') as never,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     requestExit: () => {},
     cwd: '/ws',
     sessionCwd: () => '/ws',
@@ -835,7 +836,8 @@ test('Enter on the current Session row returns without starting a switch', async
 
   await h.runSessions()
   await waitUntil(() => h.view().includes('otherrow'))
-  assert.ok(h.view().includes('● currentr'), 'the captured current Session carries the marker')
+  assert.ok(h.view().includes('currentr') && h.view().includes('[current]'),
+    'the captured current Session carries the title-first identity and the [current] chip')
   assert.ok(h.view().includes('Return [Enter]'), 'the current row advertises its real Return verb')
   h.vt.sendInput('\r')
   await h.vt.waitForRender()

@@ -25,7 +25,7 @@ import type { WorkspaceBrowserRow } from './session-workspace-view.ts'
 export type PiTuiWorkspaceTreeRow =
   | WorkspaceBrowserRow
   | { readonly kind: 'addDirectory'; readonly id: 'action:add-directory' }
-  | { readonly kind: 'newSession'; readonly id: string; readonly workspaceId: string }
+  | { readonly kind: 'newSession'; readonly id: string; readonly workspaceId: string; readonly current: boolean }
 
 /** The ONE root Add directory row id. */
 export const ADD_DIRECTORY_ROW_ID = 'action:add-directory' as const
@@ -38,6 +38,10 @@ export interface PiTuiWorkspaceTreeInput {
   readonly canAddDirectory: boolean
   /** The real command-owned Session create entry of this open. */
   readonly canNewSession: boolean
+  /** The proved official Workspace that uniquely contains a hidden quiet
+   *  current blank Session. Only the existing New row of THAT Workspace may
+   *  carry the Current marker; it adds no row and no extra action. */
+  readonly currentQuietBlankWorkspaceId?: string
 }
 
 /** Project the shared visible tree into the PiTUI tree. */
@@ -58,6 +62,7 @@ export function projectPiTuiWorkspaceTree(
       kind: 'newSession',
       id: `action:new-session:${row.workspaceId}`,
       workspaceId: row.workspaceId,
+      current: input.currentQuietBlankWorkspaceId === row.workspaceId,
     })
   }
   return rows

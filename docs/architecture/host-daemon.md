@@ -9,23 +9,39 @@ backend selection and Client detach contract remain in
 
 The basic daemon is an independent Host process. A public `daemon` cold start
 that finds no reusable authenticated Host brings one up without requiring any
-system service manager; the profile-scoped manager facts decide only OS
-supervision, never the Host business services, the authenticated carrier, the
-Session/Writer authority or readiness. Linux supports the verified systemd user
-unit; macOS supports an explicit user-level launchd LaunchAgent when one is
-installed for this Profile. Both managers are optional: with no installed
-service definition a cold start keeps the basic detached Host. Windows is not a
-supported Daemon platform in this contract.
+system service manager. Manager facts govern only OS supervision, never Host
+business services, the carrier or Session/Writer authority. Linux supports
+optional systemd user supervision with native enablement default-off; macOS supports an explicit user-level launchd LaunchAgent. Windows keeps
+the independent process and adds an explicit login-only Task Scheduler task;
+that task is not Host supervision and never restarts the Host after an abnormal
+exit. The supported platform domain, kernel seats,
+authenticated carrier and attachment lifetime are defined by
+[the Host transport contract](./host-client.md#split-process-local-host-transport).
+The [daemon management commands](#daemon-management-commands) own the platform
+verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.md).
 
 - **Manager vs. authentication authority.** The manager answers "how is the Host
   OS process supervised", never "is a Host ready". When a live Host is already
   reusable it is authenticated and reused before any manager work; the manager
   never replaces, adopts, kills or migrates a live Host (including a compatible
-  different build or one without a product service definition). Readiness remains the official
-  `/connect` Cookie + authenticated identity echo + `/proc` starttime handshake.
+  different build or one without a product service definition). Readiness requires
+  the full
+  [authenticated Host identity handshake](./host-client.md#split-process-local-host-transport),
+  not a manager observation.
   A systemd `ActiveState=active` / `systemctl start` returning 0, or a launchd
   job whose `launchctl print` reports `state = running` / `kickstart` returning
-  0, is only a submitted request, never `Ready`.
+  0, is only a submitted request, never `Ready`. A native
+  `UnitFileState=enabled` is an install-state fact, not Host readiness, proof of
+  automatic startup or permission to stop the Host; `enable`/`disable` submit
+  one native request and do not start, stop or rewrite a definition.
+- **Windows is process-only, plus an explicit login-only task.** Its Host seat
+  follows the Host transport contract above; its separate admin seat and
+  per-instance stop Event follow the management contract below. The one native
+  Scheduled Task is only a logon-start request: it is never a
+  supervision/readiness authority, never creates `manager=task-scheduler`, and
+  never restarts a Host. `daemon install --autostart` registers it and
+  `daemon uninstall` queries the exact task; no other Windows management verb
+  (`status`, `start`, `stop`, `restart`, `logs`) queries it.
 - **The installed service definition is the ONLY manager-IO admission.** A
   public cold start first authenticates and reuses a live Host. Only when it
   must start one does it inspect whether THIS Profile has an installed service
@@ -33,15 +49,22 @@ supported Daemon platform in this contract.
   detached Host spawn with no user-manager probe and no
   `systemctl`/`launchctl` invocation at all, so a missing, broken or absent
   user manager cannot affect the basic daemon. An installed Linux unit must be
-  loaded by the real manager with this Profile's metadata and
-  canonical `FragmentPath`; a historical install build is an `other-build`
-  diagnostic, never a start refusal. It is then started through exactly one
-  `systemctl --user start <verified-name>`. An installed macOS LaunchAgent must
+  loaded by the real manager with this Profile's identity metadata and
+  canonical `FragmentPath`. Existing definitions are executed as written:
+  `install`, `start` and `restart` never rewrite their bytes or drop-ins and
+  never perform historical generated-entry/build migration. Linux user edits
+  require the user to run `systemctl --user daemon-reload`. The unit is then
+  started through exactly one `systemctl --user start <verified-name>`. An installed macOS LaunchAgent must
   be loaded by the real `gui/<uid>` launchd domain with this Profile's metadata,
   the three official profile environment anchors and a printed source file that
   is the canonical target of the exact plist path; it is started through
-  `bootstrap` (only when not loaded) and one `kickstart`. A manager error, an
-  unloaded service, a foreign source or a conflicting loaded definition is a
+  `bootstrap` (only when not loaded) plus, only while the loaded job stays
+  provably PID-less idle, one `kickstart`; an already submitted native start is
+  left to the authenticated readiness wait. Managed start/restart
+  does not preflight the current CLI package root, Node or `dist` against the
+  user's command: the manager executes the real definition and the authenticated
+  Host proves the result. A manager error, an unloaded service, a foreign source
+  or a conflicting loaded definition is a
   hard `HOST_MANAGER_START_FAILED` /
   `HOST_MANAGER_UNIT_CONFLICT` and never degrades to a detached process.
 - **Public vs. internal start boundary.** Only the real public surface launch —
@@ -52,15 +75,17 @@ supported Daemon platform in this contract.
   definition.
 - **User-owned unit identity.** The systemd user unit belongs to the user. Its
   identity is the exact profile unit name
-  (`dsh-pi-tui@<slug>-<scope prefix>.service`), the
-  `X-DshPiTuiOwner`, `X-DshPiTuiScopeId`, `X-DshPiTuiProfileIdentity` and
-  `X-DshPiTuiInstallBuild` metadata, and the running manager's canonical
-  `FragmentPath` matching the canonical target of that profile unit path. The
-  target must be a readable regular file; an existing legal unit and a
-  user-created symlink to such a target are supported. `X-DshPiTuiInstallBuild`
-  records the install build the FILE was generated from; on Linux it is
-  provenance and an `other-build` diagnostic, never an admission that must equal
-  the currently installed build. The user's installer layout is not judged: an
+  (`dsh-pi-tui@<slug>-<scope prefix>.service`), `X-DshPiTuiOwner`, the FULL
+  `X-DshPiTuiScopeId`, and the running manager's canonical `FragmentPath`
+  matching the canonical target of that profile unit path. The target must be a
+  readable regular file; an existing legal unit and a user-created symlink to
+  such a target are supported. On both platforms fresh definitions write only
+  the Owner marker and full ScopeId (plus the macOS Label). Existing same-scope
+  definitions may retain retired `X-DshPiTuiProfileIdentity` and
+  `X-DshPiTuiInstallBuild`; their presence, absence and values are ignored, their
+  bytes are kept, and the current CLI manages them as-is. An older CLI may reject
+  definitions generated without those retired fields. The user's installer
+  layout is not judged: an
   existing unit/account directory may be 0755/0775, a
   legal directory symlink, a shared package store or a root-owned system install.
   Runtime directives — including `ExecStart`, `WorkingDirectory`, `Environment`,
@@ -77,28 +102,28 @@ supported Daemon platform in this contract.
   existing file (a foreign service), the install refuses before any write or
   reload. Only a cached `FragmentPath` that is definitively missing (ENOENT —
   an obsolete cache of a removed file) may be reloaded away; an inaccessible or
-  otherwise unresolvable loaded source stays refused. Any post-write failure (a rejected
-  reload, a unit the manager still reports `not-found`, a post-reload state
-  query that itself fails, or a `FragmentPath` that does not adopt the fresh
-  file) removes exactly the file this install
-  created, so a failed install never leaves a poisoned unit that blocks the
-  basic daemon. The post-write `daemon-reload` plus the manager's real
-  `LoadState`/`FragmentPath` are the load authority. The initial definition is
-  created atomically as 0600 with
-  no-overwrite, uses validated installation facts and minimal official
-  environment anchors, carries no token, Cookie, secret, one-shot backend
-  selector or qualification injection, and is never enabled, started, stopped or
-  restarted. A fresh unit launches the stable LEXICAL Profile entry
+  otherwise unresolvable loaded source stays refused. The initial definition is
+  created atomically as 0600 with no-overwrite, uses only the actual
+  Node/entry/official-anchor facts, stable-entry mapping and minimal official
+  environment anchors needed to render and launch it, and carries no token,
+  Cookie, secret, one-shot backend selector or qualification injection. A fresh default unit carries
+   `[Install] WantedBy=default.target`, but `install` never enables it: native
+   enablement stays default-off until an explicit `daemon enable`. Unrelated
+  `dist` payload and retired build metadata are not install admission. It is
+  never enabled, started, stopped or restarted. A fresh unit launches the stable
+  LEXICAL Profile entry
   (`<profile>/node_modules/@xmoon76/dsh-pi-tui/dist/local-host.mjs`) after
   proving that path resolves to the current official install, so the generated
   file does not freeze a physical package-store path. A same-identity unit is
-  reused without restoring runtime defaults and without being rewritten — for a
-  historical install build too. A FRESHLY created unit always gets exactly one
+  reused without restoring runtime defaults and without being rewritten. A FRESHLY created unit always gets exactly one
   `daemon-reload` BEFORE any cached `LoadState`/`FragmentPath` check (even when
   the manager still caches an older definition at the same path), so a later
-  `start` can never dispatch a stale `ExecStart`; if that reload fails, the
-  freshly created file is removed so a retry is a fresh install rather than a
-  silent reuse of the cached unit. An existing loaded same-identity unit is not
+  `start` cannot dispatch a stale `ExecStart`. Only the post-reload
+  `LoadState`/`FragmentPath` proves the load. A rejected reload, failed
+  verification, `not-found` or foreign `FragmentPath` requires rollback of
+  exactly the file this install created; a failed rollback is reported as
+  failure, never silent reuse or removal of a replacement. An existing loaded
+  same-identity unit is not
   reloaded on reinstall, while an existing verified unit the manager has not
   loaded gets that one reload before `FragmentPath` verification. A foreign
   identity or mismatched canonical `FragmentPath` is
@@ -108,12 +133,9 @@ supported Daemon platform in this contract.
 - **User-owned macOS LaunchAgent identity.** The LaunchAgent belongs to the
   user. Its identity is the exact label `com.xmoon.dsh-pi-tui.<scope-prefix>`
   and the regular, non-symlink file
-  `<account-home>/Library/LaunchAgents/<label>.plist`; the file must carry the
-  `X-DshPiTuiOwner`, `X-DshPiTuiScopeId`, `X-DshPiTuiProfileIdentity` and
-  `X-DshPiTuiInstallBuild` metadata and the current file `(dev,ino,content)`.
-  The `X-DshPiTuiInstallBuild` value is a recorded provenance fact, not the
-  owner: a plist generated by an older installed build of the SAME Profile is
-  still this Profile's own LaunchAgent. The account home is the OS account
+  `<account-home>/Library/LaunchAgents/<label>.plist`; the file must carry
+  `X-DshPiTuiOwner`, the FULL `X-DshPiTuiScopeId` and the current file
+  `(dev,ino,content)`. The account home is the OS account
   home, never `$HOME`/`DSH_HOME`. A live job is attributed only when
   `launchctl print` reports a `LaunchAgent` whose `path` is the canonical
   target of that exact file, whose three official profile environment anchors
@@ -127,53 +149,56 @@ supported Daemon platform in this contract.
   manager call: a changed file or job is refused before bootstrap, kickstart,
   bootout or unlink. The default job is created with `RunAtLoad=false` and
   `KeepAlive=false`: installation never enables login startup and launchd never
-  auto-restarts the Host after a crash. The two private launchd logs are the
+  auto-restarts the Host after a crash. A FRESH definition installed with the
+  explicit `daemon install --autostart` opt-in instead carries
+  `RunAtLoad=true` and `KeepAlive={SuccessfulExit=false}`, so launchd — not the
+  product — owns the login-time start, the initial load-start, abnormal-exit
+  restart, throttling and any user override; the product never rewrites those
+  keys in an existing definition. The two private launchd logs are the
   DEFAULT sinks; a stopped/unloaded plist does not govern an independent Host.
-- **Explicit macOS installation and reuse.** `daemon install` writes only the
-  account-home LaunchAgent plist, atomically as 0600 and never overwriting an
-  existing file; it requires a queryable `gui/<uid>` domain and a same-label job
+- **Explicit macOS installation and reuse.** `daemon install` is the ONLY path
+  that writes this Profile's LaunchAgent service definition, atomically as 0600
+  and never overwriting an existing file; it requires a queryable `gui/<uid>`
+  domain and a same-label job
   that is not loaded from another source, and it never `bootstrap`s,
-  `kickstart`s, enables or restarts a job, creates the profile runtime scope or
-  migrates a running independent Host. A FRESH plist names the stable lexical
+  `kickstart`s, enables or restarts a job, or migrates a running independent
+  Host. Only a FRESH definition requested with `--autostart` prepares this
+  Profile's private runtime scope and the two default log sinks before the
+  definition is published, because the login-startup job cannot create them
+  itself; a plain install and every existing-definition reuse create no scope.
+  A fresh `--autostart` install is still install-only: it does not load or start
+  the Host now, and reusing an existing definition with the flag preserves its
+  bytes and adds one stderr note instead of changing its policy.
+  A FRESH plist names the stable lexical
   entry `<profileDir>/node_modules/@xmoon76/dsh-pi-tui/dist/local-host.mjs`,
   which survives an official profile package upgrade; the resolver proves that
   named entry resolves to the very same physical Host entry the official
   profile facts name and that the nearest manifest above it is this installed
-  product package. An existing same-identity plist is reused byte-for-byte,
-  regardless of its recorded install build; a foreign identity, symlink, other
-  scope/profile or foreign loaded job is refused. `daemon start` proves the
-  captured file identity and the three profile launch anchors before any
-  `bootstrap`, then executes the user's launchd configuration as written: a
-  custom program that never becomes a real authenticated Host fails truthfully
-  with no detached fallback, and no user runtime directive is defaulted or
-  rewritten. A verified loaded-but-IDLE job (no PID) is unloaded and
-  re-bootstrapped from the CURRENT on-disk plist before it is started, so an
-  off-disk user edit is the definition launchd executes; a `spawn scheduled` or
-  otherwise unconfirmed transition is refused and a running PID is never
-  touched. An explicit cold `daemon start` or `restart` may apply ONE bounded
-  migration to a plist whose decoded `ProgramArguments` is exactly this
-  product's historical two-string generated block (node executable plus an
-  installed product `dist/local-host.mjs` of this Profile). Provenance is
-  proven only when the old package lives under THIS Profile's own
-  `node_modules` layout (hoisted or `node_modules/.pnpm/<pkg>@<ver>_<hash>`),
-  is still readable, and its computed build identity equals the plist's
-  recorded `X-DshPiTuiInstallBuild`. A pruned old package, an external
-  readable store and a pin to another Profile/build cannot prove provenance
-  and stay `user-managed`. When proven, only that decoded second entry becomes
-  the current stable named entry and, when the entry actually migrates, the
-  adjacent generated `X-DshPiTuiInstallBuild` value is updated; every other
-  byte, comment, extra key and user-customized argv is preserved. A
-  user-customized argv, a restructured XML, a binary plist or an unrecognized
-  shape is never rewritten. `daemon install` itself never
-  migrates or rewrites a plist. `daemon uninstall` removes only that verified
+  product package. An existing same-identity plist is reused byte-for-byte; a
+  foreign identity, symlink, other scope/profile or foreign loaded job is
+  refused. `daemon start` proves the captured file identity and the three
+  profile launch anchors before any `bootstrap`, then executes the user's
+  launchd configuration as written: a custom program that never becomes a real
+  authenticated Host fails truthfully with no detached fallback, and no user
+  runtime directive is defaulted or rewritten. A verified loaded-but-IDLE job
+  (`not running`, no PID) is unloaded and re-bootstrapped from the CURRENT
+  on-disk plist before it is started, so an off-disk user edit is the definition
+  launchd executes. A real PID or launchd's own `spawn scheduled` transition is
+  already a submitted start request: it is left to the authenticated readiness
+  wait and never booted out, re-bootstrapped or kickstarted again, while any
+  other unconfirmed state is refused. `daemon install` never migrates or
+  rewrites a plist.
+  `daemon uninstall` removes only that verified
   plist and, when the job is loaded from it, `bootout`s only that verified job
   whose process identity is proven by the authenticated Host record; a
   running/starting job without that proof is refused. It keeps the private
   logs, Sessions, Workspace and credentials, and leaves a running independent
   Host untouched.
 - **Stop/log ownership.** An independent Host writes its private `host.log` and
-  has no periodic auto-restart (only an explicitly enabled manager restarts a
-  supervised Host; the default macOS LaunchAgent does not). Host stop remains
+  has no periodic auto-restart. A supervised Host restarts only per its own
+  configured native policy — the LaunchAgent's `KeepAlive` and the systemd
+  unit's `Restart` — which is independent of login enablement and of whether
+  this product generated the definition. Host stop remains
   the Host's own `runProfile` shutdown owner; the manager only sends the OS
   signal (`systemctl stop` or a verified `launchctl bootout`), and a Client
   exit/crash never stops the Host. A running/starting launchd job without an
@@ -181,11 +206,30 @@ supported Daemon platform in this contract.
   `stop`/`restart`/`uninstall` never boot it out or replace it; only a
   not-running, PID-less loaded definition is safe to unload.
 
+## Host startup environment
+
+The real Linux/macOS Host entry performs ONE startup environment bootstrap
+before the official profile boot snapshots `process.env`: it appends the
+common user and platform tool directories that already exist (the user home's
+`.local/bin` and `bin`, the mise/asdf shims, the Cargo/Go/Volta/Bun/pnpm
+directories and the platform package-manager plus system directories) to the
+PATH inherited from the OS manager or the detached launcher. The inherited PATH
+keeps its exact bytes and order, so an explicitly configured service PATH keeps
+precedence and a same-name system tool may win; only `process.env.PATH`
+changes, no shell, Client or Profile environment is imported, and the service
+definition, manager identity and other environment variables are untouched.
+`DSH_PI_TUI_HOST_PATH_MODE=inherit` in the ACTUAL Host environment disables the
+augmentation completely; unset or `augment` is the default, and any other value
+is a fixed startup failure. The bootstrap runs once on a Linux/macOS Host cold
+start (systemd, launchd, detached and internal process qualification); Direct,
+Client and Windows paths never run it, and a candidate directory that appears
+later requires a Host restart to be adopted.
+
 ## Host log emission contract
 
 The Host process owns the bytes written to its stdout/stderr sinks; `daemon
-logs` only selects and sanitizes one proven source (see the logs bullet below)
-and never filters, parses or rewrites record content.
+logs` only reads, bounds and sanitizes fixed diagnostic sources (see the logs
+bullet below) and never filters, parses or rewrites record content.
 
 - By default a Host writes a SMALL human-readable production stream: one
   `dsh-pi-tui host: ready (profile=<profile>, pid=<pid>)` line at Ready, one
@@ -214,7 +258,7 @@ and never filters, parses or rewrites record content.
 
 ## Daemon management commands
 
-`dsh --profile pi-tui daemon status|start|stop|restart|logs|install|uninstall` is the ONE
+`dsh --profile pi-tui daemon status|start|stop|restart|logs|install|uninstall|enable|disable` is the ONE
 public management grammar. It is nested under the existing command, needs no
 interactive TTY, and operates on the official `profileContext` Profile alone: the
 `DSH_PI_TUI_BACKEND` environment value, the persisted `tui-startup.backend` value
@@ -222,14 +266,29 @@ and the current terminal state never select, block or redirect a management
 command. A management command publishes one typed intent to the same
 `tuiDaemonStartup` service and the same launcher row; it resolves no Client
 artifact, opens no Direct/Remote TUI, creates no Session/Agent/Writer and starts
-no Host unless `start`/`restart` asks for one. The verbs are supported on Linux
-and macOS. Linux attributes OS supervision through the verified systemd user
-unit; macOS attributes it through an explicit user-level launchd LaunchAgent
-when this Profile has one installed, and otherwise manages the independent Host
-process. Neither platform requires a service manager for the basic daemon. On
-macOS the supported domain is the current user's `gui/<uid>` domain: system
-LaunchDaemons, `sudo`, login items and automatic `enable`/`disable` are not
-used. `--help` provides neither startup service.
+no Host unless `start`/`restart` asks for one. `status`, `start`, `stop`,
+`restart` and `logs` are supported on Linux, macOS and Windows. Linux attributes
+OS supervision through the verified systemd user unit; macOS attributes it
+through an explicit user-level launchd LaunchAgent when this Profile has one
+installed, and otherwise manages the independent Host process. Windows has no
+service manager: every verified Host is `manager=process`; plain `install` is
+unsupported before any scope or manager work (exit 3), while
+`install --autostart` registers one explicit login-only Task Scheduler task and
+`uninstall` removes it. `enable`/`disable` remain unsupported on every non-Linux
+platform. The Windows login task is never queried by `status`/`start`/`stop`/
+`restart`/`logs`; only Task Scheduler owns that logon-start request. Linux
+`enable`/`disable` act on this Profile's already installed, manager-verified unit
+through one native `systemctl --user enable|disable` call; they neither
+start/stop a Host nor create or rewrite a definition, and require an existing
+owned unit (exit 3 otherwise). Neither POSIX platform requires a service manager
+for the basic daemon. `daemon install --autostart` is a fresh-definition option
+on macOS (launchd login + failure recovery) and Windows (login-only); on every
+other platform it is refused as unsupported (exit 3, empty stdout) before any
+scope, admin-seat or manager IO, and the Linux install-then-`enable` split
+remains the only systemd startup opt-in. On macOS the
+supported domain is the current user's `gui/<uid>` domain: system LaunchDaemons,
+`sudo`, login items and automatic `enable`/`disable` are not used. `--help`
+provides neither startup service.
 
 The exit and error taxonomy is fixed: `0` success (including a confirmed
 `stopped`, an idempotent stop and an uninstall with no owned unit), `2` CLI usage,
@@ -239,34 +298,29 @@ an unavailable log source, `5` busy/timeout/transition-uncertain. Errors print
 argv, absolute private paths, Cookies, tokens and Host URLs never reach
 stdout/stderr.
 
-### Headless Web CLI
-
-`dsh --profile pi-tui web status|enable|disable|url|open` is the ONE headless
-Web control grammar. It is nested under the same command, needs no interactive
-TTY, publishes one typed `web-control` intent to the same launcher row, and
-never resolves a Client artifact, opens a Direct/Remote TUI, creates a
-Session/Agent/Writer, replaces a Host or starts a Host. `web` and `web --help`
-are pure help and publish no service. The verbs are supported on Linux and
-macOS; `--session`, `--continue` and `--preset` are refused before any Host
-probe, in either argument position.
-
-Every verb operates on the official `profileContext` Profile and the current
-same-scope authenticated Host only: the read-only scope facts, official
-`/connect` Cookie, identity echo and fresh kernel identity are the same local
-authority `daemon status` uses. A missing/dead/unverifiable Host exits `3`
-with `HOST_NOT_RUNNING` / `HOST_IDENTITY_REFUSED` / `HOST_AUTH_FAILED`; none of
-the five verbs starts a Host. `status` prints one `web=<state>` line for any
-legal Host state and exits `0`; `enable`/`disable` print the Host-reached state
-(`0` only when it matches the request, `4` for a settled `unavailable`, `5`
-with `WEB_OUTCOME_UNCONFIRMED` for a still-changing or mismatched state), and a
-write whose response is lost is reported as unknown without any automatic
-retry. `url` prints exactly one official authenticated URL on stdout and
-nothing else; `open` asks the local OS opener on the CLI machine and reports
-only `browser=requested`, never that a Browser page loaded. The URL contains
-the Host's official launch token: it must be treated as a credential, is never
-logged or embedded in diagnostics, and the product offers no automatic expiry
-or revocation. The Host's own `PiTuiWebAccess` service remains the only Web
-state authority and the only mutation writer.
+Success output is verb-scoped. A warm `start` that reuses an authenticated
+compatible Host prints exactly five newline-terminated lines, in order:
+`profile=<sanitized name>`, `host=ready`, `compatibility=compatible`,
+`pid=<authenticated pid>` and `instance=<original 8-character prefix>`; it emits
+no other stdout. A successful `install` prints exactly `profile=<sanitized name>`
+and `unit=<verified unit/label>` (Windows: `task=<full deterministic task
+name>`) and no other stdout. An `install --autostart` prints those same two
+lines and never claims a startup state; when the definition already exists its
+bytes/task are preserved and stdout is unchanged, while one stderr note says the
+existing definition was preserved and the flag applies only to a new
+installation. A Windows `uninstall` prints `profile=<sanitized name>` and
+`task=none`, whether the exact task existed or was removed. A successful Linux
+   `enable`/`disable` prints exactly `profile=<sanitized name>`,
+   `unit=<verified name>` and `unit-file-state=<actual native state>` and no
+   other stdout; a native exit 0 with legacy `static` is reported as `static`,
+   not as a claim of automatic startup, and Linger notices are stderr hints
+   only. `status`, a cold `start`
+and `restart` retain the full status block; `restart` prefixes it with
+`previous=` and prints the interruption notice. Warm `start` and `install` omit
+fields they did not query; scripts requiring full diagnostics run `status`. An
+`install` reads or authenticates no Host and performs no post-install
+Host/status/manager query; the native adapter's Task Scheduler registration
+result is the verification it owns (no extra polling).
 
 - **Status is a pure read.** The management command performs no Host
   control-plane mutation: it does not create the profile run directory or a
@@ -278,10 +332,14 @@ state authority and the only mutation writer.
   run the official authenticated `/connect` handshake. Its stable `key=value`
   block carries `profile`, `manager`, `user-manager`, `host`, `unit`,
   `unit-state` and `compatibility` (plus a bounded `pid`/`instance` while one
-  is live). When the authenticated Host is `ready`, `status` also makes ONE
+  is live). On Linux the block also carries `unit-file-state=<native
+   UnitFileState>`, `not-found` when this Profile has no owned definition and
+   `unknown` when the query fails; native tokens such as `static`, `linked` and
+   `indirect` are preserved verbatim, never collapsed to a boolean or treated as
+   readiness. When the authenticated Host is `ready`, `status` also makes ONE
   read-only observation through the Owner-only `/api/pi-tui.acp-status` route
-  and appends `acp=enabled|disabled|unavailable`; `acp-socket=<absolute public
-  logical path>` is appended ONLY when that same Host's ACP controller proves
+  and appends `acp=enabled|disabled|unavailable`; `acp-socket=<public local endpoint
+  address>` is appended ONLY when that same Host's ACP controller proves
   the listener `enabled`. Every other outcome (no Host, an
   unauthenticated/unreadable/incompatible Host, a failed, invalid or
   foreign-instance response, `changing` or a Host-reported `unavailable`)
@@ -303,7 +361,15 @@ state authority and the only mutation writer.
   `manager=launchd` only when the printed source is that plist's canonical
   target, the three profile anchors match and the real job PID equals the
   authenticated Host PID. A loaded job in flux or a foreign/stale source is
-  never attributed and stays fail-closed. `manager`
+  never attributed and stays fail-closed. On Windows there is no service
+  definition or manager query at all: `status` always reports
+  `user-manager=not-checked`, `unit=none`, `unit-state=not-found`; an
+  authenticated Host is `manager=process`, and no Host is `manager=unmanaged`.
+  It never invokes `systemctl` or `launchctl`, and it never queries the Windows
+  login task: that task is not a service definition and `unit`/`unit-state`
+  stay `none`/`not-found`. The ACP observation is the same authenticated
+  `GET /api/pi-tui.acp-status` read as on the other platforms, and an enabled
+  listener prints its local Named Pipe address. `manager`
   names the VERIFIED supervision attribution: `systemd` only when the loaded
   unit's `MainPID` equals the authenticated Host PID, `launchd` only when the
   printed job source/anchors match and its real PID equals the authenticated Host
@@ -325,23 +391,31 @@ state authority and the only mutation writer.
   never proves a Host is stopped.
   A missing Host with no unit conflict is `stopped` and exit 0; manager error,
   unsafe/foreign unit, incompatible protocol/DSH and unverifiable liveness are
-  nonzero and are never reported as `stopped`.
-- **start reuses before it creates.** `start` first authenticates and reuses a
-  live compatible Host, so a warm start is idempotent on the same
-  `instanceId` — including while the user manager is erroring: reuse needs no
-  manager, so a manager error never fails that path (`status` still reports
-  the same combination nonzero, because its question — "is everything
-  confirmed?" — includes the supervisor). Otherwise it creates only the needed
-  0700 scope run directory (including the private launchd log sinks on macOS)
-  and asks the existing `ensureLocalHost({hostStartPolicy:'public'})` to bring
-  one up, then waits for authenticated readiness. A manager error never
-  degrades to the process fallback. On Linux a historical install build is an
-  `other-build` diagnostic, not a start refusal: the manager-defined unit is
-  started through systemd as-is. On macOS a same-Profile LaunchAgent recorded
-  from an older installed build follows its explicit start/restart migration
-  contract; the loaded job's canonical source and profile anchors remain the
-  ownership proof. A live unauthenticated/incompatible Host is never replaced
-  or killed.
+  nonzero and are never reported as `stopped`. `compatibility` reports the
+  required local wire/runtime compatibility proven by the final Host state:
+   `ready` is `compatible`, `incompatible` is `incompatible`, `stopped` and
+   `starting` are `none`, and `unresponsive`/`unknown` are `unknown`. It is not an
+   installed-bytes comparison or an admission gate, and it does not materialize
+   the current build. Logs and the headless Web/ACP controls do not materialize
+   the current build.
+- **start reuses before it creates.** `start` first performs a Host-only
+  observation and reuses an authenticated compatible Host, so a warm start is
+  idempotent on the same `instanceId` — including while the user manager is
+  erroring: reuse needs no manager, so a manager error never fails that path
+  (`status` still reports the same combination nonzero, because its question —
+  "is everything confirmed?" — includes the supervisor). That path reads no
+  service definition, queries no manager, walks no build, and performs no
+  `ensure`, spawn or write. Otherwise it creates only the needed 0700 scope run
+  directory (including the private launchd log sinks on macOS) and asks the
+  existing `ensureLocalHost({hostStartPolicy:'public'})` to bring one up, then
+  waits for authenticated readiness. A cold `start` returns the full status
+  block. A manager error never degrades to the process fallback. An actual
+  detached start retains the strict actual-build preflight; an independent
+  restart completes that preflight before its first stop. An existing physical
+  entry is never repaired: if it still runs a Host, the real identity is
+  reported; if its package was removed, native start/authentication may fail
+  with no detached fallback. A live unauthenticated/incompatible Host is never
+  replaced or killed.
 - **stop needs proven supervision.** A loaded `active`/`activating` profile unit
   whose `MainPID` is the authenticated Host is stopped only through
   `systemctl --user stop <verified-name>`, followed by a bounded wait for the
@@ -349,23 +423,41 @@ state authority and the only mutation writer.
   definition, a unit reported `inactive`/`failed`, an installed but unloaded
   unit, or a plist whose job is not loaded — is stopped
   only by one SIGTERM to the verified original PID after re-authentication,
-  re-checking the kernel starttime and the product Host entry command identity;
-  this routing does not depend on whether the machine happens to have systemd.
+  re-checking the kernel starttime and the Host entry command shape; no current
+  disk entry or installed manifest proof is required, and this routing does not
+  depend on whether the machine happens to have systemd. The Linux post-signal
+  wait uses the discovery classifier for the original Host: `gone`, a different
+  birth, or a same-birth terminal `Z`/`X`/`x` state is stopped; `unknown` remains
+  uncertain. It does not wait for an external parent to reap a zombie.
   On macOS the same independent-process branch proves the schema-2 Darwin kernel
-  identity instead: after the fresh authenticated handshake
-  `assertRecordedHostKernelIdentityCurrent()` must still prove the SAME kernel
-  process, the kernel read is repeated immediately before the signal, and a
-  `gone`/`different`/`unknown` observation or a replaced registry instance is
-  refused with ZERO signals. A loaded macOS LaunchAgent whose printed source and
+  identity instead: after the fresh authenticated handshake one
+  `assertRecordedHostKernelIdentityCurrent()` read must prove the SAME kernel
+  process, and a `gone`/`different`/`unknown` observation or a replaced registry
+  instance is refused with ZERO signals. A loaded macOS LaunchAgent whose printed source and
   profile anchors match and whose real PID is the authenticated Host is
   stopped only through `launchctl bootout` of that verified job, followed by the
   same bounded kernel-identity wait; a loaded job with no live Host is booted
-  out without any signal. The bounded wait then requires that recorded kernel identity to
+  out without any signal. A stop removes the current loaded job, not the
+  installed definition: the verified plist and its login/recovery policy are
+  retained, so a later GUI login or load — or an explicit `daemon start` — may
+  start the Host again, and the product never disables the user's own launchd
+  override. The bounded wait then requires that recorded kernel identity to
   become `gone`/`different`; `unknown` stays uncertainty and is never treated as
-  stopped. No platform invokes `readLinuxStarttime`/`/proc` or a Linux abstract
-  admin seat on macOS. The Host's existing `SIGTERM` process-lifetime admission
-  still runs the one official `runProfile` `shutdownOwner.shutdown()`; the
-  management command adds no second shutdown owner, RPC or SIGKILL.
+  stopped. On Windows an independent authenticated Host is stopped only through
+  its exact per-instance native Event: the command opens the recorded PID with
+  `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`, proves the same token SID
+  and creation FILETIME, verifies the instance Event's existing-object private
+  boundary, calls `SetEvent` once, and waits on the ORIGINAL held handle to become
+  terminal without reopening by PID; it never sends SIGTERM, `taskkill` or
+  `TerminateProcess`. A `gone`/`different`/`unknown` observation, a replaced
+  registry instance, a
+  missing Event or a different process identity is refused without a signal.
+  No platform invokes `readLinuxStarttime`/`/proc` or a Linux abstract admin
+  seat on macOS, and Windows never invokes a POSIX `/proc`, UID or signal path.
+  The Host's existing `SIGTERM` process-lifetime admission (POSIX) or native
+  Event admission (Windows) still runs the one official `runProfile`
+  `shutdownOwner.shutdown()`; the management command adds no second shutdown
+  owner, RPC or SIGKILL.
   No process group and no `pkill`. A live Host beside an active unit with a
   different `MainPID`, a unit in flux, a foreign or wrong-scope unit, or an
   unreadable manager is refused instead of being signalled. A timeout is exit 5
@@ -399,102 +491,93 @@ state authority and the only mutation writer.
   for a replaced expected Client instance.
 - **restart and uninstall are ONE explicit transition.** `restart` stops, awaits
   a confirmed old-instance exit, and only then starts a new instance; a stop
-  that is unknown, failed or still running forbids the start. On Linux an owned
-  systemd unit from a HISTORICAL install build is this Profile's unit: the
-  explicit `start`/`restart` adopts the current install instead of refusing.
-  `restart` performs a read-only feasibility check of the bounded
-  generated-field migration BEFORE any stop, and only after the old kernel Host
-  is proven gone does it rewrite — in ONE atomically replaced main unit file —
-  exactly the recognized historical PiTui `ExecStart` target (to the stable
-  lexical Profile entry, preserving the original Node executable token) and,
-  only in that same confirmed migration, `X-DshPiTuiInstallBuild`; every other
-  main-unit byte, its mode and any drop-in stay untouched. The write is admitted
-  only for a current-user-owned regular main unit file (never a symlink),
-  followed by one `daemon-reload` and a re-inspection of the NEW file plus the
-  manager's `FragmentPath`. An unrecognizable/user-custom `ExecStart`, a unit
-  already pointing at the stable entry, a symlinked unit, or an
-  unwritable/foreign-owned unit is never rewritten: a custom command is used by
-  systemd as-is, while a necessary migration the current user cannot perform is
-  diagnosed BEFORE the Host is stopped. The macOS LaunchAgent is the
-  same-Profile user service: an explicit `daemon restart` stops the
-  authenticated old Host, proves its kernel identity gone, proves the loaded
-  job booted out, then may apply the ONE bounded generated-entry migration
-  described above before bootstrapping the same plist and proving the new
-  authenticated Host. When a user-authored launchd command deliberately runs
-  another compatible build, the restart still succeeds but the output
-  truthfully reports `compatibility=other-build` and states that the running
-  build differs from the installed profile; it never claims the installed code
-  was adopted. An `install` only writes and verifies
-  this Profile's service definition; it never starts, stops, enables or migrates
-  anything, so a running independent Host keeps its instance and stays
-  `manager=process`. `uninstall` is idempotent when no service definition is
+  that is unknown, failed or still running forbids the start. Both platforms
+  execute the owned definition as written: `restart` never rewrites a unit,
+  plist or drop-in and attempts no generated-entry/build migration. A fresh
+  definition already uses the stable lexical entry, so a normal same-runtime
+  adoption needs only an explicit restart. A user-authored command may run
+  another compatible build; `compatibility=compatible` does not claim that the
+  installed bytes were adopted. On macOS an explicit `daemon restart` stops the
+  authenticated old Host, proves its kernel identity gone, proves the loaded job
+  booted out, then bootstraps the same unmodified plist and proves the new
+  authenticated Host. A managed restart can stop the old Host and then fail to
+  start a new one when the real command or target is broken; there is no
+  rollback, retry, fallback or dry-run parser for user-owned directives, and the
+  failure is reported through the existing committed/uncertain taxonomy.
+   On Linux/macOS an `install` writes and verifies this Profile's service
+  definition (plus the fresh `--autostart` scope/log preparation already
+  specified above); it never starts, stops, enables or migrates anything, so a
+  running independent Host keeps its instance and stays `manager=process`. `uninstall` is idempotent when no service definition is
   installed; it stops only a running verified systemd unit whose `MainPID` is
   the live Host (or a unit with no live Host) and only a verified loaded
-  LaunchAgent, unlinks only this Profile's verified path, and reloads systemd.
-  The historical install build is never an uninstall refusal. A same-Profile
-  plist recorded from an older installed build is explicitly uninstallable
-  without reinstalling that build.
-  An `inactive`/unloaded unit or unloaded plist is unlink-only and leaves an
-  independent running Host untouched; that successful result claims no
-  interrupted Session. For a symlink the unlink leaves its source target
+  LaunchAgent. On Linux it disables the owned unit natively before removal and unlinks/reloads only when that native disable left a definition in place; native disable is not a Host terminal proof. On macOS it unlinks only this Profile's verified path; any needed Linux reload follows the unlink.
+  An existing same-scope definition is uninstallable without reinstalling the
+  build that originally generated it.
+  An `inactive`/unloaded unit or unloaded plist needs no Host stop: on Linux the
+  native disable still runs before any remaining definition is removed; on macOS
+  the verified plist is unlinked. An independent running Host is left untouched;
+  that successful result claims no interrupted Session. On Windows,
+  `install --autostart` is the ONE accepted install (plain `install` is refused
+  before scope/seat) and `uninstall` removes only the exact owned Ready/Disabled
+  login task; an absent task is idempotent, a running/queued/unknown task exits
+  5, a foreign task or a different user's task exits 3, and no Host is read,
+  stopped or supervised. The login task is the only persistent definition; it
+  never becomes a manager attribution, and `status`/`start`/`stop`/`restart`/
+  `logs` never query Task Scheduler. Login enablement and
+  `Restart=on-failure` are separate facts: disabling withdraws activation at the
+  user manager's default target and does not change the unit's restart policy.
+  For a symlink the unlink leaves its source target
   intact; drop-in files and launchd private logs are also retained. It never
   removes the Profile, `DSH_HOME`, Sessions, credentials, `launch.json` or
   another Profile's service, and it never kills an independent Host. A reload
   failure is reported as a failure, never as a completed uninstall. A cold
   `start` never spawns a second Host beside a manager-started one and never
-  silently rewrites a user-custom unit or plist. A mutating verb's exit 0 requires the
-  post-transition snapshot to contain NO blocking failure AND the expected
-  outcome: `start`/`restart` need an authenticated Ready Host (plus a new
-  `instanceId` for `restart`), `stop` needs `host=stopped`, and `uninstall` needs
-  the owned service definition confirmed gone (after the platform reload when
-  one exists). A Ready
-  observation never outranks a supervision/ownership failure, and an uninstall
-  whose OS actions committed but whose confirmation failed reports the failure
-  (no reinstall, no rollback).
-- **logs use one proven source.** A loaded profile unit that actually governs
-  the current Host (or governs a stopped/starting profile) reads
-  `journalctl --user-unit <verified-name> --no-pager -o cat` with a bounded
-  line count. An independent Host, or a profile with no loaded unit, reads the
-  scope `host.log` (new files 0600; an existing user mode is readable, the final
-  path is never followed as a symlink, and the tail is byte-capped). The source
-  follows the SAME verified attribution as `status`: a live Host beside a running
-  unit whose `MainPID` differs, a unit in flux, or an unreadable manager is an
-  explicit exit-4 log-source failure and never a guessed file. There is no
-  arbitrary path/command input and no business side effect; missing/unreadable
-  output is exit 4. On macOS a verified loaded LaunchAgent is the source:
-  `daemon logs` reads the stdout/stderr sinks THAT JOB DECLARES in
-  `launchctl print` as separately bounded, separately labelled streams and
-  never pretends they are time-merged. A verified loaded job that declares no
-  sink makes `logs` return `LOG_SOURCE_UNAVAILABLE`; the product's default
-  private file names are never substituted for a user configuration, and a
-  missing log never blocks `status`/`start`/`stop`/`restart`.
-  After the launchd job is unloaded, or
-  its plist was removed while retained launchd streams still exist, there is no
-  live authority proving whether those streams or an older `host.log` is the
-  most recent Host: `daemon logs` returns `LOG_SOURCE_UNAVAILABLE` and reads
-  neither. A live independent Host keeps the bounded/sanitized scope `host.log`
-  tail; with no plist, no live Host and no retained launchd stream, `host.log`
-  is the only remaining source. A stale log from another process is
-  never presented as the current record. Output is bounded and
-  best-effort
-  sanitized (ANSI/control sequences, token/cookie/Authorization and
-  connect/launch URL material); the user-facing notice states that the
-  sanitization cannot promise every secret shape in free-form user text.
+  silently rewrites a user-custom unit or plist. Cold `start`/`restart` exit 0
+  requires the post-transition snapshot to contain no blocking failure and the
+  expected outcome: an authenticated Ready Host, plus a new `instanceId` for
+  `restart`. `stop` needs `host=stopped`; `uninstall` needs the owned service
+  definition confirmed gone after the platform reload when one exists. Warm
+  `start` and `install` instead follow their narrow Host-only and native-adapter
+  contracts above. A Ready observation never outranks a supervision/ownership
+  failure, and an uninstall whose OS actions committed but whose confirmation
+  failed reports the failure (no reinstall, no rollback).
+- **logs are fixed historical diagnostics, not current Host attribution.** The
+  command reads the canonical scope's `host.log` on every platform. Linux also
+  reads the journal selected by the deterministic Profile user-unit name;
+  macOS also reads the two fixed private launchd stdout/stderr files. It does
+  not discover custom launchd sinks, query a manager, inspect a registry,
+  authenticate a Host or materialize the current build. Source labels identify
+  only the location; no PID, active state or timestamp proves an instance, and
+  log access grants no control permission.
+- Each source is bounded and best-effort sanitized before the per-source
+  `--lines` display limit. A real source failure adds a short safe warning
+  without discarding other readable content; any real content exits 0. Missing
+  or empty output is skipped, and no real content is `LOG_SOURCE_UNAVAILABLE`
+  / exit 4 with no log section. There is no arbitrary path input, directory
+  scan, source history or business side effect.
+- Fixed files retain their object boundary: POSIX opens no-follow and
+  non-blocking and admits only an opened regular file. Windows relies on OS
+  read permission and rejects an identifiable final symlink or non-file before
+  an ordinary read. These diagnostic reads do not change private creation,
+  writing or credential boundaries.
 - **Mutating verbs serialize per Profile, not globally.** `start`, `stop`,
-  `restart`, `install` and `uninstall` hold one short-lived profile-scoped admin
+  `restart`, `install`, `uninstall`, `enable` and `disable` hold one short-lived profile-scoped admin
   seat. Linux holds the abstract socket name
   (`\0dsh-pi-tui-admin-<scope prefix>`); macOS holds the existing Darwin `admin`
   `O_EXLOCK` seat file in the account-home seat chain beside the Host singleton
-  (`seat-admin-<scopeId>.lock`), claimed through `bindDarwinKernelSeat`. `status`
-  and `logs` take no seat and create no directory. The kernel releases the claim
-  when the command exits, so there is no persistent lock file or second state
-  machine. A second
+  (`seat-admin-<scopeId>.lock`), claimed through `bindDarwinKernelSeat`;
+  Windows holds a separate purpose-derived `Global\` named mutex with the same
+  private boundary as the Host seat. `status` and `logs` take no seat and
+  create no directory. The kernel releases the claim when the command exits, so
+  there is no persistent lock file or second state machine. A second
   concurrent mutating command for the same Profile gets `DAEMON_CONTROL_BUSY`
   and exit 5 before any Host/service mutation; another Profile is unaffected. A
   normal Client cold start keeps its existing Host kernel-singleton semantics
   and takes no admin seat. On macOS `install`/`uninstall` take the same admin
-  seat before writing or removing the verified LaunchAgent plist; they do not
-  create the profile runtime scope.
+  seat before writing or removing the verified LaunchAgent plist; a plain
+  `install` and every `uninstall` create no profile runtime scope — the sole
+  exception is a fresh `install --autostart`, which creates the private scope
+  and the default log sinks before publishing that plist (see above).
 - **Running-work boundary.** `stop`/`restart` are explicit user Host control and
   can interrupt a running Session, accepted Turn, tool or pending Interaction;
   `uninstall` prints the same warning only when it actually stopped a running
@@ -503,3 +586,94 @@ state authority and the only mutation writer.
   cancels, replays or rolls back a pending business result. The CLI prints a
   stable line that current work may be interrupted and that unsettled writes are
   not replayed automatically.
+
+### Headless Web CLI
+
+`dsh --profile pi-tui web status|enable|disable|url|open` is the ONE headless
+Web control grammar. It is nested under the same command, needs no interactive
+TTY, publishes one typed `web-control` intent to the same launcher row, and
+never resolves a Client artifact, opens a Direct/Remote TUI, creates a
+Session/Agent/Writer, replaces a Host or starts a Host. `web` and `web --help`
+are pure help and publish no service. The verbs are supported on Linux, macOS
+and Windows; `--session`, `--continue` and `--preset` are refused before any
+Host probe, in either argument position.
+
+Every verb operates on the official `profileContext` Profile and the current
+same-scope authenticated Host only: the read-only scope facts, official
+`/connect` Cookie, identity echo and fresh kernel identity are the same local
+authority `daemon status` uses. A missing/dead/unverifiable Host exits `3`
+with `HOST_NOT_RUNNING` / `HOST_IDENTITY_REFUSED` / `HOST_AUTH_FAILED`; none of
+the five verbs starts a Host. `status` prints one `web=<state>` line for any
+legal Host state and exits `0`; `enable`/`disable` print the Host-reached state
+(`0` only when it matches the request, `4` for a settled `unavailable`, `5`
+with `WEB_OUTCOME_UNCONFIRMED` for a still-changing or mismatched state), and a
+write whose response is lost is reported as unknown without any automatic
+retry. `url` prints exactly one official authenticated URL on stdout and
+nothing else; `open` asks the local OS opener on the CLI machine and reports
+only `browser=requested`, never that a Browser page loaded. The URL contains
+the Host's official launch token: it must be treated as a credential, is never
+logged or embedded in diagnostics, and the product offers no automatic expiry
+or revocation. The Host's own `PiTuiWebAccess` service remains the only Web
+state authority and the only mutation writer.
+
+### Headless ACP CLI
+
+`dsh --profile pi-tui acp status|enable|disable` is the ONE headless ACP
+management grammar. The three verbs are nested under the existing `acp`
+command, need no interactive TTY, publish one typed `acp-control` intent to the
+same launcher row, and never resolve a Client artifact, open a Direct/Remote
+TUI, create a Session/Agent/Writer, spawn the ACP stdio adapter, install or
+start/stop a Host, or enable a Profile `autoStart`. `acp stdio` remains the
+machine protocol bridge and the management verbs never write human text into
+that stream; `acp` and `acp --help` are pure help and publish no service. The
+verbs are supported on Linux, macOS and Windows; `--session`, `--continue` and
+`--preset` are refused before any Host probe, in either argument position.
+
+Every verb operates on the official `profileContext` Profile and the current
+same-scope authenticated Host only: the read-only scope facts, official
+`/connect` Cookie, identity echo and fresh kernel identity are the same local
+authority the Web CLI uses, and no verb starts a Host.
+
+- **Status is a pure read.** `acp status` performs exactly ONE observation
+  through the existing Owner-only `GET /api/pi-tui.acp-status` route and
+  prints exactly one `acp=enabled|disabled|changing|unavailable` line with exit
+  `0`. It never issues a write, never creates the profile run directory and
+  never starts a Host. Only a genuine authenticated same-instance answer is
+  printed; an old Host without the route, a timeout, a malformed/foreign reply
+  or any other unprovable outcome exits `4` with `ACP_CLI_UNAVAILABLE`, an
+  empty stdout and never a guessed `disabled`. The observation is independent
+  of the compressed `daemon status` summary: `acp status` reports the Host's
+  real four-state vocabulary, while `daemon status` keeps its existing
+  `enabled|disabled|unavailable` projection.
+- **One write, one route.** `acp enable|disable` sends exactly ONE
+  authenticated Owner-only `POST /api/pi-tui.acp-control` with the current
+  instance id and the requested operation; the Host-entry's ONE ACP runtime
+  controller remains the only listener owner. The CLI never connects to the
+  public local endpoint, never opens a second controller and never starts a Host.
+  Runtime toggling does not rewrite the profile `acp-autostart` preference, does
+  not stop the Host/Agent/Session/TUI, and disabling closes existing ACP peers,
+  stops accepting new ones and retires the owned endpoint (the POSIX inode or the
+  Windows Named Pipe name).
+- **Fixed write result contract.** A reply that proves the requested target was
+  reached prints `acp=enabled|disabled` and exits `0`. A verified settled
+  `unavailable` prints `acp=unavailable` and exits `4` with `ACP_UNAVAILABLE`.
+  A reply that proves a `changing` or target-mismatched state prints that actual
+  state and exits `5` with `ACP_OUTCOME_UNCONFIRMED`. A deterministic
+  pre-dispatch refusal keeps the empty-stdout taxonomy: missing/dead Host exits
+  `3` with `HOST_NOT_RUNNING` (the message names the explicit
+  `daemon start` next step but never performs it), authentication refusal exits
+  `3` with `HOST_AUTH_FAILED`, wrong instance/identity exits `3` with
+  `HOST_IDENTITY_REFUSED`, and an unsupported platform, old Host without the
+  route, or strict schema/media/method rejection exits `4` with
+  `ACP_CLI_UNAVAILABLE`. A lost response, timeout, abort, unverifiable reply or
+  Host `503` after dispatch exits `5` with `ACP_OUTCOME_UNCONFIRMED`: the write
+  may have committed, the CLI never replays it and never claims it did not
+  happen.
+- **One-shot ownership.** The ACP management arm uses the existing one-shot
+  `DaemonControlRunner` lifecycle: the operation starts only on the real
+  cold-ready commit, is aborted by its fiber disposal, settles `appExit` exactly
+  once, and maps an unexpected local throw to
+  `dsh-pi-tui acp: ACP_CLI_UNAVAILABLE` rather than a daemon/Web/stdio code.
+  Every failure line is one stable `dsh-pi-tui acp: <CODE>: <sanitized reason>`
+  line; raw Error text, argv, private paths, socket paths, Cookies and Host
+  URLs never reach stdout/stderr.

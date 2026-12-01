@@ -1,6 +1,9 @@
 {
   "name": "@xmoon76/dsh-pi-tui",
-  "version": "0.5.8",
+  "version": "0.5.9",
+  "dshPiTuiInternalCapabilities": {
+    "osc7577ClientHandoff": 1
+  },
   "description": "The dsh-pi-tui bundle: a TUI surface for DeepSeek Harness profiles (dsh --profile pi-tui)",
   "license": "MIT",
   "author": "XMoon <xmoonox@gmail.com>",
@@ -68,6 +71,10 @@
       "types": "./dist/daemon-launcher.d.mts",
       "default": "./dist/daemon-launcher.mjs"
     },
+    "./native-client": {
+      "types": "./dist/native-client.d.mts",
+      "default": "./dist/native-client.mjs"
+    },
     "./acp-preferences": {
       "types": "./dist/acp-preferences.d.mts",
       "default": "./dist/acp-preferences.mjs"
@@ -107,7 +114,7 @@
     }
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "1.4.0",
+    "@agentclientprotocol/sdk": "2.9.1",
     "@resvg/resvg-js": "2.6.2",
     "@stencil-hq/tern": "0.2.0",
     "chalk": "^5.4.1",
@@ -152,6 +159,7 @@
     "@deepseek-ai/dsh-jobs": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-llm": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-llm-retry": ">=0.2.2-rc.3",
+    "@deepseek-ai/dsh-mcp-client": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-mcp-manager": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-official-bundles": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-permission-presets": ">=0.2.2-rc.3",
@@ -164,6 +172,7 @@
     "@deepseek-ai/dsh-session-log-export": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-session-persistence": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-session-projection": ">=0.2.2-rc.3",
+    "@deepseek-ai/dsh-session-query": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-session-title": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-settings": ">=0.2.2-rc.3",
     "@deepseek-ai/dsh-shell": ">=0.2.2-rc.3",
@@ -314,6 +323,7 @@
     "@deepseek-ai/dsh-working-directory": "0.2.2-rc.5",
     "@deepseek-ai/dsh-workspace": "0.2.2-rc.5",
     "@deepseek-ai/schemastery": "3.19.0",
+    "@microsoft/tui-test": "0.1.1",
     "@types/node": "^22.0.0",
     "@types/ws": "8.18.1",
     "@xmoon76/pi-tui": "workspace:^1.1.0",
@@ -325,6 +335,8 @@
     "tsdown": "0.22.0",
     "tsx": "^4.23.12",
     "typescript": "^5.9.0",
+    "vite": "7.3.8",
+    "vitest": "5.1.1",
     "zustand": "4.5.7"
   },
   "engines": {
@@ -347,6 +359,12 @@
     "bench:smoke": "BENCH_SMOKE=1 node --expose-gc --import tsx/esm scripts/bench.mts",
     "test:fork": "node scripts/run-with-temp-root.mjs pnpm --dir packages/pi-tui test",
     "test:bundle": "pnpm test:product && pnpm test:tooling",
+    "test:split:upgrade": "vitest run --config vitest.split.config.ts --project split-upgrade",
+    "test:split:upgrade:systemd": "vitest run --config vitest.split.config.ts --project split-upgrade-systemd",
+    "test:split:upgrade:launchd": "vitest run --config vitest.split.config.ts --project split-upgrade-launchd",
+    "test:split:process": "vitest run --config vitest.split.config.ts --project split-process-business",
+    "test:split:process:optional": "vitest run --config vitest.split.config.ts --project split-process-optional",
+    "test:split:process:browser": "vitest run --config vitest.split.config.ts --project split-process-browser",
     "test:tmux": "node scripts/run-test-lane.mjs tmux",
     "test": "pnpm test:fork && pnpm test:product && pnpm test:tooling && pnpm test:tmux",
     "smoke": "node scripts/tarball-smoke.mjs",
@@ -369,7 +387,6 @@
     "smoke:split-process": "node scripts/split-process-smoke.mjs",
     "smoke:fresh-profile": "node scripts/fresh-profile-install-smoke.mjs",
     "smoke:macos-split": "node scripts/smoke/macos-split-parity.mjs",
-    "smoke:split-upgrade": "node scripts/split-process-upgrade-smoke.mjs",
     "smoke:startup-strictness": "node scripts/startup-strictness-smoke.mjs",
     "dsh:source:pack": "node scripts/dsh-source-pack.mjs",
     "compat:dsh:source": "node scripts/dsh-source-verify.mjs",

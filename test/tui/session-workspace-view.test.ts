@@ -15,6 +15,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { SessionBrowserAnswerEligibility, SessionBrowserRow } from '../../src/app/command/session-browser-presentation.ts'
 import type { SessionActivityFact, SessionWorkspaceFact } from '../../src/runtime/session-workspace-facts-port.ts'
+import type { SessionBrowserStatusRow } from '../../src/runtime/session-browser-status.ts'
 import {
   buildSessionWorkspaceView,
   visibleWorkspaceBrowserRows,
@@ -71,6 +72,7 @@ function view(input: {
   readonly rows: readonly SessionBrowserRow[]
   readonly activity?: readonly SessionActivityFact[]
   readonly eligibility?: readonly SessionBrowserAnswerEligibility[]
+  readonly status?: ReadonlyMap<string, SessionBrowserStatusRow>
   readonly workspaces?: readonly SessionWorkspaceFact[]
   readonly proven?: boolean
   readonly scope?: SessionWorkspaceScope
@@ -81,6 +83,7 @@ function view(input: {
     rows: input.rows,
     activity: input.activity,
     answerEligibility: input.eligibility,
+    status: input.status,
     workspaces: input.workspaces ?? [],
     workspaceBaselineProven: input.proven ?? false,
     scope: input.scope ?? ALL,
@@ -182,16 +185,11 @@ test('a pending candidate without THIS Client\'s answerability proof is unverifi
   assert.equal(other.rowsById.get('session-x')!.pending, 'unverified')
 })
 
-test('approval needs the approval token; a continued Question candidate is a proved need', () => {
+test('live Approval/Question tokens are independent of Activity; a continued candidate still needs exact proof and capability', () => {
   const built = view({
-    rows: [row('session-approval', 3_000), row('session-continued', 2_000), row('session-wrong-kind', 1_000)],
+    rows: [row('session-approval', 3_000), row('session-continued', 2_000), row('session-live-question', 1_000)],
     activity: [
-      activity('session-approval', {
-        running: false,
-        pendingKinds: ['approval'],
-        attention: 'approval',
-        attentionSourceState: 'known',
-      }),
+      activity('session-approval', { running: false, attention: 'unknown', attentionSourceState: 'denied' }),
       activity('session-continued', {
         running: false,
         pendingKinds: [],
@@ -199,19 +197,36 @@ test('approval needs the approval token; a continued Question candidate is a pro
         attention: 'question',
         attentionSourceState: 'known',
       }),
-      question('session-wrong-kind'),
+      activity('session-live-question', { running: false, attention: 'unknown', attentionSourceState: 'unknown' }),
     ],
-    eligibility: [live('session-approval', 'approval'), live('session-wrong-kind', 'approval')],
+    eligibility: [live('session-approval', 'approval'), live('session-live-question')],
   })
   assert.equal(built.rowsById.get('session-approval')!.answerable, true)
   assert.equal(built.rowsById.get('session-approval')!.pending, 'approval')
+  assert.equal(built.rowsById.get('session-live-question')!.answerable, true)
+  assert.equal(built.rowsById.get('session-live-question')!.pending, 'question')
   // A continued call has no forwarded token: its official candidate proof plus
   // this composition's answer capability is what makes it answerable.
   assert.equal(built.rowsById.get('session-continued')!.answerable, true)
-  assert.equal(built.rowsById.get('session-continued')!.pending, 'question')
-  // An approval token never proves an open Question (and vice versa).
-  assert.equal(built.rowsById.get('session-wrong-kind')!.answerable, false)
-  assert.equal(built.rowsById.get('session-wrong-kind')!.pending, 'unverified')
+  assert.equal(built.rowsById.get('session-continued')!.pending, 'late-answer')
+})
+
+test('live token precedence is Approval before Question, and plan-review requires every token of that invocation', () => {
+  const rows = [row('session-multi', 1_000), row('session-mixed', 2_000), row('session-mismatch', 3_000)]
+  const built = view({
+    rows,
+    eligibility: [
+      live('session-multi'),
+      { sessionId: 'session-multi', kind: 'approval', live: true },
+      { sessionId: 'session-mixed', kind: 'question', subtype: 'plan-review', live: true },
+      live('session-mixed'),
+      { sessionId: 'elsewhere', kind: 'question', subtype: 'plan-review', live: true },
+    ],
+  })
+  assert.equal(built.rowsById.get('session-multi')!.pending, 'approval')
+  assert.equal(built.rowsById.get('session-mixed')!.pending, 'question')
+  assert.equal(built.rowsById.get('session-mismatch')!.pending, 'unknown')
+  assert.equal(built.rowsById.get('session-mismatch')!.answerable, false)
 })
 
 test('a continued call with an unknown inbox stays unverified: no candidate proof, no Needs', () => {
@@ -245,7 +260,7 @@ test('running true + unknown pending is Working; running unknown stays Recent wi
   assert.equal(built.rowsById.get('session-unknown')!.pending, 'unknown')
 })
 
-test('denied/unavailable/absent samples never become Needs and keep their own source state', () => {
+test('denied/unavailable/absent Activity stays truthful, while an independent live token still proves Needs', () => {
   const built = view({
     rows: [row('session-denied', 4_000), row('session-unavailable', 3_000), row('session-missing', 2_000), row('session-none', 1_000)],
     activity: [
@@ -253,7 +268,6 @@ test('denied/unavailable/absent samples never become Needs and keep their own so
       activity('session-unavailable', { attention: 'unknown', attentionSourceState: 'unavailable' }),
       activity('session-none', { attention: 'none', attentionSourceState: 'known' }),
     ],
-    eligibility: [live('session-denied'), live('session-unavailable'), live('session-missing')],
   })
   assert.equal(built.rowsById.get('session-denied')!.pending, 'denied')
   assert.equal(built.rowsById.get('session-unavailable')!.pending, 'unavailable')
@@ -262,6 +276,14 @@ test('denied/unavailable/absent samples never become Needs and keep their own so
   assert.equal(built.rowsById.get('session-none')!.pending, 'none')
   assert.equal(built.rowsById.get('session-none')!.source, 'known')
   assert.deepEqual(built.groups.map(group => group.kind), ['recent'])
+  const token = view({
+    rows: [row('session-denied', 4_000)],
+    activity: [activity('session-denied', { attention: 'unknown', attentionSourceState: 'denied' })],
+    eligibility: [live('session-denied')],
+  })
+  assert.equal(token.rowsById.get('session-denied')!.pending, 'question')
+  assert.equal(token.rowsById.get('session-denied')!.answerable, true)
+  assert.equal(token.rowsById.get('session-denied')!.group, 'needs')
 })
 
 test('same title/cwd/age rows keep distinct ids, and a subagent child never enters the list', () => {
@@ -275,6 +297,208 @@ test('same title/cwd/age rows keep distinct ids, and a subagent child never ente
   })
   assert.deepEqual(built.listIds, ['session-a', 'session-b'])
   assert.equal(built.rowsById.has('session-child'), false)
+})
+
+test('known quiet blanks are hidden, including the committed current row, and its Workspace is derived before the skip', () => {
+  const rows = [
+    row('session-current-blank', 7_000, { blank: true }),
+    row('session-other-blank', 6_000, { blank: true }),
+    row('session-needs-blank', 5_000, { blank: true }),
+    row('session-working-blank', 4_000, { blank: true }),
+    row('session-started', 3_000, { blank: false }),
+    row('session-unknown', 2_000),
+  ]
+  const workspaces = [workspace('ws-current', rows.map(entry => entry.id))]
+  const built = view({
+    rows,
+    workspaces,
+    proven: true,
+    currentSessionId: 'session-current-blank',
+    activity: [
+      question('session-needs-blank'),
+      activity('session-working-blank', { running: true, attention: 'none', attentionSourceState: 'known' }),
+      activity('session-started', { attention: 'none', attentionSourceState: 'known' }),
+      activity('session-unknown', { attention: 'none', attentionSourceState: 'known' }),
+    ],
+    eligibility: [live('session-needs-blank')],
+    status: new Map([
+      ['session-other-blank', { sessionId: 'session-other-blank', main: true, running: false, completionUnread: true }],
+    ]),
+  })
+
+  assert.equal(built.currentWorkspaceId, 'ws-current')
+  assert.equal(built.currentQuietBlankWorkspaceId, 'ws-current',
+    'the hidden current blank derives its ONE proved official Workspace in the SAME pass')
+  assert.deepEqual(built.listIds, [
+    'session-needs-blank', 'session-working-blank', 'session-started', 'session-unknown',
+  ])
+  assert.equal(built.rowsById.has('session-current-blank'), false, 'the committed current quiet blank is NOT browsable')
+  assert.equal(built.rowsById.has('session-other-blank'), false, 'unread alone never makes a known blank browsable')
+  assert.equal(built.groups[0]?.ids.length, 4, 'the visible corpus, not the raw roster, owns the group count')
+
+  const visible = visibleWorkspaceBrowserRows(
+    built,
+    { expanded: new Map(), historyLimit: new Map([['ws-current', 1]]) },
+    'session-current-blank',
+    'session-current-blank',
+  )
+  assert.ok(visible.every(entry => entry.kind !== 'session' || entry.sessionId !== 'session-current-blank'),
+    'the hidden current blank is never forced back by the watermark/current inputs')
+  assert.equal(visible.find(entry => entry.kind === 'folder')?.total, 4,
+    'the hidden current blank is excluded from the Workspace quota/count')
+  assert.deepEqual(visible.filter(entry => entry.kind === 'session').map(entry => entry.sessionId), [
+    'session-needs-blank', 'session-working-blank', 'session-started',
+  ], 'active exceptions bypass history quotas; ordinary history remains watermarked')
+})
+
+test('the hidden current blank Workspace marker is derived per snapshot and never outlives its proof', () => {
+  const base = [row('current-blank', 1_000, { blank: true }), row('peer', 900)]
+  const workspaces = [workspace('ws-a', ['current-blank', 'peer'])]
+  const quiet = view({ rows: base, workspaces, proven: true, currentSessionId: 'current-blank' })
+  assert.equal(quiet.currentQuietBlankWorkspaceId, 'ws-a')
+  assert.equal(quiet.listIds.includes('current-blank'), false)
+
+  const working = view({
+    rows: base,
+    workspaces,
+    proven: true,
+    currentSessionId: 'current-blank',
+    activity: [activity('current-blank', { running: true, attention: 'none', attentionSourceState: 'known' })],
+  })
+  assert.equal(working.currentQuietBlankWorkspaceId, undefined, 'a real Working current row paints its own Current marker')
+  assert.equal(working.rowsById.get('current-blank')?.isCurrent, true)
+
+  const unread = view({
+    rows: base,
+    workspaces,
+    proven: true,
+    currentSessionId: 'current-blank',
+    status: new Map([
+      ['current-blank', { sessionId: 'current-blank', main: true, running: false, completionUnread: true }],
+    ]),
+  })
+  assert.equal(unread.currentQuietBlankWorkspaceId, 'ws-a', 'unread alone never upgrades a blank row')
+  assert.equal(unread.listIds.includes('current-blank'), false)
+
+  const nonblank = view({
+    rows: [row('current-blank', 1_000, { blank: false })],
+    workspaces,
+    proven: true,
+    currentSessionId: 'current-blank',
+  })
+  assert.equal(nonblank.currentQuietBlankWorkspaceId, undefined, 'a non-blank current row needs no New marker')
+
+  const ambiguous = view({
+    rows: base,
+    workspaces: [workspace('ws-a', ['current-blank', 'peer']), workspace('ws-b', ['current-blank'])],
+    proven: true,
+    currentSessionId: 'current-blank',
+  })
+  assert.equal(ambiguous.currentQuietBlankWorkspaceId, undefined, 'ambiguous membership never fabricates a New marker')
+
+  const unproven = view({ rows: base, proven: false, currentSessionId: 'current-blank' })
+  assert.equal(unproven.currentQuietBlankWorkspaceId, undefined, 'an unproven baseline never fabricates a Workspace')
+
+  const nextOnly = view({
+    rows: [row('peer', 900)],
+    workspaces,
+    proven: true,
+    currentSessionId: undefined,
+  })
+  assert.equal(nextOnly.currentQuietBlankWorkspaceId, undefined, 'no committed current Session means no hidden-current proof')
+})
+
+test('a root predecessor never outvotes the accepted parent Activity authority', () => {
+  const built = view({
+    rows: [row('session-parent', 3_000), row('session-child-parent', 2_000)],
+    activity: [
+      activity('session-parent', { running: false, attention: 'none', attentionSourceState: 'known' }),
+      activity('session-child-parent', { running: false, runningChildren: 2, attention: 'none', attentionSourceState: 'known' }),
+    ],
+    status: new Map([
+      ['session-parent', { sessionId: 'session-parent', main: true, running: true, completionUnread: false }],
+    ]),
+  })
+  assert.equal(built.rowsById.get('session-parent')?.priority, 'recent', 'a stale root true cannot relabel an accepted idle parent')
+  assert.equal(built.rowsById.get('session-child-parent')?.priority, 'working', 'only a proven child positive makes a parent Working')
+})
+
+test('an exact continued candidate without answer-capability presence is never a Needs row', () => {
+  const activityFact = activity('session-continued', {
+    running: false,
+    continuedQuestionCallIds: ['call-continued'],
+    attention: 'question',
+    attentionSourceState: 'known',
+  })
+  const without = view({ rows: [row('session-continued', 1_000)], activity: [activityFact] })
+  assert.equal(without.rowsById.get('session-continued')?.pending, 'unverified')
+  assert.equal(without.rowsById.get('session-continued')?.answerable, false)
+  const withCapability = view({ rows: [row('session-continued', 1_000)], activity: [activityFact], eligibility: [] })
+  assert.equal(withCapability.rowsById.get('session-continued')?.pending, 'late-answer')
+  assert.equal(withCapability.rowsById.get('session-continued')?.answerable, true)
+})
+
+test('Needs > Working > unread > recent, with child positives and a client-root unread bit', () => {
+  const built = view({
+    rows: [
+      row('needs', 4_000), row('working', 3_000), row('unread', 2_000), row('recent', 1_000),
+    ],
+    eligibility: [live('needs')],
+    activity: [
+      question('needs'),
+      activity('working', { running: false, runningChildren: 2, attention: 'none', attentionSourceState: 'known' }),
+    ],
+    status: new Map([
+      ['unread', { sessionId: 'unread', main: true, running: false, completionUnread: true }],
+    ]),
+  })
+  assert.deepEqual(built.listIds, ['needs', 'working', 'unread', 'recent'])
+  assert.equal(built.rowsById.get('working')?.childRunning, 2)
+  assert.equal(built.rowsById.get('working')?.running, false, 'a child positive never becomes parent running')
+  assert.equal(built.rowsById.get('unread')?.completionUnread, true)
+  assert.equal(built.rowsById.get('recent')?.priority, 'recent')
+})
+
+test('a manually collapsed folder counts a proved unread row as the only visible reminder', () => {
+  const built = view({
+    rows: [row('session-unread', 2_000)],
+    activity: [activity('session-unread', { running: false, attention: 'none', attentionSourceState: 'known' })],
+    status: new Map([
+      ['session-unread', { sessionId: 'session-unread', main: true, running: false, completionUnread: true }],
+    ]),
+    workspaces: [workspace('ws-a', ['session-unread'])],
+    proven: true,
+  })
+  const rows = visibleWorkspaceBrowserRows(built, { expanded: new Map([['ws-a', false]]), historyLimit: new Map() })
+  assert.equal(rows.length, 1)
+  if (rows[0]?.kind === 'folder') assert.equal(rows[0].unread, 1)
+  else assert.fail('the collapsed folder is the only painted row')
+})
+
+test('unread never widens a quiet blank or search eligibility', () => {
+  const blank = row('blank', 3_000, { blank: true })
+  const built = view({
+    rows: [blank],
+    status: new Map([
+      ['blank', { sessionId: 'blank', main: true, running: false, completionUnread: true }],
+    ]),
+  })
+  assert.equal(built.rowsById.has('blank'), false, 'unread alone does not force a quiet blank back into Browse')
+  assert.equal(buildSessionWorkspaceView({
+    rows: [blank], activity: undefined, answerEligibility: undefined, workspaces: [],
+    workspaceBaselineProven: false, scope: ALL, currentSessionId: undefined,
+  }).listIds.length, 0)
+})
+
+test('flat fallback preserves official order after blank admission', () => {
+  const built = view({
+    rows: [
+      row('session-quiet', 5_000, { blank: true }),
+      row('session-started', 4_000, { blank: false }),
+      row('session-unknown', 3_000),
+    ],
+  })
+  assert.deepEqual(built.listIds, ['session-started', 'session-unknown'])
 })
 
 test('the official Workspace membership is proved, ambiguous or unassigned — never guessed', () => {

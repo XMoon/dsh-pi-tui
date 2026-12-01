@@ -29,6 +29,7 @@
 
 import { spawn } from 'node:child_process'
 import { constants, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
+import { win32PrivateDirectorySafe, win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
 import { createRequire } from 'node:module'
 import { constants as osConstants } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -36,6 +37,21 @@ import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
+import {
+  encodeProgramResumeHandoff,
+  PROGRAM_RESUME_HANDOFF_ENV,
+  PROGRAM_RESUME_TOKEN_ENV,
+  scrubProgramResumeEnvironment,
+  takeProgramResumeHandoff,
+} from '../../client/program-resume/handoff.ts'
+import {
+  clientProgramResumeCapability,
+  clientProgramResumeWithdrawal,
+  type ProgramResumeCapability,
+} from '../../client/program-resume/target.ts'
+import type { ProgramResumeReporter } from '../../client/program-resume/reporter.ts'
+import type { ProgramResumeClientHandle } from '../application-runtime.ts'
+import { programResumeAdmitted } from '../program-resume-admission.ts'
 import { attachEntryControl, createEntryDiag, writeEntryRecord, type EntryControlRequest, type EntryRecordSink } from './entry-control.ts'
 import {
   clientDiagnosticLocation,
@@ -89,8 +105,9 @@ const CLIENT_LAUNCH_CWD = process.cwd()
 /** The DIRECTORY OBJECT the Client started in, captured at the same instant as
  *  `CLIENT_LAUNCH_CWD`. A later rename+recreation of the path must not be
  *  mistaken for the launch directory (external review EXT-P1). An unreadable
- *  capture stays `undefined`; the classifier then falls back to its own real
- *  `stat('.')` object and still fails closed. */
+ *  capture stays `undefined`; the POSIX classifier then falls back to its own
+ *  real `stat('.')` object, while the Windows classifier requires the captured
+ *  object and fails closed. */
 const CLIENT_LAUNCH_OBJECT = ((): { device: string; inode: string } | undefined => {
   try {
     // Exact bigint device/inode: a 64-bit inode must never be truncated by JS
@@ -194,6 +211,46 @@ function createSurfaceRecordSink(): { emit: EntryRecordSink; close(): void } | u
   const directoryStats = statSync(directory)
   if (!directoryStats.isDirectory()) {
     throw new Error('local client entry: the surface record directory is not a directory')
+  }
+  if (process.platform === 'win32') {
+    // Qualification-only Windows sink: the injected parent must already be an
+    // isolated protected owner-only directory (the test harness creates it);
+    // this product code never chmods/ACLs a foreign directory. The target is
+    // an existing verified private regular file or an exclusively created new
+    // one whose inherited ACL is proved BEFORE any record byte is written.
+    if (!win32PrivateDirectorySafe(directory)) {
+      throw new Error('local client entry: the surface record directory is not a private owner-only directory')
+    }
+    const existing = win32PrivateFileStatus(target)
+    if (existing === 'unsafe') {
+      throw new Error('local client entry: the surface record file is not a private regular file')
+    }
+    let fd: number
+    let newlyCreated = false
+    try {
+      fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_APPEND, 0o600)
+      newlyCreated = true
+    } catch (error) {
+      if (existing !== 'private' || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      fd = openSync(target, constants.O_WRONLY | constants.O_APPEND, 0o600)
+    }
+    try {
+      if (!fstatSync(fd).isFile()) {
+        throw new Error('local client entry: the surface record file must be a private regular file')
+      }
+      // An existing target was already proved private above; only a new file
+      // needs its inherited private boundary checked before the first record.
+      if (newlyCreated && win32PrivateFileStatus(target) !== 'private') {
+        throw new Error('local client entry: the surface record file must be a private regular file')
+      }
+    } catch (error) {
+      closeSync(fd)
+      throw error
+    }
+    return {
+      emit: record => { writeSync(fd, `${JSON.stringify(record)}\n`) },
+      close: () => { closeSync(fd) },
+    }
   }
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
   if (uid !== undefined && directoryStats.uid !== uid) {
@@ -340,6 +397,8 @@ export interface ClientReexecTarget {
   readonly entry: string
   readonly buildId: string
   readonly bundleVersion: string
+  /** Whether the replacement artifact consumes the v1 OSC 7577 handoff. */
+  readonly programResumeHandoff: boolean
 }
 
 /** The one-shot facts handed to the replacement Client OS process. */
@@ -353,6 +412,8 @@ export interface ClientReexecIntent {
   readonly targetEntry: string
   readonly targetBuildId: string
   readonly targetBundleVersion: string
+  /** Whether the replacement artifact consumes the v1 OSC 7577 handoff. */
+  readonly targetProgramResumeHandoff?: boolean
 }
 
 const CLIENT_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
@@ -451,6 +512,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+/** Whether the installed target manifest implements the v1 Client handoff. */
+function clientHandoffCapability(manifest: Record<string, unknown>): boolean {
+  const capabilities = manifest.dshPiTuiInternalCapabilities
+  return isRecord(capabilities) && capabilities.osc7577ClientHandoff === 1
+}
+
 /**
  * Validate one replacement Client package root and derive its production build
  * fingerprint. The same checks apply to the package currently installed in the
@@ -508,6 +575,7 @@ export function inspectClientReexecTarget(packageRoot: string, dshVersion: strin
     entry,
     buildId: computeBuildId(root, dshVersion),
     bundleVersion: manifest.version,
+    programResumeHandoff: clientHandoffCapability(manifest),
   }
 }
 
@@ -590,6 +658,7 @@ export function prepareClientReexec(options: PrepareClientReexecOptions): Client
     targetEntry: target.entry,
     targetBuildId: target.buildId,
     targetBundleVersion: target.bundleVersion,
+    targetProgramResumeHandoff: target.programResumeHandoff,
   }
 }
 
@@ -691,10 +760,15 @@ export function createClientReexecRequestHandler(options: ClientReexecRequestOpt
 export function createClientReexecChildEnvironment(
   intent: ClientReexecIntent,
   source: NodeJS.ProcessEnv = process.env,
+  programResume?: ProgramResumeCapability,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...source }
   const injectedFailure = source.SPLIT_PROCESS_CLIENT_REEXEC_CHILD_FAILURE
   for (const name of OLD_CLIENT_ENVIRONMENT) delete env[name]
+  // The capability is process-private state, never inherited by a replacement
+  // that cannot consume it. It is re-injected explicitly below only after the
+  // target manifest and the accepted reload both proved the v1 contract.
+  scrubProgramResumeEnvironment(env)
   // A handoff never creates a fresh Session through a preset.
   delete env.SPLIT_PROCESS_CLIENT_PRESET
   // The public launch envelope is consumed by the ORIGINAL Client only; a
@@ -707,6 +781,10 @@ export function createClientReexecChildEnvironment(
   env.SPLIT_PROCESS_PROFILE = intent.profile
   if (intent.sessionId === undefined) delete env.SPLIT_PROCESS_CLIENT_SESSION
   else env.SPLIT_PROCESS_CLIENT_SESSION = intent.sessionId
+  if (intent.targetProgramResumeHandoff === true && programResume !== undefined) {
+    env[PROGRAM_RESUME_TOKEN_ENV] = programResume.token
+    env[PROGRAM_RESUME_HANDOFF_ENV] = encodeProgramResumeHandoff(programResume.facts)
+  }
   // Test-only child fault injection: only the replacement child receives the
   // existing injection variable, never the old Client and never a later child.
   if (injectedFailure !== undefined && injectedFailure !== '') env.SPLIT_PROCESS_CLIENT_FORCE_FAILURE = injectedFailure
@@ -787,6 +865,8 @@ export interface ClientEntryShutdownOptions {
   readonly reexec?: {
     readonly intent: ClientReexecIntent
     readonly teardownSucceeded: boolean
+    /** The admitted old-Client capability, forwarded only to a v1 target. */
+    readonly programResume?: ProgramResumeCapability
     /**
      * Live pre-spawn cancellation latch. It is read AFTER the seat close (a
      * no-op for `surface`), so a termination signal arriving while that close
@@ -874,7 +954,9 @@ export async function finishClientEntryShutdown(options: ClientEntryShutdownOpti
     options.stderr(handoffStartupFailureLine(error))
     return 1
   }
-  if (target.buildId !== reexec.intent.targetBuildId || target.entry !== reexec.intent.targetEntry) {
+  if (target.buildId !== reexec.intent.targetBuildId
+    || target.entry !== reexec.intent.targetEntry
+    || target.programResumeHandoff !== (reexec.intent.targetProgramResumeHandoff === true)) {
     const changed = new Error('local client reexec: the replacement Client package changed between the preflight and the spawn')
     options.emit({
       m4r: 'handoff-failed',
@@ -892,7 +974,11 @@ export async function finishClientEntryShutdown(options: ClientEntryShutdownOpti
   try {
     exit = await spawnChild(
       target.entry,
-      createClientReexecChildEnvironment(reexec.intent),
+      createClientReexecChildEnvironment(
+        reexec.intent,
+        process.env,
+        reexec.programResume,
+      ),
       child => options.onChildSpawned?.(child),
     )
   } catch (error) {
@@ -1215,6 +1301,12 @@ function observeQualificationSocket(
  * caller.
  */
 export async function runLocalClientEntry(options: LocalClientEntryOptions): Promise<void> {
+  // OSC 7577: capture and unconditionally delete both private fields in this
+  // FIRST synchronous stage, before the scope/Host ensure or ANY spawn. A
+  // malformed or untrusted pair only disables the sender; it never affects the
+  // existing business startup. The Host fallback receives its own scrubbed
+  // environment below.
+  const programResumeCapture = takeProgramResumeHandoff(process.env)
   // Handoff mode is validated before ANY process seat or Context exists: a
   // contradictory environment is refused without touching a seat.
   const expectedHostInstanceId = expectedHostInstanceFromEnvironment(options.mode)
@@ -1240,6 +1332,40 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
   const invokedEntry = process.argv[1]
   const packageRoot = installedPackageRootFromEntry(invokedEntry === undefined ? import.meta.url : pathToFileURL(invokedEntry).href)
   const profileDir = hostModules.resolveProfileDir(options.profile, dshHome)
+  // The private handoff is trusted only for a real public Client launch (the
+  // decoded envelope) or the existing expected-instance reexec. A
+  // qualification/peer/manual surface never gets a reporter.
+  const programResumeHandle: ProgramResumeClientHandle | undefined =
+    options.mode === 'surface' && programResumeAdmitted(process.env) && (launchEnvelope !== undefined || expectedHostInstanceId !== undefined)
+      ? (() => {
+          const input = {
+            token: programResumeCapture.token,
+            handoff: programResumeCapture.handoff,
+            expectedHome: dshHome,
+            expectedProfile: options.profile,
+            isReexec: expectedHostInstanceId !== undefined,
+            parentPid: process.ppid,
+            env: process.env,
+            execArgv: process.execArgv,
+            stdinIsTTY: process.stdin.isTTY === true,
+            stdoutIsTTY: process.stdout.isTTY === true,
+            platform: process.platform,
+          }
+          let reporter: ProgramResumeReporter | undefined
+          const attach = (next: ProgramResumeReporter): void => { reporter = next }
+          const unsupportedReloadAccepted = (): void => { reporter?.unsupportedReloadAccepted() }
+          const capability = clientProgramResumeCapability(input)
+          if (capability !== undefined) {
+            return { capability, attach, unsupportedReloadAccepted, forReexec: () => capability }
+          }
+          // Only an accepted reexec with a valid inherited daemon handoff may
+          // withdraw the old supervisor record for an unrepresentable preset.
+          const withdrawal = clientProgramResumeWithdrawal(input)
+          return withdrawal === undefined
+            ? undefined
+            : { withdrawal, attach, unsupportedReloadAccepted, forReexec: () => undefined }
+        })()
+      : undefined
   const installedDshVersion = readInstalledDshVersion(options.dshAnchor)
   const scope = scopeFromInstalledProfile({
     dshHome,
@@ -1359,6 +1485,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
   const stopped = new Promise<void>(resolve => { resolveStopped = resolve })
   let terminalError: unknown
   let compositionDone = false
+  let dropGenerationObservation: { dispose: () => void } | undefined
 
   const stop = (code: number, failure?: unknown): Promise<void> => {
     if (stopping !== undefined) return stopping
@@ -1637,7 +1764,11 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
       // surface mode borrows the root delivery owner; the qualification-only
       // answering Peer registers its own held-answer listeners.
       if (options.mode === 'surface') {
-        interactionDelivery = createSplitClientInteractionDelivery({ remote, sessions: domainPrerequisites.sessions })
+        interactionDelivery = createSplitClientInteractionDelivery({
+          remote,
+          sessions: domainPrerequisites.sessions,
+          generation: installedTransport.connection.generation,
+        })
       } else {
         peerSeat = createPeerInteractionSeat(remote, domainPrerequisites.sessions, emit)
       }
@@ -2255,6 +2386,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
             // replacement (a fresh plugin fiber per revision would reset the
             // per-Peer revision counter into a `stale-revision` refusal).
             presencePeerScope: clientContext,
+            ...(programResumeHandle === undefined ? {} : { programResume: programResumeHandle }),
             // M4 PR4: the ONE process-owned manual reload capability of this
             // real surface mount. The command handler has already made the
             // Client-local safety decision in the SAME synchronous stack; this
@@ -2262,6 +2394,9 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
             ...(reexecHandler === undefined
               ? {}
               : { requestClientReload: () => reexecHandler!.request('manual') }),
+            normalPublicLaunch: launchEnvelope !== undefined
+              && expectedHostInstanceId === undefined
+              && input.mountKind === 'initial',
           }, launchWorkspace)
         })
         await runnerFiber
@@ -2285,6 +2420,11 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
       // and remounts the Client surface on the SAME PID/Context/transport. It
       // is mutually exclusive with the T34/T36 SIGUSR2 qualification modes.
       if (process.env.SPLIT_PROCESS_CLIENT_HMR_PROBE === '1') {
+        // Windows has no catchable POSIX SIGUSR2; a fake signal registration
+        // would never fire, and `/reload-client` is unavailable on Windows.
+        if (process.platform === 'win32') {
+          throw new Error('local client entry: the SIGUSR2 surface HMR qualification is unavailable on Windows')
+        }
         if (process.env.SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF === '1'
           || process.env.SPLIT_PROCESS_CLIENT_REEXEC_PROBE === '1'
           || (process.env.SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE !== undefined
@@ -2338,9 +2478,21 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
         },
         emit,
         canRequest: () => stopping === undefined,
-        onAccepted: accepted => { reexecIntent = accepted },
+        onAccepted: accepted => {
+          reexecIntent = accepted
+          // A replacement that cannot consume v1 must not leave the old
+          // supervisor record pointing at a Session the old build can no
+          // longer report. This runs at ACCEPTANCE while the old surface still
+          // owns the TTY; refused/already-current reloads never clear.
+          if (accepted.targetProgramResumeHandoff !== true) programResumeHandle?.unsupportedReloadAccepted()
+        },
       })
-      if (reexecProbe) process.on('SIGUSR2', () => { reexecHandler?.request('qualification') })
+      // The qualification reexec trigger is POSIX-only; Windows never registers
+      // a signal that cannot fire. `/reload-client` is intentionally unavailable
+      // on Windows (reload deferral).
+      if (reexecProbe && process.platform !== 'win32') {
+        process.on('SIGUSR2', () => { reexecHandler?.request('qualification') })
+      }
       // A closed terminal (PTY HUP) is a normal Client exit: the physical
       // surface can no longer render or accept input. It joins the SAME
       // idempotent stop path as Esc / `/exit` / SIGINT / SIGTERM.
@@ -2352,10 +2504,15 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
       // Qualification-only transport-rollover trigger (the B1 control channel
       // has no tty in surface mode): SIGUSR1 drops the physical mux socket
       // exactly like `qualification-drop-websocket`, never a production path.
-      process.on('SIGUSR1', () => {
-        transport?.dropWebSocketsForQualification()
-        emit({ m4b2s: 'qualification', op: 'drop-websocket', processRole: 'client', pid: process.pid })
-      })
+      // Qualification-only transport rollover is a POSIX signal trigger; it is
+      // never registered on Windows, where the qualification lane has no fake
+      // signal to send.
+      if (process.platform !== 'win32') {
+        process.on('SIGUSR1', () => {
+          transport?.dropWebSocketsForQualification()
+          emit({ m4b2s: 'qualification', op: 'drop-websocket', processRole: 'client', pid: process.pid })
+        })
+      }
     }
     const composition: LocalClientComposition = options.mode === 'surface'
       ? {
@@ -2479,7 +2636,73 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
         return true
       }
       if (request.op === 'qualification-drop-websocket') {
-        transport?.dropWebSocketsForQualification()
+        // Qualification-only. Arm one exact official-generation observation
+        // BEFORE the physical drop; the dispatch ACK remains the separate
+        // dispatch receipt. A source-backed clear record is the intermediate
+        // retirement proof, not a transient status projection.
+        dropGenerationObservation?.dispose()
+        dropGenerationObservation = undefined
+        const connection = transport?.connection
+        const previous = connection?.generation.getSnapshot()
+        let ackEmitted = false
+        let clearObserved = false
+        let published = false
+        let disposed = false
+        let dispatchStarted = false
+        const cleanups: Array<() => void> = []
+        const dispose = (): void => {
+          if (disposed) return
+          disposed = true
+          for (const cleanup of cleanups.splice(0)) cleanup()
+          if (dropGenerationObservation?.dispose === dispose) dropGenerationObservation = undefined
+        }
+        const publish = (): void => {
+          if (disposed || published || !ackEmitted || !clearObserved) return
+          published = true
+          emit({
+            m4a0: 'qualification',
+            op: 'drop-generation-cleared',
+            processRole: 'client',
+            pid: process.pid,
+            ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
+            previousGenerationId: previous!.id,
+          })
+          dispose()
+        }
+        if (connection !== undefined && previous !== undefined && Number.isInteger(previous.id)) {
+          const unsubscribe = connection.generation.subscribe(() => {
+            if (!dispatchStarted || disposed) return
+            const current = connection.generation.getSnapshot()
+            if (current === undefined) {
+              clearObserved = true
+              publish()
+            } else if (current.id !== previous.id) {
+              // A replacement before the clear is missing expected evidence;
+              // do not reuse a later unrelated clear for this request.
+              dispose()
+            }
+          })
+          cleanups.push(unsubscribe)
+          const current = connection.generation.getSnapshot()
+          if (current?.id !== previous.id) {
+            dispose()
+          } else {
+            const timer = setTimeout(() => dispose(), 30_000)
+            cleanups.push(() => clearTimeout(timer))
+            const onAbort = (): void => dispose()
+            startupAbort.signal.addEventListener('abort', onAbort, { once: true })
+            cleanups.push(() => startupAbort.signal.removeEventListener('abort', onAbort))
+            if (startupAbort.signal.aborted) dispose()
+            else dropGenerationObservation = { dispose }
+          }
+        }
+        try {
+          dispatchStarted = true
+          transport?.dropWebSocketsForQualification()
+        } catch (error) {
+          dispose()
+          throw error
+        }
         emit({
           m4a0: 'qualification',
           op: 'drop-websocket',
@@ -2487,6 +2710,8 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
           pid: process.pid,
           ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
         })
+        ackEmitted = true
+        publish()
         return false
       }
       if (request.op === 'qualification-host-foundation') {
@@ -2648,11 +2873,19 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
     // replacement Client can spawn. A reexec starts only for a fully successful
     // teardown; its child inherits this process's terminal only after the old
     // surface/root are gone.
+    const programResumeForReexec = programResumeHandle?.forReexec()
     const reexecExitCode = await finishClientEntryShutdown({
       seat,
       ...(reexecIntent === undefined
         ? {}
-        : { reexec: { intent: reexecIntent, teardownSucceeded: reexecTeardownSucceeded, cancelled: () => reexecCancelled } }),
+        : {
+            reexec: {
+              intent: reexecIntent,
+              teardownSucceeded: reexecTeardownSucceeded,
+              cancelled: () => reexecCancelled,
+              ...(programResumeForReexec === undefined ? {} : { programResume: programResumeForReexec }),
+            },
+          }),
       emit,
       stderr: line => { process.stderr.write(`${line}\n`) },
       onChildSpawned: child => { reexecChild = child },

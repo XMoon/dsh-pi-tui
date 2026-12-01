@@ -106,6 +106,7 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
     ...sessionScopeFacts(() => undefined, () => 0),
     sessionPolicy: unconfiguredSessionPolicyPort(),
+    sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
     currentSessionId: undefined,
     ensureSession: async () => {},
@@ -130,7 +131,7 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
     commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client' as const, complete: async () => ({ kind: 'ok' as const, candidates: [] }) },
+    hostShellCompletion: { pathAuthority: 'client' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok' as const, candidates: [] }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -548,6 +549,7 @@ function mountedHarness(options: {
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
     ...scopeFacts,
     sessionPolicy: unconfiguredSessionPolicyPort(),
+    sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
     // The recorder wraps the REAL scope authority: the intake's post-read
     // fence still decides exactly as production does, and its occurrence is
@@ -579,7 +581,7 @@ function mountedHarness(options: {
     commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'host' as const, complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
+    hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -1058,7 +1060,7 @@ function cardlessController(options: {
     surface: { refreshPendingInput: () => {} },
     history: {
       persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => { persist(await resolveSession()) },
+      persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) },
     },
     viewer: { isViewing: () => false },
     extensions: {
@@ -1070,7 +1072,7 @@ function cardlessController(options: {
       clearError: () => {},
     },
     artifacts: { start: () => {} },
-    shell: { capturePlacement: () => ({ anchor: undefined, turn: undefined, target: 'beginning' as const, acceptedOrder: 0 }), run: () => {}, interrupt: () => {}, cancelRun: () => false },
+    shell: { isAvailable: () => true, capturePlacement: () => ({ anchor: undefined, turn: undefined, target: 'beginning' as const, acceptedOrder: 0 }), run: () => {}, interrupt: () => {}, cancelRun: () => false },
     supportsLocalShellCards: false,
     supportsTuiBuiltinUi: options.supportsTuiBuiltinUi ?? false,
     retainsStaleDraftRestore: false,

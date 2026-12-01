@@ -105,6 +105,9 @@ export function waitForPidRecords(file: string, count: number, deadlineMs: numbe
     // reason: a bounded deadline around a file event, not a settle window — the
     // fixture writes its record synchronously at startup.
     const timer = setTimeout(() => {
+      // A dropped or delayed file event must not turn already-written records
+      // into a timeout: the file content remains the authority at the deadline.
+      checkRecords()
       if (settled) return
       settled = true
       watcher?.close()

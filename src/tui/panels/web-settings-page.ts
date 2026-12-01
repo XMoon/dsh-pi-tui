@@ -33,14 +33,14 @@
  */
 
 import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TuiMouseEvent, type TuiMouseEventResult } from '@xmoon76/pi-tui'
-import { maskWebProviderOverrideUrl, type WebProviderSelectionFacts } from '../../domain/web-provider-settings.ts'
-import type { WebProviderSettings } from '../../runtime/config-port.ts'
+import { isWebApiBilling, maskWebProviderOverrideUrl, sameWebAuthority, type WebProviderSelectionFacts } from '../../domain/web-provider-settings.ts'
+import type { WebProviderAuthority, WebProviderSettings } from '../../runtime/config-port.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
 import { ACTION_BAR_SEPARATOR } from '../presentation/action-bar.ts'
 import { paintActionSpan } from '../presentation/action-ink.ts'
 import type { ModelsInitialView } from './models-workspace-page.ts'
-import type { EmbeddedSpecialistPage } from './settings-workspace-panel.ts'
+import type { EmbeddedSpecialistPage, WebWorkbenchGrant } from './settings-workspace-panel.ts'
 
 /** The exact credential reference the official DeepSeek Search / Fetch API
  *  providers resolve (`apiKeyEnv`'s shipped default). Its VALUE never reaches
@@ -79,25 +79,57 @@ export const WEB_PROVIDER_AUTOMATIC_KEY = '\u0000automatic'
  *  the custom id. */
 export const WEB_PROVIDER_RESTORE_KEY = '\u0000restore-deployment-default'
 
-/** One CONFIRMED provider selection intent. `observed` carries the same `web`
- *  descriptor layer facts the page painted, so the queue head can refuse a
- *  gesture a newer Host state no longer describes (never silently re-target). */
-export type WebProviderCommitIntent =
+/** One CONFIRMED Web decision. It carries the EXACT painted capture (generation,
+ *  both revisions and the observed facts) plus the semantic action the frame
+ *  offered. The command owner never re-derives it from a later candidate list,
+ *  a live index or a fresher read. */
+export type WebSettingsDecision =
   | {
-      /** Explicitly select this official provider id (`set`). */
+      readonly rowId: 'web-search-provider'
       readonly kind: 'provider-select'
       readonly id: string
-      readonly observed: WebProviderSelectionFacts
+      readonly capture: WebProviderSettings
     }
   | {
-      /** Restore the deployment selection: the ONE official `unset`. */
+      readonly rowId: 'web-search-provider'
       readonly kind: 'provider-restore'
-      readonly observed: WebProviderSelectionFacts
+      readonly capture: WebProviderSettings
     }
-
-/** One commit request: a plain string for the non-provider rows (unchanged),
- *  a typed intent for the two provider rows. */
-export type WebSettingsCommitRequest = string | WebProviderCommitIntent
+  | {
+      readonly rowId: 'web-fetch-provider'
+      readonly kind: 'provider-select'
+      readonly id: string
+      readonly capture: WebProviderSettings
+    }
+  | {
+      readonly rowId: 'web-fetch-provider'
+      readonly kind: 'provider-restore'
+      readonly capture: WebProviderSettings
+    }
+  | {
+      readonly rowId: 'web-search-count'
+      readonly kind: 'set-count'
+      readonly count: number
+      readonly capture: WebProviderSettings
+    }
+  | {
+      readonly rowId: 'web-send-original-question'
+      readonly kind: 'set-original-question'
+      readonly enabled: boolean
+      readonly capture: WebProviderSettings
+    }
+  | {
+      readonly rowId: 'web-search-billing'
+      readonly kind: 'set-search-billing'
+      readonly mode: 'auto' | 'account' | 'api-key'
+      readonly capture: WebProviderSettings
+    }
+  | {
+      readonly rowId: 'web-fetch-billing'
+      readonly kind: 'set-fetch-billing'
+      readonly mode: 'auto' | 'account' | 'api-key'
+      readonly capture: WebProviderSettings
+    }
 
 /** The four recommended result-count presets. The official `count` domain is
  *  1–50; a stored integer outside this list is still reported verbatim and is
@@ -193,35 +225,42 @@ export type WebSettingsFacts =
   | { readonly kind: 'unavailable'; readonly reason: string }
   | { readonly kind: 'ready'; readonly settings: WebProviderSettings }
 
-/** The command owner's verdict for ONE confirmed write intent, decided against
- *  the newest authoritative read-back. `verified` means the Host really HOLDS
- *  the requested identity; `not-saved` means a readable authority keeps another
- *  value (it is reported); `outcome-unknown` means the result could not be
- *  attributed and the next fresh read owns the display. */
+/** The command owner's verdict for ONE confirmed decision. `verified` means a
+ *  trusted post-receipt read proved the Host holds the requested value;
+ *  `no-changes` means a validated request needed no write; `not-saved` is a
+ *  proven pre-dispatch refusal/CAS conflict; `unverified` is an accepted write
+ *  whose readback could not prove it; `outcome-unconfirmed` is a lost/unknown
+ *  receipt. The last two share the same short warning but stay distinct
+ *  internally. `authority` is the observation the verdict was bound to. */
 export type WebCommitResult =
-  | { readonly kind: 'verified'; readonly actual: string }
-  | { readonly kind: 'not-saved'; readonly reason: string; readonly actual?: string }
-  | { readonly kind: 'outcome-unknown'; readonly reason: string }
+  | { readonly kind: 'verified'; readonly actual: string; readonly authority?: WebProviderAuthority }
+  | { readonly kind: 'no-changes'; readonly actual: string; readonly authority?: WebProviderAuthority }
+  | { readonly kind: 'not-saved'; readonly reason: string; readonly actual?: string; readonly authority?: WebProviderAuthority }
+  | { readonly kind: 'unverified'; readonly reason: string; readonly authority?: WebProviderAuthority }
+  | { readonly kind: 'outcome-unconfirmed'; readonly reason: string; readonly authority?: WebProviderAuthority }
 
 /** One transient per-row write phase (presentation only; never a shadow value). */
 export interface WebRowPhase {
-  readonly kind: 'saving' | 'verified' | 'not-saved' | 'outcome-unknown'
+  readonly kind: 'saving' | 'verified' | 'no-changes' | 'not-saved' | 'unverified' | 'outcome-unconfirmed'
   readonly reason?: string
+  /** The authority observation a settled verdict was bound to; a newer
+   *  observation retires it rather than repainting it as current. */
+  readonly authority?: WebProviderAuthority
 }
 
 /** The client-local capabilities and command-owner seams this page consumes. */
 export interface WebSettingsPageIntents {
   /** The LATEST authoritative read state, read synchronously at render time. */
   readonly readFacts: () => WebSettingsFacts
-  /** Why this page may not commit right now (backend non-current/unavailable).
-   *  The page still paints the last read facts, but offers NO confirmable
-   *  candidate and no credential action until it is writable again — the
-   *  command queue would refuse every one of them. */
-  readonly writableRefusal: () => string | undefined
+  /** Why ONE row may not commit right now (backend non-current/unavailable, or
+   *  the row's own namespace observation moved). The page still paints the last
+   *  read facts, but offers NO confirmable candidate and no credential action
+   *  until that row is writable again — the command queue would refuse it. */
+  readonly writableRefusal: (rowId?: import('./web-settings-page.ts').WebSettingRowId) => string | undefined
   /** Whether the official credential store is mounted right now. */
   readonly credentialAvailable: () => boolean
-  /** Queue ONE confirmed intent on the command owner's single Web FIFO. */
-  readonly commit: (id: WebSettingRowId, requested: WebSettingsCommitRequest) => Promise<WebCommitResult>
+  /** Queue ONE confirmed decision on the command owner's single Web FIFO. */
+  readonly commit: (request: WebSettingsDecision) => Promise<WebCommitResult>
   /** Start a fresh authoritative Host read (`r` and page entry). */
   readonly refresh: () => void
   /** The root's narrow page-switch intent: retire this page and open the
@@ -234,7 +273,6 @@ export interface WebSettingsPageIntents {
   readonly done: () => void
 }
 
-type WebPageLayout = 'wide' | 'medium' | 'narrow'
 type WebPageRegion = 'list' | 'detail'
 
 /** One painted line of the Detail pane that may carry a pointer target. */
@@ -265,11 +303,13 @@ interface PagePaint {
   readonly targetRows: readonly PageTarget[]
 }
 
-/** The frozen responsive breakpoints of THIS page (not a project rule). */
-function layoutForWidth(width: number): WebPageLayout {
-  if (width >= 100) return 'wide'
-  if (width >= 65) return 'medium'
-  return 'narrow'
+/** The comfortable reading width of a natural-prose explanation. The Detail's
+ *  REAL grant is never reduced; a long sentence simply does not run to a wide
+ *  column's far edge. Long identities, YAML facts and values still wrap at the
+ *  full granted width. */
+const PROSE_MAX_WIDTH = 72
+function proseWidth(width: number): number {
+  return Math.max(1, Math.min(width, PROSE_MAX_WIDTH))
 }
 
 /** Pad/truncate one painted line to exactly `width` cells. */
@@ -292,11 +332,14 @@ function composeRow(left: string, right: string, width: number): string {
 }
 
 /** One complete Action Bar segment and the ink role it paints with: a pure
- *  browsing HINT (muted, inert), the page's REAL confirm verb, or the root's
- *  Esc affordance. */
+ *  browsing HINT (muted, inert), the page's REAL action/confirm verb, or the
+ *  root's Esc affordance. `id` is the page-owned intent a delegated span
+ *  carries; a segment without an id (a pure hint or the root's Esc) publishes
+ *  no delegated target. */
 interface BarSegmentWording {
   readonly text: string
-  readonly ink: 'hint' | 'confirm' | 'escape'
+  readonly ink: 'hint' | 'action' | 'confirm' | 'escape'
+  readonly id?: string
 }
 
 /** One whole Action Bar wording: COMPLETE segments only (never truncated),
@@ -326,25 +369,6 @@ function barWording(parts: readonly BarSegmentWording[]): BarWording {
 /** The empty wording: a width that cannot paint even one complete segment. */
 const EMPTY_WORDING: BarWording = { text: '', segments: [] }
 
-/** Build one wording whose LAST segment is the real `Verb [Esc]` affordance
- *  (design §7.1), with its span measured from the painted string. */
-function escapeWording(lead: string, verb: string): BarWording {
-  return barWording([
-    ...lead === '' ? [] : [{ text: lead, ink: 'hint' as const }],
-    { text: `${verb} [Esc]`, ink: 'escape' as const },
-  ])
-}
-
-/** Build the page's explicit `Verb [Enter] · Back [Esc]` wording: the commit
- *  verb is the ONE delegated target and the Esc affordance stays the root's. */
-function confirmWording(lead: string): BarWording {
-  return barWording([
-    ...lead === '' ? [] : [{ text: lead, ink: 'hint' as const }],
-    { text: 'Confirm [Enter]', ink: 'confirm' as const },
-    { text: 'Back [Esc]', ink: 'escape' as const },
-  ])
-}
-
 /** The LONGEST wording that fits `width` WHOLE, or the empty one when none
  *  does. The chosen value is the SAME value the row paints, so its spans are
  *  never re-derived from a coloured string. */
@@ -352,13 +376,15 @@ function wholeWording(preferred: BarWording, width: number, shorter: readonly Ba
   return [preferred, ...shorter].find(word => visibleWidth(word.text) <= width) ?? EMPTY_WORDING
 }
 
-/** The state WORD + ink of one transient phase (§4A.2 vocabulary). */
+/** The short feedback WORD + ink of one transient phase (#893 vocabulary). */
 function phaseWord(phase: WebRowPhase): string {
   switch (phase.kind) {
     case 'saving': return color.textDim('Saving…')
-    case 'verified': return color.success('Verified')
-    case 'not-saved': return color.error('Not saved')
-    case 'outcome-unknown': return color.warning('Outcome unknown')
+    case 'verified': return color.success('Saved')
+    case 'no-changes': return color.textMuted('No changes')
+    case 'not-saved': return color.error('Could not save')
+    case 'unverified':
+    case 'outcome-unconfirmed': return color.warning('Could not confirm save')
   }
 }
 
@@ -384,19 +410,51 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
    *  must point at the value the Host holds (an unrelated later read must not
    *  yank a draft the user already moved). */
   private authorityAnchored = false
-  /** The authority facts the LAST painted frame used. A confirmed provider
-   *  gesture carries THESE facts (not a read that settled after the paint), so
-   *  the command queue can detect that the Host changed under the gesture. */
+  /** The authority facts the LAST painted frame used. A confirmed gesture
+   *  carries THESE facts (not a read that settled after the paint), so the
+   *  command queue can detect that the Host changed under the gesture. */
   private paintedFacts: WebSettingsFacts | undefined
+  /** The complete semantic decision the LAST painted frame offered: the typed
+   *  request, its raw candidate key, the highlight index and the frame
+   *  revision. Keyboard Enter and the delegated bar span consume THIS, never a
+   *  live candidate list/index. */
+  private paintedDecision:
+    | {
+      readonly request: WebSettingsDecision
+      readonly rowId: WebSettingRowId
+      readonly candidateKey: string
+      readonly choiceIndex: number
+      readonly revision: number
+    }
+    | undefined
+  /** The last authority observation this page rendered. A changed generation
+   *  or revision set bumps the monotonic gesture revision, so an A→B→A round
+   *  trip can never revive an earlier press/confirm. */
+  private lastAuthority: WebProviderAuthority | undefined
   /** The highlighted credential action. */
   private actionIndex = 0
   private listOffset = 0
   private detailOffset = 0
+  /** SUX-06B: the REAL body/bar grant the Root composed for THIS frame. It is
+   *  the ONE owner of the local List/Detail projection; the page never reads a
+   *  terminal width or derives a breakpoint of its own. */
+  private grant: WebWorkbenchGrant | undefined
+  /** The grant the LAST completed render used. A changed grant has not painted
+   *  yet, so its previous bar/decision geometry is not actionable. */
+  private paintedGrant: WebWorkbenchGrant | undefined
+  /** The generic row budget of the non-Workbench contract (`setMaxRows`). It is
+   *  used only by a direct page mount; the real Web workbench always supplies
+   *  {@link grant}. */
   private rowGrant = 8
   private readonly phases = new Map<WebSettingRowId, WebRowPhase>()
   private disposed = false
   private revision = 0
   private paint: PagePaint | undefined
+  /** The page-owned Action-Bar intents of the LAST painted frame. They are in
+   *  PHYSICAL columns (the bar starts at x=0 with the full frame width), so the
+   *  Settings Root can delegate the release without translating cells. */
+  private paintedBarSpansValue: readonly { readonly id: string; readonly startCol: number; readonly endCol: number }[] = []
+  private paintedBarRevision = -1
   /** The complete Esc affordance of the LAST painted bar, in this page's
    *  own content columns. Cleared by a row-grant change and on dispose, so
    *  a resize never keeps the previous frame's geometry clickable. */
@@ -420,6 +478,7 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
    *  input-path rebase) must never advance it before the screen shows the new
    *  action. */
   private paintedCredentialAction: 'configure' | 'clear' | undefined
+  private paintedCredentialRevision: number | undefined
   /** True only inside the real `render()` call (not for input-path
    *  projections). */
   private painting = false
@@ -436,27 +495,74 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     this.intents = intents
   }
 
-  /** The root's row-budget seam: the granted lines INCLUDE the Action Bar. */
+  /** The generic row-budget seam of the non-Workbench embedded-page contract.
+   *  The real Web workbench always uses {@link setWebWorkbenchGrant}. */
   setMaxRows(rows: number): void {
     this.rowGrant = Math.max(1, Math.floor(rows))
-    // A new grant has not painted yet: the previous bar's geometry (including
-    // the delegated Confirm target) is stale.
+  }
+
+  /** SUX-06B: the Root's ONE explicit grant for this frame. The child paints
+   *  only inside it; the bar width is independent of the body width. */
+  setWebWorkbenchGrant(grant: WebWorkbenchGrant): void {
+    const changed = this.grant === undefined
+      || this.grant.width !== grant.width
+      || this.grant.rows !== grant.rows
+      || this.grant.barWidth !== grant.barWidth
+      || this.grant.allowDual !== grant.allowDual
+    this.grant = { ...grant }
+    if (!changed) return
+    // A new grant has not painted yet: the previous frame's bar/decision
+    // geometry belongs to different cells.
+    this.paintedBarSpansValue = []
+    this.paintedBarRevision = -1
     this.paintedEscapeSpanValue = undefined
     this.paintedConfirmTarget = undefined
+    this.paintedDecision = undefined
+    this.paintedCredentialAction = undefined
+    this.paintedCredentialRevision = undefined
   }
 
   private bodyRows(): number {
-    return Math.max(0, this.rowGrant - 1)
+    return this.grant === undefined ? Math.max(0, this.rowGrant - 1) : this.grant.rows
   }
 
-  /** The last PAINTED width, else the current grant's width guess. Keyboard and
-   *  pointer decisions always use the frame the user really sees. */
+  private bodyWidth(width: number): number {
+    return this.grant?.width ?? width
+  }
+
+  private barWidth(width: number): number {
+    return this.grant?.barWidth ?? width
+  }
+
+  /** The last PAINTED body width, else the live grant. Keyboard and pointer
+   *  decisions always use the frame the user really sees. */
   private liveWidth(): number {
-    return this.paint?.width ?? 0
+    return this.paint?.width ?? this.grant?.width ?? 0
   }
 
   private liveBodyRows(): number {
     return this.paint?.bodyRows ?? this.bodyRows()
+  }
+
+  /** Whether the LAST painted frame's hit map and action authority are still
+   *  current. Any key, wheel, semantic commit or grant change retires it until
+   *  the next real render publishes a new frame. This is the SAME stamp the
+   *  bar's actions already use; it is not a new revision. */
+  pointerFrameCurrent(): boolean {
+    return this.paint !== undefined && this.paintedBarRevision === this.revision
+  }
+
+  /** Whether the LAST painted grant is still the live one. The Root admits no
+   *  body key except the real Esc until the destination frame paints. */
+  grantAwaitingPaint(): boolean {
+    const grant = this.grant
+    if (grant === undefined) return this.paint === undefined
+    const painted = this.paintedGrant
+    return painted === undefined
+      || painted.width !== grant.width
+      || painted.rows !== grant.rows
+      || painted.barWidth !== grant.barWidth
+      || painted.allowDual !== grant.allowDual
   }
 
   /** One state change: bump the gesture revision and repaint. */
@@ -468,14 +574,29 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
 
   handleInput(data: string): void {
     if (this.disposed) return
+    // The Root forwards a body key only while this page owns the keyboard. A
+    // key that arrives in the passive preview has no visible owner and is inert.
+    if (!this.focused) return
+    // The key is ADMITTED against the frame painted before this key: capture
+    // that revision, then start the new semantic frame it invalidates.
+    const admittedRevision = this.revision
     // Every real key starts a new semantic frame: a bar press that began
     // before it can never complete against the state this key changes (or
     // re-affirms). The painted target is re-published by the next render.
     this.revision += 1
     this.paintedConfirmTarget = undefined
-    if (matchesKey(data, 'escape')) {
+    this.paintedBarSpansValue = []
+    this.paintedBarRevision = -1
+    if (matchesKey(data, 'escape') || matchesKey(data, 'left')) {
       if (this.region === 'detail') {
-        this.commitPresentation(() => { this.region = 'list' })
+        // An explicit Detail Back ends the unsubmitted choice. Pure Tab may
+        // preserve a same-row draft; the Back ladder returns the Detail to the
+        // authoritative Host observation, so a later Tab/Enter cannot revive
+        // the abandoned candidate.
+        this.commitPresentation(() => {
+          this.region = 'list'
+          this.abandonDetailDraft()
+        })
         return
       }
       this.intents.done()
@@ -491,7 +612,13 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     }
     if (matchesKey(data, 'enter')) {
       if (this.region === 'list') this.openSelectedRow()
-      else this.confirmSelected()
+      else this.confirmSelected(admittedRevision)
+      return
+    }
+    if (matchesKey(data, 'right')) {
+      // The list's explicit forward route is the SAME `openSelectedRow` sink
+      // as Enter; the Detail's Right is inert (it is not a commit).
+      if (this.region === 'list') this.openSelectedRow()
       return
     }
     if (matchesKey(data, 'up')) return this.move(-1)
@@ -512,49 +639,114 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     return this.paintedEscapeSpanValue
   }
 
-  /** The NON-Esc Action-Bar span the LAST PAINTED frame really published: the
-   *  page's own `Confirm [Enter]`. The Settings root owns the ONE physical last
-   *  row and DELEGATES these cells through {@link activateBarSpan}; a frame
-   *  that painted no confirmable candidate publishes nothing. */
+  /** The NON-Esc Action-Bar intents the LAST PAINTED frame really published
+   *  (`Open`, `Refresh`, `Confirm`, the credential deep link). The Settings
+   *  root owns the ONE physical last row and DELEGATES these cells through
+   *  {@link activateBarSpan}; a passive (rail-focused) frame publishes none. */
   paintedBarSpans(): readonly { readonly id: string; readonly startCol: number; readonly endCol: number }[] {
-    const target = this.paintedConfirmTarget
-    return target === undefined
-      ? []
-      : [{ id: 'web:confirm', startCol: target.startCol, endCol: target.endCol }]
+    return this.focused ? this.paintedBarSpansValue : []
+  }
+
+  /** The Web page's current LOCAL region (`list`/`detail`). */
+  webWorkbenchRegion(): WebPageRegion {
+    return this.region
+  }
+
+  /** Whether a USER parent navigation may retire the workbench right now.
+   *  Saving blocks from EVERY seat. The other local tasks block only while the
+   *  Detail holds the keyboard: the list row keeps a settled warning visible,
+   *  but an explicit Detail Back has already ended that local task seat, so a
+   *  later parent navigation from the list is a deliberate new act. */
+  webWorkbenchBlocksParentNavigation(): boolean {
+    for (const phase of this.phases.values()) {
+      if (phase.kind === 'saving') return true
+    }
+    if (this.region !== 'detail') return false
+    const rowId = this.selectedRowId()
+    if (rowId === undefined) return false
+    // A visible unknown/unverified outcome keeps the page until the user
+    // refreshes or makes a new decision; it is never silently abandoned.
+    const settingId = this.selectedSettingId()
+    const phase = settingId === undefined ? undefined : this.phases.get(settingId)?.kind
+    if (phase === 'unverified' || phase === 'outcome-unconfirmed') return true
+    if (rowId === 'web-credential') return this.selectableCredentialActions().length > 0
+    if (rowId === 'web-search-advanced' || rowId === 'web-fetch-advanced') return false
+    // A writable choice Detail owns the active local choice; only a truly
+    // read-only Detail (no confirmable candidate) may be left from the parent.
+    return this.choiceValues().length > 0
+  }
+
+  /** Whether the untouched LIST may yield the keyboard to the visible rail. */
+  webWorkbenchCanYieldToRail(): boolean {
+    if (this.region !== 'list') return false
+    for (const phase of this.phases.values()) {
+      if (phase.kind === 'saving') return false
+    }
+    return true
+  }
+
+  /** Revoke one in-flight body press (another owner claims the gesture). */
+  cancelPointer(): void {
+    this.pressed = undefined
+  }
+
+  /** The embedded-page contract the Settings Root consults before a USER
+   *  category change: it is the SAME answer the workbench owns. */
+  blocksParentNavigation(): boolean {
+    return this.webWorkbenchBlocksParentNavigation()
   }
 
   /**
-   * Invoke the ONE delegated confirm gesture. The id came from
-   * {@link paintedBarSpans} of the last frame; the pointer's own currentness is
-   * re-proven HERE against the LIVE page state before the EXISTING
-   * `confirmSelected()` sink runs:
+   * Invoke ONE delegated last-row intent. The id came from
+   * {@link paintedBarSpans} of the LAST painted frame, and the page re-proves
+   * that this frame is still current before running its EXISTING sink:
    *
    * - a new frame/gesture revision (any key, wheel, row/candidate/phase move,
    *   resize, dispose) makes the old press stale;
-   * - the LATEST authority read must still be ready and writable, and must
-   *   still offer the SAME raw candidate at the SAME choice index the frame
-   *   painted (the painted snapshot is never a commit base);
-   * - a saving row offers no second write, and the candidate must still be
-   *   inside the last-painted Detail viewport.
+   * - the intent must still be one this page really published;
+   * - the confirm path additionally re-proves the LATEST authority read, the
+   *   SAME raw candidate at the SAME choice index the frame painted, and the
+   *   candidate's real painted visibility.
    *
    * A refusal dispatches NOTHING (never a different candidate, never a
    * second command-layer entry).
    */
   activateBarSpan(id: string): void {
-    if (this.disposed || id !== 'web:confirm') return
+    if (this.disposed || !this.focused) return
+    if (this.paintedBarRevision !== this.revision) return
+    if (!this.paintedBarSpansValue.some(span => span.id === id)) return
+    if (id === 'web:refresh') {
+      this.intents.refresh()
+      return
+    }
+    if (id === 'web:open') {
+      if (this.region !== 'list') return
+      this.openSelectedRow()
+      return
+    }
+    if (id === 'web:credential') {
+      if (this.region !== 'detail') return
+      this.activateCredentialAction()
+      return
+    }
+    if (id !== 'web:confirm') return
     const target = this.paintedConfirmTarget
-    if (target === undefined) return
-    if (target.revision !== this.revision) return
+    const decision = this.paintedDecision
+    if (target === undefined || decision === undefined) return
+    if (target.revision !== this.revision || decision.revision !== this.revision) return
     if (this.region !== 'detail') return
-    if (this.selectedSettingId() !== target.rowId) return
+    if (this.selectedSettingId() !== target.rowId || decision.rowId !== target.rowId) return
+    if (decision.candidateKey !== target.candidate) return
+    if (decision.choiceIndex !== this.choiceIndex) return
     const facts = this.intents.readFacts()
     if (facts.kind !== 'ready') return
-    if (this.intents.writableRefusal() !== undefined) return
+    if (!sameWebAuthority(facts.settings.authority, decision.request.capture.authority, this.authorityTarget(decision.request.kind))) return
+    if (this.intents.writableRefusal(this.selectedSettingId()) !== undefined) return
     if (this.phases.get(target.rowId)?.kind === 'saving') return
-    if (this.choiceValues()[this.choiceIndex] !== target.candidate) return
     if (!this.paintedChoiceVisible(target.candidate)) return
-    // The ONE business sink: the original Enter path (never a second writer).
-    this.confirmSelected()
+    // The ONE business sink: the same typed decision the frame painted, never a
+    // live index/candidate reinterpretation.
+    this.confirmChoice(decision.request)
   }
 
   /** The page's own SEMANTIC identity for a pointer gesture: the region, the
@@ -566,7 +758,7 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
   gestureIdentity(): string {
     const rowId = this.selectedSettingId()
     const phase = rowId === undefined ? undefined : this.phases.get(rowId)?.kind
-    return `${this.region}:${rowId ?? ''}:${phase ?? ''}:${this.choiceIndex}:${this.actionIndex}:${this.revision}`
+    return `${this.focused ? 'active' : 'passive'}:${this.region}:${rowId ?? ''}:${phase ?? ''}:${this.choiceIndex}:${this.actionIndex}:${this.revision}`
   }
 
   dispose(): void {
@@ -574,6 +766,13 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     this.disposed = true
     this.paintedEscapeSpanValue = undefined
     this.paintedConfirmTarget = undefined
+    this.paintedDecision = undefined
+    this.paintedCredentialAction = undefined
+    this.paintedCredentialRevision = undefined
+    this.paintedBarSpansValue = []
+    this.paintedBarRevision = -1
+    this.grant = undefined
+    this.paintedGrant = undefined
     this.paint = undefined
     this.pressed = undefined
     this.phases.clear()
@@ -582,16 +781,18 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
   /** The page paints from the LIVE palette at render time: no cached ANSI. */
   invalidate(): void {}
 
-  /** The two-column layout paints both regions; the narrow one paints ONE. */
-  private paintsBothRegions(width: number, bodyRows: number): boolean {
-    return bodyRows >= 2 && layoutForWidth(width) !== 'narrow'
+  /** Whether the REAL grant paints the List and the Detail side by side. The
+   *  Root decides this from the live chrome; the page never re-derives it from
+   *  a terminal width. */
+  private paintsBothRegions(): boolean {
+    return this.grant?.allowDual === true && this.bodyRows() >= 2
   }
 
-  /** Tab / Shift+Tab move the REAL visible focus only: at a width that paints
-   *  one region there is no other visible region to own the keys. A focus move
-   *  never writes. */
+  /** Tab / Shift+Tab move the REAL visible local focus only: a single-region
+   *  grant has no second visible region to own the keys. A focus move never
+   *  writes and never re-reads the authority. */
   private toggleRegion(): void {
-    if (!this.paintsBothRegions(this.liveWidth(), this.liveBodyRows())) return
+    if (!this.paintsBothRegions()) return
     this.commitPresentation(() => {
       this.region = this.region === 'list' ? 'detail' : 'list'
     })
@@ -712,65 +913,127 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     })
   }
 
-  /** Enter in the Detail: confirm the highlighted candidate (choice rows) or
-   *  activate one credential deeplink. The read-only override rows offer no
-   *  candidate, so their Enter only re-proves the painted frame (nothing
-   *  writes). Nothing else writes. */
-  private confirmSelected(): void {
+  /** Return the Detail-local draft to the authoritative observation after an
+   *  explicit Back. Tab deliberately does NOT call this: it preserves the
+   *  intended same-row local selection. */
+  private abandonDetailDraft(): void {
+    const facts = this.intents.readFacts()
+    this.choiceIndex = this.currentChoiceIndex(facts)
+    this.actionIndex = 0
+    this.detailOffset = 0
+  }
+
+  /** Enter in the Detail: confirm the EXACT decision the last painted frame
+   *  offered (choice rows) or activate one credential deeplink. The read-only
+   *  override rows offer no candidate, so their Enter only re-proves the
+   *  painted frame (nothing writes). Nothing else writes. */
+  private confirmSelected(admittedRevision: number): void {
     const rowId = this.selectedRowId()
     if (rowId === undefined) return
     if (rowId === 'web-credential') {
-      this.activateCredentialAction()
+      this.activateCredentialAction(undefined, admittedRevision)
       return
     }
+    const painted = this.paintedDecision
+    if (painted === undefined || painted.rowId !== rowId) return
+    // A region round trip, a row/candidate/viewport move or any other local
+    // transition retires this decision; only a fresh paint may republish it.
+    if (painted.revision !== admittedRevision) return
+    if (painted.choiceIndex !== this.choiceIndex) return
     const facts = this.intents.readFacts()
     if (facts.kind !== 'ready') return
-    const requested = this.choiceValues()[this.choiceIndex]
-    if (requested === undefined) return
+    if (!sameWebAuthority(facts.settings.authority, painted.request.capture.authority, this.authorityTarget(painted.request.kind))) return
+    if (this.intents.writableRefusal(this.selectedSettingId()) !== undefined) return
+    if (this.phases.get(rowId)?.kind === 'saving') return
     // The candidate must be VISIBLE in this frame: an off-screen highlight is
     // never confirmed (the same rule the workspace's choice projection keeps).
-    if (!this.paintedChoiceVisible(requested)) return
-    const request = this.commitRequestFor(rowId, requested)
-    if (request === undefined) return
-    this.confirmChoice(rowId, request)
+    if (!this.paintedChoiceVisible(painted.candidateKey)) return
+    this.confirmChoice(painted.request)
   }
 
-  /** The TYPED intent a provider option really means, carrying the page-time
-   *  layer facts. It is decided HERE (not re-derived by the queue head): a
-   *  candidate equal to the deployment default is the official reset, every
-   *  other candidate is an explicit set, and the restore rows are never a
-   *  provider id. Non-provider rows keep their plain string request. */
-  private commitRequestFor(rowId: WebSettingRowId, requested: string): WebSettingsCommitRequest | undefined {
-    if (rowId !== 'web-search-provider' && rowId !== 'web-fetch-provider') return requested
-    // The intent records the read the PAINTED frame was built from: a read
-    // that settles afterwards must make the queue refuse (Not saved), never
-    // silently re-interpret the same key as a different official action.
-    const facts = this.paintedFacts ?? this.intents.readFacts()
-    if (facts.kind !== 'ready') return undefined
-    const capability = rowId === 'web-search-provider' ? 'search' : 'fetch'
-    const observed = facts.settings.providerSelection[capability]
-    const choice = this.providerChoices(rowId, facts.settings).find(entry => entry.key === requested)
-    if (choice === undefined) return undefined
-    if (choice.action === 'restore') return { kind: 'provider-restore', observed }
-    if (choice.id === undefined) return undefined
-    return { kind: 'provider-select', id: choice.id, observed }
+  /** The TYPED decision a candidate really means, built ONLY from the LAST
+   *  painted frame's capture. A candidate equal to the deployment default is
+   *  the official reset, every other candidate is an explicit set, and the
+   *  restore rows are never a provider id. A read that settles afterwards can
+   *  only make the queue refuse; it never re-interprets the same key. */
+  private commitRequestFor(rowId: WebSettingRowId, requested: string): WebSettingsDecision | undefined {
+    const facts = this.paintedFacts
+    if (facts?.kind !== 'ready') return undefined
+    const capture = facts.settings
+    switch (rowId) {
+      case 'web-search-provider':
+      case 'web-fetch-provider': {
+        const choice = this.providerChoices(rowId, capture).find(entry => entry.key === requested)
+        if (choice === undefined) return undefined
+        if (choice.action === 'restore') return { rowId, kind: 'provider-restore', capture }
+        if (choice.id === undefined) return undefined
+        return { rowId, kind: 'provider-select', id: choice.id, capture }
+      }
+      case 'web-search-count': {
+        const count = Number(requested)
+        return Number.isInteger(count) && count >= 1 && count <= 50
+          ? { rowId, kind: 'set-count', count, capture }
+          : undefined
+      }
+      case 'web-send-original-question':
+        return requested === 'on' || requested === 'off'
+          ? { rowId, kind: 'set-original-question', enabled: requested === 'on', capture }
+          : undefined
+      case 'web-search-billing':
+        return isWebApiBilling(requested)
+          ? { rowId, kind: 'set-search-billing', mode: requested, capture }
+          : undefined
+      case 'web-fetch-billing':
+        return isWebApiBilling(requested)
+          ? { rowId, kind: 'set-fetch-billing', mode: requested, capture }
+          : undefined
+      case 'web-search-advanced':
+      case 'web-fetch-advanced':
+        return undefined
+    }
   }
 
   /** ONE explicit confirm → the command owner's FIFO → the painted verdict. The
    *  page never dispatches a second write for the same draft. */
-  private confirmChoice(rowId: WebSettingRowId, requested: WebSettingsCommitRequest): void {
+  private confirmChoice(request: WebSettingsDecision): void {
+    const rowId = request.rowId
     if (this.phases.get(rowId)?.kind === 'saving') return
     this.commitPresentation(() => {
       this.phases.set(rowId, { kind: 'saving' })
     })
     this.intents.run(`web settings ${rowId} write`, async () => {
-      const result = await this.intents.commit(rowId, requested)
+      const result = await this.intents.commit(request)
       if (this.disposed) return
       this.commitPresentation(() => {
-        if (result.kind === 'verified') this.phases.set(rowId, { kind: 'verified' })
-        else if (result.kind === 'not-saved') {
-          this.phases.set(rowId, { kind: 'not-saved', ...result.reason === '' ? {} : { reason: result.reason } })
-        } else this.phases.set(rowId, { kind: 'outcome-unknown', reason: result.reason })
+        switch (result.kind) {
+          case 'verified':
+            this.phases.set(rowId, { kind: 'verified', authority: result.authority })
+            break
+          case 'no-changes':
+            this.phases.set(rowId, { kind: 'no-changes', authority: result.authority })
+            break
+          case 'not-saved':
+            this.phases.set(rowId, {
+              kind: 'not-saved',
+              ...result.reason === '' ? {} : { reason: result.reason },
+              ...result.authority === undefined ? {} : { authority: result.authority },
+            })
+            break
+          case 'unverified':
+            this.phases.set(rowId, {
+              kind: 'unverified',
+              reason: result.reason,
+              ...result.authority === undefined ? {} : { authority: result.authority },
+            })
+            break
+          case 'outcome-unconfirmed':
+            this.phases.set(rowId, {
+              kind: 'outcome-unconfirmed',
+              reason: result.reason,
+              ...result.authority === undefined ? {} : { authority: result.authority },
+            })
+            break
+        }
       })
     })
   }
@@ -779,6 +1042,13 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
 
   private selectedRowId(): WebSettingsRowId | undefined {
     return WEB_SETTINGS_ROW_IDS[this.cursor]
+  }
+
+  /** Which namespace revision a confirmed decision actually depends on. */
+  private authorityTarget(kind: WebSettingsDecision['kind']): 'both' | 'web' | 'api' {
+    if (kind === 'provider-select' || kind === 'provider-restore') return 'web'
+    if (kind === 'set-search-billing' || kind === 'set-fetch-billing') return 'both'
+    return 'api'
   }
 
   /** The CONFIGURED row behind the cursor (`undefined` for the credential row). */
@@ -796,7 +1066,7 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     if (rowId === undefined || rowId === 'web-search-advanced' || rowId === 'web-fetch-advanced') return []
     const facts = this.intents.readFacts()
     if (facts.kind !== 'ready') return []
-    if (this.intents.writableRefusal() !== undefined) return []
+    if (this.intents.writableRefusal(rowId) !== undefined) return []
     switch (rowId) {
       case 'web-search-provider':
         return this.providerChoices(rowId, facts.settings).map(choice => choice.key)
@@ -1022,7 +1292,7 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
   private credentialActions(): readonly { readonly action: 'configure' | 'clear'; readonly label: string; readonly enabled: boolean }[] {
     const facts = this.intents.readFacts()
     if (facts.kind !== 'ready') return []
-    if (this.intents.writableRefusal() !== undefined) return []
+    if (this.intents.writableRefusal(this.selectedSettingId()) !== undefined) return []
     const state = this.credentialState(facts)
     if (!state.available) return []
     return [
@@ -1066,7 +1336,14 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
    *  action (an external clear while the cursor sat on Clear) REFUSES this
    *  gesture and repaints first — the reconciled Configure is selected for the
    *  NEXT gesture, never activated by the stale one. */
-  private activateCredentialAction(clicked?: 'configure' | 'clear'): void {
+  private activateCredentialAction(clicked?: 'configure' | 'clear', admittedRevision?: number): void {
+    // Keyboard Enter may only run the action the frame it was admitted against
+    // painted. The bar path already proves its own frame revision before this.
+    if (clicked === undefined && admittedRevision !== undefined
+      && this.paintedCredentialRevision !== admittedRevision) {
+      this.commitPresentation(() => {})
+      return
+    }
     const selectable = this.selectableCredentialActions()
     const index = clicked === undefined
       ? this.reconcileCredentialCursor()
@@ -1092,29 +1369,23 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
 
   // ── layout ────────────────────────────────────────────────────────────────
 
-  private listViewport(width: number, bodyRows: number): number {
-    if (!this.paintsBothRegions(width, bodyRows)) return bodyRows
-    if (layoutForWidth(width) === 'wide') return bodyRows
-    // Medium: the list is granted the top share, never more than its nine rows.
-    return Math.min(WEB_SETTINGS_ROW_IDS.length, Math.max(1, Math.floor((bodyRows - 1) / 2)))
+  private listViewport(_width: number, bodyRows: number): number {
+    return bodyRows
   }
 
-  private detailViewport(width: number, bodyRows: number): number {
-    if (!this.paintsBothRegions(width, bodyRows)) return bodyRows
-    if (layoutForWidth(width) === 'wide') return bodyRows
-    return Math.max(1, bodyRows - this.listViewport(width, bodyRows))
+  private detailViewport(_width: number, bodyRows: number): number {
+    return bodyRows
   }
 
   private listColumnWidth(width: number): number {
     return Math.min(34, Math.max(1, width))
   }
 
-  /** The REAL detail content width for the current projection (the wide
-   *  layout paints the Detail in its own column; the stacked and single-region
-   *  projections use the whole page width). */
-  private detailWidth(width: number, bodyRows: number): number {
-    if (!this.paintsBothRegions(width, bodyRows)) return width
-    if (layoutForWidth(width) !== 'wide') return width
+  /** The REAL Detail content width for the granted local projection. A dual
+   *  grant paints `List(34) | 2 | Details(rest)`; a single-region grant paints
+   *  its one region across the whole child body width. */
+  private detailWidth(width: number, _bodyRows: number): number {
+    if (!this.paintsBothRegions()) return width
     return Math.max(1, width - this.listColumnWidth(width) - 2)
   }
 
@@ -1206,86 +1477,143 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
   private renderFrame(width: number): string[] {
     // The marker belongs to THIS frame only: a list/non-credential frame must
     // never retain the credential action an earlier Detail painted.
-    this.paintedCredentialAction = undefined
     // Same rule for the bar's clickable geometry: a frame that paints no
     // complete Esc affordance or Confirm target (a dropped wording, a
     // saving/loading fact) must not leave the previous frame's spans alive.
     this.paintedEscapeSpanValue = undefined
     this.paintedConfirmTarget = undefined
+    this.paintedDecision = undefined
+    this.paintedCredentialAction = undefined
+    this.paintedCredentialRevision = undefined
+    this.paintedBarSpansValue = []
+    this.paintedBarRevision = -1
     // A fresh read can invalidate the credential cursor before this frame: clamp
     // it FIRST so the painted cursor, the bar and the Enter target agree.
     if (this.selectedRowId() === 'web-credential') {
       this.reconcileCredentialCursor()
     }
-    const grant = this.rowGrant
+    const bodyWidth = this.bodyWidth(width)
+    const barWidth = this.barWidth(width)
     const bodyRows = this.bodyRows()
     const facts = this.intents.readFacts()
+    // A changed authority observation invalidates the previous gesture and
+    // retires settled receipts that no longer belong to the visible facts.
+    this.noteAuthority(facts)
+    this.retireStalePhases(facts)
     // Anchor the placeholder highlight on the FIRST readable authority so the
     // Automatic / deployment-default row is never painted as selected while a
     // different option carries `[current]`. A later read keeps the user's draft.
-    this.anchorAuthorityChoice(facts, width, bodyRows)
+    this.anchorAuthorityChoice(facts, bodyWidth, bodyRows)
     this.paintedFacts = facts
     const targets: PageTarget[] = []
     const lines: string[] = []
-    const both = this.paintsBothRegions(width, bodyRows)
-    if (both && layoutForWidth(width) === 'wide') {
-      const listWidth = this.listColumnWidth(width)
-      const detailWidth = this.detailWidth(width, bodyRows)
+    const dual = this.paintsBothRegions()
+    // A passive single-region grant is the rail's own `Categories │ Web List`
+    // preview: it always paints the list, never a Detail the pair does not show.
+    const passiveSingle = !this.focused && !dual
+    // Only the ACTIVE Detail publishes option/credential targets; the preview
+    // beside an active List is readable content without a write target.
+    const detailActive = this.focused && this.region === 'detail'
+    if (dual) {
+      const listWidth = this.listColumnWidth(bodyWidth)
+      const detailWidth = this.detailWidth(bodyWidth, bodyRows)
       const list = this.renderList(facts, listWidth, bodyRows)
       const detail = this.renderDetail(facts, detailWidth, bodyRows)
       for (let index = 0; index < bodyRows; index += 1) {
-        lines.push(composeRow(list.lines[index] ?? '', detail.lines[index] ?? '', width))
+        lines.push(composeRow(list.lines[index] ?? '', detail.lines[index] ?? '', bodyWidth))
       }
       targets.push(...list.targets)
-      for (const target of detail.targets) targets.push({ ...target, startCol: target.startCol + listWidth + 2 })
-    } else if (both) {
-      const listRows = this.listViewport(width, bodyRows)
-      const detailRows = this.detailViewport(width, bodyRows)
-      const list = this.renderList(facts, width, listRows)
-      const detail = this.renderDetail(facts, width, detailRows)
-      for (let index = 0; index < listRows; index += 1) lines.push(fit(list.lines[index] ?? '', width))
-      for (let index = 0; index < detailRows; index += 1) lines.push(fit(detail.lines[index] ?? '', width))
-      targets.push(...list.targets)
-      for (const target of detail.targets) targets.push({ ...target, row: target.row + listRows })
-    } else if (this.region === 'list') {
-      const list = this.renderList(facts, width, bodyRows)
-      lines.push(...list.lines.map(line => fit(line, width)))
+      if (detailActive) {
+        for (const target of detail.targets) targets.push({ ...target, startCol: target.startCol + listWidth + 2 })
+      }
+    } else if (this.region === 'list' || passiveSingle) {
+      const list = this.renderList(facts, bodyWidth, bodyRows)
+      lines.push(...list.lines.map(line => fit(line, bodyWidth)))
       targets.push(...list.targets)
     } else {
-      const detail = this.renderDetail(facts, width, bodyRows)
-      lines.push(...detail.lines.map(line => fit(line, width)))
-      targets.push(...detail.targets)
+      const detail = this.renderDetail(facts, bodyWidth, bodyRows)
+      lines.push(...detail.lines.map(line => fit(line, bodyWidth)))
+      if (detailActive) targets.push(...detail.targets)
     }
-    while (lines.length < bodyRows) lines.push(fit('', width))
-    const bar = this.actionBar(width, bodyRows)
+    while (lines.length < bodyRows) lines.push(fit('', bodyWidth))
+    const bar = this.actionBar(bodyWidth, bodyRows, barWidth)
     // `fit` below only pads (the chosen wording is already whole and in budget),
     // so the recorded spans are exactly the painted bar's geometry.
+    this.paintedBarSpansValue = bar.segments.flatMap(segment => segment.id === undefined
+      ? []
+      : [{ id: segment.id, startCol: segment.startCol, endCol: segment.endCol }])
+    this.paintedBarRevision = this.revision
     const escapeSegment = bar.segments.find(segment => segment.ink === 'escape')
     this.paintedEscapeSpanValue = escapeSegment === undefined
       ? undefined
       : { startCol: escapeSegment.startCol, endCol: escapeSegment.endCol }
-    const confirmSegment = bar.segments.find(segment => segment.ink === 'confirm')
-    if (confirmSegment !== undefined) {
-      const rowId = this.selectedSettingId()
-      const candidate = rowId === undefined ? undefined : this.choiceValues()[this.choiceIndex]
-      // The delegate may only describe a candidate this frame REALLY painted:
-      // the option must own a painted hit target (a cropped candidate has
-      // none), so the bar can never advertise an unexecutable Confirm.
-      const paintedOption = candidate !== undefined
-        && targets.some(target => target.kind === 'option' && target.id === candidate)
-      if (rowId !== undefined && candidate !== undefined && paintedOption) {
-        this.paintedConfirmTarget = {
-          revision: this.revision,
+    const rowId = this.selectedSettingId()
+    const candidate = rowId === undefined ? undefined : this.choiceValues()[this.choiceIndex]
+    // The decision may only describe a candidate this frame REALLY painted:
+    // the option must own a painted hit target (a cropped candidate has none),
+    // so neither Enter nor the bar can act on an unexecutable candidate.
+    const paintedOption = candidate !== undefined
+      && targets.some(target => target.kind === 'option' && target.id === candidate)
+    if (detailActive && rowId !== undefined && candidate !== undefined && paintedOption) {
+      const request = this.commitRequestFor(rowId, candidate)
+      if (request !== undefined) {
+        this.paintedDecision = {
+          request,
           rowId,
-          candidate,
-          startCol: confirmSegment.startCol,
-          endCol: confirmSegment.endCol,
+          candidateKey: candidate,
+          choiceIndex: this.choiceIndex,
+          revision: this.revision,
         }
       }
     }
-    lines.push(fit(this.paintBarWording(bar), width))
-    this.paint = { width, rows: grant, bodyRows, targetRows: targets }
-    return lines.slice(0, grant)
+    const confirmSegment = bar.segments.find(segment => segment.ink === 'confirm')
+    if (detailActive && confirmSegment !== undefined && this.paintedDecision !== undefined
+      && rowId !== undefined && candidate !== undefined) {
+      this.paintedConfirmTarget = {
+        revision: this.revision,
+        rowId,
+        candidate,
+        startCol: confirmSegment.startCol,
+        endCol: confirmSegment.endCol,
+      }
+    }
+    lines.push(fit(this.paintBarWording(bar), barWidth))
+    this.paint = { width: bodyWidth, rows: bodyRows + 1, bodyRows, targetRows: targets }
+    this.paintedGrant = this.grant === undefined ? undefined : { ...this.grant }
+    return lines.slice(0, bodyRows + 1)
+  }
+
+  /** A changed authority observation is a new semantic frame: bump the
+   *  monotonic gesture revision and drop the previous frame's decision/target.
+   *  An A→B→A round trip therefore cannot revive an earlier press. */
+  private noteAuthority(facts: WebSettingsFacts): void {
+    const authority = facts.kind === 'ready' ? facts.settings.authority : undefined
+    const changed = !sameWebAuthority(authority, this.lastAuthority)
+    this.lastAuthority = authority
+    if (!changed) return
+    this.revision += 1
+    this.paintedConfirmTarget = undefined
+    this.paintedDecision = undefined
+  }
+
+  /** Retire a settled receipt when the visible observation no longer proves
+   *  it. A success never survives a newer/unreadable observation; a problem
+   *  receipt survives while no newer readable authority replaced it. */
+  private retireStalePhases(facts: WebSettingsFacts): void {
+    for (const [rowId, phase] of this.phases) {
+      if (phase.kind === 'saving') continue
+      if (facts.kind !== 'ready') {
+        if (phase.kind === 'verified' || phase.kind === 'no-changes') this.phases.delete(rowId)
+        continue
+      }
+      if ((phase.kind === 'verified' || phase.kind === 'no-changes') && phase.authority === undefined) {
+        this.phases.delete(rowId)
+        continue
+      }
+      if (phase.authority !== undefined && !sameWebAuthority(facts.settings.authority, phase.authority)) {
+        this.phases.delete(rowId)
+      }
+    }
   }
 
   /** Point the page's placeholder highlight at the FIRST readable authority.
@@ -1309,109 +1637,154 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     }
   }
 
-  /** The pane-header line the root paints inside the shared body grant. The
-   *  two-column projection names BOTH columns; exactly one is the active
-   *  device (§4.5) — the focused region's. */
+  /** The pane-header line the root paints inside the shared child grant. A dual
+   *  projection names BOTH columns and exactly one is the `[Label]` active
+   *  device (§4.5) — the focused region's. A passive preview names neither. */
   paneHeader(width: number): string {
-    if (!this.paintsBothRegions(width, this.bodyRows())) {
+    if (!this.paintsBothRegions()) {
       return this.focused
         ? color.textStrong(`[${WEB_SETTINGS_PAGE_TITLE}]`, 'primary')
         : color.textDim(WEB_SETTINGS_PAGE_TITLE)
     }
-    const listActive = this.region === 'list'
+    const listActive = this.focused && this.region === 'list'
+    const detailActive = this.focused && this.region === 'detail'
+    const listWidth = this.listColumnWidth(width)
+    const detailWidth = this.detailWidth(width, this.bodyRows())
     const left = listActive ? color.textStrong(`[${WEB_SETTINGS_PAGE_TITLE}]`, 'primary') : color.textDim(WEB_SETTINGS_PAGE_TITLE)
-    const right = listActive ? color.textDim('Current / Detail') : color.textStrong('[Current / Detail]', 'primary')
-    return composeRow(left, right, width)
+    const right = detailActive ? color.textStrong('[Current / Detail]', 'primary') : color.textDim('Current / Detail')
+    // The titles are the REAL pane headers: each starts at its own column and
+    // is fitted inside it (never right-aligned against a different pane).
+    return `${fit(left, listWidth)}${' '.repeat(2)}${fit(right, detailWidth)}`
   }
 
-  /** A choice row's Action Bar: the explicit `Confirm [Enter]` only while the
-   *  highlighted candidate is inside THIS render's Detail viewport (the same
-   *  gate the dispatch uses), so a resize can never advertise a Confirm it
-   *  will drop. The commit verb is painted with the real action ink and
-   *  published as the page's ONE delegated last-row span. */
-  private choiceActionBar(width: number, bodyRows: number): BarWording {
+  /** The truthful read-only/loading bar: the real Refresh delegate plus the
+   *  root's Back. No confirm affordance exists without a writable candidate. */
+  private readOnlyActionBar(barWidth: number): BarWording {
+    return wholeWording(
+      barWording([
+        { text: 'Refresh [R]', ink: 'action', id: 'web:refresh' },
+        { text: 'Back [Esc]', ink: 'escape' },
+      ]),
+      barWidth,
+      [barWording([{ text: 'Back [Esc]', ink: 'escape' }])],
+    )
+  }
+
+  /** The saving bar: the dispatched write owns the row; Back only hides it and
+   *  is never described as a cancel. */
+  private savingActionBar(barWidth: number): BarWording {
+    return wholeWording(
+      barWording([
+        { text: 'Saving…', ink: 'hint' },
+        { text: 'Back [Esc]', ink: 'escape' },
+      ]),
+      barWidth,
+      [barWording([{ text: 'Back [Esc]', ink: 'escape' }])],
+    )
+  }
+
+  /** A choice row's Action Bar: `Confirm [Enter]` only while the highlighted
+   *  candidate is inside THIS render's Detail viewport (the same gate the
+   *  dispatch uses); the real Refresh delegate and the root's Back are always
+   *  offered. The commit verb is the page's delegated last-row span. */
+  private choiceActionBar(width: number, bodyRows: number, barWidth: number): BarWording {
     // A dispatched write owns the row: the bar states it and never advertises a
     // Confirm that `confirmChoice()` would silently drop.
     const rowId = this.selectedSettingId()
     if (rowId !== undefined && this.phases.get(rowId)?.kind === 'saving') {
-      return wholeWording(escapeWording('Saving…', 'Back'), width, [escapeWording('', 'Back')])
+      return this.savingActionBar(barWidth)
     }
     const requested = this.choiceValues()[this.choiceIndex]
-    if (requested === undefined) return wholeWording(escapeWording('r refresh', 'Back'), width, [escapeWording('', 'Back')])
+    if (requested === undefined) return this.readOnlyActionBar(barWidth)
     const viewport = this.detailViewport(width, bodyRows)
-    // The Detail pane really paints inside its OWN column in the wide layout:
-    // the visibility proof must wrap the SAME width the actual render used, or
-    // a long fact/verdict can crop the candidate under the bar's projection
-    // while the real frame no longer paints it.
+    // The Detail pane really paints inside its OWN column in a dual grant: the
+    // visibility proof must wrap the SAME width the actual render used, or a
+    // long fact/verdict can crop the highlighted candidate under the bar's
+    // projection while the real frame no longer paints it.
     const projection = this.detailProjection(this.detailWidth(width, bodyRows), viewport)
     const entry = projection.optionLines.find(line => line.value === requested)
     const offset = Math.min(Math.max(0, this.detailOffset), projection.maxOffset)
     const visible = entry !== undefined && entry.line >= offset && entry.line < offset + viewport
-    if (!visible) return wholeWording(escapeWording('r refresh', 'Back'), width, [escapeWording('', 'Back')])
+    if (!visible) return this.readOnlyActionBar(barWidth)
+    const confirm = { text: 'Confirm [Enter]', ink: 'confirm' as const, id: 'web:confirm' }
+    const refresh = { text: 'Refresh [R]', ink: 'action' as const, id: 'web:refresh' }
+    const back = { text: 'Back [Esc]', ink: 'escape' as const }
     return wholeWording(
-      confirmWording('↑/↓ choose'),
-      width,
-      [confirmWording(''), escapeWording('', 'Back')],
+      barWording([{ text: '↑/↓ choose', ink: 'hint' }, confirm, refresh, back]),
+      barWidth,
+      [
+        barWording([confirm, refresh, back]),
+        barWording([confirm, back]),
+        barWording([refresh, back]),
+        barWording([back]),
+      ],
     )
   }
 
   /** The credential row's Action Bar. It advertises the Models deeplink ONLY
    *  while the reconciled cursor owns a selectable action that is really inside
    *  the CURRENT render's Detail viewport — an off-screen or disabled target is
-   *  never described as an available Enter. `bodyRows` is THIS frame's grant,
-   *  never the previously painted one (a resize can shrink the grant before
-   *  `this.paint` is updated). */
-  private credentialActionBar(width: number, bodyRows: number): BarWording {
+   *  never described as available. */
+  private credentialActionBar(width: number, bodyRows: number, barWidth: number): BarWording {
     const active = this.selectableCredentialActions()[this.reconcileCredentialCursor()]
-    if (active === undefined) return wholeWording(escapeWording('r refresh', 'Back'), width, [escapeWording('', 'Back')])
+    if (active === undefined) return this.readOnlyActionBar(barWidth)
     const viewport = this.detailViewport(width, bodyRows)
     const projection = this.detailProjection(this.detailWidth(width, bodyRows), viewport)
     const entry = projection.actionLines.find(line => line.value === active.action)
     const offset = Math.min(Math.max(0, this.detailOffset), projection.maxOffset)
     const visible = entry !== undefined && entry.line >= offset && entry.line < offset + viewport
-    if (!visible) return wholeWording(escapeWording('r refresh', 'Back'), width, [escapeWording('', 'Back')])
+    if (!visible) return this.readOnlyActionBar(barWidth)
+    const open = { text: 'Open in Models… [Enter]', ink: 'action' as const, id: 'web:credential' }
+    const refresh = { text: 'Refresh [R]', ink: 'action' as const, id: 'web:refresh' }
+    const back = { text: 'Back [Esc]', ink: 'escape' as const }
     return wholeWording(
-      escapeWording('↑/↓ choose · Enter open in Models', 'Back'),
-      width,
-      [escapeWording('Enter open in Models', 'Back'), escapeWording('Enter', 'Back'), escapeWording('', 'Back')],
+      barWording([{ text: '↑/↓ choose', ink: 'hint' }, open, refresh, back]),
+      barWidth,
+      [
+        barWording([open, refresh, back]),
+        barWording([open, back]),
+        barWording([refresh, back]),
+        barWording([back]),
+      ],
     )
   }
 
-  /** The ONE physical Action Bar line. Whole segments only: a hint that does
-   *  not fit is dropped, never cut into half a word. Its non-Esc segments keep
-   *  the hint role (§3.2 role 12) and only the real Esc affordance carries the
-   *  secondary ink, so its first cell is always real ink. */
-  private actionBar(width: number, bodyRows: number): BarWording {
+  /** The ONE physical Action Bar line of the Web workbench. Whole segments
+   *  only: a hint that does not fit is dropped, never cut into half a word.
+   *  Every real action carries its page-owned intent id so the Settings Root
+   *  can delegate the exact painted cells. */
+  private actionBar(width: number, bodyRows: number, barWidth: number): BarWording {
     const rowId = this.selectedRowId()
-    return this.region === 'list'
-      ? wholeWording(
-          escapeWording('↑/↓ choose · Enter open · r refresh', 'Back'),
-          width,
-          [
-            escapeWording('↑/↓ · Enter open · r refresh', 'Back'),
-            escapeWording('↑/↓ · Enter', 'Back'),
-            escapeWording('', 'Back'),
-          ],
-        )
-      : rowId === 'web-credential'
-        ? this.credentialActionBar(width, bodyRows)
-        // No confirmable candidate (a pending/unreadable authority, a custom
-        // provider route, a read-only override row or a Billing row owned by a
-        // YAML override) means NO Confirm affordance: the bar advertises only
-        // what the frame really offers, and a candidate cropped out of THIS
-        // frame's Detail viewport is not confirmable either (Enter is refused
-        // by the same painted-visibility gate).
-        : this.choiceActionBar(width, bodyRows)
+    if (this.region === 'list') {
+      const open = { text: 'Open [Enter]', ink: 'action' as const, id: 'web:open' }
+      const refresh = { text: 'Refresh [R]', ink: 'action' as const, id: 'web:refresh' }
+      const back = { text: 'Back [Esc]', ink: 'escape' as const }
+      return wholeWording(
+        barWording([open, refresh, back]),
+        barWidth,
+        [barWording([open, back]), barWording([back])],
+      )
+    }
+    return rowId === 'web-credential'
+      ? this.credentialActionBar(width, bodyRows, barWidth)
+      // No confirmable candidate (a pending/unreadable authority, a custom
+      // provider route, a read-only override row or a Billing row owned by a
+      // YAML override) means NO Confirm affordance: the bar advertises only
+      // what the frame really offers, and a candidate cropped out of THIS
+      // frame's Detail viewport is not confirmable either (Enter is refused
+      // by the same painted-visibility gate).
+      : this.choiceActionBar(width, bodyRows, barWidth)
   }
 
   /** Paint one chosen Action Bar wording: pure browsing hints and separators
-   *  stay muted, the page's real Confirm carries the primary action ink, and
-   *  the root's Esc affordance keeps the secondary verb ink (both `[Key]` caps
-   *  are muted by {@link paintActionSpan}). */
+   *  stay muted, the page's real action/confirm verbs carry the primary action
+   *  ink, and the root's Esc affordance keeps the secondary verb ink (both
+   *  `[Key]` caps are muted by {@link paintActionSpan}). */
   private paintBarWording(wording: BarWording): string {
     if (wording.segments.length === 0) return color.textMuted(wording.text)
     return wording.segments.map(segment => {
       switch (segment.ink) {
+        case 'action':
         case 'confirm': return paintActionSpan(segment.text, 'primary')
         case 'escape': return paintActionSpan(segment.text, 'secondary')
         case 'hint': return color.textMuted(segment.text)
@@ -1448,11 +1821,11 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
    *  because a cut state word is a different claim. */
   private listRow(rowId: WebSettingsRowId, facts: WebSettingsFacts, width: number): string {
     const selected = rowId === this.selectedRowId()
-    const cursor = selected ? (this.region === 'list' ? color.primary('> ') : color.textMuted('> ')) : '  '
+    const cursor = selected ? (this.focused && this.region === 'list' ? color.primary('> ') : color.textMuted('> ')) : '  '
     const phase = rowId === 'web-credential' ? undefined : this.phases.get(rowId)
-    const phaseWordText = phase === undefined || phase.kind === 'verified'
+    const phaseWordText = phase === undefined || phase.kind === 'verified' || phase.kind === 'no-changes'
       ? undefined
-      : phase.kind === 'saving' ? 'Saving…' : phase.kind === 'not-saved' ? 'Not saved' : 'Outcome unknown'
+      : phase.kind === 'saving' ? 'Saving…' : phase.kind === 'not-saved' ? 'Could not save' : 'Could not confirm save'
     const labelOf = (room: number): string => {
       const label = truncateToWidth(this.rowLabel(rowId), Math.max(1, room), '…', false)
       return selected ? color.textStrong(label) : color.text(label)
@@ -1463,7 +1836,8 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
       const lead = `${cursor}${label}`
       const gap = Math.max(1, width - visibleWidth(lead) - wordCells)
       const ink = phase?.kind === 'not-saved' ? color.error(phaseWordText)
-        : phase?.kind === 'outcome-unknown' ? color.warning(phaseWordText) : color.textDim(phaseWordText)
+        : phase?.kind === 'unverified' || phase?.kind === 'outcome-unconfirmed'
+          ? color.warning(phaseWordText) : color.textDim(phaseWordText)
       return fit(`${lead}${' '.repeat(gap)}${ink}`, width)
     }
     const label = this.rowLabel(rowId)
@@ -1533,7 +1907,10 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
    *  stored fact; short values still paint exactly one line. */
   private currentFactLines(rowId: WebSettingRowId, facts: WebSettingsFacts, width: number): DetailLine[] {
     const value = this.authorityValue(rowId, facts)
-    const head = 'Current: '
+    // A readable but non-current authority is a last-known fact, never a
+    // current Host claim (#893 demotion).
+    const readOnly = facts.kind === 'ready' && this.intents.writableRefusal(this.selectedSettingId()) !== undefined
+    const head = readOnly ? 'Last-known · read-only: ' : 'Current: '
     const headWidth = visibleWidth(head)
     const valueLines = (raw: string): DetailLine[] => {
       const wrapped = wrapTextWithAnsi(sanitizedPhysicalLine(raw), Math.max(1, width - headWidth))
@@ -1549,14 +1926,14 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
         ...valueLines(value),
         // `facts.reason` is HOST-origin text: sanitize at the display boundary
         // (no raw ANSI/VT/CR/LF can ever reach the terminal) before wrapping.
-        ...wrapTextWithAnsi(sanitizedPhysicalLine(facts.reason), Math.max(1, width)).map(text => ({ text: color.textDim(text) })),
+        ...wrapTextWithAnsi(sanitizedPhysicalLine(facts.reason), proseWidth(width)).map(text => ({ text: color.textDim(text) })),
       ]
     }
-    const refusal = this.intents.writableRefusal()
+    const refusal = this.intents.writableRefusal(this.selectedSettingId())
     if (refusal !== undefined) {
       return [
         ...valueLines(value),
-        ...wrapTextWithAnsi(refusal, Math.max(1, width)).map(text => ({ text: color.warning(text) })),
+        ...wrapTextWithAnsi(refusal, proseWidth(width)).map(text => ({ text: color.warning(text) })),
       ]
     }
     return valueLines(value)
@@ -1576,7 +1953,7 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     settings: WebProviderSettings | undefined,
   ): DetailLine {
     const selected = index === this.choiceIndex
-    const marker = selected ? (this.region === 'detail' ? color.primary('› ') : color.textDim('› ')) : '  '
+    const marker = selected ? (this.focused && this.region === 'detail' ? color.primary('› ') : color.textDim('› ')) : '  '
     const providerChoice = settings === undefined || (rowId !== 'web-search-provider' && rowId !== 'web-fetch-provider')
       ? undefined
       : this.providerChoices(rowId, settings).find(choice => choice.key === value)
@@ -1764,23 +2141,42 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
       }
     }
     if (notes.length === 0) return []
-    return ['', ...notes.flatMap(note => wrapTextWithAnsi(note, Math.max(1, width)))]
+    return ['', ...notes.flatMap(note => wrapTextWithAnsi(note, proseWidth(width)))]
   }
 
-  /** The state word plus its reason, wrapped so a long Host failure text is
-   *  wholly readable (scrollable) instead of being truncated mid-sentence. */
+  /** The short state word plus its real reason, wrapped so a long Host failure
+   *  text is wholly readable (scrollable) instead of being truncated
+   *  mid-sentence. A settled success under a non-current authority is demoted
+   *  to the #893 recovery sentence instead of claiming a current save. */
   private phaseLines(phase: WebRowPhase, width: number): DetailLine[] {
+    const readOnly = this.intents.writableRefusal(this.selectedSettingId()) !== undefined
+    if ((phase.kind === 'verified' || phase.kind === 'no-changes') && readOnly) {
+      return [{ text: color.textDim('Previous save completed; refresh to review.') }]
+    }
     const word = phaseWord(phase)
-    if (phase.reason === undefined || phase.reason === '') return [{ text: word }]
-    const separator = ' · '
-    const headWidth = visibleWidth(word) + visibleWidth(separator)
-    const wrapped = wrapTextWithAnsi(sanitizedPhysicalLine(phase.reason), Math.max(1, width - headWidth))
-    if (wrapped.length === 0) return [{ text: word }]
-    return wrapped.map((chunk, index) => ({
-      text: index === 0
-        ? `${word}${color.textDim(separator)}${color.textDim(chunk)}`
-        : `${' '.repeat(headWidth)}${color.textDim(chunk)}`,
-    }))
+    const lines: DetailLine[] = []
+    if (phase.reason === undefined || phase.reason === '') {
+      lines.push({ text: word })
+    } else {
+      const separator = ' · '
+      const headWidth = visibleWidth(word) + visibleWidth(separator)
+      const wrapped = wrapTextWithAnsi(sanitizedPhysicalLine(phase.reason), proseWidth(width - headWidth))
+      if (wrapped.length === 0) {
+        lines.push({ text: word })
+      } else {
+        lines.push({
+          text: `${word}${color.textDim(separator)}${color.textDim(wrapped[0] ?? '')}`,
+        })
+        for (const chunk of wrapped.slice(1)) {
+          lines.push({ text: `${' '.repeat(headWidth)}${color.textDim(chunk)}` })
+        }
+      }
+    }
+    if (phase.kind === 'unverified' || phase.kind === 'outcome-unconfirmed') {
+      lines.push(...wrapTextWithAnsi('The change may have been saved. Refresh and check.', proseWidth(width))
+        .map(text => ({ text: color.textDim(text) })))
+    }
+    return lines
   }
 
   private credentialDetail(width: number, facts: WebSettingsFacts): DetailLine[] {
@@ -1797,9 +2193,9 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     ]
     const actions = this.credentialActions()
     if (actions.length === 0 && facts.kind === 'ready') {
-      const refusal = this.intents.writableRefusal()
+      const refusal = this.intents.writableRefusal(this.selectedSettingId())
       if (refusal !== undefined) {
-        lines.push(...wrapTextWithAnsi(refusal, Math.max(1, width)).map(text => ({ text: color.warning(text) })))
+        lines.push(...wrapTextWithAnsi(refusal, proseWidth(width)).map(text => ({ text: color.warning(text) })))
       } else {
         lines.push({ text: color.textDim('The official credential store is unavailable; no credential action is offered here.') })
       }
@@ -1818,16 +2214,19 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
         continue
       }
       const active = selectable === activeIndex
-      if (active && this.region === 'detail' && this.painting) this.paintedCredentialAction = action.action
-      const marker = active ? (this.region === 'detail' ? color.primary('› ') : color.textDim('› ')) : '  '
-      const label = `${marker}${active && this.region === 'detail' ? color.textStrong(action.label) : action.label}`
+      if (active && this.focused && this.region === 'detail' && this.painting) {
+        this.paintedCredentialAction = action.action
+        this.paintedCredentialRevision = this.revision
+      }
+      const marker = active ? (this.focused && this.region === 'detail' ? color.primary('› ') : color.textDim('› ')) : '  '
+      const label = `${marker}${active && this.focused && this.region === 'detail' ? color.textStrong(action.label) : action.label}`
       lines.push({ text: truncateToWidth(label, Math.max(1, width), '…', false), action: action.action, enabled: true })
     }
     lines.push({ text: '' })
     for (const note of wrapTextWithAnsi(
       `The key is stored as the official credential reference "${WEB_CREDENTIAL_REF}"; its value is never shown here. `
         + 'Models owns the masked input and the clear confirmation, in this same Settings workspace.',
-      Math.max(1, width),
+      proseWidth(width),
     )) {
       lines.push({ text: color.textDim(note) })
     }
@@ -1877,23 +2276,27 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
       // before it can never complete against the scrolled frame.
       this.revision += 1
       this.paintedConfirmTarget = undefined
+      this.paintedBarSpansValue = []
+      this.paintedBarRevision = -1
       const width = this.liveWidth()
-      const bodyRows = this.liveBodyRows()
-      if (this.paintsBothRegions(width, bodyRows)) {
+      if (this.paintsBothRegions()) {
         // The COLUMN under the pointer owns the wheel, independently of which
-        // region currently owns the keyboard.
-        const listOwns = layoutForWidth(width) === 'wide'
-          ? event.x < this.listColumnWidth(width)
-          : event.y < this.listViewport(width, bodyRows)
-        if (listOwns) this.scrollList(delta)
-        else this.scrollDetail(delta)
+        // region currently owns the keyboard. The 2-cell gutter is inert and
+        // never falls through to the Detail.
+        const listWidth = this.listColumnWidth(width)
+        if (event.x < listWidth) this.scrollList(delta)
+        else if (event.x >= listWidth + 2) this.scrollDetail(delta)
         return { handled: true }
       }
-      if (this.region === 'list') this.scrollList(delta)
+      // A passive single-region grant paints the LIST (rail preview), even
+      // when the preserved local region is the Detail. Route the wheel to the
+      // region that is actually on screen.
+      if (this.region === 'list' || !this.focused) this.scrollList(delta)
       else this.scrollDetail(delta)
       return { handled: true }
     }
     if (event.type === 'press') {
+      if (!this.pointerFrameCurrent()) return undefined
       this.pressed = {
         x: event.x,
         y: event.y,
@@ -1914,7 +2317,9 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     if (target === undefined) return undefined
     if (target.kind !== pressed.target.kind || target.id !== pressed.target.id || target.row !== pressed.target.row) return undefined
     this.activateTarget(target)
-    return undefined
+    // The click was admitted against the SAME live painted target: the Root may
+    // treat this as a real child gesture (never a gutter/blank/stale miss).
+    return { handled: true }
   }
 
   /** The wheel over the list scrolls the list by moving the SELECTION: the
@@ -1929,10 +2334,11 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
     if (target.kind === 'row') {
       const index = WEB_SETTINGS_ROW_IDS.indexOf(target.id as WebSettingsRowId)
       if (index < 0) return
-      // Selecting a row is presentation only; activating it opens the SAME
-      // Detail the keyboard's Enter opens.
-      this.selectRowIndex(index)
-      this.openSelectedRow()
+      // SUX-06B: a row click only SELECTS and hands the keyboard to the Web
+      // list. Opening the Detail stays the explicit `Open [Enter]`/Enter/Right
+      // gesture; a preview click never becomes a hidden activation.
+      if (index !== this.cursor) this.selectRowIndex(index)
+      if (this.region !== 'list') this.commitPresentation(() => { this.region = 'list' })
       return
     }
     if (target.kind === 'option') {

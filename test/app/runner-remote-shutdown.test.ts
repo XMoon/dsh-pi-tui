@@ -34,6 +34,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Config as TuiConfigSchema } from '../../src/index.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { applyRunnerWithRuntime } from '../../src/app/bootstrap.ts'
 import type { RemoteApplicationOverride } from '../../src/app/application-runtime.ts'
@@ -198,6 +199,7 @@ async function mountShutdownRunner(
     selected: aggregate.selected,
     presentation: aggregate.presentation,
     extensionService: aggregate.clientUi.extensionService,
+    inputRecall: createInputMemoryRecall(),
   }
   const fiber = host.ctx.plugin(pluginCtx => {
     applyRunnerWithRuntime(
@@ -384,8 +386,8 @@ test('a throwing real generation unsubscribe cannot truncate the root teardown',
 
   await fixture.runnerFiberDispose()
 
-  assert.equal(generationUnsubscribes, 2,
-    'the progress watch and command catalog each released their own official generation subscription once')
+  assert.equal(generationUnsubscribes, 3,
+    'the progress watch, recall watch and command catalog each released their own official generation subscription once')
   assert.equal(coordinatorDisposals.length, 1,
     'the production catalog coordinator disposed exactly once despite the throwing unsubscribe')
   assert.ok(transport !== undefined, 'the transport observer was installed')

@@ -23,13 +23,19 @@ import {
   parseFreshProfileArgs,
   resolveFreshCandidate,
 } from '../../scripts/fresh-profile-install-smoke.mjs'
+import { currentDshQualification } from '../../scripts/lib/dsh-compat.mjs'
 import { pnpmExecutable } from '../../scripts/lib/process.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+
+// The resolver compares the candidate with this checkout's package version, so
+// the synthetic candidate must carry the current source identity rather than a
+// literal that goes stale at every release bump.
+const SOURCE_VERSION = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version
 
 function packFixture(directory) {
   writeFileSync(join(directory, 'package.json'), `${JSON.stringify({
     name: '@xmoon76/dsh-pi-tui',
-    version: '0.5.8',
+    version: SOURCE_VERSION,
     dependencies: {},
     peerDependencies: {},
   }, null, 2)}\n`)
@@ -38,13 +44,16 @@ function packFixture(directory) {
     encoding: 'utf8',
   })
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
-  return join(directory, 'xmoon76-dsh-pi-tui-0.5.8.tgz')
+  return join(directory, `xmoon76-dsh-pi-tui-${SOURCE_VERSION}.tgz`)
 }
 
 test('the gate accepts only the qualified DSH pins and one positional candidate', () => {
-  assert.deepEqual(parseFreshProfileArgs(['--', '/tmp/candidate.tgz']), { candidate: '/tmp/candidate.tgz', dshTarget: '0.2.2-rc.5', upgradeOld: undefined })
-  assert.deepEqual(parseFreshProfileArgs(['--dsh', '0.2.2-rc.4', '/tmp/candidate.tgz']), { candidate: '/tmp/candidate.tgz', dshTarget: '0.2.2-rc.4', upgradeOld: undefined })
-  assert.throws(() => parseFreshProfileArgs(['--dsh', '0.2.2-rc.6', '/tmp/candidate.tgz']), /unsupported DSH target/u)
+  const { versions, recommended } = currentDshQualification()
+  assert.deepEqual(parseFreshProfileArgs(['--', '/tmp/candidate.tgz']), { candidate: '/tmp/candidate.tgz', dshTarget: recommended, upgradeOld: undefined })
+  for (const version of versions) {
+    assert.equal(parseFreshProfileArgs(['--dsh', version, '/tmp/candidate.tgz']).dshTarget, version)
+  }
+  assert.throws(() => parseFreshProfileArgs(['--dsh', '0.0.0', '/tmp/candidate.tgz']), /unsupported DSH target/u)
   assert.throws(() => parseFreshProfileArgs(['a.tgz', 'b.tgz']), /at most one candidate/u)
   assert.throws(() => parseFreshProfileArgs(['--unknown']), /unknown option/u)
 })
@@ -88,7 +97,7 @@ test('the bundled Client chunk must contain the Store and no external Store clos
   mkdirSync(dist)
   writeFileSync(join(profile, 'package.json'), JSON.stringify({
     name: '@xmoon76/dsh-pi-tui',
-    version: '0.5.8',
+    version: SOURCE_VERSION,
     dependencies: {},
     peerDependencies: {},
   }))

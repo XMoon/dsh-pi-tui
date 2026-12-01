@@ -127,6 +127,12 @@ function startHarness(options: { pendingTransition?: boolean } = {}): Harness {
     effectivePresetId: undefined,
     pendingPreset: undefined as string | undefined,
     currentPreset: () => undefined,
+    // The shared default writer now captures the exact Session scope before
+    // its Config write; this harness is sessionless, so the sync is
+    // not-applicable and no session-transition path is entered.
+    captureSessionScope: () => ({ sessionId: undefined }) as never,
+    isSessionScopeCurrent: () => true,
+    sessionBlank: () => undefined,
     catalog: {
       presets: {
         available: () => true,
@@ -165,6 +171,7 @@ function startHarness(options: { pendingTransition?: boolean } = {}): Harness {
   let controller: ReturnType<typeof createSubmissionController<AgentLike>> | undefined
   const request = createClientReloadCommandRequest({
     facts: {
+      supported: () => true,
       capable: () => true,
       ready: () => true,
       draftText: () => '',
@@ -267,7 +274,7 @@ function startHarness(options: { pendingTransition?: boolean } = {}): Harness {
     surface: { refreshPendingInput: () => {} },
     history: {
       persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => { persist(await resolveSession()) },
+      persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) },
     },
     viewer: { isViewing: () => false },
     extensions: {
@@ -279,7 +286,7 @@ function startHarness(options: { pendingTransition?: boolean } = {}): Harness {
       clearError: () => {},
     },
     artifacts: { start: () => {} },
-    shell: { capturePlacement: () => ({ anchor: undefined, turn: undefined, target: 'beginning' as const, acceptedOrder: 0 }), run: () => {}, interrupt: () => {}, cancelRun: () => false },
+    shell: { isAvailable: () => true, capturePlacement: () => ({ anchor: undefined, turn: undefined, target: 'beginning' as const, acceptedOrder: 0 }), run: () => {}, interrupt: () => {}, cancelRun: () => false },
     supportsLocalShellCards: true,
     supportsTuiBuiltinUi: true,
     retainsStaleDraftRestore: true,

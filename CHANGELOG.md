@@ -7,6 +7,107 @@
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-01
+
+### 新增
+
+#### Daemon 与跨平台支持
+
+- **Windows 原生 Daemon 模式**：支持 Windows 11 x64 下的独立后台 Host、可断开的 TUI Client、官方 Web 前端和本地 ACP。关闭终端或退出 Client 后，Host 可以继续运行，多个客户端共享同一 Agent Session。适用于普通用户、本地固定 NTFS Profile 及真实交互式终端。
+- **跨平台 Daemon 登录自启**：
+  - Linux：新增 `daemon enable` / `daemon disable`，通过 systemd 用户服务管理登录自启，不影响当前正在运行的 Host。
+  - macOS：`daemon install --autostart` 支持登录时启动 Host，并在异常退出后由 launchd 重新启动。
+  - Windows：`daemon install --autostart` 支持通过 Task Scheduler 在当前用户登录时启动 Host，不提供异常退出恢复。
+  - 自启动始终需要显式启用，不会自动修改已有服务配置。
+- **Windows PowerShell 支持**：Direct 与 Daemon 模式下的 `!` / `!!` 使用 DSH 官方 PowerShell 执行能力，支持 Host 工作目录及会话相关的 Shell 操作。
+
+#### ACP v1
+
+- **标准 ACP stdio 接入**：外部 ACP 客户端可以通过 `dsh --profile pi-tui acp stdio` 连接已有 Daemon Host，无需自行发现本地 Socket 或 Named Pipe。
+- **无 TUI 的 ACP 管理**：新增 `acp status|enable|disable`，直接查看和管理当前 Profile 的 ACP Listener，无需打开 TUI，也不会隐式启动 Host。
+- **多 Session 支持**：同一 ACP 连接最多可管理 8 个 Session View，支持 Session 列表查询、恢复、历史加载、关闭及重新附加。关闭 ACP View 不会删除共享 Session。
+- **更完整的实时交互**：支持流式回答、Thinking、工具执行进度、计划更新、审批及交互式问题，改善外部 ACP 客户端中的实时执行体验。
+- **Session 模式与配置**：支持兼容客户端查看和修改当前 Session 的模型、Reasoning Effort、Plan Mode 和 Agent Team 设置，以及可用命令、Skills 和手动上下文压缩。
+- **Session 级 MCP**：支持 ACP 客户端声明 stdio 和 Streamable HTTP MCP Server，每个 Session 最多 4 个，不修改 Profile 全局 MCP 配置。
+- **附件与嵌入资源**：支持标准 ACP 嵌入式文本和文件资源输入，并向兼容客户端提供已提交消息及工具结果中的文件附件。
+- **Session 级系统提示追加**：兼容客户端可通过标准 `systemPrompt` append 模式为当前 Session View 追加系统提示，不修改全局配置。
+
+ACP 仍为默认关闭、仅同一操作系统用户可访问的本地 Limited ACP v1 接口，不提供公网监听或完整 ACP 协议能力。
+
+#### 终端集成
+
+- **OSC 7577 Program Resume Protocol**：支持向 Rex 等兼容终端提供当前 Session 的精确恢复命令。Direct 与 Daemon 均可使用，兼容的 Daemon Client 重载会保留恢复记录，正常手动退出时撤销记录。实际自动恢复取决于终端的协议支持与信任规则，目前已验证记录接收及 Direct 恢复命令的手动重放。
+
+### 改进
+
+#### Session Workspace 与历史搜索
+
+- **更快的 Session 列表**：使用实时状态更新及按需数据加载，不再等待全部历史 Session 完成状态读取；改善大型 Session 列表的首屏响应、状态刷新及断线重连体验。
+- **更准确的 Session 状态**：改善 Needs、Working、Unread 和 Recent 分组，支持子代理运行状态汇总、Late answer 提示，以及查看器关闭期间完成工作的未读提示。
+- **全新的 Session 概览**：列表以 Session 标题为主体，减少重复目录信息；右侧自动展示模型、上下文、Activity、Goal、Usage 等可用信息。通过 `F2` 打开完整只读详情。
+- **完整 Transcript 阅读器**：在 `/sessions` 中按 `Space` 即可阅读所选 Session 的完整已提交 Transcript，无需切换当前 Session。退出阅读器后保留原列表选择、搜索和展开状态。
+- **改进 Session 搜索**：提高列表空间利用率，减少状态提示造成的界面跳动，改善搜索来源、匹配结果、空状态和不可用状态的展示。
+- **Daemon 历史搜索重构**：`Ctrl+R` 使用 Host 端已接受的输入历史，跨 Client、Session 和工作目录搜索并恢复原始输入；支持增量索引、跨 Host 重启复用索引、冷重建时逐步展示结果及滚动到底部自动加载下一页。
+- **更自然的输入历史召回**：Daemon 模式的上下方向键恢复当前 Session 的输入历史；尚未使用的空白 Session 可以临时借用同一工作目录的历史，首次接受输入后恢复独立的 Session 历史。
+- **空白 Session 复用**：Daemon 模式下，新建 Session 或进入已知 Workspace 时优先复用符合条件的空白 Session，减少重复的空会话，并在首次发送消息前准备好当前 Workspace 的 Session。
+
+#### Settings 与配置管理
+
+- **统一 Settings 设计与交互**：改善宽屏、分屏及窄屏下的自适应布局，统一选择、打开、编辑、保存、返回、错误提示及鼠标操作。
+- **分组配置编辑**：Parallel tool calls、Shell execution 和 Subagent settings 可在详情区域直接编辑，支持查看当前值、继承值、暂存修改、重置及明确保存。
+- **Web UI 与 ACP 管理统一**：`/web` 和 `/acp` 分别直接打开 Settings 中对应的 Host 页面，集中管理当前运行状态、接入方式及下次启动时的自动启动偏好。
+- **Web Search / Fetch 工作台**：采用自适应 List/Detail 布局，改善 Provider 浏览、配置、授权状态及切换体验。
+- **MCP Servers 工作台**：重新设计 MCP Server 列表、详情、新增、编辑及删除流程，改善长内容阅读、窄屏操作及配置结果反馈。
+- **Computer Use 设置重构**：集中展示可用性、系统权限、授权策略及应用访问状态，新增应用管理工作台，支持撤销已授权应用及重新允许授权请求。
+- **更清晰的配置结果**：统一保存中、保存成功、未保存、无变更和结果未确认等状态，避免将失败或未知结果误显示为保存成功。
+
+#### TUI 与日常操作
+
+- **默认使用 Compact 展示**：未显式设置展示模式的 Profile 默认折叠执行过程细节，保留对话及工作摘要。已有 Full、Compact 或 Focus 偏好保持不变。
+- **Preset 目录与详情重构**：`/preset` 提供可搜索的内置和自定义 Preset 目录、完整说明及 Mode Guide，明确区分当前、下次会话及默认 Preset，浏览不会隐式修改配置。
+- **Job Workspace 优化**：Job 详情支持自适应多行命令预览、完整命令阅读及一键复制命令，补齐输出搜索、实时跟随和复制等鼠标操作。
+- **自动主题改进**：根据实际终端背景选择明暗主题，更可靠地响应终端主题切换。
+
+#### Daemon 运维
+
+- **改善 Host 工具发现**：Linux/macOS Daemon Host 冷启动时补充常见用户工具目录，例如 mise、asdf、Cargo、Go、Volta、Bun 和 pnpm，使 Agent Shell 与后台 Job 更容易找到已安装的工具，同时保留原有 PATH 优先级。可通过 `DSH_PI_TUI_HOST_PATH_MODE=inherit` 禁用。
+- **更可靠的 Host 管理**：改善启动、停止、重启、连接恢复及兼容性状态识别，减少不必要的管理操作，保留用户已有的 systemd 和 launchd 配置。
+- **改善 Host 日志诊断**：`daemon logs` 在 Host 未启动成功或已退出时仍可读取可用的历史日志，按日志来源展示 Linux journal、macOS launchd 日志及 Host 日志，单个来源失败不再妨碍读取其他可用日志。
+
+### 修复
+
+- **Ctrl+C 优先清空输入**：存在可编辑的非空输入草稿时，第一次 Ctrl+C 优先清空草稿，而不是中止正在执行的 Agent；空输入时保留原有取消行为。退出二次确认窗口延长至 3 秒，Ctrl+D 行为不变。
+- 修复 Daemon 模式下 Session 和 Workspace 状态更新滞后、重连后状态未及时恢复及模型配置显示不准确的问题。
+- 修复首次准备 Session 时打开 `/model` 可能意外修改全局默认模型的问题，并改善模型选择期间的取消和恢复行为。
+- 修复 Subagent Viewer 在历史顶部继续向上滚动时，已手动展开的 Activity 或 Thinking 被意外折叠的问题。
+- 修复重复工具提醒、完整技能目录刷新及部分同轮内部消息意外拆分 Compact / Focus 工作分组的问题。
+- 修复 PTC 上下文图片缺失，以及部分上下文内容未能正确随所属工作展示的问题。
+- 修复 Focus 模式下执行会话内命令或手动压缩后出现重复状态卡片的问题。
+- 修复独立压缩被错误归入上一轮对话、Activity 执行时长被后续命令或工作错误延长的问题。
+- 修复 ACP 将 DSH 自身注入的上下文误判为其他用户消息，导致正常 Prompt 被错误拒绝的问题。
+- 改善 ACP 流式输出、历史回放、取消、连接关闭及高输出压力下的稳定性。
+- 修复 Windows 下打开 Web URL、Shell 执行结束确认及相关进程生命周期问题。
+- 修复通过环境变量指定 Preset 时生成不完整的终端恢复命令的问题。
+
+### 兼容性与升级
+
+- Direct 仍为默认运行模式，Daemon 需要显式启用。
+- Windows Daemon 不支持 `/reload-client`，更新后需要退出并重新打开 Client。
+- Linux、macOS 和 Windows 的登录自启及异常恢复能力不同，具体使用方法见 [Daemon 指南](docs/guides/daemon.md)。
+- 更新 DSH Runtime 前，请先完成正在运行的任务、停止旧 Host 并备份 Profile 与 Session 数据。更新 TUI 后，可通过 `daemon restart` 显式让后台 Host 使用新版本；重启会中断当前 Host 上的工作。
+
+**安装配对**：Node.js ≥24.9.0，DSH ≥0.2.2-rc.3，推荐 DSH 0.2.2-rc.5。
+
+~~~sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.5.9
+dsh --profile pi-tui
+~~~
+旧 DSH 版本的兼容配对：
+
+- `@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`
+- `@deepseek-ai/dsh@0.2.1-rc.5` + `@xmoon76/dsh-pi-tui@0.5.5`
+
 ## [0.5.8] - 2026-11-22
 
 ### 新增
@@ -1795,7 +1896,8 @@ dsh --profile pi-tui
 - 全屏布局、Ctrl+F 搜索、主题系统。
 - 单包发布模型。
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...HEAD
+[0.5.9]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.6...v0.5.8
 [0.5.6]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.4...v0.5.5

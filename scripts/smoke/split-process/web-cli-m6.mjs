@@ -14,12 +14,15 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 
 import { SplitSmokeAssertionError } from '../../lib/split-smoke-diagnostics.mjs'
+import { withInvalidSignature } from '../../lib/split-smoke-cookie.mjs'
+import { findIsolatedProcesses, waitGone } from '../../lib/split-smoke-processes.mjs'
+import { readKernelProcess } from '../../../src/runtime/native-process/identity.ts'
 
 function assert(condition, message) {
   if (!condition) throw new SplitSmokeAssertionError(message)
@@ -103,8 +106,12 @@ const WEB_CLI_HTTP_TIMEOUT_MS = 30_000
  * A response can begin and then lose its socket before `end`; the response
  * `error`/`aborted`/incomplete-`close` paths and the overall timeout all reject,
  * so a partial 200 can never leave the smoke awaiting forever.
+ *
+ * @param rawUrl - the absolute http(s) URL to request.
+ * @param init - method/headers/body for the one request.
+ * @param label - the case name used in the bounded failure message.
  */
-export function requestFresh(rawUrl, init = {}) {
+export function requestFresh(rawUrl, init = {}, label = 'Web CLI') {
   return new Promise((resolve, reject) => {
     let url
     try {
@@ -119,7 +126,7 @@ export function requestFresh(rawUrl, init = {}) {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      reject(new SplitSmokeAssertionError(`HTTP request failed during the Web CLI case${code === undefined ? '' : ` (${code})`}`))
+      reject(new SplitSmokeAssertionError(`HTTP request failed during the ${label} case${code === undefined ? '' : ` (${code})`}`))
     }
     const succeed = value => {
       if (settled) return
@@ -230,7 +237,7 @@ function fakeOpener(installation, name, expectedSha256) {
  * @param context - the selected split-process case context.
  * @returns the case verdict facts.
  */
-export async function runWebCliM6({ installation, dshHome, trace }) {
+export async function runWebCliM6({ installation, dshHome, trace, EntryProcess, entries, base, recordProcessIdentity }) {
   const result = {
     status: 'PASS',
     headlessCli: 'PASS',
@@ -268,6 +275,13 @@ export async function runWebCliM6({ installation, dshHome, trace }) {
     const hostPid = record.hostPid
     const instanceId = record.instanceId
     assert(typeof hostPid === 'number' && hostPid > 0, 'the published Host record has no PID')
+    recordProcessIdentity?.({
+      role: 'host',
+      pid: hostPid,
+      instanceId,
+      scopeId: record.scopeId,
+      kernelUniqueId: record.schema === 2 ? record.hostKernelIdentity.uniqueId : record.hostStarttime,
+    })
     const disabledStatus = runCli(installation, ['web', 'status'])
     outputs.push(`${disabledStatus.stdout}${disabledStatus.stderr}`)
     assertExactLine(disabledStatus, 'web=disabled', 'web status default-off')
@@ -332,11 +346,49 @@ export async function runWebCliM6({ installation, dshHome, trace }) {
     assert(/\bno-store\b/iu.test(exchange.headers.get('cache-control') ?? ''), 'the Web token exchange is not no-store')
     const browserCookie = setCookiePair(exchange)
     assert(browserCookie !== '', 'the official Web token exchange minted no Cookie')
+    const forgedBrowserCookie = withInvalidSignature(browserCookie)
+    const ownerStatusProbe = await requestFresh(`${record.origin}/api/pi-tui.web-control`, { headers: { cookie: browserCookie } })
+    assert(ownerStatusProbe.status === 200, `owner Web status probe returned HTTP ${ownerStatusProbe.status}`)
+    const ownerStatus = JSON.parse(await ownerStatusProbe.text())
+    assert(ownerStatus.schema === 1 && ownerStatus.instanceId === instanceId
+      && ownerStatus.state === 'enabled', 'owner Web status probe did not prove the enabled state')
     const index = await requestFresh(`${record.origin}/`, { headers: { cookie: browserCookie } })
     const indexBody = await index.text()
     assert(index.status === 200, `the authenticated Web shell returned HTTP ${index.status}`)
     assert(indexBody.includes('__ModuleLoader__'), 'the authenticated Web shell carries no official module bootstrap')
     trace('m6-web-cli-url', { exchange: exchange.status, index: index.status, tokenPresent: true, tokenPersisted: false })
+
+    // DS-05: with Web really enabled, a legal `url` operation must still be
+    // refused without Owner admission. HTTP status alone is not enough: no
+    // response may carry the URL or its token.
+    const urlBody = JSON.stringify({ schema: 1, instanceId, op: 'url' })
+    for (const [label, headers] of [
+      ['anonymous', { 'content-type': 'application/json' }],
+      ['forged', { 'content-type': 'application/json', cookie: forgedBrowserCookie }],
+    ]) {
+      const urlProbe = await requestFresh(`${record.origin}/api/pi-tui.web-control`, {
+        method: 'POST',
+        headers,
+        body: urlBody,
+      })
+      assert([401, 403].includes(urlProbe.status), `DS-05 ${label} url POST was not refused: HTTP ${urlProbe.status}`)
+      const body = await urlProbe.text()
+      assert(!body.includes(token) && !/\btoken=/iu.test(body), `DS-05 ${label} url POST leaked credential material`)
+      assert(!/^https?:\/\//iu.test(body.trim()), `DS-05 ${label} url POST leaked an authenticated URL`)
+      assert(!/"(?:url|instanceId)"/iu.test(body), `DS-05 ${label} url POST projected a success payload`)
+      assertExactLine(runCli(installation, ['web', 'status']), 'web=enabled',
+        `DS-05 Web status after ${label} url POST`)
+    }
+    for (const [label, headers] of [
+      ['anonymous', {}],
+      ['forged', { cookie: forgedBrowserCookie }],
+    ]) {
+      const enabledStatusProbe = await requestFresh(`${record.origin}/api/pi-tui.web-control`, { headers })
+      assert([401, 403].includes(enabledStatusProbe.status),
+        `DS-05 ${label} GET while Web enabled returned HTTP ${enabledStatusProbe.status}`)
+      const enabledStatusText = await enabledStatusProbe.text()
+      assert(!/\benabled\b|\btoken=/iu.test(enabledStatusText), `DS-05 ${label} GET projected enabled Web state`)
+    }
 
     // A cross-site request carrying a real browser Cookie must still be refused
     // by the official Origin/Sec-Fetch fence and must not toggle Web.
@@ -374,6 +426,36 @@ export async function runWebCliM6({ installation, dshHome, trace }) {
     const afterDisable = statusFields(runCli(installation, ['daemon', 'status']))
     assert(afterDisable.host === 'ready' && afterDisable.pid === String(hostPid) && afterDisable.instance === instanceId.slice(0, 8),
       `Web disable changed the Host identity: ${JSON.stringify(afterDisable)}`)
+
+    // The same recognized Cookie pair that proved owner access while enabled
+    // must remain valid after disable, so changing only its signature tests the
+    // signature boundary rather than an unrecognized Cookie name.
+    const disabledOwnerStatus = await requestFresh(`${record.origin}/api/pi-tui.web-control`, { headers: { cookie: browserCookie } })
+    assert(disabledOwnerStatus.status === 200, `owner Web status after disable returned HTTP ${disabledOwnerStatus.status}`)
+    const disabledOwnerPayload = JSON.parse(await disabledOwnerStatus.text())
+    assert(disabledOwnerPayload.schema === 1 && disabledOwnerPayload.instanceId === instanceId
+      && disabledOwnerPayload.state === 'disabled', 'owner Web status after disable did not prove the disabled state')
+
+    const disabledForgedGet = await requestFresh(`${record.origin}/api/pi-tui.web-control`, { headers: { cookie: forgedBrowserCookie } })
+    assert([401, 403].includes(disabledForgedGet.status),
+      `signature-invalid Web GET after disable was not refused: HTTP ${disabledForgedGet.status}`)
+    const disabledForgedGetText = await disabledForgedGet.text()
+    assert(!/\benabled\b|\bdisabled\b|\btoken=/iu.test(disabledForgedGetText),
+      'signature-invalid Web GET after disable projected Web state')
+    assertExactLine(runCli(installation, ['web', 'status']), 'web=disabled', 'web status after signature-invalid GET')
+
+    const disabledForgedEnable = await requestFresh(`${record.origin}/api/pi-tui.web-control`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: forgedBrowserCookie },
+      body: JSON.stringify({ schema: 1, instanceId, op: 'enable' }),
+    })
+    assert([401, 403].includes(disabledForgedEnable.status),
+      `signature-invalid Web enable was not refused: HTTP ${disabledForgedEnable.status}`)
+    const disabledForgedEnableText = await disabledForgedEnable.text()
+    assert(!/\benabled\b|\bdisabled\b|\btoken=/iu.test(disabledForgedEnableText),
+      'signature-invalid Web enable projected Web state')
+    assertExactLine(runCli(installation, ['web', 'status']), 'web=disabled', 'web status after signature-invalid enable')
+
     const afterDisableRoot = await requestFresh(`${record.origin}/`)
     assert(afterDisableRoot.status === 404, `the SPA root still answers after disable: HTTP ${afterDisableRoot.status}`)
     await afterDisableRoot.body?.cancel()
@@ -396,14 +478,172 @@ export async function runWebCliM6({ installation, dshHome, trace }) {
     assert(!`${logs.stdout}${logs.stderr}`.includes(token), 'the Web URL token leaked into daemon logs')
     trace('m6-web-cli-disabled', { state: 'disabled', hostPid, instance: instanceId.slice(0, 8), spa: afterDisableRoot.status, connect: connect.status, tokenLeaked: false })
 
-    // ── G. Stop the Host, then the same clean refusal returns ────────────
-    const stopped = runCli(installation, ['daemon', 'stop'])
-    assertExit(stopped, 0, 'daemon stop')
-    hostStarted = false
-    const afterStop = runCli(installation, ['web', 'status'])
-    assertExit(afterStop, 3, 'web status after Host stop')
-    assert(afterStop.stdout === '', 'web status after Host stop must print nothing on stdout')
-    assert(/^dsh-pi-tui web: HOST_NOT_RUNNING: /u.test(afterStop.stderr ?? ''), 'web status after Host stop did not report HOST_NOT_RUNNING')
+    // ── H. DS-01 (Linux qualification): a pruned noncritical payload must not own a live Host ──
+    if (process.platform === 'linux') {
+      const hostLogPath = join(dshHome, 'run', 'dsh-pi-tui', record.scopeId, 'host.log')
+      assert((lstatSync(hostLogPath).mode & 0o777) === 0o600, 'the Host log did not inherit its private file boundary')
+      const readyLine = readFileSync(hostLogPath, 'utf8').split('\n').find(line => line.trim() !== '')
+      assert(typeof readyLine === 'string', 'the real Host log has no ready/source line')
+      const healthyLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
+      assertExit(healthyLogs, 0, 'healthy daemon logs')
+      assert((healthyLogs.stdout ?? '').includes(readyLine), 'daemon logs did not read the real Host log source')
+      assert((healthyLogs.stdout ?? '').includes('[dsh-pi-tui daemon: host.log]'),
+        'healthy daemon logs did not label the fixed source')
+
+      // The original Client path still attaches to this exact running Host. Its
+      // exit must leave the independent Host alive, as before the damage.
+      const attachedClient = new EntryProcess('client', entries.client, base)
+      const attachedReady = await attachedClient.waitFor(
+        outcome => outcome.m4a0 === 'ready' || outcome.m4a0 === 'failure',
+        'DS-01 pre-damage Client ready',
+        120_000,
+      )
+      assert(attachedReady.m4a0 === 'ready', `the pre-damage Client did not attach: ${JSON.stringify(attachedReady)}`)
+      const attachedExit = await attachedClient.shutdown()
+      assert(attachedExit.code === 0, `the pre-damage Client did not exit cleanly: ${JSON.stringify(attachedExit)}`)
+      assert(readRecord(dshHome).instanceId === instanceId, 'the attached Client replaced the running Host')
+
+      const damagedLink = join(installation.profilePackage, 'dist', 'ds01-v2-damaged.mjs')
+      const missingTarget = join(installation.workDir, 'ds01-v2-missing-payload.mjs')
+      assert(!existsSync(missingTarget), 'the DS-01 missing payload target unexpectedly exists')
+      let damagedLinkExisted = true
+      try { lstatSync(damagedLink) } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+        damagedLinkExisted = false
+      }
+      assert(!damagedLinkExisted, 'the DS-01 damage link path was already occupied')
+      symlinkSync(missingTarget, damagedLink)
+      assert(lstatSync(damagedLink).isSymbolicLink(), 'the DS-01 damage fixture is not a symlink')
+      assert(readlinkSync(damagedLink) === missingTarget, 'the DS-01 damage fixture points at the wrong target')
+      assert(!existsSync(damagedLink), 'the DS-01 damage fixture unexpectedly resolves')
+
+      const damagedStatus = runCli(installation, ['daemon', 'status'])
+      assertExit(damagedStatus, 0, 'daemon status with damaged payload')
+      const damagedFields = statusFields(damagedStatus)
+      assert(damagedFields.host === 'ready' && damagedFields.pid === String(hostPid)
+        && damagedFields.instance === instanceId.slice(0, 8) && damagedFields.compatibility === 'compatible',
+      `damaged status lost the Host identity or runtime compatibility: ${JSON.stringify(damagedFields)}`)
+      assert(damagedStatus.stderr === '', `damaged status emitted an obsolete build diagnostic: ${JSON.stringify(damagedStatus.stderr)}`)
+
+      const damagedLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
+      assertExit(damagedLogs, 0, 'daemon logs with damaged payload')
+      assert((damagedLogs.stdout ?? '').includes(readyLine), 'damaged-payload logs lost the real Host log source')
+      assertExactLine(runCli(installation, ['web', 'status']), 'web=disabled', 'web status with damaged payload')
+      assertExactLine(runCli(installation, ['acp', 'status']), 'acp=disabled', 'acp status with damaged payload')
+      assertExactLine(runCli(installation, ['web', 'enable']), 'web=enabled', 'web enable with damaged payload')
+      assertExactLine(runCli(installation, ['web', 'status']), 'web=enabled', 'web status after damaged enable')
+      assertExactLine(runCli(installation, ['web', 'disable']), 'web=disabled', 'web disable after damaged enable')
+      assertExactLine(runCli(installation, ['acp', 'enable']), 'acp=enabled', 'acp enable with damaged payload')
+      assertExactLine(runCli(installation, ['acp', 'status']), 'acp=enabled', 'acp status after damaged enable')
+      assertExactLine(runCli(installation, ['acp', 'disable']), 'acp=disabled', 'acp disable after damaged enable')
+
+      const warm = runCli(installation, ['daemon', 'start'])
+      assertExit(warm, 0, 'warm daemon start with damaged payload')
+      const warmFields = statusFields(warm)
+      assert(warmFields.host === 'ready' && warmFields.pid === String(hostPid)
+        && warmFields.instance === instanceId.slice(0, 8) && warmFields.compatibility === 'compatible',
+      `warm start did not reuse the exact damaged-payload Host: ${JSON.stringify(warmFields)}`)
+
+      const damagedRestart = runCli(installation, ['daemon', 'restart'])
+      assertExit(damagedRestart, 3, 'restart with damaged payload')
+      assert(damagedRestart.stdout === '', 'a refused damaged-payload restart must print no success status')
+      assert(/installed payload contains an unresolvable symlink/u.test(damagedRestart.stderr ?? ''),
+        `damaged restart did not fail at strict build preflight: ${String(damagedRestart.stderr)}`)
+      const afterRefusedRestart = readRecord(dshHome)
+      assert(afterRefusedRestart.instanceId === instanceId && afterRefusedRestart.hostPid === hostPid,
+        'a refused damaged-payload restart replaced or stopped the original Host')
+      assert(recordPaths(dshHome).length === 1 && findIsolatedProcesses(dshHome).length === 1,
+        'damaged-payload management created a second Host instance')
+      trace('ds01-damaged-payload-ready', {
+        hostPid,
+        instance: instanceId.slice(0, 8),
+        compatibility: 'compatible',
+        restartRefused: true,
+        singleHost: true,
+      })
+
+      // ── I. Stop the same instance, then prove cold start is still refused ──
+      // The running Host's argv still names this installed entry, but its disk
+      // file is allowed to disappear after an upgrade. Hold only this scene's
+      // fixed entry and restore it even when the stop assertion fails.
+      const installedEntry = join(installation.profilePackage, 'dist', 'local-host.mjs')
+      const heldEntry = join(installation.profilePackage, 'dist', '.ds04-held-entry')
+      const liveEntry = readFileSync(`/proc/${String(hostPid)}/cmdline`, 'utf8').split('\0')[1]
+      assert(liveEntry !== undefined && realpathSync(liveEntry) === realpathSync(installedEntry),
+        'the live Host does not run this scene\'s installed entry')
+      assert(!existsSync(heldEntry), 'the held entry path was already occupied')
+      renameSync(installedEntry, heldEntry)
+      assert(!existsSync(installedEntry), 'the live Host entry is still present on disk')
+      try {
+        const stopped = runCli(installation, ['daemon', 'stop'])
+        assertExit(stopped, 0, 'daemon stop with damaged payload and missing Host entry')
+      } finally {
+        renameSync(heldEntry, installedEntry)
+      }
+      hostStarted = false
+      assert(await waitGone(hostPid, 20_000), 'the original Host PID did not become terminal')
+      assert(readKernelProcess(hostPid).kind === 'gone', 'the original Host kernel identity is not terminal')
+      assert(recordPaths(dshHome).length === 0, 'the stopped Host left a published instance record')
+      assert(findIsolatedProcesses(dshHome).length === 0, 'the stopped Host left an isolated process alive')
+
+      // Diagnostics remain available after the real Host is terminal, its
+      // record is gone and the current package still has damaged payload.
+      const retainedLogs = runCli(installation, ['daemon', 'logs', '--lines', '200'])
+      assertExit(retainedLogs, 0, 'daemon logs after damaged-payload Host stop')
+      assert((retainedLogs.stdout ?? '').includes('[dsh-pi-tui daemon: host.log]'),
+        'retained logs did not identify the fixed source')
+      assert((retainedLogs.stdout ?? '').includes(readyLine), 'retained logs lost the real ready line')
+      assert(!`${retainedLogs.stdout}${retainedLogs.stderr}`.includes(token), 'the Web URL token leaked into retained logs')
+      assert(recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
+        'reading retained logs created a Host or registry record')
+
+      const stoppedDamaged = runCli(installation, ['daemon', 'status'])
+      assertExit(stoppedDamaged, 0, 'status after damaged-payload stop')
+      const stoppedFields = statusFields(stoppedDamaged)
+      assert(stoppedFields.host === 'stopped' && stoppedFields.compatibility === 'none',
+        `stopped damaged status invented a build comparison: ${JSON.stringify(stoppedFields)}`)
+      assert(stoppedDamaged.stderr === '', 'stopped damaged status emitted a fingerprint warning without a comparison target')
+      const refusedCold = runCli(installation, ['daemon', 'start'])
+      assertExit(refusedCold, 3, 'cold start with damaged payload')
+      assert(refusedCold.stdout === '', 'a refused damaged-payload cold start printed success')
+      assert(recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
+        'a refused damaged-payload cold start created a Host')
+
+      unlinkSync(damagedLink)
+      const restored = runCli(installation, ['daemon', 'start'])
+      assertExit(restored, 0, 'cold start after removing the damage')
+      hostStarted = true
+      const restoredFields = statusFields(restored)
+      const restoredRecord = readRecord(dshHome)
+      assert(restoredFields.host === 'ready' && restoredRecord.instanceId !== instanceId,
+        'the restored cold start did not create a new Host instance')
+      recordProcessIdentity?.({
+        role: 'host',
+        pid: restoredRecord.hostPid,
+        instanceId: restoredRecord.instanceId,
+        scopeId: restoredRecord.scopeId,
+        kernelUniqueId: restoredRecord.schema === 2 ? restoredRecord.hostKernelIdentity.uniqueId : restoredRecord.hostStarttime,
+      })
+      const restoredStop = runCli(installation, ['daemon', 'stop'])
+      assertExit(restoredStop, 0, 'stop after restored cold start')
+      hostStarted = false
+      assert(await waitGone(restoredRecord.hostPid, 20_000), 'the restored Host PID did not become terminal')
+      assert(readKernelProcess(restoredRecord.hostPid).kind === 'gone', 'the restored Host kernel identity is not terminal')
+      assert(recordPaths(dshHome).length === 0 && findIsolatedProcesses(dshHome).length === 0,
+        'the restored Host was not quiescent after stop')
+      result.ds01DamagedPayload = 'PASS'
+      trace('ds01-damaged-payload-recovered', { restoredInstance: restoredRecord.instanceId.slice(0, 8), terminal: true })
+    } else {
+      const stopped = runCli(installation, ['daemon', 'stop'])
+      assertExit(stopped, 0, 'daemon stop')
+      hostStarted = false
+      const afterStop = runCli(installation, ['web', 'status'])
+      assertExit(afterStop, 3, 'web status after Host stop')
+      assert(afterStop.stdout === '', 'web status after Host stop must print nothing on stdout')
+      assert(/^dsh-pi-tui web: HOST_NOT_RUNNING: /u.test(afterStop.stderr ?? ''),
+        'web status after Host stop did not report HOST_NOT_RUNNING')
+      result.ds01DamagedPayload = 'NOT_RUN'
+    }
   } catch (error) {
     result.status = 'FAILED'
     result.headlessCli = 'FAILED'

@@ -101,31 +101,37 @@ export interface DirectSessionLiveResolvers {
   flushSession?(session: unknown): Promise<void>
 }
 
-/** Read the optional activity projection without activating a cold Session.
+/** Read the optional session-list metadata without activating a cold Session.
  * A cold row reads the persisted cache by header alone (the cache owns
- * lifecycle-identity matching); missing projection capability and
- * derived-cache failures safely fall back to header creation time. */
-function activityTimestamp(
+ * lifecycle-identity matching); a live row reads the attached Session's cached
+ * projection. Both are cached-cell reads: listing must never materialize a
+ * Session projection. `blank` and `lastPromptAt` are the same official
+ * `sessionListMetadata` fact Remote already maps. */
+function listRowMetadata(
   header: SessionHeader,
   liveRow: boolean,
   live: Session | undefined,
   projections: SessionProjectionReaderLike | undefined,
   cache: SessionProjectionCacheLike | undefined,
-): number {
+): { readonly updatedAt: number; readonly blank?: boolean } {
   let lastPromptAt: number | undefined
+  let blank: boolean | undefined
   try {
-    if (liveRow && live !== undefined && projections !== undefined) {
-      const metadata = projections.cachedSnapshot(live, ['sessionListMetadata'])?.values?.sessionListMetadata
-      if (typeof metadata?.lastPromptAt === 'number') lastPromptAt = metadata.lastPromptAt
-    } else if (!liveRow && live === undefined && cache !== undefined) {
-      const metadata = cache.cachedSnapshot(header, ['sessionListMetadata'])?.values?.sessionListMetadata
-      if (typeof metadata?.lastPromptAt === 'number') lastPromptAt = metadata.lastPromptAt
-    }
+    const metadata = liveRow && live !== undefined && projections !== undefined
+      ? projections.cachedSnapshot(live, ['sessionListMetadata'])?.values?.sessionListMetadata
+      : !liveRow && live === undefined && cache !== undefined
+        ? cache.cachedSnapshot(header, ['sessionListMetadata'])?.values?.sessionListMetadata
+        : undefined
+    if (typeof metadata?.lastPromptAt === 'number') lastPromptAt = metadata.lastPromptAt
+    if (typeof metadata?.blank === 'boolean') blank = metadata.blank
   } catch {
-    // Activity is an optional list capability; a stale/broken derived value
-    // must never make the semantic session roster unavailable.
+    // Activity/blank are optional list capabilities; a stale/broken derived
+    // value must never make the semantic session roster unavailable.
   }
-  return Math.max(header.createdAt, lastPromptAt ?? 0)
+  return {
+    updatedAt: Math.max(header.createdAt, lastPromptAt ?? 0),
+    ...(blank === undefined ? {} : { blank }),
+  }
 }
 
 /**
@@ -248,7 +254,8 @@ export class DirectSessionReader implements SessionReader {
     const projections = this.ctx.get('sessionProjections') as SessionProjectionReaderLike | undefined
     const cache = this.ctx.get('sessionProjectionCache') as SessionProjectionCacheLike | undefined
     const rows = visibleRecords.map(record => {
-      const updatedAt = activityTimestamp(record.header, record.live, record.session, projections, cache)
+      const metadata = listRowMetadata(record.header, record.live, record.session, projections, cache)
+      const updatedAt = metadata.updatedAt
       return {
         row: {
           id: record.header.id,
@@ -260,6 +267,7 @@ export class DirectSessionReader implements SessionReader {
           // The official session-query corpus reports the durable record's
           // on-disk format state; the picker renders it read-only.
           ...(record.formatStatus === undefined ? {} : { formatStatus: record.formatStatus }),
+          ...(metadata.blank === undefined ? {} : { blank: metadata.blank }),
           live: record.live,
         },
         activity: updatedAt,
@@ -482,6 +490,53 @@ export class DirectSessionReader implements SessionReader {
       this.statusReadFailures.add(sessionId)
       return undefined
     }
+  }
+
+  /** Session Workspace PR2: the exact live Session identity for the selected
+   *  Inspector target. It returns the SAME official Session object the store
+   *  holds; a cold Session answers `undefined` (never an activation). */
+  inspectorLiveSession(sessionId: string): { readonly id: unknown } | undefined {
+    return this.liveSession(sessionId)
+  }
+
+  /** Session Workspace PR2: ONE exact official projection cut for the selected
+   *  Inspector keys. A missing registry/shape answers `undefined`; the caller
+   *  maps that to a truthful `unavailable`, never a partial DTO. */
+  inspectorSnapshot(
+    session: unknown,
+    keys: readonly string[],
+  ): { readonly asOfSeq: number; readonly values?: Readonly<Record<string, unknown>> } | undefined {
+    const projections = this.sessionProjections() as {
+      snapshot(
+        session: unknown,
+        keys?: readonly string[],
+      ): { readonly asOfSeq?: unknown; readonly values?: unknown }
+    } | undefined
+    if (projections?.snapshot === undefined) return undefined
+    const cut = projections.snapshot(session, keys)
+    if (typeof cut !== 'object' || cut === null || typeof cut.asOfSeq !== 'number') return undefined
+    const values = cut.values
+    return {
+      asOfSeq: cut.asOfSeq,
+      ...(typeof values === 'object' && values !== null && !Array.isArray(values)
+        ? { values: values as Readonly<Record<string, unknown>> }
+        : {}),
+    }
+  }
+
+  /** Session Workspace PR2: the official projection change feed filtered to the
+   *  selected Inspector keys. The returned disposer is caller-owned. */
+  inspectorOnChanged(listener: (sessionId: string, key: string) => void): (() => void) | undefined {
+    const projections = this.ctx.get('sessionProjections') as {
+      onChanged?(
+        listener: (session: unknown, key: string, value: unknown, seq: number) => void,
+      ): () => void
+    } | undefined
+    if (projections?.onChanged === undefined) return undefined
+    return projections.onChanged((session, key) => {
+      const id = (session as { readonly id?: unknown }).id
+      listener(String(id), key)
+    })
   }
 
   private sessionProjections(): {

@@ -48,9 +48,6 @@ function assert(condition, message) {
   if (!condition) throw new SplitSmokeAssertionError(message)
 }
 
-/** The panel's identity-first short id (the row label for an untitled Session). */
-const shortSessionId = id => id.replace(/^session[-_]/i, '').slice(0, 8)
-
 /** Run the navigation-first interaction admission qualification. */
 export async function runInteractionNavigationFirst(context) {
   const { dshHome, trace } = context
@@ -68,20 +65,21 @@ export async function runInteractionNavigationFirst(context) {
   /**
    * Focus the FIRST search result through the panel's two-Enter contract: the
    * first Enter only moves focus to results, so it is retried until the painted
-   * `> <shortId>` marker proves the focus moved. A second Enter is NEVER sent
-   * before that proof (it would resume the row prematurely).
+   * selected-row marker proves the focus moved. A second Enter is NEVER sent
+   * before that proof (it would resume the row prematurely). The row label is
+   * title-first today, so a session-id marker is not a stable focus signal.
    */
-  const focusFirstSearchResult = async (client, sessionId, label) => {
-    const marker = `> ${shortSessionId(sessionId)}`
+  const focusFirstSearchResult = async (client, label) => {
+    const marker = /^> \S/mu
     for (let attempt = 0; attempt < 6; attempt += 1) {
       client.send('\r')
       for (let poll = 0; poll < 20; poll += 1) {
-        if ((await client.viewport()).join('\n').includes(marker)) return
+        if (marker.test((await client.viewport()).join('\n'))) return
         await sleep(50)
       }
       await sleep(500)
     }
-    throw new SplitSmokeAssertionError(`${label}: the search result never took focus (${marker})`)
+    throw new SplitSmokeAssertionError(`${label}: the search result never took focus`)
   }
 
   /** Alt+W from the live modal and stop in the workspace (no navigation). */
@@ -112,7 +110,7 @@ export async function runInteractionNavigationFirst(context) {
     client.send('/')
     await client.waitForScreen('Search all workspaces', `${label} search entered`, 15_000)
     client.send(targetSessionId)
-    await focusFirstSearchResult(client, targetSessionId, `${label} result focused`)
+    await focusFirstSearchResult(client, `${label} result focused`)
     client.send('\r')
     await waitForSurfaceStatus(client,
       record => record.sessionOpen === true && record.openSessionId === targetSessionId,

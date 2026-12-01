@@ -25,6 +25,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -60,6 +61,7 @@ import {
   waitGone,
 } from '../../lib/split-smoke-processes.mjs'
 import { SplitSmokeAssertionError, SplitSmokeWaitError } from '../../lib/split-smoke-diagnostics.mjs'
+import { withInvalidSignature } from '../../lib/split-smoke-cookie.mjs'
 
 function assert(condition, message) {
   if (!condition) throw new SplitSmokeAssertionError(message)
@@ -244,24 +246,6 @@ export async function runAuthenticatedLifecycle(context) {
       assert(hostReady.entries?.find(entry => entry.id === id)?.state === 'absent', `T01 ${id} is not absent`)
     }
     assert(Object.values(hostReady.services ?? {}).every(Boolean), 'T01 not all Host prerequisites reported present')
-    // Host liveness: the ready record and every later status carry one fresh
-    // read-only snapshot. The Host-only profile mounts the ONE official
-    // Schedule row (S5-PR4), so a healthy idle Host reports it as IDLE — never
-    // ABSENT — and must not claim quiescence while rc.4's pending-interaction
-    // and in-flight-write gaps remain unobservable.
-    const startupLiveness = hostReady.liveness
-    assert(startupLiveness !== undefined, 'T01 the Host ready record carries no liveness snapshot')
-    assert(['BLOCKED', 'UNKNOWN', 'OBSERVED_QUIESCENT'].includes(startupLiveness.verdict), `T01 invalid liveness verdict ${JSON.stringify(startupLiveness.verdict)}`)
-    for (const source of ['agent', 'jobs', 'goal', 'schedule', 'pending', 'write', 'other']) {
-      assert(['ACTIVE', 'IDLE', 'ABSENT', 'UNKNOWN'].includes(startupLiveness.sourceStates?.[source]), `T01 liveness source ${source} missing or invalid: ${JSON.stringify(startupLiveness.sourceStates)}`)
-    }
-    assert(startupLiveness.sourceStates.schedule === 'IDLE', 'T01 the Host-only profile mounts the Schedule row, so an idle Host reports IDLE')
-    assert(startupLiveness.verdict !== 'OBSERVED_QUIESCENT', 'T01 the stock Host cannot prove quiescence with rc.4 pending/write gaps')
-    assert(startupLiveness.reasons.includes('pending-interaction-unobservable'), 'T01 the pending-interaction gap is not reported')
-    assert(startupLiveness.reasons.includes('inflight-write-unproven'), 'T01 the in-flight-write gap is not reported')
-    const startupStatus = await hostStatus(mainHost)
-    assert(startupStatus.liveness !== undefined, 'T01 a Host status request carries no liveness snapshot')
-    assert(startupStatus.liveness.epoch >= startupLiveness.epoch, 'T01 the liveness epoch moved backwards')
     for (const service of [
       'sessionController',
       'fileUploads',
@@ -474,7 +458,9 @@ export async function runAuthenticatedLifecycle(context) {
     assert((noToken.headers['set-cookie'] ?? []).length === 0, 'T03 no-token /connect minted a Cookie')
     const wrongToken = await rawGet(origin, '/connect?token=deadbeef&interactions=answer')
     assert(wrongToken.status === 401, `T04 wrong-token /connect returned ${String(wrongToken.status)}`)
-    const fakeCookie = await fetchStatus(`${origin}/api/pi-tui.local-host`, { headers: { cookie: 'dsh_session=deadbeef' } })
+    const validCookie = await connectCookie(origin, launch)
+    const forgedCookie = withInvalidSignature(validCookie)
+    const fakeCookie = await fetchStatus(`${origin}/api/pi-tui.local-host`, { headers: { cookie: forgedCookie } })
     assert(fakeCookie.status === 401, `T04 fake Cookie returned ${String(fakeCookie.status)}`)
     const wrongHost = await rawGet(origin, '/api/pi-tui.local-host', { host: 'evil.example' })
     assert(wrongHost.status === 403, `T04 wrong Host authority returned ${String(wrongHost.status)}`)
@@ -483,7 +469,6 @@ export async function runAuthenticatedLifecycle(context) {
     const unauthenticatedIdentity = await fetchStatus(`${origin}/api/pi-tui.local-host`)
     assert([401, 403].includes(unauthenticatedIdentity.status), `T06 unauthenticated identity returned ${String(unauthenticatedIdentity.status)}`)
     assert(!unauthenticatedIdentity.body.includes(hostReady.localHost.instanceId), 'T06 unauthenticated identity leaked the instance id')
-    const validCookie = await connectCookie(origin, launch)
     const identityResponse = await fetchStatus(`${origin}/api/pi-tui.local-host`, { headers: { cookie: validCookie } })
     assert(identityResponse.status === 200, `T02 authenticated identity returned ${String(identityResponse.status)}`)
     assert(/application\/json\b/iu.test(String(identityResponse.headers.get('content-type'))), 'T02 identity response is not JSON')
@@ -500,6 +485,50 @@ export async function runAuthenticatedLifecycle(context) {
       authenticatedIdentity: identityResponse.status,
       generationId: c1Ready.generationId,
     })
+
+    // DS-05: the exact read-only workspace-object route must share the official
+    // admission fence. A positive owner request must reach the real Host stat;
+    // anonymous/forged requests with the SAME legal body must carry no object
+    // facts. This is not the separate workspace/create RPC below.
+    const workspaceObjectRoute = `${origin}/api/pi-tui.workspace-object`
+    const workspaceObjectBody = JSON.stringify({
+      instanceId: hostReady.localHost.instanceId,
+      path: registry.profileRealpath,
+    })
+    const workspaceObjectInit = {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: workspaceObjectBody,
+    }
+    const anonymousObject = await fetchStatus(workspaceObjectRoute, workspaceObjectInit)
+    assert([401, 403].includes(anonymousObject.status),
+      `DS-05 anonymous workspace-object returned ${String(anonymousObject.status)}`)
+    assert(!/device|inode|instanceId|application\/json/u.test(anonymousObject.body),
+      'DS-05 anonymous workspace-object leaked an object fact')
+    const forgedObject = await fetchStatus(workspaceObjectRoute, {
+      ...workspaceObjectInit,
+      headers: { ...workspaceObjectInit.headers, cookie: forgedCookie },
+    })
+    assert([401, 403].includes(forgedObject.status),
+      `DS-05 forged-Cookie workspace-object returned ${String(forgedObject.status)}`)
+    assert(!/device|inode|instanceId|application\/json/u.test(forgedObject.body),
+      'DS-05 forged-Cookie workspace-object leaked an object fact')
+    const hostObjectStat = statSync(registry.profileRealpath, { bigint: true })
+    const authenticatedObject = await fetchStatus(workspaceObjectRoute, {
+      ...workspaceObjectInit,
+      headers: { ...workspaceObjectInit.headers, cookie: validCookie },
+    })
+    assert(authenticatedObject.status === 200,
+      `DS-05 authenticated workspace-object returned ${String(authenticatedObject.status)}`)
+    const objectFacts = JSON.parse(authenticatedObject.body)
+    assert(objectFacts.schema === 1, 'DS-05 workspace-object schema mismatch')
+    assert(objectFacts.instanceId === hostReady.localHost.instanceId,
+      'DS-05 workspace-object answered for another instance')
+    assert(objectFacts.device === String(hostObjectStat.dev), 'DS-05 workspace-object device mismatch')
+    assert(objectFacts.inode === String(hostObjectStat.ino), 'DS-05 workspace-object inode mismatch')
+    trace('ds05-workspace-object', { anonymous: anonymousObject.status, forged: forgedObject.status, authenticated: authenticatedObject.status })
 
     // T06/WS1-06: the SAME admission fence must cover the Workspace Remote
     // namespace, not just the identity route. Each refusal below is decided by
@@ -521,7 +550,7 @@ export async function runAuthenticatedLifecycle(context) {
     const unauthenticatedWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({}))
     assert([401, 403].includes(unauthenticatedWorkspace.status),
       `T06 unauthenticated workspace/create returned ${String(unauthenticatedWorkspace.status)}`)
-    const fakeCookieWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({ cookie: 'dsh_session=deadbeef' }))
+    const fakeCookieWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({ cookie: forgedCookie }))
     assert(fakeCookieWorkspace.status === 401, `T06 fake-Cookie workspace/create returned ${String(fakeCookieWorkspace.status)}`)
     const wrongOriginWorkspace = await fetchStatus(workspaceRoute, workspaceRemoteRequest({ origin: 'http://evil.example' }))
     assert(wrongOriginWorkspace.status === 403, `T06 wrong-Origin workspace/create returned ${String(wrongOriginWorkspace.status)}`)
@@ -666,8 +695,8 @@ export async function runAuthenticatedLifecycle(context) {
     // authenticated link proved catalog, create, edit AND a post-replacement
     // catalog that still lists the created Host task. The probe must then
     // DELETE its task: the durable Host profile is shared with every later
-    // scenario, whose Host-liveness observation would otherwise be BLOCKED by
-    // a leftover ACTIVE task the lane never intended to create.
+    // scenario, so no later catalog should inherit a task the lane never
+    // intended to create.
     for (const field of ['scheduleRemote', 'scheduleCatalog', 'scheduleCreate', 'scheduleEdit', 'scheduleDeleted']) {
       assert(hostRpcProof[field] === true, `A3 ${field} is not proven`)
     }
@@ -1569,46 +1598,6 @@ export async function runAuthenticatedLifecycle(context) {
         scratchRemoved: true,
         hostSeatFree: true,
       })
-    }
-
-    // T19/R1b: the SAME stop-admission guarantee across the new asynchronous
-    // first-liveness observation. The Host is held after publication while the
-    // initial snapshot is in flight; a signal here must still own the process
-    // and must never emit Ready after the observation returns.
-    for (const [signal, expectedCode] of [['SIGTERM', 0], ['SIGINT', 130]]) {
-      const livenessBarrierPath = join(workDir, `r1-liveness-barrier-${signal}`)
-      const r1bHost = new EntryProcess('host', entries.host, {
-        ...base,
-        env: {
-          ...base.env,
-          SPLIT_PROCESS_HOST_LIVENESS_BARRIER: livenessBarrierPath,
-        },
-      })
-      const held = await r1bHost.waitFor(
-        record => record.m4a0 === 'qualification' && record.op === 'liveness-barrier',
-        `T19b ${signal} liveness barrier`,
-        120_000,
-      )
-      assert(typeof held.pid === 'number' && held.pid > 0, `T19b ${signal}: the liveness barrier record has no PID`)
-      assert(!r1bHost.records.some(record => record.m4a0 === 'ready'), `T19b ${signal}: Ready was published before the stop`)
-      r1bHost.kill(signal)
-      const stopRequested = await r1bHost.waitFor(record => record.m4a0 === 'stop-requested', `T19b ${signal} admission`, 60_000)
-      assert(
-        stopRequested.signal === signal && stopRequested.phase === 'running',
-        `T19b ${signal}: unexpected admission record ${JSON.stringify(stopRequested)}`,
-      )
-      writeFileSync(livenessBarrierPath, 'release\n', { mode: 0o600 })
-      const cleanup = await r1bHost.waitFor(record => record.m4a0 === 'cleanup' || record.m4a0 === 'cleanup-failure', `T19b ${signal} cleanup`, 60_000)
-      assert(
-        cleanup.m4a0 === 'cleanup' && cleanup.status === 'completed' && cleanup.phase === 'shutdown',
-        `T19b ${signal}: cleanup was ${JSON.stringify(cleanup)}`,
-      )
-      const exit = await r1bHost.waitForExit(60_000)
-      assert(exit.code === expectedCode && exit.signal === null, `T19b ${signal} exit was ${JSON.stringify(exit)}`)
-      assert(!r1bHost.records.some(record => record.m4a0 === 'ready'), `T19b ${signal}: the Host emitted Ready after a stop request`)
-      assert(!r1bHost.records.some(record => record.m4a0 === 'failure'), `T19b ${signal}: the Host reported a boot failure`)
-      await seatFree(`\0dsh-pi-tui-h-${scopeSuffix}`, 10_000)
-      trace(`t19b-${signal.toLowerCase()}`, { signal, exit: exit.code, cleanup: cleanup.status, readyEmitted: false, livenessBarrier: true })
     }
 
     // T20: a forced exit after this Host created its scratch and BEFORE

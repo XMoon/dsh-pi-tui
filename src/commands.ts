@@ -67,6 +67,7 @@ import type { OperationOwnership } from './runtime/write-outcome.ts'
 import { SupersededReadError } from './runtime/read-error.ts'
 import type { SessionStatsFacts } from './domain/status/stats.ts'
 import type { SessionReader } from './runtime/session-reader-port.ts'
+import type { SessionMarkdownPort } from './runtime/session-markdown-port.ts'
 import type { SessionWriter } from './runtime/session-writer-port.ts'
 import type { SessionWorkspaceFactsPort } from './runtime/session-workspace-facts-port.ts'
 import type { HostDirectoryBrowsePort } from './runtime/host-directory-browse-port.ts'
@@ -323,6 +324,9 @@ export interface TuiCommandRunner {  ctx: Context
   app: TuiApp | undefined
   /** The native Session Browser presenter, when the mounted renderer supports it. */
   readonly sessionBrowserPresentation?: SessionBrowserPresentation
+  /** The Client-root read-only Session Browser status view, when the composition
+   *  installed one. Never a second Session owner or a Host fact store. */
+  readonly sessionBrowserStatus?: import('./runtime/session-browser-status.ts').SessionBrowserStatusView
   /** The runner's diagnostics channel (stderr + $DSH_HOME/logs). */
   diag: Diag
   /** The current session id. SYNC display/diagnostics ONLY — never an operation
@@ -343,6 +347,16 @@ export interface TuiCommandRunner {  ctx: Context
   requireLiveSessionScope(): Promise<LiveSessionScope>
   /** Create the first session lazily when none exists (deferred start). */
   ensureSession(): Promise<void>
+  /** Remote-only (RBS-2): trigger or join the ONE first-owner workspace activation. */
+  activateFirstSession?(trigger: import('./app/session/runtime.ts').FirstSessionActivationTrigger): import('./app/session/runtime.ts').FirstSessionActivationAttempt
+  /** Remote-only (RBS-2): TRUE while that ONE first-owner activation is in
+   *  flight, including the published-but-not-ready window. It is the exact
+   *  synchronous pending fact the shared `/model` admission consumes; Direct
+   *  composes none (never fabricate an activation). */
+  isFirstActivationPending?(): boolean
+  /** Remote-only (RBS-2): synchronously revoke takeover authority of an in-flight
+   *  first-owner activation before explicit navigation (`/new`, selected Resume). */
+  supersedeFirstActivation?(reason: 'navigation' | 'workspace-changed'): void
   /** Await the sessionless mount's in-flight Host Workspace preflight so a
    *  user create captures its committed intent instead of racing it. */
   awaitWorkspacePreflight?(): Promise<void>
@@ -393,6 +407,12 @@ export interface TuiCommandRunner {  ctx: Context
    * signal aborts, so a hung Host save can never block first creation past
    * shutdown. */
   awaitPendingDefaultWrite(signal?: AbortSignal): Promise<void>
+  /** TRUE while the SAME barrier holds any real in-flight sessionless default
+   *  write. The Remote sessionless `/model` apply reads only this narrow
+   *  pending fact to refuse a second write; Direct keeps its overlapping-write
+   *  contract and never consults it. Optional only for narrow command fixtures;
+   *  the production surface facade always forwards it. */
+  modelDefaultWritePending?(): boolean
   /** Register one sessionless `/model` global-default write. The barrier
    * tracks ALL of them: an older write can still be settling (and re-asserting
    * the newest committed value) after a newer one resolved. */
@@ -423,7 +443,12 @@ export interface TuiCommandRunner {  ctx: Context
     /** Resolve ONE Host Workspace before a create (WS-2): pre-selection only,
      *  so a bad directory / unknown Workspace / offline Host refuses BEFORE any
      *  owner stop, draft flush or Session dispatch. */
-    resolveWorkspace(intent: WorkspaceSelectionIntent, signal?: AbortSignal): Promise<ResolvedWorkspaceSelection>
+    resolveWorkspace(
+      intent: WorkspaceSelectionIntent,
+      signal?: AbortSignal,
+      capture?: import('./runtime/session-lifecycle-port.ts').WorkspaceNewConversationCapture,
+    ): Promise<ResolvedWorkspaceSelection>
+    captureWorkspaceNewConversation?(): import('./runtime/session-lifecycle-port.ts').WorkspaceNewConversationCapture | undefined
     create(options: CreateSessionRequest): Promise<SessionHandle>
     open(options: OpenSessionRequest): Promise<SessionHandle>
   }
@@ -440,6 +465,13 @@ export interface TuiCommandRunner {  ctx: Context
    * the title batches, the context measurement and the export read go
    * through the port, never ctx directly. */
   readonly sessionReader: SessionReader
+  /**
+   * The official committed-Session Markdown READ port (Session Workspace PR2).
+   * The PiTUI Session Workspace Reader is its second read-only consumer; the
+   * `/transcript` artifact save remains the first. It never writes output,
+   * retains a Session or acquires a writer.
+   */
+  readonly sessionMarkdown: SessionMarkdownPort
   /** The official Host Workspace facts READ port (M5-U-A), internal to the
    *  command runner. The PiTUI Session Workspace is its only consumer: it
    *  follows Workspace membership per open and never writes a Workspace,
@@ -507,10 +539,11 @@ export interface TuiCommandRunner {  ctx: Context
    * mutates the Host's official Web frontend through this ONE semantic surface
    * and never reaches a Host service, Connection or Gateway directly. */
   readonly webAccess: WebAccessPort
-  /** The Split-Client local ACP listener control port (PO-1B): the `/settings →
-   *  Tools → ACP Server` runtime row reads/mutates the Host's private
-   *  `piTuiAcpAccess` service through this ONE semantic surface and never
-   *  reaches a Host service, Connection or Gateway directly. */
+  /** The Split-Client local ACP listener control port (PO-1B / PR-B): the ONE
+   *  `Settings → Host → ACP access` page (and the TSP native `/acp` picker)
+   *  reads/mutates the Host's private `piTuiAcpAccess` service through this ONE
+   *  semantic surface and never reaches a Host service, Connection or Gateway
+   *  directly. */
   readonly acpAccess: AcpAccessPort
   /** The ONE official Host MCP manager's management port (FR3): the Settings
    *  `Tools → MCP servers` page reads/probes/restarts through it and never a
@@ -641,13 +674,23 @@ export interface TuiCommandRunner {  ctx: Context
    * this transaction and must run it inside {@link withSessionTransition}.
    */
   transitionTo<T>(steps: {
-    /** The child's pre-generated session identity (mandatory). */
+    /** The child's pre-generated session identity. */
     target: { id: string; header?: { cwd?: string } }
     prepare?: () => Promise<void> | void
     /** See `TransitionSteps.onOldOwnerQuiesced`. */
     onOldOwnerQuiesced?: () => void
     create: () => Promise<T>
   }): Promise<{ ok: true; next: T } | { ok: false; message: string; error?: unknown }>
+  /** Remote explicit New commits only the Host-returned identity, so no
+   * candidate-owned opening id is supplied. */
+  transitionToActualId?<T>(steps: {
+    target: { header?: { cwd?: string } }
+    prepare?: () => Promise<void> | void
+    onOldOwnerQuiesced?: () => void
+    /** Revalidate the original explicit-New operation at commit. */
+    isCommitCurrent?: () => boolean
+    create: () => Promise<T>
+  }): Promise<{ ok: true; next: T; ownerReplaced?: boolean; degraded?: boolean } | { ok: false; message: string; error?: unknown }>
   /** The preset the live agent runs on, when the deployment composes one. */
   currentPreset(): string | undefined
   /** The Host turn-boundary authority's blank state for the live Session
@@ -909,14 +952,23 @@ export interface TuiCommandRunner {  ctx: Context
    */
   openRewindPicker(): void
   /**
-   * The session-transition write fence: true while a session transition is
-   * in flight (quiesce → commit). Agent-write entry points (plain submits,
-   * steers, skill invocations, shell submits) check it right before the
-   * write and refuse — the old agent may be woken again between whenIdle
-   * and the lock handover, so a write in that window would target a
-   * session whose lock is about to be released.
+   * The attachment-intake UX fence: true while a session transition is
+   * EXECUTING. It is READ-ONLY presentation admission, never a
+   * writer-admission mechanism: the attachment-intake owner refuses to start a
+   * read. Agent-write entry points admit through the operation barrier
+   * (`withWriter`); no semantic writer re-checks this flag.
    */
   sessionTransitionPending(): boolean
+  /**
+   * The COMPLETE session-navigation pending observation for UX admission:
+   * accepted navigation intents still in their pre-gate Workspace preflight,
+   * queued/executing transition tasks, and an in-transition operation barrier.
+   * The shared `/model` admission uses THIS fact (never `busy` alone): a
+   * sessionless `/new` accepted but still resolving its Workspace must already
+   * refuse the model UI/apply before any global-default write. UX admission
+   * only; no semantic writer consumes it.
+   */
+  sessionNavigationPending?(): boolean
   /**
    * Run one destructive session-transition workflow exclusively through the
    * process-local single-writer gate. Host-owned fork dispatch is intentionally
@@ -2106,25 +2158,34 @@ export function registerTuiCommands(
   })
   settingsCommands.registerSettings()
 
-  // M5-W PR-C: the ONE Split-Client Web frontend control entry, immediately
-  // after Settings. It is sessionless/local (see domain/command/policy.ts) and
-  // takes ONE optional native TSP presenter; every read/write stays here.
+  // M5-W PR-C / PR-A: the ONE Split-Client Web frontend control entry,
+  // immediately after Settings. It is sessionless/local (see
+  // domain/command/policy.ts) and takes ONE optional native TSP presenter;
+  // every read/write stays here. On the PiTui renderer `/web` is a typed deep
+  // link into the ONE `Settings · Host · Web UI` page (same lease, no second
+  // overlay), so the Settings registrar supplies that entry.
   createWebAccessCommands({
     runner,
     app: app as TuiApp | undefined,
     notify,
     registerOne,
+    openSettings: () => settingsCommands.openWebUiWorkspace(),
     ...(webPresentation === undefined ? {} : { webPresentation }),
   }).registerWeb()
 
-  // PO-5E: the ONE Split-Client ACP listener quick control, immediately after
-  // `/web`. It is sessionless/local (see domain/command/policy.ts), takes ONE
-  // optional native TSP presenter, and every read/write stays here.
+  // PO-5E / PR-B: the ONE Split-Client ACP listener control entry, immediately
+  // after `/web`. It is sessionless/local (see domain/command/policy.ts) and
+  // takes ONE optional native TSP presenter, which keeps its read/action
+  // request in this command. On the PiTui renderer `/acp` is a typed deep link
+  // into the ONE `Settings · Host · ACP access` page (same lease, no second
+  // overlay), so the Settings registrar supplies that entry and the page's own
+  // port/writer factories own the Host reads and writes.
   createAcpAccessCommands({
     runner,
     app: app as TuiApp | undefined,
     notify,
     registerOne,
+    openSettings: () => settingsCommands.openAcpAccessWorkspace(),
     ...(acpPresentation === undefined ? {} : { acpPresentation }),
   }).registerAcp()
 

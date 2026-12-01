@@ -70,6 +70,7 @@ interface Row {
   updatedAt: number
   cwd?: string
   origin?: 'subagent'
+  blank?: boolean
   live?: boolean
 }
 
@@ -146,6 +147,7 @@ function harness(options: {
     get defaultIntentOutcome() { return undefined },
     ...sessionScopeFacts(() => state.agent, () => 1),
     sessionPolicy: unconfiguredSessionPolicyPort(),
+    sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
     get currentSessionId() { return state.agent?.session.id },
     ensureSession: async () => {},
@@ -180,7 +182,7 @@ function harness(options: {
     commandRegistry: ctx.get('commands') as never,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     requestExit: () => {},
     cwd: '/ws',
     sessionCwd: () => '/ws',
@@ -285,22 +287,27 @@ test('/search foo opens the SAME Session Browser and runs a debounced content se
   assert.ok(h.view().includes('…needle in needle…'), 'the hit snippet must enrich the row description')
 })
 
-test('content search unavailable keeps the workspace open with local filtering and notices once', async (t) => {
+test('content search unavailable keeps metadata filtering live and states Metadata only without a notice', async (t) => {
   const h = harness({ rows: rows(), search: async () => undefined })
   t.after(() => h.app.stop())
   await h.runSearch('alpha')
   await waitUntil(() => h.view().includes('alpha'))
-  await waitUntil(() => h.notices.some(notice => notice.text === 'content search unavailable'))
-  assert.equal(h.notices.filter(notice => notice.text === 'content search unavailable').length, 1)
+  await waitUntil(() => h.view().includes('Metadata only'))
+  assert.ok(!h.notices.some(notice => notice.text === 'content search unavailable'),
+    'a normal capability boundary is not a transient alert')
+  assert.ok(!h.view().includes('content search unavailable'),
+    'the retired page-level warning is not painted as a status row')
   // The workspace stays open and the local metadata filter still works.
   const view = h.view()
   assert.ok(view.includes('Search all workspaces'), 'the workspace must stay open when content search is unavailable')
   assert.ok(!view.includes('beta'), 'local metadata filtering must keep working')
-  // A second query does not re-notice (once per workspace lifecycle).
+  // A second query still searches metadata and still has no false alert.
+  for (let index = 0; index < 5; index += 1) h.vt.sendInput('\x7f')
   h.vt.sendInput('beta')
   await h.vt.waitForRender()
-  await waitUntil(() => h.view().includes('beta'))
-  assert.equal(h.notices.filter(notice => notice.text === 'content search unavailable').length, 1)
+  await waitUntil(() => h.view().includes('Search: beta'))
+  assert.ok(h.view().includes('beta'), 'the second query still lists its metadata match')
+  assert.ok(!h.notices.some(notice => notice.text === 'content search unavailable'))
 })
 
 test('a content-only hit becomes visible through its snippet under the local filter', async (t) => {
@@ -316,6 +323,29 @@ test('a content-only hit becomes visible through its snippet under the local fil
   const view = h.view()
   assert.ok(view.includes('beta'), 'the content-only hit must surface through its snippet')
   assert.ok(view.includes('…needle found in beta…'), 'the snippet must be part of the row description')
+})
+
+test('ordinary search excludes a known blank from metadata and content hits', async (t) => {
+  const h = harness({
+    rows: [
+      { id: 'session-alpha', updatedAt: 300, cwd: '/ws', blank: false },
+      { id: 'session-beta', updatedAt: 200, cwd: '/ws', blank: true },
+    ],
+    search: async () => ({
+      items: [
+        { sessionId: 'session-beta', snippet: 'needle hidden blank content' },
+        { sessionId: 'session-alpha', snippet: 'needle visible content' },
+      ],
+      hasMore: false,
+    }),
+  })
+  t.after(() => h.app.stop())
+  await h.runSearch('needle')
+  await waitUntil(() => h.searchCalls.length === 1)
+  await waitUntil(() => h.view().includes('needle visible content'))
+  assert.ok(h.view().includes('alpha'))
+  assert.ok(!h.view().includes('beta'), 'a content hit cannot reintroduce a known blank')
+  assert.ok(!h.view().includes('needle hidden blank content'))
 })
 
 test('unknown hit ids are ignored and subagent hits never enter the browser', async (t) => {
@@ -547,7 +577,7 @@ test('a projection failure uses the same bounded notice projection at 44x20', as
   }
 })
 
-test('hasMore shows the refine hint', async (t) => {
+test('hasMore states Refine for more in the fixed context row without a notice or extra status row', async (t) => {
   const h = harness({
     rows: rows(),
     search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: 'needle alpha' }], hasMore: true }),
@@ -555,10 +585,13 @@ test('hasMore shows the refine hint', async (t) => {
   t.after(() => h.app.stop())
   await h.runSearch('needle')
   await waitUntil(() => h.searchCalls.length === 1)
-  await waitUntil(() => h.notices.some(notice => notice.text === 'More content matches exist — refine the search.'))
-  await waitUntil(() => h.view().includes('More content matches exist — refine the search.'))
-  assert.ok(h.view().includes('More content matches exist — refine the search.'),
-    'the refine hint must be painted in the workspace')
+  await waitUntil(() => h.view().includes('Refine for more'))
+  const frame = h.view().split('\n')
+  assert.equal(frame.filter(line => line.includes('Refine for more')).length, 1,
+    'the hasMore fact is one context phrase, never a status row or notice')
+  assert.ok(!h.notices.some(notice => notice.text === 'More content matches exist — refine the search.'),
+    'routine hasMore health is not a transient alert')
+  assert.ok(frame.some(line => line.includes('needle alpha')), 'the enriched hit stays painted')
 })
 
 test('/resume with a unique match switches without starting a content search', async (t) => {

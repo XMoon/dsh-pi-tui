@@ -7,10 +7,12 @@
  * that an ACP connection can borrow a live Host Session that a REAL TUI Client
  * also references (without replacing or re-mounting the Host), that a second
  * connection cannot attach the same Session, that `session/close` detaches only
- * the caller's View (the TUI turn still settles), that `session/new` creates a
- * real Host Workspace + Session, that a physical socket teardown and a runtime
- * ACP Off both release the View, and that every still-unsupported or invalid
- * request stays fail-closed with its stable business code.
+ * the caller's View (the TUI turn still settles), that the physical socket
+ * teardown releases the View, that `session/new` creates a real Host Workspace
+ * + Session, that a COLD Host restart resumes the persisted Sessions, and that
+ * every still-unsupported or invalid request stays fail-closed with its stable
+ * business code. The runtime Off/On multi-View behavior is owned by the B2
+ * multi-Session case.
  *
  * Every fact comes from REAL processes and a REAL socket; a partial or NOT_RUN
  * sub-scenario returns a non-PASS verdict that fails the selected case. The
@@ -180,10 +182,16 @@ class AcpRawClient {
     }
   }
 
-  /** The next notification already retained by a request, or a fresh inbound message. */
-  nextNotification(timeoutMs = 30_000) {
-    if (this.notifications.length > 0) return Promise.resolve(this.notifications.shift())
-    return this.next(timeoutMs)
+  /** The next non-catalog notification already retained, or a fresh inbound message. */
+  async nextNotification(timeoutMs = 30_000) {
+    while (this.notifications.length > 0) {
+      const notification = this.notifications.shift()
+      if (notification?.params?.update?.sessionUpdate !== 'available_commands_update') return notification
+    }
+    while (true) {
+      const notification = await this.next(timeoutMs)
+      if (notification?.params?.update?.sessionUpdate !== 'available_commands_update') return notification
+    }
   }
 
   close() {
@@ -230,15 +238,6 @@ function sendRequest(client, id, method, params) {
   return client.request(id, method, params)
 }
 
-async function waitUntil(predicate, label, timeoutMs = 20_000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await sleep(25)
-  }
-  throw new SplitSmokeAssertionError(`acp-po2: timed out waiting for ${label}`)
-}
-
 /** The Linux abstract seat name one Host scope claims for this profile. */
 function seatName(scopeId) {
   return `\0dsh-pi-tui-h-${String(scopeId).slice(0, 40)}`
@@ -254,14 +253,18 @@ function isObjectResult(message) {
     && Object.keys(message.result).length === 0
 }
 
-/** A session/resume success may carry the optional `configOptions` payload. */
+/**
+ * A session/resume success: no error and a real non-array object result.
+ * ACP v1 legal fields such as `modes`/`configOptions` are protocol output, not a
+ * business payload allowlist; this predicate never enumerates them.
+ */
 function isAttachResult(message) {
   if (message === undefined || message.error !== undefined) return false
   const result = message.result
-  if (result === undefined || typeof result !== 'object' || result === null) return false
-  const keys = Object.keys(result)
-  if (keys.some(key => key !== 'configOptions')) return false
-  return result.configOptions === undefined || Array.isArray(result.configOptions)
+  return result !== undefined
+    && typeof result === 'object'
+    && result !== null
+    && !Array.isArray(result)
 }
 
 /**
@@ -439,7 +442,9 @@ export async function runAcpPo2SessionView(context) {
     assert(initA?.result?.agentInfo?.name === 'dsh-pi-tui', 'B: agentInfo.name must be dsh-pi-tui')
     assert(initA?.result?.agentInfo?.version === installedVersion,
       `B: agentInfo.version must be the installed bundle version ${installedVersion}`)
-    assert(initA?.result?.agentCapabilities?.loadSession === false, 'B: loadSession must stay false')
+    // G-ACP2-PR2: canonical history/roster reads are advertised when bound.
+    assert(initA?.result?.agentCapabilities?.loadSession === true, 'B: a read-seam-ready Host advertises session/load')
+    assert(initA?.result?.agentCapabilities?.sessionCapabilities?.list !== undefined, 'B: and session/list')
     assert(initA?.result?.agentCapabilities?.sessionCapabilities?.resume !== undefined,
       'B: sessionCapabilities.resume must be advertised when the Session View is installed')
     assert(initA?.result?.agentCapabilities?.sessionCapabilities?.close !== undefined,
@@ -467,14 +472,13 @@ export async function runAcpPo2SessionView(context) {
     conn2.close()
     await conn2.closed
 
-    // ── E) `session/close(A)` twice on the same connection is idempotent; the
+    // ── E) `session/close(A)` detaches only this connection's View (repeated
+    //      and unknown close are owned by the B2 multi-Session case); the
     //      REAL TUI then completes one real Turn on A with a deterministic
     //      answer; Host identity + Agent-row fiber UID are unchanged; a NEW ACP
     //      connection resumes A again.
     const close1 = await sendRequest(conn1, 3, 'session/close', { sessionId: sessionA })
-    assert(isObjectResult(close1), `E: the first session/close must return {} (got ${JSON.stringify(close1?.error ?? close1?.result)})`)
-    const close2 = await sendRequest(conn1, 4, 'session/close', { sessionId: sessionA })
-    assert(isObjectResult(close2), `E: a repeated session/close must return {} (got ${JSON.stringify(close2?.error ?? close2?.result)})`)
+    assert(isObjectResult(close1), `E: session/close must return {} (got ${JSON.stringify(close1?.error ?? close1?.result)})`)
     conn1.close()
     await conn1.closed
 
@@ -541,20 +545,13 @@ export async function runAcpPo2SessionView(context) {
     assert((tuiA.records.filter(record => record.m4b2s === 'surface-status').at(-1))?.openSessionId === sessionA,
       'G: the real TUI lost Session A after the ACP teardown')
 
-    // ── H) Runtime ACP Off disconnects every ACP peer and retires the socket;
-    //      ACP On re-binds and a new connection resumes A again; the Host stays.
-    assertAccess(await acpAccess(peer, 'H off', false), 'disabled', 'H off')
-    await waitUntil(() => !exists(socketPath), 'H: acp.sock to retire after runtime Off')
+    // Close the two Views this case still holds (A and B) before the cold Host
+    // restart, so no active claim leaks past the process that owned it. The
+    // runtime Off/On multi-View behavior is owned by the B2 multi-Session case.
+    resumeG.client.close()
     await resumeG.client.closed
+    connResumeB.close()
     await connResumeB.closed
-    await assertSameHost(identityBeforeC, 'H Host after runtime Off')
-    assertAccess(await acpAccess(peer, 'H on', true), 'enabled', 'H on')
-    await waitUntil(() => exists(socketPath), 'H: acp.sock to re-bind after runtime On')
-    const { client: conn5 } = await openInitialized(scopeDir, 'H re-enabled connection')
-    const resumeH = await sendRequest(conn5, 2, 'session/resume', { sessionId: sessionA, cwd: hostCwd })
-    assert(isAttachResult(resumeH),
-      `H: a new connection must resume A after re-bind (got ${JSON.stringify(resumeH?.error ?? resumeH?.result)})`)
-    await assertSameHost(identityBeforeC, 'H Host after re-bind')
 
     // ── H2) COLD resume across a REAL Host restart: stop the Host, keep the
     //       persisted Sessions, boot a NEW Host on the SAME profile, re-enable
@@ -782,10 +779,15 @@ export async function runAcpPo2SessionView(context) {
     // I) uninitialized session/resume.
     const rawI = track(await openAcpClient(scopeDir))
     const uninit = await sendRequest(rawI, 5, 'session/resume', { sessionId: sessionA, cwd: hostCwd })
-    assert(uninit?.error?.code === -32042,
-      `I: an uninitialized resume must be -32042 (got ${JSON.stringify(uninit?.error ?? uninit?.result)})`)
-    assert(uninit?.error?.data?.code === 'LOCAL_ACP_VIEW_NOT_INITIALIZED',
-      `I: an uninitialized resume must name LOCAL_ACP_VIEW_NOT_INITIALIZED (got ${JSON.stringify(uninit?.error?.data)})`)
+    // A Session call before the handshake completes is a JSON-RPC invalid
+    // request refused by the SDK's OWN connection gate before any product
+    // handler runs: no Session is created and no LOCAL_ACP_* data exists there.
+    assert(uninit?.error?.code === -32600,
+      `I: an uninitialized resume must be a JSON-RPC invalid request (got ${JSON.stringify(uninit?.error ?? uninit?.result)})`)
+    assert(typeof uninit?.error?.message === 'string' && uninit.error.message.includes('must be initialized before'),
+      `I: the refusal must come from the connection initialization gate (got ${JSON.stringify(uninit?.error?.message)})`)
+    assert(uninit?.error?.data === undefined,
+      `I: the pre-handshake refusal carries no product data code (got ${JSON.stringify(uninit?.error?.data)})`)
     rawI.close()
     await rawI.closed
 
@@ -836,10 +838,12 @@ export async function runAcpPo2SessionView(context) {
 
     const { client: connK } = await openInitialized(scopeDir, 'K foreign session')
     const missing = await sendRequest(connK, 2, 'session/resume', { sessionId: foreignSessionId, cwd: hostCwd })
-    assert(missing?.error?.code === -32602,
-      `K: an unknown session must be -32602 (got ${JSON.stringify(missing?.error ?? missing?.result)})`)
+    assert(missing?.error?.code === -32002,
+      `K: an unknown session must be the standard not-active -32002 (got ${JSON.stringify(missing?.error ?? missing?.result)})`)
     assert(missing?.error?.data?.code === 'LOCAL_ACP_VIEW_SESSION_NOT_FOUND',
       `K: an unknown session must name LOCAL_ACP_VIEW_SESSION_NOT_FOUND (got ${JSON.stringify(missing?.error?.data)})`)
+    assert(missing?.error?.data?.sessionId === foreignSessionId,
+      `K: an unknown session must carry the requested Session id (got ${JSON.stringify(missing?.error?.data)})`)
     connK.close()
     await connK.closed
 
@@ -849,27 +853,35 @@ export async function runAcpPo2SessionView(context) {
       cwd: hostCwdNew,
       mcpServers: [{ name: 'po2-mcp', command: '/bin/true', args: [], env: [] }],
     })
-    assert(mcpReject?.error?.code === -32602,
-      `L: non-empty mcpServers must be -32602 (got ${JSON.stringify(mcpReject?.error ?? mcpReject?.result)})`)
-    assert(mcpReject?.error?.data?.code === 'LOCAL_ACP_VIEW_INVALID_REQUEST',
-      `L: non-empty mcpServers must name LOCAL_ACP_VIEW_INVALID_REQUEST (got ${JSON.stringify(mcpReject?.error?.data)})`)
+    // The current contract MOUNTS an ACP mcpServers declaration through the
+    // official Agent-scoped MCP client, so a declaration that cannot start is a
+    // real scoped-MCP failure (a stable code), never a silent success.
+    assert(mcpReject?.error?.code === -32603,
+      `L: a non-startable mcpServers declaration must fail closed (got ${JSON.stringify(mcpReject?.error ?? mcpReject?.result)})`)
+    assert(mcpReject?.error?.data?.code === 'LOCAL_ACP_MCP_START_FAILED',
+      `L: a non-startable mcpServers declaration must name LOCAL_ACP_MCP_START_FAILED (got ${JSON.stringify(mcpReject?.error?.data)})`)
     connL.close()
     await connL.closed
 
     // M) PO-3A admits prompts only on an ATTACHED View: a prompt from a
     //    connection that holds no View for that Session stays fail-closed.
-    //    session/list stays unsupported.
+    //    session/list reads the authorized roster without owning any View.
     const { client: connM } = await openInitialized(scopeDir, 'M unsupported methods')
     const promptReject = await sendRequest(connM, 2, 'session/prompt', { sessionId: sessionA, prompt: [{ type: 'text', text: 'hi' }] })
-    assert(promptReject?.error?.code === -32602,
-      `M: an unattached session/prompt must be -32602 (got ${JSON.stringify(promptReject?.error ?? promptReject?.result)})`)
+    assert(promptReject?.error?.code === -32002,
+      `M: an unattached session/prompt must be the standard not-active -32002 (got ${JSON.stringify(promptReject?.error ?? promptReject?.result)})`)
     assert(promptReject?.error?.data?.code === 'LOCAL_ACP_VIEW_NOT_OWNED',
       `M: an unattached session/prompt must name LOCAL_ACP_VIEW_NOT_OWNED (got ${JSON.stringify(promptReject?.error?.data)})`)
-    const listReject = await sendRequest(connM, 3, 'session/list', {})
-    assert(listReject?.error?.code === -32042,
-      `M: session/list must be -32042 (got ${JSON.stringify(listReject?.error ?? listReject?.result)})`)
-    assert(listReject?.error?.data?.code === 'LOCAL_ACP_SESSION_NOT_READY',
-      `M: session/list must name LOCAL_ACP_SESSION_NOT_READY (got ${JSON.stringify(listReject?.error?.data)})`)
+    assert(promptReject?.error?.data?.sessionId === sessionA,
+      `M: an unattached session/prompt must carry the requested Session id (got ${JSON.stringify(promptReject?.error?.data)})`)
+    const listed = await sendRequest(connM, 3, 'session/list', {})
+    const listedIds = (listed?.result?.sessions ?? []).map(session => session.sessionId)
+    assert(Array.isArray(listed?.result?.sessions),
+      `M: session/list must serve the authorized roster (got ${JSON.stringify(listed?.error ?? listed?.result)})`)
+    assert(listedIds.includes(sessionA),
+      `M: the authorized roster must carry this Host's root Session (got ${JSON.stringify(listedIds)})`)
+    assert((listed?.result?.sessions ?? []).every(session => typeof session.cwd === 'string' && session.cwd.startsWith('/')),
+      'M: every listed row carries a standard absolute cwd')
     connM.close()
     await connM.closed
 
@@ -925,7 +937,6 @@ export async function runAcpPo2SessionView(context) {
       closeKeepsSessionResumable: true,
       coldRestartResume: true,
       disconnectReleasesView: true,
-      runtimeToggleDisconnects: true,
       negativesRejected: true,
       hostIdentityKept: true,
       originalSplitClientIntact: true,

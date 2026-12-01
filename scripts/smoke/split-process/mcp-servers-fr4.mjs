@@ -7,7 +7,7 @@
  *
  *   1. an INHERITED (base-layer) server is shown as `Inherited` and its Detail
  *      offers Edit/Disable but never Delete;
- *   2. `a Add` writes a User-added stdio server (mock process) and a
+ *   2. `Add [A]` writes a User-added stdio server (mock process) and a
  *      User-added streamable-http server (mock TCP endpoint): each commit is ONE
  *      official revision-checked mutation, the profile patch gains the entry and
  *      the manager's own watch brings the server to `Connected` — a saved
@@ -33,7 +33,7 @@
  * @module split-process/mcp-servers-fr4
  */
 
-import { appendFileSync, chmodSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -160,9 +160,9 @@ async function typeValue(client, value, label) {
   void label
 }
 
-/** The focused form row label, read from the painted marker (`▸ <label>:`). */
+/** The focused form row label, read from the painted marker (`> <label>:`). */
 function focusedRowLabel(frame) {
-  const match = /▸ ([^:\n]+):/u.exec(frame)
+  const match = /> ([^:\n]+):/u.exec(frame)
   return match === null ? undefined : (match[1] ?? '').trim()
 }
 
@@ -227,23 +227,26 @@ export async function runMcpServersFr4(context) {
   // patch — a layer BELOW the user document. The run's command-line overlay
   // would win over the user layer and make ConfigEditor refuse every write.
   const basePatch = join(context.installation.profilePackage, 'cordis.patch.yml')
-  appendFileSync(basePatch, [
-    '',
-    '- id: mcp-manager',
-    '  config:',
-    '    servers:',
-    `      ${INHERITED_NAME}:`,
-    '        transport: stdio',
-    `        command: ${JSON.stringify(process.execPath)}`,
-    `        args: [${JSON.stringify(serverScript)}]`,
-    '        enabled: true',
-    '',
-  ].join('\n'))
+  const basePatchBefore = readFileSync(basePatch, 'utf8')
+  const userPatch = join(context.installation.profileDir, 'cordis.patch.yml')
+  const userPatchBefore = existsSync(userPatch) ? readFileSync(userPatch, 'utf8') : undefined
 
   let host
   let client
   let clientB
   try {
+    appendFileSync(basePatch, [
+      '',
+      '- id: mcp-manager',
+      '  config:',
+      '    servers:',
+      `      ${INHERITED_NAME}:`,
+      '        transport: stdio',
+      `        command: ${JSON.stringify(process.execPath)}`,
+      `        args: [${JSON.stringify(serverScript)}]`,
+      '        enabled: true',
+      '',
+    ].join('\n'))
     const started = await scene.startC1Host('mcp-servers-fr4', 'FR4 MCP Host', { C1_FR4_PLUGIN: '1' })
     host = started.host
     const row = await mcpManagerRow(host, 'FR4 initial')
@@ -256,7 +259,7 @@ export async function runMcpServersFr4(context) {
     await waitForScreenText(client, INHERITED_NAME, 'FR4 inherited server row')
     await waitForScreenText(client, 'Connected', 'FR4 inherited connection')
     await openRow(client, INHERITED_NAME, 'FR4 inherited')
-    await waitForScreenText(client, 'Configuration: Inherited', 'FR4 inherited provenance')
+    await waitForScreenText(client, 'Saved configuration: Inherited', 'FR4 inherited provenance')
     await waitForScreenText(client, 'Saved transport: stdio', 'FR4 inherited saved transport')
     trace('fr4.inherited-classified', { provenance: 'Inherited', state: 'Connected' })
 
@@ -269,7 +272,7 @@ export async function runMcpServersFr4(context) {
     await waitForScreenText(client, PLUGIN_NAME, 'FR4 plugin-owned row listed')
     await openRow(client, PLUGIN_NAME, 'FR4 plugin-owned')
     await waitForScreenText(client, 'Source: Plugin-owned', 'FR4 plugin-owned source')
-    assert(!(await frameOf(client)).includes('Configuration: User-added'),
+    assert(!(await frameOf(client)).includes('Saved configuration: User-added'),
       'FR4: a plugin registration has no configuration provenance')
     const before = patchText(context.installation.profileDir)
     for (const key of ['e', 't', 'd', 'u']) {
@@ -308,7 +311,7 @@ export async function runMcpServersFr4(context) {
     // The disclosure names the server; its compacted form keeps the server and
     // the capability fact.
     await waitForPattern(client, /can execute an external command/u, 'FR4 add stdio disclosure')
-    assert(/Save fr4-user\?/u.test(await frameOf(client)),
+    assert(/Save server fr4-user\./u.test(await frameOf(client)),
       'FR4: the stdio confirmation must name the exact server')
     client.send('y')
     await waitForSaved(client, 'FR4 add stdio')
@@ -330,7 +333,7 @@ export async function runMcpServersFr4(context) {
     await sleep(150)
     await typeValue(client, USER_HTTP, 'FR4 add http name')
     await focusRow(client, 'Transport', 'FR4 add http')
-    client.send('\r') // switch to streamable-http
+    client.send('\r') // explicit Switch verb
     await sleep(300)
     await waitForPattern(client, /Transport: streamable-http/u, 'FR4 http transport selected')
     await focusRow(client, 'URL', 'FR4 add http')
@@ -340,13 +343,13 @@ export async function runMcpServersFr4(context) {
     client.send('s')
     // The disclosure names the SERVER and the TARGET HOST (never a credential,
     // path or query). On a tight bar it compacts to `<server> · <host>`.
-    await waitForPattern(client, /Save fr4-http\?/u, 'FR4 add http confirmation')
+    await waitForPattern(client, /Save server fr4-http\./u, 'FR4 add http confirmation')
     const disclosure = await frameOf(client)
     assert(/can send data to an external service/u.test(disclosure),
       'FR4: the HTTP confirmation must state the capability in the body')
     assert(disclosure.includes('Target:'), 'FR4: the HTTP confirmation must name its target marker')
     assert(disclosure.includes('127.0.0.1'), 'FR4: the HTTP confirmation must name its target host')
-    assert(/Y confirm/u.test(disclosure), 'FR4: the HTTP confirmation must offer the decision')
+    assert(/Confirm \[Y\]/u.test(disclosure), 'FR4: the HTTP confirmation must offer the decision')
     assert(!/credential/u.test(disclosure), 'FR4: the disclosure must never show a credential')
     client.send('y')
     await waitForSaved(client, 'FR4 add http')
@@ -376,7 +379,7 @@ export async function runMcpServersFr4(context) {
     await typeValue(client, '--fr4-edited', 'FR4 edit arg')
     client.send('s')
     await waitForPattern(client, /can execute an external command/u, 'FR4 edit disclosure')
-    assert(/Save fr4-user\?/u.test(await frameOf(client)),
+    assert(/Save server fr4-user\./u.test(await frameOf(client)),
       'FR4: the edit confirmation must name the exact server')
     client.send('y')
     await waitForSaved(client, 'FR4 edit')
@@ -393,14 +396,14 @@ export async function runMcpServersFr4(context) {
     // (4) Disable, then Enable.
     await openRow(client, USER_STDIO, 'FR4 toggle')
     client.send('t')
-    await waitForPattern(client, /Change (saved configuration|config)\?/u, 'FR4 toggle confirmation')
+    await waitForPattern(client, /Disable server fr4-user|Enable server fr4-user/u, 'FR4 toggle confirmation')
     client.send('y')
     await waitForScreenText(client, 'Configuration saved · the server will stop', 'FR4 disabled saved')
     await waitForScreenText(client, 'State: Disabled', 'FR4 disabled state')
     const disabledRow = await mcpManagerRow(host, 'FR4 after disable')
     assert(disabledRow.fiberUid === row.fiberUid, 'FR4: Disable must not replace the manager fiber')
     client.send('t')
-    await waitForPattern(client, /Change (saved configuration|config)\?/u, 'FR4 enable confirmation')
+    await waitForPattern(client, /Disable server fr4-user|Enable server fr4-user/u, 'FR4 enable confirmation')
     client.send('y')
     await waitForScreenText(client, 'Configuration saved · the server will start', 'FR4 enabled saved')
     // The manager reconciles the enabled entry itself; the page waits for the
@@ -416,25 +419,26 @@ export async function runMcpServersFr4(context) {
     const beforeRefusedDelete = patchText(context.installation.profileDir)
     client.send('d')
     await sleep(400)
-    assert(!(await frameOf(client)).includes(`Delete ${INHERITED_NAME}?`),
+    const refusedDelete = await frameOf(client)
+    assert(!refusedDelete.includes(`Permanently delete server ${INHERITED_NAME}`),
       'FR4: an inherited server must offer no Delete confirmation')
+    assert(!refusedDelete.includes('Delete [D]'),
+      'FR4: an inherited Detail must not advertise a permanent Delete')
     assert(patchText(context.installation.profileDir) === beforeRefusedDelete,
       'FR4: a refused Delete must write nothing')
     trace('fr4.inherited-delete-refused', { writes: 0 })
 
     // Override it (Disable), then Reset to the inherited configuration.
     client.send('t')
-    await waitForPattern(client, /Change (saved configuration|config)\?/u, 'FR4 override confirmation')
+    await waitForPattern(client, new RegExp(`(Disable|Enable) server ${INHERITED_NAME}\\.`, 'u'), 'FR4 override confirmation')
     client.send('y')
     await waitForScreenText(client, 'State: Disabled', 'FR4 inherited overridden state')
-    await waitForScreenText(client, 'Configuration: Overridden (user)', 'FR4 inherited now overridden')
+    await waitForScreenText(client, 'Saved configuration: Overridden (user)', 'FR4 inherited now overridden')
     client.send('u')
-    // The bar compacts to `Reset <name>?` when the full sentence does not fit;
-    // the SUBJECT is the safety fact either way.
-    await waitForPattern(client, new RegExp(`(Remove your override|Reset ${INHERITED_NAME}\\?)`, 'u'), 'FR4 reset confirmation')
+    await waitForPattern(client, new RegExp(`Reset server ${INHERITED_NAME}\\b`, 'u'), 'FR4 reset confirmation')
     client.send('y')
     await waitForScreenText(client, 'Inherited configuration restored', 'FR4 reset result')
-    await waitForScreenText(client, 'Configuration: Inherited', 'FR4 inherited restored')
+    await waitForScreenText(client, 'Saved configuration: Inherited', 'FR4 inherited restored')
     await waitForScreenText(client, 'State: Connected', 'FR4 inherited reconnected')
     trace('fr4.inherited-reset', { restored: true, connected: true })
 
@@ -474,7 +478,7 @@ export async function runMcpServersFr4(context) {
 
     // B disables the same server, moving the namespace revision.
     clientB.send('t')
-    await waitForPattern(clientB, /Change (saved configuration|config)\?/u, 'FR4 B toggle confirmation')
+    await waitForPattern(clientB, new RegExp(`(Disable|Enable) server ${USER_HTTP}\\.`, 'u'), 'FR4 B toggle confirmation')
     clientB.send('y')
     await waitForScreenText(clientB, 'Configuration saved · the server will stop', 'FR4 B saved')
 
@@ -486,7 +490,7 @@ export async function runMcpServersFr4(context) {
     client.send('s')
     // The disclosure comes FIRST (it is a question about the draft, not about
     // the revision); answering it is when the stale revision is discovered.
-    await waitForPattern(client, /Save fr4-http\?/u, 'FR4 A save disclosure')
+    await waitForPattern(client, /Save server fr4-http\./u, 'FR4 A save disclosure')
     client.send('y')
     await waitForPattern(client, /Not saved · (configuration changed|the Host authority changed)/u, 'FR4 A stale-save refusal')
     const conflictFrame = await frameOf(client)
@@ -508,9 +512,19 @@ export async function runMcpServersFr4(context) {
     await openMcpPage(client, 'FR4 delete')
     await openRow(client, USER_STDIO, 'FR4 delete')
     client.send('d')
-    await waitForPattern(client, new RegExp(`Delete ${USER_STDIO}\\?`, 'u'), 'FR4 delete confirmation')
+    await waitForPattern(client, new RegExp(`Permanently delete server ${USER_STDIO}\\b`, 'u'), 'FR4 delete confirmation')
     client.send('y')
-    await waitForScreenText(client, 'Config removed · waiting for Host reconcile', 'FR4 delete result')
+    // The adaptive List is 34 cells wide here, so the honest receipt wraps
+    // across two physical lines. Wait for the complete fact, not a contiguous
+    // single-line spelling.
+    // The controller may retire the generation-bound receipt before the List
+    // paints it; the load-bearing fact is that the deleted target is gone and
+    // the page is the ACTIVE List, not the fallback server's Detail.
+    await waitForCondition(async () => {
+      const frame = await frameOf(client)
+      return !frame.includes(USER_STDIO)
+        && /^\[MCP servers \(\d+\)\]\s+Details/mu.test(frame)
+    }, 'FR4 delete result: target gone and List active', 90_000)
     assert(!configuredNames(context.installation.profileDir).has(USER_STDIO),
       'FR4: a User-added Delete must remove the entry from the profile configuration')
     trace('fr4.delete-user', { removed: true })
@@ -532,6 +546,12 @@ export async function runMcpServersFr4(context) {
     if (client !== undefined) await client.dispose().catch(() => {})
     await httpFixture.close().catch(() => {})
     await scene.dispose()
+    // Both layers belong to the shared packed Profile. Restore them only after
+    // this case's Host is gone, so a late configuration write cannot re-pollute
+    // the layer a later full-lane case will inherit.
+    writeFileSync(basePatch, basePatchBefore, { mode: 0o600 })
+    if (userPatchBefore === undefined) rmSync(userPatch, { force: true })
+    else writeFileSync(userPatch, userPatchBefore, { mode: 0o600 })
   }
 }
 
@@ -540,8 +560,8 @@ export async function runMcpServersFr4(context) {
  *
  * The page's own ACTION BAR is the view authority: a scrolled Detail does not
  * paint its `Server:` row, so the visible content cannot tell the two views
- * apart. `a Add`/`Enter details` exist only on the list; `p probe`/`e edit`
- * only on a Detail; `s Save` only in the form.
+ * apart. `Add [A]`/`Open [Enter]` exist only on the list; `Probe [P]`/`Edit [E]`
+ * only on a Detail; `Save [S]` only in the form.
  */
 async function backToList(client) {
   for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -552,9 +572,9 @@ async function backToList(client) {
       continue
     }
     const bar = frame.split('\n').filter(line => /Back \[Esc\]/u.test(line)).at(-1) ?? ''
-    const inForm = /Identity|Connection|Parameters/u.test(frame) && /s Save/u.test(bar)
-    const inDetail = /p probe|e edit|d delete/u.test(bar)
-    if (!inForm && !inDetail && /a Add|Enter details/u.test(bar)) return
+    const inForm = /Identity|Connection|Parameters/u.test(frame) && /Save \[S\]/u.test(bar)
+    const inDetail = /Probe \[P\]|Edit \[E\]|Delete \[D\]/u.test(bar)
+    if (!inForm && !inDetail && /Open \[Enter\]|Add \[A\]/u.test(bar)) return
     client.send('\x1b')
     await sleep(320)
   }
@@ -569,7 +589,7 @@ async function backToList(client) {
  */
 async function openRow(client, name, label) {
   await backToList(client)
-  const marker = () => new RegExp(`▸ ${name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?=\\s|$)`, 'u')
+  const marker = () => new RegExp(`> ${name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?=\\s|$)`, 'u')
   // Probe upward for the first row, then walk down to the target.
   for (let step = 0; step < 10; step += 1) {
     if (marker().test(await frameOf(client))) break

@@ -501,7 +501,7 @@ test('a search hit full-reveals ONLY the matched Thinking; the bulk preference s
   show(app, folder)
   await vt.waitForRender()
   const messages = folder.messages()
-  const beta = messages.find(m => m.kind === 'thinking' && m.text.includes('beta'))
+  const beta = messages.find((m): m is Extract<TranscriptMessage, { kind: 'thinking' }> => m.kind === 'thinking' && m.text.includes('beta'))
   assert.ok(beta !== undefined, 'fixture: the beta thinking card exists')
   app.revealSearchMatch(beta)
   await vt.waitForRender()
@@ -522,7 +522,7 @@ test('Focus collapsed search hit opens the owner Thought with the matched Thinki
   app.setFullscreen(true)
   await vt.waitForRender()
   const messages = folder.messages()
-  const alpha = messages.find(m => m.kind === 'thinking' && m.text.includes('alpha'))
+  const alpha = messages.find((m): m is Extract<TranscriptMessage, { kind: 'thinking' }> => m.kind === 'thinking' && m.text.includes('alpha'))
   assert.ok(alpha !== undefined, 'fixture: the alpha thinking card exists')
   app.revealSearchMatch(alpha)
   await vt.waitForRender()
@@ -598,6 +598,7 @@ function setupSettings() {
     get defaultIntentOutcome() { return undefined },
     ...sessionScopeFacts(() => undefined, () => 0),
     sessionPolicy: unconfiguredSessionPolicyPort(),
+    sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
     currentSessionId: undefined,
     ensureSession: async () => {},
@@ -620,7 +621,7 @@ function setupSettings() {
     catalog: new DirectCatalogPort(ctx as never, () => undefined),
     config: new DirectConfigPort(ctx as never, undefined, () => undefined),
     hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     interaction: {

@@ -145,6 +145,7 @@ import { initialStatusSnapshot } from '../../domain/status/snapshot.ts'
 import { deriveActivityStatus, type ActivityFacts } from '../../domain/status/derive-activity.ts'
 import { plainSectionEqual } from '../../domain/status/equal.ts'
 import { assistantPresentationRevision, assistantStepOf, type TranscriptFolder } from '../../domain/transcript/folder.ts'
+import { transcriptTurnOf } from '../../domain/transcript/semantics.ts'
 import { transcriptSearchMatchKey } from '../../domain/transcript/search.ts'
 import type { TranscriptMessage, TurnActivity } from '../../domain/transcript/types.ts'
 import { eligibleFinalAssistant } from '../../domain/transcript/final-assistant.ts'
@@ -652,11 +653,17 @@ export function createSurfaceDraftImageProjection(
  */
 export interface TspHistorySearchBinding {
   /** The runner-owned search source: the ONLY history read authority. */
-  readonly source: OptionCapability<'historySearchSource'>
+  readonly source: TuiAppOptions['historySearchSource']
   /** The live session cwd, read once per Ctrl+R open by the seat. */
   readonly cwd: () => string
   /** The ONE atomic History currentness capture (exact owner + generation). */
   readonly captureScope: () => HistoryOpenScope
+  /** The Remote-only private Host read; absent on Direct. */
+  readonly read?: unknown
+  /** The composition-owned concrete Remote seat factory; opaque here. */
+  readonly createRemoteSeat?: unknown
+  /** The composition diagnostics channel for the Remote seat's detached reads. */
+  readonly diag?: Diag
 }
 
 /**
@@ -801,6 +808,8 @@ export interface SurfaceRendererMount {
 export interface SurfaceMountDeps {
   /** The application input contract (session/submission/command owners). */
   readonly events: TuiAppEvents
+  /** Read-only physical terminal ownership observation (see TuiAppOptions). */
+  readonly onTerminalOwnership?: (owned: boolean) => void
   /**
    * The ONE application intake owner of a terminal bracketed pasted image
    * file path. The PiTui branch injects it into `TuiApp` directly; the TSP
@@ -822,7 +831,19 @@ export interface SurfaceMountDeps {
   /** The shared canonical display authority. */
   readonly displayState: OptionCapability<'displayState'>
   /** Ctrl+R input-history source (the runner owns its filesystem IO). */
-  readonly historySearchSource: OptionCapability<'historySearchSource'>
+  readonly historySearchSource: TuiAppOptions['historySearchSource']
+  /** The Remote-only private Host accepted-history read; absent on Direct. */
+  readonly historySearchRead?: unknown
+  /** The composition diagnostics channel for the Remote seat's detached reads. */
+  readonly historySearchDiag?: Diag
+  /** The composition-owned concrete seat factory, forwarded opaquely. */
+  readonly historySeatFactory?: unknown
+  /**
+   * Feature History PR2-A: the Split Client root's process-lifetime input
+   * recall memory, forwarded verbatim to the PiTui mount. Absent on Direct,
+   * whose renderer owns the scoped kernel instead.
+   */
+  readonly inputRecall?: OptionCapability<'inputRecall'>
   /** Durable-attachment read for the image loader (the runner owns Host access).
    *  The `context` is the OWNING presentation's scope, captured by the renderer
    *  ONCE when it constructs the thumbnail and kept immutably by that component —
@@ -1382,6 +1403,15 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
    */
   retireStaleHistorySeat(): void
   /**
+   * Retire a mounted PiTui `/model` panel whose captured Session subject is no
+   * longer current. Same synchronous publication/generation-reset seams as the
+   * History seat: it closes the panel's input/mouse/mount/close eligibility
+   * before the new owner's first frame, never cancels an admitted write and is
+   * a no-op without a PiTui app (TSP, pre-mount, disposed). Strictly
+   * non-throwing.
+   */
+  retireStaleModelPicker(): void
+  /**
    * Attach the A4-7 presentation event routing source (plan §16). The surface
    * owns every routing decision and the apply/paint calls; the runner keeps the
    * Cordis registrations as thin delegations. Called once before the
@@ -1428,8 +1458,15 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
    * Apply the resumed log's compaction bracket to the surface presentation
    * state (the cold-hydration path keeps the fold; the surface owns the
    * `compactingId` routing state and the phase/busy/working presentation).
+   * `baselineWorking` is the window-proven / official-running baseline the
+   * SAME event publishes; the active bracket overrides it in ONE commit.
    */
-  applyResumedCompaction(id: string | undefined, active: boolean, phase?: CompactionPhase): void
+  applyResumedCompaction(
+    id: string | undefined,
+    active: boolean,
+    phase: CompactionPhase | undefined,
+    baselineWorking: boolean,
+  ): void
   /**
    * A4-4 pending-input presentation refresh (plan §13.2): the semantic pending
    * read joined with the local submission echoes and the own-input viewport
@@ -2465,9 +2502,10 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     // per historical turn) made repaint cost grow with session age.
     const groupsByTurn = new Map<number, TranscriptMessage[]>()
     for (const message of messages) {
-      if (!('turn' in message)) continue
-      const group = groupsByTurn.get(message.turn)
-      if (group === undefined) groupsByTurn.set(message.turn, [message])
+      const turn = transcriptTurnOf(message)
+      if (turn === undefined) continue
+      const group = groupsByTurn.get(turn)
+      if (group === undefined) groupsByTurn.set(turn, [message])
       else group.push(message)
     }
     const selected = new Set<Extract<TranscriptMessage, { kind: 'assistant' }>>()
@@ -3403,11 +3441,18 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
   }
 
   const buildOptions = (deps: SurfaceMountDeps, imageLoader: ImageLoader, svgRasterLoader: SvgRasterLoader | undefined): TuiAppOptions => ({
+    ...(deps.onTerminalOwnership === undefined ? {} : { onTerminalOwnership: deps.onTerminalOwnership }),
     // Ctrl+R input-history search: the runner owns the IO (the file-backed
     // source + the known-cwd identity map), the surface owns the panel
     // lifecycle (plan §27 — TuiApp never touches the filesystem).
     historySearchSource: deps.historySearchSource,
     historySearchCwd: () => deps.sessionCwd(),
+    ...(deps.historySearchRead === undefined ? {} : { historySearchRead: deps.historySearchRead }),
+    ...(deps.historySearchDiag === undefined ? {} : { historySearchDiag: deps.historySearchDiag }),
+    ...(deps.historySeatFactory === undefined ? {} : { historySeatFactory: deps.historySeatFactory }),
+    // Feature History PR2-A: the process recall memory forwarded to the PiTui
+    // mount (absent on Direct, where the renderer owns the scoped kernel).
+    ...(deps.inputRecall === undefined ? {} : { inputRecall: deps.inputRecall }),
     // The Session currentness bridge (Phase 3B / B3-B): the application
     // composition captured ONE scope authority pair for this open; the TUI
     // stores the pair and never re-derives a session identity.
@@ -3706,6 +3751,11 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       // own entry is state-only and non-throwing.
       if (app !== undefined) app.retireStaleHistorySeat()
     },
+    retireStaleModelPicker() {
+      // Same renderer/mount ownership as the History seat above: PiTui-only and
+      // non-throwing, with the app owning the exact component close.
+      if (app !== undefined) app.retireStaleModelPicker()
+    },
     attachEventRouting(source) {
       routingSource = source
     },
@@ -3716,7 +3766,8 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     routeSettingsRefresh: (namespace) => eventRouting.routeSettingsRefresh(namespace),
     isCurrentAssistantAgent: (agent) => eventRouting.isCurrentAssistantAgent(agent),
     applyAssistantInput: (input) => eventRouting.applyAssistantInput(input),
-    applyResumedCompaction: (id, active, phase) => eventRouting.applyResumedCompaction(id, active, phase),
+    applyResumedCompaction: (id, active, phase, baselineWorking) =>
+      eventRouting.applyResumedCompaction(id, active, phase, baselineWorking),
     refreshPendingInput,
     attachQueueManager(controller) {
       queueManager = controller
@@ -3807,6 +3858,9 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
             source: deps.historySearchSource,
             cwd: () => deps.sessionCwd(),
             captureScope: deps.captureHistoryScope,
+            ...(deps.historySearchRead === undefined ? {} : { read: deps.historySearchRead }),
+            ...(deps.historySearchDiag === undefined ? {} : { diag: deps.historySearchDiag }),
+            ...(deps.historySeatFactory === undefined ? {} : { createRemoteSeat: deps.historySeatFactory }),
           },
           semanticSearchBinding,
           queueManager,

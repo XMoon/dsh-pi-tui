@@ -20,54 +20,45 @@ before editing. Read subsystem docs only when the task touches that subsystem.
   shared `/tmp/node_modules` links or other globally visible artifacts.
   The delegating agent must pass these constraints to every subagent.
   Clean up only resources owned by the current run.
+- **Reclaim retained failure artifacts after investigation.** Tests and smokes
+  may intentionally retain failure reports or isolated work roots for diagnosis.
+  After investigating a failure, the executing agent MUST remove its own
+  no-longer-needed artifacts and confirm cleanup in the final report, even if
+  the failure remains unresolved. Evidence still needed for handoff must be
+  reported with its exact path, purpose and cleanup owner. Never delete
+  operator-requested evidence, another run's files or resources used by live
+  processes; never sweep shared temp directories by prefix.
 - **Never push or force-push without explicit user approval.** Local commits are allowed when appropriate; remote changes are not.
 
 ## Repository documentation policy (hard gate)
 
-Repository `docs/` contains ONLY durable, cross-version technical facts,
-current load-bearing architecture/behavior contracts, and reusable procedures.
-A contract may change between releases, but it must remain useful without
-being tied to one PR, milestone, run, branch SHA, or candidate version.
+Default to no new or expanded `docs/` content. The proposer must establish
+necessity under the [canonical documentation policy and unique owner index](docs/README.md).
+Read it before prescribing, writing or reviewing repository documentation.
 
-NEVER add or retain in `docs/`: implementation plans, milestone roadmaps,
-progress/TODO/debt trackers, PR/review/qualification ledgers, dated
-investigations, version-pinned measurements/screenshots/benchmarks, handoff
-notes, or generated/static copies of facts already owned by source, manifests,
-gates, tests, releases, or GitHub issues/PRs. Do not create `docs/archive`,
-`docs/history`, `docs/plans`, or `docs/evidence` as a workaround.
-
-`docs/README.md` is the canonical documentation policy and index. Each
-long-lived fact has ONE owning document. Source, tests, manifests and
-machine-generated inventories remain the authority for implementation state.
-Update a repository document only when that document's durable contract or
-reusable procedure actually changes. Do not update repo docs merely because
-a PR, milestone or review round progressed. Preserve unique load-bearing
-contracts before deleting or consolidating an existing document.
-
-**MANDATORY STOP / OWNER DECISION:** If ANY accepted plan, PR task, reviewer,
-checklist, or other instruction requires creating/updating a `docs/` artifact
-that violates this policy, STOP THE AFFECTED WORK BEFORE WRITING IT. Do not
-silently skip the required deliverable, rewrite the plan on your own, relocate
-the artifact to a different repository path, or self-approve an exception.
-Report the conflicting requirement, requested path/content, policy violation,
-current owner/source of truth, and one recommended compliant disposition;
-request explicit Owner adjudication. Resume only after the Owner resolves the
-conflict and the accepted plan/contract is amended. This rule applies even if
-the older plan called its documentation update MANDATORY or BLOCKING.
-
-Reviewers must treat violations or an unadjudicated documentation conflict
-as a blocker, not a cosmetic documentation comment.
+**MANDATORY STOP / OWNER DECISION:** If any instruction requires content that
+violates that policy, STOP THE AFFECTED WORK BEFORE WRITING IT and follow its
+Owner adjudication procedure. Do not self-waive or relocate a forbidden
+deliverable. Policy violations and unresolved documentation conflicts are
+merge blockers, not cosmetic review comments.
 
 ## Code review
 
-Before reviewing code changes, read `docs/guides/code-review.md` and pass it plus the
-applicable requirements/contracts to the reviewer. It supplements the generic
-review loop; subsystem contracts remain authoritative. PR acceptance is not
-stage closure or permission to merge.
+Review the full diff against the accepted requirements and applicable owning
+contracts indexed in `docs/README.md`. Supply those requirements and contracts
+to delegated reviewers. Assess the necessity of changes and tests before
+requesting additions, and require proportionate, truthful evidence. Follow
+the documentation policy, applicable subsystem acceptance requirements and
+any explicitly requested review workflow. PR acceptance is not stage closure
+or permission to merge.
 
 Before adding a surface or restyling one, read `docs/architecture/design-language.md`
 (the canonical TUI visual vocabulary, role→token table and governance) and walk
 its §11.2 checklist for any change that alters what a surface paints.
+For changed PiTui Fullscreen interactions, including interaction-only changes,
+apply `docs/architecture/overlay-focus.md` §7. For TSP-native changes, apply
+the evidence and acceptance rules in `docs/tsp/foundation.md` and the owning
+product contract.
 
 ## Naming and writing
 
@@ -86,39 +77,17 @@ its §11.2 checklist for any change that alters what a surface paints.
 
 ### Source module placement
 
-Before adding a production module, identify the layer that owns its state/lifetime/IO.
+Before adding a production module, read
+[the ownership map and source-placement contract](docs/architecture/overview.md#ownership-map).
+Choose the layer by its state, lifecycle and IO authority, not the feature noun.
 
-- `src/app/**` — application lifecycle, orchestration, currentness and owner composition.
-- `src/runtime/**` — semantic ports/contracts plus Direct/Remote backend adapters.
-- `src/domain/**` — transport/UI-neutral semantic models, policies, folds and derived state.
-- `src/client/**` — Client-local non-TUI platform capabilities such as local media,
-  clipboard, artifact IO and Client-local path completion.
-- `src/tui/**` — terminal rendering, pickers, panels, commands and interaction.
-- `src/extension/**` — public extension compatibility boundary.
+Do not add ordinary root features/helpers: the closed root ledger and
+architecture gate own the allowed entries. Do not create a parallel feature tree
+where a canonical owner exists, move code only for visual symmetry, or hide
+cross-layer dependencies behind a generic Context/Services bag.
 
-A feature may span several layers when the responsibilities differ: file completion
-owns neutral query/ranking/discovery policy in `domain/file-completion/**`, the
-Client-local filesystem capability in `client/file-completion/**`, the terminal
-trigger/presentation in `tui/file-completion/**` and the Direct Host WORKSPACE
-compatibility IO in `runtime/direct/file-completion/**`. Do not recreate the retired
-mixed `src/file-completion/**` directory.
-
-Do not add an ordinary new root feature/helper (`src/*.ts`, `*.tsx`, `*.mts`,
-`*.cts`). Root modules are limited to documented entries/facades/compatibility
-islands guarded by the architecture gate; the gate scans all four extensions.
-
-Choose placement by the owning layer, not by the feature noun. A domain may appear in
-multiple layers when the responsibilities differ (for example `app/command/**` owns
-application command execution while `tui/commands/**` owns terminal slash-command
-presentation).
-
-Do not create a parallel root feature tree when a canonical owner layer exists, do not
-move code only for visual symmetry, and do not hide cross-layer dependencies behind a
-generic Context/Services bag.
-
-When placement is ambiguous, stop before creating the file and identify the state owner,
-lifecycle owner, IO authority, primary callers and forbidden dependencies. Read
-`docs/architecture/overview.md` for the complete taxonomy and dependency direction.
+When placement is ambiguous, stop before creating the file and identify the
+state owner, lifecycle owner, IO authority, primary callers and forbidden dependencies.
 
 ### Vendored pi-tui
 
@@ -158,19 +127,12 @@ issues/PRs, not in repository docs.
   `docs/architecture/host-client.md` only when the durable coupling/authority
   contract actually changes. Stage status and qualification records belong to
   GitHub issues/PRs, not repository docs.
-- The application composition facade `src/app/bootstrap.ts` has exactly TWO
-  real OS process composition roots. The Direct root is
-  `src/index.ts -> app/bootstrap.ts` (the Host process; the runner shares the
-  Host Context and its services). The internal split Client root is
-  `src/app/remote-process/local-client-entry.ts -> app/bootstrap.ts`: ONE
-  lazy dynamic import, executed only after the official `PluginPackages`
-  resolution is live, with the Client process's own Context, `appExit`,
-  transport and mounted Client domains. It is the only
-  `app/** -> app/bootstrap.ts` dynamic exception; never make it static, never
-  extend it to another owner, and never let the two roots share a Context,
-  plugin service object or Host service instance. See
-  `docs/architecture/overview.md` (composition zone) and
-  `docs/architecture/host-client.md`.
+- The application composition facade has exactly TWO real OS process roots.
+  The Split Client's ONE sanctioned lazy edge follows official `PluginPackages`
+  resolution; never make it static or extend it to another owner. The roots
+  never share a Context, plugin service object or Host service instance. See
+  [the composition zone](docs/architecture/overview.md#composition-zone) and
+  [Host/Client composition](docs/architecture/host-client.md#semantic-ports-and-composition).
 - Every Host-touching feature declares locality (Client-local, Host-owned, or
   split), its narrow semantic-port owner, and its wire story. Never assume
   Client cwd/filesystem equals Host cwd/filesystem. Host workspace semantics —
@@ -364,16 +326,11 @@ policy above).
 * Pull requests use `.github/pull_request_template.md`. Keep the description
   proportional to the change, report only verified evidence, and update an
   owning Issue when one exists. The template summarizes applicable review
-  evidence; it does not replace `docs/guides/code-review.md`, authorize merge,
-  or imply stage closure.
+  evidence; it does not replace the applicable owning contracts, authorize
+  merge, or imply stage closure.
 
 ## Documentation map
 
-- `docs/README.md` — the documentation policy and the complete index.
-- `docs/architecture/` — ownership/Host-client, session and failure contracts, surface behavior, transcript/terminal output, keybindings, input history and the design language.
-- `docs/extensions/` — the public extension tiers/API and authoring guidance.
-- `docs/tsp/` — the experimental TSP renderer, product boundary and TSP surfaces.
-- `docs/guides/` — development, review, release, testing and compatibility procedures.
+Use [docs/README.md](docs/README.md) as the sole documentation policy and index.
 
-Read only the owning document for the subsystem you touch; `docs/README.md` maps
-every long-lived document. Do not create a second documentation map here.
+Read only the owning document for the subsystem you touch.

@@ -181,6 +181,7 @@ function stubRunner(
     diag,
     ...sessionScopeFacts(() => state.agent, () => state.generation),
     sessionPolicy: unconfiguredSessionPolicyPort(),
+    sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
     get currentSessionId() { return state.agent?.session.id },
     ensureSession: async () => {},
@@ -206,7 +207,7 @@ function stubRunner(
     commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: new DirectHostFilePort((sessionId) => state.agent?.session.id === sessionId ? state.agent : undefined),
-    hostShellCompletion: { pathAuthority: 'client', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -1719,7 +1720,7 @@ test('a SUPERSEDED /model result emits no notice and never claims the requested 
   app.stop()
 })
 
-test('a /model result whose Session generation was swapped mid-write makes NO close/open decision (v2 §0.3.1)', async () => {
+test('a /model result whose Session generation was swapped mid-write retires its stale panel', async () => {
   const ctx = new Context()
   const vt = new VirtualTerminal(100, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -1747,12 +1748,15 @@ test('a /model result whose Session generation was swapped mid-write makes NO cl
   await pickFirstModel(vt, modelDef!.handler as () => Promise<unknown>)
   const view = vt.getViewport().join('\n')
   assert.ok(!view.includes('model selection:'), `a generation-swapped result must not emit a notice:\n${view}`)
-  assert.ok(view.includes('Selecting…'),
-    `the stale overlay must not make a close/open decision (it stays as-is):\n${view}`)
+  // The command owns no notice/repaint decision for a stale result, but the
+  // mounted panel is a presentation over a dead subject: it retires itself
+  // instead of stranding `Selecting…` on keys/pointer.
+  assert.ok(!view.includes('Selecting…'),
+    `the stale overlay must be retired, not stranded on Selecting…:\n${view}`)
   app.stop()
 })
 
-test('a same-generation port-superseded /model result makes NO repaint/close decision (v2 §0.3.1)', async () => {
+test('a same-generation port-superseded /model result retires its stale panel without a notice', async () => {
   const ctx = new Context()
   const vt = new VirtualTerminal(100, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -1763,8 +1767,8 @@ test('a same-generation port-superseded /model result makes NO repaint/close dec
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const runner = stubRunner(ctx, app, state)
   // The port itself reports superseded WITHOUT a generation swap (e.g. a newer
-  // selection or a vanished binding): the command must not clear the marker,
-  // repaint, close/open, or notify.
+  // selection or a vanished binding): the command keeps ownership silent (no
+  // marker mutation, repaint or notice) and the presenter retires its panel.
   const catalog = scriptedModelCatalog(
     async () => ({ kind: 'committed', value: { provider: 'p', model: 'm1' } }),
     { provider: 'p', model: 'old-model' },
@@ -1782,8 +1786,8 @@ test('a same-generation port-superseded /model result makes NO repaint/close dec
   await pickFirstModel(vt, modelDef!.handler as () => Promise<unknown>)
   const view = vt.getViewport().join('\n')
   assert.ok(!view.includes('model selection:'), `a superseded result must not emit a notice:\n${view}`)
-  assert.ok(view.includes('Selecting…'),
-    `a same-generation superseded result must not make a close/open decision:\n${view}`)
+  assert.ok(!view.includes('Selecting…'),
+    `a same-generation superseded result retires its stale panel instead of stranding Selecting…:\n${view}`)
   app.stop()
 })
 

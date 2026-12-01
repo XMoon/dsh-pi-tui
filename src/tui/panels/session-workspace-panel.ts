@@ -4,7 +4,7 @@
  * ONE client-local component owns the whole Session Workspace surface: the
  * grouped browse list (`Needs attention` → `Working` → `Recent`), the complete
  * Workspace scope selector, the global content-search editor and its result
- * list, the read-only `Space` Peek, the responsive two-column layout, the
+ * list, the read-only `Space` Transcript Reader, the responsive two-column layout, the
  * per-open selection/scroll anchors, the focus ring and the last-painted mouse
  * hit-map. It is the layout ROOT of the temporary workspace lease
  * (`TuiApp.openSessionWorkspace`), so every key arrives on its own
@@ -32,10 +32,12 @@ import {
   CURSOR_MARKER,
   Input,
   Key,
+  Markdown,
   matchesKey,
   renderFakeCursor,
   truncateToWidth,
   visibleWidth,
+  wrapTextWithAnsi,
   type Component,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -46,12 +48,17 @@ import type {
   SessionBrowserReadSnapshot,
   SessionBrowserRow,
   SessionBrowserSearchResult,
+  SessionInspectorSelection,
 } from '../../app/command/session-browser-presentation.ts'
 import type {
   SessionActivityFact,
   SessionWorkspaceFact,
   WorkspaceFactsFrame,
 } from '../../runtime/session-workspace-facts-port.ts'
+import type { SessionMarkdownReadResult } from '../../runtime/session-markdown-port.ts'
+import type { SessionBrowserStatusRow } from '../../runtime/session-browser-status.ts'
+import { isCancellation } from '../../runtime/process/tasks.ts'
+import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import {
   ACTION_BAR_SEPARATOR,
   layoutActionBarRow,
@@ -60,13 +67,11 @@ import {
 } from '../presentation/action-bar.ts'
 import { paintActionSpan, type ActionInkRole } from '../presentation/action-ink.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
+import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import {
   buildSessionWorkspaceView,
   currentWorkspaceOf,
-  SESSION_PENDING_LABEL,
-  SESSION_SOURCE_LABEL,
   visibleWorkspaceBrowserRows,
-  workspaceRowStatusLabel,
   type SessionWorkspacePriority,
   type SessionWorkspaceGroupView,
   type SessionWorkspaceRowFact,
@@ -77,8 +82,14 @@ import {
   projectPiTuiWorkspaceTree,
   type PiTuiWorkspaceTreeRow,
 } from '../presentation/session-workspace-tree.ts'
+import {
+  buildSessionInspectorView,
+  type SessionInspectorFact,
+  type SessionInspectorGroup,
+  type SessionInspectorView,
+} from '../presentation/session-inspector-view.ts'
 import { SESSION_WORKSPACE_CHORDS } from '../keybindings/hints.ts'
-import { color } from '../theme/runtime.ts'
+import { color, HOST_MARKDOWN_OPTIONS, markdownTheme } from '../theme/runtime.ts'
 import { formatSessionAge, sessionBrowserErrorNotice, shortSessionId, workspaceKey } from '../pickers/sessions.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
 import { hostDirectoryQuery } from '../../domain/file-completion/host-directory-query.ts'
@@ -90,8 +101,9 @@ import {
 
 /** The logical focus of one Session Workspace frame. `search` is the raw
  * global query editor; `search-results` is the Host+metadata result list;
- * `peek` is the read-only `Space` detail of the selected row. */
-export type SessionWorkspaceFocus = 'search' | 'list' | 'search-results' | 'peek' | 'directory'
+ * `reader` is the full-width read-only committed-transcript Reader;
+ * `inspector` is the full-width read-only Session Inspector page. */
+export type SessionWorkspaceFocus = 'search' | 'list' | 'search-results' | 'reader' | 'inspector' | 'directory'
 
 /** What the ONE PiTUI Session Workspace Presentation needs from `TuiApp`.
  *  Everything is read live; the panel never receives the app object. */
@@ -106,13 +118,24 @@ export interface SessionWorkspacePanelHost {
   /** ONE logical resume intent for the selected listed non-current row. The
    *  read owner re-proves eligibility; the panel never switches a Session. */
   readonly onResume: (sessionId: string) => void
+  /** ONE explicit read of the official complete committed Markdown for an
+   *  already painted Session id. This is the Reader's only IO seam. */
+  readonly readMarkdown: (sessionId: string, signal: AbortSignal) => Promise<SessionMarkdownReadResult>
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onNewSession?: (workspaceId: string, settle?: (outcome: SessionBrowserNewSessionSettlement) => void) => void
-  readonly onAddDirectory?: (path: string, settle: (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => void
+  readonly onAddDirectory?: (
+    path: string,
+    settle: (outcome: import('../../app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
+    options?: import('../../app/command/session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
+  ) => void
   /** Session Workspace PR3: the ONE optional read-only Host directory browse
    *  seam. Absent = this composition has no Host browse capability, and the
    *  editor keeps its manual absolute-path verification only. */
   readonly onListDirectory?: HostDirectoryBrowsePort['list']
+  /** Session Workspace PR2: report the ONE typed Session this committed frame
+   *  really painted, with the actual Browse/Search provenance (never a
+   *  folder/show-more/reader/directory target). */
+  readonly onInspectorSelection?: (selection: SessionInspectorSelection | undefined) => void
   /** The user's own close gesture (Esc at the root list). */
   readonly onClose: () => void
 }
@@ -152,21 +175,85 @@ const EMPTY_SNAPSHOT: SessionBrowserReadSnapshot = {
   listRevision: 0,
 }
 
-/** The two-column layout threshold (frozen by the U-D product contract). */
-const WIDE_MIN_COLUMNS = 112
+/** The two-column layout threshold (frozen by the PR3 product contract). */
+const WIDE_MIN_COLUMNS = 80
 const WIDE_MIN_ROWS = 12
-/** The smallest left column of the two-column layout. */
+/** The smallest left column and the smallest right Inspector column. */
 const WIDE_LEFT_MIN_CELLS = 44
-/** The automatic ordinary-history ceiling of ONE expanded group. It bounds the
- *  per-open growth only; a user's `Show more` may cross it deliberately. */
-const AUTO_HISTORY_CAP = 20
+const WIDE_RIGHT_MIN_CELLS = 34
+/** From this terminal width the right Inspector may paint two complete facts
+ *  per row; below it every fact owns its own full-width label/value rows. */
+const WIDE_TWO_FACT_MIN_COLUMNS = 120
+/** One Inspector identity region (title/status/freshness/notice) plus at least
+ *  one real compact fact row. The split decision never depends on loading/error
+ *  data. */
+const INSPECTOR_SPLIT_MIN_BUDGET = 6
 /** The two plain cells that make a Session a CHILD of its Folder row. `> ` stays
  *  in the fixed tree gutter, so the bullet and the identity move together. */
 const SESSION_TREE_INDENT = 2
+/** The title cells a Folder or tagged Session row keeps before a secondary fact
+ *  or a right-aligned status/count group may take the rest of the row. */
+const MIN_TITLE_CELLS = 8
 const GROUP_LABEL: Record<SessionWorkspacePriority, string> = {
   needs: 'Needs attention',
   working: 'Working',
+  unread: 'Completed · unread',
   recent: 'Recent',
+}
+
+/** One Reader's complete official Markdown source must stay bounded. This is
+ *  a UI retention policy, not a Host response limit. */
+const SESSION_READER_MAX_SOURCE_CODE_UNITS = 4_194_304
+/** One Reader's rendered physical-row budget at the current width. A larger
+ *  document is a truthful `too-large` result, never a truncated transcript. */
+const SESSION_READER_MAX_RENDERED_ROWS = 100_000
+/** The retained UI diagnostic is a bounded summary; the full safe reason is
+ *  already emitted by the command bridge's diagnostics channel. */
+const SESSION_READER_MAX_ERROR_CODE_UNITS = 4_096
+/** Error bodies are summarized to at most two body widths before wrapping, so
+ *  a hostile 500 response never creates thousands of invisible styled rows. */
+const SESSION_READER_ERROR_SUMMARY_LINES = 2
+
+/** ONE explicit Reader state object. Its identity is the only async currentness
+ *  token for the one official Markdown read it starts. */
+interface SessionTranscriptReader {
+  readonly sessionId: string
+  readonly returnFocus: 'list' | 'search-results'
+  readonly controller: AbortController
+  state:
+    | { readonly kind: 'loading' }
+    | { readonly kind: 'ready'; readonly document: Markdown }
+    | { readonly kind: 'none' }
+    | { readonly kind: 'unavailable' }
+    | { readonly kind: 'too-large' }
+    | { readonly kind: 'error'; readonly message: string }
+  scrollRow: number
+}
+
+/** One semantic reading position: the fact/group line painted at the viewport
+ *  top plus its line offset inside that fact. Physical row numbers are only a
+ *  projection of this anchor, so wrapping/packing changes never move the reader
+ *  to a different fact. */
+interface InspectorReadingAnchor {
+  readonly token: string
+  readonly offset: number
+  readonly ordinal: number
+}
+
+interface InspectorReadingLine {
+  readonly text: string
+  readonly token: string
+  readonly offset: number
+}
+
+/** ONE full-width read-only Inspector reading of a painted typed Session row.
+ *  Its identity is the same id+origin the list already reported; opening it
+ *  never changes the selection, resumes a Session or starts a second read. */
+interface SessionInspectorPage {
+  readonly sessionId: string
+  readonly origin: 'browse' | 'search'
+  readonly returnFocus: 'list' | 'search-results'
+  anchor: InspectorReadingAnchor | undefined
 }
 
 /** Truncate one rendered line to the pane width and pad it with plain spaces. */
@@ -247,47 +334,62 @@ function projectInputLine(rawLine: string, width: number, value: string): SafeIn
   return { line: fit(safeLine, width), safe: safeValue }
 }
 
-/** The minimum cells a row's IDENTITY (title, or the short id when untitled)
- *  owns before secondary meta may use the row: two same-cwd Sessions must stay
- *  distinguishable even in a narrow terminal. */
-const MIN_IDENTITY_CELLS = 12
+/** The current-value state chip of a Session row. ONE whole device: it is never
+ *  sliced and never recoloured by selection. */
+const CURRENT_CHIP_TEXT = '[current]'
+const CURRENT_CHIP_CELLS = 1 + visibleWidth(CURRENT_CHIP_TEXT)
 
-/**
- * Split one row into an identity column and a secondary column. The identity
- * gets its full width when short, otherwise at least {@link MIN_IDENTITY_CELLS}
- * and at most 60% of the available cells; a meta column that cannot fit a
- * two-cell gap plus one word is dropped entirely so the identity never collapses
- * to `…`.
- */
-function rowColumns(titleWidth: number, width: number): { readonly identity: number; readonly meta: number } {
-  const available = Math.max(1, width - 4)
-  const identity = Math.min(
-    available,
-    Math.max(1, Math.min(titleWidth, Math.max(MIN_IDENTITY_CELLS, Math.floor(available * 0.6)))),
-  )
-  let meta = Math.max(0, available - identity)
-  if (meta < 3) return { identity: available, meta: 0 }
-  meta -= 2 // the two-cell gap between the columns
-  return { identity, meta }
+/** How an existing identity budget is split between the title and the optional
+ *  disambiguating short id / current chip. A title-less row paints its canonical
+ *  short id as the identity. */
+function identityCells(
+  cells: number,
+  shortId: string,
+  current: boolean,
+  showId: boolean,
+  titled: boolean,
+): { readonly label: number; readonly id: number; readonly chip: number } {
+  const chip = current && cells >= CURRENT_CHIP_CELLS + 1 ? CURRENT_CHIP_CELLS : 0
+  const id = titled && showId && cells > chip + 2 + visibleWidth(shortId)
+    ? 2 + visibleWidth(shortId)
+    : 0
+  return { label: Math.max(0, cells - chip - id), id, chip }
 }
 
-/** Compose the row IDENTITY: the stable short Session id always precedes the
- *  title (a title alone can repeat across Sessions whose id, cwd and age are
- *  otherwise identical). The id stays visible; the title uses the remaining
- *  identity cells and yields to the id, never the reverse. */
-function identityText(shortId: string, title: string | undefined, selected: boolean): string {
-  if (title === undefined || title === '') {
-    // An untitled row's ID *is* its identity: it takes the normal text role and
-    // the selected strong role, not the secondary dim role.
-    return selected ? color.textStrong(shortId) : color.text(shortId)
+/** Compose the title-first identity: title (or the canonical short id when the
+ *  sanitized title is empty), then only the necessary short id, then the whole
+ *  current chip. The caller has already reserved the cells. */
+function composeIdentity(
+  title: string | undefined,
+  shortId: string,
+  cells: number,
+  options: { readonly selected: boolean; readonly showId: boolean; readonly current: boolean },
+): string {
+  const titled = title !== undefined && title.trim() !== ''
+  const split = identityCells(Math.max(0, cells), shortId, options.current, options.showId, titled)
+  const chip = split.chip === 0 ? '' : color.textMuted(` ${CURRENT_CHIP_TEXT}`)
+  if (!titled) {
+    const label = truncateToWidth(shortId, Math.max(0, cells - split.chip), '…', false)
+    return `${options.selected ? color.textStrong(label) : color.text(label)}${chip}`
   }
-  const paintedTitle = selected ? color.textStrong(title) : color.text(title)
-  return `${color.textDim(shortId)}  ${paintedTitle}`
+  const label = truncateToWidth(title, split.label, '…', false)
+  const painted = options.selected ? color.textStrong(label) : color.text(label)
+  const id = split.id === 0 ? '' : `  ${color.textDim(shortId)}`
+  return `${painted}${id}${chip}`
 }
 
-/** The visible text width of the identity composition (title + stable id). */
-function identityWidth(shortId: string, title: string | undefined): number {
-  return title === undefined || title === '' ? visibleWidth(shortId) : visibleWidth(shortId) + 2 + visibleWidth(title)
+/** The visible title prefix this row really paints in its identity slot before
+ *  any disambiguating id is added. Two rows sharing it would be
+ *  indistinguishable on screen, so only that colliding set keeps its short id. */
+function identityTitlePrefix(
+  title: string | undefined,
+  shortId: string,
+  cells: number,
+  current: boolean,
+): string {
+  if (title === undefined || title.trim() === '') return shortId
+  const split = identityCells(Math.max(0, cells), shortId, current, false, true)
+  return truncateToWidth(title, split.label, '…', false)
 }
 
 /** Pad one already-truncated column to its exact cell budget. */
@@ -362,17 +464,21 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
         proven: projection.proven,
       }
     }
+    case 'invalidated':
+      // The current generation's membership is no longer proven: drop it now
+      // and keep the panel's flat fallback until a fresh baseline arrives.
+      return EMPTY_PROJECTION
   }
 }
 
 /** One clickable Action Bar verb of the LAST painted frame. Every id maps onto
  *  an EXISTING panel method; the bar never grows a second navigation state. */
-type SessionBarAction = 'close' | 'open' | 'peek' | 'results' | 'verify' | 'cancel' | 'activate-row'
+type SessionBarAction = 'close' | 'open' | 'peek' | 'inspect' | 'results' | 'verify' | 'cancel' | 'activate-row'
 
 /** A wheel-only viewport row. It carries no id/action and is never a click
  *  target; the panel routes it to the EXISTING selection or scroll method of
  *  its pane. */
-type WheelZoneKind = 'wheel-browse' | 'wheel-results' | 'wheel-peek'
+type WheelZoneKind = 'wheel-browse' | 'wheel-results' | 'wheel-reader' | 'wheel-inspector'
 
 /** One painted mouse target of the LAST frame. `xEnd` is inclusive and every
  *  range is the REAL painted cell range: a truncated/omitted target has none. */
@@ -387,7 +493,7 @@ interface HitRegion {
 
 /** Whether one painted region is a wheel-only viewport row (never a click). */
 function isWheelZone(kind: HitRegion['kind']): kind is WheelZoneKind {
-  return kind === 'wheel-browse' || kind === 'wheel-results' || kind === 'wheel-peek'
+  return kind === 'wheel-browse' || kind === 'wheel-results' || kind === 'wheel-reader' || kind === 'wheel-inspector'
 }
 
 /** One pane render: the painted lines plus the regions in pane coordinates. */
@@ -400,7 +506,14 @@ interface PaneRender {
  *  clickable `Verb [Key]`; an action-less segment is an inert hint/fact that
  *  paints muted and never registers a hit region. */
 type SessionBarSegment = ActionBarSegment & (
-  | { readonly action: SessionBarAction; readonly ink: ActionInkRole }
+  | {
+      readonly action: SessionBarAction
+      readonly ink: ActionInkRole
+      /** The EXACT typed row/session this painted action belongs to. The press
+       *  and the release both re-prove it, so a same-looking replacement at the
+       *  same cell can never inherit another target's action. */
+      readonly targetId?: string
+    }
   | { readonly action?: undefined; readonly ink?: undefined }
 )
 
@@ -421,6 +534,7 @@ export class SessionWorkspacePanel implements Component {
 
   /** The official Activity sample of ONE accepted roster revision. */
   private activity: readonly SessionActivityFact[] | undefined
+  private status: ReadonlyMap<string, SessionBrowserStatusRow> | undefined
   private answerEligibility: readonly SessionBrowserAnswerEligibility[] | undefined
   private activityError: string | undefined
   /** The roster revision whose Activity sample was accepted OR failed last. */
@@ -452,6 +566,11 @@ export class SessionWorkspacePanel implements Component {
   private lastPaintedBrowseIds: string[] = []
   private lastPaintedTreeIds: string[] = []
   private lastPaintedResultIds: string[] = []
+  /** The visible-title collisions of THIS frame's real identity slots. Only a
+   *  colliding row keeps its short Session id; there is no persistent map and no
+   *  render-triggered IO. */
+  private browseIdentityIds: ReadonlySet<string> = new Set()
+  private searchIdentityIds: ReadonlySet<string> = new Set()
   /** The ordered groups of the last painted frame (the stable tie-break for
    *  rows whose official `updatedAt` collides). */
   private paintedGroups: readonly SessionWorkspaceGroupView[] = []
@@ -487,8 +606,22 @@ export class SessionWorkspacePanel implements Component {
   private directoryStatusError = false
   /** The transient result-list scroll of THIS search, never a stored anchor. */
   private resultScroll = 0
-  /** The read-only `Space` Peek of one painted row. */
-  private peek: { readonly sessionId: string; readonly returnFocus: 'list' | 'search-results'; scrollRow: number } | undefined
+  /** The ONE read-only `Space` Transcript Reader of a painted row. */
+  private reader: SessionTranscriptReader | undefined
+  /** The ONE full-width read-only Inspector reading; `undefined` = list mode. */
+  private inspectorPage: SessionInspectorPage | undefined
+  /** Whether THIS frame really painted the Inspector page's own identity/body.
+   *  A frame too short to paint it reports no target and advertises no scroll. */
+  private inspectorPagePainted = false
+  /** Whether THIS page frame really painted at least one scrollable body row.
+   *  Its identity alone must never advertise a Scroll/Page key that does nothing. */
+  private inspectorScrollPainted = false
+  /** The selected Session whose inline Inspector this frame really painted (the
+   *  two-column right pane). Used only for presentation-only repaint admission. */
+  private lastPaintedInlineInspectorSessionId: string | undefined
+  /** The body this frame really painted for the full-width page's own scroll. */
+  private lastInspectorPageLines: readonly InspectorReadingLine[] = []
+  private lastInspectorPageBodyRows = 0
   /** The per-open mouse gesture: one press identity, cleared by ANY content
    *  change of the last committed frame. */
   private pressed:
@@ -537,7 +670,38 @@ export class SessionWorkspacePanel implements Component {
       rows: this.host.rows(),
       columns: this.host.columns(),
     }
+    // PR2: report the ONE typed Session this frame really painted. The hit map
+    // and the painted-id sets were committed above; the read owner owns the
+    // debounce/dedup and never publishes from this render call.
+    this.host.onInspectorSelection?.(this.inspectorTargetOfFrame())
     return frame
+  }
+
+  /** The exact typed Session target of the frame being published: a real
+   *  painted main-Session row in Browse/Search results, or the SAME admitted
+   *  id while its read-only Inspector identity page is really painted. Folder,
+   *  Show more, New, Add, Reader, the inline directory editor, a page too short
+   *  to paint its own body and any unpainted id are absent. */
+  private inspectorTargetOfFrame(): SessionInspectorSelection | undefined {
+    if (this.directoryEntryActive || this.focus === 'reader') return undefined
+    if (this.focus === 'inspector') {
+      const page = this.inspectorPage
+      if (page === undefined || !this.inspectorPagePainted) return undefined
+      const listed = page.origin === 'search'
+        ? this.snapshot.searchResults.some(result => result.row.id === page.sessionId)
+        : this.view().listIds.includes(page.sessionId)
+      return listed ? { sessionId: page.sessionId, origin: page.origin } : undefined
+    }
+    if (this.searchMode) {
+      const selected = this.selectedSearchSessionId
+      return selected !== undefined && this.lastPaintedResultIds.includes(selected)
+        ? { sessionId: selected, origin: 'search' }
+        : undefined
+    }
+    const selected = this.selectedBrowseSessionId()
+    return selected !== undefined && this.lastPaintedBrowseIds.includes(selected)
+      ? { sessionId: selected, origin: 'browse' }
+      : undefined
   }
   /** The ONE view of the frame being painted (built once per render). */
   private paintView: SessionWorkspaceView | undefined
@@ -564,8 +728,21 @@ export class SessionWorkspacePanel implements Component {
 
   /** Ordinary snapshots refresh results and the roster. Only the one-shot
    *  `initialQuery` option may write the editor, and never after a real edit. */
-  setSnapshot(snapshot: SessionBrowserReadSnapshot, options?: { readonly initialQuery?: string }): void {
+  setSnapshot(snapshot: SessionBrowserReadSnapshot, options?: {
+    readonly initialQuery?: string
+    readonly inspectorOnly?: boolean
+  }): void {
     if (this.disposed) return
+    if (options?.inspectorOnly === true) {
+      // Presentation-only data publication: never normalize the selection,
+      // restart the editor/Activity revisions or advance any semantic target.
+      // Repaint only when a real visible consumer (the inline Inspector or the
+      // full-width page) may show this id's data — including a cleared/revoked
+      // cut, so the previous id's numbers cannot linger on screen.
+      this.snapshot = snapshot
+      if (this.focus === 'inspector' || this.lastPaintedInlineInspectorSessionId !== undefined) this.host.requestRender()
+      return
+    }
     if (snapshot.listRevision !== this.activitySampleRevision) {
       // The roster was re-accepted: the previous sample belongs to the OLD
       // revision and may not be painted over the new one. An old positive
@@ -598,9 +775,13 @@ export class SessionWorkspacePanel implements Component {
       this.activityRevisionSeen = activitySnapshot.activityRevision
       this.activity = activitySnapshot.activity
       this.activityError = activitySnapshot.activityError
-      this.answerEligibility = activitySnapshot.answerEligibility
       this.activitySampleRevision = snapshot.listRevision
     }
+    // The Client-root answer eligibility is a LIVE gate, not a sample: every
+    // publication carries its exact current value, and a revocation must drop
+    // a Needs row in THIS frame even when the Activity revision did not move.
+    if (activitySnapshot !== undefined) this.answerEligibility = activitySnapshot.answerEligibility
+    this.status = snapshot.status?.rows
     this.snapshot = snapshot
     // An EMPTY seed is not a search: the bare `/sessions` command carries one
     // only because its command edge always passes a trimmed argument.
@@ -638,7 +819,7 @@ export class SessionWorkspacePanel implements Component {
   }
 
   /** A failed Activity sample: ONE visible nonfatal fact; the roster, the
-   *  search and Peek stay usable and every activity fact becomes Unknown. */
+   *  search and Reader stay usable and every activity fact becomes Unknown. */
   activityUnavailable(message: string): void {
     if (this.disposed) return
     this.activity = undefined
@@ -676,11 +857,19 @@ export class SessionWorkspacePanel implements Component {
   }
 
   invalidate(): void {
+    // A live palette switch changes the Markdown theme's concrete SGR, while
+    // Markdown.render caches its already-styled lines by source+width. Drop
+    // that cache before the theme-driven repaint; a bare render is not enough.
+    const reader = this.reader
+    if (reader?.state.kind === 'ready') reader.state.document.invalidate()
     this.searchInput.invalidate()
   }
 
   dispose(): void {
     this.disposed = true
+    const reader = this.reader
+    this.reader = undefined
+    reader?.controller.abort()
     this.pressed = undefined
     this.closeDirectoryChooser(false)
   }
@@ -706,6 +895,7 @@ export class SessionWorkspacePanel implements Component {
     return buildSessionWorkspaceView({
       rows: this.snapshot.rows,
       activity: this.activity,
+      status: this.status,
       answerEligibility: this.answerEligibility,
       workspaces: this.workspaceFacts(),
       workspaceBaselineProven: this.workspaces.proven,
@@ -716,6 +906,10 @@ export class SessionWorkspacePanel implements Component {
         : {}),
       ...(priorIdOrder === undefined ? {} : { priorIdOrder }),
     })
+  }
+
+  private visibleSessionCount(view: SessionWorkspaceView = this.frameView()): number {
+    return view.groups.reduce((count, group) => count + group.ids.length, 0)
   }
 
   /** The groups to paint: ALWAYS the live classification. An Activity update
@@ -764,6 +958,7 @@ export class SessionWorkspacePanel implements Component {
       mode: this.options.initialDirectoryChooser === true ? 'choose-directory' : 'browse',
       canAddDirectory: this.host.onAddDirectory !== undefined,
       canNewSession: this.host.onNewSession !== undefined,
+      currentQuietBlankWorkspaceId: view.currentQuietBlankWorkspaceId,
     })
     this.treeRowsCache = rows
     return rows
@@ -780,6 +975,15 @@ export class SessionWorkspacePanel implements Component {
   private selectedBrowseSessionId(): string | undefined {
     const row = this.selectedBrowseRow()
     return row?.kind === 'session' ? row.sessionId : undefined
+  }
+
+  /** The EXACT typed row a painted selected-row bar action belongs to. It must
+   *  agree with the region's captured target at activation time. */
+  private currentBarTargetId(): string | undefined {
+    if (this.searchMode && this.focus === 'search-results') return this.selectedSearchSessionId
+    const row = this.selectedBrowseRow()
+    if (row === undefined) return undefined
+    return row.kind === 'session' ? row.sessionId : row.id
   }
 
   private folderRowOf(row: PiTuiWorkspaceTreeRow): PiTuiWorkspaceTreeRow | undefined {
@@ -836,15 +1040,26 @@ export class SessionWorkspacePanel implements Component {
   private ensureSelection(): void {
     const view = this.view()
     const resultIds = this.snapshot.searchResults.map(result => result.row.id)
-    // A Peek pins its OWN Session id. If that Session is no longer listed (a
-    // roster refresh, a scope/search change or another Client removing it), the
-    // Peek exits to its previous focus; it must never silently show — or switch
-    // to — whatever row the selection re-anchored to.
-    if (this.peek !== undefined && !(this.searchMode ? resultIds : view.listIds).includes(this.peek.sessionId)) {
-      const returnFocus = this.peek.returnFocus
-      this.peek = undefined
-      if (this.focus === 'peek') this.focus = returnFocus
+    // A Reader pins its OWN Session id. If that Session is no longer listed (a
+    // roster refresh, a search change or another Client removing it), the
+    // Reader exits to its previous focus and aborts the one read; it must never
+    // silently show — or switch to — whatever row the selection re-anchored to.
+    if (this.reader !== undefined && !(this.searchMode ? resultIds : view.listIds).includes(this.reader.sessionId)) {
+      const returnFocus = this.reader.returnFocus
+      this.reader.controller.abort()
+      this.reader = undefined
+      if (this.focus === 'reader') this.focus = returnFocus
       this.host.requestRender()
+    }
+    // The full-width Inspector page pins the SAME admitted id. If it leaves the
+    // accepted roster/search state, leave the page and run the normal selection
+    // fallback — never keep reading a vanished target and never silently swap
+    // the page to whatever row the fallback selects.
+    const inspectorPage = this.inspectorPage
+    if (inspectorPage !== undefined
+      && !(inspectorPage.origin === 'search' ? resultIds : view.listIds).includes(inspectorPage.sessionId)) {
+      this.inspectorPage = undefined
+      if (this.focus === 'inspector') this.focus = inspectorPage.returnFocus
     }
     if (this.searchMode) {
       // The visible rows ARE the Host+metadata results; the browse selection
@@ -902,8 +1117,12 @@ export class SessionWorkspacePanel implements Component {
       this.handleSearchInput(data)
       return
     }
-    if (this.focus === 'peek') {
-      this.handlePeekInput(data)
+    if (this.focus === 'reader') {
+      this.handleReaderInput(data)
+      return
+    }
+    if (this.focus === 'inspector') {
+      this.handleInspectorInput(data)
       return
     }
     if (this.focus === 'search-results') {
@@ -915,8 +1134,12 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private handleEscape(): void {
-    if (this.focus === 'peek') {
-      this.closePeek()
+    if (this.focus === 'inspector') {
+      this.closeInspector()
+      return
+    }
+    if (this.focus === 'reader') {
+      this.closeReader()
       return
     }
     if (this.focus === 'search-results') {
@@ -931,56 +1154,181 @@ export class SessionWorkspacePanel implements Component {
     this.host.onClose()
   }
 
-  /** `Space` opens the read-only Peek of the selected PAINTED Session row only. */
-  private openPeek(): void {
+  /** `Space` opens the ONE full-width Reader of the selected PAINTED Session row only. */
+  private openReader(): void {
     if (this.focus !== 'list' && this.focus !== 'search-results') return
     if (this.snapshot.resumePending) return
     const target = this.focus === 'search-results' ? this.selectedSearchSessionId : this.selectedBrowseSessionId()
     if (target === undefined) return
     const painted = this.focus === 'search-results' ? this.lastPaintedResultIds : this.lastPaintedBrowseIds
     if (!painted.includes(target)) return
-    this.peek = {
+    const reader: SessionTranscriptReader = {
       sessionId: target,
       returnFocus: this.focus === 'search-results' ? 'search-results' : 'list',
+      controller: new AbortController(),
+      state: { kind: 'loading' },
       scrollRow: 0,
     }
-    this.focus = 'peek'
+    this.reader = reader
+    this.focus = 'reader'
+    this.host.requestRender()
+    // A reentrant close during the paint request owns the newer state: the
+    // captured Reader is already invalid and must never start its read.
+    if (this.reader !== reader || reader.controller.signal.aborted || this.disposed) return
+    let pending: Promise<SessionMarkdownReadResult>
+    try {
+      pending = this.host.readMarkdown(reader.sessionId, reader.controller.signal)
+    } catch (error) {
+      this.failReader(reader, error)
+      return
+    }
+    pending.then(
+      result => this.settleReader(reader, result),
+      error => this.failReader(reader, error),
+    ).catch(error => this.failReader(reader, error))
+  }
+
+  private closeReader(requestRender = true): void {
+    const reader = this.reader
+    if (reader === undefined) return
+    this.reader = undefined
+    this.focus = reader.returnFocus
+    reader.controller.abort()
+    if (requestRender && !this.disposed) this.host.requestRender()
+  }
+
+  /** The ONE async currentness fence of the captured Reader object. */
+  private readerCurrent(reader: SessionTranscriptReader): boolean {
+    if (this.disposed || this.reader !== reader || reader.controller.signal.aborted) return false
+    const listed = this.searchMode
+      ? this.snapshot.searchResults.map(result => result.row.id)
+      : this.view().listIds
+    return listed.includes(reader.sessionId)
+  }
+
+  private settleReader(reader: SessionTranscriptReader, result: SessionMarkdownReadResult): void {
+    if (!this.readerCurrent(reader)) return
+    if (result.kind === 'ready') {
+      if (result.markdown.length > SESSION_READER_MAX_SOURCE_CODE_UNITS) {
+        reader.state = { kind: 'too-large' }
+        this.host.requestRender()
+        return
+      }
+      const safe = sanitizeDisplayText(result.markdown)
+      reader.state = {
+        kind: 'ready',
+        document: new Markdown(safe, 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS),
+      }
+      reader.scrollRow = 0
+    } else {
+      reader.state = { kind: result.kind }
+    }
     this.host.requestRender()
   }
 
-  private closePeek(): void {
-    const peek = this.peek
-    this.focus = peek?.returnFocus ?? (this.searchMode ? 'search-results' : 'list')
-    this.peek = undefined
+  private failReader(reader: SessionTranscriptReader, error: unknown): void {
+    if (!this.readerCurrent(reader)) return
+    if (isCancellation(error)) return
+    const message = sanitizedPhysicalLine(safeErrorMessage(error))
+    reader.state = {
+      kind: 'error',
+      message: message.length <= SESSION_READER_MAX_ERROR_CODE_UNITS
+        ? message
+        : `${message.slice(0, SESSION_READER_MAX_ERROR_CODE_UNITS)}…`,
+    }
     this.host.requestRender()
   }
 
-  private handlePeekInput(data: string): void {
-    const peek = this.peek
-    if (peek === undefined) return
-    if (matchesKey(data, Key.up)) return this.scrollPeek(-1)
-    if (matchesKey(data, Key.down)) return this.scrollPeek(1)
-    if (matchesKey(data, Key.pageUp)) return this.scrollPeek(-Math.max(1, this.lastPaintedListRows - 1))
-    if (matchesKey(data, Key.pageDown)) return this.scrollPeek(Math.max(1, this.lastPaintedListRows - 1))
+  private handleReaderInput(data: string): void {
+    const reader = this.reader
+    if (reader === undefined) return
+    if (matchesKey(data, Key.up)) return this.scrollReader(-1)
+    if (matchesKey(data, Key.down)) return this.scrollReader(1)
+    if (matchesKey(data, Key.pageUp)) return this.scrollReader(-Math.max(1, this.lastPaintedListRows - 1))
+    if (matchesKey(data, Key.pageDown)) return this.scrollReader(Math.max(1, this.lastPaintedListRows - 1))
     if (matchesKey(data, Key.home)) {
-      peek.scrollRow = 0
+      reader.scrollRow = 0
       return this.host.requestRender()
     }
     if (matchesKey(data, Key.end)) {
-      peek.scrollRow = Number.MAX_SAFE_INTEGER
+      reader.scrollRow = Number.MAX_SAFE_INTEGER
       return this.host.requestRender()
     }
-    if (data === ' ' || matchesKey(data, Key.space)) return this.closePeek()
-    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
-      this.resumeSelected()
-      return
+    if (data === ' ' || matchesKey(data, Key.space)) return this.closeReader()
+    // Enter is deliberately inert: this surface never resumes, returns or
+    // changes the Session from inside the Reader.
+  }
+
+  private scrollReader(delta: number): void {
+    const reader = this.reader
+    if (reader === undefined) return
+    reader.scrollRow = Math.max(0, reader.scrollRow + delta)
+    this.host.requestRender()
+  }
+
+  /** `F2`/the painted Inspect verb opens the ONE read-only Inspector page for
+   *  the SAME typed Session row the list already reported. It changes no
+   *  selection, starts no read of its own and never resumes a Session. */
+  private openInspector(): void {
+    if (this.focus !== 'list' && this.focus !== 'search-results') return
+    // A chooser's job is to pick an existing Workspace, not read Sessions.
+    if (this.chooserMode()) return
+    if (this.snapshot.resumePending || this.newSessionPending !== undefined) return
+    const target = this.focus === 'search-results' ? this.selectedSearchSessionId : this.selectedBrowseSessionId()
+    if (target === undefined) return
+    const painted = this.focus === 'search-results' ? this.lastPaintedResultIds : this.lastPaintedBrowseIds
+    if (!painted.includes(target)) return
+    const page: SessionInspectorPage = {
+      sessionId: target,
+      origin: this.searchMode ? 'search' : 'browse',
+      returnFocus: this.focus === 'search-results' ? 'search-results' : 'list',
+      anchor: undefined,
+    }
+    this.inspectorPage = page
+    this.focus = 'inspector'
+    this.host.requestRender()
+  }
+
+  private closeInspector(): void {
+    const page = this.inspectorPage
+    if (page === undefined) return
+    this.inspectorPage = undefined
+    this.focus = page.returnFocus
+    this.host.requestRender()
+  }
+
+  /** The Inspector page scrolls its OWN reading body. Enter/Space/F2 are inert:
+   *  this page never resumes, returns or writes a Session. */
+  private handleInspectorInput(data: string): void {
+    const page = this.inspectorPage
+    if (page === undefined) return
+    if (matchesKey(data, Key.up)) return this.scrollInspectorPage(-1)
+    if (matchesKey(data, Key.down)) return this.scrollInspectorPage(1)
+    if (matchesKey(data, Key.pageUp)) return this.scrollInspectorPage(-Math.max(1, this.lastPaintedListRows - 1))
+    if (matchesKey(data, Key.pageDown)) return this.scrollInspectorPage(Math.max(1, this.lastPaintedListRows - 1))
+    if (matchesKey(data, Key.home)) {
+      page.anchor = { token: '', offset: 0, ordinal: 0 }
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.end)) {
+      page.anchor = { token: '', offset: 0, ordinal: Number.MAX_SAFE_INTEGER }
+      return this.host.requestRender()
     }
   }
 
-  private scrollPeek(delta: number): void {
-    const peek = this.peek
-    if (peek === undefined) return
-    peek.scrollRow = Math.max(0, peek.scrollRow + delta)
+  private scrollInspectorPage(delta: number): void {
+    const page = this.inspectorPage
+    if (page === undefined) return
+    const start = this.inspectorReadingStart(
+      page.anchor,
+      this.lastInspectorPageLines,
+      this.lastInspectorPageBodyRows,
+    )
+    const next = Math.min(
+      Math.max(0, start + delta),
+      Math.max(0, this.lastInspectorPageLines.length - this.lastInspectorPageBodyRows),
+    )
+    page.anchor = this.inspectorAnchorAt(this.lastInspectorPageLines, next)
     this.host.requestRender()
   }
 
@@ -1123,7 +1471,7 @@ export class SessionWorkspacePanel implements Component {
         this.directoryStatusError = true
       }
       this.host.requestRender()
-    })
+    }, this.chooserMode() ? { activateOnSuccess: true } : undefined)
   }
 
   private chooserMode(): boolean {
@@ -1158,8 +1506,12 @@ export class SessionWorkspacePanel implements Component {
     if (matchesKey(data, Key.right)) return this.expandSelectedFolder()
     if (matchesKey(data, Key.left)) return this.collapseOrParent()
     if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) return this.activateSelectedBrowseRow()
+    if (matchesKey(data, SESSION_WORKSPACE_CHORDS.inspect.keys[0])) {
+      this.openInspector()
+      return
+    }
     if (data === ' ' || matchesKey(data, Key.space)) {
-      this.openPeek()
+      this.openReader()
       return
     }
     if (data === '/') {
@@ -1233,7 +1585,11 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     if (data === ' ' || matchesKey(data, Key.space)) {
-      this.openPeek()
+      this.openReader()
+      return
+    }
+    if (matchesKey(data, SESSION_WORKSPACE_CHORDS.inspect.keys[0])) {
+      this.openInspector()
       return
     }
     if (matchesKey(data, Key.backspace)) {
@@ -1373,14 +1729,34 @@ export class SessionWorkspacePanel implements Component {
     const wasExpanded = folder?.kind === 'folder' && folder.expanded
     this.workspaceExpanded.set(workspaceId, true)
     if (!wasExpanded) {
+      // Not reachable from the painted tree (Show more only exists on an
+      // expanded Folder), but keep the historical one-shot expansion semantics
+      // for a direct caller: reveal the shared manual five and stay on More.
       this.workspaceHistoryLimit.set(workspaceId, 5)
-    } else {
-      const view = this.view()
-      this.workspaceHistoryLimit.set(workspaceId, this.effectiveHistoryLimit(view, workspaceId) + 5)
+      this.selectedBrowseRowId = `more:${workspaceId}`
+      this.ensureSelection()
+      this.host.requestRender()
+      return
     }
-    // Keep the cursor on the reveal target; only an exhausted watermark that
-    // really disappeared re-anchors on its parent Folder.
-    this.selectedBrowseRowId = `more:${workspaceId}`
+    const view = this.view()
+    const orderedRecentIds = view.groups
+      .find(group => group.workspaceId === workspaceId)?.ids
+      .filter(id => view.rowsById.get(id)?.priority === 'recent') ?? []
+    const old = this.effectiveHistoryLimit(view, workspaceId)
+    const batch = Math.max(5, this.lastPaintedListRows)
+    const target = Math.min(orderedRecentIds.length, old + batch)
+    const oldTreeIds = new Set(this.treeRows(view).map(row => row.id))
+    this.workspaceHistoryLimit.set(workspaceId, target)
+    // `Show more` reveals a whole painted list page. Put the typed cursor on the
+    // FIRST Session this activation really added: a row the old tree already
+    // forced visible (Current/selected) is not a new reveal.
+    const newlyPainted = orderedRecentIds.slice(old, target)
+      .find(id => !oldTreeIds.has(`session:${id}`))
+    this.selectedBrowseRowId = newlyPainted === undefined
+      ? (target < orderedRecentIds.length ? `more:${workspaceId}` : `workspace:${workspaceId}`)
+      : `session:${newlyPainted}`
+    // Keep the old scroll anchor: the NEXT render rebases it to make the new
+    // selection visible instead of jumping to the end of the list.
     this.ensureSelection()
     this.host.requestRender()
   }
@@ -1402,25 +1778,19 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private resumeSelected(): void {
+    // Reader Enter is inert. Only the two list surfaces can reach the guarded
+    // Open/Return admission, and only through a row this frame really painted.
+    if (this.focus !== 'list' && this.focus !== 'search-results') return
     if (this.snapshot.resumePending) return
-    // The Peek RESUMES ITS OWN pinned Session, never whatever row the list
-    // selection re-anchored to after a refresh. Outside Peek a scope/membership
-    // change can hide the previously selected row, and a short/status-squeezed
-    // frame can paint no rows at all: only the set this frame really painted may
-    // be opened.
-    const target = this.focus === 'peek'
-      ? this.peek?.sessionId
-      : this.searchMode
-        ? this.selectedSearchSessionId
-        : this.selectedBrowseSessionId()
+    const target = this.searchMode
+      ? this.selectedSearchSessionId
+      : this.selectedBrowseSessionId()
     if (target === undefined) return
     const listed = this.searchMode
       ? this.snapshot.searchResults.map(result => result.row.id)
       : this.view().listIds
     if (!listed.includes(target)) return
-    const painted = this.focus === 'peek'
-      ? [target]
-      : this.searchMode ? this.lastPaintedResultIds : this.lastPaintedBrowseIds
+    const painted = this.searchMode ? this.lastPaintedResultIds : this.lastPaintedBrowseIds
     if (!painted.includes(target)) return
     // Activating the Session this Browser was opened from returns to it: the
     // Browser closes and the Session, draft, turn and writer stay untouched.
@@ -1574,10 +1944,17 @@ export class SessionWorkspacePanel implements Component {
         this.focus = 'search-results'
         this.moveSelection(delta)
         return consumed
-      case 'wheel-peek':
-        if (this.focus !== 'peek' || this.peek === undefined) return consumed
+      case 'wheel-reader':
+        if (this.focus !== 'reader' || this.reader === undefined || this.reader.state.kind !== 'ready') return consumed
         this.pressed = undefined
-        this.scrollPeek(delta)
+        this.scrollReader(delta)
+        return consumed
+      case 'wheel-inspector':
+        // Only the full-width reading page owns an inspector scroll region. The
+        // inline right Overview is passive: the root consumed the wheel but the
+        // pane owns no scrollport, no selection and no anchor.
+        this.pressed = undefined
+        if (this.focus === 'inspector' && this.inspectorPage !== undefined) this.scrollInspectorPage(delta)
         return consumed
     }
   }
@@ -1621,11 +1998,18 @@ export class SessionWorkspacePanel implements Component {
     switch (region.kind) {
       case 'bar-action': {
         // The bar only re-enters the EXISTING keyboard/currentness path; it
-        // never calls a Host intent or writes navigation state directly.
+        // never calls a Host intent or writes navigation state directly. Every
+        // selected-row action re-proves the SAME typed target it painted, so a
+        // stale press can never act on a same-looking replacement.
+        const selectedAction = region.action === 'open' || region.action === 'peek'
+          || region.action === 'inspect' || region.action === 'activate-row'
+        if (selectedAction
+          && (region.id === undefined || region.id !== this.currentBarTargetId())) return
         switch (region.action) {
           case 'close': return this.handleEscape()
           case 'open': return this.resumeSelected()
-          case 'peek': return this.openPeek()
+          case 'peek': return this.openReader()
+          case 'inspect': return this.openInspector()
           case 'results': return this.handleSearchInput('\r') // the keyboard Enter byte, same entry
           case 'verify': return this.handleDirectorySubmit()
           case 'cancel': return this.closeDirectoryChooser()
@@ -1696,6 +2080,11 @@ export class SessionWorkspacePanel implements Component {
     this.lastPaintedBrowseIds = []
     this.lastPaintedTreeIds = []
     this.lastPaintedResultIds = []
+    this.browseIdentityIds = new Set()
+    this.searchIdentityIds = new Set()
+    this.lastPaintedInlineInspectorSessionId = undefined
+    this.inspectorPagePainted = false
+    this.inspectorScrollPainted = false
     this.directoryEditorPainted = false
     this.paintedDirectorySuggestionPaths = []
     this.directoryInputDisplaySafe = true
@@ -1734,11 +2123,32 @@ export class SessionWorkspacePanel implements Component {
       this.paintView = undefined
       return this.publishFrame([header.line, bodyLine, actionBar.line], regions)
     }
+    if (this.focus === 'reader' && height < 6) {
+      // A 4/5-row Reader keeps one real body row and the physical Back row. The
+      // context line is the first thing to yield so the body is never hidden.
+      const lines: string[] = [header.line]
+      if (height >= 5) lines.push(this.renderReaderContext(width))
+      lines.push(color.border('─'.repeat(Math.max(1, width))))
+      const bodyTop = lines.length
+      const bodyBudget = Math.max(0, height - lines.length - 1)
+      const body = this.renderBody(width, bodyBudget)
+      const actionBar = this.renderActionBar(width)
+      for (let index = 0; index < bodyBudget; index += 1) lines.push(fit(body.lines[index] ?? '', width))
+      const regions = body.regions
+        .filter(region => region.line < bodyBudget)
+        .map(region => ({ ...region, line: region.line + bodyTop }))
+      const barLine = lines.length
+      lines.push(actionBar.line)
+      regions.push(...actionBar.regions.map(region => ({ ...region, line: barLine })))
+      this.paintView = undefined
+      return this.publishFrame(lines.slice(0, height), regions)
+    }
     const lines: string[] = [header.line]
     const regions: HitRegion[] = [...header.regions]
     // The global search keeps its context line; a plain Browse frame has ONE
     // header and never repeats the Current Session or an All-workspaces scope.
-    if (this.searchMode) lines.push(this.renderSearchContext(width))
+    if (this.focus === 'reader') lines.push(this.renderReaderContext(width))
+    else if (this.searchMode) lines.push(this.renderSearchContext(width))
     lines.push(color.border('─'.repeat(Math.max(1, width))))
     // A 4/5-row terminal keeps ONE header line and ONE body row so the Esc row
     // never disappears; from 6 rows both rules fit.
@@ -1764,11 +2174,19 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private renderHeader(width: number): { readonly line: string; readonly regions: readonly HitRegion[] } {
+    if (this.focus === 'inspector') {
+      // The full-width read-only Inspector names the SAME target it reads and
+      // never advertises a second / Search entry behind that page.
+      const shortId = this.inspectorPage === undefined
+        ? ''
+        : ` · ${sanitizedPhysicalLine(shortSessionId(this.inspectorPage.sessionId))}`
+      return { line: fit(`${color.textStrong('Session Inspector')}${color.textMuted(shortId)}`, width), regions: [] }
+    }
     const title = this.chooserMode() ? 'Choose workspace' : 'Sessions'
-    const left = `${color.textStrong(title)}${color.textMuted(` · ${this.snapshot.rows.length}`)}`
-    if (this.directoryEntryActive) {
-      // The inline path editor owns the keyboard: no visible or clickable
-      // / Search target may enter a search presentation behind it.
+    const left = `${color.textStrong(title)}${color.textMuted(` · ${this.visibleSessionCount()}`)}`
+    if (this.directoryEntryActive || this.focus === 'reader') {
+      // The inline path editor and the Reader each own the keyboard: no visible
+      // or clickable / Search target may enter another presentation behind them.
       return { line: fit(left, width), regions: [] }
     }
     const trailing = color.textMuted('/ Search')
@@ -1780,22 +2198,74 @@ export class SessionWorkspacePanel implements Component {
     return { line, regions }
   }
 
+  /** The fixed Search context row. Its right-hand status is the ONE place the
+   *  routine search health is stated, so a loading/unavailable/ready update
+   *  never inserts or removes a body row. `Metadata only` observes the CURRENT
+   *  UI capability (it is not proof that the user disabled an index, and a
+   *  normal Host disconnect can reach it); only a real provider failure is
+   *  `Search failed` and it still keeps its own diagnostic status line. */
   private renderSearchContext(width: number): string {
-    return withTrailing(color.textDim('Search all workspaces'), color.textMuted('Esc back'), width)
+    const snapshot = this.snapshot
+    let trailing: string
+    if (snapshot.searchState === 'error') {
+      trailing = color.error('Search failed')
+    } else if (snapshot.searchState === 'unavailable') {
+      trailing = color.textMuted('Metadata only')
+    } else if (snapshot.searchState === 'loading') {
+      trailing = color.textMuted('Searching content…')
+    } else if (snapshot.searchState === 'ready' && snapshot.hasMore) {
+      trailing = color.textMuted('Refine for more')
+    } else {
+      trailing = color.textMuted('Esc back')
+    }
+    const left = color.textDim('Search all workspaces')
+    // The status is a complete phrase, never a half word: when both regions
+    // cannot fit, keep the left identity and drop the right status entirely.
+    if (visibleWidth(left) + 1 + visibleWidth(trailing) > width) {
+      return truncateToWidth(left, width, '…', false)
+    }
+    return withTrailing(left, trailing, width)
+  }
+
+  /** The Reader's fixed second line: identity, provenance and read-only scope.
+   *  A narrow frame drops WHOLE trailing facts before it slices a word. */
+  private renderReaderContext(width: number): string {
+    const reader = this.reader
+    const identity = sanitizedPhysicalLine(
+      reader === undefined ? 'Transcript' : `Transcript · ${shortSessionId(reader.sessionId)}`,
+    )
+    const full = `${identity} · Committed · Read-only`
+    const withReadOnly = `${identity} · Read-only`
+    const text = visibleWidth(full) <= width
+      ? full
+      : visibleWidth(withReadOnly) <= width
+        ? withReadOnly
+        : visibleWidth(identity) <= width
+          ? identity
+          : full
+    return fit(color.textDim(truncateToWidth(text, width, '…', false)), width)
   }
 
   /** Compose one body frame: single column, or the wide two-column layout. */
   private renderBody(width: number, budget: number): PaneRender {
     if (budget <= 0) return { lines: [], regions: [] }
+    // The Reader and the full-width Inspector page own the WHOLE real body
+    // width in every layout: no Browse column, right pane or local action row.
+    if (this.focus === 'reader') return this.renderReaderPane(width, budget)
+    if (this.focus === 'inspector') return this.renderInspectorPage(width, budget)
+    // The inline Host directory editor owns the keyboard and its status/error
+    // lines: it keeps the FULL body width instead of being squeezed into the
+    // list column. It is a transient editor, not the two-column Browse reading.
+    if (this.directoryEntryActive) return this.renderSingleColumn(width, budget)
     if (this.host.rows() < WIDE_MIN_ROWS || width < WIDE_MIN_COLUMNS) {
       return this.renderSingleColumn(width, budget)
     }
     const leftWidth = Math.min(
-      Math.max(WIDE_LEFT_MIN_CELLS, Math.floor(width * 0.55)),
-      width - 2 - 20,
+      Math.max(WIDE_LEFT_MIN_CELLS, Math.floor(width * 0.65)),
+      width - 2 - WIDE_RIGHT_MIN_CELLS,
     )
     const rightWidth = width - leftWidth - 2
-    if (rightWidth < 20) return this.renderSingleColumn(width, budget)
+    if (rightWidth < WIDE_RIGHT_MIN_CELLS) return this.renderSingleColumn(width, budget)
     // The wide layout's FRAME-LEVEL facts (the search editor and the
     // status/error lines) span the whole frame: a long Host refusal must never
     // be truncated to the list column and hand the user half an error.
@@ -1808,13 +2278,14 @@ export class SessionWorkspacePanel implements Component {
     }
     head.push(...this.renderStatusLines(width))
     const paneBudget = budget - head.length
-    if (paneBudget <= 0) return { lines: head.slice(0, budget), regions: headRegions }
+    // Two columns need the FIXED Inspector identity region plus at least one
+    // real fact row. This threshold is state-independent: a loading/error
+    // update can never change the list/right split.
+    if (paneBudget < INSPECTOR_SPLIT_MIN_BUDGET) return this.renderSingleColumn(width, budget)
     const left = this.searchMode
       ? this.renderSearchPane(leftWidth, paneBudget, false)
       : this.renderListPane(leftWidth, paneBudget, false)
-    const right = this.focus === 'peek'
-      ? this.renderPeekPane(rightWidth, paneBudget)
-      : this.renderPreviewPane(rightWidth, paneBudget)
+    const right = this.renderPreviewPane(rightWidth, paneBudget, width)
     const lines: string[] = [...head]
     const regions: HitRegion[] = [...headRegions, ...left.regions].map(region => ({
       ...region,
@@ -1837,7 +2308,7 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private renderSingleColumn(width: number, budget: number): PaneRender {
-    if (this.focus === 'peek') return this.renderPeekPane(width, budget)
+    if (this.focus === 'reader') return this.renderReaderPane(width, budget)
     return this.searchMode
       ? this.renderSearchPane(width, budget, true)
       : this.renderListPane(width, budget, true)
@@ -1881,10 +2352,12 @@ export class SessionWorkspacePanel implements Component {
     const recentIds = new Map<string, readonly string[]>()
     for (const group of view.groups) {
       if (!expanded.has(group.workspaceId)) continue
-      // A group already at the automatic cap can never grow again in this open:
-      // skip its roster filter so a saturated tall frame stays a cheap render.
-      if (this.effectiveHistoryLimit(view, group.workspaceId) >= AUTO_HISTORY_CAP) continue
-      recentIds.set(group.workspaceId, group.ids.filter(id => view.rowsById.get(id)?.priority === 'recent'))
+      // Only an already drained watermark skips the roster filter; the real
+      // recent count is the ONE growth ceiling, never a fixed automatic cap.
+      const ids = group.ids.filter(id => view.rowsById.get(id)?.priority === 'recent')
+      if (this.effectiveHistoryLimit(view, group.workspaceId) < ids.length) {
+        recentIds.set(group.workspaceId, ids)
+      }
     }
     // Current then Next (deduped); every other expanded Folder keeps the
     // official group order.
@@ -1903,7 +2376,7 @@ export class SessionWorkspacePanel implements Component {
       const ids = recentIds.get(workspaceId)
       if (ids === undefined) return false
       const limit = trial.get(workspaceId) ?? this.effectiveHistoryLimit(view, workspaceId)
-      if (limit >= AUTO_HISTORY_CAP || limit >= ids.length) return false
+      if (limit >= ids.length) return false
       const forced = ids[limit] === this.options.currentSessionId || ids[limit] === selectedSessionId
       const removesMore = limit + 1 === ids.length
       const delta = (forced ? 0 : 1) - (removesMore ? 1 : 0)
@@ -1929,6 +2402,7 @@ export class SessionWorkspacePanel implements Component {
         mode: this.options.initialDirectoryChooser === true ? 'choose-directory' : 'browse',
         canAddDirectory: this.host.onAddDirectory !== undefined,
         canNewSession: this.host.onNewSession !== undefined,
+        currentQuietBlankWorkspaceId: view.currentQuietBlankWorkspaceId,
       },
     )
     if (finalRows.length > listCapacity) return
@@ -1957,7 +2431,7 @@ export class SessionWorkspacePanel implements Component {
     const view = this.frameView()
     // The ONE automatic watermark growth happens HERE, on the ORDINARY Browse
     // list, before this frame's rows are decided: the Sessionless Choose
-    // workspace chooser, Search, Peek and the Host editor never move it, and the
+    // workspace chooser, Search, Reader and the Host editor never move it, and the
     // wide layout already charged its global status lines against the pane
     // budget (so only the single column pays `chrome`).
     if (!this.searchMode && !this.chooserMode() && this.focus === 'list' && !this.directoryEntryActive && !this.disposed && this.workspaces.proven) {
@@ -2006,7 +2480,16 @@ export class SessionWorkspacePanel implements Component {
       offset = rebaseOffset(base, selectedIndex, rows.length, capacity)
     }
     offset = Math.min(Math.max(0, offset), Math.max(0, rows.length - 1))
-    const visibleRows = rows.slice(offset)
+    const visibleRows = rows.slice(offset, offset + Math.max(1, budget - lines.length))
+    this.browseIdentityIds = this.collidingIdentityIds(visibleRows.flatMap((entry) => {
+      if (entry.kind !== 'session') return []
+      const row = this.snapshot.rows.find(candidate => candidate.id === entry.sessionId)
+      const fact = view.rowsById.get(entry.sessionId)
+      if (row === undefined || fact === undefined) return []
+      const grouped = this.rowGroupedUnderOfficialWorkspace(entry.workspaceId)
+      const prefix = this.browseRowLayout(row, fact, grouped, width, false, false).titlePrefix
+      return [{ id: entry.sessionId, prefix, title: row.title === undefined ? '' : sanitizedPhysicalLine(row.title) }]
+    }))
     let painted = 0
     for (const entry of visibleRows) {
       if (lines.length >= budget) break
@@ -2046,11 +2529,43 @@ export class SessionWorkspacePanel implements Component {
     }
     if (entry.kind === 'folder') {
       const disclosure = entry.expanded ? color.textDim('▾ ') : color.textDim('▸ ')
-      const suffix = `${entry.current ? ' · Current' : entry.next ? ' · Next' : ''}${entry.needs + entry.working > 0
-        ? ` · ${entry.needs} Needs · ${entry.working} Working`
-        : ''}`
       const label = sanitizedPhysicalLine(`${entry.title} · ${entry.total}`)
-      lines.push(fit(`${marker}${disclosure}${selected ? color.textStrong(label) : color.text(label)}${color.textMuted(suffix)}`, width))
+      const suffix = entry.current ? ' · Current' : entry.next ? ' · Next' : ''
+      // Trustworthy Needs/Working counts are an independent right-hand fact
+      // group, so a long title can never hide a non-zero count. Zero counts are
+      // not facts worth displacing the Folder identity: a healthy 0/0 Folder
+      // omits the whole group, and a mixed positive/zero row drops the zero
+      // segment before the otherwise-fitting label is truncated.
+      const countParts: ReadonlyArray<{ readonly text: string; readonly paint: (text: string) => string; readonly nonzero: boolean }> = [
+        { text: `${entry.needs} Needs`, paint: entry.needs > 0 ? color.warning : color.textMuted, nonzero: entry.needs > 0 },
+        { text: `${entry.working} Working`, paint: entry.working > 0 ? color.primary : color.textMuted, nonzero: entry.working > 0 },
+        { text: `${entry.unread} Unread`, paint: color.textMuted, nonzero: entry.unread > 0 },
+      ]
+      const paintCounts = (parts: readonly typeof countParts[number][]): string =>
+        parts.map(part => part.paint(part.text)).join(color.textMuted(' · '))
+      const bothCounts = paintCounts(countParts)
+      const nonzeroCounts = paintCounts(countParts.filter(part => part.nonzero))
+      const available = Math.max(1, width - 4)
+      const identity = `${label}${suffix}`
+      // Show the zero-bearing pair only when the complete identity still fits;
+      // otherwise a non-zero-only group wins before the label loses its tail.
+      const counts = nonzeroCounts === ''
+        ? ''
+        : visibleWidth(bothCounts) + 2 + visibleWidth(identity) <= available
+          ? bothCounts
+          : nonzeroCounts
+      const identityBudget = Math.max(0, available - (counts === '' ? 0 : visibleWidth(counts) + 2))
+      // Current/Next is a Folder identity fact: reserve it whole before the
+      // mutable title/total tail yields on a narrow row.
+      const suffixWidth = visibleWidth(suffix)
+      const suffixText = suffixWidth <= identityBudget ? color.textMuted(suffix) : ''
+      const labelBudget = Math.max(0, identityBudget - visibleWidth(suffixText))
+      const paintedLabel = truncateToWidth(label, labelBudget, '…', false)
+      const paintedIdentity = `${selected ? color.textStrong(paintedLabel) : color.text(paintedLabel)}${suffixText}`
+      lines.push(fit(
+        `${marker}${disclosure}${padColumn(paintedIdentity, identityBudget)}${counts === '' ? '' : `  ${counts}`}`,
+        width,
+      ))
       // The disclosure owns its two cells; a click on the label only selects.
       if (width > 2) regions.push({ kind: 'folder-toggle', id: entry.workspaceId, xStart: 2, xEnd: Math.min(width - 1, 3), line })
       regions.push({ kind: 'tree-row', id: entry.id, xStart: 0, xEnd: Math.max(0, width - 1), line })
@@ -2058,7 +2573,14 @@ export class SessionWorkspacePanel implements Component {
       return true
     }
     if (entry.kind === 'newSession') {
-      lines.push(fit(`${marker}  ${color.textMuted('+ ')}${selected ? color.textStrong('New session') : color.text('New session')}`, width))
+      // A proved hidden quiet current blank moves its marker onto this EXISTING
+      // action: `+ New session [current]`. The chip is atomic and the action's
+      // real identity/press route is unchanged.
+      const prefix = `${marker}  ${color.textMuted('+ ')}`
+      const chip = entry.current ? color.textMuted(` ${CURRENT_CHIP_TEXT}`) : ''
+      const labelCells = Math.max(0, width - visibleWidth(prefix) - visibleWidth(chip))
+      const label = selected ? color.textStrong('New session') : color.text('New session')
+      lines.push(fit(`${prefix}${truncateToWidth(label, labelCells, '…', false)}${chip}`, width))
       regions.push({ kind: 'tree-row', id: entry.id, xStart: 0, xEnd: Math.max(0, width - 1), line })
       this.lastPaintedTreeIds.push(entry.id)
       return true
@@ -2073,7 +2595,8 @@ export class SessionWorkspacePanel implements Component {
     const row = this.snapshot.rows.find(candidate => candidate.id === entry.sessionId)
     const fact = this.frameView().rowsById.get(entry.sessionId)
     if (row === undefined || fact === undefined) return false
-    lines.push(this.browseRowLine(row, fact, selected, width))
+    const grouped = this.rowGroupedUnderOfficialWorkspace(entry.workspaceId)
+    lines.push(this.browseRowLine(row, fact, grouped, selected, width))
     regions.push({ kind: 'tree-row', id: entry.id, xStart: 0, xEnd: Math.max(0, width - 1), line })
     this.lastPaintedBrowseIds.push(entry.sessionId)
     this.lastPaintedTreeIds.push(entry.id)
@@ -2223,13 +2746,43 @@ export class SessionWorkspacePanel implements Component {
     if (rowBudget <= 0) return { lines: lines.slice(0, budget), regions }
     this.lastPaintedListRows = Math.max(1, rowBudget)
     const rows = this.snapshot.searchResults
-    if (rows.length === 0) return { lines: lines.slice(0, budget), regions }
+    if (rows.length === 0) {
+      // ONE inert fact row, never a fake `result` target. It states exactly the
+      // current stage: roster pending/unavailable/empty, typing not started,
+      // content still pending, or the metadata-only/complete no-match result.
+      const listState = this.snapshot.listState
+      let emptyText: string
+      if (listState === 'loading') {
+        emptyText = 'Loading sessions…'
+      } else if (listState === 'error' || listState === 'unavailable') {
+        emptyText = 'Session list unavailable'
+      } else if (listState === 'empty') {
+        emptyText = 'No readable sessions'
+      } else if (this.searchInput.getValue().trim() === '') {
+        emptyText = 'Type to search sessions and messages'
+      } else if (this.snapshot.searchState === 'loading') {
+        emptyText = 'Searching message content…'
+      } else if (this.snapshot.searchState === 'unavailable' || this.snapshot.searchState === 'error') {
+        emptyText = 'No metadata matches'
+      } else if (this.snapshot.searchState === 'ready') {
+        emptyText = 'No matching sessions'
+      } else {
+        emptyText = 'Type to search sessions and messages'
+      }
+      lines.push(fit(truncateToWidth(color.textDim(sanitizedPhysicalLine(emptyText)), width, '…', false), width))
+      return { lines: lines.slice(0, budget), regions }
+    }
     // The wheel viewport is the real RESULT list: the Search Input and status
     // rows are above it and are never a wheel sink.
     const resultsTop = lines.length
     const selectedIndex = Math.max(0, rows.findIndex(result => result.row.id === this.selectedSearchSessionId))
     this.resultScroll = rebaseOffset(this.resultScroll, selectedIndex, rows.length, rowBudget)
     const visible = rows.slice(this.resultScroll, this.resultScroll + rowBudget)
+    this.searchIdentityIds = this.collidingIdentityIds(visible.map((result) => ({
+      id: result.row.id,
+      prefix: this.searchRowLayout(result, false, width, false).titlePrefix,
+      title: result.row.title === undefined ? '' : sanitizedPhysicalLine(result.row.title),
+    })))
     for (const result of visible) {
       if (lines.length >= budget) break
       regions.push({ kind: 'result', id: result.row.id, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length })
@@ -2240,16 +2793,20 @@ export class SessionWorkspacePanel implements Component {
     return { lines: lines.slice(0, budget), regions }
   }
 
-  /** The wide layout's right-hand read-only preview of the TYPED selection. */
-  private renderPreviewPane(width: number, budget: number): PaneRender {
+  /** The wide layout's right-hand read-only Inspector of the TYPED Session. */
+  private renderPreviewPane(width: number, budget: number, terminalWidth: number): PaneRender {
     const lines: string[] = []
     if (this.searchMode) {
-      const row = this.selectedSearchSessionId === undefined ? undefined : this.rowById(this.selectedSearchSessionId)
-      if (row === undefined) {
+      const result = this.selectedSearchSessionId === undefined
+        ? undefined
+        : this.snapshot.searchResults.find(candidate => candidate.row.id === this.selectedSearchSessionId)
+      if (result === undefined) {
         lines.push(color.textMuted('No result selected'))
         return { lines: lines.slice(0, budget), regions: [] }
       }
-      return { lines: this.sessionPreviewLines(row, this.frameView().rowsById.get(row.id), width).slice(0, budget), regions: [] }
+      // The accepted Host source + excerpt are part of the compact Overview
+      // itself (one provenance, no duplicated preview block).
+      return this.renderInspectorPaneLines(result.row.id, 'search', width, budget, terminalWidth)
     }
     const row = this.selectedBrowseRow()
     if (row === undefined) {
@@ -2324,175 +2881,645 @@ export class SessionWorkspacePanel implements Component {
         return { lines: lines.slice(0, budget), regions: [] }
       }
       case 'session': {
-        const sessionRow = this.rowById(row.sessionId)
-        if (sessionRow === undefined) {
-          lines.push(color.textMuted('Session unavailable'))
-          return { lines: lines.slice(0, budget), regions: [] }
-        }
-        return {
-          lines: this.sessionPreviewLines(sessionRow, this.frameView().rowsById.get(row.sessionId), width).slice(0, budget),
-          regions: [],
-        }
+        return this.renderInspectorPaneLines(row.sessionId, 'browse', width, budget, terminalWidth)
       }
     }
   }
 
-  /** The existing read-only Session preview (one typed Session row). */
-  private sessionPreviewLines(
-    row: SessionBrowserRow,
-    fact: SessionWorkspaceRowFact | undefined,
-    width: number,
-  ): string[] {
-    return [
-      color.textStrong(truncateToWidth(sanitizedPhysicalLine(row.title ?? shortSessionId(row.id)), width, '…', false)),
-      color.textDim(truncateToWidth(sanitizedPhysicalLine(shortSessionId(row.id)), width, '…', false)),
-      color.textMuted(truncateToWidth(fact === undefined ? 'Activity unknown' : this.statusLabel(fact), width, '…', false)),
-      color.textDim(truncateToWidth(`Workspace: ${this.membershipLabel(fact)}`, width, '…', false)),
-      color.textDim(truncateToWidth(`Updated: ${formatSessionAge(row.updatedAt)}`, width, '…', false)),
-      ...(this.snapshot.resumePending
-        ? []
-        : [color.textMuted(truncateToWidth('Space for read-only details', width, '…', false))]),
-    ]
-  }
-
-  /** The read-only Peek body: ONE scrollable plain-text column. The global
-   *  Action Bar is the ONLY exit affordance; the body owns no local action row,
-   *  so the whole budget belongs to the read-only facts. */
-  private renderPeekPane(width: number, budget: number): PaneRender {
-    const peek = this.peek
-    // The Peek body is pinned to its OWN Session id: a roster refresh that
-    // re-anchors the list selection must never swap the visible detail.
-    const row = peek === undefined ? undefined : this.rowById(peek.sessionId)
-    if (peek === undefined || row === undefined) {
-      return { lines: [color.textMuted('Peek closed')].slice(0, budget), regions: [] }
-    }
-    const fact = this.frameView().rowsById.get(row.id)
-    const all = this.peekLines(row, fact, width)
-    const viewport = Math.max(1, budget)
-    const maxScroll = Math.max(0, all.length - viewport)
-    peek.scrollRow = Math.min(Math.max(0, peek.scrollRow), maxScroll)
-    const lines = all.slice(peek.scrollRow, peek.scrollRow + viewport)
-    // The page keys use the REAL painted row count: a short Peek never pages
-    // past its own content and a full one never skips a row.
-    this.lastPaintedListRows = Math.max(1, lines.length)
-    // Only the ACTUAL pinned-body rows accept the wheel; padding/status/bar
-    // cells stay inert.
-    return {
-      lines: lines.slice(0, budget),
-      regions: this.wheelZoneRegions('wheel-peek', 0, lines.length, width),
-    }
-  }
-
-  private peekLines(
-    row: SessionBrowserRow,
-    fact: SessionWorkspaceRowFact | undefined,
-    width: number,
-  ): string[] {
-    const line = (label: string, value: string, kind: 'text' | 'dim' | 'muted' = 'text'): string => {
-      const painted = `${color.textDim(`${label}:`)} ${kind === 'text' ? color.text(value) : kind === 'dim' ? color.textDim(value) : color.textMuted(value)}`
-      return fit(painted, width)
-    }
-    const lines: string[] = []
-    const title = row.title === undefined || row.title === '' ? '(untitled)' : sanitizedPhysicalLine(row.title)
-    lines.push(color.textStrong(truncateToWidth(`Peek · ${sanitizedPhysicalLine(shortSessionId(row.id))}`, width, '…', false)))
-    lines.push(line('Title', title))
-    lines.push(line('Session ID', sanitizedPhysicalLine(row.id), 'dim'))
-    lines.push(line('Workspace', this.membershipLabel(fact)))
-    // `row.cwd` is the immutable Session-header creation directory, NOT the
-    // Session's current working directory and NOT a Workspace identity.
-    lines.push(line('Created in', row.cwd === undefined ? 'Unknown' : sanitizedPhysicalLine(row.cwd), 'dim'))
-    lines.push(line('Preset', row.preset === undefined ? 'Unknown' : sanitizedPhysicalLine(row.preset)))
-    lines.push(line('Updated', formatSessionAge(row.updatedAt), 'dim'))
-    lines.push(line('Running', fact?.running === true ? 'Yes' : fact?.running === false ? 'No' : 'Unknown'))
-    lines.push(line('Pending', fact === undefined ? 'Unknown' : SESSION_PENDING_LABEL[fact.pending]))
-    lines.push(line('Source', fact === undefined ? 'unknown' : SESSION_SOURCE_LABEL[fact.source], 'dim'))
-    const snippet = this.searchMode
-      ? this.snapshot.searchResults.find(result => result.row.id === row.id)?.snippet
+  /** The shared display view of ONE admitted Inspector target. The row comes
+   *  from the SAME accepted Browse roster/Search results the selection uses, and
+   *  a cut for another id is never presented as this target's data. */
+  private inspectorViewFor(sessionId: string, origin: 'browse' | 'search'): SessionInspectorView | undefined {
+    const result = origin === 'search'
+      ? this.snapshot.searchResults.find(candidate => candidate.row.id === sessionId)
       : undefined
-    if (snippet !== undefined) lines.push(line('Content hit', `…${sanitizedPhysicalLine(snippet)}…`, 'dim'))
+    const row = result?.row
+      ?? (origin === 'browse' ? this.snapshot.rows.find(candidate => candidate.id === sessionId) : undefined)
+    if (row === undefined) return undefined
+    if (origin === 'browse' && !this.frameView().listIds.includes(sessionId)) return undefined
+    return buildSessionInspectorView({
+      row,
+      fact: this.frameView().rowsById.get(sessionId),
+      inspector: this.snapshot.inspector?.sessionId === sessionId ? this.snapshot.inspector : undefined,
+      workspaces: this.workspaceFacts(),
+      workspaceBaselineProven: this.workspaces.proven,
+      currentSessionId: this.options.currentSessionId,
+      ...(result === undefined
+        ? {}
+        : { excerpt: { source: result.source, ...(result.snippet === undefined ? {} : { snippet: result.snippet }) } }),
+    })
+  }
+
+  /** The ONE fixed status sentence of a loading/refreshing/failed Inspector. */
+  private inspectorNotice(view: SessionInspectorView, width: number): string {
+    const text = truncateToWidth(view.notice, width, '…', false)
+    return view.state === 'error' ? color.error(text) : color.textMuted(text)
+  }
+
+  /** Paint one fact block: its muted label then the complete wrapped value.
+   *  Every physical line keeps the semantic fact token and its own offset. */
+  private inspectorFactBlock(fact: SessionInspectorFact, token: string, width: number): InspectorReadingLine[] {
+    const label = truncateToWidth(fact.label, Math.max(1, width - 2), '…', false)
+    const labelCells = visibleWidth(label)
+    const valueWidth = Math.max(1, width - labelCells - 1)
+    const wrapped = wrapTextWithAnsi(fact.value, valueWidth)
+    if (wrapped.length === 0) {
+      return [{ text: fit(color.textMuted(label), width), token, offset: 0 }]
+    }
+    return wrapped.map((line, index) => ({
+      text: index === 0
+        ? fit(`${color.textMuted(label)} ${color.text(line)}`, width)
+        : fit(`${' '.repeat(labelCells + 1)}${color.text(line)}`, width),
+      token,
+      offset: index,
+    }))
+  }
+
+  /** Paint a group's facts one per row, or two COMPLETE facts side by side when
+   *  both fit their half untouched; a fact that must wrap takes the full width. */
+  private inspectorFactLines(
+    facts: readonly SessionInspectorFact[],
+    groupId: string,
+    width: number,
+    twoPerRow: boolean,
+  ): InspectorReadingLine[] {
+    const block = (fact: SessionInspectorFact): InspectorReadingLine[] =>
+      this.inspectorFactBlock(fact, `${groupId}/${fact.label}`, width)
+    if (!twoPerRow) return facts.flatMap(block)
+    const lines: InspectorReadingLine[] = []
+    const half = Math.max(1, Math.floor((width - 3) / 2))
+    for (let index = 0; index < facts.length; index += 2) {
+      const first = facts[index]!
+      const second = facts[index + 1]
+      if (second === undefined) {
+        lines.push(...block(first))
+        continue
+      }
+      const left = this.inspectorFactBlock(first, `${groupId}/${first.label}`, half)
+      const right = this.inspectorFactBlock(second, `${groupId}/${second.label}`, half)
+      if (left.length === 1 && right.length === 1) {
+        lines.push({
+          text: `${padColumn(left[0]!.text, half)}   ${right[0]!.text}`,
+          token: left[0]!.token,
+          offset: 0,
+        })
+        continue
+      }
+      lines.push(...block(first))
+      lines.push(...block(second))
+    }
     return lines
   }
 
-  private rowById(sessionId: string): SessionBrowserRow | undefined {
-    return this.snapshot.rows.find(row => row.id === sessionId)
-      ?? this.snapshot.searchResults.find(result => result.row.id === sessionId)?.row
-  }
-
-  /** The ONE truthful status text of one classified row. */
-  private statusLabel(fact: SessionWorkspaceRowFact): string {
-    return workspaceRowStatusLabel(fact)
-  }
-
-  private membershipLabel(fact: SessionWorkspaceRowFact | undefined): string {
-    if (fact === undefined) return 'Unknown'
-    switch (fact.membership.kind) {
-      case 'unknown':
-        return 'Unknown'
-      case 'unassigned':
-        return 'Unassigned'
-      case 'ambiguous':
-        return `Ambiguous (${fact.membership.workspaceIds.map(id => sanitizedPhysicalLine(id)).join(', ')})`
-      case 'assigned':
-        // The official Workspace id is the authoritative identity; the Host
-        // title is display text that may repeat or be empty. Peek/preview keep
-        // the FULL sanitized id so the read-only identity is unambiguous.
-        return fact.membership.workspaceIds
-          .map(id => {
-            const title = sanitizedPhysicalLine(this.workspaces.byId.get(id)?.title ?? '')
-            return `${title === '' ? 'Workspace' : title} (${sanitizedPhysicalLine(id)})`
+  /** The complete reading lines of the shared Inspector groups. */
+  private inspectorGroupLines(
+    groups: readonly SessionInspectorGroup[],
+    width: number,
+    twoPerRow: boolean,
+    includeExcerpt: boolean,
+  ): InspectorReadingLine[] {
+    const lines: InspectorReadingLine[] = []
+    for (const group of groups) {
+      if (group.id === 'excerpt' && !includeExcerpt) continue
+      lines.push({
+        text: color.textMuted(truncateToWidth(group.head, width, '…', false)),
+        token: `${group.id}/@head`,
+        offset: 0,
+      })
+      if (group.prose === true) {
+        for (const fact of group.facts) {
+          const token = `${group.id}/${fact.label}`
+          lines.push({ text: color.textDim(truncateToWidth(fact.label, width, '…', false)), token, offset: 0 })
+          const wrapped = wrapTextWithAnsi(fact.value, Math.max(1, width))
+          wrapped.forEach((line, index) => {
+            lines.push({
+              text: color.text(truncateToWidth(line, width, '…', false)),
+              token,
+              offset: index + 1,
+            })
           })
-          .join(' · ')
+        }
+        continue
+      }
+      lines.push(...this.inspectorFactLines(group.facts, group.id, width, twoPerRow))
+    }
+    return lines
+  }
+
+  /** Resolve a semantic anchor against the newly projected lines. An exact fact
+   *  wins; a removed fact falls back to the same group, then to the same
+   *  ordinal reading position. The result is always clamped to the real body. */
+  private inspectorReadingStart(
+    anchor: InspectorReadingAnchor | undefined,
+    lines: readonly InspectorReadingLine[],
+    bodyRows: number,
+  ): number {
+    if (lines.length === 0 || bodyRows <= 0) return 0
+    const max = Math.max(0, lines.length - bodyRows)
+    if (anchor === undefined) return 0
+    if (anchor.ordinal === Number.MAX_SAFE_INTEGER) return max
+    const exact = lines.findIndex(line => line.token === anchor.token)
+    if (exact >= 0) {
+      const tokenLines = lines.filter(line => line.token === anchor.token).length
+      const offset = Math.min(Math.max(0, anchor.offset), Math.max(0, tokenLines - 1))
+      return Math.min(exact + offset, max)
+    }
+    const group = anchor.token.split('/')[0]
+    const sibling = group === undefined || group === ''
+      ? -1
+      : lines.findIndex(line => line.token.startsWith(`${group}/`))
+    if (sibling >= 0) return Math.min(sibling, max)
+    return Math.min(Math.max(0, anchor.ordinal), max)
+  }
+
+  private inspectorAnchorAt(
+    lines: readonly InspectorReadingLine[],
+    index: number,
+  ): InspectorReadingAnchor | undefined {
+    const line = lines[Math.max(0, Math.min(index, lines.length - 1))]
+    return line === undefined ? undefined : { token: line.token, offset: line.offset, ordinal: Math.max(0, index) }
+  }
+
+  /** The inline right-pane OVERVIEW: a FIXED identity/status region plus the
+   *  SAME compact summary groups both renderers consume. It is passive: the list
+   *  keeps keyboard focus and the right pane owns no scrollport/anchor. */
+  private renderInspectorPaneLines(
+    sessionId: string,
+    origin: 'browse' | 'search',
+    width: number,
+    budget: number,
+    terminalWidth: number,
+  ): PaneRender {
+    const view = this.inspectorViewFor(sessionId, origin)
+    if (view === undefined) {
+      return { lines: [color.textMuted(fit('Session unavailable', width))].slice(0, budget), regions: [] }
+    }
+    // The identity/status/freshness/notice budget is FIXED by geometry, not by
+    // data state: a loading update never steals the fact rows or changes the
+    // list/right split.
+    const fixed = [
+      fit(color.textMuted('Overview'), width),
+      fit(color.textStrong(truncateToWidth(view.title, width, '…', false)), width),
+      fit(color.textDim(truncateToWidth(`${view.shortId} · ${view.stateLabel}`, width, '…', false)), width),
+      fit(color.textDim(truncateToWidth(view.freshness, width, '…', false)), width),
+      fit(view.notice === ''
+        ? color.textMuted(truncateToWidth('Read-only statistics', width, '…', false))
+        : this.inspectorNotice(view, width), width),
+    ]
+    const bodyBudget = Math.max(0, budget - fixed.length)
+    const body = bodyBudget <= 0
+      ? []
+      : this.compactSummaryLines(view.summaryGroups, width, terminalWidth >= WIDE_TWO_FACT_MIN_COLUMNS, bodyBudget)
+    this.lastPaintedInlineInspectorSessionId = sessionId
+    return {
+      lines: [...fixed, ...body.map(line => line.text)].slice(0, budget),
+      regions: [],
     }
   }
 
-  private browseRowLine(row: SessionBrowserRow, fact: SessionWorkspaceRowFact, selected: boolean, width: number): string {
-    const current = row.id === this.options.currentSessionId
-    const marker = selected ? color.primary('> ') : '  '
-    const currentMark = current ? color.success('● ') : ''
-    const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
-    const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
-    const status = this.statusLabel(fact)
-    const paintedStatus = fact.priority === 'needs' || fact.pending === 'unverified'
-      ? color.textStrong(status)
-      : color.textMuted(status)
-    const meta = [
-      status === '' ? undefined : paintedStatus,
-      color.textMuted(formatSessionAge(row.updatedAt)),
-      color.textDim(workspaceKey(row.cwd)),
-    ].filter((part): part is string => part !== undefined).join(color.textMuted(' · '))
-    // A Session is painted as a CHILD of its Folder: the fixed `> ` gutter stays
-    // in the tree root column while the bullet, the identity and the meta all
-    // start two cells further right. The row's own columns shrink by exactly
-    // that indentation, so the metadata still cannot overflow the pane.
-    const columns = rowColumns(identityWidth(shortId, title), Math.max(1, width - SESSION_TREE_INDENT))
-    const label = truncateToWidth(identityText(shortId, title, selected), columns.identity, '…', false)
-    const secondary = columns.meta > 0 ? truncateToWidth(meta, columns.meta, '…', false) : ''
-    return fit(
-      `${marker}${' '.repeat(SESSION_TREE_INDENT)}${currentMark}${padColumn(label, columns.identity)}${secondary === '' ? '' : `  ${secondary}`}`,
-      width,
-    )
+  /** The bounded compact Overview lines: group heads plus their real facts, in
+   *  P0->P3 order. The accepted Search excerpt is capped at three content lines;
+   *  everything else is the shared summary projection. */
+  private compactSummaryLines(
+    groups: readonly SessionInspectorGroup[],
+    width: number,
+    twoPerRow: boolean,
+    bodyBudget: number,
+  ): InspectorReadingLine[] {
+    const lines: InspectorReadingLine[] = []
+    for (const group of groups) {
+      if (lines.length >= bodyBudget) break
+      // A non-prose group head without one real value is an orphan; withhold
+      // the heading rather than paint a misleading section label. When only a
+      // single row remains, paint its first real fact without the heading; the
+      // prose Match head is itself the accepted source fact and may stand alone.
+      if (group.prose !== true && bodyBudget - lines.length < 2) {
+        const first = this.inspectorFactLines(group.facts, group.id, width, twoPerRow)[0]
+        if (first !== undefined && lines.length < bodyBudget) lines.push(first)
+        break
+      }
+      lines.push({
+        text: color.textMuted(truncateToWidth(group.head, width, '…', false)),
+        token: `${group.id}/@head`,
+        offset: 0,
+      })
+      if (group.prose === true) {
+        for (const fact of group.facts) {
+          if (bodyBudget - lines.length < 2) break
+          const wrapped = wrapTextWithAnsi(fact.value, Math.max(1, width))
+          const shown = wrapped.slice(0, 3)
+          lines.push({ text: color.textDim(truncateToWidth(fact.label, width, '…', false)), token: `${group.id}/${fact.label}`, offset: 0 })
+          shown.forEach((line, index) => {
+            if (lines.length >= bodyBudget) return
+            const text = index === shown.length - 1 && wrapped.length > shown.length
+              ? `${truncateToWidth(line, Math.max(0, width - 1), '', false)}…`
+              : truncateToWidth(line, width, '…', false)
+            lines.push({ text: color.text(text), token: `${group.id}/${fact.label}`, offset: index + 1 })
+          })
+        }
+        continue
+      }
+      for (const line of this.inspectorFactLines(group.facts, group.id, width, twoPerRow)) {
+        if (lines.length >= bodyBudget) break
+        lines.push(line)
+      }
+    }
+    return lines
   }
 
-  private searchRowLine(result: SessionBrowserSearchResult, selected: boolean, width: number): string {
+  /** The full-width Inspector page: fixed identity/status lines and the ONE
+   *  scrollable reading body. The header/action bar stay the shared surface. */
+  private renderInspectorPage(width: number, budget: number): PaneRender {
+    const page = this.inspectorPage
+    if (page === undefined || budget <= 0) return { lines: [], regions: [] }
+    const view = this.inspectorViewFor(page.sessionId, page.origin)
+    if (view === undefined) {
+      return { lines: [color.textMuted(fit('Session unavailable', width))].slice(0, budget), regions: [] }
+    }
+    const suffix = ` · ${view.stateLabel}`
+    const titleBudget = Math.max(1, width - visibleWidth(suffix))
+    const identity = `${color.textStrong(truncateToWidth(view.title, titleBudget, '…', false))}${color.textMuted(truncateToWidth(suffix, width, '…', false))}`
+    // The full-width page is the complete identity reading: the complete
+    // official Host id wraps onto real rows instead of being silently cut. The
+    // inline pane keeps the short id.
+    const idPrefix = 'ID '
+    const idIndent = ' '.repeat(visibleWidth(idPrefix))
+    const idLines = wrapTextWithAnsi(view.fullId, Math.max(1, width - visibleWidth(idPrefix)))
+    const fixed: string[] = [
+      fit(identity, width),
+      ...idLines.map((line, index) => fit(
+        `${index === 0 ? color.textDim(idPrefix) : idIndent}${color.text(line)}`,
+        width,
+      )),
+    ]
+    // Decoration yields to the reading. Keep at least one fact row whenever the
+    // remaining geometry can hold it; a short page still paints identity+Back.
+    const remaining = budget - fixed.length
+    if (remaining >= 3) {
+      fixed.push(fit(color.textDim(truncateToWidth(view.freshness, width, '…', false)), width))
+      fixed.push(fit(view.notice === ''
+        ? color.textMuted(truncateToWidth('Read-only Inspector', width, '…', false))
+        : this.inspectorNotice(view, width), width))
+    } else if (remaining >= 2 && view.notice !== '') {
+      fixed.push(fit(this.inspectorNotice(view, width), width))
+    }
+    const fixedShown = fixed.slice(0, budget)
+    // The page's real object identity is painted: from here its body target is
+    // reportable. A 0/1-row frame never reaches this method.
+    this.inspectorPagePainted = true
+    const bodyBudget = Math.max(0, budget - fixedShown.length)
+    // A one-line notice is fully present in the fixed row above; only a notice
+    // that had to be summarized (or cut) is ALSO painted in full inside the
+    // scrollable body, so the safe reason is never lost.
+    const noticeLines = view.notice === ''
+      ? []
+      : wrapTextWithAnsi(sanitizedPhysicalLine(view.notice), Math.max(1, width))
+    const all: InspectorReadingLine[] = bodyBudget <= 0
+      ? []
+      : [
+          ...(noticeLines.length <= 1
+            ? []
+            : noticeLines.map((line, index) => ({
+                text: color.text(truncateToWidth(line, width, '…', false)),
+                token: 'notice/@message',
+                offset: index,
+              }))),
+          ...this.inspectorGroupLines(view.groups, width, width >= WIDE_TWO_FACT_MIN_COLUMNS, true),
+        ]
+    const start = this.inspectorReadingStart(page.anchor, all, bodyBudget)
+    const body = all.slice(start, start + bodyBudget)
+    if (body.length > 0) page.anchor = this.inspectorAnchorAt(all, start)
+    this.lastInspectorPageLines = all
+    this.lastInspectorPageBodyRows = Math.min(bodyBudget, all.length)
+    this.lastPaintedListRows = Math.max(1, body.length)
+    this.inspectorScrollPainted = body.length > 0
+    const regions: HitRegion[] = body.length === 0
+      ? []
+      : this.wheelZoneRegions('wheel-inspector', fixedShown.length, fixedShown.length + body.length, width)
+    return {
+      lines: [...fixedShown, ...body.map(line => line.text)].slice(0, budget),
+      regions,
+    }
+  }
+
+  /** The Reader's ONE scrollable body. The global Action Bar is the only exit
+   *  affordance; the body owns no local action row. Only a `ready` document
+   *  registers a wheel target, and only for the physical rows it really paints. */
+  private renderReaderPane(width: number, budget: number): PaneRender {
+    if (budget <= 0) return { lines: [], regions: [] }
+    const reader = this.reader
+    if (reader === undefined) {
+      return { lines: [color.textMuted(fit('Transcript closed', width))].slice(0, budget), regions: [] }
+    }
+    if (reader.state.kind !== 'ready') {
+      this.lastPaintedListRows = 1
+      return { lines: this.readerStatusLines(reader.state, width, budget), regions: [] }
+    }
+    let all: string[]
+    try {
+      all = reader.state.document.render(width)
+    } catch (error) {
+      reader.state = { kind: 'error', message: sanitizedPhysicalLine(safeErrorMessage(error)) }
+      return this.renderReaderPane(width, budget)
+    }
+    if (all.length > SESSION_READER_MAX_RENDERED_ROWS) {
+      reader.state = { kind: 'too-large' }
+      return this.renderReaderPane(width, budget)
+    }
+    const viewport = Math.max(1, Math.min(budget, Math.max(1, all.length)))
+    const maxScroll = Math.max(0, all.length - viewport)
+    reader.scrollRow = Math.min(Math.max(0, reader.scrollRow), maxScroll)
+    const lines = all.slice(reader.scrollRow, reader.scrollRow + viewport)
+    // Page keys and the wheel use the REAL painted body height: a short document
+    // never pages past its own last row and a full one never skips a row.
+    this.lastPaintedListRows = Math.max(1, lines.length)
+    return {
+      lines: lines.slice(0, budget),
+      regions: this.wheelZoneRegions('wheel-reader', 0, lines.length, width),
+    }
+  }
+
+  private readerStatusLines(
+    state: Exclude<SessionTranscriptReader['state'], { readonly kind: 'ready' }>,
+    width: number,
+    budget: number,
+  ): string[] {
+    const wrap = (text: string, paint: (line: string) => string): string[] =>
+      wrapTextWithAnsi(sanitizedPhysicalLine(text), Math.max(1, width)).map(paint)
+    switch (state.kind) {
+      case 'loading':
+        return wrap('Reading committed transcript…', color.textDim).slice(0, budget)
+      case 'none':
+        return wrap('No committed transcript found for this Session.', color.textDim).slice(0, budget)
+      case 'unavailable':
+        return wrap('Committed transcript unavailable.', color.textDim).slice(0, budget)
+      case 'too-large':
+        return [
+          ...wrap('Transcript too large to display here. No content was truncated.', color.error),
+          ...(budget >= 2
+            ? wrap('Open the Session explicitly before using /transcript to save it.', color.textMuted)
+            : []),
+        ].slice(0, budget)
+      case 'error': {
+        // Bound the projected summary BEFORE wrapping. A non-official HTTP 500
+        // can carry a very long body; wrapping it in full would mint thousands
+        // of invisible styled rows only to slice them away.
+        const summary = truncateToWidth(
+          `Transcript read failed: ${state.message}`,
+          Math.max(1, width * SESSION_READER_ERROR_SUMMARY_LINES),
+          '…',
+          false,
+        )
+        return wrapTextWithAnsi(summary, Math.max(1, width)).map(color.error).slice(0, budget)
+      }
+    }
+  }
+
+  /** The compact row's fixed status group. `workspaceRowStatusLabel` stays the
+   *  ONE wording authority; only the verbose `Pending · not actionable here`
+   *  phrase is shortened here. */
+  private browseStatusParts(fact: SessionWorkspaceRowFact): {
+    readonly primary: string
+    readonly secondary?: string
+    readonly compact?: string
+  } | undefined {
+    if (fact.priority === 'needs') {
+      const type = fact.pending === 'question' ? 'Question'
+        : fact.pending === 'approval' ? 'Approval'
+          : fact.pending === 'plan-review' ? 'Plan review'
+            : fact.pending === 'late-answer' ? 'Late answer'
+              : 'Unknown'
+      const working = fact.running === true || (fact.childRunning ?? 0) > 0
+      const secondary = working ? this.workingStatusText(fact.childRunning) : undefined
+      return {
+        primary: color.warning(`‣ Needs attention · ${type}`),
+        ...(secondary === undefined ? {} : { secondary: color.primary(secondary) }),
+        compact: color.warning(`‣ Needs: ${type}`),
+      }
+    }
+    if (fact.priority === 'working') {
+      const count = fact.childRunning ?? 0
+      return {
+        primary: color.primary('‣ Working'),
+        ...(count > 0 ? { secondary: color.primary(`${count} running ${count === 1 ? 'child' : 'children'}`) } : {}),
+        compact: color.primary(count > 0 ? `‣ Working · ${count} ${count === 1 ? 'child' : 'children'}` : '‣ Working'),
+      }
+    }
+    if (fact.priority === 'unread') {
+      return {
+        primary: color.textMuted('‣ Completed · unread'),
+        compact: color.textMuted('‣ Unread'),
+      }
+    }
+    if (fact.pending === 'unverified') {
+      return {
+        primary: color.textDim('‣ Pending unverified'),
+        compact: color.textDim('‣ Pending unverified'),
+      }
+    }
+    return undefined
+  }
+
+  private workingStatusText(childRunning: number | undefined): string {
+    const count = childRunning ?? 0
+    return count > 0 ? `Working · ${count} running ${count === 1 ? 'child' : 'children'}` : 'Working'
+  }
+
+  /** Whether the row is painted as a CHILD of a real official Workspace. Only
+   *  then is its cwd redundant; flat fallback, synthetic groups and Search keep
+   *  their real path hint. */
+  private rowGroupedUnderOfficialWorkspace(workspaceId: string): boolean {
+    return this.workspaces.proven && this.workspaces.byId.has(workspaceId)
+  }
+
+  /** The visible-title collisions of the REAL painted set. A row whose visible
+   *  title prefix equals another painted row keeps its short id; every other
+   *  row is title-first. One pass, no persistent map and no render IO. */
+  private collidingIdentityIds(entries: readonly { readonly id: string; readonly prefix: string; readonly title?: string }[]): ReadonlySet<string> {
+    const groups = new Map<string, string[]>()
+    const add = (key: string, id: string): void => {
+      if (key === '') return
+      const group = groups.get(key) ?? []
+      group.push(id)
+      groups.set(key, group)
+    }
+    for (const entry of entries) {
+      add(`prefix:${entry.prefix}`, entry.id)
+      // Two exact same titles collide even when a variable source/status width
+      // makes their painted prefix lengths differ. This is the identity fact,
+      // not a second layout solver.
+      if (entry.title !== undefined && entry.title.trim() !== '') add(`title:${entry.title}`, entry.id)
+    }
+    const collisions = new Set<string>()
+    for (const ids of groups.values()) {
+      if (ids.length < 2) continue
+      for (const id of ids) collisions.add(id)
+    }
+    return collisions
+  }
+
+  /** Compose ONE browse Session row. The title owns the identity slot first;
+   *  the current chip and the necessary short id stay whole. A grouped official
+   *  child never repeats its Workspace path; age/cwd and the status group yield
+   *  before the title is cut to a useless prefix. */
+  private browseRowLayout(
+    row: SessionBrowserRow,
+    fact: SessionWorkspaceRowFact,
+    grouped: boolean,
+    width: number,
+    showId: boolean,
+    selected: boolean,
+  ): { readonly line: string; readonly titlePrefix: string } {
+    const current = row.id === this.options.currentSessionId
+    const marker = selected ? color.primary('> ') : '  '
+    const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
+    const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
+    const titled = title !== undefined && title.trim() !== ''
+    const contentWidth = Math.max(1, width - 2 - SESSION_TREE_INDENT)
+    const age = color.textMuted(formatSessionAge(row.updatedAt))
+    const cwd = grouped ? undefined : color.textDim(workspaceKey(row.cwd))
+    const baseIdentity = (titled ? visibleWidth(title) : visibleWidth(shortId))
+      + (showId && titled ? 2 + visibleWidth(shortId) : 0)
+      + (current ? CURRENT_CHIP_CELLS : 0)
+    const status = this.browseStatusParts(fact)
+    if (status === undefined) {
+      const meta = [age, ...(cwd === undefined ? [] : [cwd])].join(color.textMuted(' · '))
+      const metaCells = visibleWidth(meta)
+      if (metaCells > 0 && baseIdentity + 2 + metaCells <= contentWidth) {
+        const identityBudget = contentWidth - 2 - metaCells
+        const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+        return {
+          line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${padColumn(identity, identityBudget)}  ${meta}`, width),
+          titlePrefix: identityTitlePrefix(title, shortId, identityBudget, current),
+        }
+      }
+      return {
+        line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
+        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
+      }
+    }
+    // The status group is reserved WHOLE at the right edge before the identity
+    // is laid out: key status and the current chip outrank the title tail. The
+    // title gets the remaining cells (a long title yields), and age/cwd only
+    // use cells left after the real identity. A collision id is part of that
+    // identity reservation, never an optional afterthought.
+    const full = status.secondary === undefined
+      ? status.primary
+      : `${status.primary}${color.textMuted(' · ')}${status.secondary}`
+    const idCells = showId && titled ? 2 + visibleWidth(shortId) : 0
+    const chipCells = current ? CURRENT_CHIP_CELLS : 0
+    const minimumTitle = titled ? Math.min(visibleWidth(title), MIN_TITLE_CELLS) : Math.min(visibleWidth(shortId), 1)
+    const candidates = [
+      full,
+      ...(status.compact === undefined || status.compact === full ? [] : [status.compact]),
+      ...(status.primary === full ? [] : [status.primary]),
+    ]
+    const fitsWith = (identityCells: number): string | undefined =>
+      candidates.find((text) => visibleWidth(text) + 2 + identityCells <= contentWidth)
+    // Prefer a recognisable title, but a key status never disappears merely to
+    // keep more title cells: retry with the smallest truthful identity.
+    const statusText = fitsWith(idCells + chipCells + minimumTitle)
+      ?? fitsWith(idCells + chipCells + 1)
+      // Extreme combined current+collision+status grant: preserve the key
+      // status/current chip and a readable title; the complete ID remains in
+      // the existing F2/Details reading. Disambiguation yields before status.
+      ?? fitsWith(chipCells + 1)
+    const identityBudget = statusText === undefined
+      ? contentWidth
+      : Math.max(0, contentWidth - visibleWidth(statusText) - 2)
+    let identityCellsBudget = identityBudget
+    let tail = ''
+    const identityFull = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+    let room = identityBudget - visibleWidth(identityFull)
+    for (const factText of [age, ...(cwd === undefined ? [] : [cwd])]) {
+      const cost = 3 + visibleWidth(factText)
+      if (cost > room) continue
+      tail = `${tail}${color.textMuted(' · ')}${factText}`
+      room -= cost
+    }
+    identityCellsBudget = Math.max(0, identityBudget - visibleWidth(tail))
+    const identity = composeIdentity(title, shortId, identityCellsBudget, { selected, showId, current })
+    const left = `${identity}${tail}`
+    return {
+      line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${padColumn(left, identityBudget)}${statusText === undefined ? '' : `  ${statusText}`}`, width),
+      titlePrefix: identityTitlePrefix(title, shortId, identityCellsBudget, current),
+    }
+  }
+
+  private browseRowLine(row: SessionBrowserRow, fact: SessionWorkspaceRowFact, grouped: boolean, selected: boolean, width: number): string {
+    return this.browseRowLayout(row, fact, grouped, width, this.browseIdentityIds.has(row.id), selected).line
+  }
+
+  /** Compose ONE Search result row with the SAME title-first identity. The
+   *  accepted Host source word and a bounded excerpt stay real facts; the
+   *  excerpt yields whole before identity/source. */
+  private searchRowLayout(
+    result: SessionBrowserSearchResult,
+    selected: boolean,
+    width: number,
+    showId: boolean,
+  ): { readonly line: string; readonly titlePrefix: string } {
     const row = result.row
     const current = row.id === this.options.currentSessionId
     const marker = selected ? color.primary('> ') : '  '
-    const currentMark = current ? color.success('● ') : ''
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
     const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
-    const source = result.source === 'Both' ? 'metadata+content' : result.source.toLowerCase()
-    const meta = [
-      color.textMuted(`${source} · ${formatSessionAge(row.updatedAt)}`),
-      color.textDim(workspaceKey(row.cwd)),
-    ].join(color.textMuted(' · '))
-    const snippet = result.snippet === undefined ? '' : ` · …${sanitizedPhysicalLine(result.snippet)}…`
-    const columns = rowColumns(identityWidth(shortId, title), width)
-    const label = truncateToWidth(identityText(shortId, title, selected), columns.identity, '…', false)
-    const secondary = columns.meta > 0 ? truncateToWidth(`${meta}${snippet}`, columns.meta, '…', false) : ''
-    return fit(
-      `${marker}${currentMark}${padColumn(label, columns.identity)}${secondary === '' ? '' : `  ${secondary}`}`,
-      width,
-    )
+    const titled = title !== undefined && title.trim() !== ''
+    const contentWidth = Math.max(1, width - 2)
+    const source = result.source
+    const idCells = showId && titled ? 2 + visibleWidth(shortId) : 0
+    const chipCells = current ? CURRENT_CHIP_CELLS : 0
+    const minimumTitle = titled ? 1 : Math.min(visibleWidth(shortId), 1)
+    const fixedIdentity = idCells + chipCells + minimumTitle
+    const sourcePrefix = `  ${color.textDim(source)}`
+    const sourceCells = visibleWidth(sourcePrefix)
+    // The source word is a required accepted fact; a long title/excerpt yields
+    // before it. Only an actual extreme-width impossibility drops the source.
+    if (sourceCells + fixedIdentity > contentWidth) {
+      return {
+        line: fit(`${marker}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
+        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
+      }
+    }
+    if (result.snippet === undefined) {
+      // Metadata-only Search never reserves a nonexistent excerpt. The source
+      // word is whole; age/cwd use only cells left after the real identity.
+      const identityBudget = contentWidth - sourceCells
+      const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+      const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
+      const meta = [color.textMuted(formatSessionAge(row.updatedAt))]
+      if (row.cwd !== undefined) meta.push(color.textDim(workspaceKey(row.cwd)))
+      let extra = ''
+      let room = identityBudget - visibleWidth(identity)
+      for (const factText of meta) {
+        const cost = 3 + visibleWidth(factText)
+        if (cost > room) continue
+        extra += `${color.textMuted(' · ')}${factText}`
+        room -= cost
+      }
+      return {
+        line: fit(`${marker}${identity}${sourcePrefix}${extra}`, width),
+        titlePrefix,
+      }
+    }
+    // Content Search reserves a readable excerpt when the row has room, but
+    // never at the cost of the source or the necessary collision id.
+    const excerptReserve = 8
+    const canReserveExcerpt = contentWidth >= sourceCells + fixedIdentity + 1 + 2 + excerptReserve
+    const identityBudget = contentWidth - sourceCells - (canReserveExcerpt ? 2 + excerptReserve : 0)
+    const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+    const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
+    const snippet = sanitizedPhysicalLine(result.snippet)
+    const excerptCells = Math.max(0, contentWidth - sourceCells - visibleWidth(identity) - 2)
+    let line = excerptCells > 0 ? `${marker}${identity}${sourcePrefix}${color.textMuted(' · ')}` : `${marker}${identity}${sourcePrefix}`
+    if (excerptCells > 0) {
+      line += color.textMuted(`…${truncateToWidth(snippet, excerptCells, '', false)}…`)
+    }
+    return { line: fit(line, width), titlePrefix }
+  }
+
+  private searchRowLine(result: SessionBrowserSearchResult, selected: boolean, width: number): string {
+    return this.searchRowLayout(result, selected, width, this.searchIdentityIds.has(result.row.id)).line
   }
 
   /** The ONE status projection shared by every mode. Never a fabricated
@@ -2516,12 +3543,18 @@ export class SessionWorkspacePanel implements Component {
     if (this.newSessionPending !== undefined) push('Starting session…')
     if (this.statusMessage !== undefined) push(this.statusMessage)
     if (snapshot.listState === 'error') {
+      // A real roster failure keeps its diagnostic reason even in Search; the
+      // search pane states the one non-interactive "session list unavailable"
+      // fact. Routine loading/unavailable/empty are owned by the Search empty
+      // state below, so they are never duplicated as a second status row.
       push(`session listing failed: ${sanitizedPhysicalLine(snapshot.listError ?? 'unknown error')}`, 'error')
-    } else if (snapshot.listState === 'unavailable') {
+    } else if (!this.searchMode && snapshot.listState === 'unavailable') {
       push('session persistence unavailable')
-    } else if (snapshot.listState === 'empty') {
+    } else if (!this.searchMode && snapshot.listState === 'empty') {
       push('No readable sessions')
-    } else if (snapshot.listState === 'loading') {
+    } else if (!this.searchMode && snapshot.listState === 'ready' && this.visibleSessionCount() === 0) {
+      push('No visible sessions')
+    } else if (!this.searchMode && snapshot.listState === 'loading') {
       push('Loading sessions…')
     }
     if (snapshot.refreshError !== undefined) {
@@ -2531,24 +3564,13 @@ export class SessionWorkspacePanel implements Component {
       push(`Activity unavailable: ${sanitizedPhysicalLine(this.activityError)}`)
     }
     if (this.workspaceError !== undefined) push(this.workspaceError)
-    if (this.searchMode) {
-      if (snapshot.searchState === 'loading') {
-        push('Searching sessions…')
-      } else if (snapshot.searchState === 'unavailable') {
-        push('content search unavailable')
-      } else if (snapshot.searchState === 'error') {
-        push(sessionBrowserErrorNotice('search', snapshot.searchError ?? 'unknown error'), 'error')
-      }
-      if (snapshot.hasMore) push('More content matches exist — refine the search.')
+    if (this.searchMode && snapshot.searchState === 'error') {
+      // Routine loading/unavailable/hasMore health belongs to the fixed Search
+      // context row above the body; only a real failure keeps a diagnostic row.
+      push(sessionBrowserErrorNotice('search', snapshot.searchError ?? 'unknown error'), 'error')
     }
     if (snapshot.projectionError !== undefined) {
       push(sessionBrowserErrorNotice('projection', snapshot.projectionError))
-    }
-    // The transient freshness fact paints LAST among the panel's own statuses:
-    // a short frame must never spend its budget on "still reading" while a real
-    // error line goes unpainted.
-    if (this.activityError === undefined && snapshot.listRevision > this.activitySampleRevision) {
-      push('Reading session activity…')
     }
     // The app's ONE transient notice (a failed/indeterminate interactive switch,
     // a clipboard or settings notice). It is painted LAST and only when the
@@ -2588,6 +3610,7 @@ export class SessionWorkspacePanel implements Component {
       regions.push({
         kind: 'bar-action',
         action: segment.action,
+        ...(segment.targetId === undefined ? {} : { id: segment.targetId }),
         xStart: span.startCol,
         xEnd: span.endCol - 1,
         line: 0,
@@ -2654,19 +3677,26 @@ export class SessionWorkspacePanel implements Component {
       segments.push({ text: 'Cancel [Esc]', priority: 9, short: 'Cancel', action: 'cancel', ink: 'secondary' })
       return segments
     }
-    if (this.focus === 'peek') {
-      // The Peek Enter is the one explicit resume of its PINNED Session. The
-      // action exists only when a pinned target really exists and no switch is
-      // pending; the current Session returns (closes) instead of resuming.
-      const hasTarget = this.peek?.sessionId !== undefined && !this.snapshot.resumePending
-      const current = this.peek?.sessionId === this.options.currentSessionId
-      const segments: SessionBarSegment[] = [{ text: 'Up/Down scroll', priority: 6, short: 'Scroll' }]
-      if (hasTarget) {
-        segments.push(current
-          ? { text: 'Return [Enter]', priority: 7, short: 'Return', action: 'open', ink: 'secondary' }
-          : { text: 'Open [Enter]', priority: 7, short: 'Open', action: 'open', ink: 'primary' })
+    if (this.focus === 'inspector') {
+      // The full-width Inspector keeps the ONE real Back verb and advertises
+      // scroll keys only when it really painted its reading body.
+      const segments: SessionBarSegment[] = []
+      if (this.inspectorScrollPainted) {
+        segments.push({ text: 'Up/Down scroll', priority: 6, short: 'Scroll' })
+        segments.push({ text: 'PgUp/PgDn page', priority: 5, short: 'Page' })
       }
-      segments.push({ text: 'Back [Esc]', priority: 9, short: 'Esc', action: 'close', ink: 'secondary' })
+      segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'close', ink: 'secondary' })
+      return segments
+    }
+    if (this.focus === 'reader') {
+      // Reader Enter is not an action. Only ready content advertises its
+      // scroll keys; every Reader state keeps the ONE real Back verb.
+      const segments: SessionBarSegment[] = []
+      if (this.reader?.state.kind === 'ready') {
+        segments.push({ text: 'Up/Down scroll', priority: 6, short: 'Scroll' })
+        segments.push({ text: 'PgUp/PgDn page', priority: 5, short: 'Page' })
+      }
+      segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'close', ink: 'secondary' })
       return segments
     }
     if (this.focus === 'search-results') {
@@ -2678,13 +3708,16 @@ export class SessionWorkspacePanel implements Component {
         // The second Enter on a result is the one explicit resume; on the
         // Session this Browser was opened from it returns instead.
         if (this.selectedSearchSessionId === this.options.currentSessionId) {
-          segments.push({ text: 'Return [Enter]', priority: 7, short: 'Return', action: 'open', ink: 'secondary' })
+          segments.push({ text: 'Return [Enter]', priority: 8, short: 'Return', action: 'open', ink: 'secondary', targetId: this.selectedSearchSessionId })
         } else {
-          segments.push({ text: 'Open [Enter]', priority: 7, short: 'Open', action: 'open', ink: 'primary' })
+          segments.push({ text: 'Open [Enter]', priority: 8, short: 'Open', action: 'open', ink: 'primary', targetId: this.selectedSearchSessionId })
         }
-        segments.push({ text: 'Peek [Space]', priority: 4, short: 'Peek', action: 'peek', ink: 'secondary' })
+        segments.push({ text: 'Read [Space]', priority: 8, short: 'Read', action: 'peek', ink: 'secondary', targetId: this.selectedSearchSessionId })
+        if (!this.chooserMode()) {
+          segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId: this.selectedSearchSessionId })
+        }
       }
-      segments.push({ text: 'Back [Esc]', priority: 9, short: 'Esc', action: 'close', ink: 'secondary' })
+      segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'close', ink: 'secondary' })
       return segments
     }
     if (this.focus === 'search') {
@@ -2692,7 +3725,7 @@ export class SessionWorkspacePanel implements Component {
       if (this.snapshot.searchResults.length > 0) {
         segments.push({ text: 'Results [Enter]', priority: 5, short: 'Results', action: 'results', ink: 'primary' })
       }
-      segments.push({ text: 'Back [Esc]', priority: 9, short: 'Esc', action: 'close', ink: 'secondary' })
+      segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'close', ink: 'secondary' })
       return segments
     }
     if (this.newSessionPending !== undefined) {
@@ -2718,14 +3751,26 @@ export class SessionWorkspacePanel implements Component {
       && !(selected.kind === 'session' && this.snapshot.resumePending)) {
       if (selected.kind === 'session' && selected.sessionId === this.options.currentSessionId) {
         // Enter on the opened Session returns to it. The bar advertises that
-        // real action (secondary navigation ink) and keeps the read-only Peek.
+        // real action (secondary navigation ink) and keeps the read-only Reader
+        // plus the SAME read-only Inspector page.
         const enter = this.enterAction(selected)
-        segments.push({ text: enter.text, priority: 7, short: enter.short, action: 'activate-row', ink: 'secondary' })
-        segments.push({ text: 'Peek [Space]', priority: 4, short: 'Peek', action: 'peek', ink: 'secondary' })
+        const targetId = selected.sessionId
+        segments.push({ text: enter.text, priority: 8, short: enter.short, action: 'activate-row', ink: 'secondary', targetId })
+        segments.push({ text: 'Read [Space]', priority: 8, short: 'Read', action: 'peek', ink: 'secondary', targetId })
+        if (!this.chooserMode()) {
+          segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId })
+        }
       } else if (selected.kind === 'folder' || selected.kind === 'session') {
         const enter = this.enterAction(selected)
-        segments.push({ text: enter.text, priority: 7, short: enter.short, action: 'activate-row', ink: 'primary' })
-        if (selected.kind === 'session') segments.push({ text: 'Peek [Space]', priority: 4, short: 'Peek', action: 'peek', ink: 'secondary' })
+        const targetId = selected.kind === 'session' ? selected.sessionId : selected.id
+        const priority = selected.kind === 'session' ? 8 : 7
+        segments.push({ text: enter.text, priority, short: enter.short, action: 'activate-row', ink: 'primary', targetId })
+        if (selected.kind === 'session') {
+          segments.push({ text: 'Read [Space]', priority: 8, short: 'Read', action: 'peek', ink: 'secondary', targetId })
+          if (!this.chooserMode()) {
+            segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId })
+          }
+        }
       } else {
         // New / Add / More: the painted ROOT ROW already runs that explicit
         // action, so the bar keeps only its historical keyboard hint (key-first
@@ -2736,7 +3781,7 @@ export class SessionWorkspacePanel implements Component {
       }
     }
     segments.push({ text: '/ search', priority: 5, short: '/' })
-    segments.push({ text: 'Close [Esc]', priority: 9, short: 'Esc', action: 'close', ink: 'secondary' })
+    segments.push({ text: 'Close [Esc]', priority: 9, short: 'Close', action: 'close', ink: 'secondary' })
     return segments
   }
 }

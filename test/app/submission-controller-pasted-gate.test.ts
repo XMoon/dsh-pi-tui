@@ -174,6 +174,7 @@ interface ComposerCall {
   readonly kind: 'hold' | 'settle'
   readonly attemptId: string
   readonly result?: 'accepted' | 'not-accepted' | 'unknown'
+  readonly hostAccepted?: boolean
 }
 
 /** A composer double that models the renderer-side document lifecycle. */
@@ -194,8 +195,13 @@ class AttemptComposer implements SubmissionComposerPort {
     this.calls.push({ kind: 'hold', attemptId })
     this.held = true
   }
-  settleSubmission(attemptId: string, result: 'accepted' | 'not-accepted' | 'unknown'): void {
-    this.calls.push({ kind: 'settle', attemptId, result })
+  settleSubmission(
+    attemptId: string,
+    result: 'accepted' | 'not-accepted' | 'unknown',
+    _officialRequestId?: string,
+    hostAccepted?: boolean,
+  ): void {
+    this.calls.push({ kind: 'settle', attemptId, result, ...(hostAccepted === undefined ? {} : { hostAccepted }) })
     this.held = false
     // A STOPPED renderer withholds the accepted clear (the real TuiApp defers
     // it to the restart); the release itself is still logical.
@@ -794,6 +800,17 @@ test('PR2: a held line whose FINAL command claim refuses the attachments unlocks
   assert.equal(h.controller.beginComposerSubmission('ordinary retry without the attachment', 'enter'), 'held')
   await attemptTick()
   assert.equal(h.composer.text, '', 'the retry reaches the ordinary acceptance path')
+})
+
+test('PR2: a local-command handover settles as accepted without claiming Host acceptance', async () => {
+  const h = mountAttempt()
+  h.setCommandBehavior('executed-error-restored')
+  assert.equal(h.controller.beginComposerSubmission('/late-command original', 'enter'), 'held')
+  await attemptTick()
+  const settlement = h.composer.calls.find(call => call.kind === 'settle')
+  assert.equal(settlement?.result, 'accepted')
+  assert.equal(settlement?.hostAccepted, false,
+    'the local-command branch must not revoke blank-directory proof as a Host input acceptance')
 })
 
 test('PR2: a command-restored retry draft reaches the REAL PiTui composer (hold released before the handler)', async () => {

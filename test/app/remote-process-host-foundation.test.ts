@@ -23,12 +23,6 @@ import {
 } from '../../src/app/remote-process/host-bootstrap.ts'
 import { REMOTE_HOST_PREREQUISITE_SERVICES } from '../../src/app/remote/host-prerequisites.ts'
 import { PI_TUI_HOST_READY_SERVICE } from '../../src/app/host/pi-tui-host-runtime.ts'
-import { PI_TUI_FILE_REFERENCES_NAMESPACE } from '../../src/runtime/remote/pi-tui-file-reference-contract.ts'
-import { PI_TUI_TERMINAL_PROGRESS_NAMESPACE } from '../../src/runtime/remote/pi-tui-terminal-progress-contract.ts'
-import { PI_TUI_WEB_ACCESS_NAMESPACE } from '../../src/runtime/remote/pi-tui-web-access-contract.ts'
-import { PI_TUI_ACP_ACCESS_NAMESPACE } from '../../src/runtime/remote/pi-tui-acp-access-contract.ts'
-import { PI_TUI_SKILLS_NAMESPACE } from '../../src/runtime/remote/pi-tui-skills-contract.ts'
-import { PI_TUI_AUTHORIZATION_NAMESPACE } from '../../src/runtime/remote/pi-tui-authorization-contract.ts'
 import { PI_TUI_CREDENTIAL_RECORDS_NAMESPACE } from '../../src/runtime/remote/pi-tui-credential-records-contract.ts'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../../src/app/host/features/web-roster.ts'
 import { PI_TUI_SESSION_POLICY_NAMESPACE } from '../../src/runtime/remote/pi-tui-session-policy-contract.ts'
@@ -203,18 +197,14 @@ function assertDirectoryBrowseComposition(
 
 /** The thirteen Host execution rows whose lifetime must not depend on the
  *  mutable `tuiStartup` provider: `webserver` / `workspace-files` /
- *  `workspace-controller` / `directory-picker` are the four existing rows
- *  overridden in place, the other nine are the Host-only inserted rows.
- *  The rc.2 official `deepseek-account` owner is a BASE row (not an overlay
- *  row): the overlay must not mount a second account controller. */
+ *  `workspace-controller` / `directory-picker` / `split-host-session-stats` are
+ *  the five existing bundle rows overridden in place, the other eight are the
+ *  Host-only inserted rows. The rc.2 official `deepseek-account` owner is a
+ *  BASE row (not an overlay row): the overlay must not mount a second account
+ *  controller. */
 const HOST_EXECUTION_INJECT: ReadonlyArray<{ id: string; inject: readonly string[] }> = [
-  { id: 'webserver', inject: [] },
-  { id: 'workspace-files', inject: [] },
-  { id: 'workspace-controller', inject: [] },
-  { id: 'directory-picker', inject: [] },
   { id: 'split-host-connection', inject: ['credentials', 'webServer'] },
   { id: 'split-host-file-upload', inject: ['agents', 'attachments', 'commands', 'connection'] },
-  { id: 'split-host-session-stats', inject: ['sessionProjections'] },
   { id: 'split-host-turn-outline', inject: ['sessionProjections'] },
   {
     id: 'split-host-session-controller',
@@ -253,12 +243,21 @@ function assertHostExecutionInject(entries: readonly OverlayEntry[]): void {
         true, 'the overlay must only enable the bundle-declared Host Runtime row')
     }
   }
-  // The three existing rows are overridden in place; inserting them again would
-  // create a second service owner instead of retuning the production row.
-  for (const id of ['webserver', 'workspace-files', 'workspace-controller', 'directory-picker']) {
+  // The existing bundle rows are overridden in place; inserting them again would
+  // create a second service owner instead of retuning the production row. The
+  // official session-stats row keeps its own bundle declaration and only
+  // withdraws the Direct `tuiStartup` admission gate.
+  for (const { id, inject } of [
+    { id: 'webserver', inject: [] },
+    { id: 'workspace-files', inject: [] },
+    { id: 'workspace-controller', inject: [] },
+    { id: 'directory-picker', inject: [] },
+    { id: 'split-host-session-stats', inject: ['sessionProjections'] },
+  ]) {
     const topLevel = entries.filter(entry => entry.insert === undefined && entry.id === id)
     assert.equal(topLevel.length, 1, `the overlay must declare exactly one top-level "${id}" override`)
-    assert.deepEqual(topLevel[0].inject, [], `the "${id}" top-level override must inject nothing`)
+    assert.deepEqual(topLevel[0].inject, inject, `the "${id}" top-level override inject mismatch`)
+    assert.equal(topLevel[0].name, undefined, `the "${id}" in-place override must not re-declare the package`)
   }
 }
 
@@ -320,9 +319,20 @@ test('the Host-only overlay declares the official Host service rows and only ENA
   assert.equal(OVERLAY_ROWS.filter(candidate => candidate.id.startsWith('split-host-')).length, 10,
     'the overlay must own the two B1 rows, seven official Host service rows and the enable-only runtime row')
   for (const { id, name } of FOUNDATION_ROWS) {
-    if (id === 'split-host-pi-tui-runtime') continue
+    if (id === 'split-host-pi-tui-runtime' || id === 'split-host-session-stats') continue
     assert.equal(row(id).name, name)
   }
+  // PR2: the official whole-log stats row is now the BUNDLE's single
+  // declaration; the Host-only overlay only retunes its inject and must not
+  // re-declare (or duplicate) the package.
+  const statsBundle = BUNDLE_ROWS.filter(candidate => candidate.id === 'split-host-session-stats')
+  assert.equal(statsBundle.length, 1, 'the bundle must own exactly one official session-stats row')
+  assert.equal(statsBundle[0].name, '@deepseek-ai/dsh-session-stats')
+  assert.deepEqual(statsBundle[0].inject, ['tuiStartup', 'sessionProjections'],
+    'Direct keeps the command-line admission gate; the Host-only overlay withdraws it')
+  assert.deepEqual(row('split-host-session-stats').inject, ['sessionProjections'])
+  assert.deepEqual(row('split-host-session-stats'), { id: 'split-host-session-stats', inject: ['sessionProjections'] },
+    'the Host-only override only retunes the bundle row')
   // The package runtime stays ONE combined row, but the BUNDLE declares it: the
   // official ConfigEditor refuses to persist an entry whose config a home patch
   // or command-line overlay overrides, and this row is the Split Host's ONE live
@@ -471,14 +481,14 @@ test('the protected thirteen-row dependency assertion rejects a duplicated prote
   const insertEntry = OVERLAY_ENTRIES.find(entry => entry.insert !== undefined)
   const insertRows = insertEntry?.insert
   assert.ok(insertRows !== undefined, 'the overlay must insert the Host execution rows')
-  const protectedRow = insertRows.find(candidate => candidate.id === 'split-host-session-stats')
+  const protectedRow = insertRows.find(candidate => candidate.id === 'split-host-turn-outline')
   assert.ok(protectedRow !== undefined, 'the negative control needs one real protected row to duplicate')
   const duplicated = OVERLAY_ENTRIES.map(entry => entry === insertEntry
     ? { ...entry, insert: [...insertRows, protectedRow] }
     : entry)
   assert.throws(
     () => assertHostExecutionInject(duplicated),
-    /the overlay must own exactly one "split-host-session-stats" row/u,
+    /the overlay must own exactly one "split-host-turn-outline" row/u,
     'the negative control must reject the duplicated row itself',
   )
 })
@@ -1077,27 +1087,15 @@ function hostContext(rows: FixtureRow[], overrides: Record<string, unknown> = {}
   // The Workspace Controller's own child Remote owner of the `directoryPicker`
   // namespace, published under the child service key.
   services.set('directoryPickerController', typertService('directoryPickerController', 'directoryPicker'))
-  services.set('piTuiFileReferences', typertService('piTuiFileReferences', PI_TUI_FILE_REFERENCES_NAMESPACE))
-  services.set('piTuiTerminalProgress', {
-    ...typertService('piTuiTerminalProgress', PI_TUI_TERMINAL_PROGRESS_NAMESPACE),
-    records: new Map(),
-  })
-  services.set('piTuiWebAccess', typertService('piTuiWebAccess', PI_TUI_WEB_ACCESS_NAMESPACE))
-  services.set('piTuiAcpAccess', typertService('piTuiAcpAccess', PI_TUI_ACP_ACCESS_NAMESPACE))
-  services.set('piTuiSkills', {
-    ...typertService('piTuiSkills', PI_TUI_SKILLS_NAMESPACE),
-    activeSubscriptions: 0,
-  })
-  services.set('piTuiAuthorization', {
-    ...typertService('piTuiAuthorization', PI_TUI_AUTHORIZATION_NAMESPACE),
-    activeAttempts: 0,
-  })
-  services.set(PI_TUI_CREDENTIAL_RECORDS_NAMESPACE,
-    typertService(PI_TUI_CREDENTIAL_RECORDS_NAMESPACE, PI_TUI_CREDENTIAL_RECORDS_NAMESPACE))
-  services.set(PI_TUI_SESSION_POLICY_NAMESPACE,
-    typertService(PI_TUI_SESSION_POLICY_NAMESPACE, PI_TUI_SESSION_POLICY_NAMESPACE))
-  services.set(PI_TUI_DEFAULT_MODEL_NAMESPACE,
-    typertService(PI_TUI_DEFAULT_MODEL_NAMESPACE, PI_TUI_DEFAULT_MODEL_NAMESPACE))
+  services.set('piTuiFileReferences', {})
+  services.set('piTuiTerminalProgress', { records: new Map() })
+  services.set('piTuiWebAccess', {})
+  services.set('piTuiAcpAccess', {})
+  services.set('piTuiSkills', { activeSubscriptions: 0 })
+  services.set('piTuiAuthorization', { activeAttempts: 0 })
+  services.set(PI_TUI_CREDENTIAL_RECORDS_NAMESPACE, {})
+  services.set(PI_TUI_SESSION_POLICY_NAMESPACE, {})
+  services.set(PI_TUI_DEFAULT_MODEL_NAMESPACE, {})
   services.set(PI_TUI_HOST_READY_SERVICE, {})
   services.set('piTuiPerformanceReady', {})
   for (const [name, value] of Object.entries(overrides)) services.set(name, value)
@@ -1367,7 +1365,6 @@ test('a duplicated or inactive protected row still fails even with fiber UIDs pr
 test('the Host status reports live terminal-progress subscribers, not a cached flag', () => {
   const watched = hostContext(baselineRows(), {
     piTuiTerminalProgress: {
-      ...typertService('piTuiTerminalProgress', PI_TUI_TERMINAL_PROGRESS_NAMESPACE),
       records: new Map([['watched-session', { subscribers: new Set([{}, {}]) }]]),
     },
   })
@@ -1403,6 +1400,12 @@ test('a missing foundation row, a missing binding or a duplicate row fails the a
   assert.throws(
     () => collectHostEntryStatus(missingReady, { profile: 'pi-tui' }),
     /piTuiHostReady/u,
+  )
+  const missingPrivateService = hostContext(baselineRows(), { piTuiFileReferences: undefined })
+  assert.throws(
+    () => collectHostEntryStatus(missingPrivateService, { profile: 'pi-tui' }),
+    /piTuiFileReferences/u,
+    'a missing live private service must fail even when the readiness marker exists',
   )
 })
 

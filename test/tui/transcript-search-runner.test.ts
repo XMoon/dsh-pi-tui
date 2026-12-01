@@ -13,11 +13,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { CommandId } from '@deepseek-ai/dsh-commands'
 import { SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { getCapabilities, setCapabilities, stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { sanitizeDisplayText } from '../../src/tui/presentation/terminal-text.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { TranscriptFolder, type TranscriptMessage } from '../../src/transcript.ts'
+import { projectTranscriptStructure } from '../../src/tui/transcript/structure.ts'
 import {
   disposeContext,
   event,
@@ -30,6 +32,7 @@ import {
 } from '../support/runner-harness.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { countFocusHeaders } from '../support/focus-header.ts'
 
 /** Capture the production TuiApp the runner starts (without replacing it). */
 function captureApps(): { apps: TuiApp[]; restore: () => void } {
@@ -289,6 +292,375 @@ test('runner search: Ctrl+F routes View hits and Tab switches the retained query
   await fixture.settleRender()
   assert.deepEqual(fixture.app.renderedViewSearchStatus(), { currentIndex: 1, count: 3 })
   assert.equal(fullSearchCalls, callsAfterSwitch, 'View Next never calls the Full Folder authority')
+})
+
+test('runner Focus search: command detail needs no root reveal, hidden Process does, late evidence never mints one', async (t) => {
+  const events: SessionEvent[] = [
+    event('turn/start', { turn: 0 }, 0),
+    event('user/message', {
+      id: MessageId('focus-search-user'), role: 'user',
+      content: [{ type: 'text', text: 'search the focus transcript' }],
+      source: { kind: 'user' },
+    }, 1),
+    event('tool/call', { turn: 0, step: 0, callId: ToolCallId('fs-a'), name: 'read', arguments: JSON.stringify({ path: 'A_MARKER.ts' }) }, 2),
+    event('tool/result', {
+      turn: 0, step: 0,
+      message: {
+        id: MessageId('fs-ra'), role: 'tool', toolCallId: ToolCallId('fs-a'),
+        content: [{ type: 'text', text: 'ok' }], source: { kind: 'tool', callId: ToolCallId('fs-a') },
+      },
+    }, 3),
+    event('command/run', { commandId: CommandId('fs-cmd'), name: 'model', args: 'switch', source: { kind: 'user' } }, 4),
+    event('command/done', { commandId: CommandId('fs-cmd'), kind: 'success', text: 'COMMAND_DETAIL_MARKER' }, 5),
+    event('tool/call', { turn: 0, step: 1, callId: ToolCallId('fs-b'), name: 'bash', arguments: JSON.stringify({ command: 'PROCESS_B_MARKER' }) }, 6),
+    event('tool/result', {
+      turn: 0, step: 1,
+      message: {
+        id: MessageId('fs-rb'), role: 'tool', toolCallId: ToolCallId('fs-b'),
+        content: [{ type: 'text', text: 'ok' }], source: { kind: 'tool', callId: ToolCallId('fs-b') },
+      },
+    }, 7),
+    event('assistant/message', {
+      turn: 0, step: 2,
+      message: {
+        id: MessageId('fs-final'), role: 'assistant',
+        content: [{ type: 'text', text: 'the final answer' }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+      },
+      stream: [],
+    }, 8),
+    event('turn/end', { turn: 0, reason: { kind: 'completed' } }, 9),
+    // A newly materialized post-turn row: transcript evidence, never a Turn.
+    event('tool/result', {
+      turn: 0, step: 7,
+      message: {
+        id: MessageId('fs-late'), role: 'tool', toolCallId: ToolCallId('fs-late'),
+        content: [{ type: 'text', text: 'LATE_EVIDENCE_MARKER' }], source: { kind: 'tool', callId: ToolCallId('fs-late') },
+      },
+    }, 10),
+  ]
+  const fixture = await mountSearchRunner(t, 1, [], 'unused', events)
+  const { app } = fixture
+  app.setFocusMode(true)
+  await fixture.settleRender()
+  assert.equal(app.focusExpandedTurnsForTest().size, 0, 'precondition: the logical Turn starts collapsed')
+
+  const search = async (query: string): Promise<TranscriptMessage | undefined> => {
+    app.closeTranscriptSearch()
+    app.startTranscriptSearch('full')
+    await fixture.settleRender()
+    typeQuery(fixture, query)
+    await fixture.settleRender()
+    return app.transcriptSearchPresentationForTest()?.message
+  }
+
+  // (1) A command detail hit: the standalone control card is already visible,
+  // so the search must NOT open the Thought root. A dismiss promotes only a
+  // reveal that really existed, so the empty manual set proves the absence.
+  const commandTarget = await search('COMMAND_DETAIL_MARKER')
+  assert.equal(commandTarget?.kind, 'command', 'the command detail is the search target')
+  assert.ok(commandTarget !== undefined && mountedSearchSelection(app, commandTarget) !== undefined,
+    'the visible command target is materialized')
+  assert.ok(fixture.vt.getViewport().map(stripTerminalSequences).some(line => line.includes('COMMAND_DETAIL_MARKER')),
+    `the command detail is painted:\n${fixture.vt.getViewport().join('\n')}`)
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.equal(app.focusExpandedTurnsForTest().size, 0,
+    'a visible command target never opened (or promoted) a Focus root')
+
+  // (2) Late replay evidence is visible on its own: finding it must never mint
+  // a phantom Thought root.
+  const lateTarget = await search('LATE_EVIDENCE_MARKER')
+  assert.equal(lateTarget?.kind, 'tool', 'the late standalone card is the search target')
+  assert.ok(lateTarget !== undefined && mountedSearchSelection(app, lateTarget) !== undefined,
+    'the late evidence row is materialized on its own')
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.equal(app.focusExpandedTurnsForTest().size, 0, 'no phantom root survives the dismissal')
+
+  // (3) A hidden Process-B hit: the ONE logical root opens temporarily, the
+  // member becomes a real mounted row, and an ordinary dismiss promotes that
+  // necessary path instead of collapsing it under the still-current match.
+  const processTarget = await search('PROCESS_B_MARKER')
+  assert.equal(processTarget?.kind, 'tool')
+  assert.ok(processTarget !== undefined && mountedSearchSelection(app, processTarget) !== undefined,
+    'the revealed Process row is materialized in the transcript')
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.ok(app.focusExpandedTurnsForTest().has(0), 'the dismiss promotes the necessary Focus root')
+  assert.ok(fixture.vt.getViewport().map(stripTerminalSequences).some(line => line.includes('PROCESS_B_MARKER')),
+    `the promoted root keeps the target row materialized after dismiss:\n${fixture.vt.getViewport().join('\n')}`)
+
+  // (4) The user's own manual grant survives a later search and dismissal.
+  const promptTarget = await search('search the focus transcript')
+  assert.equal(promptTarget?.kind, 'user', 'the visible prompt is the search target')
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.ok(app.focusExpandedTurnsForTest().has(0), 'a manual grant is never revoked by a search dismissal')
+})
+
+test('runner Focus search: an off-window standalone compaction hit re-windows to its own card without a root', async (t) => {
+  const TURN_COUNT = 25
+  const marker = 'ZQX_STANDALONE_SEARCH_MARKER'
+  const events: SessionEvent[] = []
+  let seq = 0
+  const push = (type: string, data: Record<string, unknown>): void => {
+    events.push(event(type, data, seq))
+    seq += 1
+  }
+  push('turn/start', { turn: 0 })
+  push('user/message', {
+    id: MessageId('pr2-search-user'), role: 'user',
+    content: [{ type: 'text', text: 'first turn' }],
+    source: { kind: 'user' },
+  })
+  push('tool/call', { turn: 0, step: 0, callId: ToolCallId('pr2-sc'), name: 'bash', arguments: '{}' })
+  push('tool/result', {
+    turn: 0, step: 0,
+    message: {
+      id: MessageId('pr2-sr'), role: 'tool', toolCallId: ToolCallId('pr2-sc'),
+      content: [{ type: 'text', text: 'ok' }], source: { kind: 'tool', callId: ToolCallId('pr2-sc') },
+    },
+  })
+  push('assistant/message', {
+    turn: 0, step: 0,
+    message: {
+      id: MessageId('pr2-sa'), role: 'assistant',
+      content: [{ type: 'text', text: 'first final' }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+    stream: [],
+  })
+  push('turn/end', { turn: 0, reason: { kind: 'completed' } })
+  // The REAL standalone maintenance shape after completed turn 0, with a body
+  // marker unique to this card (no turn prompt/answer contains `z`).
+  push('compaction/start', { compactionId: 'pr2-search-compaction', turn: null })
+  push('compaction/summary', {
+    compactionId: 'pr2-search-compaction',
+    summary: [{ type: 'text', text: marker }],
+    shadowedSeqs: [0], shadowedTokenCount: 10,
+  })
+  push('compaction/end', { compactionId: 'pr2-search-compaction', turn: null })
+  // Enough legitimate later turns to put turn 0 (and its standalone card)
+  // outside the production current window (20 turns), not merely off-screen.
+  for (let turn = 1; turn < TURN_COUNT; turn += 1) {
+    push('turn/start', { turn })
+    push('user/message', {
+      id: MessageId(`pr2-search-user-${turn}`), role: 'user',
+      content: [{ type: 'text', text: `ordinary prompt ${turn}` }],
+      source: { kind: 'user' },
+    })
+    push('assistant/message', {
+      turn, step: 0,
+      message: {
+        id: MessageId(`pr2-search-a-${turn}`), role: 'assistant',
+        content: [{ type: 'text', text: `ordinary answer ${turn}` }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+      },
+      stream: [],
+    })
+    push('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  // Fold-index precondition: the production window excludes turn 0 and the
+  // standalone card before search begins.
+  const folder = new TranscriptFolder()
+  folder.apply(events)
+  const beforeWindow = folder.window({ maxTurns: 20 })
+  assert.ok(beforeWindow.firstTurn !== undefined && beforeWindow.firstTurn > 0,
+    `precondition: the current window starts after turn 0 (got ${String(beforeWindow.firstTurn)})`)
+  assert.ok(!beforeWindow.messages.some(message => message.kind === 'compaction'),
+    'precondition: the standalone card is outside the current window, not merely off-screen')
+
+  const fixture = await mountSearchRunner(t, TURN_COUNT, [], 'unused', events)
+  const { app, projections } = fixture
+  app.setFocusMode(true)
+  await fixture.settleRender()
+  assert.equal(app.focusExpandedTurnsForTest().size, 0, 'precondition: every real Turn starts collapsed')
+
+  app.startTranscriptSearch('full')
+  await fixture.settleRender()
+  projections.reset()
+  app.resetSearchPresentationDiagnosticsForTest()
+  fixture.input('z')
+  await fixture.settleRender()
+  assert.equal(projections.count(), 1,
+    'the off-window standalone hit projects its containing window exactly once')
+  assert.equal(app.transcriptSearchPresentationForTest()?.matchTurn, 0,
+    'the returned anchor is the standalone card placement of turn A')
+  const target = app.transcriptSearchPresentationForTest()?.message
+  assert.equal(target?.kind, 'compaction', 'the standalone card itself is the search target')
+  const revealed = fixture.vt.getViewport().map(stripTerminalSequences).join('\n')
+  assert.equal((revealed.match(new RegExp(marker, 'gu')) ?? []).length, 1,
+    `the containing window paints the standalone body exactly once:\n${revealed}`)
+  assert.equal(app.focusExpandedTurnsForTest().size, 0,
+    'the placement anchor never grants a Thought root for turn A')
+  assert.equal(countFocusHeaders(revealed, true), 0,
+    'the revealed card does not open any real Focus root')
+  assert.equal(countFocusHeaders(revealed), 1,
+    'the containing window holds exactly the one real Turn A root')
+
+  // Dismiss through the REAL full-search route. The existing dismissal policy
+  // promotes the CURRENT reveal into the card's own durable disclosure — never
+  // into a Focus root for turn A. The card therefore stays body-visible and can
+  // be closed by its own click afterwards.
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.equal(app.transcriptSearchPresentationForTest(), undefined,
+    'the real dismiss cleared the search target')
+  let after = fixture.vt.getViewport().map(stripTerminalSequences).join('\n')
+  assert.ok(after.includes('Context compacted'), 'the containing card row remains visible')
+  assert.ok(after.includes(marker),
+    `the existing dismissal policy promotes the card detail itself:\n${after}`)
+  assert.equal(app.focusExpandedTurnsForTest().size, 0,
+    'dismissing the standalone hit promotes no Thought root')
+  assert.equal(countFocusHeaders(after, true), 0, 'no Focus root is left open')
+  // The promoted owner is the CARD: its own click closes it and still opens
+  // no root.
+  const cardRow = fixture.vt.getViewport()
+    .map((line, index) => line.includes('Context compacted') ? index : -1)
+    .filter(index => index >= 0)
+    .at(-1)
+  assert.ok(cardRow !== undefined && cardRow >= 0, 'the compaction card row exists after dismiss')
+  fixture.input(`\x1b[<0;10;${(cardRow ?? 0) + 1}M`)
+  fixture.input(`\x1b[<0;10;${(cardRow ?? 0) + 1}m`)
+  await fixture.settleRender()
+  after = fixture.vt.getViewport().map(stripTerminalSequences).join('\n')
+  assert.ok(!after.includes(marker), `the card-local click closes the promoted detail:\n${after}`)
+  assert.equal(app.focusExpandedTurnsForTest().size, 0,
+    'closing the card still promotes no Thought root')
+  assert.equal(countFocusHeaders(after, true), 0, 'the root stays collapsed')
+})
+
+test('runner Focus search: a fail-open Work member never promotes a phantom Work', async (t) => {
+  const events: SessionEvent[] = [
+    event('turn/start', { turn: 0 }, 0),
+    event('tool/call', { turn: 0, step: 0, callId: ToolCallId('sr-a'), name: 'read', arguments: '{}' }, 1),
+    event('tool/result', {
+      turn: 0, step: 0,
+      message: { id: MessageId('sr-ar'), role: 'tool', toolCallId: ToolCallId('sr-a'), content: [{ type: 'text', text: 'A result' }], source: { kind: 'tool', callId: ToolCallId('sr-a') } },
+    }, 2),
+    event('assistant/message', {
+      turn: 0, step: 1,
+      message: { id: MessageId('sr-af'), role: 'assistant', content: [{ type: 'text', text: 'A final' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+      stream: [],
+    }, 3),
+    event('turn/end', { turn: 0, reason: { kind: 'completed' } }, 4),
+    event('turn/start', { turn: 1 }, 5),
+    event('user/message', {
+      id: MessageId('sr-u'), role: 'user', content: [{ type: 'text', text: 'search the fence' }], source: { kind: 'user' },
+    }, 6),
+    event('tool/call', { turn: 1, step: 0, callId: ToolCallId('sr-b1'), name: 'read', arguments: '{}' }, 7),
+    event('tool/result', {
+      turn: 1, step: 0,
+      message: { id: MessageId('sr-b1r'), role: 'tool', toolCallId: ToolCallId('sr-b1'), content: [{ type: 'text', text: 'B1_HIDDEN_MARKER' }], source: { kind: 'tool', callId: ToolCallId('sr-b1') } },
+    }, 8),
+    event('step/end', { turn: 1, step: 0 }, 9),
+    // A late orphan result for the settled Turn 0: the replay hard fence.
+    event('tool/result', {
+      turn: 0, step: 9,
+      message: { id: MessageId('sr-late'), role: 'tool', toolCallId: ToolCallId('sr-late-c'), content: [{ type: 'text', text: 'LATE_A_MARKER' }], source: { kind: 'tool', callId: ToolCallId('sr-late-c') } },
+    }, 10),
+    event('tool/call', { turn: 1, step: 1, callId: ToolCallId('sr-b2'), name: 'bash', arguments: '{}' }, 11),
+    event('tool/result', {
+      turn: 1, step: 1,
+      message: { id: MessageId('sr-b2r'), role: 'tool', toolCallId: ToolCallId('sr-b2'), content: [{ type: 'text', text: 'B2_VISIBLE_MARKER' }], source: { kind: 'tool', callId: ToolCallId('sr-b2') } },
+    }, 12),
+    event('step/end', { turn: 1, step: 1 }, 13),
+    event('assistant/message', {
+      turn: 1, step: 2,
+      message: { id: MessageId('sr-final'), role: 'assistant', content: [{ type: 'text', text: 'the fence final' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+      stream: [],
+    }, 14),
+    event('turn/end', { turn: 1, reason: { kind: 'completed' } }, 15),
+  ]
+  const fixture = await mountSearchRunner(t, 2, [], 'unused', events)
+  const { app } = fixture
+  app.setFocusMode(true)
+  await fixture.settleRender()
+  const search = async (query: string): Promise<TranscriptMessage | undefined> => {
+    app.closeTranscriptSearch()
+    app.startTranscriptSearch('full')
+    await fixture.settleRender()
+    typeQuery(fixture, query)
+    await fixture.settleRender()
+    return app.transcriptSearchPresentationForTest()?.message
+  }
+
+  // B2 is raw fail-open evidence: finding it needs no root/Work grant, and an
+  // ordinary dismiss must not promote a phantom Work span.
+  const b2 = await search('B2_VISIBLE_MARKER')
+  assert.ok(b2 !== undefined && b2.kind === 'tool', 'the fail-open B2 row is the target')
+  assert.ok(mountedSearchSelection(app, b2) !== undefined, 'the visible B2 row is materialized')
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.equal(app.focusExpandedTurnsForTest().size, 0, 'a visible fail-open row never opens the root')
+  assert.equal(app.expandedWorkOwnersForTest().has(b2), false,
+    'no phantom Work owner is promoted for the fail-open span')
+
+  // B1 is hidden inside the real primary Work: its reveal opens the root and
+  // promotes the ACTUAL Work owner.
+  const b1 = await search('B1_HIDDEN_MARKER')
+  assert.ok(b1 !== undefined && b1.kind === 'tool', 'the hidden B1 row is the target')
+  assert.ok(mountedSearchSelection(app, b1) !== undefined, 'the hidden B1 row is materialized after reveal')
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.ok(app.expandedWorkOwnersForTest().has(b1), 'the real hidden Work is promoted on dismiss')
+})
+
+test('runner Focus search: a suppressed pending final stays source-only and promotes no root', async (t) => {
+  const events: SessionEvent[] = [
+    event('turn/start', { turn: 0 }, 0),
+    event('tool/call', { turn: 0, step: 0, callId: ToolCallId('ps-a'), name: 'read', arguments: '{}' }, 1),
+    event('tool/result', {
+      turn: 0, step: 0,
+      message: { id: MessageId('ps-ar'), role: 'tool', toolCallId: ToolCallId('ps-a'), content: [{ type: 'text', text: 'A result' }], source: { kind: 'tool', callId: ToolCallId('ps-a') } },
+    }, 2),
+    event('assistant/message', {
+      turn: 0, step: 1,
+      message: { id: MessageId('ps-af'), role: 'assistant', content: [{ type: 'text', text: 'A final' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+      stream: [],
+    }, 3),
+    event('turn/end', { turn: 0, reason: { kind: 'completed' } }, 4),
+    event('turn/start', { turn: 1 }, 5),
+    event('user/message', {
+      id: MessageId('ps-u'), role: 'user', content: [{ type: 'text', text: 'search the pending' }], source: { kind: 'user' },
+    }, 6),
+    event('tool/call', { turn: 1, step: 0, callId: ToolCallId('ps-b1'), name: 'read', arguments: '{}' }, 7),
+    event('tool/result', {
+      turn: 1, step: 0,
+      message: { id: MessageId('ps-b1r'), role: 'tool', toolCallId: ToolCallId('ps-b1'), content: [{ type: 'text', text: 'B1 result' }], source: { kind: 'tool', callId: ToolCallId('ps-b1') } },
+    }, 8),
+    event('step/end', { turn: 1, step: 0 }, 9),
+    event('tool/result', {
+      turn: 0, step: 9,
+      message: { id: MessageId('ps-late'), role: 'tool', toolCallId: ToolCallId('ps-late-c'), content: [{ type: 'text', text: 'LATE_REPLAY' }], source: { kind: 'tool', callId: ToolCallId('ps-late-c') } },
+    }, 10),
+    // The latest-step settled Assistant is the PENDING final and lies beyond
+    // the replay fence: the projection suppresses it, so opening the root could
+    // not reveal it.
+    event('assistant/message', {
+      turn: 1, step: 1,
+      message: { id: MessageId('ps-pending'), role: 'assistant', content: [{ type: 'text', text: 'PENDING_SOURCE_ONLY' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+      stream: [],
+    }, 11),
+  ]
+  const fixture = await mountSearchRunner(t, 2, [], 'unused', events)
+  const { app } = fixture
+  app.setFocusMode(true)
+  await fixture.settleRender()
+  app.closeTranscriptSearch()
+  app.startTranscriptSearch('full')
+  await fixture.settleRender()
+  typeQuery(fixture, 'PENDING_SOURCE_ONLY')
+  await fixture.settleRender()
+  const target = app.transcriptSearchPresentationForTest()?.message
+  assert.ok(target !== undefined && target.kind === 'assistant', 'the pending final is a source match')
+  assert.equal(mountedSearchSelection(app, target), undefined,
+    'the suppressed pending row is not materialized')
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.equal(app.focusExpandedTurnsForTest().size, 0,
+    'a nonrecoverable pending match never promotes a Thought root')
 })
 
 test('runner search: a same-window query re-windows zero times and rebuilds at most once', async (t) => {
@@ -845,6 +1217,9 @@ test('runner search: sanitized Thinking bodies exclude title and hint from seman
   ]
   const fixture = await mountSearchRunner(t, 1, [], 'i', events)
   const { app, vt } = fixture
+  // The assertion targets individual Thinking headers and their own hints.
+  app.setDisplayPreset('full')
+  await fixture.settleRender()
   app.startTranscriptSearch()
   await fixture.settleRender()
   typeQuery(fixture, 'i')
@@ -1530,7 +1905,7 @@ test('runner search: a folded same-turn subagent settlement is ONE card target a
   await fixture.settleRender()
   assert.match(fullTitle(fixture), /1\/1/, `the settlement owns ONE navigation target:\n${fullTitle(fixture)}`)
   const target = fixture.app.transcriptSearchPresentationForTest()
-  assert.equal(target?.revealGranted, true, 'Full grants the temporary reveal for the folded owner')
+  assert.equal(target?.revealGranted, true, 'Compact grants the temporary reveal for the folded owner')
   assert.ok(view().includes('FOLDED_SETTLED_NEEDLE'),
     `the reveal opens the owning Work and locates the settlement body:\n${view()}`)
   const selection = target?.message === undefined ? undefined : mountedSearchSelection(fixture.app, target.message)
@@ -1775,4 +2150,238 @@ test('runner search: ordinary paint after a jump does not expire navigation qual
   await fixture.settleRender()
   assert.notEqual(fixture.app.searchQualificationEpochForRuntime(), epochBefore,
     'a terminal resize invalidates the stale qualification epoch')
+})
+
+test('runner search: a carried complete catalog update reveals its owning Work and promotes it on dismiss', async (t) => {
+  const needle = 'CATALOG_SEARCH_NEEDLE'
+  const catalogMessage = {
+    id: MessageId('runner-catalog-update'),
+    role: 'user',
+    content: [{ type: 'text', text: `${needle} complete catalog payload` }],
+    source: {
+      kind: 'skill-catalog', form: 'catalog', update: true,
+      entries: [{ name: 'runner-skill', description: 'runner skill' }],
+    },
+  } as never
+  const events: SessionEvent[] = [
+    event('turn/start', { turn: 0 }, 0),
+    event('tool/call', { turn: 0, step: 0, callId: ToolCallId('catalog-search-c1'), name: 'read', arguments: '{}' }, 1),
+    event('tool/result', {
+      turn: 0, step: 0,
+      message: {
+        id: MessageId('catalog-search-r1'), role: 'tool', toolCallId: ToolCallId('catalog-search-c1'),
+        content: [{ type: 'text', text: 'ok' }], source: { kind: 'tool', callId: ToolCallId('catalog-search-c1') },
+      },
+    }, 2),
+    event('user/message', catalogMessage, 3),
+    event('tool/call', { turn: 0, step: 1, callId: ToolCallId('catalog-search-c2'), name: 'bash', arguments: '{}' }, 4),
+    event('tool/result', {
+      turn: 0, step: 1,
+      message: {
+        id: MessageId('catalog-search-r2'), role: 'tool', toolCallId: ToolCallId('catalog-search-c2'),
+        content: [{ type: 'text', text: 'ok' }], source: { kind: 'tool', callId: ToolCallId('catalog-search-c2') },
+      },
+    }, 5),
+    event('assistant/message', {
+      turn: 0, step: 2,
+      message: { id: MessageId('catalog-search-final'), role: 'assistant', content: [{ type: 'text', text: 'done' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+      stream: [],
+    }, 6),
+    event('turn/end', { turn: 0, reason: { kind: 'completed' } }, 7),
+  ]
+  const fixture = await mountSearchRunner(t, 1, [], needle, events)
+  const view = (): string => fixture.vt.getViewport().map(stripTerminalSequences).join('\n')
+  fixture.app.setDisplayPreset('compact')
+  await fixture.settleRender()
+  assert.ok(!view().includes(needle),
+    `precondition: Compact folds the complete catalog update under its Work:\n${view()}`)
+
+  fixture.app.startTranscriptSearch()
+  await fixture.settleRender()
+  typeQuery(fixture, needle)
+  await fixture.settleRender()
+  assert.match(fullTitle(fixture), /1\/1/, `the carried catalog owns ONE navigation target:\n${fullTitle(fixture)}`)
+  const target = fixture.app.transcriptSearchPresentationForTest()
+  assert.equal(target?.revealGranted, true, 'Compact grants the temporary reveal for the folded catalog')
+  assert.ok(view().includes(needle),
+    `the reveal opens the owning Work and locates the catalog body:\n${view()}`)
+
+  fixture.input('\x1b')
+  await fixture.settleRender()
+  assert.equal(fixture.app.transcriptSearchPresentationForTest(), undefined,
+    'closing Search retires the temporary target')
+  assert.ok(view().includes(needle),
+    'the Compact dismiss promotes the revealed Work and keeps the matched catalog visible')
+})
+
+
+test('runner Focus search: a post-fence raw catalog reveals its own card, never an unmaterialized Work/root', async (t) => {
+  const T0 = 1_700_000_000_000
+  const rawCatalogMarker = 'FENCED_CATALOG_BODY_MARKER'
+  const processMarker = 'FENCED_PROCESS_BODY_MARKER'
+  const settlement = (turn: number, step: number, id: string, text: string, seq: number): SessionEvent =>
+    event('assistant/message', {
+      turn,
+      step,
+      stream: [{ type: 'text-chunks', time0: T0 + (seq - 3) * 1000, index: 0, dt: [], texts: [text] }],
+      message: {
+        id: MessageId(id), role: 'assistant',
+        content: [{ type: 'text', text }], source: { kind: 'model', provider: 'p', model: 'm' },
+      },
+    }, seq)
+  const toolPair = (turn: number, step: number, callId: string, resultText: string, seq: number): SessionEvent[] => [
+    event('tool/call', { turn, step, callId: ToolCallId(callId), name: 'read', arguments: '{}' }, seq),
+    event('tool/result', {
+      turn, step,
+      message: {
+        id: MessageId(`${callId}-result`), role: 'tool', toolCallId: ToolCallId(callId),
+        content: [{ type: 'text', text: resultText }], source: { kind: 'tool', callId: ToolCallId(callId) },
+      },
+    }, seq + 1),
+  ]
+  const events: SessionEvent[] = [
+    // A real committed pre-steer answer establishes the PR1 fence. The steer is
+    // claimed/admitted, then a real Work runs; its complete catalog update stays
+    // RAW-VISIBLE in collapsed Focus because it arrives after the committed
+    // answer. Canonical structure still makes it a Work member (D3).
+    event('turn/start', { turn: 0 }, 0),
+    event('step/start', { turn: 0, step: 1 }, 1),
+    event('user/message', {
+      id: MessageId('fenced-initial'), role: 'user',
+      content: [{ type: 'text', text: 'start a fenced turn' }], source: { kind: 'user' },
+    }, 2),
+    event('agent/inbox/spliced', {
+      target: 'next-step', start: 0, inserted: [{
+        id: MessageId('fenced-steer'), role: 'user',
+        content: [{ type: 'text', text: 'fenced steer' }], source: { kind: 'user' },
+      }],
+    }, 3),
+    settlement(0, 1, 'fenced-answer-a', 'answer A before the steer', 4),
+    event('step/end', { turn: 0, step: 1 }, 5),
+    event('agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] }, 6),
+    event('step/start', { turn: 0, step: 2 }, 7),
+    event('user/message', {
+      id: MessageId('fenced-steer'), role: 'user',
+      content: [{ type: 'text', text: 'fenced steer' }], source: { kind: 'user' },
+    }, 8),
+    ...toolPair(0, 2, 'fenced-a', processMarker, 9),
+    event('user/message', {
+      id: MessageId('fenced-catalog'), role: 'user',
+      content: [{ type: 'text', text: rawCatalogMarker }],
+      source: {
+        kind: 'skill-catalog', form: 'catalog', update: true,
+        entries: [{ name: 'fenced-search-skill', description: 'fenced search fixture' }],
+      },
+    }, 11),
+    ...toolPair(0, 2, 'fenced-b', 'fenced work b result', 12),
+    settlement(0, 2, 'fenced-final', 'fenced final answer', 14),
+    event('step/end', { turn: 0, step: 2 }, 15),
+    event('turn/end', { turn: 0, reason: { kind: 'completed' } }, 16),
+  ]
+  const fixture = await mountSearchRunner(t, 1, [], 'unused', events)
+  const { app } = fixture
+  app.setDisplayPreset('focus')
+  await fixture.settleRender()
+  const view = (): string => fixture.vt.getViewport().map(stripTerminalSequences).join('\n')
+  assert.equal(app.isFullscreen(), true)
+  assert.equal(app.focusExpandedTurnsForTest().size, 0, 'precondition: the logical Turn starts collapsed')
+  const folder = new TranscriptFolder()
+  folder.hydrate(events)
+  const canonicalSpan = projectTranscriptStructure(folder.messages())
+    .flatMap(block => block.kind === 'work' ? [block.span] : [])
+    .find(span => span.members.some(member => member.kind === 'system' && member.text.includes(rawCatalogMarker)))
+  assert.ok(canonicalSpan !== undefined, 'precondition: the catalog has a real canonical Work membership')
+  assert.ok(view().includes('Context injection skill-catalog'),
+    `precondition: the post-fence catalog is a raw-visible card:\n${view()}`)
+  assert.ok(!view().includes(rawCatalogMarker), 'precondition: its body is folded behind the card')
+
+  app.startTranscriptSearch('full')
+  await fixture.settleRender()
+  typeQuery(fixture, rawCatalogMarker)
+  await fixture.settleRender()
+  const target = app.transcriptSearchPresentationForTest()?.message
+  assert.ok(target !== undefined && target.kind === 'system', 'the post-fence catalog is the target')
+  assert.ok(view().includes(rawCatalogMarker), `the card body is revealed:\n${view()}`)
+  assert.equal(app.focusExpandedTurnsForTest().size, 0, 'no Focus root is opened for a raw-visible row')
+  assert.equal(countFocusHeaders(view(), true), 0, 'the painted root remains collapsed')
+
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.equal(app.focusExpandedTurnsForTest().size, 0, 'dismissing never promotes a root for a raw row')
+  assert.equal(app.expandedWorkOwnersForTest().size, 0,
+    'dismissing never promotes the unmaterialized canonical Work')
+  assert.ok(view().includes(rawCatalogMarker), 'the dismiss keeps the owned card open')
+
+  // Return to the REGULAR surface: the promoted card is the only visible owner.
+  // Ctrl+O must close that real card instead of opening the Thought root.
+  app.setFullscreen(false)
+  await fixture.settleRender()
+  assert.ok(view().includes(rawCatalogMarker), `the promoted card survives the surface switch:\n${view()}`)
+  fixture.input('\x0f')
+  await fixture.settleRender()
+  assert.equal(countFocusHeaders(view(), true), 0, 'Ctrl+O keeps the Thought root collapsed')
+  assert.ok(!view().includes(rawCatalogMarker), `Ctrl+O closes the raw card:\n${view()}`)
+  assert.equal(app.expandedWorkOwnersForTest().size, 0, 'Ctrl+O creates no latent Work owner')
+
+  // The NEXT press uses the existing master expansion path (the card no longer
+  // consumes it).
+  fixture.input('\x0f')
+  await fixture.settleRender()
+  assert.ok(countFocusHeaders(view(), true) > 0, `the existing root master expands next:\n${view()}`)
+})
+
+test('runner Focus search: a hidden catalog keeps the root -> Work -> card reveal', async (t) => {
+  const marker = 'HIDDEN_CATALOG_BODY_MARKER'
+  const events: SessionEvent[] = [
+    event('turn/start', { turn: 0 }, 0),
+    event('user/message', {
+      id: MessageId('hidden-initial'), role: 'user',
+      content: [{ type: 'text', text: 'start a hidden catalog turn' }], source: { kind: 'user' },
+    }, 1),
+    event('tool/call', { turn: 0, step: 0, callId: ToolCallId('hidden-a'), name: 'read', arguments: '{}' }, 2),
+    event('tool/result', {
+      turn: 0, step: 0,
+      message: { id: MessageId('hidden-a-result'), role: 'tool', toolCallId: ToolCallId('hidden-a'), content: [{ type: 'text', text: 'hidden work a result' }], source: { kind: 'tool', callId: ToolCallId('hidden-a') } },
+    }, 3),
+    event('user/message', {
+      id: MessageId('hidden-catalog'), role: 'user',
+      content: [{ type: 'text', text: marker }],
+      source: {
+        kind: 'skill-catalog', form: 'catalog', update: true,
+        entries: [{ name: 'hidden-search-skill', description: 'hidden search fixture' }],
+      },
+    }, 4),
+    event('tool/call', { turn: 0, step: 0, callId: ToolCallId('hidden-b'), name: 'bash', arguments: '{}' }, 5),
+    event('tool/result', {
+      turn: 0, step: 0,
+      message: { id: MessageId('hidden-b-result'), role: 'tool', toolCallId: ToolCallId('hidden-b'), content: [{ type: 'text', text: 'hidden work b result' }], source: { kind: 'tool', callId: ToolCallId('hidden-b') } },
+    }, 6),
+    event('assistant/message', {
+      turn: 0, step: 1,
+      message: { id: MessageId('hidden-final'), role: 'assistant', content: [{ type: 'text', text: 'hidden final answer' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+      stream: [],
+    }, 7),
+    event('step/end', { turn: 0, step: 1 }, 8),
+    event('turn/end', { turn: 0, reason: { kind: 'completed' } }, 9),
+  ]
+  const fixture = await mountSearchRunner(t, 1, [], 'unused', events)
+  const { app } = fixture
+  app.setDisplayPreset('focus')
+  await fixture.settleRender()
+  const view = (): string => fixture.vt.getViewport().map(stripTerminalSequences).join('\n')
+  assert.equal(app.focusExpandedTurnsForTest().size, 0)
+  assert.ok(!view().includes(marker), 'the hidden catalog body is not painted while collapsed')
+  app.startTranscriptSearch('full')
+  await fixture.settleRender()
+  typeQuery(fixture, marker)
+  await fixture.settleRender()
+  const target = app.transcriptSearchPresentationForTest()?.message
+  assert.ok(target !== undefined && target.kind === 'system')
+  assert.ok(view().includes(marker), `the hidden catalog body is revealed through its real ancestry:\n${view()}`)
+  assert.ok(countFocusHeaders(view(), true) > 0, 'the hidden catalog is inside the really expanded Thought root')
+  app.closeTranscriptSearch()
+  await fixture.settleRender()
+  assert.ok(app.focusExpandedTurnsForTest().has(0), 'the dismiss promotes the necessary root')
+  assert.ok(app.expandedWorkOwnersForTest().size > 0, 'the dismiss promotes the real Work')
+  assert.ok(view().includes(marker), 'the promoted path keeps the hidden catalog visible')
 })

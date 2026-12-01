@@ -741,6 +741,24 @@ export interface SessionLogUploadConfig {
   ): Promise<SectionMutationOutcome>
 }
 
+/**
+ * ONE current Host authority that produced the effective preset default
+ * (SUX-08 §6.4). Process-local and never serialized: the opaque settings
+ * authority plus the exact `agent-preset-registry` descriptor revision. A
+ * guarded write may only dispatch while BOTH still describe the live
+ * authority; a replaced authority or a moved revision is a definite
+ * pre-dispatch refusal with zero mutation.
+ */
+export interface PresetDefaultDecision {
+  /** Opaque Host settings authority (Direct service identity / Remote
+   *  Connection generation); never serialized. */
+  readonly generation: object
+  /** The exact `agent-preset-registry` descriptor revision that was read. */
+  readonly revision: number
+  /** The effective default at that observation (saved value or roster default). */
+  readonly value: string | undefined
+}
+
 /** The saved agent-preset default sub-domain (`/preset default`): the
  * persisted default (settings `agent-preset-registry.selectedDefault`),
  * falling back to the roster's own default. */
@@ -752,6 +770,22 @@ export interface PresetDefaultConfig {
   get(): string | undefined
   /** Persist the default preset for future sessions. */
   set(id: string): Promise<void>
+  /**
+   * SUX-08: the Computer Use-only guarded decision read. `undefined` means the
+   * current authority cannot prove the settings generation, the exact
+   * descriptor revision and the effective default, so a caller must not offer
+   * a write. Never a fabricated default or a last-known value presented as
+   * current.
+   */
+  readDecision?(): PresetDefaultDecision | undefined
+  /**
+   * SUX-08: the Computer Use-only guarded write. Dispatches ONE
+   * `agent-preset-registry.selectedDefault` mutation against the EXACT captured
+   * decision; a replaced settings authority or a moved revision refuses before
+   * dispatch (zero mutation, no CAS rebase). The one-argument `set(id)`
+   * contract and its callers are unchanged.
+   */
+  setGuarded?(id: string, decision: PresetDefaultDecision, stillCurrent?: () => boolean): Promise<SectionMutationOutcome>
 }
 
 /**
@@ -763,6 +797,18 @@ export interface PresetDefaultConfig {
  * choices.
  */
 export type WebApiBilling = 'auto' | 'account' | 'api-key'
+
+/** The SAME coherent Host observation a Web provider decision was captured
+ *  under: the opaque settings-authority generation and BOTH official namespace
+ *  revisions. The generation is process-local and is never serialized; the two
+ *  revisions are the exact CAS tokens an original decision may dispatch with.
+ *  A read that cannot prove all three is unavailable, never a write
+ *  authorization. */
+export interface WebProviderAuthority {
+  readonly generation: object
+  readonly webRevision: number
+  readonly apiRevision: number
+}
 
 /**
  * The OFFICIAL web provider selection and DeepSeek Search/Fetch API options
@@ -821,7 +867,17 @@ export interface WebProviderSettings {
     configured: boolean
     source?: string
   }
+  /** The SAME observation's authority. Required: a capture without a proven
+   *  generation and both revisions is not a write authorization. */
+  authority: WebProviderAuthority
 }
+
+/** The settlement of ONE Web provider write. A legal zero-write request is the
+ *  distinct `no-changes` outcome (never an accepted RPC or a verified save);
+ *  every actual mutation reuses the existing `SectionMutationOutcome`. */
+export type WebProviderMutationOutcome =
+  | { readonly kind: 'no-changes' }
+  | SectionMutationOutcome
 
 /**
  * The Web provider configuration sub-domain: the ONLY write path to the
@@ -842,31 +898,54 @@ export interface WebProviderConfig {
    * separately, as a documented expectation rather than a fact).
    */
   read(): Promise<WebProviderSettings | undefined>
-  /** Pin the official search provider (`web.searchProvider`). */
-  setSearchProvider(id: 'deepseek-official' | 'deepseek-search-api'): Promise<void>
-  /** Pin the official fetch provider (`web.fetchProvider`). */
-  setFetchProvider(id: 'http' | 'deepseek-fetch-api'): Promise<void>
+  /**
+   * ONE explicit fresh official observation. Unlike `read()` it must prove the
+   * observation was started at this call's boundary (the Remote adapter uses
+   * the mirror's `describeFresh`, never a ready cache); page entry, explicit
+   * refresh, queue admission and post-write verification use THIS path.
+   */
+  readFresh(): Promise<WebProviderSettings | undefined>
+  /**
+   * Whether `capture` still describes the adapter's KNOWN current Web
+   * authority: the same Direct service identity/coherent descriptor revisions
+   * or the same current Remote mirror generation and both namespace revisions.
+   * It is a synchronous fact query over already-known authority state, never a
+   * Host RPC; a stale/not-ready observation is not current.
+   */
+  isObservationCurrent(capture: WebProviderSettings, target?: 'both' | 'web' | 'api'): boolean
+  /** Pin the official search provider (`web.searchProvider`) against the
+   *  caller's original capture. */
+  setSearchProvider(
+    id: 'deepseek-official' | 'deepseek-search-api',
+    capture: WebProviderSettings,
+  ): Promise<WebProviderMutationOutcome>
+  /** Pin the official fetch provider (`web.fetchProvider`) against the
+   *  caller's original capture. */
+  setFetchProvider(
+    id: 'http' | 'deepseek-fetch-api',
+    capture: WebProviderSettings,
+  ): Promise<WebProviderMutationOutcome>
   /** Restore the deployment selection for Search: the ONE official `unset`
    *  path op, which lets the `base` layer apply again. It carries NO id (an
    *  automatic choice is not a provider id). A readable section with no USER
    *  own-field is a no-op; an UNREADABLE USER layer is an error, never an
    *  assumed absence. */
-  restoreSearchProvider(): Promise<void>
+  restoreSearchProvider(capture: WebProviderSettings): Promise<WebProviderMutationOutcome>
   /** Restore the deployment selection for Fetch (the same official `unset`). */
-  restoreFetchProvider(): Promise<void>
+  restoreFetchProvider(capture: WebProviderSettings): Promise<WebProviderMutationOutcome>
   /** `web-deepseek-api.count`: an integer from 1 through 50 (the official rule). */
-  setSearchApiCount(count: number): Promise<void>
+  setSearchApiCount(count: number, capture: WebProviderSettings): Promise<WebProviderMutationOutcome>
   /** `web-deepseek-api.sendOriginalQuestion`: whether the next API search may
    *  send the triggering human question (the provider bounds it to 128
    *  characters). */
-  setSendOriginalQuestion(enabled: boolean): Promise<void>
+  setSendOriginalQuestion(enabled: boolean, capture: WebProviderSettings): Promise<WebProviderMutationOutcome>
   /** `web-deepseek-api.searchBilling`: one explicit official billing choice
    *  for the Search API (`auto` is a persisted choice, never a reset of the
    *  YAML-only overrides). */
-  setSearchBilling(mode: WebApiBilling): Promise<void>
+  setSearchBilling(mode: WebApiBilling, capture: WebProviderSettings): Promise<WebProviderMutationOutcome>
   /** `web-deepseek-api.fetchBilling`: the same explicit official billing
    *  choice for the Fetch API. */
-  setFetchBilling(mode: WebApiBilling): Promise<void>
+  setFetchBilling(mode: WebApiBilling, capture: WebProviderSettings): Promise<WebProviderMutationOutcome>
 }
 
 /** The effective state of the Host `pi-tui-visual-tools` row — the ONE
@@ -885,6 +964,13 @@ export interface VisualToolsState {
    *  as the official `expectedRevision`, so an external write between the read
    *  and the Confirm is a conflict instead of a silent last-write-wins. */
   readonly revision: number
+  /** The opaque Host settings authority this observation belongs to. It is
+   *  `undefined` when the last-known value is not current; an `undefined` value
+   *  is displayable but NEVER writable, and the mutation carries the captured
+   *  generation through the serialized write queue to the actual adapter
+   *  boundary. Same revision/value on a replacement Host is NOT the same
+   *  authority. */
+  readonly generation: object | undefined
   /** Whether the USER profile layer declares the value. `false` means the
    *  effective value is inherited/default — the only provenance the Host form
    *  exposes — so the UI may mark it `[default]` instead of claiming a user
@@ -908,10 +994,12 @@ export interface VisualToolsConfig {
   /** The current Host state, or `undefined` when the profile section cannot be
    *  read at all (missing namespace/service). Never a fabricated default. */
   read(): VisualToolsState | undefined
-  /** Persist `enabled` through the official settings write at the revision the
-   *  user's decision was read at. A stale revision is a refusal (the official
-   *  conflict), never a silent overwrite. */
-  setEnabled(enabled: boolean, expectedRevision: number): Promise<void>
+  /** Persist `enabled` through the official settings write at the revision and
+   *  Host authority the user's decision was read at. The generation travels to
+   *  the actual mutation/queue boundary: a replaced Host or a superseded queued
+   *  decision is a refusal, never a silent write to the new authority. A stale
+   *  revision is the official conflict. */
+  setEnabled(enabled: boolean, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
 }
 
 /**
@@ -930,6 +1018,12 @@ export interface WebStartupPreferenceState {
    *  as the official `expectedRevision`, so an external write between the read
    *  and the Confirm is a conflict instead of a silent last-write-wins. */
   readonly revision: number
+  /** The opaque Host settings authority this observation belongs to. It is
+   *  `undefined` when the last-known value is not current; an `undefined` value
+   *  is displayable but NEVER writable, and the mutation carries the captured
+   *  generation through the serialized write queue to the actual adapter
+   *  boundary. */
+  readonly generation: object | undefined
   /** Whether the USER profile layer declares the value. `false` means the
    *  effective value is the schema default — the only provenance the Host form
    *  exposes — so the UI may mark it `[default]`; the default is never
@@ -939,19 +1033,21 @@ export interface WebStartupPreferenceState {
 
 /**
  * The profile-wide Web startup preference. The write is the official
- * revision-checked settings mutation of the `pi-tui-web-preferences` entry. A
- * resolved write is NOT a read-back: the caller must
- * {@link WebStartupPreferenceConfig.read} again and only that read earns
- * `Verified`.
+ * revision- and generation-checked settings mutation of the
+ * `pi-tui-web-preferences` entry. A resolved write is NOT a read-back: the
+ * caller must {@link WebStartupPreferenceConfig.read} again and only a
+ * same-generation read earns `Verified`.
  */
 export interface WebStartupPreferenceConfig {
   /** The current Host preference, or `undefined` when the profile section
    *  cannot be read at all. Never a fabricated default. */
   read(): WebStartupPreferenceState | undefined
   /** Persist `autoStart` through the official settings write at the revision
-   *  the user's decision was read at. A stale revision is a refusal (the
-   *  official conflict), never a silent overwrite. */
-  setAutoStart(value: boolean, expectedRevision: number): Promise<void>
+   *  and Host authority the user's decision was read at. The generation travels
+   *  to the actual mutation/queue boundary: a replaced Host or a superseded
+   *  queued decision is a refusal, never a silent write to the new authority.
+   *  A stale revision is the official conflict. */
+  setAutoStart(value: boolean, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
 }
 
 /** The public backend a cold launch runs: the in-process Direct TUI or the
@@ -979,6 +1075,12 @@ export interface BackendStartupPreferenceState {
    *  as the official `expectedRevision`, so an external write between the read
    *  and the Confirm is a conflict instead of a silent last-write-wins. */
   readonly revision: number
+  /** The opaque Host settings authority this observation belongs to. It is
+   *  `undefined` when the last-known value is not current; an `undefined` value
+   *  is displayable but NEVER writable, and the mutation carries the captured
+   *  generation through the serialized write queue to the actual adapter
+   *  boundary. */
+  readonly generation: object | undefined
   /** Whether the USER profile layer declares the value. `false` means the
    *  effective value is the schema default — the only provenance the Host form
    *  exposes — so the UI may mark it `[default]`; the default is never
@@ -987,11 +1089,11 @@ export interface BackendStartupPreferenceState {
 }
 
 /**
- * The profile-wide startup backend. The write is the official revision-checked
- * settings mutation of the `tui-startup` entry's `backend` field. A resolved
- * write is NOT a read-back: the caller must
- * {@link BackendStartupPreferenceConfig.read} again and only that read earns
- * `Verified`.
+ * The profile-wide startup backend. The write is the official revision- and
+ * generation-checked settings mutation of the `tui-startup` entry's `backend`
+ * field. A resolved write is NOT a read-back: the caller must
+ * {@link BackendStartupPreferenceConfig.read} again and only a same-generation
+ * read earns `Verified`.
  */
 export interface BackendStartupPreferenceConfig {
   /** The current Host preference, or `undefined` when the profile section
@@ -1009,15 +1111,17 @@ export interface BackendStartupPreferenceConfig {
    * authorize the Host stop.
    */
   readFresh(): Promise<BackendStartupPreferenceState | undefined>
-  /** Persist `backend` through the official settings write at the revision the
-   *  user's decision was read at. A stale revision is a refusal (the official
-   *  conflict), never a silent overwrite. */
-  setBackend(value: PublicBackendValue, expectedRevision: number): Promise<void>
+  /** Persist `backend` through the official settings write at the revision and
+   *  Host authority the user's decision was read at. The generation travels to
+   *  the actual mutation/queue boundary: a replaced Host or a superseded queued
+   *  decision is a refusal, never a silent write to the new authority. A stale
+   *  revision is the official conflict. */
+  setBackend(value: PublicBackendValue, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
 }
 
 /**
  * The profile-owned ACP startup preference (`pi-tui-acp-preferences.autoStart`):
- * whether a NEW Split Host binds the local ACP v1 Unix socket listener while it
+ * whether a NEW Split Host binds the local ACP v1 listener while it
  * boots.
  *
  * This is a CONFIGURATION fact, never the current listener state: the live
@@ -1032,6 +1136,12 @@ export interface AcpStartupPreferenceState {
    *  as the official `expectedRevision`, so an external write between the read
    *  and the Confirm is a conflict instead of a silent last-write-wins. */
   readonly revision: number
+  /** The opaque Host settings authority this observation belongs to. It is
+   *  `undefined` when the last-known value is not current; a `undefined` value
+   *  is therefore displayable but NEVER writable, and the mutation carries the
+   *  captured generation through the serialized write queue to the actual
+   *  adapter boundary. */
+  readonly generation: object | undefined
   /** Whether the USER profile layer declares the value. `false` means the
    *  effective value is the schema default, so the UI may mark it `[default]`;
    *  the default is never re-derived here. */
@@ -1040,19 +1150,22 @@ export interface AcpStartupPreferenceState {
 
 /**
  * The profile-wide ACP startup preference. The write is the official
- * revision-checked settings mutation of the `pi-tui-acp-preferences` entry. A
- * resolved write is NOT a read-back: the caller must
- * {@link AcpStartupPreferenceConfig.read} again and only that read earns
- * `Verified`.
+ * revision-and-generation-checked settings mutation of the
+ * `pi-tui-acp-preferences` entry. A resolved write is NOT a read-back: the
+ * caller must {@link AcpStartupPreferenceConfig.read} again and only a
+ * same-generation read earns `Verified`.
  */
 export interface AcpStartupPreferenceConfig {
   /** The current Host preference, or `undefined` when the profile section
-   *  cannot be read at all. Never a fabricated default. */
+   *  cannot be read at all. Never a fabricated default. A last-known value is
+   *  still returned when the backend is stale, with an undefined generation. */
   read(): AcpStartupPreferenceState | undefined
   /** Persist `autoStart` through the official settings write at the revision
-   *  the user's decision was read at. A stale revision is a refusal (the
-   *  official conflict), never a silent overwrite. */
-  setAutoStart(value: boolean, expectedRevision: number): Promise<void>
+   *  and Host authority the user's decision was read at. The generation travels
+   *  to the actual mutation/queue boundary: a replaced Host or a superseded
+   *  queued decision is a refusal, never a silent write to the new authority.
+   *  A stale revision is the official conflict. */
+  setAutoStart(value: boolean, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
 }
 
 /**

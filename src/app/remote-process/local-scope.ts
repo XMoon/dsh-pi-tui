@@ -17,8 +17,15 @@
 
 import { createHash } from 'node:crypto'
 import { readKernelProcess, readProcessStarttime } from '../../runtime/native-process/identity.ts'
+import {
+  acquireWin32KernelSeat,
+  ensureWin32PrivateDirectory,
+  isWin32LocalFixedNtfs,
+  win32CurrentTokenSid,
+  win32SeatName,
+} from '../../runtime/native-process/win32.ts'
 import { runSyncDisposalStepsWithPrimary } from '../../runtime/process/disposal.ts'
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, type Stats } from 'node:fs'
 import { createServer } from 'node:net'
 import { userInfo } from 'node:os'
 import { Buffer } from 'node:buffer'
@@ -96,8 +103,13 @@ export interface InstalledProfileFacts {
   readonly dshVersion: string
 }
 
-/** The one B1 scope shared by the Host and every Client of this profile. */
-export interface LocalScope {
+/**
+ * The stable identity of one locally installed Profile scope. This is the only
+ * input needed to find the private run directory, kernel seats and the live
+ * Host's unauthenticated registry candidate. It deliberately carries no build
+ * fingerprint: diagnostics that only need identity must not walk `dist`.
+ */
+export interface LocalScopeIdentity {
   /** sha256 over UID + canonical profile directory. */
   readonly scopeId: string
   /**
@@ -111,20 +123,23 @@ export interface LocalScope {
   readonly profileRealpath: string
   /** Private 0700 run directory. */
   readonly dir: string
-  /** Linux abstract Host claim name. */
-  readonly hostSocketName: string
-  /** Linux abstract qualification-only Client seat name; `surface` and `peer`
-   *  Clients never bind it. */
-  readonly clientSeatSocketName: string
+  /** Linux abstract Host claim name (absent on Windows, which uses a named mutex). */
+  readonly hostSocketName?: string
+  /** Linux abstract qualification-only Client seat name (absent on Windows). */
+  readonly clientSeatSocketName?: string
+  /** Installed bundle version from the package manifest. */
+  readonly bundleVersion: string
+  /** Installed DSH runtime version. */
+  readonly dshVersion: string
+}
+
+/** A scope whose installed build fingerprint has been strictly materialized. */
+export interface LocalScope extends LocalScopeIdentity {
   /**
    * Installed-build fingerprint described below. The Host publishes and the
    * authenticated identity echoes it; Client admission does not compare it.
    */
   readonly buildId: string
-  /** Installed bundle version from the package manifest. */
-  readonly bundleVersion: string
-  /** Installed DSH runtime version. */
-  readonly dshVersion: string
 }
 
 /** One held process seat; closing it releases the kernel claim. */
@@ -177,13 +192,15 @@ export function processSeatPath(scopeDir: string, scopeId: string, kind: Process
   return join(scopeDir, `seat-${kind}-${scopeId}.lock`)
 }
 
-/** Validate one already-claimed seat file: a real regular file, owned by this
- * user, readable/writable by this user ONLY, with exactly one link. */
-function assertSeatFileSafe(path: string, uid: number): void {
+/** Read and validate one seat file: a real regular file, owned by this user,
+ * readable/writable by this user ONLY, with exactly one link. Absence is the
+ * normal create path; every other read or validation failure is unsafe. */
+function readSafeSeatFile(path: string, uid: number): Stats | undefined {
   let info
   try {
     info = lstatSync(path)
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} is not accessible`, error)
   }
   if (info.isSymbolicLink()) {
@@ -200,6 +217,7 @@ function assertSeatFileSafe(path: string, uid: number): void {
   if (info.nlink !== 1) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} must have exactly one link`)
   }
+  return info
 }
 
 /** Validate the private 0700 directory the seat file lives in. */
@@ -248,9 +266,11 @@ class DarwinKernelSeat implements ProcessSeat {
     if (directory.dev !== this.dirDev || directory.ino !== this.dirIno) {
       throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat directory ${this.dir} was replaced`)
     }
-    assertSeatFileSafe(this.path, this.uid)
+    const pathInfo = readSafeSeatFile(this.path, this.uid)
+    if (pathInfo === undefined) {
+      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${this.path} is no longer present`)
+    }
     const held = fstatSync(this.fd)
-    const pathInfo = lstatSync(this.path)
     if (held.dev !== pathInfo.dev
       || held.ino !== pathInfo.ino
       || held.uid !== pathInfo.uid
@@ -289,16 +309,7 @@ export async function bindDarwinKernelSeat(scopeDir: string, scopeId: string, ki
   const path = processSeatPath(scopeDir, scopeId, kind)
   // An existing seat file is validated BEFORE the open: O_CREAT must never
   // "repair" a symlink, hardlink or over-permissive file in place.
-  let existing = true
-  try {
-    lstatSync(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} is not accessible`, error)
-    }
-    existing = false
-  }
-  if (existing) assertSeatFileSafe(path, uid)
+  readSafeSeatFile(path, uid)
   let fd: number
   try {
     fd = openSync(path, DARWIN_SEAT_FLAGS, DARWIN_SEAT_FILE_MODE)
@@ -664,7 +675,8 @@ function listInstalledDistFiles(packageRoot: string): readonly string[] {
  * Fingerprint the actual installed payload. Every regular `dist/**` `.mjs`
  * contributes `relative-posix-name NUL sha256(content) LF` in UTF-8 byte
  * order; the bundle and DSH versions close the stream. The value is computed
- * once by the Host at startup and once by each Client from its own install.
+ * once by the Host at startup and by surface Client startup/reexec paths that
+ * need exact process identity.
  */
 export function computeBuildId(packageRoot: string, dshVersion: string): string {
   if (dshVersion === '') throw new Error('local scope: the installed DSH version must not be empty')
@@ -691,6 +703,67 @@ export function computeBuildId(packageRoot: string, dshVersion: string): string 
   return hash.digest('hex')
 }
 
+/** Canonicalize one official Windows directory to the local fixed-NTFS domain. */
+function canonicalWin32Directory(pathValue: string, label: string): string {
+  let real: string
+  try {
+    real = realpathSync.native(pathValue)
+  } catch (error) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} is not a readable directory`, error)
+  }
+  if (!/^[A-Za-z]:\\/u.test(real)) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} must be a local drive path`)
+  }
+  // Canonicalize only the drive prefix: the rest keeps the case the filesystem
+  // returned, so a case-sensitive directory is never merged with another.
+  const canonical = real.slice(0, 1).toUpperCase() + real.slice(1)
+  if (!isWin32LocalFixedNtfs(canonical)) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} must be on a local fixed NTFS volume`)
+  }
+  if (!statSync(canonical).isDirectory()) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} must be a directory`)
+  }
+  return canonical
+}
+
+/** The read-only Win32 scope: SID + canonical profile path, fixed hash domain. */
+function inspectWin32ProfileScope(facts: InstalledProfileFacts): LocalScopeIdentity {
+  const dshHome = canonicalWin32Directory(facts.dshHome, 'DSH home')
+  const profileRealpath = canonicalWin32Directory(facts.profileDir, 'profile directory')
+  const sid = win32CurrentTokenSid()
+  if (sid === undefined) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: the current token SID is unavailable')
+  }
+  const bundleVersion = readBundleVersion(facts.packageRoot)
+  const scopeId = createHash('sha256')
+    .update(`dsh-pi-tui/local-scope/win32/1\0${sid}\0${profileRealpath}`)
+    .digest('hex')
+  return Object.freeze({
+    scopeId,
+    dshHome,
+    profileRealpath,
+    dir: join(dshHome, RUN_ROOT_NAME, SCOPE_ROOT_NAME, scopeId),
+    bundleVersion,
+    dshVersion: facts.dshVersion,
+  })
+}
+
+/** Create the Win32 private run chain with protected owner-only DACLs on new
+ * directories; existing directories are reused under the shared private-object
+ * predicate, and files inside inherit the directory ACL and are admitted by the
+ * shared private-file predicate. */
+function ensureWin32ScopeDirectory(dshHome: string, scopeId: string): string {
+  const dir = join(dshHome, RUN_ROOT_NAME, SCOPE_ROOT_NAME, scopeId)
+  for (const path of [join(dshHome, RUN_ROOT_NAME), join(dshHome, RUN_ROOT_NAME, SCOPE_ROOT_NAME), dir]) {
+    try {
+      ensureWin32PrivateDirectory(path)
+    } catch (error) {
+      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} is not a private product directory`, error)
+    }
+  }
+  return dir
+}
+
 /**
  * Compute the READ-ONLY identity of one installed profile scope. The caller
  * supplies the official DSH home/profile resolution results; this module never
@@ -700,14 +773,13 @@ export function computeBuildId(packageRoot: string, dshVersion: string): string 
  * It is the single scope-id authority; `scopeFromInstalledProfile()` composes
  * the exact same computation with the one directory-creation step.
  */
-export function inspectInstalledProfileScope(facts: InstalledProfileFacts): LocalScope {
+export function inspectInstalledProfileScope(facts: InstalledProfileFacts): LocalScopeIdentity {
+  if (process.platform === 'win32') return inspectWin32ProfileScope(facts)
   const uid = assertSupportedPosixScopePlatform()
   const dshHome = process.platform === 'darwin'
     ? canonicalOwnedDirectory(facts.dshHome, uid, 'DSH home')
     : canonicalDirectory(facts.dshHome, 'DSH home')
-  const profileRealpath = process.platform === 'darwin'
-    ? canonicalOwnedDirectory(facts.profileDir, uid, 'profile directory')
-    : canonicalDirectory(facts.profileDir, 'profile directory')
+  const profileRealpath = canonicalDirectory(facts.profileDir, 'profile directory')
   const bundleVersion = readBundleVersion(facts.packageRoot)
   // Fixed hash domain: the scope id names one canonical profile + uid pair for
   // the local protocol family. It is not a package-build compatibility key. The
@@ -723,24 +795,44 @@ export function inspectInstalledProfileScope(facts: InstalledProfileFacts): Loca
     dir: join(dshHome, RUN_ROOT_NAME, SCOPE_ROOT_NAME, scopeId),
     hostSocketName: `${HOST_SEAT_PREFIX}${scopeId.slice(0, 40)}`,
     clientSeatSocketName: `${CLIENT_SEAT_PREFIX}${scopeId.slice(0, 40)}`,
-    buildId: computeBuildId(facts.packageRoot, facts.dshVersion),
     bundleVersion,
     dshVersion: facts.dshVersion,
   })
 }
 
 /**
+ * Strictly materialize the current installed build for one previously resolved
+ * scope identity. Callers that publish a Host or start a detached process call
+ * this explicitly; a failed walk cannot be hidden
+ * by a placeholder or replaced by a version/mtime.
+ */
+export function materializeBuild(identity: LocalScopeIdentity, packageRoot: string): LocalScope {
+  return Object.freeze({ ...identity, buildId: computeBuildId(packageRoot, identity.dshVersion) })
+}
+
+/**
+ * Create/prove the private run directory for one scope identity, preserving the
+ * caller's exact scope type. This directory step does not materialize a build.
+ */
+export function ensureInstalledProfileScopeDirectory<T extends LocalScopeIdentity>(scope: T): T {
+  if (process.platform === 'win32') {
+    return Object.freeze({ ...scope, dir: ensureWin32ScopeDirectory(scope.dshHome, scope.scopeId) }) as T
+  }
+  const uid = assertSupportedPosixScopePlatform()
+  const dir = ensureScopeDirectory(scope.dshHome, scope.scopeId, uid)
+  return Object.freeze({ ...scope, dir }) as T
+}
+
+/**
  * Build the one scope for an installed profile AND create/prove its private
  * 0700 run directory, before any process seat or Host Context exists. The
- * scope identity comes from the same read-only computation above; only the run
- * directory creation is added here, so Host admission and stdout/qualification
- * shapes stay unchanged.
+ * scope identity comes from the same read-only computation above; only the
+ * strict build materialization and directory creation are added here, so Host
+ * admission and stdout/qualification shapes stay unchanged. A build failure
+ * happens before any directory creation.
  */
 export function scopeFromInstalledProfile(facts: InstalledProfileFacts): LocalScope {
-  const inspected = inspectInstalledProfileScope(facts)
-  const uid = assertSupportedPosixScopePlatform()
-  const dir = ensureScopeDirectory(inspected.dshHome, inspected.scopeId, uid)
-  return Object.freeze({ ...inspected, dir })
+  return ensureInstalledProfileScopeDirectory(materializeBuild(inspectInstalledProfileScope(facts), facts.packageRoot))
 }
 
 /**
@@ -781,6 +873,11 @@ export function readLinuxStarttime(pid: number = process.pid): string {
  */
 export function readProcessStartDiagnostic(pid: number = process.pid): string | undefined {
   if (process.platform === 'linux') return readProcessStarttime(pid)
+  if (process.platform === 'win32') {
+    const observed = readKernelProcess(pid)
+    if (observed.kind !== 'alive' || observed.identity.platform !== 'win32') return undefined
+    return `${observed.identity.ownerSid}:${observed.identity.creationFiletime}`
+  }
   if (process.platform === 'darwin') {
     const observed = readKernelProcess(pid)
     if (observed.kind !== 'alive' || observed.identity.platform !== 'darwin') return undefined
@@ -890,14 +987,17 @@ export interface ProfileKernelSeatOptions {
 }
 
 export async function bindProfileKernelSeat(
-  scope: LocalScope,
-  kind: 'host' | 'qualification-client',
+  scope: LocalScopeIdentity,
+  kind: ProcessSeatKind,
   conflictCode: ProcessSeatConflictCode,
   options: ProfileKernelSeatOptions = {},
 ): Promise<ProcessSeat> {
   if (process.platform === 'linux') {
+    if (kind === 'admin') {
+      throw new LocalScopeError('B1_PLATFORM_UNSUPPORTED', 'local scope: the Linux admin seat uses bindProcessSeat')
+    }
     return bindKernelSeat(
-      { claim: 'linux-abstract', name: kind === 'host' ? scope.hostSocketName : scope.clientSeatSocketName },
+      { claim: 'linux-abstract', name: kind === 'host' ? scope.hostSocketName! : scope.clientSeatSocketName! },
       conflictCode,
     )
   }
@@ -906,6 +1006,20 @@ export async function bindProfileKernelSeat(
       ? darwinHostProfileSeatDir(scope.scopeId, options.accountHome)
       : scope.dir
     return bindKernelSeat({ claim: 'darwin-file', dir, scopeId: scope.scopeId, kind }, conflictCode)
+  }
+  if (process.platform === 'win32') {
+    if (kind === 'qualification-client') {
+      throw new LocalScopeError('B1_PLATFORM_UNSUPPORTED', 'local scope: the Windows qualification Client seat is not available')
+    }
+    try {
+      return await acquireWin32KernelSeat(win32SeatName(scope.scopeId, kind), conflictCode)
+    } catch (error) {
+      const code = (error as { readonly code?: unknown }).code
+      if (code === conflictCode) {
+        throw new LocalScopeError(conflictCode, `local scope: the ${kind} seat of this profile is already held by another live process`, error)
+      }
+      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: the ${kind} seat could not be acquired`, error)
+    }
   }
   throw new LocalScopeError(
     'B1_PLATFORM_UNSUPPORTED',

@@ -174,28 +174,25 @@ export interface SessionPresentationDeps<Event extends SessionPresentationEvent>
     readonly markContextDirty: () => void
     readonly refreshContextMeasurement: (reason: ContextMeasureReason) => void
   }
-  /** The per-session client-local input history (A5b-2 owns it). */
-  readonly history: {
+  /** The per-session client-local input history (A5b-2 owns it; Direct only). */
+  readonly history?: {
     readonly rememberCwd: (cwd: string) => void
     readonly currentCwd: () => string
     readonly records: (cwd: string) => readonly ParsedHistoryRecord[]
     readonly setLastContent: (content: string | undefined) => void
     /** The SAME Client-local history source's cold cross-cwd session recall
-     * reader (no content dedupe, all client history files). */
-    readonly readSessionRecall: (sessionId: string, signal?: AbortSignal) => Promise<SessionRecallSeed>
+     * reader (no content dedupe, all client history files). Feature History
+     * PR2-A: DIRECT only — the Split Client recalls from its process memory,
+     * so it injects no cold reader and the hydration tail never schedules one. */
+    readonly readSessionRecall?: (sessionId: string, signal?: AbortSignal) => Promise<SessionRecallSeed>
   }
   /**
    * The exact ownership currentness fence for the asynchronous history read:
-   * the generation is captured BEFORE the await and re-checked after it. On
-   * the Remote branch the transport token (Connection generation + exact
-   * binding) is an additional identity that can roll over without a TUI owner
-   * commit.
+   * the generation is captured BEFORE the await and re-checked after it.
    */
   readonly currentness: {
     readonly captureGeneration: () => number
     readonly isStillCurrent: (sessionId: string, generation: number) => boolean
-    readonly captureTransportToken?: (sessionId: string) => unknown
-    readonly isTransportTokenCurrent?: (sessionId: string, token: unknown) => boolean
   }
   /** Late-bound command catalog registration (A5b-3 owns it). */
   readonly commands: {
@@ -533,7 +530,6 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
   /** The exact identity a cold history read was started under. */
   interface HydrationRecallFence {
     readonly generation: number
-    readonly transportToken: unknown
   }
 
   /** A cold history seed paired with the identity it was read under. */
@@ -546,7 +542,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
 
   /**
    * Read the cold cross-cwd session recall seed under ONE exact ownership
-   * fence. The generation (and, on Remote, the transport token) is captured
+   * fence (DIRECT only; Feature History PR2-A). The generation is captured
    * BEFORE the read; the caller re-validates the returned fence in the SAME
    * synchronous stack as the recall commit. A global read failure is
    * diagnosed and falls back to the SAME session's current-cwd records (still
@@ -557,14 +553,13 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     sessionId: string,
     signal: AbortSignal,
   ): Promise<FencedSessionRecallSeed | undefined> => {
+    const readSessionRecall = deps.history?.readSessionRecall
+    if (readSessionRecall === undefined) return undefined
     const fence: HydrationRecallFence = {
       generation: deps.currentness.captureGeneration(),
-      transportToken: deps.remote === undefined
-        ? undefined
-        : deps.currentness.captureTransportToken?.(sessionId),
     }
     try {
-      return { seed: await deps.history.readSessionRecall(sessionId, signal), fence }
+      return { seed: await readSessionRecall(sessionId, signal), fence }
     } catch (error) {
       if (isAbortError(error)) return undefined
       deps.diag.warn('session recall read failed; falling back to the current cwd file', {
@@ -575,21 +570,20 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     }
   }
 
-  /** Whether the captured cold-read identity is still the exact current owner
-   *  (and Remote transport). MUST be called synchronously just before the
-   *  recall commit — never before an await. */
+  /** Whether the captured cold-read identity is still the exact current owner.
+   *  MUST be called synchronously just before the recall commit — never before
+   *  an await. */
   const isHistoryRecallFenceCurrent = (sessionId: string, fence: HydrationRecallFence): boolean => {
     if (deps.isCleanedUp()) return false
-    if (!deps.currentness.isStillCurrent(sessionId, fence.generation)) return false
-    if (fence.transportToken !== undefined
-      && deps.currentness.isTransportTokenCurrent?.(sessionId, fence.transportToken) === false) return false
-    return true
+    return deps.currentness.isStillCurrent(sessionId, fence.generation)
   }
 
   /** The current cwd file's session rows in the seed shape (the documented
    *  fallback when the cross-cwd reader fails globally). */
   const currentCwdSessionRecallSeed = (sessionId: string): SessionRecallSeed => {
-    const records = deps.history.records(deps.history.currentCwd())
+    const history = deps.history
+    if (history === undefined) return { entries: [], writeIds: [] }
+    const records = history.records(history.currentCwd())
     const scoped = records.filter(record => record.sessionId === sessionId).slice(-HISTORY_RECALL_LIMIT)
     const newestFirst = [...scoped].reverse()
     return {
@@ -666,7 +660,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
       eventCount: events.length,
       elapsedMs: Number(hydrated.scanTimings.statsMs.toFixed(3)),
     })
-    deps.surface.display.commitStatusFacts({ ...planFacts(input.planActive), working: input.working, busy: input.working })
+    deps.surface.display.commitStatusFacts(planFacts(input.planActive))
     if (input.facts !== undefined) {
       // REMOTE: the official projections ARE the current-value authority. An
       // unavailable one is OMITTED — the bounded window never stands in for a
@@ -691,8 +685,9 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     // then re-arm only the newest live bracket, matching the log fold.
     const resumedCompaction = timedBootstrapScan(deps.diag, 'compaction', events.length, () => compactionBracketFromLog(events))
     // A4-7: the `compactingId` routing state and the phase/busy/working
-    // presentation are surface-owned (plan §16).
-    deps.surface.applyResumedCompaction(resumedCompaction.id, resumedCompaction.active, resumedCompaction.phase)
+    // presentation are surface-owned (plan §16). The baseline working fact is
+    // published in the SAME atomic commit as the resumed phase.
+    deps.surface.applyResumedCompaction(resumedCompaction.id, resumedCompaction.active, resumedCompaction.phase, input.working)
     // The routing's bracket is now this window's: the LIVE tracker must agree,
     // or a later live `compaction/end` for that restored bracket would be folded
     // as stale and fail to advance the baseline (making the next reconcile
@@ -723,28 +718,37 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     // The session's own workspace joins the known-cwd set (Rule 2 for
     // the all-directory search): a legacy-only history file in this cwd
     // becomes recoverable immediately, even if it predates this process.
-    if (input.cwd !== undefined && input.cwd !== '') deps.history.rememberCwd(input.cwd)
-    // The current cwd file's ACTUAL last row remains the persistence dedupe
-    // anchor (the write policy stays cwd-scoped). It is deliberately NOT used
-    // as the cross-cwd recall seed: the session's rows may live in several
-    // cwd files, and its true newest rows are the async reader's job below.
-    const historyCwd = deps.history.currentCwd()
-    const historyRecords = deps.history.records(historyCwd)
-    deps.history.setLastContent(historyRecords.at(-1)?.content)
+    // The file-backed recall/dedupe anchor exists only on Direct (Feature
+    // History PR2-B); the Split Client has no JSONL capability at all.
+    const history = deps.history
+    if (history !== undefined) {
+      if (input.cwd !== undefined && input.cwd !== '') history.rememberCwd(input.cwd)
+      // The current cwd file's ACTUAL last row remains the persistence dedupe
+      // anchor (the write policy stays cwd-scoped). It is deliberately NOT used
+      // as the cross-cwd recall seed: the session's rows may live in several
+      // cwd files, and its true newest rows are the async reader's job below.
+      const historyCwd = history.currentCwd()
+      const historyRecords = history.records(historyCwd)
+      history.setLastContent(historyRecords.at(-1)?.content)
+    }
     // Session identity commit (create/resume/switch): the title AND the
     // terminal-local cwd follow the NEW session.
     deps.status.refreshTerminalTitle()
     deps.status.refreshTerminalCwd()
     deps.status.updateWelcomeCard()
     deps.commands.register()
-    // Cold cross-cwd session recall: ONE detached read per hydration. The
-    // synchronous hydration (first frame, command registration, input
+    // Cold cross-cwd session recall (Direct): ONE detached read per hydration.
+    // The synchronous hydration (first frame, command registration, input
     // acceptance) is never blocked on the history scan; the scope stays open
     // and keeps its accepted inputs provisional until this read commits. A
     // superseded read is dropped before it can touch the kernel.
     historyRecallController?.abort()
     historyRecallController = undefined
-    if (input.sessionId !== undefined) {
+    // Feature History PR2-A: the cold cross-cwd recall scan is the DIRECT
+    // contract. The Split Client's ↑/↓ projection is its process memory, so
+    // it schedules no read, opens no abort controller and commits no reset —
+    // the anchor read above is the only file touch of this hydration.
+    if (deps.remote === undefined && deps.history?.readSessionRecall !== undefined && input.sessionId !== undefined) {
       const sessionId = input.sessionId
       const controller = new AbortController()
       historyRecallController = controller
@@ -758,7 +762,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
         const result = await readSessionRecallForHydration(sessionId, signal)
         if (result === undefined || historyRecallController !== controller) return
         // SAME synchronous stack as the commit: no await between this exact
-        // generation/transport re-check and the kernel reset.
+        // generation re-check and the kernel reset.
         if (!isHistoryRecallFenceCurrent(sessionId, result.fence)) return
         if (result.degraded === true) {
           deps.surface.display.notify(
@@ -977,13 +981,13 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     // Re-derive the status from the NEW fold in the same step; the cheap
     // refresh's own fences own the session/binding rules. (The measured
     // performance values are the Host projection's and are unaffected.)
-    // The cold hydrate's order: publish the plan projection and the
-    // working/busy BASELINE first, then let an ACTIVE compaction override them.
-    // `applyResumedCompaction(false)` clears only the compaction phase, so
-    // without this commit a stale working/busy would stay on screen after an
-    // outage-spanning compaction/turn end.
-    deps.surface.display.commitStatusFacts({ ...planFacts(planActive), working, busy: working })
-    deps.surface.applyResumedCompaction(resumedCompaction.id, resumedCompaction.active, resumedCompaction.phase)
+    // The plan projection is a SEPARATE fact; the working/busy baseline and
+    // the resumed bracket are committed together by the ONE
+    // `applyResumedCompaction` call below. Inactive still publishes the
+    // baseline (with the idle phase), so a stale working/busy can never stay
+    // on screen after an outage-spanning compaction/turn end.
+    deps.surface.display.commitStatusFacts(planFacts(planActive))
+    deps.surface.applyResumedCompaction(resumedCompaction.id, resumedCompaction.active, resumedCompaction.phase, working)
     // Same parity as the cold hydrate: the routing's bracket is this window's
     // now, so the LIVE tracker must agree — otherwise a later matched live end
     // would fold as stale and the next reconcile would measure it again.

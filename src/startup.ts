@@ -260,6 +260,28 @@ function shellQuoteProfile(profile: string): string {
   return `'${profile.replace(/'/gu, `'\\''`)}'`
 }
 
+/** The same profile literal for the TARGET shell: PowerShell doubles an
+ *  embedded single quote instead of the POSIX close-reopen sequence. */
+function shellQuoteProfileFor(profile: string, platform: NodeJS.Platform): string {
+  if (platform !== 'win32') return shellQuoteProfile(profile)
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/u.test(profile)) return profile
+  // A PowerShell single-quoted literal: every recognized single-quote class
+  // (ASCII and U+2018/2019/201A/201B) is doubled. `$`, backtick and the
+  // smart-double-quote classes are literal inside it.
+  return `'${profile.replace(/['\u2018\u2019\u201a\u201b]/gu, character => character + character)}'`
+}
+
+/** The one re-run hint for a failed daemon launch: Windows gets the
+ *  PowerShell-equivalent environment form; POSIX keeps the assignment form.
+ *  `startup.ts` stays dependency-free, so this tiny hint is local rather than
+ *  imported from the launcher module. */
+function daemonRerunHint(profile: string): string {
+  const profileArg = shellQuoteProfileFor(profile, process.platform)
+  return process.platform === 'win32'
+    ? `$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile ${profileArg}`
+    : `DSH_PI_TUI_BACKEND=daemon dsh --profile ${profileArg}`
+}
+
 /** The actionable compatibility notice printed when the installed harness
  * falls in an incompatible range. `entry` MUST be the entry
  * {@link harnessCompatEntryFor} matched for `installed`. The notice is
@@ -352,13 +374,21 @@ export type PublicBackend = 'direct' | 'daemon'
 const BACKEND_ENV = 'DSH_PI_TUI_BACKEND'
 
 /** The public daemon management verbs (M6-2C). */
-export type DaemonControlVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'install' | 'uninstall'
+export type DaemonControlVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'install' | 'uninstall' | 'enable' | 'disable'
 
 /** One immutable daemon management intent parsed by the nested CLI grammar. */
 export interface DaemonControlIntent {
   readonly verb: DaemonControlVerb
   /** `logs` only: a validated integer in 1..1000. */
   readonly lines?: number
+  /**
+   * `install` only: opt a FRESH platform-specific login-startup definition in.
+   * macOS launchd starts the Host at login and restarts it after a failure;
+   * Windows registers one login-only Scheduled Task. It is a single
+   * installation intent, never a start request or a persisted preference, and
+   * it never changes an existing user definition.
+   */
+  readonly autostart?: boolean
 }
 
 /** The client-launch arm of {@link TuiDaemonStartupValues}. */
@@ -409,8 +439,36 @@ export interface TuiWebControlStartup {
   markCoordinatorMounted?(): void
 }
 
+/** The public headless ACP control CLI verbs (PR-C ACP headless CLI). */
+export type AcpControlVerb = 'status' | 'enable' | 'disable'
+
+/** One immutable headless ACP control intent parsed by the nested CLI grammar. */
+export interface AcpControlIntent {
+  readonly verb: AcpControlVerb
+}
+
+/** The headless ACP control CLI arm: no TUI, no Client, no Host start. */
+export interface TuiAcpControlStartup {
+  readonly kind: 'acp-control'
+  readonly control: AcpControlIntent
+  /** Same one-shot cold-ready handshake as the client arm. */
+  markCoordinatorMounted?(): void
+}
+
+/** The trusted-profile ACP stdio arm: one internal stdio Adapter child, no TUI. */
+export interface TuiAcpStdioStartup {
+  readonly kind: 'acp-stdio'
+  /** Same one-shot cold-ready handshake as the client arm. */
+  markCoordinatorMounted?(): void
+}
+
 /** What the daemon-launcher row reads from {@link TUI_DAEMON_STARTUP_SERVICE}. */
-export type TuiDaemonStartupValues = TuiDaemonClientStartup | TuiDaemonControlStartup | TuiWebControlStartup
+export type TuiDaemonStartupValues =
+  | TuiDaemonClientStartup
+  | TuiDaemonControlStartup
+  | TuiWebControlStartup
+  | TuiAcpControlStartup
+  | TuiAcpStdioStartup
 
 /**
  * The row's Profile Config: the persisted backend selector. `.volatile()`
@@ -437,15 +495,16 @@ interface BackendDecisionError {
 }
 
 /** Resolve the daemon platform/tty prerequisite, or undefined when satisfiable.
- *  Daemon is a local Linux/macOS foreground process that owns a real
+ *  Daemon is a local Linux/macOS/Windows foreground process that owns a real
  *  interactive TTY; any other OS or a non-interactive launch must fail closed
- *  with a reason. The Host process itself is not launched here. */
+ *  with a reason. The Host process itself is not launched here; the supported
+ *  Windows filesystem/account domain is enforced by the existing scope. */
 function daemonPrerequisiteError(): BackendDecisionError | undefined {
-  if (process.platform !== 'linux' && process.platform !== 'darwin') {
+  if (process.platform !== 'linux' && process.platform !== 'darwin' && process.platform !== 'win32') {
     return {
       kind: 'error',
       code: 'unsupported-platform',
-      message: `the daemon backend is only supported on Linux and macOS (this is ${process.platform}); use DSH_PI_TUI_BACKEND=direct or unset it`,
+      message: `the daemon backend is only supported on Linux, macOS and Windows (this is ${process.platform}); use DSH_PI_TUI_BACKEND=direct or unset it`,
     }
   }
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
@@ -515,7 +574,7 @@ function coordinatorNotMountedMessage(profile: string): string {
   return [
     `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} was invoked for the daemon backend, but the daemon launcher row did not mount.`,
     'The pi-tui-daemon-launcher row failed to import/apply or stayed pending on tuiDaemonStartup (see the loader warnings above); DSH app-boot treats that as an optional plugin failure.',
-    `This installation cannot start the daemon TUI; reinstall the profile or fix its composition, then re-run: DSH_PI_TUI_BACKEND=daemon dsh --profile ${shellQuoteProfile(profile)}`,
+    `This installation cannot start the daemon TUI; reinstall the profile or fix its composition, then re-run: ${daemonRerunHint(profile)}`,
   ].join('\n')
 }
 
@@ -546,7 +605,7 @@ function withUsageExitCode(command: Command): Command {
 /** Reject the public Session launch flags on a management invocation.
  *  Commander parses root options before the subcommand, so a flag placed before
  *  the verb reaches this action instead of being an unknown subcommand option. */
-function rejectSessionFlags(program: Command, command: Command, family: 'daemon' | 'web'): void {
+function rejectSessionFlags(program: Command, command: Command, family: 'daemon' | 'web' | 'acp'): void {
   const options = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string }>()
   if (options.continue === true || options.session !== undefined || options.preset !== undefined) {
     command.error(`error: --session, --continue and --preset are only valid for a normal TUI launch, not with ${family} commands`)
@@ -567,7 +626,7 @@ function tuiCommand(ctx: Context): Command {
   // never changes backend selection and never opens the TUI/Client.
   const daemon = withUsageExitCode(program.command('daemon').description('Manage the local daemon Host for this profile.'))
   daemon.action(() => {
-    daemon.error('error: a daemon command is required (status, start, stop, restart, logs, install or uninstall)')
+    daemon.error('error: a daemon command is required (status, start, stop, restart, logs, install, uninstall, enable or disable)')
   })
   const addControlVerb = (
     name: DaemonControlVerb,
@@ -576,7 +635,7 @@ function tuiCommand(ctx: Context): Command {
   ): Command => {
     const command = withUsageExitCode(daemon.command(name).description(description))
     configure?.(command)
-    command.action((options: { readonly lines?: string } = {}) => {
+    command.action((options: { readonly lines?: string; readonly autostart?: boolean } = {}) => {
       rejectSessionFlags(program, command, 'daemon')
       // A Host-only process must never acquire the public management route: it
       // already owns the Host business and would recurse into a second
@@ -591,7 +650,11 @@ function tuiCommand(ctx: Context): Command {
         }
         lines = parsed
       }
-      publishDaemonControl(ctx, { verb: name, ...(lines === undefined ? {} : { lines }) })
+      publishDaemonControl(ctx, {
+        verb: name,
+        ...(lines === undefined ? {} : { lines }),
+        ...(options.autostart === true ? { autostart: true } : {}),
+      })
     })
     return command
   }
@@ -599,11 +662,15 @@ function tuiCommand(ctx: Context): Command {
   addControlVerb('start', 'start the profile Host and wait until it is authenticated')
   addControlVerb('stop', 'stop this profile Host through its verified supervision owner')
   addControlVerb('restart', 'stop the profile Host, confirm its exit, then start a new instance')
-  addControlVerb('logs', 'show the current Host log source (systemd journal, launchd logs or the scope host.log)', command => {
-    command.option('--lines <count>', 'number of log lines to show (1-1000, default 100)')
+  addControlVerb('logs', 'show available source-labelled Host logs without requiring a running Host', command => {
+    command.option('--lines <count>', 'number of log lines per source (1-1000, default 100)')
   })
-  addControlVerb('install', 'install this profile service definition (systemd unit or launchd plist) without starting it')
-  addControlVerb('uninstall', 'remove only this profile managed service definition')
+  addControlVerb('install', 'install this profile service definition (systemd unit, launchd plist or Windows login task) without starting it', command => {
+    command.option('--autostart', 'start the profile Host at login (macOS fresh installs: also restart after a failure; Windows fresh installs: login-only; Linux: use install + enable)')
+  })
+  addControlVerb('uninstall', 'remove only this profile managed service definition or Windows login task')
+  addControlVerb('enable', 'enable this profile systemd unit at login (Linux only); does not start or stop the Host')
+  addControlVerb('disable', 'disable this profile systemd unit at login (Linux only); does not start or stop the Host')
   daemon.addHelpText('after', `
 Examples:
   dsh --profile pi-tui daemon status
@@ -612,7 +679,10 @@ Examples:
   dsh --profile pi-tui daemon restart
   dsh --profile pi-tui daemon logs --lines 200
   dsh --profile pi-tui daemon install
+  dsh --profile pi-tui daemon install --autostart
   dsh --profile pi-tui daemon uninstall
+  dsh --profile pi-tui daemon enable
+  dsh --profile pi-tui daemon disable
 `)
 
   // The headless Web CLI is nested under the same ONE command. It never selects
@@ -647,6 +717,44 @@ Examples:
   dsh --profile pi-tui web open
 `)
 
+  // The trusted-profile ACP stdio bridge is nested under the same ONE command.
+  // It publishes one typed intent for the existing launcher row; it never
+  // selects the Direct/daemon backend and never opens a TUI/Client/Host.
+  const acp = withUsageExitCode(program.command('acp').description('Run the local ACP front door.'))
+  acp.action(() => {
+    acp.error('error: an acp command is required (stdio, status, enable or disable)')
+  })
+  const acpStdio = withUsageExitCode(acp.command('stdio').description('bridge ACP v1 bytes over stdio to the running Host listener'))
+  acpStdio.action(() => {
+    rejectSessionFlags(program, acpStdio, 'acp')
+    // A Host-only process already owns the Host business and must never acquire
+    // the public ACP stdio route.
+    if (isHostOnlyRole()) acpStdio.error('error: acp commands are not available in a Host-only process')
+    publishDaemonService(ctx, { kind: 'acp-stdio' })
+  })
+  // The headless ACP management verbs sit beside the byte bridge. Each verb
+  // publishes one immutable acp-control intent for the manager row; none of
+  // them selects a backend, opens a TUI/Client or starts a Host.
+  const addAcpControlVerb = (name: AcpControlVerb, description: string): Command => {
+    const command = withUsageExitCode(acp.command(name).description(description))
+    command.action(() => {
+      rejectSessionFlags(program, command, 'acp')
+      if (isHostOnlyRole()) command.error('error: acp commands are not available in a Host-only process')
+      publishDaemonService(ctx, { kind: 'acp-control', control: { verb: name } })
+    })
+    return command
+  }
+  addAcpControlVerb('status', 'show the running Host\'s local ACP listener state')
+  addAcpControlVerb('enable', 'enable the running Host\'s local ACP listener')
+  addAcpControlVerb('disable', 'disable the running Host\'s local ACP listener')
+  acp.addHelpText('after', `
+Examples:
+  dsh --profile pi-tui acp stdio
+  dsh --profile pi-tui acp status
+  dsh --profile pi-tui acp enable
+  dsh --profile pi-tui acp disable
+`)
+
   program.addHelpText('after', `
 Examples:
   dsh --profile pi-tui                       start the terminal UI
@@ -658,6 +766,8 @@ Examples:
   dsh --profile pi-tui daemon status         inspect the local daemon Host
   dsh --profile pi-tui web status            inspect the Host's Web frontend
   dsh --profile pi-tui web url               print the authenticated Web URL
+  dsh --profile pi-tui acp stdio             bridge an external ACP v1 client to the local Host
+  dsh --profile pi-tui acp status            inspect the Host's local ACP listener
 `)
   return program
 }
@@ -820,6 +930,16 @@ function installModelListingLogInterceptor(): () => void {
  * @param ctx - plugin context carrying the command line.
  */
 export function apply(ctx: Context, config?: Config): void {
+  // OSC 7577 capability: the inherited/`.env` value has already been captured
+  // by the official launch snapshot. Remove BOTH the protocol token and the
+  // private supervisor handoff from the ambient environment as the FIRST
+  // synchronous step, before any parse, publish or PiTUI child spawn. This is
+  // the one early withdrawal that keeps Helpers (`$EDITOR`, footer, clipboard,
+  // compgen, Herdr, URL opener, ...) from inheriting the capability. The
+  // snapshot is immutable and remains the Direct/daemon launcher's trusted
+  // provenance source.
+  delete process.env.OSC7577_TOKEN
+  delete process.env.SPLIT_PROCESS_OSC7577_V1
   const program = tuiCommand(ctx)
   program.action(() => {
     // The CLI grammar is read and validated FIRST: a conflicting Session
@@ -974,6 +1094,23 @@ function webControlNotMountedMessage(profile: string): string {
   ].join('\n')
 }
 
+/** A committed ACP stdio startup whose launcher row never mounted must print
+ *  one stable code instead of silently looking like a successful command. */
+function acpStdioNotMountedMessage(): string {
+  return 'dsh-pi-tui acp stdio: ACP_STDIO_LAUNCHER_UNAVAILABLE'
+}
+
+/** The actionable error for a committed ACP management startup whose launcher
+ *  row never mounted. It must never carry the stdio bridge's code, because the
+ *  requested command is not the byte relay. */
+function acpControlNotMountedMessage(profile: string): string {
+  return [
+    `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} was invoked for an acp CLI command, but the daemon launcher row did not mount.`,
+    'The pi-tui-daemon-launcher row failed to import/apply or stayed pending on tuiDaemonStartup (see the loader warnings above); DSH app-boot treats that as an optional plugin failure.',
+    `This installation cannot run the acp CLI; reinstall the profile or fix its composition, then re-run: dsh --profile ${shellQuoteProfileFor(profile, process.platform)} acp status`,
+  ].join('\n')
+}
+
 /**
  * Publish the daemon startup service. The daemon-launcher row injects it,
  * spawns exactly ONE foreground Client OS process and waits for its real exit.
@@ -1004,7 +1141,11 @@ function publishDaemonService(ctx: Context, values: TuiDaemonStartupValues): voi
         ? controlNotMountedMessage()
         : values.kind === 'web-control'
           ? webControlNotMountedMessage(runningProfileName(ctx))
-          : coordinatorNotMountedMessage(runningProfileName(ctx))
+          : values.kind === 'acp-control'
+            ? acpControlNotMountedMessage(runningProfileName(ctx))
+            : values.kind === 'acp-stdio'
+              ? acpStdioNotMountedMessage()
+              : coordinatorNotMountedMessage(runningProfileName(ctx))
       process.stderr.write(`\n${message}\n\n`)
       ctx.get('appExit')?.(1)
     })

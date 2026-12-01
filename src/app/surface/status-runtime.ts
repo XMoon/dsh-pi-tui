@@ -138,6 +138,11 @@ export interface StatusRuntimeDeps {
   readonly model: {
     readonly selection: () => ModelSelectionValue | undefined
     readonly currentOf: (agent: StatusLiveAgent) => ModelSelectionValue | undefined
+    /** Remote ordinary-main effective selection. When supplied, `undefined`
+     *  is authoritative unknown; the raw SessionStatus model is not a fallback. */
+    readonly effectiveSelection?: (sessionId: string) => ModelSelectionValue | undefined
+    /** Display-only provider-default effort for the exact effective selection. */
+    readonly displayEffort?: (selection: ModelSelectionValue) => string | undefined
     readonly defaultSelection: () => ModelSelectionValue | undefined
     /** TRUE when a confirmed sessionless default save's directory is not
      *  readable yet — the footer shows UNKNOWN, never 'no model' and never a
@@ -374,6 +379,20 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     return sessionId === undefined ? undefined : deps.sessionStatus(sessionId)
   }
 
+  /** The ONE effective-model read for each main-surface derivation. A supplied
+   *  Remote catalog read owns both recorded and legally-empty selection facts;
+   *  its `undefined` is unknown and must not be patched from raw status/default. */
+  const mainEffectiveSelection = (): ModelSelectionValue | undefined => {
+    const sessionId = deps.currentSessionId()
+    if (sessionId === undefined) return undefined
+    const selection = deps.model.effectiveSelection === undefined
+      ? mainSessionStatus()?.model
+      : deps.model.effectiveSelection(sessionId)
+    if (selection === undefined || selection.reasoningEffort !== undefined) return selection
+    const effort = deps.model.displayEffort?.(selection)
+    return effort === undefined ? selection : { ...selection, reasoningEffort: effort }
+  }
+
   const updateWelcomeCard = (): void => {
     const agent = deps.liveAgent()
     if (agent === undefined) {
@@ -401,15 +420,13 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
         )
         return
       }
+      const selection = mainEffectiveSelection()
       deps.surface.display.setWelcomeCard({
         cwd: facts.cwd ?? '',
         sessionId: facts.sessionId,
-        // F2/PR5 truthfulness: an ABSENT `model` projection fact is
-        // UNAVAILABLE, never an authoritative "unconfigured" business value —
-        // the fact is omitted and the card renders no model line.
-        ...facts.model === undefined
-          ? {}
-          : { model: `${facts.model.provider}/${facts.model.model}` },
+        // An unknown effective selection is omitted; a legally empty Session
+        // may show the current Host default (including display-only effort).
+        ...selection === undefined ? {} : { model: modelLabelOf(selection) },
         version: versionDisplay(),
         ...facts.preset === undefined ? {} : { preset: facts.preset },
       })
@@ -582,21 +599,22 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // `unconfirmed` there too, never the bare stale default).
     let base: string
     if (agent === undefined && deps.remote !== undefined) {
-      const remoteFact = mainSessionStatus()?.model
-      if (remoteFact !== undefined) {
-        base = labelOf({
-          provider: remoteFact.provider,
-          model: remoteFact.model,
-          ...remoteFact.reasoningEffort === undefined ? {} : { reasoningEffort: remoteFact.reasoningEffort },
-        })
+      const selection = mainEffectiveSelection()
+      if (selection !== undefined) {
+        base = labelOf(selection)
       } else if (deps.currentSessionId() !== undefined) {
         base = 'no model'
       } else {
         const fallback = deps.model.defaultSelection() as ModelSelectionValue | undefined
+        let displayedFallback = fallback
+        if (fallback !== undefined && fallback.reasoningEffort === undefined) {
+          const effort = deps.model.displayEffort?.(fallback)
+          if (effort !== undefined) displayedFallback = { ...fallback, reasoningEffort: effort }
+        }
         // Distinguish an UNKNOWN current default (a confirmed save whose
         // directory is not readable yet) from a genuinely absent one.
-        base = fallback !== undefined
-          ? labelOf(fallback)
+        base = displayedFallback !== undefined
+          ? labelOf(displayedFallback)
           : deps.model.defaultUnavailable?.() === true ? 'model unknown' : 'no model'
       }
     } else {
@@ -631,13 +649,14 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // masked by the global intent/default).
     if (agent === undefined && deps.remote !== undefined) {
       const facts = mainSessionStatus()
+      const selection = mainEffectiveSelection()
       return {
-        ...facts?.model === undefined ? {} : {
+        ...selection === undefined ? {} : {
           model: {
-            provider: facts.model.provider,
-            id: facts.model.model,
-            displayName: facts.model.model,
-            ...facts.model.reasoningEffort === undefined ? {} : { reasoningEffort: facts.model.reasoningEffort },
+            provider: selection.provider,
+            id: selection.model,
+            displayName: selection.model,
+            ...selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort },
           },
         },
         ...facts?.preset === undefined ? {} : { agentPreset: { id: facts.preset, label: facts.preset } },

@@ -287,7 +287,7 @@ function startHarness(options: { readonly sessionId?: string } = {}): Harness {
     surface: { refreshPendingInput: () => {} },
     history: {
       persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => { persist(await resolveSession()) },
+      persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) },
     },
     viewer: { isViewing: () => false },
     extensions: {
@@ -300,6 +300,7 @@ function startHarness(options: { readonly sessionId?: string } = {}): Harness {
     },
     artifacts: { start: () => {} },
     shell: {
+      isAvailable: () => true,
       capturePlacement: () => ({ anchor: undefined, turn: undefined, target: 'beginning' as const, acceptedOrder: 0 }),
       run: () => {},
       interrupt: () => {},

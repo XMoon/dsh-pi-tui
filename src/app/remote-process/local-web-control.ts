@@ -35,7 +35,7 @@ import {
   type LocalInstanceRecord,
   type VerifiedLocalHost,
 } from './local-discovery.ts'
-import { inspectInstalledProfileScope, type LocalScope } from './local-scope.ts'
+import { inspectInstalledProfileScope, type LocalScopeIdentity } from './local-scope.ts'
 import {
   LOCAL_WEB_CONTROL_MAX_RESPONSE_BYTES,
   LOCAL_WEB_CONTROL_ROUTE,
@@ -89,14 +89,14 @@ class WebControlError extends Error {
 /** Injectable OS/discovery seams; production omits every one of them. */
 export interface LocalWebControlDeps {
   readonly platform?: NodeJS.Platform
-  readonly readRecord?: (scope: LocalScope) => LocalInstanceRecord | undefined
+  readonly readRecord?: (scope: LocalScopeIdentity) => LocalInstanceRecord | undefined
   readonly inspectProcess?: (record: LocalInstanceRecord) => 'alive' | 'dead'
-  readonly authenticate?: (record: LocalInstanceRecord, scope: LocalScope, signal?: AbortSignal) => Promise<VerifiedLocalHost>
+  readonly authenticate?: (record: LocalInstanceRecord, scope: LocalScopeIdentity, signal?: AbortSignal) => Promise<VerifiedLocalHost>
   /** Fresh kernel-identity recheck seam; production reads the platform kernel. */
   readonly assertKernelIdentity?: (record: LocalInstanceRecord) => void
   readonly fetch?: typeof fetch
   readonly spawn?: typeof spawn
-  /** How long an accepted opener may run before `browser=requested` is reported. */
+  /** How long an accepted POSIX opener may run before `browser=requested` is reported. */
   readonly openerWaitMs?: number
   readonly signal?: AbortSignal
 }
@@ -134,7 +134,7 @@ function formatWebControlError(error: WebControlError): string {
  * record) may claim HOST_NOT_RUNNING. A replaced instance is an identity
  * refusal; every unprovable case stays WEB_CLI_UNAVAILABLE.
  */
-function readRequestFailure(verified: VerifiedLocalHost, scope: LocalScope, deps: LocalWebControlDeps): WebControlError {
+function readRequestFailure(verified: VerifiedLocalHost, scope: LocalScopeIdentity, deps: LocalWebControlDeps): WebControlError {
   try {
     const readRecord = deps.readRecord ?? readLocalRecord
     const inspect = deps.inspectProcess ?? inspectHostProcess
@@ -172,7 +172,7 @@ function toWebControlError(error: unknown): WebControlError {
   const code = (error as { readonly code?: unknown } | undefined)?.code
   switch (code) {
     case 'B1_PLATFORM_UNSUPPORTED':
-      return new WebControlError('UNSUPPORTED_PLATFORM', 'the web CLI is only supported on Linux and macOS')
+      return new WebControlError('UNSUPPORTED_PLATFORM', 'the web CLI is only supported on Linux, macOS and Windows')
     case 'SCOPE_DIRECTORY_UNSAFE':
     case 'LOCAL_FILE_UNSAFE':
     case 'HOST_PROTOCOL_INCOMPATIBLE':
@@ -275,7 +275,7 @@ async function callWebControl(
 function assertReplyBelongsToAuthenticatedHost(
   verified: VerifiedLocalHost,
   reply: { readonly instanceId: string },
-  scope: LocalScope,
+  scope: LocalScopeIdentity,
   deps: LocalWebControlDeps,
 ): void {
   if (reply.instanceId !== verified.identity.instanceId) {
@@ -322,11 +322,13 @@ function assertAuthenticatedWebUrl(raw: string, origin: string): string {
  * spawn error or immediate non-zero exit is a real failure.
  */
 async function launchBrowser(url: string, deps: LocalWebControlDeps): Promise<void> {
-  const { command, args } = openerFor(url, platformOf(deps))
   const spawnImpl = deps.spawn ?? spawn
+  const platform = platformOf(deps)
+  const detached = platform !== 'win32'
   let child: ChildProcess
   try {
-    child = spawnImpl(command, args, { shell: false, stdio: 'ignore', detached: true })
+    const { command, args } = openerFor(url, platform)
+    child = spawnImpl(command, args, { shell: false, stdio: 'ignore', detached })
   } catch (error) {
     throw new WebControlError('BROWSER_LAUNCH_UNAVAILABLE', 'the local browser opener could not be started', error)
   }
@@ -347,17 +349,19 @@ async function launchBrowser(url: string, deps: LocalWebControlDeps): Promise<vo
     const onError = (): void => { finish('the local browser opener could not be started') }
     const onExit = (code: number | null, _signal: NodeJS.Signals | null): void => {
       // An opener that exits zero has done its job. A signal or non-zero exit
-      // that is already observable is a real launch failure.
+      // is a real launch failure; Windows waits for this outcome.
       if (code === 0) finish()
       else finish('the local browser opener exited with an error')
     }
     child.once('error', onError)
     child.once('exit', onExit)
     // The timer is only the abnormal "no spawn/error reported" fallback; a real
-    // spawn event cancels it and starts the short immediate-exit observation.
+    // spawn event cancels it. Only POSIX starts the short exit observation.
     spawnTimer = setTimeout(() => { finish('the local browser opener did not accept the request') }, 2_000)
     child.once('spawn', () => {
       if (spawnTimer !== undefined) clearTimeout(spawnTimer)
+      // Windows must keep the CLI alive until PowerShell finishes Start-Process.
+      if (!detached) return
       try { child.unref() } catch { /* already released */ }
       exitTimer = setTimeout(() => { finish() }, deps.openerWaitMs ?? 250)
     })
@@ -400,8 +404,8 @@ export async function runLocalWebControl(
 ): Promise<DaemonControlResult> {
   try {
     const platform = platformOf(deps)
-    if (platform !== 'linux' && platform !== 'darwin') {
-      throw new WebControlError('UNSUPPORTED_PLATFORM', 'the web CLI is only supported on Linux and macOS')
+    if (platform !== 'linux' && platform !== 'darwin' && platform !== 'win32') {
+      throw new WebControlError('UNSUPPORTED_PLATFORM', 'the web CLI is only supported on Linux, macOS and Windows')
     }
     const scope = inspectInstalledProfileScope({
       dshHome: profile.home,

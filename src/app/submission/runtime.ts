@@ -89,15 +89,17 @@ export interface PromptSubmission {
 export interface PromptAttemptSettlement {
   hasSettled(): boolean
   isAccepted(): boolean
-  accepted(): void
+  /** The optional argument is the official transport request identity. */
+  accepted(officialRequestId?: string): void
   rejected(): void
   unknown(): void
 }
 
 export interface PromptAttemptHooks {
   /** The Host acceptance latch: fires exactly once, before the committed
-   *  draft/attachment consumption. */
-  onAccepted(): void
+   *  draft/attachment consumption. The optional argument is the OFFICIAL
+   *  transport request identity when the backend has one. */
+  onAccepted(officialRequestId?: string): void
   /** A proven pre-acceptance refusal: the draft stays editable. */
   onRejected(): void
   /** An indeterminate outcome: the draft stays, with an uncertainty notice. */
@@ -192,7 +194,11 @@ export interface SubmissionRuntimeSurface {
    *  `beginSubmission.onAccept`). The write RESULT is never acceptance
    *  authority: a committed outcome that did not fire the callback leaves a
    *  held attempt unaccepted (settled unknown with the draft retained). */
-  prompt(sessionId: string, message: PreparedMessage, options?: { readonly onAccepted?: () => void }): Promise<WriteOutcome>
+  prompt(
+    sessionId: string,
+    message: PreparedMessage,
+    options?: { readonly onAccepted?: (officialRequestId?: string) => void },
+  ): Promise<WriteOutcome>
 }
 
 export interface SubmissionRuntimeDeps {
@@ -378,7 +384,12 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
       return {
         hasSettled: (): boolean => settled,
         isAccepted: (): boolean => accepted,
-        accepted: (): void => { if (settled) return; settled = true; accepted = true; hooks.onAccepted() },
+        accepted: (officialRequestId?: string): void => {
+          if (settled) return
+          settled = true
+          accepted = true
+          hooks.onAccepted(officialRequestId)
+        },
         rejected: (): void => { if (settled) return; settled = true; hooks.onRejected() },
         unknown: (): void => { if (settled) return; settled = true; hooks.onUnknown() },
       }
@@ -1118,11 +1129,18 @@ export interface SteerSubmissionDeps {
   }) => void
   readonly takeSubmitTurn: () => { readonly wait: Promise<void>; readonly release: () => void }
   readonly pinDraftAttachments: (text: string) => () => void
-  readonly persistAfterSession: (
+  readonly persistAfterSession?: (
     resolveSession: () => Promise<string | undefined>,
-    persist: (sessionId: string | undefined) => void,
+    persist?: (sessionId: string | undefined) => void,
   ) => Promise<void>
   readonly ensureSession: () => Promise<void>
+  readonly activateFirstSession?: (
+    trigger: import('../session/runtime.ts').FirstSessionActivationTrigger,
+  ) => import('../session/runtime.ts').FirstSessionActivationAttempt
+  readonly capturePendingFirstActivation?: (
+    options?: { readonly joinedByInput?: boolean },
+  ) => import('../session/runtime.ts').FirstSessionActivationAttempt | undefined
+  readonly isLiveScopeCurrent?: (scope: LiveSessionScope) => boolean
   readonly withPromptAdmission: <T>(
     agent: SteerSubmissionAgent,
     hasImages: boolean,
@@ -1184,11 +1202,11 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
   // PR2: one settle gate for this gesture's attempt (exactly-one hook).
   let attemptSettled = false
   let attemptWasAccepted = false
-  const attemptAccepted = (): void => {
+  const attemptAccepted = (officialRequestId?: string): void => {
     if (attemptSettled || input.attempt === undefined) return
     attemptSettled = true
     attemptWasAccepted = true
-    input.attempt.onAccepted()
+    input.attempt.onAccepted(officialRequestId)
   }
   const attemptRejected = (): void => {
     if (attemptSettled || input.attempt === undefined) return
@@ -1256,9 +1274,12 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
   let steerRejectionCode: string | undefined
   // Capture the session identity before the first awaited preparation or
   // deferred-start operation.
-  const submittedAgent = deps.currentAgent()
+  let capturedActivation = deps.capturePendingFirstActivation?.({ joinedByInput: true })
+  const submittedAgent = capturedActivation !== undefined ? undefined : deps.currentAgent()
   const submittedGeneration = deps.currentGeneration()
   const submittedSubject = deps.captureOwnerToken()
+  let activatedScope: LiveSessionScope | undefined
+  let activationSuperseded = false
   // The steered draft's correlation identity, minted before the first
   // asynchronous preparation await.
   const steerRequestId = randomUUID()
@@ -1290,6 +1311,12 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
     reserve: (t) => {
       try {
         const releasePin = deps.pinDraftAttachments(t)
+        // RBS-2: bind/start the ONE Remote first-owner activation SYNCHRONOUSLY
+        // at reservation admission, before `await submitTurn.wait`, so a queued
+        // no-owner steer cannot later adopt a different Workspace or Connection.
+        if (capturedActivation === undefined && submittedAgent === undefined && deps.activateFirstSession !== undefined) {
+          capturedActivation = deps.activateFirstSession('input')
+        }
         return () => {
           try {
             releasePin()
@@ -1306,29 +1333,49 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
       await submitTurn.wait
       if (deps.isDisposed()) return
       // The deferred-start gate: the steered draft's history row is written
-      // AFTER the session exists, with the FINAL session id.
-      await deps.persistAfterSession(
-        async () => {
-          await deps.ensureSession()
+      // AFTER the session exists, with the FINAL session id. The Split Client
+      // has no file writer, but its resolver still runs so session creation,
+      // FIFO and owner-token ordering are identical.
+      const resolveSession = async (): Promise<string | undefined> => {
+        if (capturedActivation !== undefined) {
+          const settled = await capturedActivation.promise
           if (deps.isDisposed()) return undefined
-          if (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject)) return undefined
-          return deps.currentAgent()?.session.id
-        },
-        (sessionId) => {
-          if (deps.isDisposed()) return
-          if (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject)) return
-          // PR2: the accepted-history row completes at the Host acceptance,
-          // never at the attempt's dispatch (a proven-unreceived prompt
-          // leaves no "sent" row).
-          if (input.attempt !== undefined && input.deferAccepted !== undefined) {
-            input.deferAccepted(() => { persistHistory?.(sessionId) })
-          } else {
-            persistHistory?.(sessionId)
+          if (settled.kind === 'ready') {
+            activatedScope = settled.scope
+            return settled.scope.sessionId
           }
-        },
-      )
+          if (settled.kind === 'superseded') {
+            if (settled.reason !== 'lifecycle-aborted') activationSuperseded = true
+            return undefined
+          }
+          if (settled.kind === 'committed-not-ready') {
+            throw new Error(settled.message)
+          }
+          throw settled.error instanceof Error ? settled.error : new Error(settled.message)
+        }
+        await deps.ensureSession()
+        if (deps.isDisposed()) return undefined
+        if (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject)) return undefined
+        return deps.currentAgent()?.session.id
+      }
+      const persist = (sessionId: string | undefined): void => {
+        if (deps.isDisposed()) return
+        if (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject)) return
+        // PR2: the accepted-history row completes at the Host acceptance,
+        // never at the attempt's dispatch (a proven-unreceived prompt
+        // leaves no "sent" row).
+        if (input.attempt !== undefined && input.deferAccepted !== undefined) {
+          input.deferAccepted(() => { persistHistory?.(sessionId) })
+        } else {
+          persistHistory?.(sessionId)
+        }
+      }
+      if (deps.persistAfterSession === undefined) await resolveSession()
+      else await deps.persistAfterSession(resolveSession, persist)
       if (deps.isDisposed()) return
-      if (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject)) {
+      if (activationSuperseded
+        || (activatedScope !== undefined && deps.isLiveScopeCurrent !== undefined && !deps.isLiveScopeCurrent(activatedScope))
+        || (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject))) {
         // PR3-B §7.3 (F2): the stale restore may be suppressed — only when
         // the pinned owner was genuinely REPLACED and the renderer drops
         // drafts at committed switches (the implementation decides; a

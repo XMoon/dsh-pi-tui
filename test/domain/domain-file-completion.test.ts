@@ -14,6 +14,7 @@ import {
   expandHomeToken,
   reattachDisplayBase,
   resolvePathQuery,
+  resolveWindowsHostPrefix,
   separatorOfRaw,
   termOfRaw,
   type PathQueryEnvironment,
@@ -93,6 +94,30 @@ test('`~` forms expand through the INJECTED homeDir AND the injected host algebr
   assert.equal(resolvePathQuery('~/../pics', CWD, WINDOWS).searchTerm, 'pics')
   assert.equal(resolvePathQuery('~/../pics', CWD, POSIX).searchBase, posix.join('/home/fixture', '..'))
   assert.equal(resolvePathQuery('~', CWD, WINDOWS).searchBase, 'C:\\Users\\fixture')
+})
+
+test('a Windows Host home token is admitted as an ABSOLUTE prefix; quoted literals stay literal', () => {
+  const home = 'C:\\Users\\fixture'
+  assert.deepEqual(resolveWindowsHostPrefix('~', home), { kind: 'ok', prefix: 'C:\\Users\\fixture\\' })
+  assert.deepEqual(resolveWindowsHostPrefix('~\\', home), { kind: 'ok', prefix: 'C:\\Users\\fixture\\' })
+  assert.deepEqual(resolveWindowsHostPrefix('~/', home), { kind: 'ok', prefix: 'C:\\Users\\fixture\\' })
+  assert.deepEqual(resolveWindowsHostPrefix('~\\sub dir', home), { kind: 'ok', prefix: 'C:\\Users\\fixture\\sub dir' })
+  assert.deepEqual(resolveWindowsHostPrefix('~/sub/file', home), { kind: 'ok', prefix: 'C:\\Users\\fixture\\sub\\file' })
+  // A quoted `~` is sent by the Client as the literal `./~...` form and is
+  // never expanded as home.
+  assert.deepEqual(resolveWindowsHostPrefix('./~literal', home), { kind: 'ok', prefix: './~literal' })
+  // Ordinary relative/drive-absolute tokens pass through unchanged.
+  assert.deepEqual(resolveWindowsHostPrefix('.\\src', home), { kind: 'ok', prefix: '.\\src' })
+  assert.deepEqual(resolveWindowsHostPrefix('C:\\work\\src', home), { kind: 'ok', prefix: 'C:\\work\\src' })
+})
+
+test('ambiguous Windows spellings are a truthful unavailable, not a guessed path', () => {
+  const home = 'C:\\Users\\fixture'
+  for (const raw of ['C:foo', '\\\\server\\share\\x', '//server/share/x', 'HKLM:\\Software', 'Env:PATH', 'Registry::HKEY_LOCAL_MACHINE']) {
+    assert.equal(resolveWindowsHostPrefix(raw, home).kind, 'unavailable', raw)
+  }
+  assert.equal(resolveWindowsHostPrefix('C:\\work', home).kind, 'ok')
+  assert.equal(resolveWindowsHostPrefix('sub\\file', home).kind, 'ok')
 })
 
 test('bare scope forms list their own directory with an explicit display base', () => {
@@ -284,14 +309,14 @@ test('the collector reuses the one scoring model: case, ties, empty term, zero s
 test('a finder record stream parses NUL records split across chunks and normalizes each record', () => {
   const records: FinderRecord[] = []
   const stream = createFinderRecordStream(record => records.push(record))
-  assert.equal(stream.push('./src/foo'), true)
+  assert.equal(stream.push('./src/foo\n'), true)
   assert.equal(stream.push('bar.ts\0./baz'), true)
   assert.equal(stream.push('dir/\0./.git/config\0'), true)
   assert.equal(stream.finish(), true)
   assert.deepEqual(records, [
-    { path: 'src/foobar.ts', directoryHint: false },
+    { path: 'src/foo\nbar.ts', directoryHint: false },
     { path: 'bazdir', directoryHint: true },
-  ], 'a record split across chunks is ONE record; .git records never surface')
+  ], 'a newline inside a split NUL record stays literal; .git records never surface')
   // The single-record normalizer is the same policy for every caller.
   assert.deepEqual(normalizeFinderRecord('./a/b.txt'), { path: 'a/b.txt', directoryHint: false })
   assert.deepEqual(normalizeFinderRecord('dir/'), { path: 'dir', directoryHint: true })

@@ -26,14 +26,31 @@ function sleep(ms) {
   return new Promise(resolveSleep => setTimeout(resolveSleep, ms))
 }
 
+/** The historical offline-LLM fixture identity the existing lanes still consume. */
+export const LEGACY_OFFLINE_LLM_IDENTITY = 'm4b2s-stub-llm'
+/** The semantic offline-LLM fixture identity of the single-package bundled path. */
+export const SPLIT_OFFLINE_LLM_IDENTITY = 'split-offline-llm'
+
+/**
+ * The fixed offline-LLM fixture identities and their generated file names. A
+ * bundled single-package profile carries the semantic identity; the historical
+ * lanes keep their exact file/plugin names and output.
+ */
+const OFFLINE_LLM_FIXTURES = new Map([
+  [LEGACY_OFFLINE_LLM_IDENTITY, { stubFile: 'm4b2s-stub-llm.mjs', patchFile: 'm4b2s-llm.patch.yml' }],
+  [SPLIT_OFFLINE_LLM_IDENTITY, { stubFile: 'split-offline-llm.mjs', patchFile: 'split-offline-llm.patch.yml' }],
+])
+
 /** The test-only offline Host LLM route (official Loader row + patch override). */
-export function writeSurfaceLlmFixture(profileDir, workDir) {
-  const stubPath = join(profileDir, 'm4b2s-stub-llm.mjs')
+export function writeSurfaceLlmFixture(profileDir, workDir, identity = LEGACY_OFFLINE_LLM_IDENTITY) {
+  const names = OFFLINE_LLM_FIXTURES.get(identity)
+  assert(names !== undefined, `unknown offline LLM fixture identity: ${String(identity)}`)
+  const stubPath = join(profileDir, names.stubFile)
   const promptEvidencePath = join(workDir, 'prompt-evidence.jsonl')
   writeFileSync(promptEvidencePath, '', { mode: 0o600 })
   const fixtureSource = `import { appendFileSync } from 'node:fs'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
-export const name = 'm4b2s-stub-llm'
+export const name = '${identity}'
 export const inject = ['llm']
 const evidencePath = process.env.SPLIT_PROCESS_PROMPT_EVIDENCE
 const guidanceMarker = 'Prefer showing the primary results within your final response'
@@ -57,6 +74,8 @@ function recordPrompt(options) {
   const allText = [options.system, ...(options.messages ?? [])
     .map(message => message.content)]
     .map(textOf).join('\\n')
+  const userText = [...(options.messages ?? [])].reverse()
+    .find(message => message?.role === 'user')?.content
   const markerCount = systemText.split(guidanceMarker).length - 1
   const toolNames = Array.isArray(options.tools)
     ? options.tools.map(tool => tool?.name).filter(name => typeof name === 'string').sort()
@@ -71,6 +90,7 @@ function recordPrompt(options) {
     // canonical mention before Host normalization.
     referencedSessions: allText.includes('## Referenced sessions'),
     canonicalSessionUri: allText.includes('dsh-session:'),
+    userText: textOf(userText),
     // M6 PR-C C4: the model-facing TUI prompt-section facts (the parity sink).
     focusSection: systemText.includes('# Focus mode'),
     progressSection: systemText.includes('# Progress updates:'),
@@ -91,10 +111,10 @@ class StubLlmAdapter extends LlmAdapter {
 export function apply(ctx) { ctx.llm.registerAdapter(['stub'], new StubLlmAdapter()) }
 `
   writeFileSync(stubPath, fixtureSource, { mode: 0o600 })
-  const patchPath = join(workDir, 'm4b2s-llm.patch.yml')
+  const patchPath = join(workDir, names.patchFile)
   writeFileSync(patchPath, [
     '- insert:',
-    '    - id: m4b2s-stub-llm',
+    `    - id: ${identity}`,
     `      name: '${pathToFileURL(stubPath).href}'`,
     '      inject: [llm]',
     '- id: agent-default-model',
@@ -118,20 +138,31 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
   const fixturePath = join(profileDir, 'split-process-host-work.mjs')
   writeFileSync(fixturePath, readFileSync(source), { mode: 0o600 })
   chmodSync(fixturePath, 0o600)
-  // B0 only: the run-owned stdio MCP server lives in the SAME isolated profile
+  // B0/B1: the run-owned stdio MCP server lives in the SAME isolated profile
   // as the Host fixture, so the Host fixture can hand its absolute path to the
   // official McpClient without ever resolving it from the checkout.
   let scopedMcpServerPath
-  if (options.scopedMcpB0 === true) {
+  if (options.scopedMcpB0 === true || options.scopedMcpB1 === true) {
     scopedMcpServerPath = join(profileDir, 'scoped-mcp-b0-server.mjs')
     writeFileSync(scopedMcpServerPath, readFileSync(join(SCRIPT_DIR, '..', 'fixtures', 'scoped-mcp-b0-server.mjs')), { mode: 0o600 })
     chmodSync(scopedMcpServerPath, 0o600)
+  }
+  let historyExtraPath
+  if (options.historyExtra === true) {
+    historyExtraPath = join(profileDir, 'host-history-search-extra.mjs')
+    writeFileSync(historyExtraPath, readFileSync(join(SCRIPT_DIR, '..', 'fixtures', 'host-history-search-extra.mjs')), { mode: 0o600 })
+    chmodSync(historyExtraPath, 0o600)
   }
   const rows = [
     '- insert:',
     '    - id: split-process-host-work',
     `      name: '${pathToFileURL(fixturePath).href}'`,
-    `      inject: [llm, tools, jobs, subagents, agents, typertGateway, connection, skills${options.shellPolicyPatches === true ? ', settings' : ''}${options.fileProbe === true || options.imageProbe === true ? ', attachments' : ''}${options.imageProbe === true ? ', agentDefaultModel' : ''}${options.markdownProbe === true ? ', workingDirectory' : ''}${options.webSettingsProbe === true ? ', settings, credentials' : ''}${options.mcpManagerProbe === true ? ', mcpManager' : ''}]`,
+    `      inject: [llm, tools, jobs, subagents, agents, typertGateway, connection, skills${options.officialAuthorization === true ? ', authorization' : ''}${options.officialCredentials === true ? ', credentials' : ''}${options.shellPolicyPatches === true ? ', settings' : ''}${options.fileProbe === true || options.imageProbe === true ? ', attachments' : ''}${options.imageProbe === true ? ', agentDefaultModel' : ''}${options.markdownProbe === true ? ', workingDirectory' : ''}${options.webSettingsProbe === true ? ', settings, credentials' : ''}${options.mcpManagerProbe === true ? ', mcpManager' : ''}]`,
+    ...(historyExtraPath === undefined ? [] : [
+      '    - id: host-history-search-extra',
+      `      name: '${pathToFileURL(historyExtraPath).href}'`,
+      '      inject: [agents, workingDirectory, sessionController]',
+    ]),
     // The default agent route is normally forced to the offline fixture. A case
     // that must exercise the OFFICIAL writable `agent-default-model` profile
     // entry (the sessionless default-model save) sets `keepBaseDefaultModel` so
@@ -144,6 +175,17 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
       '    model: c1',
       '',
     ]),
+    // The official bounded content search is opt-in (`openAt: never` in the
+    // base bundle). A qualification that proves the Installed official search
+    // path asks for the REAL SQLite index explicitly; no other fixture enables
+    // it, and a scene that never searches opens no index.
+    ...(options.enableSessionSearch === true ? [
+      '- id: session-query-sqlite',
+      '  config:',
+      "    path: ':memory:'",
+      '    openAt: first-search',
+      '',
+    ] : []),
     ...(options.imageProbe === true ? [
       '- id: attachment-local',
       '  config:',
@@ -159,10 +201,13 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
   const policyPatchPath = policy => {
     const path = join(workDir, `m6-f1-host-${policy}.patch.yml`)
     const policyRows = [...rows]
+    // F1 exercises the regular Ctrl+O owner for local Shell Cards. Fullscreen
+    // Compact intentionally makes those cards click-owned instead.
     policyRows.splice(-1, 0,
       '- id: pi-tui-preferences',
       '  config:',
       `    localShellSandbox: ${policy}`,
+      '    fullscreen: off',
     )
     policyRows.splice(-1, 0,
       '- id: split-process-host-work',

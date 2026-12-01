@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path'
 import { TuiApp, type SubagentViewerTarget } from '../../src/tui-app.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { EditorSeatHolder } from '../../src/tui/interaction/editor-seat-holder.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { Text } from '@xmoon76/pi-tui'
 import type { EditorHost, ExtensionEditor } from '../../src/extension/public-types.ts'
 import { runOwned, type OwnedTaskOptions } from '../../src/runtime/process/tasks.ts'
@@ -73,6 +74,7 @@ const abort = new AbortController().signal
 
 const directShellCompletion: HostShellCompletionPort = {
   pathAuthority: 'client',
+  pathLiteralDialect: 'bash',
   async complete({ request, signal }) {
     if (request.kind === 'paths') return { kind: 'ok', candidates: [] }
     const query: Exclude<HostShellCompletionRequest, { kind: 'paths' }> = request
@@ -999,6 +1001,65 @@ test('the plugin action sink steers the wire form and clears the editor', async 
   app.reconcileEditorNow()
 })
 
+test('a child viewer steer never enters the main process recall', async (t) => {
+  const life = testLifecycle(t)
+  const registry = new EditorRegistry()
+  const vt = new VirtualTerminal(100, 24)
+  const steered: string[] = []
+  const app = new TuiApp(vt, {
+    onSubmit: () => {},
+    onExit: () => {},
+    onSteer: (text) => { steered.push(text) },
+  }, { editorRegistry: registry, inputRecall: createInputMemoryRecall() })
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.start()
+  startedApps.add(app)
+  life.defer(() => app.stop())
+  await vt.waitForRender()
+  // One real accepted main input is the only legitimate recall entry.
+  vt.sendInput('main accepted memory')
+  await vt.waitForRender()
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  assert.deepEqual([...app.getInputHistory()], ['main accepted memory'])
+
+  // A Replacement Editor in a live child viewer dispatches the REAL legacy
+  // steer through the EditorHost; the business owner rejects a viewer steer,
+  // but the draft is still a CHILD-scoped document and must never become a
+  // parent process-recall input.
+  let pluginHost: EditorHost | undefined
+  const created: ReturnType<typeof pluginEditor>[] = []
+  const handle = registry.register({
+    id: 'viewer-steer-plugin',
+    priority: 0,
+    create: (host: EditorHost) => {
+      pluginHost = host
+      const editor = pluginEditor()
+      created.push(editor)
+      return editor
+    },
+  }, 'plugin')
+  app.reconcileEditorNow()
+  await vt.waitForRender()
+  app.setViewerMode(continuableViewer())
+  await vt.waitForRender()
+  created[0]!.setText('child-only marker')
+  assert.equal(pluginHost?.dispatch('steer').kind, 'accepted')
+  assert.deepEqual(steered, ['child-only marker'], 'the viewer gate still runs the existing legacy dispatch')
+  assert.deepEqual([...app.getInputHistory()], ['main accepted memory'],
+    'a child-scoped steer must never enter the main process recall')
+
+  // Back on the main composer, the real ↑ reaches only the main input.
+  app.setViewerMode(undefined)
+  handle.dispose()
+  app.reconcileEditorNow()
+  await vt.waitForRender()
+  vt.sendInput('\x1b[A')
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), 'main accepted memory')
+  assert.ok(!app.getDraft().includes('child-only marker'), 'the child marker is never recalled in the main composer')
+})
+
 test('a host adapter without setSerializedInput still receives the handoff draft (setText fallback)', () => {
   const host = {
     text: 'draft',
@@ -1717,6 +1778,7 @@ test('MentionProvider completes every independently complete command line of a m
   const source = (): 'prompt' | 'shell-context' | 'shell-local' => mode
   const port = {
     pathAuthority: 'client' as const,
+    pathLiteralDialect: 'bash',
     async complete({ request }: { request: { kind: string } }) {
       if (request.kind === 'commands') return { kind: 'ok' as const, candidates: ['zoom'] }
       if (request.kind === 'subcommands') return { kind: 'ok' as const, candidates: ['checkout'] }
@@ -1913,6 +1975,7 @@ test('Host path completion inserts literal Shell words before real command execu
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
     pathAuthority: 'host',
+    pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
       return await bridge.complete(root, request.prefix, signal)
@@ -1993,6 +2056,7 @@ test('Host path completion inserts literal Shell words at a cursor mid-token', a
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
     pathAuthority: 'host',
+    pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
       return await bridge.complete(root, request.prefix, signal)
@@ -2047,6 +2111,7 @@ test('Host mid-token path completion preserves the following separate words', as
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
     pathAuthority: 'host',
+    pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
       return await bridge.complete(root, request.prefix, signal)
@@ -2127,6 +2192,7 @@ test('Host path completion starts a new word after an unquoted control operator'
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
     pathAuthority: 'host',
+    pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
       return await bridge.complete(root, request.prefix, signal)
@@ -2172,6 +2238,7 @@ test('Host command completion starts a new word after an unquoted control operat
   const requests: HostShellCompletionRequest[] = []
   const hostShell: HostShellCompletionPort = {
     pathAuthority: 'host',
+    pathLiteralDialect: 'bash',
     async complete({ request }) {
       requests.push(request)
       return request.kind === 'commands'
@@ -2221,6 +2288,7 @@ test('Host path completion at a cursor before an opening quote replaces the quot
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
     pathAuthority: 'host',
+    pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
       return await bridge.complete(root, request.prefix, signal)

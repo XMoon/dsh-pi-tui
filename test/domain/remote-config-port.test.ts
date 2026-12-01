@@ -23,8 +23,13 @@ import { DirectWebProviderConfig, type HostContextLike } from '../../src/runtime
 import type { ProviderCatalogEntry } from '../../src/domain/catalog/provider.ts'
 import { serializeTuiSettingsMutation, type ProviderProfileConfig, type TuiSettingsDoc } from '../../src/runtime/config-port.ts'
 import { UNPARSEABLE_WEB_OVERRIDE_URL } from '../../src/domain/web-provider-settings.ts'
+import type { WebProviderSettings } from '../../src/runtime/config-port.ts'
 import { createObservableGenerationHarness } from '../support/remote-generation.ts'
+import { RemoteConfigWriteLifetime } from '../../src/runtime/remote/config-write-lifetime.ts'
 import { CredentialWorkflow, resolveLoginDestination, resolveLogoutDestination } from '../../src/app/command/credential-workflow.ts'
+import { CuaAccessSettingsController, CUA_BUNDLE_NAME } from '../../src/app/command/cua-access-settings.ts'
+import type { CuaAccessPort, CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
+import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
 
 /* ------------------------------------------------------------------------- *
  * Fake structural wire backend.
@@ -120,7 +125,7 @@ const TUI_DEFAULTS = {
   busyEnter: 'queue',
   localShellSandbox: 'bypass',
   homeEndKeys: 'input',
-  displayPreset: 'full',
+  displayPreset: 'compact',
   progressUpdates: 'milestones',
   // The real Host descriptor always carries the schema default, so the remote
   // fixture must too (an absent field would look like a change to pin).
@@ -419,11 +424,12 @@ function createBackend(seed?: (state: FakeState) => void, options: { readonly au
   for (const [key, value] of Object.entries(remote)) {
     Object.defineProperty(wire, key, { get: () => value, enumerable: false, configurable: false })
   }
+  const writeLifetime = new RemoteConfigWriteLifetime()
   const port = new RemoteConfigPort({
     remote: wire as never,
     connection: { generation: generation.source },
-  })
-  return { port, state, generation, emit, listeners, wire }
+  }, { writeLifetime })
+  return { port, state, generation, emit, listeners, wire, writeLifetime }
 }
 
 /** The create decision over the REAL Remote provider adapter: the other
@@ -927,6 +933,243 @@ test('presetDefault falls back to the roster default and round-trips the saved v
   assert.equal(port.presetDefault.get(), 'alpha')
 })
 
+test('presetDefault readDecision is current-only and setGuarded dispatches ONE exact revision', async () => {
+  const { port, state, generation } = createBackend(current => {
+    current.presetRoster.push({ id: 'alpha', isDefault: true })
+    current.namespaces.set('agent-preset-registry', {
+      ns: 'agent-preset-registry',
+      value: { selectedDefault: 'beta' },
+      revision: 1,
+    })
+  })
+  // A merely readable mirror with no current committed authority proves nothing.
+  assert.equal(port.presetDefault.readDecision!(), undefined)
+  await port.describe()
+  const decision = port.presetDefault.readDecision!()
+  assert.notEqual(decision, undefined)
+  assert.equal(decision!.value, 'beta')
+  assert.equal(decision!.revision, 1)
+
+  assert.deepEqual(await port.presetDefault.setGuarded!('ptc', decision!), { kind: 'accepted' })
+  assert.deepEqual(state.mutateCalls.filter(call => call.ns === 'agent-preset-registry'), [{
+    ns: 'agent-preset-registry',
+    ops: [{ op: 'set', path: ['selectedDefault'], value: 'ptc' }],
+    revision: 1,
+  }])
+  // The authoritative post-write refresh is the ONLY new read.
+  assert.equal(port.presetDefault.get(), 'ptc')
+
+  // A lost connection has no current authority to offer a guarded decision.
+  generation.set(undefined)
+  assert.equal(port.presetDefault.readDecision!(), undefined)
+})
+
+test('a guarded preset decision queued behind a predecessor dispatches nothing after a Host generation replacement', async () => {
+  const { port, state, generation } = createBackend(current => {
+    current.presetRoster.push({ id: 'alpha', isDefault: true })
+    current.namespaces.set('agent-preset-registry', {
+      ns: 'agent-preset-registry',
+      value: { selectedDefault: 'beta' },
+      revision: 1,
+    })
+  })
+  await port.describe()
+  const decision = port.presetDefault.readDecision!()!
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  state.mutateGate = async () => { await held }
+  const predecessor = port.presetDefault.set('alpha')
+  await tick()
+  const guarded = port.presetDefault.setGuarded!('ptc', decision)
+  await tick()
+  // The Host behind the connection is replaced while this decision is queued.
+  generation.set({ id: 'gen-2' })
+  release()
+  await predecessor.catch(() => {})
+  const outcome = await guarded
+  assert.equal(outcome.kind, 'rejected')
+  assert.deepEqual(
+    state.mutateCalls.filter(call => call.ns === 'agent-preset-registry'
+      && call.ops.some(op => op.path[0] === 'selectedDefault' && op.value === 'ptc')),
+    [],
+    'the queued decision must not be rebased onto the replacement Host',
+  )
+})
+
+test('a guarded preset decision queued behind a predecessor is a conflict, not a rebase, when the revision moved', async () => {
+  const { port, state } = createBackend(current => {
+    current.presetRoster.push({ id: 'alpha', isDefault: true })
+    current.namespaces.set('agent-preset-registry', {
+      ns: 'agent-preset-registry',
+      value: { selectedDefault: 'beta' },
+      revision: 1,
+    })
+  })
+  await port.describe()
+  const decision = port.presetDefault.readDecision!()!
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  state.mutateGate = async () => { await held }
+  const predecessor = port.presetDefault.set('alpha')
+  await tick()
+  const guarded = port.presetDefault.setGuarded!('ptc', decision)
+  await tick()
+  // Another writer moves the same section while this decision is queued.
+  const entry = state.namespaces.get('agent-preset-registry')!
+  entry.revision = 2
+  release()
+  await predecessor.catch(() => {})
+  const outcome = await guarded
+  assert.equal(outcome.kind, 'conflict')
+  assert.deepEqual(
+    state.mutateCalls.filter(call => call.ns === 'agent-preset-registry'
+      && call.ops.some(op => op.path[0] === 'selectedDefault' && op.value === 'ptc')),
+    [],
+    'a moved revision dispatches nothing',
+  )
+})
+
+test('the controller preset predicate reaches the REAL mirror queue head with an unrelated predecessor', async () => {
+  const { port, state } = createBackend(current => {
+    current.presetRoster.push({ id: 'alpha', isDefault: true })
+    current.namespaces.set('agent-preset-registry', {
+      ns: 'agent-preset-registry',
+      value: { selectedDefault: 'beta' },
+      revision: 1,
+    })
+    current.namespaces.set(TUI_NS, { ns: TUI_NS, value: { ...TUI_DEFAULTS, theme: 'dark' }, revision: 1 })
+  })
+  await port.describe()
+  let basis = 1
+  const system: CuaSystemStatus = {
+    platform: 'darwin',
+    accessibility: false,
+    screenRecording: false,
+    helper: { pid: 7, name: 'DSH Computer Use' },
+    parent: { pid: 1, path: '/sbin/launchd' },
+  }
+  const cuaAccess: CuaAccessPort = {
+    observation: { readSnapshot: () => basis, subscribe: () => () => {} },
+    readSystemStatus: async () => system,
+    readApplications: async () => ({ allowedApps: [], blockedApps: [], persistentAvailable: true }),
+    readApplicationIcons: async () => ({}),
+    readPtcConfiguration: async () => ({ persistent: false, writable: true }),
+    requestPermission: async () => system,
+    openSettings: async () => {},
+    enablePersistentPtc: async () => {},
+    revoke: async () => {},
+    retryApproval: async () => {},
+  }
+  const pluginManager = {
+    snapshot: async () => ({
+      bundles: [{
+        name: CUA_BUNDLE_NAME,
+        official: true,
+        availability: 'installation',
+        enabled: true,
+        installed: false,
+        optional: true,
+        removable: false,
+        rows: [],
+        overrides: [],
+        version: '0.2.2-rc.5',
+      }],
+      plugins: [],
+      registries: {},
+      exemptions: [],
+      exemptionWarnings: [],
+    }),
+  } as unknown as PluginManagerPort
+  const controller = new CuaAccessSettingsController({
+    cuaAccess,
+    pluginManager,
+    presetDefault: port.presetDefault,
+    locale: () => 'en-US',
+    diag: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} },
+  })
+  await controller.refresh()
+  assert.equal(controller.getSnapshot().preset.value, 'beta')
+  const ptcMutations = (): unknown[] => state.mutateCalls.filter(call => call.ns === 'agent-preset-registry'
+    && call.ops.some(op => op.path[0] === 'selectedDefault' && op.value === 'ptc'))
+  // A real unrelated settings write holds the shared mirror queue.
+  let release!: () => void
+  state.mutateGate = () => new Promise<void>(resolve => { release = resolve })
+  const settings = port.tuiSettings!
+  const predecessor = settings.replace({ ...settings.get(), theme: 'light' })
+  await tick()
+  const write = controller.setPtcDefault({ epoch: controller.getSnapshot().epoch, kind: 'preset' })
+  await tick()
+  // The Computer Use observation is superseded while the guarded decision waits
+  // at the REAL mirror queue head; the settings generation/revision stay put.
+  basis = 2
+  release()
+  await predecessor
+  await write
+  assert.deepEqual<unknown>(ptcMutations(), [], 'the controller predicate stops the queued ptc write')
+  assert.equal(controller.getSnapshot().action?.state, 'failed')
+  assert.match(controller.getSnapshot().action?.text ?? '', /^Could not save/u, 'the zero-write refusal is definite')
+  assert.equal(controller.getSnapshot().preset.value, 'beta', 'nothing is painted as saved')
+  // A fresh valid observation/write dispatches exactly once.
+  await controller.refresh(true)
+  await controller.setPtcDefault({ epoch: controller.getSnapshot().epoch, kind: 'preset' })
+  const mutations = ptcMutations()
+  assert.equal(mutations.length, 1, 'the fresh decision reaches the same official section once')
+  await controller.dispose()
+})
+
+test('a guarded preset decision queued behind an unrelated write re-proves the caller observation at the queue head', async () => {
+  const { port, state } = createBackend(current => {
+    current.presetRoster.push({ id: 'alpha', isDefault: true })
+    current.namespaces.set('agent-preset-registry', {
+      ns: 'agent-preset-registry',
+      value: { selectedDefault: 'beta' },
+      revision: 1,
+    })
+    current.namespaces.set(TUI_NS, { ns: TUI_NS, value: { ...TUI_DEFAULTS, theme: 'dark' }, revision: 1 })
+  })
+  await port.describe()
+  const decision = port.presetDefault.readDecision!()!
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  state.mutateGate = async () => { await held }
+  // An UNRELATED settings write holds the shared queue; the preset namespace
+  // revision and the connection generation both stay unchanged.
+  const settings = port.tuiSettings!
+  const predecessor = settings.replace({ ...settings.get(), theme: 'light' })
+  await tick()
+  let current = true
+  const guarded = port.presetDefault.setGuarded!('ptc', decision, () => current)
+  await tick()
+  // The Computer Use observation is superseded while the decision is queued.
+  current = false
+  release()
+  await predecessor
+  const outcome = await guarded
+  assert.equal(outcome.kind, 'rejected')
+  assert.deepEqual(
+    state.mutateCalls.filter(call => call.ns === 'agent-preset-registry'
+      && call.ops.some(op => op.path[0] === 'selectedDefault' && op.value === 'ptc')),
+    [],
+    'no stale CUA decision may dispatch even at an unchanged settings pair',
+  )
+})
+
+test('a dispatched guarded preset write it cannot confirm is outcome-unconfirmed, never success', async () => {
+  const { port, state } = createBackend(current => {
+    current.presetRoster.push({ id: 'alpha', isDefault: true })
+    current.namespaces.set('agent-preset-registry', {
+      ns: 'agent-preset-registry',
+      value: { selectedDefault: 'beta' },
+      revision: 1,
+    })
+  })
+  await port.describe()
+  const decision = port.presetDefault.readDecision!()!
+  state.mutateFailure = { code: 'settings/rejected', message: 'loader reconcile failed' }
+  const outcome = await port.presetDefault.setGuarded!('ptc', decision)
+  assert.equal(outcome.kind, 'outcome-unconfirmed')
+})
+
 // Typed subagent section behavior is covered by the owner-layer
 // test/runtime/remote/config-subagent-remote.test.ts suite.
 
@@ -1365,6 +1608,24 @@ test('raw settings fields round-trip verbatim and an unrelated write never touch
   assert.deepEqual(after.footerLayout, VALID_LAYOUT)
 })
 
+test('Remote display defaults to Compact without overriding explicit or malformed preferences', async () => {
+  const { displayPreset: _omitted, ...withoutDisplay } = TUI_DEFAULTS
+  for (const [value, expected] of [
+    [withoutDisplay, 'compact'],
+    ...['full', 'compact', 'focus', 'garbage'].map(displayPreset => [
+      { ...withoutDisplay, displayPreset }, displayPreset,
+    ] as const),
+    [{ ...withoutDisplay, displayPreset: null }, 'full'],
+  ] as const) {
+    const { port, state } = createBackend(current => {
+      current.namespaces.set(TUI_NS, { ns: TUI_NS, value, revision: 1 })
+    })
+    await port.describe()
+    assert.equal(port.tuiSettings?.get().displayPreset, expected)
+    assert.equal(state.mutateCalls.length, 0, 'a read does not pin the default')
+  }
+})
+
 test('terminalProgress keeps Direct/Remote parity: missing resolves dual and the persisted value reads back', async () => {
   // A section that omits the field (an older saved document) still resolves to
   // the schema default `9;4+7501` through the adapter's own defaults.
@@ -1708,7 +1969,7 @@ test('credential READS still supersede a describe from a replaced Connection gen
 // ── the profile-wide visual tools switch ──────────────────────────────────
 
 test('visualTools mirrors the Host section and writes the exact enabled path through the generated remote', async () => {
-  const { port, state } = createBackend(current => {
+  const { port, state, generation } = createBackend(current => {
     current.namespaces.set('pi-tui-visual-tools', {
       ns: 'pi-tui-visual-tools',
       value: { enabled: true },
@@ -1717,9 +1978,16 @@ test('visualTools mirrors the Host section and writes the exact enabled path thr
   })
   assert.equal(port.visualTools.read(), undefined, 'a never-described mirror has no authority to report')
   await port.describe()
-  assert.deepEqual(port.visualTools.read(), { enabled: true, revision: 4, userOverridden: false, applied: undefined })
+  const authority = generation.source.getSnapshot()!
+  assert.deepEqual(port.visualTools.read(), {
+    enabled: true,
+    revision: 4,
+    generation: authority,
+    userOverridden: false,
+    applied: undefined,
+  })
 
-  await port.visualTools.setEnabled(false, 4)
+  assert.deepEqual(await port.visualTools.setEnabled(false, 4, authority), { kind: 'accepted' })
   assert.equal(state.mutateCalls.length, 1)
   assert.equal(state.mutateCalls[0]!.ns, 'pi-tui-visual-tools')
   assert.deepEqual(state.mutateCalls[0]!.ops, [{ op: 'set', path: ['enabled'], value: false }])
@@ -1728,15 +1996,38 @@ test('visualTools mirrors the Host section and writes the exact enabled path thr
   assert.equal(port.visualTools.read()?.applied, undefined, 'the wire exposes no registry fact, so none is claimed')
 })
 
+test('visualTools refuses a replaced Host authority before any write', async () => {
+  const { port, state, generation } = createBackend(current => {
+    current.namespaces.set('pi-tui-visual-tools', {
+      ns: 'pi-tui-visual-tools',
+      value: { enabled: true },
+      revision: 4,
+    })
+  })
+  await port.describe()
+  const authority = generation.source.getSnapshot()!
+  // A replacement Host can expose the SAME revision/value; the captured
+  // identity is the only fence that refuses the old decision.
+  generation.set({ id: 'gen-2' })
+  assert.deepEqual(
+    await port.visualTools.setEnabled(false, 4, authority),
+    { kind: 'rejected', reason: 'the Host authority changed; refresh before saving' },
+  )
+  assert.equal(state.mutateCalls.length, 0, 'a replaced authority receives ZERO writes')
+})
+
 test('visualTools reports a namespace the Host does not expose instead of fabricating a value', async () => {
   const { port } = createBackend()
   await port.describe()
   assert.equal(port.visualTools.read(), undefined)
-  await assert.rejects(port.visualTools.setEnabled(true, 1), /not available in this deployment/u)
+  assert.deepEqual(
+    await port.visualTools.setEnabled(true, 1, {}),
+    { kind: 'rejected', reason: 'settings namespace "pi-tui-visual-tools" is not available in this deployment' },
+  )
 })
 
-test('a stale visualTools read stays last-known and the write is refused by the currentness fence', async () => {
-  const { port, state } = createBackend(current => {
+test('a stale visualTools read stays last-known, generationless and unwritable', async () => {
+  const { port, state, generation } = createBackend(current => {
     current.namespaces.set('pi-tui-visual-tools', {
       ns: 'pi-tui-visual-tools',
       value: { enabled: true },
@@ -1744,14 +2035,22 @@ test('a stale visualTools read stays last-known and the write is refused by the 
     })
   })
   await port.describe()
+  const authority = generation.source.getSnapshot()!
   state.describeFailure = { code: 'gateway/disconnected', message: 'connection lost' }
   await assert.rejects(port.describe())
-  assert.deepEqual(port.visualTools.read(), { enabled: true, revision: 2, userOverridden: false, applied: undefined },
-    'the last-known value remains READABLE but configReadiness reports it non-current')
+  assert.deepEqual(port.visualTools.read(), {
+    enabled: true,
+    revision: 2,
+    generation: undefined,
+    userOverridden: false,
+    applied: undefined,
+  }, 'the last-known value remains READABLE but carries no writable identity')
   assert.equal(port.configReadiness(), 'stale')
-  const callsBefore = state.mutateCalls.length
-  await assert.rejects(port.visualTools.setEnabled(false, 2), /settings\.describe failed: connection lost/u)
-  assert.equal(state.mutateCalls.length, callsBefore, 'a stale mirror never dispatches the switch')
+  assert.deepEqual(
+    await port.visualTools.setEnabled(false, 2, authority!),
+    { kind: 'rejected', reason: 'the Host authority changed; refresh before saving' },
+  )
+  assert.equal(state.mutateCalls.length, 0, 'a stale mirror never dispatches the switch')
 })
 
 
@@ -1772,17 +2071,20 @@ test('a visualTools confirm submits the revision the decision was read at, never
   entry.value.enabled = false
   entry.revision = 6
 
-  await assert.rejects(port.visualTools.setEnabled(false, decision.revision), /revision 5 != 6/u,
-    'the stale decision is refused by the official revision fence')
-  assert.deepEqual(state.mutateCalls.at(-1)?.revision, 5,
-    'the ORIGINAL decision revision was submitted, not the refreshed mirror revision')
+  // The mirror's own descriptor still reads revision 5, so the pre-queue fence
+  // passes; the official Host CAS refuses the decision revision at dispatch.
+  const outcome = await port.visualTools.setEnabled(false, decision.revision, decision.generation!)
+  assert.equal(outcome.kind, 'conflict', 'the stale decision is refused by the official revision fence')
+  assert.match(outcome.kind === 'conflict' ? outcome.reason : '', /revision 5 != 6/u)
+  assert.deepEqual(state.mutateCalls.map(call => call.revision), [5],
+    'the ORIGINAL decision revision was submitted, not the refreshed one')
   assert.equal(port.visualTools.read()?.enabled, false, 'the external value remains authoritative')
 })
 
 // ── M5-W PR-C: the profile-owned Web startup preference ────────────────────
 
 test('webStartupPreference mirrors the Host section and writes the exact autoStart path', async () => {
-  const { port, state } = createBackend(current => {
+  const { port, state, generation } = createBackend(current => {
     current.namespaces.set('pi-tui-web-preferences', {
       ns: 'pi-tui-web-preferences',
       value: { autoStart: false },
@@ -1791,9 +2093,15 @@ test('webStartupPreference mirrors the Host section and writes the exact autoSta
   })
   assert.equal(port.webStartupPreference.read(), undefined, 'a never-described mirror has no authority to report')
   await port.describe()
-  assert.deepEqual(port.webStartupPreference.read(), { autoStart: false, revision: 7, userOverridden: false })
+  const authority = generation.source.getSnapshot()!
+  assert.deepEqual(port.webStartupPreference.read(), {
+    autoStart: false,
+    revision: 7,
+    generation: authority,
+    userOverridden: false,
+  })
 
-  await port.webStartupPreference.setAutoStart(true, 7)
+  assert.deepEqual(await port.webStartupPreference.setAutoStart(true, 7, authority), { kind: 'accepted' })
   assert.equal(state.mutateCalls.length, 1)
   assert.equal(state.mutateCalls[0]!.ns, 'pi-tui-web-preferences')
   assert.deepEqual(state.mutateCalls[0]!.ops, [{ op: 'set', path: ['autoStart'], value: true }])
@@ -1802,8 +2110,26 @@ test('webStartupPreference mirrors the Host section and writes the exact autoSta
     'the post-settlement mirror refresh is the new authority')
 })
 
+test('webStartupPreference refuses a replaced Host authority before any write', async () => {
+  const { port, state, generation } = createBackend(current => {
+    current.namespaces.set('pi-tui-web-preferences', {
+      ns: 'pi-tui-web-preferences',
+      value: { autoStart: false },
+      revision: 7,
+    })
+  })
+  await port.describe()
+  const authority = generation.source.getSnapshot()!
+  generation.set({ id: 'gen-2' })
+  assert.deepEqual(
+    await port.webStartupPreference.setAutoStart(true, 7, authority),
+    { kind: 'rejected', reason: 'the Host authority changed; refresh before saving' },
+  )
+  assert.equal(state.mutateCalls.length, 0, 'a replaced authority receives ZERO writes')
+})
+
 test('webStartupPreference marks a USER-declared value and reports an absent section', async () => {
-  const { port } = createBackend(current => {
+  const { port, generation } = createBackend(current => {
     current.namespaces.set('pi-tui-web-preferences', {
       ns: 'pi-tui-web-preferences',
       value: { autoStart: true },
@@ -1812,16 +2138,24 @@ test('webStartupPreference marks a USER-declared value and reports an absent sec
     })
   })
   await port.describe()
-  assert.deepEqual(port.webStartupPreference.read(), { autoStart: true, revision: 3, userOverridden: true })
+  assert.deepEqual(port.webStartupPreference.read(), {
+    autoStart: true,
+    revision: 3,
+    generation: generation.source.getSnapshot()!,
+    userOverridden: true,
+  })
 
   const absent = createBackend()
   await absent.port.describe()
   assert.equal(absent.port.webStartupPreference.read(), undefined)
-  await assert.rejects(absent.port.webStartupPreference.setAutoStart(true, 1), /not available in this deployment/u)
+  assert.deepEqual(
+    await absent.port.webStartupPreference.setAutoStart(true, 1, {}),
+    { kind: 'rejected', reason: 'settings namespace "pi-tui-web-preferences" is not available in this deployment' },
+  )
 })
 
-test('a stale webStartupPreference read stays last-known and the write is refused', async () => {
-  const { port, state } = createBackend(current => {
+test('a stale webStartupPreference read stays last-known, generationless and unwritable', async () => {
+  const { port, state, generation } = createBackend(current => {
     current.namespaces.set('pi-tui-web-preferences', {
       ns: 'pi-tui-web-preferences',
       value: { autoStart: false },
@@ -1829,14 +2163,21 @@ test('a stale webStartupPreference read stays last-known and the write is refuse
     })
   })
   await port.describe()
+  const authority = generation.source.getSnapshot()!
   state.describeFailure = { code: 'gateway/disconnected', message: 'connection lost' }
   await assert.rejects(port.describe())
-  assert.deepEqual(port.webStartupPreference.read(), { autoStart: false, revision: 2, userOverridden: false },
-    'the last-known value remains READABLE but non-current')
+  assert.deepEqual(port.webStartupPreference.read(), {
+    autoStart: false,
+    revision: 2,
+    generation: undefined,
+    userOverridden: false,
+  }, 'the last-known value remains READABLE but non-current')
   assert.equal(port.configReadiness(), 'stale')
-  const callsBefore = state.mutateCalls.length
-  await assert.rejects(port.webStartupPreference.setAutoStart(true, 2), /settings\.describe failed: connection lost/u)
-  assert.equal(state.mutateCalls.length, callsBefore, 'a stale mirror never dispatches the preference')
+  assert.deepEqual(
+    await port.webStartupPreference.setAutoStart(true, 2, authority!),
+    { kind: 'rejected', reason: 'the Host authority changed; refresh before saving' },
+  )
+  assert.equal(state.mutateCalls.length, 0, 'a stale mirror never dispatches the preference')
 })
 
 function seedWebNamespaces(state: FakeState, options: { readonly omit?: 'web' | 'api' } = {}): void {
@@ -1854,6 +2195,19 @@ function seedWebNamespaces(state: FakeState, options: { readonly omit?: 'web' | 
   }
 }
 
+
+async function webCaptureOf(source: { web: { read(): Promise<WebProviderSettings | undefined> } }): Promise<WebProviderSettings> {
+  const capture = await source.web.read()
+  assert.ok(capture !== undefined, 'the fake Host must produce a readable Web capture')
+  return capture
+}
+
+function withoutWebAuthority(read: WebProviderSettings | undefined): Omit<WebProviderSettings, 'authority'> | undefined {
+  if (read === undefined) return undefined
+  const { authority: _authority, ...rest } = read
+  return rest
+}
+
 test('the Remote Web adapter reads both Host sections and writes each exact field through the mirror', async () => {
   const { port, state } = createBackend(current => {
     seedWebNamespaces(current)
@@ -1862,7 +2216,7 @@ test('the Remote Web adapter reads both Host sections and writes each exact fiel
   assert.equal(port.web.available(), false, 'an undescribed mirror has not observed the Host sections')
   await port.describe()
   assert.equal(port.web.available(), true)
-  assert.deepEqual(await port.web.read(), {
+  assert.deepEqual(withoutWebAuthority(await port.web.read()), {
     searchProvider: 'deepseek-official',
     fetchProvider: 'http',
     providerSelection: {
@@ -1874,12 +2228,12 @@ test('the Remote Web adapter reads both Host sections and writes each exact fiel
     credential: { configured: true, source: 'file' },
   })
 
-  await port.web.setSearchProvider('deepseek-search-api')
-  await port.web.setFetchProvider('deepseek-fetch-api')
-  await port.web.setSearchApiCount(20)
-  await port.web.setSendOriginalQuestion(false)
-  await port.web.setSearchBilling('account')
-  await port.web.setFetchBilling('api-key')
+  await port.web.setSearchProvider('deepseek-search-api', await webCaptureOf(port))
+  await port.web.setFetchProvider('deepseek-fetch-api', await webCaptureOf(port))
+  await port.web.setSearchApiCount(20, await webCaptureOf(port))
+  await port.web.setSendOriginalQuestion(false, await webCaptureOf(port))
+  await port.web.setSearchBilling('account', await webCaptureOf(port))
+  await port.web.setFetchBilling('api-key', await webCaptureOf(port))
   assert.deepEqual(state.mutateCalls.map(call => ({ ns: call.ns, ops: call.ops })), [
     { ns: WEB_NS, ops: [{ op: 'set', path: ['searchProvider'], value: 'deepseek-search-api' }] },
     { ns: WEB_NS, ops: [{ op: 'set', path: ['fetchProvider'], value: 'deepseek-fetch-api' }] },
@@ -1888,7 +2242,7 @@ test('the Remote Web adapter reads both Host sections and writes each exact fiel
     { ns: WEB_API_NS, ops: [{ op: 'set', path: ['searchBilling'], value: 'account' }] },
     { ns: WEB_API_NS, ops: [{ op: 'set', path: ['fetchBilling'], value: 'api-key' }] },
   ])
-  assert.deepEqual(await port.web.read(), {
+  assert.deepEqual(withoutWebAuthority(await port.web.read()), {
     searchProvider: 'deepseek-search-api',
     fetchProvider: 'deepseek-fetch-api',
     providerSelection: {
@@ -1994,12 +2348,19 @@ test('the Remote Web adapter preserves a valid Host count outside the UI presets
 
 test('missing Web settings sections stay unavailable and no defaults or writes are invented', async () => {
   for (const missing of ['web', 'api'] as const) {
-    const { port, state } = createBackend(current => { seedWebNamespaces(current, { omit: missing }) })
-    assert.equal(port.web.available(), false)
+    const { port, state } = createBackend(current => { seedWebNamespaces(current) })
     await port.describe()
+    const capture = await webCaptureOf(port)
+    state.namespaces.delete(missing === 'web' ? WEB_NS : WEB_API_NS)
+    await port.describe()
+    assert.equal(port.web.available(), false)
     assert.equal(await port.web.read(), undefined)
     const callsBefore = state.mutateCalls.length
-    await assert.rejects(port.web.setSearchApiCount(10), /sections are unavailable/u)
+    const outcome = missing === 'web'
+      ? await port.web.setSearchProvider('deepseek-search-api', capture)
+      : await port.web.setSearchBilling('account', capture)
+    assert.equal(outcome.kind, 'rejected')
+    assert.match(outcome.reason, /not mounted/u)
     assert.equal(state.mutateCalls.length, callsBefore)
   }
 })
@@ -2014,7 +2375,9 @@ test('a stale provider intent is refused after the Remote mirror already refresh
   assert.equal((await port.web.read())?.searchProvider, 'custom-search',
     'the Host document update has already committed into the current mirror')
   const callsBefore = state.mutateCalls.length
-  await assert.rejects(port.web.setSearchProvider('deepseek-search-api'), /custom route/u)
+  const outcome = await port.web.setSearchProvider('deepseek-search-api', await webCaptureOf(port))
+  assert.equal(outcome.kind, 'rejected')
+  assert.match(outcome.reason, /custom route/u)
   assert.equal(state.mutateCalls.length, callsBefore, 'the older provider intent never dispatches with the refreshed revision')
   assert.equal(state.namespaces.get(WEB_NS)?.value.searchProvider, 'custom-search')
 })
@@ -2022,14 +2385,17 @@ test('a stale provider intent is refused after the Remote mirror already refresh
 test('invalid Remote Web candidates match Direct validation and never read or mutate the Host', async () => {
   const remote = createBackend()
   const direct = new DirectWebProviderConfig({ get: (_name: string) => undefined } satisfies HostContextLike)
+  // The invalid-value guards throw before the capture is consulted; the object
+  // only satisfies the compile-time write contract.
+  const dummyCapture = { authority: { generation: {}, webRevision: 0, apiRevision: 0 } } as WebProviderSettings
   for (const count of [0, 51, 2.5, Number.NaN]) {
     let remoteMessage = ''
     let directMessage = ''
-    await assert.rejects(remote.port.web.setSearchApiCount(count), error => {
+    await assert.rejects(remote.port.web.setSearchApiCount(count, dummyCapture), error => {
       remoteMessage = (error as Error).message
       return true
     })
-    await assert.rejects(direct.setSearchApiCount(count), error => {
+    await assert.rejects(direct.setSearchApiCount(count, dummyCapture), error => {
       directMessage = (error as Error).message
       return true
     })
@@ -2043,19 +2409,19 @@ test('invalid Remote Web candidates match Direct validation and never read or mu
     let remoteFetchMessage = ''
     let directSearchMessage = ''
     let directFetchMessage = ''
-    await assert.rejects(remote.port.web.setSearchBilling(mode as 'auto' | 'account' | 'api-key'), error => {
+    await assert.rejects(remote.port.web.setSearchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture), error => {
       remoteSearchMessage = (error as Error).message
       return true
     })
-    await assert.rejects(remote.port.web.setFetchBilling(mode as 'auto' | 'account' | 'api-key'), error => {
+    await assert.rejects(remote.port.web.setFetchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture), error => {
       remoteFetchMessage = (error as Error).message
       return true
     })
-    await assert.rejects(direct.setSearchBilling(mode as 'auto' | 'account' | 'api-key'), error => {
+    await assert.rejects(direct.setSearchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture), error => {
       directSearchMessage = (error as Error).message
       return true
     })
-    await assert.rejects(direct.setFetchBilling(mode as 'auto' | 'account' | 'api-key'), error => {
+    await assert.rejects(direct.setFetchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture), error => {
       directFetchMessage = (error as Error).message
       return true
     })
@@ -2109,7 +2475,9 @@ test('a Host revision change before Remote Web dispatch rejects the stale mutati
     web.value.searchProvider = 'custom-concurrent-writer'
     web.revision += 1
   }
-  await assert.rejects(port.web.setSearchProvider('deepseek-search-api'), /revision 4 != 5/u)
+  const outcome = await port.web.setSearchProvider('deepseek-search-api', await webCaptureOf(port))
+  assert.equal(outcome.kind, 'conflict')
+  assert.match(outcome.reason, /revision 4 != 5/u)
   assert.equal(state.namespaces.get(WEB_NS)?.value.searchProvider, 'custom-concurrent-writer')
   assert.equal(port.configReadiness(), 'ready', 'the failure path refreshed the authoritative winner')
 })
@@ -2132,13 +2500,15 @@ test('the Remote Web adapter projects the SAME namespace view value/base/user', 
 
   // A non-object/missing layer is unreadable, never "no USER override".
   for (const layer of ['base', 'user'] as const) {
-    const missing = createBackend(current => {
-      seedWebNamespaces(current)
-      Reflect.deleteProperty(current.namespaces.get(WEB_NS)!, layer)
-    })
+    const missing = createBackend(current => { seedWebNamespaces(current) })
+    await missing.port.describe()
+    const capture = await webCaptureOf(missing.port)
+    Reflect.deleteProperty(missing.state.namespaces.get(WEB_NS)!, layer)
     await missing.port.describe()
     assert.equal(await missing.port.web.read(), undefined, `a missing ${layer} layer is unavailable`)
-    await assert.rejects(missing.port.web.restoreSearchProvider(), /USER\/base layers/u)
+    const outcome = await missing.port.web.restoreSearchProvider(capture)
+    assert.equal(outcome.kind, 'rejected')
+    assert.match(outcome.reason, /USER\/base layers/u)
     assert.deepEqual(missing.state.mutateCalls, [])
   }
 })
@@ -2146,7 +2516,7 @@ test('the Remote Web adapter projects the SAME namespace view value/base/user', 
 test('the Remote Web reset dispatches the exact official unset on the mirror revision', async () => {
   const { port, state } = createBackend(current => { seedWebNamespaces(current) })
   await port.describe()
-  await port.web.restoreSearchProvider()
+  await port.web.restoreSearchProvider(await webCaptureOf(port))
   assert.deepEqual(state.mutateCalls.map(call => ({ ns: call.ns, ops: call.ops, revision: call.revision })), [
     { ns: WEB_NS, ops: [{ op: 'unset', path: ['searchProvider'] }], revision: 4 },
   ], 'one unset op carrying the descriptor revision, never a provider id write')
@@ -2156,7 +2526,7 @@ test('the Remote Web reset dispatches the exact official unset on the mirror rev
   assert.equal(read?.fetchProvider, 'http', 'the Fetch sibling keeps its value')
   // A reset with no USER own-field is a real no-op.
   const before = state.mutateCalls.length
-  await port.web.restoreFetchProvider()
+  await port.web.restoreFetchProvider(await webCaptureOf(port))
   assert.equal(state.mutateCalls.length, before, 'no unset is dispatched when the USER field is absent')
 })
 
@@ -2173,7 +2543,7 @@ test('an rc.5 sibling keeps an explicit USER value equal to the deployment base 
     web.user = { searchProvider: 'deepseek-search-api', fetchProvider: 'deepseek-fetch-api' }
   })
   await port.describe()
-  await port.web.restoreFetchProvider()
+  await port.web.restoreFetchProvider(await webCaptureOf(port))
   const read = await port.web.read()
   assert.equal(read?.fetchProvider, 'http', 'the effective value returns to the deployment HTTP')
   assert.deepEqual(read?.providerSelection.fetch, { baseId: 'http', userSet: true, userId: 'http' },
@@ -2192,9 +2562,11 @@ test('a custom effective Remote provider is restorable through unset while an ex
   })
   await port.describe()
   assert.equal((await port.web.read())?.providerSelection.search.baseId, 'deepseek-official')
-  await assert.rejects(port.web.setSearchProvider('deepseek-search-api'), /custom route/u)
+  const refused = await port.web.setSearchProvider('deepseek-search-api', await webCaptureOf(port))
+  assert.equal(refused.kind, 'rejected')
+  assert.match(refused.reason, /custom route/u)
   assert.equal(state.mutateCalls.length, 0, 'the explicit-set guard refuses before the Host mutate')
-  await port.web.restoreSearchProvider()
+  await port.web.restoreSearchProvider(await webCaptureOf(port))
   assert.deepEqual(state.mutateCalls.map(call => call.ops), [[{ op: 'unset', path: ['searchProvider'] }]])
   assert.equal((await port.web.read())?.searchProvider, 'deepseek-official',
     'the deployment default applies after the official reset')
@@ -2203,17 +2575,21 @@ test('a custom effective Remote provider is restorable through unset while an ex
 test('a stale mirrored USER layer never authorizes a reset after the Host moved', async () => {
   const { port, state, emit } = createBackend(current => { seedWebNamespaces(current) })
   await port.describe()
+  const capture = await webCaptureOf(port)
   // Another writer removes the USER override; an invalidation marks the mirror
-  // stale. The reset must re-read (the adapter's ensureCurrent + beforeDispatch)
-  // and then dispatch NOTHING, instead of unsetting the last-known layer.
+  // stale. The reset must re-read (the adapter's queue-turn describeFresh) and
+  // then dispatch NOTHING, instead of unsetting the last-known layer.
   const web = state.namespaces.get(WEB_NS)!
   delete web.user!.searchProvider
   web.value = { fetchProvider: 'http' }
   web.revision += 1
   emit('settings/document-updated')
-  // The captured layer no longer matches the refreshed descriptor: the reset is
-  // REFUSED at the dispatch fence with zero Host mutations (never re-targeted).
-  await assert.rejects(port.web.restoreSearchProvider(), /USER\/base selection changed before the reset was dispatched/u)
+  // The captured target revision no longer matches the refreshed descriptor:
+  // the reset is REFUSED at the dispatch fence with zero Host mutations (never
+  // re-targeted to the newer revision).
+  const outcome = await port.web.restoreSearchProvider(capture)
+  assert.equal(outcome.kind, 'conflict')
+  assert.match(outcome.reason, /changed since it was read/u)
   assert.deepEqual(state.mutateCalls, [], 'the refreshed layer no longer matches the captured facts')
   assert.equal((await port.web.read())?.providerSelection.search.userSet, false)
 })
@@ -2228,11 +2604,11 @@ test('a queued Remote reset is refused when another writer moved the USER value 
   let releaseMutate: () => void = () => {}
   state.mutateGate = () => new Promise<void>(resolve => { releaseMutate = resolve })
   // Block the ONE shared mirror write queue with an unrelated API-section write.
-  const held = port.web.setSendOriginalQuestion(false)
+  const held = port.web.setSendOriginalQuestion(false, await webCaptureOf(port))
   for (let attempt = 0; attempt < 100 && state.mutateCalls.length === 0; attempt += 1) await tick()
   assert.equal(state.mutateCalls.length, 1, 'the unrelated write reached the Host and is held')
   // The reset observes the CURRENT USER value and queues behind the held write.
-  const reset = port.web.restoreSearchProvider()
+  const reset = port.web.restoreSearchProvider(await webCaptureOf(port))
   // Let the adapter pass its pre-queue readiness check and join the queue.
   await tick()
   // Another writer moves the SAME field while the reset is queued.
@@ -2243,7 +2619,9 @@ test('a queued Remote reset is refused when another writer moved the USER value 
   emit('settings/document-updated')
   releaseMutate()
   await held
-  await assert.rejects(reset, /USER\/base selection changed before the reset was dispatched/u)
+  const refused = await reset
+  assert.equal(refused.kind, 'conflict')
+  assert.match(refused.reason, /changed since it was read/u)
   assert.equal(state.mutateCalls.filter(call => call.ns === WEB_NS).length, 0,
     'the stale reset never reached the official Host mutate')
   const read = await port.web.read()
@@ -2256,10 +2634,10 @@ test('a queued Remote reset is refused when the deployment default moved before 
   await port.describe()
   let releaseMutate: () => void = () => {}
   state.mutateGate = () => new Promise<void>(resolve => { releaseMutate = resolve })
-  const held = port.web.setSendOriginalQuestion(false)
+  const held = port.web.setSendOriginalQuestion(false, await webCaptureOf(port))
   for (let attempt = 0; attempt < 100 && state.mutateCalls.length === 0; attempt += 1) await tick()
   assert.equal(state.mutateCalls.length, 1)
-  const reset = port.web.restoreSearchProvider()
+  const reset = port.web.restoreSearchProvider(await webCaptureOf(port))
   await tick()
   const web = state.namespaces.get(WEB_NS)!
   // Same USER value, different deployment default: the gesture's meaning (the
@@ -2269,7 +2647,197 @@ test('a queued Remote reset is refused when the deployment default moved before 
   emit('settings/document-updated')
   releaseMutate()
   await held
-  await assert.rejects(reset, /USER\/base selection changed before the reset was dispatched/u)
+  const refused = await reset
+  assert.equal(refused.kind, 'conflict')
+  assert.match(refused.reason, /changed since it was read/u)
   assert.equal(state.mutateCalls.filter(call => call.ns === WEB_NS).length, 0)
   assert.equal(state.namespaces.get(WEB_NS)?.base?.searchProvider, 'deepseek-official')
+})
+
+test('the three Remote scalar reads reject a malformed numeric revision', async () => {
+  const { port } = createBackend(current => {
+    current.namespaces.set('pi-tui-visual-tools', { ns: 'pi-tui-visual-tools', value: { enabled: true }, revision: -1 })
+    current.namespaces.set('pi-tui-web-preferences', { ns: 'pi-tui-web-preferences', value: { autoStart: false }, revision: -1 })
+    current.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'direct' }, revision: -1 })
+  })
+  await port.describe()
+  assert.equal(port.visualTools.read(), undefined)
+  assert.equal(port.webStartupPreference.read(), undefined)
+  assert.equal(port.backendStartupPreference.read(), undefined)
+})
+
+// ── SUX-06A: Billing dependency and unrelated-namespace isolation ───────────
+
+test('a Remote Billing write is refused when the web provider dependency revision moved', async () => {
+  const { port, state } = createBackend(current => {
+    seedWebNamespaces(current)
+    current.namespaces.get(WEB_NS)!.value = { searchProvider: 'deepseek-search-api', fetchProvider: 'http' }
+    current.namespaces.get(WEB_NS)!.user = { searchProvider: 'deepseek-search-api' }
+  })
+  await port.describe()
+  const capture = await webCaptureOf(port)
+  // The API section (the CAS target) stays at revision 8; only the `web`
+  // provider dependency moves.
+  const web = state.namespaces.get(WEB_NS)!
+  web.value = { searchProvider: 'deepseek-official', fetchProvider: 'http' }
+  web.user = { searchProvider: 'deepseek-official' }
+  web.revision += 1
+  await port.describe()
+  const callsBefore = state.mutateCalls.length
+  const outcome = await port.web.setSearchBilling('account', capture)
+  assert.equal(outcome.kind, 'conflict')
+  assert.match(outcome.reason, /dependency changed since it was read/u)
+  assert.equal(state.mutateCalls.length, callsBefore, 'the API revision never dispatches without its web dependency')
+  assert.equal(state.namespaces.get(WEB_API_NS)?.value.searchBilling, 'auto')
+})
+
+test('a web-namespace revision change never blocks a Remote count write', async () => {
+  const { port, state } = createBackend(current => { seedWebNamespaces(current) })
+  await port.describe()
+  const capture = await webCaptureOf(port)
+  // The OTHER Web namespace changes; the count's target API revision stays.
+  // Count binds only `web-deepseek-api`.
+  const web = state.namespaces.get(WEB_NS)!
+  web.value = { ...web.value, fetchProvider: 'deepseek-fetch-api' }
+  web.user = { ...web.user, fetchProvider: 'deepseek-fetch-api' }
+  web.revision += 1
+  await port.describe()
+  assert.equal(port.web.isObservationCurrent(capture, 'api'), true)
+  assert.equal(port.web.isObservationCurrent(capture, 'web'), false)
+  const outcome = await port.web.setSearchApiCount(20, capture)
+  assert.equal(outcome.kind, 'accepted')
+  assert.deepEqual(state.mutateCalls.at(-1)?.ops, [{ op: 'set', path: ['count'], value: 20 }])
+  assert.equal(state.namespaces.get(WEB_API_NS)?.value.count, 20)
+})
+
+test('a Remote explicit select already pinned in the USER layer is a zero-write no-changes', async () => {
+  const { port, state } = createBackend(current => { seedWebNamespaces(current) })
+  await port.describe()
+  const capture = await webCaptureOf(port)
+  assert.equal(capture.providerSelection.search.userSet, true)
+  const outcome = await port.web.setSearchProvider('deepseek-official', capture)
+  assert.equal(outcome.kind, 'no-changes')
+  assert.deepEqual(state.mutateCalls, [], 'the explicit pin needs no Host mutation')
+})
+
+test('a Remote provider write re-proves the same-revision USER facts', async () => {
+  const { port, state } = createBackend(current => { seedWebNamespaces(current) })
+  await port.describe()
+  const capture = await webCaptureOf(port)
+  const web = state.namespaces.get(WEB_NS)!
+  // Same numeric revision, different USER projection: the captured decision no
+  // longer describes this Host state.
+  web.value = { ...web.value, searchProvider: 'deepseek-search-api' }
+  web.user = { ...web.user, searchProvider: 'deepseek-search-api' }
+  await port.describe()
+  const outcome = await port.web.setSearchProvider('deepseek-official', capture)
+  assert.equal(outcome.kind, 'rejected')
+  assert.match(outcome.reason, /selection changed since the page read it/u)
+  assert.deepEqual(state.mutateCalls, [], 'a same-revision semantic drift never reaches the Host mutate')
+})
+
+test('a Web capture is current only for the ready mirror generation and both revisions', async () => {
+  const { port, state, generation } = createBackend(current => { seedWebNamespaces(current) })
+  await port.describe()
+  const capture = await webCaptureOf(port)
+  assert.equal(port.web.isObservationCurrent(capture), true)
+  // Same target revisions/values, a replacement Host generation: the old
+  // capture is never current for B.
+  generation.set({ id: 'gen-2' })
+  assert.equal(port.web.isObservationCurrent(capture), false)
+  await port.describe()
+  const fresh = (await webCaptureOf(port))!
+  assert.equal(port.web.isObservationCurrent(fresh), true)
+  // Same generation, one of the two namespace revisions moves: not current.
+  state.namespaces.get(WEB_NS)!.revision += 1
+  await port.describe()
+  assert.equal(port.web.isObservationCurrent(fresh), false)
+  assert.equal(port.web.isObservationCurrent((await webCaptureOf(port))!), true)
+})
+
+test('Remote Billing re-proves the web dependency in the actual queue turn', async () => {
+  const { port, state, writeLifetime, generation } = createBackend(current => {
+    seedWebNamespaces(current)
+    current.namespaces.get(WEB_NS)!.value = { searchProvider: 'deepseek-search-api', fetchProvider: 'http' }
+    current.namespaces.get(WEB_NS)!.user = { searchProvider: 'deepseek-search-api' }
+    current.namespaces.set('subagent', {
+      ns: 'subagent',
+      value: { maxDepth: 1, maxActiveSubagents: 8 },
+      base: { maxDepth: 1, maxActiveSubagents: 8 },
+      revision: 5,
+    })
+  })
+  await port.describe()
+  const capture = await webCaptureOf(port)
+  let release: () => void = () => {}
+  let entered: () => void = () => {}
+  const enteredGate = new Promise<void>(resolve => { entered = resolve })
+  state.mutateGate = () => {
+    entered()
+    return new Promise<void>(resolve => { release = resolve })
+  }
+  // The predecessor is on the UNRELATED subagent section, so neither the
+  // billing target's API revision nor the web dependency is touched by it.
+  const predecessor = port.subagentLimits.mutate(
+    { maxActiveSubagents: { kind: 'set', value: 9 } },
+    5,
+    generation.source.getSnapshot()!,
+  )
+  await enteredGate
+  // Queue the Billing write behind the held predecessor.
+  const billing = port.web.setSearchBilling('account', capture)
+  for (let attempt = 0; attempt < 100 && writeLifetime.pendingCount() < 2; attempt += 1) await tick()
+  assert.equal(writeLifetime.pendingCount(), 2,
+    'the billing write was admitted to the actual queue behind the predecessor')
+  // Hold the predecessor's OWN post-write describe after it captured the OLD
+  // web dependency, then move web without an invalidation and release it. The
+  // committed mirror stays old; only the Billing queue turn's fresh describe
+  // can see the change.
+  let releaseDescribe: () => void = () => {}
+  let describeEntered: () => void = () => {}
+  const describeReleased = new Promise<void>(resolve => { releaseDescribe = resolve })
+  const describeStarted = new Promise<void>(resolve => { describeEntered = resolve })
+  state.describeGate = () => {
+    state.describeGate = undefined
+    describeEntered()
+    return describeReleased
+  }
+  release()
+  await describeStarted
+  const web = state.namespaces.get(WEB_NS)!
+  web.value = { searchProvider: 'deepseek-official', fetchProvider: 'http' }
+  web.user = { searchProvider: 'deepseek-official' }
+  web.revision += 1
+  releaseDescribe()
+  await predecessor
+  const outcome = await billing
+  assert.equal(outcome.kind, 'conflict')
+  assert.match(outcome.reason, /dependency changed since it was read/u)
+  assert.equal(state.mutateCalls.filter(call =>
+    call.ns === WEB_API_NS && call.ops.some(op => op.path[0] === 'searchBilling')).length, 0,
+  'the billing target never dispatches without the fresh dependency proof')
+  assert.equal(state.namespaces.get(WEB_API_NS)?.value.searchBilling, 'auto')
+})
+
+test('a half-mounted Remote Web observation is never current', async () => {
+  const { port, state } = createBackend(current => { seedWebNamespaces(current) })
+  await port.describe()
+  const capture = await webCaptureOf(port)
+  assert.equal(port.web.isObservationCurrent(capture, 'api'), true)
+  state.namespaces.delete(WEB_NS)
+  await port.describe()
+  assert.equal(port.web.isObservationCurrent(capture, 'api'), false,
+    'a missing web namespace cannot authorize even an API-only write')
+})
+
+test('the Remote actual boundary refuses a capture whose OTHER Web section disappeared', async () => {
+  const { port, state } = createBackend(current => { seedWebNamespaces(current) })
+  await port.describe()
+  const capture = await webCaptureOf(port)
+  state.namespaces.delete(WEB_NS)
+  await port.describe()
+  const outcome = await port.web.setSearchApiCount(20, capture)
+  assert.equal(outcome.kind, 'rejected')
+  assert.match(outcome.reason, /is not mounted/u)
+  assert.equal(state.mutateCalls.length, 0)
 })

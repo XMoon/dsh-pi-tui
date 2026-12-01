@@ -3,12 +3,14 @@ import test from 'node:test'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { COMPAT_MATRIX, currentDshQualification } from '../../scripts/lib/dsh-compat.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   CI_CONFIG_DEFAULTS,
   resolveCiConfig,
   resolveDshContext,
   resolveDshMode,
+  resolveFreshProfileMatrix,
 } from '../../scripts/dsh-ci-context.mjs'
 
 const expectedNpmDshVersion = Object.entries(JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).devDependencies ?? {})
@@ -84,6 +86,7 @@ test('context uses the current DSH target in every mode and exposes the source p
   assert.equal(main.version, expectedNpmDshVersion)
   assert.equal(main.sourceRef, '')
   assert.equal(main.sourceExpectedVersion, '')
+  assert.deepEqual(main.freshProfileMatrix, resolveFreshProfileMatrix())
 
   // The tracked policy owns next's target; main stays npm.
   const next = resolveDshContext({ eventName: 'push', ref: 'refs/heads/next' })
@@ -109,6 +112,39 @@ test('context uses the current DSH target in every mode and exposes the source p
   assert.equal(forcedSource.sourceExpectedVersion, trackedSourceConfig.expectedVersion)
 })
 
+
+test('Fresh Profile platform matrix derives DSH versions from the current compatibility row', (t) => {
+  const { versions, recommended } = currentDshQualification()
+  const linux = versions.map(dsh => ({ os: 'ubuntu-24.04', dsh }))
+  const macos = { os: 'macos-latest', dsh: recommended }
+  for (const context of [
+    { eventName: 'push', ref: 'refs/heads/main' },
+    { eventName: 'push', ref: 'refs/heads/next' },
+    { eventName: 'pull_request', ref: 'refs/pull/856/merge', baseRef: 'main' },
+    { eventName: 'workflow_dispatch', ref: 'refs/heads/main' },
+  ]) {
+    assert.deepEqual(resolveDshContext(context).freshProfileMatrix, { include: linux },
+      `${context.eventName} ${context.ref} must qualify Linux without scheduling macOS`)
+  }
+  for (const ref of ['refs/tags/v0.6.0', 'refs/tags/next-v0.6.0-alpha.1']) {
+    assert.deepEqual(resolveDshContext({ eventName: 'push', ref }).freshProfileMatrix,
+      { include: [...linux, macos] }, `${ref} must require macOS before publishing`)
+  }
+  const manual = { eventName: 'workflow_dispatch', ref: 'refs/heads/main', runMacosFreshProfile: true }
+  assert.deepEqual(resolveDshContext(manual).freshProfileMatrix, { include: [...linux, macos] })
+  assert.deepEqual(resolveDshContext({ ...manual, eventName: 'pull_request' }).freshProfileMatrix,
+    { include: linux }, 'a manual opt-in must not be honoured on PRs')
+  assert.deepEqual(resolveFreshProfileMatrix(), { include: linux })
+  const { path } = tempModeConfig('source', testLifecycle(t))
+  assert.throws(() => resolveDshContext({ ...manual, ref: 'refs/heads/next', modeConfigPath: path }),
+    /manual macOS Fresh Profile qualification requires npm mode/u)
+  const missingRecommended = structuredClone(COMPAT_MATRIX)
+  missingRecommended.matrix.at(-1).versions = versions.filter(version => version !== recommended)
+  assert.throws(() => resolveFreshProfileMatrix(missingRecommended), /current DSH compatibility row/u)
+  const wrongLine = structuredClone(COMPAT_MATRIX)
+  wrongLine.matrix.at(-1).tui = '0.0.0'
+  assert.throws(() => resolveFreshProfileMatrix(wrongLine), /current DSH compatibility row/u)
+})
 
 // ---------------------------------------------------------------------------
 // The accelerated DAG's SHAPE.

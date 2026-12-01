@@ -34,6 +34,8 @@ import {
   projectPresentationSnapshot,
   RemotePresentationReadShadow,
 } from './support/presentation-read-shadow.ts'
+import { projectTranscriptStructure } from '../src/tui/transcript/structure.ts'
+import { summarizeWorkSpan } from '../src/tui/transcript/work-summary.ts'
 
 function installModuleLoader() {
   const nodeRequire = createRequire(import.meta.url)
@@ -118,6 +120,61 @@ function provideHostPeripheralServices(ctx) {
 const BOUNDARY_TURN = 35
 const BOUNDARY_PATH = 'boundary-delivery.txt'
 const BOUNDARY_DESCRIPTION = 'pagination boundary sentinel'
+/** A non-boundary turn that carries the real mid-turn command fixture. */
+const COMMAND_TURN = 58
+const COMMAND_ID = 'presentation-mid-turn-command'
+const COMMAND_NAME = 'model'
+/** The command's Work member identity: a real process row BEFORE the command. */
+const LIFETIME_TOOL_CALL = 'presentation-lifetime-call'
+const LIFETIME_TOOL_ARGS = '{"command":"lifetime-work"}'
+/** A numeric (in-turn automatic) compaction fixture inside its real Turn. */
+const NUMERIC_TURN = 56
+const NUMERIC_COMPACTION_ID = 'presentation-numeric-compaction'
+const NUMERIC_COMPACTION_ERROR = 'numeric fixture failure'
+/** A standalone (official `turn: null`) compaction AFTER a closed turn and
+ * BEFORE the next legitimate one. */
+const STANDALONE_AFTER_TURN = 57
+const STANDALONE_COMPACTION_ID = 'presentation-standalone-compaction'
+const STANDALONE_COMPACTION_ERROR = 'standalone fixture failure'
+/** An ordinary early turn proving both sides of the same-turn delivery split:
+ * a complete catalog update inside an established Work, and a claimed
+ * non-whitelist Notice that stays independent. Placed far from the paged tail
+ * so the existing 50-message opening-page tuning is untouched; the absolute
+ * facts are asserted after full coverage on BOTH readers. */
+const CONTEXT_TURN = 1
+const CONTEXT_NOTICE_ID = 'presentation-context-claimed-notice'
+const CONTEXT_NOTICE_TEXT = 'fixture claimed goal notice'
+const CONTEXT_CATALOG_ID = 'presentation-context-catalog-update'
+const CONTEXT_CATALOG_TEXT = 'fixture complete skill catalog update'
+const CONTEXT_CATALOG_ENTRIES = Object.freeze([
+  { name: 'parity-alpha-skill', description: 'first parity skill' },
+  { name: 'parity-beta-skill', description: 'second parity skill' },
+])
+const CONTEXT_TOOL_A = 'presentation-context-work-a'
+const CONTEXT_TOOL_B = 'presentation-context-work-b'
+
+/**
+ * Deterministic fixture clock for the durable seed. `Session.append` stamps
+ * `Date.now()`, and real wall-clock milliseconds can coalesce a whole turn —
+ * that would make an absolute Activity-boundary assertion vacuous. The seed
+ * only needs strictly increasing event times, so advance one millisecond per
+ * append and restore the real clock immediately afterwards. Production code is
+ * untouched; the live transient keeps its own explicit times.
+ */
+function withFixtureClock(body) {
+  const originalNow = Date.now
+  let current = 1_700_000_000_000
+  Date.now = () => {
+    const value = current
+    current += 1
+    return value
+  }
+  try {
+    return body()
+  } finally {
+    Date.now = originalNow
+  }
+}
 
 function appendTurn(session, turn, text, context = false) {
   session.append('turn/start', { turn })
@@ -138,7 +195,102 @@ function appendTurn(session, turn, text, context = false) {
     content: [{ type: 'text', text }],
     source: { kind: 'user' },
   }), { surfaceOp: 'append' })
+  if (turn === CONTEXT_TURN) {
+    // This claimed non-whitelist Notice is real same-turn delivery provenance,
+    // but it is an independent boundary BEFORE the Work starts: it must stay
+    // visible and must not mask the catalog carriage that follows it.
+    const claimedNotice = createUserMessage({
+      content: [{ type: 'text', text: CONTEXT_NOTICE_TEXT }],
+      source: { kind: 'tool-goal', form: 'notice', summary: 'fixture goal notice' },
+    })
+    session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [claimedNotice] })
+    session.append('agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] })
+    session.append('user/message', claimedNotice, { surfaceOp: 'append' })
+  }
   session.append('step/start', { turn, step: 0 })
+  if (turn === CONTEXT_TURN) {
+    // Process A (a genuine Work member before any Context).
+    session.append('tool/call', { turn, step: 0, callId: CONTEXT_TOOL_A, name: 'read', arguments: '{"path":"a.txt"}' })
+    session.append('tool/result', {
+      turn, step: 0,
+      message: {
+        id: `${CONTEXT_TOOL_A}-result`, role: 'tool', toolCallId: CONTEXT_TOOL_A,
+        content: [{ type: 'text', text: 'work a result' }], source: { kind: 'tool', callId: CONTEXT_TOOL_A },
+      },
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn, step: 0 })
+    // A separate later step: the complete catalog replacement is a direct
+    // pre-step append (no inbox claim) carried by the established Work.
+    session.append('step/start', { turn, step: 1 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: CONTEXT_CATALOG_TEXT }],
+      source: { kind: 'skill-catalog', form: 'catalog', update: true, entries: CONTEXT_CATALOG_ENTRIES },
+    }), { surfaceOp: 'append' })
+    // Process B continues the SAME launch Work after the update.
+    session.append('tool/call', { turn, step: 1, callId: CONTEXT_TOOL_B, name: 'bash', arguments: '{"command":"work-b"}' })
+    session.append('tool/result', {
+      turn, step: 1,
+      message: {
+        id: `${CONTEXT_TOOL_B}-result`, role: 'tool', toolCallId: CONTEXT_TOOL_B,
+        content: [{ type: 'text', text: 'work b result' }], source: { kind: 'tool', callId: CONTEXT_TOOL_B },
+      },
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn, step: 1 })
+    session.append('assistant/message', {
+      turn,
+      step: 2,
+      message: {
+        id: MessageId(`presentation-assistant-${turn}`),
+        role: 'assistant',
+        content: [{ type: 'text', text: `answer ${turn}` }],
+        source: { kind: 'model', provider: 'fixture', model: 'fixture' },
+      },
+      stream: [],
+    }, { surfaceOp: 'append' })
+    session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    return
+  }
+  if (turn === COMMAND_TURN) {
+    // A real Process member BEFORE the command, so the target Work's Activity
+    // lifetime is proven: the tool settles first and the command run is its
+    // first real following boundary. Log-only (no surface op) so the fixture's
+    // 50-message pagination tuning stays untouched — the transcript fold and
+    // both official readers consume the same durable events regardless.
+    session.append('tool/call', {
+      turn,
+      step: 0,
+      callId: LIFETIME_TOOL_CALL,
+      name: 'bash',
+      arguments: LIFETIME_TOOL_ARGS,
+    })
+    session.append('tool/result', {
+      turn,
+      step: 0,
+      message: {
+        id: 'presentation-lifetime-result',
+        role: 'tool',
+        toolCallId: LIFETIME_TOOL_CALL,
+        content: [{ type: 'text', text: 'lifetime result' }],
+        source: { kind: 'tool', callId: LIFETIME_TOOL_CALL },
+      },
+    }, { surfaceOp: 'append' })
+    // Real official command lifecycle INSIDE one model turn: DSH opens no model
+    // turn for a command, so this card is a turn-less control row between the
+    // turn's opening prompt and its own final answer. The fixture writes events,
+    // never production command execution, and adds no surface message (the
+    // 50-message pagination tuning and the boundary turn stay untouched).
+    session.append('command/run', {
+      commandId: COMMAND_ID,
+      name: COMMAND_NAME,
+      args: 'switch',
+      source: { kind: 'user' },
+    })
+    session.append('command/done', {
+      commandId: COMMAND_ID,
+      kind: 'success',
+      text: 'model switched',
+    })
+  }
   if (turn === BOUNDARY_TURN) {
     session.append('deliverables/presented', {
       turn,
@@ -173,6 +325,13 @@ function appendTurn(session, turn, text, context = false) {
       callId: 'presentation-boundary',
       files: [{ path: 'late-boundary.txt', description: 'must be excluded' }],
     })
+  }
+  if (turn === NUMERIC_TURN) {
+    // A real typed compaction lifecycle INSIDE the open turn: the official
+    // numeric owner is this turn. A failed bracket is the simplest valid
+    // successful-admission/no-summary lifecycle and never mutates the surface.
+    session.append('compaction/start', { compactionId: NUMERIC_COMPACTION_ID, turn })
+    session.append('compaction/end', { compactionId: NUMERIC_COMPACTION_ID, turn, error: NUMERIC_COMPACTION_ERROR })
   }
   session.append('step/end', { turn, step: 0 })
   session.append('turn/end', { turn, reason: { kind: 'completed' } })
@@ -209,11 +368,25 @@ async function createHost() {
   const session = ctx.get('sessions').create(SessionId('presentation-session'), {
     meta: { cwd: '/tmp/dsh-d1-3-presentation', createdAt: 4_000 },
   })
-  for (let turn = 0; turn < 60; turn += 1) {
-    // The extra counted surface message shifts the 50-message initial page so
-    // the boundary turn's assistant is the oldest included message.
-    appendTurn(session, turn, `prompt ${turn}`, turn === 0 || turn === 59)
-  }
+  withFixtureClock(() => {
+    for (let turn = 0; turn < 60; turn += 1) {
+      // The extra counted surface message shifts the 50-message initial page so
+      // the boundary turn's assistant is within the oldest included turn. The
+      // lifetime Work's real tool result (turn 58) is surface-visible and REPLACES
+      // the latest turn's extra context row, so the page composition stays tuned.
+      appendTurn(session, turn, `prompt ${turn}`, turn === 0)
+      if (turn === STANDALONE_AFTER_TURN) {
+        // A standalone maintenance transaction BETWEEN two real turns: the
+        // official `turn: null` owner must stay independent of both.
+        session.append('compaction/start', { compactionId: STANDALONE_COMPACTION_ID, turn: null })
+        session.append('compaction/end', {
+          compactionId: STANDALONE_COMPACTION_ID,
+          turn: null,
+          error: STANDALONE_COMPACTION_ERROR,
+        })
+      }
+    }
+  })
 
   const agentFiber = ctx.plugin(() => {})
   const agent = {
@@ -347,6 +520,25 @@ async function main() {
     })
     assert.ok(boundaryDelivery !== undefined, 'fixture did not retain the boundary delivery declaration')
     assert.ok(boundaryAssistant !== undefined, 'fixture did not retain the boundary closing assistant')
+    const lifetimeCommandRun = directSnapshot.durableEvents.find(event => event.type === 'command/run'
+      && event.data?.commandId === COMMAND_ID)
+    const lifetimeToolResult = directSnapshot.durableEvents.find(event => event.type === 'tool/result'
+      && event.data?.message?.toolCallId === LIFETIME_TOOL_CALL)
+    const lifetimeClosingAssistant = directSnapshot.durableEvents.find(event => event.type === 'assistant/message'
+      && event.data?.turn === COMMAND_TURN)
+    assert.ok(lifetimeCommandRun !== undefined, 'fixture did not retain the lifetime command run')
+    assert.ok(lifetimeToolResult !== undefined, 'fixture did not retain the lifetime tool result')
+    assert.ok(lifetimeClosingAssistant !== undefined, 'fixture did not retain the later assistant boundary')
+    // STRICT seed ordering is part of the proof: if the whole turn shared one
+    // millisecond, a command-free fold could still land on the same time and the
+    // absolute assertion below would be vacuous.
+    assert.ok(lifetimeToolResult.time < lifetimeCommandRun.time,
+      'fixture ordering: the member settles STRICTLY before the real command boundary')
+    assert.ok(lifetimeCommandRun.time < lifetimeClosingAssistant.time,
+      'fixture ordering: a later boundary follows STRICTLY after the real command point')
+    const standaloneCompactionEnd = directSnapshot.durableEvents.find(event => event.type === 'compaction/end'
+      && event.data?.compactionId === STANDALONE_COMPACTION_ID)
+    assert.ok(standaloneCompactionEnd !== undefined, 'fixture did not retain the standalone compaction bracket')
 
     const initialBinding = sessions.binding(SessionId('presentation-session'))
     assert.ok(initialBinding !== undefined)
@@ -425,6 +617,113 @@ async function main() {
       { path: 'second-boundary.txt', description: 'second boundary file' },
     ])
     assert.equal(finalProjection.messages.some(message => message.kind === 'deliverables'), false)
+    // The mid-turn command wakeup: the SAME official durable slice must yield
+    // ONE logical-Turn root (never a second Thought for the continued Process
+    // run) with the turn-less command visible once at its real position. This
+    // is asserted on BOTH reader paths, not merely as equality.
+    const focusProjection = projection => projection.focus
+    const commandSeqs = []
+    for (const [label, snapshot] of [['direct', directSnapshot], ['remote', remoteSnapshot]]) {
+      const projection = projectPresentationSnapshot(snapshot, { windowTurns: 100 })
+      const blocks = focusProjection(projection)
+      const roots = blocks.filter(block => block.kind === 'activity' && block.activity.turn === COMMAND_TURN)
+      assert.equal(roots.length, 1, `${label}: the mid-turn command Turn owns one Focus summary`)
+      assert.deepEqual(roots[0].actionStats, { total: 1, types: [['bash', 1]] },
+        `${label}: the real seeded tool is the ONLY Action — the command never contributes one`)
+      const commands = blocks.filter(block => block.kind === 'message'
+        && block.message.kind === 'command'
+        && block.message.name === COMMAND_NAME)
+      assert.equal(commands.length, 1, `${label}: the mid-turn command renders exactly once`)
+      const commandIndex = blocks.findIndex(block => block.kind === 'message'
+        && block.message.kind === 'command'
+        && block.message.name === COMMAND_NAME)
+      const rootIndex = blocks.findIndex(block => block.kind === 'activity' && block.activity.turn === COMMAND_TURN)
+      assert.ok(commandIndex >= 0 && rootIndex >= 0 && commandIndex < rootIndex,
+        `${label}: the bridged command stays visible before the one collapsed summary`)
+      const runEvents = snapshot.durableEvents.filter(event => event.type === 'command/run'
+        && event.data?.commandId === COMMAND_ID)
+      assert.equal(runEvents.length, 1, `${label}: the command identity survived the reader path`)
+      assert.ok(snapshot.durableEvents.some(event => event.type === 'command/done'
+        && event.data?.commandId === COMMAND_ID && event.data?.kind === 'success'),
+        `${label}: the command settlement survived the reader path`)
+      commandSeqs.push(runEvents[0].seq)
+      // ABSOLUTE lifetime fact (not comparator equality): the seeded Work member
+      // settles before the real command run, so the target Activity must freeze
+      // at that command run's first-visible time — a shared-but-wrong projector
+      // cannot pass this. The lifetime owner is the canonical tool row, matched
+      // by its own durable arguments.
+      const lifetimeOfTargetWork = projection.lifetimes.find(fact => fact.owner?.kind === 'tool'
+        && fact.owner.args === LIFETIME_TOOL_ARGS)
+      assert.ok(lifetimeOfTargetWork !== undefined, `${label}: the target Work lifetime is projected`)
+      assert.equal(lifetimeOfTargetWork.endedAt, lifetimeCommandRun.time,
+        `${label}: the target Work closes at the real command run first-visible time`)
+      assert.equal(lifetimeOfTargetWork.open, false, `${label}: the closed target Work is not open`)
+      assert.ok(lifetimeOfTargetWork.endedAt >= lifetimeToolResult.time,
+        `${label}: the member-end floor never regresses the proven boundary`)
+      // Standalone vs numeric compaction admission on the SAME durable slice:
+      // the null card owns no semantic turn and stays after its closed turn;
+      // the numeric card keeps its real in-turn owner.
+      const compactionRows = projection.messages.filter(message => message.kind === 'compaction')
+      const standalone = compactionRows.find(message => message.error === STANDALONE_COMPACTION_ERROR)
+      assert.ok(standalone !== undefined, `${label}: the standalone compaction card is visible`)
+      assert.equal('turn' in standalone, false, `${label}: the standalone card owns no model turn`)
+      const standaloneIndex = projection.messages.indexOf(standalone)
+      const closingTurnIndex = projection.messages.findIndex(message => message.kind === 'assistant'
+        && message.text === `answer ${STANDALONE_AFTER_TURN}`)
+      const nextPromptIndex = projection.messages.findIndex(message => message.kind === 'user'
+        && message.text === `prompt ${STANDALONE_AFTER_TURN + 1}`)
+      assert.ok(closingTurnIndex >= 0 && closingTurnIndex < standaloneIndex && standaloneIndex < nextPromptIndex,
+        `${label}: the standalone card keeps its real inter-turn chronology`)
+      const numeric = compactionRows.find(message => message.error === NUMERIC_COMPACTION_ERROR)
+      assert.ok(numeric !== undefined, `${label}: the numeric compaction card is visible`)
+      assert.equal(numeric.turn, NUMERIC_TURN, `${label}: the numeric card keeps its real in-turn owner`)
+      // Same-turn delivery split on ONE absolute durable slice: a claimed
+      // non-whitelist Notice proves delivery but stays independent; a direct
+      // complete catalog replacement is carried by the real established Work.
+      const claimedNotice = projection.messages.find(message => message.kind === 'system'
+        && message.text === CONTEXT_NOTICE_TEXT)
+      const catalogUpdate = projection.messages.find(message => message.kind === 'system'
+        && message.text === CONTEXT_CATALOG_TEXT)
+      assert.ok(claimedNotice !== undefined && catalogUpdate !== undefined,
+        `${label}: both same-turn Context rows survived the reader path`)
+      assert.equal(claimedNotice.contextPresentation?.sameTurnNextStep, true,
+        `${label}: a real same-turn claim proves delivery even for a non-whitelist producer`)
+      assert.equal(claimedNotice.contextPresentation?.completeCatalogUpdate, undefined)
+      assert.equal(catalogUpdate.contextPresentation?.completeCatalogUpdate, true,
+        `${label}: the complete catalog replacement is one source fact`)
+      assert.equal(catalogUpdate.contextPresentation?.sameTurnNextStep, undefined,
+        `${label}: the direct pre-step catalog is not an inbox claim`)
+      const contextStructure = projectTranscriptStructure(projection.messages)
+      const contextSpans = contextStructure.filter(block => block.kind === 'work' && block.span.turn === CONTEXT_TURN)
+      assert.equal(contextSpans.length, 1, `${label}: the catalog update does not split the real Work`)
+      const contextSpan = contextSpans[0]
+      assert.ok(contextSpan !== undefined && contextSpan.kind === 'work')
+      assert.ok(contextSpan.span.members.includes(catalogUpdate),
+        `${label}: the catalog replacement is carried by the real Work`)
+      assert.equal(contextSpan.span.members.includes(claimedNotice), false,
+        `${label}: the claimed non-whitelist Notice stays an independent boundary`)
+      assert.equal(summarizeWorkSpan(contextSpan.span).actionStats.total, 2,
+        `${label}: the catalog adds no Action`)
+      const catalogIndex = contextSpan.span.members.indexOf(catalogUpdate)
+      const firstToolIndex = contextSpan.span.members.findIndex(member => member.kind === 'tool'
+        && member.name === 'read' && member.args.includes('a.txt'))
+      const secondToolIndex = contextSpan.span.members.findIndex(member => member.kind === 'tool'
+        && member.name === 'bash' && member.args.includes('work-b'))
+      assert.ok(firstToolIndex >= 0 && secondToolIndex > firstToolIndex
+        && catalogIndex > firstToolIndex && catalogIndex < secondToolIndex,
+        `${label}: the carried catalog keeps its raw position between the two real Process rows`)
+      const contextRoot = projection.focus.find(block => block.kind === 'activity'
+        && block.activity.turn === CONTEXT_TURN)
+      assert.ok(contextRoot !== undefined, `${label}: the same-turn Work owns one Focus summary`)
+      assert.equal(projection.focus.some(block => block.kind === 'message'
+        && block.message.kind === 'system' && block.message.text === CONTEXT_CATALOG_TEXT), false,
+        `${label}: collapsed Focus hides the carried catalog`)
+      assert.equal(projection.focus.some(block => block.kind === 'message'
+        && block.message.kind === 'system' && block.message.text === CONTEXT_NOTICE_TEXT), true,
+        `${label}: the claimed non-whitelist Notice stays visible outside the Thought`)
+    }
+    assert.equal(commandSeqs[0], commandSeqs[1],
+      'both readers observe the SAME command lifecycle event')
     console.log(JSON.stringify({
       status: 'passed',
       comparable: true,
@@ -450,6 +749,13 @@ async function main() {
       readerHasClosingAssistant: remoteHasClosingAssistant,
       readerHasPreClosingDelivery: remoteHasPreClosingDelivery,
       completeLeadingTurnReproduced: completeLeadingTurn,
+      midTurnCommandTurn: COMMAND_TURN,
+      midTurnCommandSeqs: commandSeqs,
+      midTurnCommandRoots: 1,
+      lifetimeCommandRunTime: lifetimeCommandRun.time,
+      lifetimeToolResultTime: lifetimeToolResult.time,
+      numericCompactionTurn: NUMERIC_TURN,
+      standaloneCompactionEndSeq: standaloneCompactionEnd.seq,
     }))
   } finally {
     shadow?.dispose()

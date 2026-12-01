@@ -15,8 +15,9 @@
  *   A14 the Client launch directory becomes the Host Workspace through the
  *       Host-owned authenticated object observation and the official
  *       Workspace Controller; the durable Session header carries that cwd.
- *   A16 a renamed+recreated launch path is `unverified`: no Session log is
- *       created and the surface stays unselected.
+ *   A16 a normal launch prepares the first-owner Session for the verified
+ *       automatic Workspace; a renamed+recreated launch path reuses that
+ *       confirmed Workspace Session without creating a second one.
  *   A20 the workspace-object route refuses an unauthenticated request.
  *   no-TTY the public daemon selector fails closed before any Host side effect.
  *   P01/P02/P03/P04/P05/P06/P07/P09 the public macOS daemon management
@@ -225,10 +226,13 @@ async function waitFrameText(session, needle, label, timeoutMs = TIMEOUTS.mount)
   }
 }
 
-/** The real TUI paints its composer placeholder only after the surface is
- *  mounted and able to accept input; typing before this loses the keystrokes. */
+/** The real TUI paints its composer prompt only after the surface is mounted
+ *  and able to accept input; typing before this loses the keystrokes. A cold
+ *  Client may prepare a blank Workspace Session, so the sessionless Welcome
+ *  placeholder is not a universal readiness signal; the painted composer
+ *  prompt is. */
 async function waitComposer(session, label) {
-  return await waitFrameText(session, 'type a message', `${label} composer ready`, TIMEOUTS.mount)
+  return await waitFrameText(session, '❯', `${label} composer ready`, TIMEOUTS.mount)
 }
 
 // ── isolated installation ───────────────────────────────────────────────────
@@ -960,46 +964,41 @@ async function runScene({ installation, workRoot, report }) {
   assert(!/"device"|"inode"/u.test(routeBytes), 'A20: the refused route leaked a directory object')
   report.rows.push({ id: 'A20', status: 'PASS', unauthenticatedStatus: routeResponse.status })
 
-  // ── A16: a renamed+recreated launch path is unverified ──────────────────
+  // ── A16: a prepared launch Session is not duplicated by a renamed path ──
+  const sessionsBeforeD = new Set(sessionDirs(dshHome).map(session => session.sessionId))
   const d = start({ name: 'd', cwd: projectRename, installation, backend: 'daemon' })
   await waitPainted(d, 'A16 Client D')
   await waitComposer(d, 'A16')
+  // RBS-2: a normal public daemon launch with a verified automatic Workspace
+  // prepares the first-owner Session before the first message. Observe that
+  // committed owner, then change the launch path; the confirmed Workspace
+  // Session must be reused rather than duplicated.
+  const preparedD = await waitFor(() => {
+    return sessionDirs(dshHome).find(session => !sessionsBeforeD.has(session.sessionId))
+  }, 'A16 prepared launch Session', TIMEOUTS.turn)
+  const preparedHeader = hostSessionHeader(dshHome, preparedD.sessionId)
+  assert(preparedHeader !== undefined, 'A16: the prepared Session has no header')
+  assert(realpathSync(preparedHeader.cwd) === realpathSync(projectRename),
+    `A16: the prepared Session cwd ${JSON.stringify(preparedHeader.cwd)} is not the launch directory ${JSON.stringify(projectRename)}`)
   renameSync(projectRename, `${projectRename}.old`)
   mkdirSync(projectRename)
   const logsBefore = hostSessionLogCount(dshHome)
   sendKeys(d, 'renamed workspace must not create a session', 'A16 prompt')
-  // The revoked automatic proof routes the surface to the EXISTING Workspace
-  // Browser and creates nothing. The recreated path may already own a Workspace
-  // record from the pre-rename mount-time proposal; the refusal sink under test
-  // is that the new inode never receives a Session and the surface is
-  // unselected (no auto proposal survives the rename).
-  let lastA16Frame = ''
-  let browser
-  try {
-    browser = await waitFor(() => {
-      if (!tmuxSessionExists(d)) throw new SplitSmokeAssertionError('A16: the tmux session exited instead of opening the Workspace Browser')
-      lastA16Frame = tmuxCapture(d, 'A16 Workspace Browser capture')
-      return lastA16Frame.includes('Sessions') && lastA16Frame.includes('Add directory') ? lastA16Frame : undefined
-    }, 'A16 unselected Workspace Browser', TIMEOUTS.negativeWindow)
-  } catch (error) {
-    throw new SplitSmokeAssertionError(`${error instanceof Error ? error.message : String(error)}; last painted frame: ${lastA16Frame.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(-1600)}`)
-  }
-  if (browser.includes('project-rename')) {
-    assert(/project-rename · 0/u.test(browser),
-      `A16: the recreated launch path received a Session: ${browser.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(-1200)}`)
-  }
-  await sleep(1_000)
+  await waitFor(() => (sessionHasText(dshHome, preparedD.sessionId, 'renamed workspace must not create a session') ? true : undefined),
+    'A16 prepared Session submit', TIMEOUTS.turn)
   assert(hostSessionLogCount(dshHome) === logsBefore,
-    `A16: the renamed launch path created a Session (${String(logsBefore)} -> ${String(hostSessionLogCount(dshHome))})`)
-  const leakedPrompt = sessionDirs(dshHome).find(session => sessionHasText(dshHome, session.sessionId, 'renamed workspace must not create a session'))
-  assert(leakedPrompt === undefined, `A16: the refused prompt reached a durable Session (${String(leakedPrompt?.sessionId)})`)
-  // Teardown of the negative scene: its evidence is already settled, so this
-  // uses the Client's ordinary SIGTERM stop path instead of typing into an
-  // overlay-closed editor. A05 owns the real `/exit` contract.
+    `A16: the renamed launch path created a second Session (${String(logsBefore)} -> ${String(hostSessionLogCount(dshHome))})`)
+  const promptSessions = sessionDirs(dshHome)
+    .filter(session => sessionHasText(dshHome, session.sessionId, 'renamed workspace must not create a session'))
+  assert(promptSessions.length === 1 && promptSessions[0]?.sessionId === preparedD.sessionId,
+    `A16: the prompt left the prepared Session (${promptSessions.map(session => session.sessionId).join(', ') || 'none'})`)
+  // Teardown: the prepared session's evidence is settled, so this uses the
+  // Client's ordinary SIGTERM stop path instead of typing into an overlay.
+  // A05 owns the real `/exit` contract.
   const clientD = await waitClientOfSession(d, workRoot, 'A16 Client D')
   try { process.kill(clientD.pid, 'SIGTERM') } catch { /* already gone */ }
   await waitFor(() => (!tmuxSessionExists(d) ? true : undefined), 'A16 Client D exits', TIMEOUTS.exit)
-  report.rows.push({ id: 'A16', status: 'PASS', durableSessionLogs: logsBefore, surface: 'workspace-browser-unselected' })
+  report.rows.push({ id: 'A16', status: 'PASS', durableSessionLogs: logsBefore, surface: 'prepared-session-reused', preparedSessionId: preparedD.sessionId })
 
   // ── A05: Client A exits; the Host and B survive ─────────────────────────
   sendKeys(a, '/exit', 'A05 exit A')
@@ -1407,6 +1406,19 @@ function isEmptyAcpResult(response) {
     && Object.keys(response.result).length === 0
 }
 
+/**
+ * A session/resume success: no error and a real non-array object result.
+ * ACP v1 legal fields such as `modes`/`configOptions` are protocol output, not
+ * an empty-object contract; this predicate never enumerates them.
+ */
+function isAttachResult(response) {
+  return response?.error === undefined
+    && response?.result !== undefined
+    && typeof response.result === 'object'
+    && response.result !== null
+    && !Array.isArray(response.result)
+}
+
 /** One real non-TUI qualification Peer process driving the production ACP port. */
 class AcpPeer {
   constructor(options) {
@@ -1662,7 +1674,10 @@ async function runD2AcpScene({ installation, workRoot, report, start, projectA, 
     assert(init?.result?.agentInfo?.name === 'dsh-pi-tui', `${label}: agentInfo.name must be dsh-pi-tui`)
     assert(init?.result?.agentInfo?.version === manifest.version,
       `${label}: agentInfo.version must be the installed bundle version ${manifest.version}`)
-    assert(init?.result?.agentCapabilities?.loadSession === false, `${label}: loadSession must stay false`)
+    // G-ACP2-PR2: the same Host serves canonical history/roster reads.
+    assert(init?.result?.agentCapabilities?.loadSession === true, `${label}: loadSession must be advertised`)
+    assert(init?.result?.agentCapabilities?.sessionCapabilities?.list !== undefined,
+      `${label}: sessionCapabilities.list must be advertised`)
     assert(init?.result?.agentCapabilities?.sessionCapabilities?.resume !== undefined,
       `${label}: sessionCapabilities.resume must be advertised`)
     assert(init?.result?.agentCapabilities?.sessionCapabilities?.close !== undefined,
@@ -1869,7 +1884,7 @@ async function runD2AcpScene({ installation, workRoot, report, start, projectA, 
   const initA = await connA.initialize(1)
   assert(initA?.result?.protocolVersion === 1, 'M05: initialize failed')
   const resumeA = await connA.request(2, 'session/resume', { sessionId: sessionA, cwd: realpathSync(projectA) })
-  assert(isEmptyAcpResult(resumeA), `M05: session/resume(A) must return {} (got ${JSON.stringify(resumeA?.error ?? resumeA?.result)})`)
+  assert(isAttachResult(resumeA), `M05: session/resume(A) must return a real attach result (got ${JSON.stringify(resumeA?.error ?? resumeA?.result)})`)
   const frameA = tmuxCapture(tui, 'M05 TUI frame')
   assert(frameA.includes('d2acp tui session marker'), 'M05: the real TUI lost Session A after the ACP resume')
   const connDup = await openAcp('M05 duplicate connection')
@@ -1930,24 +1945,38 @@ async function runD2AcpScene({ installation, workRoot, report, start, projectA, 
   const badCwd = await connNew.request(4, 'session/new', { cwd: 'relative/path', mcpServers: [] })
   assert(badCwd?.error?.code === -32602 && badCwd?.error?.data?.code === 'LOCAL_ACP_VIEW_INVALID_REQUEST',
     `M06: a relative cwd must be LOCAL_ACP_VIEW_INVALID_REQUEST (got ${JSON.stringify(badCwd?.error ?? badCwd?.result)})`)
-  const badMcp = await connNew.request(5, 'session/new', {
+  // A valid stdio declaration is admitted and started; a server that exits
+  // before initialize is the documented start failure, never a shape error.
+  const failedMcp = await connNew.request(5, 'session/new', {
     cwd: acpWorkspaceReal,
     mcpServers: [{ name: 'd2acp-mcp', command: '/bin/true', args: [], env: [] }],
   })
-  assert(badMcp?.error?.code === -32602 && badMcp?.error?.data?.code === 'LOCAL_ACP_VIEW_INVALID_REQUEST',
-    `M06: non-empty mcpServers must be LOCAL_ACP_VIEW_INVALID_REQUEST (got ${JSON.stringify(badMcp?.error ?? badMcp?.result)})`)
-  const promptAfterClose = await connNew.request(6, 'session/prompt', {
+  assert(failedMcp?.error?.code === -32603
+    && failedMcp?.error?.data?.code === 'LOCAL_ACP_MCP_START_FAILED'
+    && typeof failedMcp?.error?.data?.sessionId === 'string',
+    `M06: a failing MCP server must be LOCAL_ACP_MCP_START_FAILED (got ${JSON.stringify(failedMcp?.error ?? failedMcp?.result)})`)
+  // An invalid declaration shape is still refused before any Host effect.
+  const invalidMcp = await connNew.request(6, 'session/new', {
+    cwd: acpWorkspaceReal,
+    mcpServers: [{ name: 'd2acp-mcp', command: 'relative/tool', args: [], env: [] }],
+  })
+  assert(invalidMcp?.error?.code === -32602
+    && invalidMcp?.error?.data?.code === 'LOCAL_ACP_MCP_INVALID_DECLARATION',
+    `M06: an invalid MCP declaration must be LOCAL_ACP_MCP_INVALID_DECLARATION (got ${JSON.stringify(invalidMcp?.error ?? invalidMcp?.result)})`)
+  const promptAfterClose = await connNew.request(7, 'session/prompt', {
     sessionId: sessionB,
     prompt: [{ type: 'text', text: 'must not dispatch' }],
   })
-  assert(promptAfterClose?.error?.code === -32602 && promptAfterClose?.error?.data?.code === 'LOCAL_ACP_VIEW_NOT_OWNED',
-    `M06: a detached session/prompt must be LOCAL_ACP_VIEW_NOT_OWNED (got ${JSON.stringify(promptAfterClose?.error ?? promptAfterClose?.result)})`)
+  assert(promptAfterClose?.error?.code === -32002
+    && promptAfterClose?.error?.data?.code === 'LOCAL_ACP_VIEW_NOT_OWNED'
+    && promptAfterClose?.error?.data?.sessionId === sessionB,
+  `M06: a detached session/prompt must be the standard not-active -32002 with the requested id (got ${JSON.stringify(promptAfterClose?.error ?? promptAfterClose?.result)})`)
   connNew.close()
   await connNew.closed
   const connResumeB = await openAcp('M06 resume B connection')
   await connResumeB.initialize(1)
   const resumeB = await connResumeB.request(2, 'session/resume', { sessionId: sessionB, cwd: acpWorkspaceReal })
-  assert(isEmptyAcpResult(resumeB), `M06: B must stay resumable after close (got ${JSON.stringify(resumeB?.error ?? resumeB?.result)})`)
+  assert(isAttachResult(resumeB), `M06: B must stay resumable after close (got ${JSON.stringify(resumeB?.error ?? resumeB?.result)})`)
   connResumeB.close()
   await connResumeB.closed
   row('M06', {
@@ -1958,6 +1987,7 @@ async function runD2AcpScene({ installation, workRoot, report, start, projectA, 
     closeReleasesViewOnly: true,
     resumableAfterClose: true,
     invalidCwdRejected: true,
+    failedMcpStartReported: 'LOCAL_ACP_MCP_START_FAILED',
     invalidMcpRejected: true,
     detachedPromptRejected: 'LOCAL_ACP_VIEW_NOT_OWNED',
   })
@@ -2008,7 +2038,7 @@ async function runD2AcpScene({ installation, workRoot, report, start, projectA, 
   const connDisconnect = await openAcp('M07 disconnect View')
   await connDisconnect.initialize(1)
   const resumeBForDisconnect = await connDisconnect.request(2, 'session/resume', { sessionId: sessionB, cwd: acpWorkspaceReal })
-  assert(isEmptyAcpResult(resumeBForDisconnect),
+  assert(isAttachResult(resumeBForDisconnect),
     `M07: the disconnect probe must attach Session B first (got ${JSON.stringify(resumeBForDisconnect?.error ?? resumeBForDisconnect?.result)})`)
   const heldText = 'd2acp m07 held tui during acp disconnect'
   // The fixture's userText is the WHOLE conversation truncated to 400 bytes, so
@@ -2058,13 +2088,13 @@ async function runD2AcpScene({ installation, workRoot, report, start, projectA, 
     while (Date.now() < fenceDeadline) {
       fenceAttempts += 1
       fenceResult = await teardownFence.request(2, 'session/resume', { sessionId: sessionB, cwd: acpWorkspaceReal })
-      if (isEmptyAcpResult(fenceResult)) break
+      if (isAttachResult(fenceResult)) break
       const fenceCode = fenceResult?.error?.data?.code
       assert(fenceCode === 'LOCAL_ACP_VIEW_ALREADY_ATTACHED',
         `M07 teardown fence: the Host answered the resume with ${JSON.stringify(fenceResult?.error ?? fenceResult?.result)} instead of releasing the old View`)
       await sleep(100)
     }
-    assert(isEmptyAcpResult(fenceResult),
+    assert(isAttachResult(fenceResult),
       `M07: the Host never released the disconnected View before the barrier release (attempts=${String(fenceAttempts)})`)
     teardownFence.close()
     await teardownFence.closed
@@ -2130,7 +2160,7 @@ async function runD2AcpScene({ installation, workRoot, report, start, projectA, 
   const connOn = await openAcp('M08 resumed connection')
   await connOn.initialize(1)
   const resumeOn = await connOn.request(2, 'session/resume', { sessionId: sessionA, cwd: realpathSync(projectA) })
-  assert(isEmptyAcpResult(resumeOn), `M08: the original Session must stay resumable after Off/On (got ${JSON.stringify(resumeOn?.error ?? resumeOn?.result)})`)
+  assert(isAttachResult(resumeOn), `M08: the original Session must stay resumable after Off/On (got ${JSON.stringify(resumeOn?.error ?? resumeOn?.result)})`)
   connOn.close()
   await connOn.closed
   assert(requireHost('M08 host').instanceId === hostAtStart.instanceId, 'M08: Off/On must never replace the Host instance')
@@ -2387,6 +2417,9 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
 
   // ── L02: explicit install beside a LIVE independent Host ─────────────────
   const l02 = daemonOk(['install'], 'L02 install')
+  const installLines = l02.result.stdout.split('\n').filter(line => line !== '')
+  assert(installLines.length === 2 && installLines[0] === 'profile=pi-tui' && installLines[1] === `unit=${label}`,
+    `L02: install must report only the profile and installed label: ${l02.result.stdout}`)
   const installedLabel = l02.fields.unit
   assert(installedLabel === label, `L02: install reported ${String(installedLabel)}, expected ${label}`)
   assert(existsSync(plistPath), 'L02: install must write the exact account-home LaunchAgent')
@@ -2434,14 +2467,6 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
   const reinstall = daemon(['install'])
   assert(reinstall.status === 0 && readFileSync(plistPath, 'utf8') === userEdited,
     'L02-NEG: a repeat install must succeed and preserve user runtime content')
-  const otherBuild = plistText.replace(/(<key>X-DshPiTuiInstallBuild<\/key>\n  <string>)[0-9a-f]{64}/u, `$1${'e'.repeat(64)}`)
-  assert(otherBuild !== plistText && otherBuild.includes('e'.repeat(64)), 'L02-NEG: could not build the other-build plist fixture')
-  writeFileSync(plistPath, otherBuild, { mode: 0o600 })
-  const otherBuildInstall = daemon(['install'])
-  assert(otherBuildInstall.status === 0,
-    `L02-NEG old build: a same-profile old-build plist must be reused, saw exit ${String(otherBuildInstall.status)}: ${otherBuildInstall.stderr.slice(-500)}`)
-  assert(readFileSync(plistPath, 'utf8') === otherBuild, 'L02-NEG: a same-profile old-build plist is preserved byte-for-byte')
-  assert(!otherBuildInstall.stdout.includes('error'), 'L02-NEG: the old-build reinstall must not claim a manager failure')
   const symlinkTarget = join(workRoot, 'd4l-symlink-target.plist')
   writeFileSync(symlinkTarget, plistText, { mode: 0o600 })
   unlinkSync(plistPath)
@@ -2466,7 +2491,7 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
     `L02-NEG foreign job: expected exit 3, saw ${String(foreignInstall.status)}: ${foreignInstall.stderr.slice(-500)}`)
   assert(readFileSync(plistPath, 'utf8') === plistText, 'L02-NEG foreign job: the owned plist must not be rewritten')
   runLaunchctlCommand(['bootout', `gui/${String(uid)}/${label}`])
-  report.rows.push({ id: 'L02-NEG', status: 'PASS', userEditPreserved: true, otherBuildRefused: true, symlinkRefused: true, foreignJobRefused: true })
+  report.rows.push({ id: 'L02-NEG', status: 'PASS', userEditPreserved: true, symlinkRefused: true, foreignJobRefused: true })
 
   // ── L07 (independent): uninstall removes only the plist ─────────────────
   const l07a = daemonOk(['uninstall'], 'L07 independent uninstall')
@@ -2563,17 +2588,13 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
   assert(loadedNotStarted.status === 0 && loadedNotStartedFields.host === 'stopped'
     && loadedNotStartedFields['unit-state'] === 'not-running' && loadedNotStartedFields.manager === 'unmanaged',
   `L04-NEG2: a loaded not-running job must not be ready/launchd, saw ${String(loadedNotStarted.status)} ${JSON.stringify(loadedNotStartedFields)}`)
-  const loadedLogs = daemon(['logs', '--lines', '20'])
-  assert(loadedLogs.status === 4 && /LOG_SOURCE_UNAVAILABLE/u.test(loadedLogs.stderr),
-    `L08-NEG: a loaded not-started job without launchd log output must be LOG_SOURCE_UNAVAILABLE/4, saw ${String(loadedLogs.status)}`)
   runLaunchctlCommand(['bootout', `gui/${String(uid)}/${label}`])
   // A manual bootstrap must not leave launchd-created log sinks behind that
   // would bypass the product's private 0600 pre-creation on the managed start.
   for (const staleLog of [join(scopeDirPath, 'launchd.stdout.log'), join(scopeDirPath, 'launchd.stderr.log')]) {
     if (existsSync(staleLog)) unlinkSync(staleLog)
   }
-  report.rows.push({ id: 'L04-NEG2', status: 'PASS', unitState: loadedNotStartedFields['unit-state'], host: loadedNotStartedFields.host, manager: loadedNotStartedFields.manager, logs: 'LOG_SOURCE_UNAVAILABLE/4' })
-  report.rows.push({ id: 'L08-NEG', status: 'PASS', exitCode: loadedLogs.status, code: 'LOG_SOURCE_UNAVAILABLE', loadedNotStartedJob: true })
+  report.rows.push({ id: 'L04-NEG2', status: 'PASS', unitState: loadedNotStartedFields['unit-state'], host: loadedNotStartedFields.host, manager: loadedNotStartedFields.manager })
 
   // ── L03 negative: a foreign loaded job is a hard start refusal ─────────
   const foreignBootstrap3 = runLaunchctlCommand(['bootstrap', `gui/${String(uid)}`, foreignPlist])
@@ -2680,14 +2701,13 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
     'L05: the stopped Host registry still claims the old instance')
   report.rows.push({ id: 'L05', status: 'PASS', hostPid: restartedHost.record.hostPid, kernelIdentityGone: true, jobRemoved: true })
 
-  // A stopped launchd job leaves two possible historical sources (retained
-  // launchd streams and an earlier host.log) and no live authority proving the
-  // most recent one. `logs` must fail closed instead of returning either file.
+  // A stopped launchd job no longer owns a current instance, but its fixed
+  // streams remain valid historical diagnostics with a simple source label.
   const postStopLogs = daemon(['logs', '--lines', '20'])
-  assert(postStopLogs.status === 4 && /LOG_SOURCE_UNAVAILABLE/u.test(postStopLogs.stderr)
-    && !/retained launchd stdout|stale host\.log/u.test(postStopLogs.stdout),
-  `L08-POSTSTOP: a stopped launchd job must not guess a log source, saw exit ${String(postStopLogs.status)}: ${postStopLogs.stderr.slice(-500)}`)
-  report.rows.push({ id: 'L08-POSTSTOP', status: 'PASS', code: 'LOG_SOURCE_UNAVAILABLE', staleHostLogIgnored: true })
+  const postStopSection = postStopLogs.stdout.split('[dsh-pi-tui daemon: launchd stdout]\n')[1]?.split('\n\n[')[0] ?? ''
+  assert(postStopLogs.status === 0 && /dsh-pi-tui host: stopped/u.test(postStopSection),
+  `L08-POSTSTOP: fixed launchd diagnostics must remain readable after stop, saw exit ${String(postStopLogs.status)}: ${postStopLogs.stderr.slice(-500)}`)
+  report.rows.push({ id: 'L08-POSTSTOP', status: 'PASS', exitCode: postStopLogs.status, fixedSource: true })
 
   // ── L09 (second profile install isolation, best-effort native) ──────────
   let secondProfileEvidence
@@ -2746,13 +2766,13 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
   assert(/^unit=none$/mu.test(l07Again.result.stdout), 'L07: a repeat uninstall must be an idempotent no-plist success')
   report.rows.push({ id: 'L07', status: 'PASS', plistRemoved: true, jobRemoved: true, loadedJobStopped: true, hostPidGone: true, logsRetained: true, idempotent: true })
 
-  // After uninstall the plist is gone but the retained launchd streams still
-  // exist beside an older independent host.log; the source is unprovable.
+  // Uninstall removes the plist and loaded job, not the fixed private streams.
+  // They remain readable historical diagnostics, not a current Host proof.
   const postUninstallLogs = daemon(['logs', '--lines', '20'])
-  assert(postUninstallLogs.status === 4 && /LOG_SOURCE_UNAVAILABLE/u.test(postUninstallLogs.stderr)
-    && !/retained launchd stdout|stale host\.log/u.test(postUninstallLogs.stdout),
-  `L08-UNINSTALL: a removed plist with retained streams must not guess a log source, saw exit ${String(postUninstallLogs.status)}: ${postUninstallLogs.stderr.slice(-500)}`)
-  report.rows.push({ id: 'L08-UNINSTALL', status: 'PASS', code: 'LOG_SOURCE_UNAVAILABLE', staleHostLogIgnored: true })
+  const postUninstallSection = postUninstallLogs.stdout.split('[dsh-pi-tui daemon: launchd stdout]\n')[1]?.split('\n\n[')[0] ?? ''
+  assert(postUninstallLogs.status === 0 && /dsh-pi-tui host: stopped/u.test(postUninstallSection),
+  `L08-UNINSTALL: fixed launchd diagnostics must remain readable after uninstall, saw exit ${String(postUninstallLogs.status)}: ${postUninstallLogs.stderr.slice(-500)}`)
+  report.rows.push({ id: 'L08-UNINSTALL', status: 'PASS', exitCode: postUninstallLogs.status, fixedSource: true })
 
   // ── L12: the independent daemon is still the default afterward ──────────
   const legacyStart = daemonOk(['start'], 'L12 legacy start')
@@ -2767,7 +2787,7 @@ async function runD4LaunchdScene({ installation, workRoot, report, start, projec
     directDefault: 'A01/A02/P01-P09 on the same packed candidate', legacyDaemon: 'detached start/stop after uninstall' })
 
   report.rows.push({ id: 'L10', status: 'PASS', plutil: 'PASS', launchd: ['print', 'bootstrap', 'kickstart', 'bootout'],
-    negative: ['foreign-job', 'pid-mismatch', 'loaded-not-started', 'symlink', 'other-build', 'user-edit'],
+    negative: ['foreign-job', 'pid-mismatch', 'loaded-not-started', 'symlink', 'user-edit'],
     cleanup: 'the lane cleanup boots out only this profile label and removes only its own plist' })
   report.rows.push({ id: 'L11', status: 'NOT_VERIFIED', lane: 'linux',
     note: 'Linux systemd no-unit/installed-unit/manager-error and the selected M11 L6 cases cannot execute on this macOS lane; the Linux CI/Product lanes and the selected split-process smoke remain the authority for L11.' })

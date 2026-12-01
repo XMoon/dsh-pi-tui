@@ -3,11 +3,11 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { arch, cpus, platform, release, type } from 'node:os'
 import { join } from 'node:path'
-import { rect, visibleBox, visibleSpan } from './tern-pane-geometry.mjs'
+import { ancestorsOf, rect, visibleBox, visibleSpan } from './tern-pane-geometry.mjs'
 
 const IS_GUI = process.env.TERN_FOCUS_GUI === '1'
 const SCENARIO = process.env.TERN_FOCUS_CASE ?? 'svg'
-if (SCENARIO !== 'svg' && SCENARIO !== 'image' && SCENARIO !== 'question') throw new Error(`unknown Focus Tern case ${SCENARIO}`)
+if (SCENARIO !== 'svg' && SCENARIO !== 'image' && SCENARIO !== 'question' && SCENARIO !== 'command') throw new Error(`unknown Focus Tern case ${SCENARIO}`)
 export function focusEvidenceTier(isGui) {
   return `${isGui ? 'REAL_TERN_GUI' : 'REAL_TERN_HEADLESS'} + CONTROL_INJECTED_INPUT + official Direct application`
 }
@@ -70,6 +70,10 @@ const subtreeText = (nodes, id) => {
   return out.join(' ')
 }
 const eventRows = h => records(h).filter(row => row.kind === 'client.toggle')
+/** The final Assistant materializes either as a native card or as the role
+ *  container the client assigns to a plain assistant row. */
+const isAssistantRow = node => node.k === 'card'
+  || String(node.p?.role ?? '').startsWith('dsh.transcript.assistant')
 const mainRegion = snapshot => snapshot.nodes.find(node => String(node.class ?? '').split(/\s+/u).includes('sf-main'))
 const mainNodes = snapshot => {
   const main = mainRegion(snapshot)
@@ -131,8 +135,10 @@ export default async function (h) {
   const dshSessionPin = packageJson.devDependencies?.['@deepseek-ai/dsh-session']
   const sdkIntegrity = lock.match(/'@stencil-hq\/tern@0\.2\.0':\s*\n\s*resolution: \{integrity: ([^}]+)\}/u)?.[1]
   const extra = { tern: ternVersion, sdk: '0.2.0', dsh: dshPin }
-  h.check('the worktree uses the plan-pinned DSH npm runtime',
-    dshPin === '0.2.2-rc.1' && dshSessionPin === dshPin && dshMode === 'npm',
+  // The lane follows the checkout's own frozen DSH pin instead of hardcoding
+  // one release: a version bump must not turn this qualification lane red.
+  h.check('the worktree uses its tracked DSH npm runtime',
+    typeof dshPin === 'string' && dshPin !== '' && dshSessionPin === dshPin && dshMode === 'npm',
     JSON.stringify({ dshPin, dshSessionPin, dshMode }))
   h.check('the lockfile carries the pinned Tern SDK integrity', sdkIntegrity !== undefined, String(sdkIntegrity))
   h.measure('the Tern client binary identity for this run', JSON.stringify({ version: ternVersion, sha256: ternSha256 }))
@@ -162,7 +168,11 @@ export default async function (h) {
     finish(h, extra)
     return
   }
-  h.check('the Direct subject records its own running fixture', records(h).some(row => row.kind === 'fixture.ready'))
+  if (!await waitFor(h, 'the Direct subject records its own running fixture',
+    () => records(h).some(row => row.kind === 'fixture.ready'))) {
+    finish(h, extra)
+    return
+  }
   const hello = wire(h).find(row => row.dir === 'in' && row.verb === 'r' && row.body?.r === 'hello')
   const promptInfo = JSON.parse(readFileSync(join(h.root, 'prompts.json'), 'utf8'))
   const manifest = {
@@ -190,6 +200,8 @@ export default async function (h) {
     finish(h, extra)
     return
   }
+  /** Command scenario: the Work A header text at the proof instant. */
+  let commandWorkAHeadText
   if (SCENARIO === 'svg') {
     if (!await waitFor(h, 'the real registered Tool A is executing inside canonical Work A', () => {
       const rows = records(h)
@@ -323,6 +335,567 @@ export default async function (h) {
       finish(h, extra)
       return
     }
+  } else if (SCENARIO === 'command') {
+    // Phase 1 — the command is durable while the SAME Turn has no continuation
+    // yet: it stays a standalone row and the Turn keeps its ONE summary.
+    if (!await waitFor(h, 'the real mid-Turn command lands before the second Work begins', () => {
+      const rows = records(h)
+      const roots = rootIds(liveNodes(h))
+      return rows.some(row => row.kind === 'command.injected')
+        && rows.some(row => row.kind === 'subject.model-step.held' && row.stepIndex === 1)
+        && rows.some(row => row.kind === 'display.commit' && row.messageKinds.includes('command') && !row.finalPresent)
+        && roots.length === 1
+        && liveNodes(h).get(roots[0])?.p.collapsed === true
+        && !h.texts(h.snapshot()).includes(promptInfo.assistantMarker)
+    })) {
+      finish(h, extra)
+      return
+    }
+    // The fold record precedes the client repaint: wait for the REAL native
+    // head to land before taking the geometry snapshot (a stale frame is not
+    // evidence that the command card is absent).
+    if (!await waitFor(h, 'the unbridged command row reaches the native client tree', () =>
+      mainNodes(h.snapshot()).some(node =>
+        String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+        && h.descendantsText(node).includes('/model switch')))) {
+      finish(h, extra)
+      return
+    }
+    const topLevelIndex = (snapshot, predicate) => mainNodes(snapshot).findIndex(predicate)
+    const headWithText = (snapshot, text) => mainNodes(snapshot).find(node =>
+      String(node.class ?? '').split(/\s+/u).includes('sf-section-head') && h.descendantsText(node).includes(text))
+    const trailingSnap = h.snapshot()
+    const trailingRootIndex = topLevelIndex(trailingSnap, node => String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+      && h.descendantsText(node).includes('Working'))
+    const trailingCommandIndex = topLevelIndex(trailingSnap, node => String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+      && h.descendantsText(node).includes('/model switch'))
+    h.check('the unbridged mid-Turn command stays the ONE standalone control row',
+      trailingCommandIndex >= 0, JSON.stringify(mainNodes(trailingSnap).map(node => ({ class: node.class, text: h.descendantsText(node) }))))
+    h.check('the unbridged command still sits after the ONE summary in collapsed chronology',
+      trailingRootIndex >= 0 && trailingCommandIndex > trailingRootIndex,
+      JSON.stringify({ trailingRootIndex, trailingCommandIndex }))
+    h.check('one logical Turn summary exists while the command is unbridged', rootIds(liveNodes(h)).length === 1)
+    h.capture('focus-command-trailing-1280x800-dark',
+      'the same Turn has the command at its raw tail before any continuation is evidenced')
+
+    // The command card owns its OWN disclosure, independent of the Turn root.
+    // A genuinely foldable outcome proves the client-native detail toggle (not
+    // a fixture-injected flag).
+    const commandHeadIn = snapshot => snapshot.nodes.find(node =>
+      String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+      && h.descendantsText(node).includes('/model switch'))
+    const commandDetailVisible = () => h.texts(h.snapshot()).some(line => line.includes('COMMAND-DETAIL-MARKER'))
+    const toggleCommandDetail = async (label) => {
+      const snapshot = h.snapshot()
+      const head = commandHeadIn(snapshot)
+      const clicked = head !== undefined && await h.click(snapshot.chains, head)
+      h.check(label, clicked)
+      return clicked
+    }
+    if (!await toggleCommandDetail('the standalone command detail toggles through the real client pointer')) {
+      finish(h, extra)
+      return
+    }
+    if (!await waitFor(h, 'the command detail body appears after the client toggle', commandDetailVisible)) {
+      finish(h, extra)
+      return
+    }
+    h.check('the standalone command detail toggle never opens a second Focus summary',
+      rootIds(liveNodes(h)).length === 1, JSON.stringify(rootIds(liveNodes(h))))
+    h.capture('focus-command-detail-collapsed-1280x800-dark',
+      'the standalone command card owns its own native detail disclosure')
+
+    // Phase 2 — a real same-Turn continuation (the second Tool call) lands: the
+    // command is bridged and reflows ahead of the one collapsed summary.
+    writeFileSync(join(h.root, 'release-tool-step.json'), `${JSON.stringify({ release: true })}\n`)
+    if (!await waitFor(h, 'the second registered Tool executes after the command', () => {
+      const rows = records(h)
+      const roots = rootIds(liveNodes(h))
+      return rows.some(row => row.kind === 'subject.tool-b.completed')
+        && rows.some(row => row.kind === 'display.commit'
+          && row.messageKinds.filter(kind => kind === 'tool').length === 2
+          && row.messageKinds.includes('command') && !row.finalPresent)
+        && liveNodes(h).get(roots[0])?.p.collapsed === true
+        && !h.texts(h.snapshot()).includes(promptInfo.assistantMarker)
+    })) {
+      finish(h, extra)
+      return
+    }
+    const topLevelIndexIn = (snapshot, text) => topLevelIndex(snapshot, node =>
+      String(node.class ?? '').split(/\s+/u).includes('sf-section-head') && h.descendantsText(node).includes(text))
+    // The native frame follows the display commit; wait for the reflowed order
+    // before capturing. A baseline checkout never satisfies it and still keeps
+    // the pre-fix frame as the before witness.
+    const reflowed = await waitFor(h, 'the bridged command reflows ahead of the summary in the painted frame',
+      () => {
+        const snapshot = h.snapshot()
+        const rootIndex = topLevelIndexIn(snapshot, 'Working')
+        const commandIndex = topLevelIndexIn(snapshot, '/model switch')
+        return rootIndex >= 0 && commandIndex >= 0 && commandIndex < rootIndex
+      }, 120)
+    const bridgedSnap = h.snapshot()
+    const bridgedRootIndex = topLevelIndexIn(bridgedSnap, 'Working')
+    const bridgedCommandIndex = topLevelIndexIn(bridgedSnap, '/model switch')
+    // Capture BEFORE the cardinality assertion: this frame is the before/after
+    // witness a baseline checkout can also produce (two summaries there).
+    h.capture('focus-command-bridged-collapsed-1280x800-dark',
+      'the continuation bridged the command ahead of the collapsed summary')
+    const bridgedRootIds = rootIds(liveNodes(h))
+    h.check('the bridged command reflows ahead of the ONE summary',
+      reflowed && bridgedCommandIndex >= 0 && bridgedRootIndex >= 0 && bridgedCommandIndex < bridgedRootIndex,
+      JSON.stringify({ reflowed, bridgedRootIndex, bridgedCommandIndex }))
+    h.check('the bridged command never mints a second Focus summary', bridgedRootIds.length === 1,
+      JSON.stringify(bridgedRootIds))
+    if (bridgedRootIds.length !== 1) {
+      finish(h, extra)
+      return
+    }
+
+    // The reflowed command keeps its own disclosure operable and independent of
+    // the one summary.
+    if (!commandDetailVisible()) {
+      if (!await toggleCommandDetail('the bridged command detail toggles after the reflow')) {
+        finish(h, extra)
+        return
+      }
+      if (!await waitFor(h, 'the bridged command detail body appears after the reflow toggle', commandDetailVisible)) {
+        finish(h, extra)
+        return
+      }
+    }
+    h.check('the bridged command detail never opens a second Focus summary',
+      rootIds(liveNodes(h)).length === 1, JSON.stringify(rootIds(liveNodes(h))))
+
+    // Phase 3 — opening the one root keeps the command physically between the
+    // two canonical Work runs and independent of their disclosure.
+    const rootIdForCommand = rootIds(liveNodes(h))[0]
+    const collapsedSnap = h.snapshot()
+    const collapsedHead = headWithText(collapsedSnap, 'Working')
+    const beforeOpen = eventRows(h).length
+    h.check('the one Focus root opens through its real header with the bridged command',
+      collapsedHead !== undefined && await h.click(collapsedSnap.chains, collapsedHead))
+    if (!await waitFor(h, 'the client-generated open event for the command Turn', () => eventRows(h).length > beforeOpen)) {
+      finish(h, extra)
+      return
+    }
+    if (!await waitFor(h, 'the expanded Turn materializes its command and two Works', () => {
+      const live = liveNodes(h)
+      const parents = new Map()
+      for (const entry of wire(h)) {
+        if (entry.dir !== 'out' || entry.verb !== 'f') continue
+        for (const op of entry.body?.ops ?? []) {
+          if (op[0] === 'add' && typeof op[2] === 'string') parents.set(String(op[1]), op[2])
+        }
+      }
+      const commandIds = [...live.entries()].filter(([id, node]) => (node.k === 'section' || node.k === 'card')
+        && parents.get(id) === rootIdForCommand
+        && subtreeText(live, id).includes('/model switch')).map(([id]) => id)
+      const works = workIds(live, rootIdForCommand)
+      return commandIds.length === 1 && works.length >= 2
+        && parents.get(commandIds[0]) === rootIdForCommand
+        && works.every(work => commandIds[0] !== work && !commandIds[0].startsWith(`${work}.`))
+    })) {
+      finish(h, extra)
+      return
+    }
+    const expandedNodes = liveNodes(h)
+    const expandedParents = new Map()
+    for (const entry of wire(h)) {
+      if (entry.dir !== 'out' || entry.verb !== 'f') continue
+      for (const op of entry.body?.ops ?? []) {
+        if (op[0] === 'add' && typeof op[2] === 'string') expandedParents.set(String(op[1]), op[2])
+      }
+    }
+    const expandedCommand = [...expandedNodes.entries()].filter(([id, node]) => (node.k === 'section' || node.k === 'card')
+      && expandedParents.get(id) === rootIdForCommand
+      && subtreeText(expandedNodes, id).includes('/model switch'))
+    const worksAfterOpen = workIds(expandedNodes, rootIdForCommand)
+    h.check('the bridged command never hides the two canonical Work runs', worksAfterOpen.length === 2,
+      JSON.stringify(worksAfterOpen))
+    // ABSOLUTE lifetime fact on the REAL client tree: Work A is the Process run
+    // BEFORE the command, so its displayed Activity duration must be exactly the
+    // official command-run boundary minus the first real member — never the
+    // member settle, and never a later Work/turn event.
+    const lifetimeRows = records(h)
+    const workACall = lifetimeRows.find(row => row.kind === 'subject.work-a-call')
+    const commandInjected = lifetimeRows.find(row => row.kind === 'command.injected')
+    const expectedWorkASeconds = typeof workACall?.time === 'number' && typeof commandInjected?.time === 'number'
+      ? Math.floor((commandInjected.time - workACall.time) / 1000)
+      : undefined
+    const workAHead = mainNodes(h.snapshot()).find(node =>
+      String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+      && h.descendantsText(node).startsWith('Activity')
+      && h.descendantsText(node).includes('focus_command_a'))
+    commandWorkAHeadText = workAHead === undefined ? undefined : h.descendantsText(workAHead)
+    h.check('the seeded Work A Activity header carries a proven duration', workAHead !== undefined
+      && expectedWorkASeconds !== undefined && commandWorkAHeadText.includes(`· ${expectedWorkASeconds}s ·`),
+      JSON.stringify({ expectedWorkASeconds, head: commandWorkAHeadText ?? null }))
+    await h.sleep(1_200)
+    const workAAfterAdvance = mainNodes(h.snapshot()).find(node =>
+      String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+      && h.descendantsText(node).startsWith('Activity')
+      && h.descendantsText(node).includes('focus_command_a'))
+    h.check('the closed Work A duration never grows as time advances',
+      workAAfterAdvance !== undefined && h.descendantsText(workAAfterAdvance) === commandWorkAHeadText,
+      JSON.stringify({ before: commandWorkAHeadText ?? null, after: workAAfterAdvance === undefined ? null : h.descendantsText(workAAfterAdvance) }))
+    // The complete skill-catalog replacement is a Work A member (never a
+    // standalone boundary): its body is unreachable while Work A is collapsed.
+    const catalogMarker = 'TERN-CATALOG-BODY-MARKER'
+    const catalogVisible = () => h.texts(h.snapshot()).some(line => line.includes(catalogMarker))
+    const catalogInjectedRow = records(h).find(row => row.kind === 'catalog.injected')
+    h.check('the complete catalog update is a durable same-turn source row',
+      catalogInjectedRow !== undefined, JSON.stringify(catalogInjectedRow ?? null))
+    h.check('the fixture clock keeps the catalog point strictly before the command boundary',
+      typeof catalogInjectedRow?.time === 'number' && typeof commandInjected?.time === 'number'
+        && catalogInjectedRow.time < commandInjected.time,
+      JSON.stringify({ catalog: catalogInjectedRow?.time, command: commandInjected?.time }))
+    h.check('the catalog body is folded while Work A is collapsed', !catalogVisible())
+
+    const workACatalogHead = snapshot => mainNodes(snapshot).find(node =>
+      String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+      && h.descendantsText(node).startsWith('Activity')
+      && h.descendantsText(node).includes('focus_command_a'))
+    const catalogHeadIn = snapshot => mainNodes(snapshot).find(node =>
+      String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+      && h.descendantsText(node).trim() === 'skill-catalog')
+    const nextToggle = before => eventRows(h).length > before ? eventRows(h).at(-1) : undefined
+    const scrollNodeIntoMain = async (find) => {
+      // The client owns smooth scrolling. Use its real viewport/dock geometry
+      // and feed back on the actually observed movement instead of guessing a
+      // direction from PageUp/PageDown page granularity.
+      const viewport = () => h.ctl('stats').viewport ?? [1280, 800]
+      let wheelSign = 1
+      let step = 80
+      let lastY
+      for (let attempt = 0; attempt < 26; attempt += 1) {
+        const snapshot = h.snapshot()
+        const node = find(snapshot)
+        if (node === undefined) return undefined
+        const box = visibleBox(snapshot.chains, node)
+        const dock = snapshot.nodes.find(candidate => String(candidate.class ?? '').split(/\s+/u).includes('tv-dock'))
+        const dockTop = dock === undefined ? viewport()[1] - 8 : rect(dock)[1]
+        const visibleTop = 24
+        const visibleBottom = Math.max(visibleTop + 8, dockTop - 8)
+        const clickable = box.span.x >= 4 && box.span.y >= 4
+          && box.start.y >= visibleTop && box.start.y + box.span.y <= visibleBottom
+        if (clickable) return { snapshot, node, box, dockTop, attempts: attempt }
+        const nodeRect = rect(node)
+        const wantIncrease = nodeRect[1] < visibleTop
+        const point = {
+          x: Math.max(1, Math.min(viewport()[0] - 1, viewport()[0] / 2)),
+          y: Math.max(visibleTop + 12, Math.min(visibleBottom - 12, (visibleTop + visibleBottom) / 2)),
+        }
+        const beforeY = nodeRect[1]
+        h.send('move', point.x, point.y)
+        h.send('wheel', 0, wheelSign * step)
+        const after = h.snapshot()
+        const afterNode = find(after)
+        const afterY = afterNode === undefined ? undefined : rect(afterNode)[1]
+        if (afterY === undefined || lastY === afterY) {
+          wheelSign = -wheelSign
+        } else {
+          const movedDown = afterY > beforeY
+          if (movedDown !== wantIncrease) {
+            wheelSign = -wheelSign
+            step = Math.max(8, Math.floor(step / 2))
+          } else if ((beforeY < visibleTop && afterY > visibleBottom)
+            || (beforeY + nodeRect[3] > visibleBottom && afterY + nodeRect[3] < visibleTop)) {
+            step = Math.max(8, Math.floor(step / 2))
+          }
+        }
+        lastY = afterY
+      }
+      return undefined
+    }
+
+    const workAOpenSnap = h.snapshot()
+    const workAHeadForCatalog = workACatalogHead(workAOpenSnap)
+    const workACatalogId = workIds(liveNodes(h), rootIdForCommand)
+      .find(id => subtreeText(liveNodes(h), id).includes('focus_command_a'))
+    h.check('the seeded catalog journey resolves the exact native Work A id',
+      typeof workACatalogId === 'string' && workAHeadForCatalog !== undefined,
+      JSON.stringify({ workACatalogId: workACatalogId ?? null }))
+    h.check('Work A opens through its real native header pointer',
+      workAHeadForCatalog !== undefined && await h.click(workAOpenSnap.chains, workAHeadForCatalog),
+      JSON.stringify(workAHeadForCatalog === undefined ? null : h.descendantsText(workAHeadForCatalog)))
+    if (!await waitFor(h, 'the Work A header reports its own open state',
+      () => workAHeadForCatalog !== undefined
+        && liveNodes(h).get(workACatalogId ?? '')?.p.collapsed === false)) {
+      finish(h, extra)
+      return
+    }
+    // The catalog head is now visible, but its own body is still hidden: Work A
+    // opening must never reveal a member behind its own card disclosure.
+    h.check('opening Work A exposes the catalog card but not its body', !catalogVisible())
+    const catalogOpenSnap = h.snapshot()
+    const catalogHead = catalogHeadIn(catalogOpenSnap)
+    h.check('the carried catalog exposes its own native header',
+      catalogHead !== undefined,
+      JSON.stringify(catalogHead === undefined ? null : { text: h.descendantsText(catalogHead) }))
+    if (catalogHead === undefined) {
+      finish(h, extra)
+      return
+    }
+    const beforeCatalogOpen = eventRows(h).length
+    h.check('the catalog Section opens through its own native header pointer',
+      await h.click(catalogOpenSnap.chains, catalogHead),
+      JSON.stringify({ head: h.descendantsText(catalogHead) }))
+    if (!await waitFor(h, 'the catalog body appears after its own native toggle', catalogVisible)) {
+      finish(h, extra)
+      return
+    }
+    const catalogOpenEvent = nextToggle(beforeCatalogOpen)
+    const catalogSectionId = catalogOpenEvent?.id
+    const catalogOpenLive = catalogSectionId === undefined ? undefined : liveNodes(h).get(catalogSectionId)
+    h.check('the catalog toggle addresses the exact Section id and reports collapsed=false',
+      typeof catalogSectionId === 'string' && catalogOpenEvent?.collapsed === false
+        && catalogOpenLive?.k === 'section' && catalogOpenLive.p.head === 'skill-catalog',
+      JSON.stringify({ event: catalogOpenEvent ?? null, section: catalogOpenLive?.p ?? null }))
+    if (typeof catalogSectionId !== 'string') {
+      finish(h, extra)
+      return
+    }
+    h.check('the exact catalog Section is open in the native tree',
+      catalogOpenLive !== undefined && catalogOpenLive.p.collapsed === false,
+      JSON.stringify(catalogOpenLive?.p ?? null))
+    const catalogOpenStateSnap = h.snapshot()
+    const catalogBodyNode = mainNodes(catalogOpenStateSnap).find(node =>
+      String(node.text ?? '').includes(catalogMarker))
+    const catalogBodySpan = catalogBodyNode === undefined ? { x: 0, y: 0 } : {
+      x: visibleSpan(catalogOpenStateSnap.chains, catalogBodyNode, 'x'),
+      y: visibleSpan(catalogOpenStateSnap.chains, catalogBodyNode, 'y'),
+    }
+    h.check('the opened catalog body has visible fragments on both axes at 1280x800',
+      catalogBodySpan.x >= 4 && catalogBodySpan.y >= 4,
+      JSON.stringify({ catalogBodySpan, rect: rect(catalogBodyNode ?? {}) }))
+    const catalogBodyIds = [...liveNodes(h).entries()]
+      .filter(([id]) => subtreeText(liveNodes(h), id).includes(catalogMarker))
+      .map(([id]) => id)
+    h.check('the catalog body belongs to Work A, not the Turn root or a synthetic container',
+      typeof workACatalogId === 'string'
+        && catalogBodyIds.some(id => id.startsWith(`${workACatalogId}.`)),
+      JSON.stringify({ workACatalogId, catalogBodyIds }))
+    h.check('opening Work A never mints a second Focus summary', rootIds(liveNodes(h)).length === 1,
+      JSON.stringify(rootIds(liveNodes(h))))
+    h.capture('focus-command-catalog-work-a-open-1280x800-dark',
+      'Work A opens through the native header and restores the carried complete catalog body')
+
+    const catalogCloseSnap = h.snapshot()
+    const catalogCloseHead = catalogHeadIn(catalogCloseSnap)
+    const beforeCatalogClose = eventRows(h).length
+    h.check('the SAME catalog Section closes through its exact native header',
+      catalogCloseHead !== undefined && await h.click(catalogCloseSnap.chains, catalogCloseHead),
+      JSON.stringify({ catalogSectionId, head: catalogCloseHead?.id ?? null }))
+    if (!await waitFor(h, 'the catalog body disappears after the same exact toggle', () => !catalogVisible())) {
+      finish(h, extra)
+      return
+    }
+    const catalogCloseEvent = nextToggle(beforeCatalogClose)
+    h.check('the closing toggle addresses the same Section id and reports collapsed=true',
+      catalogCloseEvent?.id === catalogSectionId && catalogCloseEvent.collapsed === true,
+      JSON.stringify(catalogCloseEvent ?? null))
+    const catalogClosedLive = liveNodes(h).get(catalogSectionId)
+    h.check('the exact catalog Section is closed in the native tree',
+      catalogClosedLive !== undefined && catalogClosedLive.p.collapsed === true,
+      JSON.stringify(catalogClosedLive?.p ?? null))
+    h.check('closing the catalog Section keeps the one Root and both canonical Works intact',
+      liveNodes(h).get(rootIdForCommand)?.p.collapsed === false
+        && workIds(liveNodes(h), rootIdForCommand).length === 2,
+      JSON.stringify({ root: liveNodes(h).get(rootIdForCommand)?.p.collapsed }))
+
+    const closeWorkASnap = h.snapshot()
+    const closeWorkAHead = workACatalogHead(closeWorkASnap)
+    h.check('Work A closes through the same real native header pointer',
+      closeWorkAHead !== undefined && await h.click(closeWorkASnap.chains, closeWorkAHead))
+    if (!await waitFor(h, 'the catalog body stays folded with Work A closed', () => !catalogVisible())) {
+      finish(h, extra)
+      return
+    }
+    h.check('closing Work A keeps the one Root open and both canonical Works intact',
+      liveNodes(h).get(rootIdForCommand)?.p.collapsed === false
+        && workIds(liveNodes(h), rootIdForCommand).length === 2,
+      JSON.stringify({ root: liveNodes(h).get(rootIdForCommand)?.p.collapsed }))
+
+    // The SAME catalog journey at the narrow/short sizes: real resize, real
+    // native header click, exact Section toggle, body two-axis visibility and
+    // clipping ancestors; no new sleeps or relaxed geometry thresholds.
+    const catalogViewports = [{ width: 400, height: 600, appearance: 'dark' }, { width: 900, height: 360, appearance: 'light' }]
+    for (const viewport of catalogViewports) {
+      await h.resize(viewport.width, viewport.height)
+      h.send('appearance', viewport.appearance)
+      if (!await waitFor(h, `the client resolves ${viewport.appearance} at ${viewport.width}x${viewport.height}`,
+        () => h.ctl('state').theme === viewport.appearance)) {
+        finish(h, extra)
+        return
+      }
+      // Restore the open root at this viewport, then scroll its Work A header
+      // into the normal Main viewport before clicking.
+      const narrowWork = await scrollNodeIntoMain(workACatalogHead)
+      if (narrowWork === undefined) {
+        h.check(`Work A is reachable through normal scrolling at ${viewport.width}x${viewport.height}`, false, 'unreachable')
+        finish(h, extra)
+        return
+      }
+      h.check(`Work A is reachable through normal scrolling at ${viewport.width}x${viewport.height}`,
+        true, JSON.stringify({ rect: rect(narrowWork.node), box: narrowWork.box, dockTop: narrowWork.dockTop }))
+      const beforeNarrowWorkOpen = eventRows(h).length
+      h.check(`Work A opens at ${viewport.width}x${viewport.height}`,
+        await h.click(narrowWork.snapshot.chains, narrowWork.node))
+      if (!await waitFor(h, `Work A reports open at ${viewport.width}x${viewport.height}`,
+        () => liveNodes(h).get(workACatalogId ?? '')?.p.collapsed === false)) {
+        finish(h, extra)
+        return
+      }
+      h.check(`the Work A toggle addresses the exact Work id at ${viewport.width}x${viewport.height}`,
+        eventRows(h).length > beforeNarrowWorkOpen
+          && eventRows(h).at(-1)?.id === workACatalogId && eventRows(h).at(-1)?.collapsed === false,
+        JSON.stringify(eventRows(h).at(-1) ?? null))
+      h.check(`the catalog body stays hidden before its own toggle at ${viewport.width}x${viewport.height}`, !catalogVisible())
+      const narrowCatalog = await scrollNodeIntoMain(catalogHeadIn)
+      h.check(`the catalog header is reachable through normal scrolling at ${viewport.width}x${viewport.height}`,
+        narrowCatalog !== undefined,
+        JSON.stringify(narrowCatalog === undefined ? null : { rect: rect(narrowCatalog.node), box: narrowCatalog.box, dockTop: narrowCatalog.dockTop }))
+      if (narrowCatalog === undefined) {
+        finish(h, extra)
+        return
+      }
+      const narrowCatalogSnap = narrowCatalog.snapshot
+      const narrowCatalogHead = narrowCatalog.node
+      h.check(`the exact catalog Section id stays attached at ${viewport.width}x${viewport.height}`,
+        liveNodes(h).get(catalogSectionId)?.k === 'section',
+        JSON.stringify({ expected: catalogSectionId, section: liveNodes(h).get(catalogSectionId)?.p ?? null }))
+      const beforeNarrowOpen = eventRows(h).length
+      h.check(`the catalog Section opens at ${viewport.width}x${viewport.height}`,
+        await h.click(narrowCatalogSnap.chains, narrowCatalogHead))
+      if (!await waitFor(h, `the catalog body appears at ${viewport.width}x${viewport.height}`, catalogVisible)) {
+        finish(h, extra)
+        return
+      }
+      const narrowOpenEvent = nextToggle(beforeNarrowOpen)
+      h.check(`the narrow catalog toggle keeps the exact Section id at ${viewport.width}x${viewport.height}`,
+        narrowOpenEvent?.id === catalogSectionId && narrowOpenEvent.collapsed === false,
+        JSON.stringify(narrowOpenEvent ?? null))
+      const narrowOpenSnap = h.snapshot()
+      const narrowBody = mainNodes(narrowOpenSnap).find(node => String(node.text ?? '').includes(catalogMarker))
+      const narrowSpan = narrowBody === undefined ? { x: 0, y: 0 } : {
+        x: visibleSpan(narrowOpenSnap.chains, narrowBody, 'x'),
+        y: visibleSpan(narrowOpenSnap.chains, narrowBody, 'y'),
+      }
+      const clippingAncestors = narrowBody === undefined
+        ? []
+        : ancestorsOf(narrowOpenSnap.chains, narrowBody)
+          .map(node => ({ id: node.id, class: node.class, rect: rect(node) }))
+      h.check(`the opened catalog body has visible fragments on both axes at ${viewport.width}x${viewport.height}`,
+        narrowSpan.x >= 4 && narrowSpan.y >= 4,
+        JSON.stringify({ narrowSpan, body: rect(narrowBody ?? {}), clippingAncestors }))
+      h.capture(`focus-command-catalog-${viewport.width}x${viewport.height}-${viewport.appearance}`,
+        'the carried complete catalog opens by its exact native Section at the narrow/short viewport')
+      const narrowCloseSnap = h.snapshot()
+      const narrowCloseHead = catalogHeadIn(narrowCloseSnap)
+      const beforeNarrowClose = eventRows(h).length
+      h.check(`the same catalog Section closes at ${viewport.width}x${viewport.height}`,
+        narrowCloseHead !== undefined && await h.click(narrowCloseSnap.chains, narrowCloseHead))
+      if (!await waitFor(h, `the catalog body folds again at ${viewport.width}x${viewport.height}`, () => !catalogVisible())) {
+        finish(h, extra)
+        return
+      }
+      const narrowCloseEvent = nextToggle(beforeNarrowClose)
+      h.check(`the narrow closing toggle keeps the exact Section id at ${viewport.width}x${viewport.height}`,
+        narrowCloseEvent?.id === catalogSectionId && narrowCloseEvent.collapsed === true,
+        JSON.stringify(narrowCloseEvent ?? null))
+      const narrowWorkClose = await scrollNodeIntoMain(workACatalogHead)
+      h.check(`Work A closes again at ${viewport.width}x${viewport.height}`,
+        narrowWorkClose !== undefined && await h.click(narrowWorkClose.snapshot.chains, narrowWorkClose.node))
+      await waitFor(h, `Work A reports closed at ${viewport.width}x${viewport.height}`,
+        () => liveNodes(h).get(workACatalogId ?? '')?.p.collapsed === true)
+    }
+    await h.resize(1280, 800)
+    h.send('appearance', 'dark')
+    if (!await waitFor(h, 'the client restores dark at 1280x800', () => h.ctl('state').theme === 'dark')) {
+      finish(h, extra)
+      return
+    }
+    const commandId = expandedCommand[0]?.[0]
+    h.check('the command is a top-level Root child, never wrapped by a Work container',
+      commandId !== undefined && !worksAfterOpen.some(work => commandId.startsWith(`${work}.`)))
+    const frameAddOrder = []
+    for (const entry of wire(h)) {
+      if (entry.dir !== 'out' || entry.verb !== 'f') continue
+      for (const op of entry.body?.ops ?? []) {
+        if (op[0] === 'add' && typeof op[2] === 'string' && op[2] === rootIdForCommand) frameAddOrder.push(String(op[1]))
+      }
+    }
+    const commandOrder = commandId === undefined ? -1 : frameAddOrder.indexOf(commandId)
+    const workOrders = worksAfterOpen.map(work => frameAddOrder.indexOf(work)).sort((left, right) => left - right)
+    h.check('the command keeps its exact A -> command -> B position in the open Turn',
+      commandOrder >= 0 && workOrders.length === 2 && commandOrder > workOrders[0] && commandOrder < workOrders[1],
+      JSON.stringify({ frameAddOrder, commandOrder, workOrders }))
+    h.capture('focus-command-expanded-1280x800-dark',
+      'the same Turn opened: Work A, the independent command row, then Work B')
+
+    // The command's OWN detail still toggles while the root is open: closing it
+    // must neither collapse the root nor disturb the two Work runs.
+    if (!await toggleCommandDetail('the expanded root keeps the command detail independently operable')) {
+      finish(h, extra)
+      return
+    }
+    if (!await waitFor(h, 'the command detail closes while the root stays open',
+      () => !commandDetailVisible())) {
+      finish(h, extra)
+      return
+    }
+    h.check('the command detail toggle never closes the one open root',
+      liveNodes(h).get(rootIdForCommand)?.p.collapsed === false
+        && workIds(liveNodes(h), rootIdForCommand).length === 2,
+      JSON.stringify({ root: liveNodes(h).get(rootIdForCommand)?.p.collapsed }))
+
+    const closeSnap = h.snapshot()
+    const closeHead = headWithText(closeSnap, 'Working')
+    const beforeCloseCommand = eventRows(h).length
+    h.check('the opened command Turn closes through the same header',
+      closeHead !== undefined && await h.click(closeSnap.chains, closeHead))
+    if (!await waitFor(h, 'the client-generated close event for the command Turn',
+      () => eventRows(h).length > beforeCloseCommand && eventRows(h).at(-1)?.collapsed === true)) {
+      finish(h, extra)
+      return
+    }
+    if (!await waitFor(h, 'the closed command Turn returns one visible standalone control row', () => {
+      const live = liveNodes(h)
+      const roots = rootIds(live)
+      const parents = new Map()
+      for (const entry of wire(h)) {
+        if (entry.dir !== 'out' || entry.verb !== 'f') continue
+        for (const op of entry.body?.ops ?? []) {
+          if (op[0] === 'add' && typeof op[2] === 'string') parents.set(String(op[1]), op[2])
+        }
+      }
+      return roots.length === 1
+        && [...live.entries()].some(([id, node]) => (node.k === 'section' || node.k === 'card')
+          && parents.get(id) === 'main'
+          && subtreeText(live, id).includes('/model switch'))
+    })) {
+      finish(h, extra)
+      return
+    }
+
+    // After the root closes, the command is standalone again and still owns its
+    // own detail disclosure: toggling it never reopens/collapses the root.
+    if (!commandDetailVisible()) {
+      if (!await toggleCommandDetail('the standalone command detail toggles after the root closes')) {
+        finish(h, extra)
+        return
+      }
+      if (!await waitFor(h, 'the command detail body appears after the root closes', commandDetailVisible)) {
+        finish(h, extra)
+        return
+      }
+    }
+    h.check('the closed root stays closed while the command detail toggles',
+      rootIds(liveNodes(h)).length === 1
+        && liveNodes(h).get(rootIds(liveNodes(h))[0])?.p.collapsed === true,
+      JSON.stringify({ roots: rootIds(liveNodes(h)), root: liveNodes(h).get(rootIds(liveNodes(h))[0])?.p }))
+    h.capture('focus-command-detail-after-close-1280x800-dark',
+      'the command detail stays independent of the closed Focus root')
   } else {
     if (!await waitFor(h, 'the official Ask User tool reaches its user-wait phase', () => {
       const rows = records(h)
@@ -505,7 +1078,7 @@ export default async function (h) {
     openRootEvent?.id === rootId && openRootEvent?.collapsed === false, JSON.stringify(openRootEvent))
   let live = liveNodes(h)
   const nestedWorks = workIds(live, rootId)
-  const expectedWorkCount = SCENARIO === 'question' ? 0 : SCENARIO === 'svg' ? 2 : 1
+  const expectedWorkCount = SCENARIO === 'question' ? 0 : SCENARIO === 'svg' || SCENARIO === 'command' ? 2 : 1
   h.check('the Focus root materializes the exact canonical Work occurrence count', nestedWorks.length === expectedWorkCount,
     JSON.stringify({ scenario: SCENARIO, nestedWorks }))
   h.check('each newly materialized Work is independently collapsed', nestedWorks.every(id => live.get(id)?.p.collapsed === true))
@@ -546,7 +1119,9 @@ export default async function (h) {
   if (nestedWorks.length > 0) {
     const workId = SCENARIO === 'svg'
       ? nestedWorks.find(id => subtreeText(live, id).includes('dsh_pi_tui_svg'))
-      : nestedWorks[0]
+      : SCENARIO === 'command'
+        ? nestedWorks.find(id => subtreeText(live, id).includes('focus_command_a'))
+        : nestedWorks[0]
     h.check('the SVG scenario identifies Work B from its real Tool-derived Activity head',
       workId !== undefined,
       JSON.stringify(nestedWorks.map(id => ({ id, text: subtreeText(live, id) }))))
@@ -562,7 +1137,10 @@ export default async function (h) {
     const workHead = SCENARIO === 'svg'
       ? mainNodes(workSnap).find(node => String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
         && h.descendantsText(node).startsWith('Activity') && h.descendantsText(node).includes('dsh_pi_tui_svg'))
-      : visibleSectionHead(workSnap, h, 'Activity')
+      : SCENARIO === 'command'
+        ? mainNodes(workSnap).find(node => String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+          && h.descendantsText(node).startsWith('Activity') && h.descendantsText(node).includes('focus_command_a'))
+        : visibleSectionHead(workSnap, h, 'Activity')
     h.check('the targeted nested Work head exists in the real client tree', workHead !== undefined,
       JSON.stringify({
         workId,
@@ -590,8 +1168,12 @@ export default async function (h) {
             nestedWorks.filter(id => id !== workId).every(id => live.get(id)?.p.collapsed === true),
             JSON.stringify(nestedWorks.map(id => ({ id, collapsed: live.get(id)?.p.collapsed }))))
         }
+        const childToolsAppeared = await waitFor(h, 'the opened Work materializes its own Tool row',
+          () => [...liveNodes(h).entries()].some(([id, node]) => id.startsWith(`${workId}.`) && node.k === 'tool'))
+        live = liveNodes(h)
         const childTools = [...live.entries()].filter(([id, node]) => id.startsWith(`${workId}.`) && node.k === 'tool')
-        h.check('opening this Work materializes its own registered Tool', childTools.length === 1)
+        h.check('opening this Work materializes its own registered Tool', childToolsAppeared && childTools.length === 1,
+          JSON.stringify(childTools.map(([id]) => id)))
         if (SCENARIO === 'svg' && childTools.length === 1) {
           const svgTool = childTools[0]
           h.check('the SVG Tool has an independent native disclosure', svgTool[1].p.collapsible === true && svgTool[1].p.collapsed === true,
@@ -730,7 +1312,7 @@ export default async function (h) {
   }
   if (!await waitFor(h, 'the official Direct final row is present in the SDK Main tree', () => {
     const nodes = liveNodes(h)
-    return [...nodes.entries()].some(([id, node]) => node.k === 'card'
+    return [...nodes.entries()].some(([id, node]) => isAssistantRow(node)
       && !id.startsWith(`${rootId}.`)
       && subtreeText(nodes, id).includes(promptInfo.assistantMarker))
   }, 400)) {
@@ -738,12 +1320,173 @@ export default async function (h) {
     return
   }
   live = liveNodes(h)
-  const finalCards = [...live.entries()].filter(([id, node]) => node.k === 'card'
+  const finalCards = [...live.entries()].filter(([id, node]) => isAssistantRow(node)
     && !id.startsWith(`${rootId}.`)
     && subtreeText(live, id).includes(promptInfo.assistantMarker))
   h.check('official turn/end publishes one final Assistant outside the Focus root', finalCards.length === 1, JSON.stringify(finalCards.map(([id]) => id)))
   h.check('the subject recorded an authoritative completed activity after release',
     records(h).some(row => row.kind === 'display.commit' && row.completedTurns.includes(1) && row.finalPresent))
+  if (SCENARIO === 'command') {
+    // The seeded standalone maintenance card after the closed turn: it must be
+    // one top-level native row AFTER the official final, own its detail toggle,
+    // and never mint a Focus root or re-open the real Turn.
+    if (!await waitFor(h, 'the standalone compaction card lands after the official final', () => {
+      if (!records(h).some(row => row.kind === 'standalone.injected')) return false
+      // Require the REAL main-region head, not only the dock echo: the dock
+      // notification paints the failure title before the transcript commit.
+      return mainNodes(h.snapshot()).some(node =>
+        String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+        && h.descendantsText(node).includes('Compaction failed'))
+    })) {
+      finish(h, extra)
+      return
+    }
+    const standaloneSnap = h.snapshot()
+    const standaloneNodes = mainNodes(standaloneSnap)
+    const standaloneHeadOf = snapshot => mainNodes(snapshot).find(node =>
+      String(node.class ?? '').split(/\s+/u).includes('sf-section-head')
+      && h.descendantsText(node).includes('Compaction failed'))
+    const compactionHead = standaloneHeadOf(standaloneSnap)
+    const finalTrailingRow = standaloneNodes.find(node =>
+      typeof node.text === 'string' && node.text.includes(promptInfo.assistantMarker))
+    h.check('the standalone compaction keeps its real position after the final Assistant',
+      compactionHead !== undefined && finalTrailingRow !== undefined
+        && standaloneNodes.indexOf(compactionHead) > standaloneNodes.indexOf(finalTrailingRow),
+      JSON.stringify({ compaction: compactionHead === undefined ? null : h.descendantsText(compactionHead),
+        final: finalTrailingRow === undefined ? null : h.descendantsText(finalTrailingRow) }))
+    const rootIdBeforeStandalone = rootIds(liveNodes(h))[0]
+    const rootCollapsedBefore = liveNodes(h).get(rootIdBeforeStandalone)?.p.collapsed
+    h.check('the standalone compaction never mints a second Focus root', rootIds(liveNodes(h)).length === 1,
+      JSON.stringify(rootIds(liveNodes(h))))
+    const marker = 'STANDALONE-DETAIL-MARKER'
+    const standaloneDetailVisible = () => h.texts(h.snapshot()).some(line => line.includes(marker))
+    // The DOM snapshot carries no SDK ids; the LIVE wire tree does. The exact
+    // top-level standalone Section is the one whose subtree holds the failure
+    // title but not the summary-body marker while collapsed.
+    const standaloneSectionIdOfLive = (nodes) => [...nodes.entries()].find(([id, node]) =>
+      id.startsWith('main.') && node.k === 'section' && node.p.collapsible === true
+      && subtreeText(nodes, id).includes('Compaction failed'))?.[0]
+    const liveBeforeStandalone = liveNodes(h)
+    const sectionBeforeId = standaloneSectionIdOfLive(liveBeforeStandalone)
+    const sectionBefore = sectionBeforeId === undefined ? undefined : liveBeforeStandalone.get(sectionBeforeId)
+    // R1-02 PRECONDITION: the body-only marker is really hidden in the collapsed
+    // card (it lives only in the summary body; neither the head preview nor the
+    // dock failure echo paints it), and the exact section is a closed Section
+    // before any pointer input.
+    h.check('the collapsed standalone head does not paint the body-only detail',
+      !standaloneDetailVisible(), JSON.stringify({ section: sectionBeforeId ?? null }))
+    h.check('the standalone compaction starts as its own collapsed native section',
+      sectionBefore !== undefined && sectionBefore.p.collapsed === true,
+      JSON.stringify({ section: sectionBeforeId ?? null, collapsed: sectionBefore?.p.collapsed }))
+    // R1-02: UNCONDITIONAL real-header click. The previous conditional skip let
+    // a head-preview text match masquerade as an opened body.
+    const openTogglesBefore = eventRows(h).length
+    h.check('the standalone compaction head opens through the real client pointer',
+      compactionHead !== undefined && await h.click(standaloneSnap.chains, compactionHead))
+    if (!await waitFor(h, 'the standalone detail body appears after the client toggle', standaloneDetailVisible)) {
+      finish(h, extra)
+      return
+    }
+    const openToggle = eventRows(h).slice(openTogglesBefore).at(-1)
+    h.check('the open toggle addresses exactly the standalone section, never the Focus root',
+      openToggle !== undefined && openToggle.id === sectionBeforeId && openToggle.collapsed === false,
+      JSON.stringify({ toggle: openToggle ?? null, section: sectionBeforeId ?? null, root: rootIdBeforeStandalone }))
+    if (!await waitFor(h, 'the opened section body reaches the live wire tree', () => {
+      const live = liveNodes(h)
+      return sectionBeforeId !== undefined && [...live.entries()].some(([id, node]) =>
+        id.startsWith(`${sectionBeforeId}.`) && String(node.p.text ?? '').includes(marker))
+    })) {
+      finish(h, extra)
+      return
+    }
+    h.check('the opened detail body belongs to that exact section',
+      sectionBeforeId !== undefined && [...liveNodes(h).entries()].some(([id, node]) =>
+        id.startsWith(`${sectionBeforeId}.`) && String(node.p.text ?? '').includes(marker)),
+      JSON.stringify({ section: sectionBeforeId ?? null }))
+    h.check('the standalone detail opens without changing the one real root state',
+      rootIds(liveNodes(h)).length === 1
+        && liveNodes(h).get(rootIdBeforeStandalone)?.p.collapsed === rootCollapsedBefore,
+      JSON.stringify({ roots: rootIds(liveNodes(h)), collapsed: liveNodes(h).get(rootIdBeforeStandalone)?.p.collapsed }))
+    h.capture('focus-standalone-compaction-open-1280x800-dark',
+      'the standalone compaction after the closed turn owns an independent native detail')
+    // R1-02: close it again through the same real header and prove the exact
+    // section (not the root) toggled back.
+    const closeSnap = h.snapshot()
+    const closeHead = standaloneHeadOf(closeSnap)
+    const closeTogglesBefore = eventRows(h).length
+    h.check('the standalone compaction head closes through the same real pointer',
+      closeHead !== undefined && await h.click(closeSnap.chains, closeHead))
+    if (!await waitFor(h, 'the standalone detail body retracts after the close toggle',
+      () => !standaloneDetailVisible())) {
+      finish(h, extra)
+      return
+    }
+    const closeToggle = eventRows(h).slice(closeTogglesBefore).at(-1)
+    h.check('the close toggle addresses exactly the standalone section',
+      closeToggle !== undefined && closeToggle.id === sectionBeforeId && closeToggle.collapsed === true,
+      JSON.stringify({ toggle: closeToggle ?? null, section: sectionBeforeId ?? null }))
+    h.check('closing the standalone detail leaves the one real root state unchanged',
+      rootIds(liveNodes(h)).length === 1
+        && liveNodes(h).get(rootIdBeforeStandalone)?.p.collapsed === rootCollapsedBefore,
+      JSON.stringify({ roots: rootIds(liveNodes(h)), collapsed: liveNodes(h).get(rootIdBeforeStandalone)?.p.collapsed }))
+
+    // R1-02 §13.3: qualify the SAME card at the targeted narrow width and short
+    // height with real clipping observation — never reusing the earlier generic
+    // Focus screenshots as standalone-card evidence.
+    for (const viewport of [
+      { width: 400, height: 600, appearance: 'dark' },
+      { width: 900, height: 360, appearance: 'light' },
+    ]) {
+      const resized = await h.resize(viewport.width, viewport.height)
+      if (IS_GUI) h.check('the GUI window remains at the supported content size', resized.clamped === false, JSON.stringify(resized))
+      h.send('appearance', viewport.appearance)
+      const label = `${viewport.width}x${viewport.height}`
+      const closedSnap = h.snapshot()
+      const closedHead = standaloneHeadOf(closedSnap)
+      const closedSpan = closedHead === undefined ? { x: 0, y: 0 } : {
+        x: visibleSpan(closedSnap.chains, closedHead, 'x'),
+        y: visibleSpan(closedSnap.chains, closedHead, 'y'),
+      }
+      h.check(`the standalone compaction header survives clipping at ${label}`,
+        closedHead !== undefined && closedSpan.x >= 4 && closedSpan.y >= 4,
+        JSON.stringify({ span: closedSpan, rect: closedHead === undefined ? null : rect(closedHead) }))
+      h.capture(`focus-standalone-compaction-collapsed-${label}-${viewport.appearance}`,
+        `collapsed standalone compaction at ${label}`)
+      const narrowOpenBefore = eventRows(h).length
+      h.check(`the standalone header opens at ${label}`,
+        closedHead !== undefined && await h.click(closedSnap.chains, closedHead))
+      if (!await waitFor(h, `the standalone detail opens at ${label}`, standaloneDetailVisible)) {
+        finish(h, extra)
+        return
+      }
+      const openSnap = h.snapshot()
+      // The DOM tree carries no semantic `k`: measure the ACTUAL text node
+      // that paints the marker and its surviving clipped span.
+      const bodyNode = openSnap.nodes.find(node =>
+        String(node.text ?? '').includes(marker) && rect(node)[3] > 0)
+      const bodySpan = bodyNode === undefined ? 0 : visibleSpan(openSnap.chains, bodyNode, 'y')
+      h.check(`the opened standalone body is actually readable at ${label}`,
+        bodyNode !== undefined && bodySpan >= 4,
+        JSON.stringify({ body: bodyNode === undefined ? null : rect(bodyNode), visibleY: bodySpan }))
+      const narrowToggle = eventRows(h).slice(narrowOpenBefore).at(-1)
+      h.check(`the ${label} pointer addresses exactly the standalone section`,
+        narrowToggle !== undefined && narrowToggle.id === sectionBeforeId && narrowToggle.collapsed === false,
+        JSON.stringify({ toggle: narrowToggle ?? null, section: sectionBeforeId ?? null }))
+      h.capture(`focus-standalone-compaction-open-${label}-${viewport.appearance}`,
+        `open standalone compaction detail at ${label}`)
+      const narrowCloseSnap = h.snapshot()
+      const narrowCloseHead = standaloneHeadOf(narrowCloseSnap)
+      h.check(`the standalone header closes again at ${label}`,
+        narrowCloseHead !== undefined && await h.click(narrowCloseSnap.chains, narrowCloseHead))
+      if (!await waitFor(h, `the standalone detail closes at ${label}`,
+        () => !standaloneDetailVisible())) {
+        finish(h, extra)
+        return
+      }
+    }
+    await h.resize(1280, 800)
+    h.send('appearance', 'dark')
+  }
   if (SCENARIO === 'svg') {
     const short = await h.resize(900, 360)
     h.send('appearance', 'light')

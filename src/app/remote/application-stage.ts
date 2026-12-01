@@ -30,6 +30,7 @@ import {
   type RemotePresentationClientSource,
 } from './presentation-source.ts'
 import type { SplitClientInteractionDelivery } from '../../runtime/remote/interaction-remote.ts'
+import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
 
 /** The ONE shared composition stage: Backend + owner registry + presentation. */
 export interface ComposedRemoteApplicationStage {
@@ -80,10 +81,15 @@ export async function composeRemoteApplicationStage(input: {
   readonly client: RemotePresentationClientSource
   readonly fetch: RemoteBackendFetch
   readonly trustedHostOrigin?: string
+  /** The authenticated Host shell's literal-path grammar; absent keeps the
+   *  historical Bash behavior for in-process POSIX qualification callers. */
+  readonly hostShellPathLiteralDialect?: HostShellPathLiteralDialect
   readonly promptSerializer?: RemotePromptSerializer
   readonly signal?: AbortSignal
   readonly delivery?: SplitClientInteractionDelivery
   readonly surfaceRevision?: number
+  /** SB-2: the ONE process-lifetime root status view, forwarded unchanged. */
+  readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
   readonly onQualification?: (record: Record<string, unknown>) => void
 }): Promise<ComposedRemoteApplicationStage> {
   let backendRuntime: RemoteBackendRuntime | undefined
@@ -110,17 +116,18 @@ export async function composeRemoteApplicationStage(input: {
       runtime: input.client,
       fetch: input.fetch,
       ...(input.trustedHostOrigin === undefined ? {} : { trustedHostOrigin: input.trustedHostOrigin }),
+      ...(input.hostShellPathLiteralDialect === undefined ? {} : { hostShellPathLiteralDialect: input.hostShellPathLiteralDialect }),
       isDispatchAllowed: () => dispatchAdmissionOpen,
       signal: lifetimeSignal,
       // Absent = the production serializer (see createRemoteBackendRuntime).
       ...(input.promptSerializer === undefined ? {} : { promptSerializer: input.promptSerializer }),
       ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
       ...(input.surfaceRevision === undefined ? {} : { surfaceRevision: input.surfaceRevision }),
+      ...(input.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: input.sessionBrowserStatus }),
       ...(input.onQualification === undefined ? {} : { onQualification: input.onQualification }),
     })
     // ONE owner registry shared by owners + retirement (never constructed
-    // independently — that would create a second owner truth). The SAME
-    // official Connection generation source fences the owner mutation replies.
+    // independently — that would create a second owner truth).
     ownerServices = createRemoteSessionOwnerServices(
       input.client.sessions,
       input.client.connection.generation,

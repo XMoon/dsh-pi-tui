@@ -7,6 +7,107 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-01
+
+### Added
+
+#### Daemon and cross-platform support
+
+- **Native Windows Daemon mode:** Windows 11 x64 now supports an independent background Host, detachable TUI Clients, the official Web frontend and local ACP. The Host can keep running when the terminal closes or a Client exits; multiple clients share the same Agent Session. Supported for ordinary users with a local fixed-NTFS Profile and a real interactive terminal.
+- **Cross-platform Daemon login startup:**
+  - Linux: new `daemon enable` / `daemon disable` manage login startup through a systemd user service without affecting the running Host.
+  - macOS: `daemon install --autostart` opts a new LaunchAgent into login startup and restart after abnormal exit.
+  - Windows: `daemon install --autostart` registers a Task Scheduler login task for the current user, without failure recovery.
+  - Startup is always opt-in and existing service definitions are not automatically rewritten.
+- **Windows PowerShell support:** `!` / `!!` use the official DSH PowerShell execution path in Direct and Daemon, with Host working-directory and Session shell semantics.
+
+#### ACP v1
+
+- **Standard ACP stdio access:** external ACP clients can connect to an existing Daemon Host using `dsh --profile pi-tui acp stdio` without discovering the local socket or named pipe themselves.
+- **Headless ACP management:** new `acp status|enable|disable` inspect and manage the current Profile's ACP listener without opening a TUI or implicitly starting the Host.
+- **Multiple Sessions:** one ACP connection can manage up to eight Session Views, with listing, resume, history loading, close and reattachment. Closing an ACP View does not delete the shared Session.
+- **Richer live interaction:** streamed responses, Thinking, tool progress, plan updates, approvals and interactive questions improve the live experience in external ACP clients.
+- **Session modes and configuration:** compatible clients can inspect and change the current Session's model, Reasoning Effort, Plan Mode and Agent Team settings, discover available commands and Skills, and request manual context compaction.
+- **Session-scoped MCP:** ACP clients can declare up to four stdio and Streamable HTTP MCP servers in aggregate per Session without changing global Profile MCP configuration.
+- **Attachments and embedded resources:** accept standard ACP embedded text and file resources, and deliver file attachments from committed messages and tool results to compatible clients.
+- **Session-scoped system prompt append:** compatible clients can append a system prompt for the current Session View via the standard `systemPrompt` append mode without changing global configuration.
+
+ACP remains a default-off, same-OS-user local Limited ACP v1 interface, not a public network listener or a complete ACP implementation.
+
+#### Terminal integration
+
+- **OSC 7577 Program Resume Protocol:** provide exact resume commands for the current Session to compatible terminals such as Rex. Supported in Direct and Daemon; a compatible Daemon Client reload retains the record, and normal manual exit clears it. Automatic recovery depends on terminal protocol support and trust rules; record acceptance and manual replay of a Direct resume command have been verified.
+
+### Changed
+
+#### Session Workspace and history search
+
+- **Faster Session lists:** live status updates and on-demand loading avoid waiting for every historical Session to finish reading its state; improve initial display, status refresh and reconnection for large lists.
+- **More accurate Session status:** improved Needs, Working, Unread and Recent groups, aggregated Subagent activity, Late answer hints and unread indicators for work completed while the browser was closed.
+- **New Session overview:** title-first rows reduce repeated directory information; the right pane shows available model, context, Activity, Goal and Usage details. Open the full read-only Inspector with `F2`.
+- **Full Transcript reader:** press `Space` in `/sessions` to read the selected Session's complete committed Transcript without switching Sessions. Closing the reader preserves selection, search and expansion.
+- **Improved Session search:** better list space usage, less layout jumping from status hints, and clearer search sources, matches, empty and unavailable states.
+- **Rebuilt Daemon history search:** `Ctrl+R` searches Host-owned accepted inputs across Clients, Sessions and working directories and restores the original input. Incremental indexing, index reuse across Host restarts, progressive results during a cold rebuild and automatic next-page loading at the list tail improve browsing.
+- **More natural input recall:** Up/Down in Daemon recalls the current Session's input history; an unused blank Session can temporarily borrow history from the same working directory until it accepts its first input.
+- **Blank Session reuse:** when creating a Session or entering a known Workspace in Daemon, reuse eligible blank Sessions to reduce duplicates and prepare the Workspace Session before the first message.
+
+#### Settings and configuration
+
+- **Unified Settings design and interaction:** improved adaptive layouts on wide, split and narrow screens, with consistent selection, opening, editing, saving, back navigation, error feedback and mouse interaction.
+- **Grouped configuration editing:** edit Parallel tool calls, Shell execution and Subagent settings directly in Details, with current and inherited values, staged edits where applicable, reset and explicit save.
+- **Unified Web UI and ACP management:** `/web` and `/acp` open their respective Host Settings pages for live status, access details and next-start preferences.
+- **Web Search / Fetch workbench:** adaptive List/Detail layout improves provider browsing, configuration, authorization status and switching.
+- **MCP Servers workbench:** redesigned server list, Details, add, edit and delete flows improve long-content reading, narrow-screen operation and configuration feedback.
+- **Redesigned Computer Use settings:** one overview for availability, system permissions, authorization and application access, plus an application workbench to revoke access or allow asking again.
+- **Clearer configuration feedback:** consistent Saving, verified save, Not saved, No changes and unconfirmed outcome states prevent failure or uncertainty from appearing as success.
+
+#### TUI and everyday interaction
+
+- **Compact by default:** Profiles without an explicit display preference collapse execution details while keeping the conversation and work summaries. Existing Full, Compact or Focus preferences remain unchanged.
+- **Redesigned Preset catalog and Details:** `/preset` offers searchable built-in and custom Presets, full descriptions and Mode Guides, clearly distinguishes current, next-session and default Presets, and never writes during browsing.
+- **Improved Job Workspace:** adaptive multiline command previews, full command reading and one-click command copy, plus mouse access to output search, live follow and copying.
+- **Improved automatic theme:** choose the light or dark palette from the actual terminal background and respond more reliably to terminal theme changes.
+
+#### Daemon operations
+
+- **Better Host tool discovery:** on Linux/macOS cold startup, append common user tool directories such as mise, asdf, Cargo, Go, Volta, Bun and pnpm so Agent shells and background Jobs can find installed tools while preserving inherited PATH precedence. Set `DSH_PI_TUI_HOST_PATH_MODE=inherit` to opt out.
+- **More reliable Host management:** improved startup, stop, restart, connection recovery and compatibility reporting, with fewer unnecessary management operations and preservation of existing systemd and launchd configuration.
+- **Better Host log diagnostics:** `daemon logs` reads available historical logs even when the Host failed to start or has exited, labels Linux journal, macOS launchd and Host log sources, and preserves readable output when another source fails.
+
+### Fixed
+
+- **Ctrl+C clears input first:** when an editable non-empty draft exists, the first Ctrl+C clears it instead of interrupting a working Agent. Empty input retains the existing cancellation behavior. The exit confirmation window is now three seconds; Ctrl+D is unchanged.
+- Fix delayed Session and Workspace state, stale state after reconnection and inaccurate model configuration display in Daemon.
+- Prevent `/model` from accidentally modifying the global default while the initial Session is being prepared; improve model selection cancellation and recovery.
+- Fix manually expanded Activity or Thinking collapsing unexpectedly when scrolling up at the top of Subagent Viewer history.
+- Fix repeated tool reminders, complete Skill catalog updates and eligible same-turn internal messages unexpectedly splitting Compact / Focus work groups.
+- Fix missing PTC context images and context content not appearing with its associated work.
+- Fix duplicate Focus status cards after in-session commands or manual compaction.
+- Fix standalone compaction attributed to the previous turn and Activity durations incorrectly extended by later commands or work.
+- Fix ACP treating DSH-injected context as another user's message and incorrectly rejecting a valid Prompt.
+- Improve ACP stability during streaming, history replay, cancellation, connection close and output backpressure.
+- Fix Windows Web URL opening, Shell completion acknowledgement and related process lifecycle issues.
+- Fix incomplete terminal resume commands when a Preset is selected through an environment variable.
+
+### Compatibility and upgrade
+
+- Direct remains the default; Daemon requires explicit opt-in.
+- Windows Daemon does not support `/reload-client`; exit and relaunch the Client to adopt an update.
+- Linux, macOS and Windows have different login-start and failure-recovery capabilities; see the [Daemon guide](docs/guides/daemon.md).
+- Before changing the DSH Runtime, finish running work, stop the old Host and back up Profile and Session data. After updating the TUI, use `daemon restart` to explicitly adopt the new Host build; restarting interrupts work on that Host.
+
+**Installation pairing:** Node.js ≥24.9.0, DSH ≥0.2.2-rc.3; DSH 0.2.2-rc.5 recommended.
+
+~~~sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.5.9
+dsh --profile pi-tui
+~~~
+Compatible pairs for older DSH versions:
+
+- `@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`
+- `@deepseek-ai/dsh@0.2.1-rc.5` + `@xmoon76/dsh-pi-tui@0.5.5`
+
 ## [0.5.8] - 2026-11-22
 
 ### Added
@@ -2258,7 +2359,8 @@ Users who must keep DSH `0.1.1-rc.2` should use `@xmoon76/dsh-pi-tui@0.3`.
 - Fullscreen layout, Ctrl+F transcript search, theme system.
 - Single-package release model.
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...HEAD
+[0.5.9]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.6...v0.5.8
 [0.5.6]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.4...v0.5.5

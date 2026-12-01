@@ -29,9 +29,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { connect as sdkConnect } from '@stencil-hq/tern'
 import type { Session } from '@stencil-hq/tern'
-import { MessageId } from '@deepseek-ai/dsh-llm'
+import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { CommandId } from '@deepseek-ai/dsh-commands'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createSurfaceRuntime, type SurfaceRendererMount } from '../../src/app/surface/runtime.ts'
+import type { DisplayState } from '../../src/domain/display/preset.ts'
 import type { SurfaceEventRoutingSource } from '../../src/app/surface/event-routing.ts'
 import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
 import { StatsFolder } from '../../src/domain/status/stats.ts'
@@ -41,7 +43,7 @@ import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
-import { surfaceTexts } from '../support/tsp-picker-wire.ts'
+import { foldWireNodes, surfaceTexts, type WireNode } from '../support/tsp-picker-wire.ts'
 
 const T0 = 1_700_000_000_000
 const SESSION_ID = 'ses_b1_surface'
@@ -77,6 +79,69 @@ function seedTurns(folder: TranscriptFolder, marker: string, tag: string): void 
   folder.apply(events)
 }
 
+/** One settled Focus Turn with a mid-turn command between two canonical Works
+ * plus a late post-turn replay row: the composed binding must reveal exactly
+ * the node that really hides each target. */
+function seedFocusCommandTurn(folder: TranscriptFolder): void {
+  const events: SessionEvent[] = []
+  let seq = 0
+  const push = (type: string, data: Record<string, unknown>): void => {
+    events.push(ev(type, data, seq))
+    seq += 1
+  }
+  push('turn/start', { turn: 1 })
+  push('user/message', {
+    id: MessageId('surface-focus-u1'), role: 'user',
+    content: [{ type: 'text', text: 'run both focused stages' }], source: { kind: 'user' },
+  })
+  push('tool/call', { turn: 1, step: 0, callId: ToolCallId('surface-focus-a'), name: 'bash', arguments: JSON.stringify({ command: 'echo stage-a' }) })
+  push('tool/result', {
+    turn: 1, step: 0,
+    message: {
+      id: MessageId('surface-focus-ra'), role: 'tool', toolCallId: ToolCallId('surface-focus-a'),
+      content: [{ type: 'text', text: 'stage-a result' }], source: { kind: 'tool', callId: ToolCallId('surface-focus-a') },
+    },
+  })
+  push('command/run', { commandId: CommandId('surface-focus-cmd'), name: 'model', args: 'switch', source: { kind: 'user' } })
+  push('command/done', { commandId: CommandId('surface-focus-cmd'), kind: 'success', text: 'switched\nCOMMAND_DETAIL_MARKER' })
+  push('tool/call', { turn: 1, step: 1, callId: ToolCallId('surface-focus-b'), name: 'bash', arguments: JSON.stringify({ command: 'echo stage-b' }) })
+  push('tool/result', {
+    turn: 1, step: 1,
+    message: {
+      id: MessageId('surface-focus-rb'), role: 'tool', toolCallId: ToolCallId('surface-focus-b'),
+      content: [{ type: 'text', text: 'PROCESS_B_RESULT_MARKER' }], source: { kind: 'tool', callId: ToolCallId('surface-focus-b') },
+    },
+  })
+  push('assistant/message', {
+    turn: 1, step: 2,
+    message: {
+      id: MessageId('surface-focus-final'), role: 'assistant',
+      content: [{ type: 'text', text: 'the focused answer' }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+    stream: [],
+  })
+  push('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  // A newly materialized post-turn row: transcript evidence, never a Turn.
+  push('tool/result', {
+    turn: 1, step: 7,
+    message: {
+      id: MessageId('surface-focus-late'), role: 'tool', toolCallId: ToolCallId('surface-focus-late'),
+      content: [{ type: 'text', text: 'LATE_EVIDENCE_MARKER' }], source: { kind: 'tool', callId: ToolCallId('surface-focus-late') },
+    },
+  })
+  // A REAL standalone maintenance card after the final: no semantic turn, its
+  // own disclosure owner. The marker lives in the body, never in the head.
+  push('compaction/start', { compactionId: 'surface-focus-standalone', turn: null })
+  push('compaction/summary', {
+    compactionId: 'surface-focus-standalone',
+    summary: [{ type: 'text', text: 'STANDALONE_COMPOSED_MARKER' }],
+    shadowedSeqs: [0], shadowedTokenCount: 10,
+  })
+  push('compaction/end', { compactionId: 'surface-focus-standalone', turn: null })
+  folder.apply(events)
+}
+
 interface SurfaceHarness {
   readonly pane: TspPane
   readonly surface: ReturnType<typeof createSurfaceRuntime<never>>
@@ -100,6 +165,12 @@ interface SurfaceHarness {
 
 async function mountSurface(life: { after(fn: () => unknown): void }, options: {
   readonly remote?: boolean
+  readonly onCancel?: () => void
+  readonly sessionActivity?: () => 'idle' | 'working' | 'unknown'
+  /** The REAL presentation preset this mount commits (Focus cases need it). */
+  readonly preset?: DisplayState['preset']
+  /** A custom seed for the composed main Folder (defaults to `seedTurns`). */
+  readonly seed?: (folder: TranscriptFolder) => void
 } = {}): Promise<SurfaceHarness> {
   const pane = installTspPane({ composerActions: true, transcriptSearch: true })
   life.after(() => pane.restore())
@@ -108,7 +179,8 @@ async function mountSurface(life: { after(fn: () => unknown): void }, options: {
   const session: Session = connected
 
   let mainFolder = new TranscriptFolder()
-  seedTurns(mainFolder, MAIN_MARKER, 'main')
+  if (options.seed === undefined) seedTurns(mainFolder, MAIN_MARKER, 'main')
+  else options.seed(mainFolder)
   let statsFolder = new StatsFolder()
   let controller: TranscriptWindowController = new WindowController({ windowTurns: 20, stepTurns: 10 })
   let childFolder: TranscriptFolder | undefined
@@ -123,7 +195,7 @@ async function mountSurface(life: { after(fn: () => unknown): void }, options: {
         copyVisual: async () => true,
         requestExit: () => {},
         onFatal: (error) => { throw new Error(`the mount routed a fatal: ${String(error)}`) },
-        displayState: { preset: 'full' },
+        displayState: { preset: options.preset ?? 'full' },
       })
       mountedRenderer.bindStatusReader(statusReader)
       mountedRenderer.bindImages(imageBinding)
@@ -213,12 +285,14 @@ async function mountSurface(life: { after(fn: () => unknown): void }, options: {
     events: {
       onSubmit: () => {},
       onExit: () => {},
+      onCancel: options.onCancel,
+      sessionActivity: options.sessionActivity,
       shouldRememberInput: () => true,
     } as never,
     renderer: rendererMount,
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
-    displayState: { preset: 'full' },
+    displayState: { preset: options.preset ?? 'full' },
     historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
     readImage: () => Promise.reject(new Error('not exercised')),
     imageScope: () => undefined,
@@ -289,6 +363,129 @@ async function mountSurface(life: { after(fn: () => unknown): void }, options: {
 }
 
 const ALT_SHIFT_S = '\u001b[115;4u'
+const ESCAPE = '\u001b'
+
+/** One settled Focus Turn whose real Work carries a complete skill-catalog
+ * replacement between two genuine Process rows (the catalog marker is only
+ * reachable through the Work/Thought reveal). */
+function seedCatalogFocusTurn(folder: TranscriptFolder): void {
+  const events: SessionEvent[] = []
+  let seq = 0
+  const push = (type: string, data: Record<string, unknown>): void => {
+    events.push(ev(type, data, seq))
+    seq += 1
+  }
+  push('turn/start', { turn: 1 })
+  push('user/message', {
+    id: MessageId('surface-catalog-u1'), role: 'user',
+    content: [{ type: 'text', text: 'work with a catalog refresh' }], source: { kind: 'user' },
+  })
+  push('tool/call', { turn: 1, step: 0, callId: ToolCallId('surface-catalog-a'), name: 'read', arguments: '{}' })
+  push('tool/result', {
+    turn: 1, step: 0,
+    message: {
+      id: MessageId('surface-catalog-a-result'), role: 'tool', toolCallId: ToolCallId('surface-catalog-a'),
+      content: [{ type: 'text', text: 'PROCESS_A_RESULT_MARKER' }], source: { kind: 'tool', callId: ToolCallId('surface-catalog-a') },
+    },
+  })
+  push('user/message', {
+    id: MessageId('surface-catalog-update'), role: 'user',
+    content: [{ type: 'text', text: 'CATALOG_COMPOSED_MARKER complete replacement body' }],
+    source: { kind: 'skill-catalog', form: 'catalog', update: true, entries: [{ name: 'surface-skill', description: 'surface skill' }] },
+  })
+  push('tool/call', { turn: 1, step: 1, callId: ToolCallId('surface-catalog-b'), name: 'bash', arguments: JSON.stringify({ command: 'echo b' }) })
+  push('tool/result', {
+    turn: 1, step: 1,
+    message: {
+      id: MessageId('surface-catalog-b-result'), role: 'tool', toolCallId: ToolCallId('surface-catalog-b'),
+      content: [{ type: 'text', text: 'PROCESS_B_RESULT_MARKER' }], source: { kind: 'tool', callId: ToolCallId('surface-catalog-b') },
+    },
+  })
+  push('assistant/message', {
+    turn: 1, step: 2,
+    message: {
+      id: MessageId('surface-catalog-final'), role: 'assistant',
+      content: [{ type: 'text', text: 'the catalog turn finished' }], source: { kind: 'model', provider: 'scripted', model: 'scripted' },
+    },
+    stream: [],
+  })
+  push('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  folder.apply(events)
+}
+
+/** The PR1 pre-steer fence: a committed answer, then a same-turn steer whose
+ * real Work carries a complete catalog replacement. The catalog stays a raw,
+ * directly visible Context row in collapsed Focus even though canonical
+ * structure gives it the Work as its owner. */
+function seedFencedRawCatalogTurn(folder: TranscriptFolder): void {
+  const events: SessionEvent[] = []
+  let seq = 0
+  const push = (type: string, data: Record<string, unknown>): void => {
+    events.push(ev(type, data, seq))
+    seq += 1
+  }
+  push('turn/start', { turn: 1 })
+  push('step/start', { turn: 1, step: 1 })
+  push('user/message', {
+    id: MessageId('surface-fenced-u1'), role: 'user',
+    content: [{ type: 'text', text: 'start the fenced catalog turn' }], source: { kind: 'user' },
+  })
+  push('agent/inbox/spliced', {
+    target: 'next-step', start: 0, inserted: [{
+      id: MessageId('surface-fenced-steer'), role: 'user',
+      content: [{ type: 'text', text: 'fenced steer' }], source: { kind: 'user' },
+    }],
+  })
+  push('assistant/message', {
+    turn: 1, step: 1,
+    stream: [{ type: 'text-chunks', time0: T0 + 2_000, index: 0, dt: [], texts: ['answer A'] }],
+    message: {
+      id: MessageId('surface-fenced-answer-a'), role: 'assistant',
+      content: [{ type: 'text', text: 'answer A before the steer' }],
+      source: { kind: 'model', provider: 'scripted', model: 'scripted' },
+    },
+  })
+  push('step/end', { turn: 1, step: 1 })
+  push('agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] })
+  push('step/start', { turn: 1, step: 2 })
+  push('user/message', {
+    id: MessageId('surface-fenced-steer'), role: 'user',
+    content: [{ type: 'text', text: 'fenced steer' }], source: { kind: 'user' },
+  })
+  push('tool/call', { turn: 1, step: 2, callId: ToolCallId('surface-fenced-a'), name: 'read', arguments: '{}' })
+  push('tool/result', {
+    turn: 1, step: 2,
+    message: {
+      id: MessageId('surface-fenced-a-result'), role: 'tool', toolCallId: ToolCallId('surface-fenced-a'),
+      content: [{ type: 'text', text: 'FENCED_PROCESS_A_MARKER' }], source: { kind: 'tool', callId: ToolCallId('surface-fenced-a') },
+    },
+  })
+  push('user/message', {
+    id: MessageId('surface-fenced-catalog'), role: 'user',
+    content: [{ type: 'text', text: 'FENCED_RAW_CATALOG_MARKER complete replacement body' }],
+    source: { kind: 'skill-catalog', form: 'catalog', update: true, entries: [{ name: 'fenced-surface-skill', description: 'fenced surface skill' }] },
+  })
+  push('tool/call', { turn: 1, step: 2, callId: ToolCallId('surface-fenced-b'), name: 'bash', arguments: JSON.stringify({ command: 'echo b' }) })
+  push('tool/result', {
+    turn: 1, step: 2,
+    message: {
+      id: MessageId('surface-fenced-b-result'), role: 'tool', toolCallId: ToolCallId('surface-fenced-b'),
+      content: [{ type: 'text', text: 'FENCED_PROCESS_B_MARKER' }], source: { kind: 'tool', callId: ToolCallId('surface-fenced-b') },
+    },
+  })
+  push('assistant/message', {
+    turn: 1, step: 3,
+    message: {
+      id: MessageId('surface-fenced-final'), role: 'assistant',
+      content: [{ type: 'text', text: 'the fenced catalog turn finished' }],
+      source: { kind: 'model', provider: 'scripted', model: 'scripted' },
+    },
+    stream: [],
+  })
+  push('step/end', { turn: 1, step: 3 })
+  push('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  folder.apply(events)
+}
 
 test('the binding searches the SAME main Folder the repaint uses, with a complete-log coverage', async (t) => {
   const h = await mountSurface(t)
@@ -522,4 +719,216 @@ test('the renderer opens the card against the composed binding and searches the 
   const snapshot = h.binding().snapshot(MAIN_MARKER.toLowerCase())
   assert.equal(snapshot?.matches.length, 1,
     `the composed binding sees the seeded answer :: ${JSON.stringify({ texts: h.texts().slice(-8), matches: snapshot?.matches.length })}`)
+})
+
+test('Ctrl+C from Session Search cancels working activity without clearing the hidden draft', async (t) => {
+  let cancels = 0
+  const h = await mountSurface(t, {
+    sessionActivity: () => 'working',
+    onCancel: () => { cancels += 1 },
+  })
+  h.renderer().composer.setDraft('keep this draft')
+  await h.key(ALT_SHIFT_S)
+  await waitUntil('the search card painted',
+    () => h.texts().some(text => text.includes('Session Search')))
+  await h.key('\x03')
+  await waitUntil('the forwarded cancel reaches its owner', () => cancels === 1)
+  assert.equal(h.renderer().composer.getDraft(), 'keep this draft')
+  assert.equal(cancels, 1)
+})
+
+test('the composed Focus binding reveals only what each semantic hit really hides', async (t) => {
+  const ENTER = '\r'
+  const BACKSPACE = '\u007f'
+  const h = await mountSurface(t, { preset: 'focus', seed: seedFocusCommandTurn })
+  // The harness's initial publish can precede the renderer mount; repaint once
+  // so the REAL composed subject paints its transcript before the search.
+  h.surface.repaint()
+  const painted = (needle: string): boolean => h.texts().some(text => text.includes(needle))
+  await waitUntil('the composed transcript paints its one summary',
+    () => h.texts().join('\n').includes('Turn complete'))
+  const summaryCount = (): number => (h.texts().join('\n').match(/Turn complete/g) ?? []).length
+
+  assert.equal(painted('PROCESS_B_RESULT_MARKER'), false, 'precondition: the hidden Process body is folded')
+  assert.equal(painted('COMMAND_DETAIL_MARKER'), false, 'precondition: the command detail is folded')
+  assert.equal(summaryCount(), 1, 'precondition: one collapsed Focus summary')
+
+  await h.key(ALT_SHIFT_S)
+  await waitUntil('the search card painted', () => h.texts().some(text => text.includes('Session Search')))
+  let queryLength = 0
+  const query = async (next: string): Promise<void> => {
+    for (let index = 0; index < queryLength; index += 1) await h.key(BACKSPACE)
+    await waitUntil('the query clears', () => h.texts().some(text => /0 targets/u.test(text)))
+    for (const char of next) await h.key(char)
+    await waitUntil(`the ${next} target settles`, () => h.texts().some(text => /1\/1 targets/u.test(text)))
+    await h.key(ENTER)
+    queryLength = next.length
+  }
+
+  // (1) A command-detail hit opens the command card alone: the Thought stays
+  // collapsed (its hidden Process body never appears) and no second summary.
+  await query('command_detail_marker')
+  await waitUntil('the command detail opens', () => painted('COMMAND_DETAIL_MARKER'))
+  assert.equal(painted('PROCESS_B_RESULT_MARKER'), false, 'a command hit never opens the collapsed Thought')
+  assert.equal(summaryCount(), 1, 'a command hit never mints a second summary')
+
+  // (2) A hidden Process hit opens the ONE root and its canonical Work.
+  await query('process_b_result_marker')
+  await waitUntil('the hidden Process body opens through the one root', () => painted('PROCESS_B_RESULT_MARKER'))
+  assert.equal(summaryCount(), 1, 'the Process reveal paints exactly one summary')
+
+  // (3) Late replay evidence opens its own card and never mints a root.
+  await query('late_evidence_marker')
+  await waitUntil('the late replay body opens', () => painted('LATE_EVIDENCE_MARKER'))
+  assert.equal(painted('PROCESS_B_RESULT_MARKER'), false,
+    'late standalone evidence never opens the settled Turn Process')
+  assert.equal(summaryCount(), 1, 'late replay evidence mints no phantom summary')
+
+  // (4) A real turnless standalone compaction: the composed binding, the real
+  // Folder hit, the TSP mapper's card and the native reveal must all agree on
+  // the CARD's own root — never a synthetic Focus root.
+  const revealOpsBefore = h.pane.frames()
+    .flatMap(frame => frame.ops.filter(op => op[0] === 'reveal')).length
+  await query('standalone_composed_marker')
+  await waitUntil('the standalone compaction body opens', () => painted('STANDALONE_COMPOSED_MARKER'))
+  await waitUntil('the standalone reveal op arrives', () => h.pane.frames()
+    .flatMap(frame => frame.ops.filter(op => op[0] === 'reveal')).length > revealOpsBefore)
+  assert.equal(painted('PROCESS_B_RESULT_MARKER'), false,
+    'the standalone card hit never opens the collapsed Thought')
+  assert.equal(summaryCount(), 1, 'the standalone card mints no phantom summary')
+  const textOfNode = (node: WireNode): string => {
+    const own = typeof node.p.text === 'string' ? node.p.text : ''
+    return [own, ...(node.c ?? []).map(textOfNode)].join('\n')
+  }
+  const roots = foldWireNodes(h.pane.frames())
+  const revealOps = h.pane.frames()
+    .flatMap(frame => frame.ops.filter(op => op[0] === 'reveal'))
+    .map(op => String(op[1]))
+  const revealId = revealOps.at(-1)
+  assert.ok(revealId !== undefined, 'the navigation emitted a native reveal op')
+  const revealedRoot = roots.find(node => node.id === revealId)
+  assert.ok(revealedRoot !== undefined,
+    'the native reveal names a currently attached Main root')
+  assert.ok(roots.some(node => (node.id === revealId || node.id.startsWith(`${revealId}.`))
+    && textOfNode(node).includes('STANDALONE_COMPOSED_MARKER')),
+    'the revealed root actually owns the standalone card body')
+  assert.ok(!/(^|[.])focus/u.test(revealId),
+    'the reveal target is the card root, never a Focus/Thought root')
+
+  // The REAL dismiss (Esc through the seat) retracts the temporary grant; the
+  // two real roots and the one summary stay untouched.
+  await h.key(ESCAPE)
+  await waitUntil('the standalone card detail retracts on dismiss',
+    () => !painted('STANDALONE_COMPOSED_MARKER'))
+  assert.equal(painted('PROCESS_B_RESULT_MARKER'), false,
+    'dismissing the standalone hit keeps the Thought collapsed')
+  assert.equal(summaryCount(), 1, 'dismissing the standalone hit mints no summary')
+})
+
+
+test('the composed Focus binding keeps a raw post-fence catalog card-owned across real root transitions', async (t) => {
+  const ENTER = '\r'
+  const ESCAPE = '\u001b'
+  const CATALOG = 'FENCED_RAW_CATALOG_MARKER'
+  const PROCESS = 'FENCED_PROCESS_B_MARKER'
+  const h = await mountSurface(t, { preset: 'focus', seed: seedFencedRawCatalogTurn })
+  h.surface.repaint()
+  const textOfNode = (node: WireNode): string => {
+    const own = typeof node.p.text === 'string' ? node.p.text : ''
+    return [own, ...(node.c ?? []).map(textOfNode)].join('\n')
+  }
+  const nodes = (): WireNode[] => foldWireNodes(h.pane.frames())
+  const painted = (needle: string): boolean => h.texts().some(text => text.includes(needle))
+  const summaryCount = (): number => (h.texts().join('\n').match(/Turn complete/g) ?? []).length
+  await waitUntil('the fenced transcript paints its one summary',
+    () => h.texts().join('\n').includes('Turn complete'))
+  assert.equal(painted(CATALOG), false, 'precondition: the catalog body is folded behind its own card')
+  const rawCard = nodes().find(node => node.k === 'section' && node.p.head === 'skill-catalog')
+  assert.ok(rawCard !== undefined && rawCard.p.collapsed === true,
+    'precondition: the raw Context card is visible and folded')
+  assert.equal(painted(PROCESS), false, 'precondition: the Work body is folded')
+  assert.equal(summaryCount(), 1)
+
+  // The root stays collapsed: the raw card is visible on its own and no Work
+  // container exists yet. The search must not mint one for the visible target.
+  await h.key(ALT_SHIFT_S)
+  await waitUntil('the search card painted', () => h.texts().some(text => text.includes('Session Search')))
+  for (let index = 0; index < 'fenced_raw_catalog_marker'.length; index += 1) await h.key('fenced_raw_catalog_marker'[index]!)
+  await waitUntil('the catalog target settles', () => h.texts().some(text => /1\/1 targets/u.test(text)))
+  await h.key(ENTER)
+  await waitUntil('the raw catalog card body opens', () => painted(CATALOG))
+  assert.equal(summaryCount(), 1, 'the raw catalog hit paints exactly one Focus summary')
+  assert.equal(painted(PROCESS), false,
+    'the raw visible card must not borrow the canonical Work to full-reveal its Process')
+
+  assert.ok(nodes().some(node => textOfNode(node).includes(CATALOG)), 'the raw catalog body is exported by an attached native node')
+  assert.equal(nodes().some(node => node.k === 'section' && /work/u.test(node.id)), false,
+    'the raw visible card never mints a Work disclosure owner')
+
+  // The SAME active search: open the exact real Thought root through the native
+  // toggle route, then close it again. The raw card must become Work/card-owned
+  // while the root is open, and return to card-only ownership after the close.
+  const root = nodes().find(node => node.k === 'section' && /focus/u.test(node.id))
+  assert.ok(root !== undefined, 'the real Focus root is observable')
+  h.pane.event({ ev: 'toggle', sf: 's1', id: root.id, collapsed: false, key: root.id.slice(root.id.lastIndexOf('.') + 1), raw: {} })
+  await waitUntil('the exact real root opens with the search active',
+    () => nodes().some(node => node.id === root.id && node.p.collapsed === false))
+  await waitUntil('the catalog body survives the real root transition', () => painted(CATALOG))
+  assert.ok(nodes().some(node => node.k === 'section' && /work/u.test(node.id)),
+    'opening the real root materializes the catalog Work owner')
+  assert.equal(summaryCount(), 1, 'opening the real root keeps one Focus summary')
+
+  h.pane.event({ ev: 'toggle', sf: 's1', id: root.id, collapsed: true, key: root.id.slice(root.id.lastIndexOf('.') + 1), raw: {} })
+  await waitUntil('the same real root closes with the search active',
+    () => nodes().some(node => node.id === root.id && node.p.collapsed === true))
+  await waitUntil('the raw card body remains after the root closes', () => painted(CATALOG))
+  assert.equal(nodes().some(node => node.k === 'section' && /work/u.test(node.id)), false,
+    'closing the root returns the target to card-only ownership')
+  assert.equal(summaryCount(), 1, 'closing the real root mints no summary')
+
+  await h.key(ESCAPE)
+  await waitUntil('the raw catalog retracts on dismiss', () => !painted(CATALOG))
+  assert.equal(painted(PROCESS), false, 'dismissing the raw card opens no Work body')
+  assert.equal(summaryCount(), 1, 'dismissing the raw card mints no summary')
+})
+
+test('the composed Focus binding reveals a carried complete catalog through its one root and retracts on dismiss', async (t) => {
+  const ENTER = '\r'
+  const BACKSPACE = '\u007f'
+  const h = await mountSurface(t, { preset: 'focus', seed: seedCatalogFocusTurn })
+  h.surface.repaint()
+  const painted = (needle: string): boolean => h.texts().some(text => text.includes(needle))
+  const summaryCount = (): number => (h.texts().join('\n').match(/Turn complete/g) ?? []).length
+  await waitUntil('the composed catalog transcript paints its one summary',
+    () => h.texts().join('\n').includes('Turn complete'))
+  assert.equal(painted('CATALOG_COMPOSED_MARKER'), false, 'precondition: the carried catalog is folded')
+  assert.equal(painted('PROCESS_B_RESULT_MARKER'), false, 'precondition: the second Process body is folded')
+  assert.equal(summaryCount(), 1, 'precondition: one collapsed Focus summary')
+
+  await h.key(ALT_SHIFT_S)
+  await waitUntil('the search card painted', () => h.texts().some(text => text.includes('Session Search')))
+  const query = async (next: string): Promise<void> => {
+    for (let index = 0; index < next.length; index += 1) await h.key(next[index]!)
+    await waitUntil(`the ${next} target settles`, () => h.texts().some(text => /1\/1 targets/u.test(text)))
+    await h.key(ENTER)
+  }
+  await query('catalog_composed_marker')
+  await waitUntil('the carried catalog body opens through its one root', () => painted('CATALOG_COMPOSED_MARKER'))
+  assert.equal(summaryCount(), 1, 'the catalog hit paints exactly one Focus summary')
+  assert.equal(painted('PROCESS_B_RESULT_MARKER'), false, 'the catalog hit opens no unrelated Process body')
+
+  const live = foldWireNodes(h.pane.frames())
+  const textOfNode = (node: WireNode): string => {
+    const own = typeof node.p.text === 'string' ? node.p.text : ''
+    return [own, ...(node.c ?? []).map(textOfNode)].join('\n')
+  }
+  const markerNodes = live.filter(node => textOfNode(node).includes('CATALOG_COMPOSED_MARKER'))
+  assert.ok(markerNodes.length > 0, 'the carried catalog body is painted by an attached native node')
+  assert.ok(markerNodes.some(node => /focus/u.test(node.id)),
+    `the catalog body belongs to the existing Focus root, not a standalone card: ${markerNodes.map(node => node.id).join(', ')}`)
+
+  await h.key(ESCAPE)
+  await waitUntil('the carried catalog retracts on dismiss', () => !painted('CATALOG_COMPOSED_MARKER'))
+  assert.equal(painted('PROCESS_B_RESULT_MARKER'), false, 'dismissing the catalog keeps the Thought collapsed')
+  assert.equal(summaryCount(), 1, 'dismissing the catalog mints no summary')
 })

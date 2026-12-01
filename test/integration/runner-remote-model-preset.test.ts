@@ -21,7 +21,7 @@ import test from 'node:test'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import { mountRemotePresentationHost, mountRemoteRunner } from '../app/runner-remote-presentation.test.ts'
+import { mountRemotePresentationHost, mountRemoteRunner, launchProof } from '../support/runner-remote-presentation-fixture.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
 
 type Append = (type: string, data: unknown, options?: { surfaceOp?: 'append' }) => void
@@ -158,9 +158,10 @@ test('the Remote /preset picker reads blankness + current from the official proj
   submit(fixture.runnerApp(), '/preset')
   // A BLANK resumed session opens the roster (never the started-session
   // refusal): the current preset row is marked with the projection's value.
-  await waitFor('the preset roster opened on the blank session', () => {
+  await waitFor('the preset roster opened with the projection-owned current chip', () => {
     const text = fixture.vt.getViewport().join('\n')
     return text.includes('m3-4-pr2-preset') && text.includes('m3-4-pr5-alt-preset')
+      && text.includes('[current]')
   }, 15_000)
   // The state chip lives in the row's own value slot (rollout PR5b moved it
   // out of the selected row's description block): the selected row's `>` and
@@ -168,9 +169,8 @@ test('the Remote /preset picker reads blankness + current from the official proj
   const lines = fixture.vt.getViewport().join('\n').split('\n').map(line => line.replace(/\x1b\[[0-9;]*m/g, ''))
   const selectedRow = lines.findIndex(line => line.includes('> ') && line.includes('m3-4-pr2-preset'))
   assert.ok(selectedRow !== -1, 'the recorded preset is the picker\'s selected row')
-  const context = lines.slice(selectedRow, selectedRow + 4).join('\n')
-  assert.ok(context.includes('[current]'),
-    'the projection-owned preset row carries the current chip')
+  assert.ok(lines.some(line => line.includes('m3-4-pr2-preset') && line.includes('[current]')),
+    `the projection-owned preset row carries the current chip:\n${lines.join('\n')}`)
   assert.equal(fixture.override.presentation.sessionFacts.sessionStatus(mainId)?.preset, hostPreset,
     'the official agentPreset projection carries the recorded preset')
 })
@@ -288,6 +288,301 @@ test('a STARTED resumed session keeps its recorded preset (no mutation, warning 
   const materialAfter = sessionEvents(seedHost.ctx, mainId).filter(event => event.type !== 'session/title').map(event => event.type).join(',')
   assert.equal(materialAfter, before,
     'no durable session events beyond the seeded rows (no launch-preset write reached the log)')
+})
+
+test('a true sessionless Remote default save stays owned while the picker closes, refuses a duplicate, and bounds /new only until it settles', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-sessionless-default-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let creates = 0
+  let saveCalls = 0
+  let saveSettled = false
+  let saveOutcome: { readonly kind: string } | undefined
+  let pendingSelection: { readonly provider: string; readonly model: string } | undefined
+  let releaseSave!: () => void
+  const heldSave = new Promise<void>((resolve) => { releaseSave = resolve })
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          creates += 1
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        // The REAL Remote default-write adapter boundary: hold its own settlement
+        // (the caller's tracked raw promise) so the UI/new-create policy is
+        // observed against a genuinely unsettled write.
+        const models = aggregate.selected.backend.catalog.models
+        const origSave = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
+          saveCalls += 1
+          pendingSelection = selection as { readonly provider: string; readonly model: string }
+          await heldSave
+          try {
+            const outcome = await origSave.call(this, selection)
+            saveOutcome = outcome as { readonly kind: string }
+            return outcome
+          } finally {
+            saveSettled = true
+          }
+        }
+        life.defer(() => { models.saveDefaultSelection = origSave })
+      },
+    })
+    const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    /** The REAL painted sessionless Footer marker for the pending Alt choice,
+     *  not a copy of the adapter argument: the status owner derives this from
+     *  the DefaultIntentTracker plus the separate default-write barrier. */
+    const pendingFooterMarker = (): boolean =>
+      plain().includes('smoke/smoke-alt') && plain().includes('(selecting…)')
+    await waitFor('the sessionless composer is mounted', () => plain().includes('❯'), 20_000)
+    // 1. A true sessionless Save default: one dispatched raw write, then the
+    //    presentation may close (dismissal is not cancellation).
+    submit(fixture.runnerApp(), '/model')
+    await waitFor('the sessionless full model picker hydrated', () =>
+      plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+    // Select the DISTINGUISHABLE second row (Alt Model) so the final
+    // authoritative Session model can refute an optimistic pending draft.
+    fixture.vt.sendInput('\x1b[B')
+    fixture.vt.sendInput('\r')
+    await waitFor('the sessionless save is painted as Selecting… with the Close action', () =>
+      plain().includes('Selecting') && plain().includes('Close [Esc]'), 20_000)
+    assert.equal(saveCalls, 1)
+    assert.deepEqual(pendingSelection, { provider: 'smoke', model: 'smoke-alt' },
+      'the pending default intent is the distinguishable selected model')
+    fixture.vt.sendInput('\x1b')
+    await waitFor('Esc closed the pending presentation', () => plain().includes('Selecting') === false, 20_000)
+    assert.equal(saveCalls, 1, 'closing the panel never cancels or re-dispatches the raw write')
+    assert.equal(saveSettled, false, 'the owned raw intent/write survives Esc; only presentation was dismissed')
+    assert.equal(pendingFooterMarker(), true,
+      `the painted sessionless Footer keeps the pending Alt marker after Esc:\n${plain()}`)
+
+    // 2. Reopening is a browse: a second Save default is refused BEFORE any token
+    //    or dispatch while the SAME runner still holds the raw write.
+    submit(fixture.runnerApp(), '/model')
+    await waitFor('the reopened picker hydrated while the save is pending', () =>
+      plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+    fixture.vt.sendInput('\r')
+    await waitFor('the duplicate save is refused with the pending notice', () =>
+      plain().includes('A model default save is still pending'), 20_000)
+    assert.equal(saveCalls, 1, 'no second default write was dispatched')
+    // The refused panel retires so the explanation is really visible; the
+    // original raw write and its pending fact are untouched.
+    await waitFor('the refused panel retired to reveal the notice', () => plain().includes('Smoke Model') === false, 20_000)
+    assert.equal(pendingFooterMarker(), true,
+      `the painted Footer keeps the pending Alt marker after the duplicate refusal:\n${plain()}`)
+
+    // 3. `/new` while the raw write is still pending: ONE bounded pre-dispatch
+    //    refusal, zero official creates, and no workspace chooser.
+    submit(fixture.runnerApp(), '/new')
+    await waitFor('the bounded /new refusal states the pre-dispatch fact', () =>
+      plain().includes('Model default save is still pending — new session was not created'), 25_000)
+    assert.equal(creates, 0, 'the bounded refusal dispatched no Session create')
+    assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0)
+    assert.equal(saveCalls, 1, 'the deadline never aborts or re-dispatches the raw save')
+    assert.equal(saveSettled, false, 'the owned raw intent/write survives the /new timeout')
+    assert.equal(pendingFooterMarker(), true,
+      `the painted Footer keeps the pending Alt marker after the bounded /new refusal:\n${plain()}`)
+    assert.equal(plain().includes('Choose a Host workspace'), false, 'the timeout opens no workspace chooser')
+
+    // 4. Release the real write; the fresh create then succeeds exactly once, and
+    //    a picker left open is retired at that first publication.
+    releaseSave()
+    // `saveCalls === 1` was already true before the release; wait for the REAL
+    // Remote adapter call to settle (it may legitimately return an unsupported
+    // outcome in this fixture — the contract under test is the raw ownership).
+    await waitFor('the released Remote default write settles at the adapter', () => saveSettled, 20_000)
+    submit(fixture.runnerApp(), '/model')
+    await waitFor('the picker reopens after the save settled', () =>
+      plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+    submit(fixture.runnerApp(), '/new')
+    let actualId: string | undefined
+    await waitFor('the fresh Session is published and bound exactly once', () => {
+      const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+      if (created === undefined) return false
+      actualId = created
+      return fixture.aggregate.wire.client.sessions.binding(SessionId(created)) !== undefined
+    }, 25_000)
+    await waitFor('the first publication retired the open model picker', () =>
+      plain().includes('Smoke Model') === false, 20_000)
+    assert.equal(creates, 1, 'exactly one create was dispatched')
+    assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 1)
+    assert.ok(actualId !== undefined)
+    assert.equal(saveCalls, 1, 'no automatic retry or extra default write')
+    assert.equal(saveSettled, true, 'the held raw write settled at the real Remote adapter')
+    const agent = host.ctx.agents.get(SessionId(actualId!)) as unknown as {
+      model: { current(): { provider: string; model: string } }
+    }
+    assert.ok(agent, 'the activated Session has a live Agent')
+    const authoritative = agent.model.current()
+    if (saveOutcome?.kind === 'committed') {
+      assert.deepEqual({ provider: authoritative.provider, model: authoritative.model }, pendingSelection,
+        'a committed default is the new Session\'s authoritative model')
+    } else {
+      assert.deepEqual({ provider: authoritative.provider, model: authoritative.model },
+        { provider: 'smoke', model: 'smoke' },
+        `a ${saveOutcome?.kind ?? 'non-committed'} default leaves the authoritative Host launch model, never the optimistic draft`)
+    }
+  } finally {
+    releaseSave()
+  }
+})
+
+test('an existing Session resume while a sessionless default save is held does not consume or wait on that raw write', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-held-resume-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const seedId = 'rbs-3-held-resume'
+  await host.harness.create(SessionId(seedId), undefined, { cwd: host.anchorDir })
+  let saveCalls = 0
+  let saveSettled = false
+  let releaseSave!: () => void
+  const heldSave = new Promise<void>((resolve) => { releaseSave = resolve })
+  t.after(() => releaseSave())
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const models = aggregate.selected.backend.catalog.models
+        const origSave = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
+          saveCalls += 1
+          await heldSave
+          try {
+            return await origSave.call(this, selection)
+          } finally {
+            saveSettled = true
+          }
+        }
+        life.defer(() => { models.saveDefaultSelection = origSave })
+      },
+    })
+    const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    await waitFor('the sessionless composer is mounted', () => plain().includes('❯'), 20_000)
+    submit(fixture.runnerApp(), '/model')
+    await waitFor('the sessionless picker hydrated', () =>
+      plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+    fixture.vt.sendInput('\r')
+    await waitFor('the default save is dispatched and pending', () =>
+      plain().includes('Selecting') && plain().includes('Close [Esc]'), 20_000)
+    assert.equal(saveCalls, 1)
+    fixture.vt.sendInput('\x1b')
+    await waitFor('the pending presentation closed', () => plain().includes('Selecting') === false, 20_000)
+
+    // An EXISTING Session resume is independent of the global-default write:
+    // it must open while the raw save is still unsettled.
+    submit(fixture.runnerApp(), `/resume ${seedId}`)
+    await waitFor('the existing Session opens while the default save is still held', () =>
+      fixture.aggregate.wire.client.sessions.binding(SessionId(seedId)) !== undefined, 20_000)
+    assert.equal(saveSettled, false, 'Resume neither consumed nor waited on the raw default write')
+    assert.equal(saveCalls, 1, 'Resume never re-dispatched the held default write')
+    assert.equal(plain().includes('A model default save is still pending'), false,
+      'Resume is not refused by the sessionless default-write barrier')
+    await waitFor('the resumed Session is painted', () => plain().includes('❯'), 20_000)
+  } finally {
+    releaseSave()
+    if (saveCalls > 0) await waitFor('the held save settles during teardown', () => saveSettled, 20_000)
+  }
+})
+
+test('a first input that joins a held default save refuses pre-dispatch, restores the draft, then creates once after release', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-sessionless-input-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let creates = 0
+  let saveCalls = 0
+  let saveSettled = false
+  let releaseSave!: () => void
+  const heldSave = new Promise<void>((resolve) => { releaseSave = resolve })
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          creates += 1
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origSave = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
+          saveCalls += 1
+          await heldSave
+          try {
+            return await origSave.call(this, selection)
+          } finally {
+            saveSettled = true
+          }
+        }
+        life.defer(() => { models.saveDefaultSelection = origSave })
+      },
+    })
+    const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    const app = fixture.runnerApp() as unknown as {
+      setDraft(text: string): void
+      submitDraft(): void
+      getDraft(): string
+    }
+    await waitFor('the sessionless composer is mounted', () => plain().includes('❯'), 20_000)
+    submit(fixture.runnerApp(), '/model')
+    await waitFor('the sessionless picker hydrated', () => plain().includes('Smoke Model'), 20_000)
+    fixture.vt.sendInput('\r')
+    await waitFor('the default save is pending', () => plain().includes('Selecting'), 20_000)
+    assert.equal(saveCalls, 1)
+    fixture.vt.sendInput('\x1b')
+    await waitFor('the pending picker closed by Esc', () => plain().includes('Selecting') === false, 20_000)
+
+    // The FIRST user input triggers the Remote first-owner activation, which
+    // awaits the SAME barrier: the bounded deadline is a pre-dispatch refusal.
+    app.setDraft('first activation prompt')
+    app.submitDraft()
+    await waitFor('the bounded first-input refusal is stated', () =>
+      plain().includes('Model default save is still pending — new session was not created'), 25_000)
+    assert.equal(creates, 0, 'the refused activation dispatched no Session create')
+    assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0)
+    assert.equal(saveCalls, 1, 'the deadline never aborts or re-dispatches the raw save')
+    assert.equal(app.getDraft(), 'first activation prompt', 'the refused input restores its original draft')
+    assert.equal(plain().includes('Choose a Host workspace'), false, 'the timeout opens no workspace chooser')
+
+    releaseSave()
+    await waitFor('the released Remote default write settles at the adapter', () => saveSettled, 20_000)
+    app.submitDraft()
+    let actualId: string | undefined
+    await waitFor('the second input creates one Session and delivers the draft', () => {
+      const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+      if (created === undefined) return false
+      actualId = created
+      return sessionEvents(host.ctx, created).some(event =>
+        event.type === 'user/message' && JSON.stringify(event.data).includes('first activation prompt'))
+    }, 25_000)
+    assert.equal(creates, 1, 'exactly one create after the raw save settled')
+    assert.equal(saveCalls, 1)
+    assert.ok(actualId !== undefined)
+  } finally {
+    releaseSave()
+  }
 })
 
 /** The lifecycle helper every test here uses. */
@@ -468,6 +763,13 @@ test('a /model directory read pending across a session replacement never hydrate
     fixture.override.presentation.sessionFacts.sessionStatus(mainB)?.model?.model === 'smoke-alt', 15_000)
   await waitFor('the visible owner became B (A-only transcript content retired)', () =>
     frame().includes('model fence answer A') === false, 20_000)
+  // The SYNCHRONOUS publication commit retires A's stale picker before any
+  // post-commit await: the panel must be gone BEFORE the parked directory read
+  // is released. This separates the publication fence from a read-settle close.
+  await waitFor('the stale /model panel retired at publication (before the read settles)', () =>
+    frame().includes('Loading models') === false && frame().includes('Models') === false, 15_000)
+  assert.equal(catalogSettled, false,
+    'the stale panel retirement happened before the parked directory read settled')
   // Release the old subject's directory read and let the OWNED workflow
   // settle (success or typed failure — never a fabricated empty directory).
   const release = releaseCatalog
