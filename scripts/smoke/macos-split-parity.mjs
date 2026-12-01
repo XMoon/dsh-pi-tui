@@ -15,8 +15,9 @@
  *   A14 the Client launch directory becomes the Host Workspace through the
  *       Host-owned authenticated object observation and the official
  *       Workspace Controller; the durable Session header carries that cwd.
- *   A16 a renamed+recreated launch path is `unverified`: no Session log is
- *       created and the surface stays unselected.
+ *   A16 a normal launch prepares the first-owner Session for the verified
+ *       automatic Workspace; a renamed+recreated launch path reuses that
+ *       confirmed Workspace Session without creating a second one.
  *   A20 the workspace-object route refuses an unauthenticated request.
  *   no-TTY the public daemon selector fails closed before any Host side effect.
  *   P01/P02/P03/P04/P05/P06/P07/P09 the public macOS daemon management
@@ -225,10 +226,13 @@ async function waitFrameText(session, needle, label, timeoutMs = TIMEOUTS.mount)
   }
 }
 
-/** The real TUI paints its composer placeholder only after the surface is
- *  mounted and able to accept input; typing before this loses the keystrokes. */
+/** The real TUI paints its composer prompt only after the surface is mounted
+ *  and able to accept input; typing before this loses the keystrokes. A cold
+ *  Client may prepare a blank Workspace Session, so the sessionless Welcome
+ *  placeholder is not a universal readiness signal; the painted composer
+ *  prompt is. */
 async function waitComposer(session, label) {
-  return await waitFrameText(session, 'type a message', `${label} composer ready`, TIMEOUTS.mount)
+  return await waitFrameText(session, '❯', `${label} composer ready`, TIMEOUTS.mount)
 }
 
 // ── isolated installation ───────────────────────────────────────────────────
@@ -960,46 +964,41 @@ async function runScene({ installation, workRoot, report }) {
   assert(!/"device"|"inode"/u.test(routeBytes), 'A20: the refused route leaked a directory object')
   report.rows.push({ id: 'A20', status: 'PASS', unauthenticatedStatus: routeResponse.status })
 
-  // ── A16: a renamed+recreated launch path is unverified ──────────────────
+  // ── A16: a prepared launch Session is not duplicated by a renamed path ──
+  const sessionsBeforeD = new Set(sessionDirs(dshHome).map(session => session.sessionId))
   const d = start({ name: 'd', cwd: projectRename, installation, backend: 'daemon' })
   await waitPainted(d, 'A16 Client D')
   await waitComposer(d, 'A16')
+  // RBS-2: a normal public daemon launch with a verified automatic Workspace
+  // prepares the first-owner Session before the first message. Observe that
+  // committed owner, then change the launch path; the confirmed Workspace
+  // Session must be reused rather than duplicated.
+  const preparedD = await waitFor(() => {
+    return sessionDirs(dshHome).find(session => !sessionsBeforeD.has(session.sessionId))
+  }, 'A16 prepared launch Session', TIMEOUTS.turn)
+  const preparedHeader = hostSessionHeader(dshHome, preparedD.sessionId)
+  assert(preparedHeader !== undefined, 'A16: the prepared Session has no header')
+  assert(realpathSync(preparedHeader.cwd) === realpathSync(projectRename),
+    `A16: the prepared Session cwd ${JSON.stringify(preparedHeader.cwd)} is not the launch directory ${JSON.stringify(projectRename)}`)
   renameSync(projectRename, `${projectRename}.old`)
   mkdirSync(projectRename)
   const logsBefore = hostSessionLogCount(dshHome)
   sendKeys(d, 'renamed workspace must not create a session', 'A16 prompt')
-  // The revoked automatic proof routes the surface to the EXISTING Workspace
-  // Browser and creates nothing. The recreated path may already own a Workspace
-  // record from the pre-rename mount-time proposal; the refusal sink under test
-  // is that the new inode never receives a Session and the surface is
-  // unselected (no auto proposal survives the rename).
-  let lastA16Frame = ''
-  let browser
-  try {
-    browser = await waitFor(() => {
-      if (!tmuxSessionExists(d)) throw new SplitSmokeAssertionError('A16: the tmux session exited instead of opening the Workspace Browser')
-      lastA16Frame = tmuxCapture(d, 'A16 Workspace Browser capture')
-      return lastA16Frame.includes('Sessions') && lastA16Frame.includes('Add directory') ? lastA16Frame : undefined
-    }, 'A16 unselected Workspace Browser', TIMEOUTS.negativeWindow)
-  } catch (error) {
-    throw new SplitSmokeAssertionError(`${error instanceof Error ? error.message : String(error)}; last painted frame: ${lastA16Frame.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(-1600)}`)
-  }
-  if (browser.includes('project-rename')) {
-    assert(/project-rename · 0/u.test(browser),
-      `A16: the recreated launch path received a Session: ${browser.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(-1200)}`)
-  }
-  await sleep(1_000)
+  await waitFor(() => (sessionHasText(dshHome, preparedD.sessionId, 'renamed workspace must not create a session') ? true : undefined),
+    'A16 prepared Session submit', TIMEOUTS.turn)
   assert(hostSessionLogCount(dshHome) === logsBefore,
-    `A16: the renamed launch path created a Session (${String(logsBefore)} -> ${String(hostSessionLogCount(dshHome))})`)
-  const leakedPrompt = sessionDirs(dshHome).find(session => sessionHasText(dshHome, session.sessionId, 'renamed workspace must not create a session'))
-  assert(leakedPrompt === undefined, `A16: the refused prompt reached a durable Session (${String(leakedPrompt?.sessionId)})`)
-  // Teardown of the negative scene: its evidence is already settled, so this
-  // uses the Client's ordinary SIGTERM stop path instead of typing into an
-  // overlay-closed editor. A05 owns the real `/exit` contract.
+    `A16: the renamed launch path created a second Session (${String(logsBefore)} -> ${String(hostSessionLogCount(dshHome))})`)
+  const promptSessions = sessionDirs(dshHome)
+    .filter(session => sessionHasText(dshHome, session.sessionId, 'renamed workspace must not create a session'))
+  assert(promptSessions.length === 1 && promptSessions[0]?.sessionId === preparedD.sessionId,
+    `A16: the prompt left the prepared Session (${promptSessions.map(session => session.sessionId).join(', ') || 'none'})`)
+  // Teardown: the prepared session's evidence is settled, so this uses the
+  // Client's ordinary SIGTERM stop path instead of typing into an overlay.
+  // A05 owns the real `/exit` contract.
   const clientD = await waitClientOfSession(d, workRoot, 'A16 Client D')
   try { process.kill(clientD.pid, 'SIGTERM') } catch { /* already gone */ }
   await waitFor(() => (!tmuxSessionExists(d) ? true : undefined), 'A16 Client D exits', TIMEOUTS.exit)
-  report.rows.push({ id: 'A16', status: 'PASS', durableSessionLogs: logsBefore, surface: 'workspace-browser-unselected' })
+  report.rows.push({ id: 'A16', status: 'PASS', durableSessionLogs: logsBefore, surface: 'prepared-session-reused', preparedSessionId: preparedD.sessionId })
 
   // ── A05: Client A exits; the Host and B survive ─────────────────────────
   sendKeys(a, '/exit', 'A05 exit A')
@@ -1946,13 +1945,25 @@ async function runD2AcpScene({ installation, workRoot, report, start, projectA, 
   const badCwd = await connNew.request(4, 'session/new', { cwd: 'relative/path', mcpServers: [] })
   assert(badCwd?.error?.code === -32602 && badCwd?.error?.data?.code === 'LOCAL_ACP_VIEW_INVALID_REQUEST',
     `M06: a relative cwd must be LOCAL_ACP_VIEW_INVALID_REQUEST (got ${JSON.stringify(badCwd?.error ?? badCwd?.result)})`)
-  const badMcp = await connNew.request(5, 'session/new', {
+  // A valid stdio declaration is admitted and started; a server that exits
+  // before initialize is the documented start failure, never a shape error.
+  const failedMcp = await connNew.request(5, 'session/new', {
     cwd: acpWorkspaceReal,
     mcpServers: [{ name: 'd2acp-mcp', command: '/bin/true', args: [], env: [] }],
   })
-  assert(badMcp?.error?.code === -32602 && badMcp?.error?.data?.code === 'LOCAL_ACP_VIEW_INVALID_REQUEST',
-    `M06: non-empty mcpServers must be LOCAL_ACP_VIEW_INVALID_REQUEST (got ${JSON.stringify(badMcp?.error ?? badMcp?.result)})`)
-  const promptAfterClose = await connNew.request(6, 'session/prompt', {
+  assert(failedMcp?.error?.code === -32603
+    && failedMcp?.error?.data?.code === 'LOCAL_ACP_MCP_START_FAILED'
+    && typeof failedMcp?.error?.data?.sessionId === 'string',
+    `M06: a failing MCP server must be LOCAL_ACP_MCP_START_FAILED (got ${JSON.stringify(failedMcp?.error ?? failedMcp?.result)})`)
+  // An invalid declaration shape is still refused before any Host effect.
+  const invalidMcp = await connNew.request(6, 'session/new', {
+    cwd: acpWorkspaceReal,
+    mcpServers: [{ name: 'd2acp-mcp', command: 'relative/tool', args: [], env: [] }],
+  })
+  assert(invalidMcp?.error?.code === -32602
+    && invalidMcp?.error?.data?.code === 'LOCAL_ACP_MCP_INVALID_DECLARATION',
+    `M06: an invalid MCP declaration must be LOCAL_ACP_MCP_INVALID_DECLARATION (got ${JSON.stringify(invalidMcp?.error ?? invalidMcp?.result)})`)
+  const promptAfterClose = await connNew.request(7, 'session/prompt', {
     sessionId: sessionB,
     prompt: [{ type: 'text', text: 'must not dispatch' }],
   })
@@ -1976,6 +1987,7 @@ async function runD2AcpScene({ installation, workRoot, report, start, projectA, 
     closeReleasesViewOnly: true,
     resumableAfterClose: true,
     invalidCwdRejected: true,
+    failedMcpStartReported: 'LOCAL_ACP_MCP_START_FAILED',
     invalidMcpRejected: true,
     detachedPromptRejected: 'LOCAL_ACP_VIEW_NOT_OWNED',
   })
