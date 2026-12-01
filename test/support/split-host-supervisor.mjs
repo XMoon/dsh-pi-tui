@@ -5169,6 +5169,7 @@ async function handleStartHost(message) {
       }
       env.C1_SCENARIO = c1Selector
       env.C1_WORK_ROOT = workloadRoot
+      env.SPLIT_PROCESS_PROMPT_EVIDENCE = processC1Work.promptEvidencePath
       if (scenario === 'web-provider-settings') {
         // The fixture seeds the official rc.2 sections and stores the unique
         // non-functional credential through the official services. The endpoint
@@ -5594,6 +5595,7 @@ async function handleStartHost(message) {
     webChangesNonce: handle.webChangesNonce ?? null,
     hostBirth: handle.birth ?? null,
     hostStarttime: handle.starttime ?? null,
+    promptEvidencePath: processC1Work?.promptEvidencePath ?? null,
     buildId: handle.buildId,
     scopeId: expectedScopeId,
     pgid: hostPgid(handle),
@@ -5834,7 +5836,7 @@ const WEB_BROWSER_ACTION_FIELDS = new Map([
   ['approval-answer', new Set(['button'])],
   ['plugin-inventory', new Set()],
   ['message-feedback', new Set()],
-  ['reference', new Set(['sessionId', 'marker'])],
+  ['reference', new Set(['sessionId', 'candidateSessionId', 'marker'])],
   ['welcome', new Set(['theme', 'acknowledge'])],
   ['appearance-theme', new Set(['theme'])],
   ['theme-read', new Set()],

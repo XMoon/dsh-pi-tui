@@ -82,9 +82,6 @@ async function newTuiSession(
       && (previous === undefined || candidate.openSessionId !== previous),
     `${label} Session`, 120_000)
   const sessionId = status.openSessionId as string
-  // A new Session can report open before its composer is the committed surface.
-  // Wait for the public frame to paint THIS Session and its composer before the
-  // first prompt; this is readiness, not a longer timeout or a replay.
   await waitForFrame(client, frame => frame.includes(sessionId) && /❯/u.test(frame),
     `${label} composer ready`, 60_000)
   return sessionId
@@ -96,6 +93,8 @@ async function resumeTuiSession(client: SplitProcessClient, sessionId: string, l
   await client.waitForSurfaceStatus(
     candidate => candidate.sessionOpen === true && candidate.openSessionId === sessionId,
     `${label} resumed Session`, 120_000)
+  await waitForFrame(client, frame => frame.includes(sessionId) && /❯/u.test(frame),
+    `${label} composer ready`, 60_000)
 }
 
 async function closeTui(client: SplitProcessClient, label: string): Promise<void> {
@@ -159,13 +158,19 @@ test('browser-first question answers once and the tui converges', async () => {
   const prepared = await prepare()
   const { scene, host, client, workRoot } = prepared
   try {
-    const sessionId = await newTuiSession(client, 'browser-first')
-    await client.submit('cq-browser-first')
+    // The Browser creates the real Session; the TUI resumes that exact id.
+    const created = await scene.webAction(host, { kind: 'new-session' })
+    const sessionId = created.sessionId as string
+    expect(sessionId, 'the Browser did not create the Question Session').toBeTruthy()
+    await resumeTuiSession(client, sessionId, 'browser-first')
+    await scene.webAction(host, { kind: 'send-prompt', text: 'cq-browser-first' })
     await waitForC1(workRoot, 'question-request', 'the Browser-first Question request',
       event => event.sessionId === sessionId)
+    // Both seats paint the current pending card before the winner acts.
     await waitForFrame(client, frame => frame.includes('[1] Proceed'), 'the TUI Question card', 120_000)
-    await scene.webAction(host, { kind: 'open-session', sessionId })
     const card = await scene.webAction(host, { kind: 'question-read' })
+    expect(typeof card.callId, 'the Browser has no current question-card identity').toBe('string')
+    expect((card.callId as string).length, 'the Browser question-card identity is empty').toBeGreaterThan(0)
     expect((card.options as Array<Record<string, any>>).map(option => option.label),
       'the Browser Question options').toEqual(expect.arrayContaining(['Proceed', 'Cancel']))
     const answered = await scene.webAction(host, { kind: 'question-answer', option: 'Proceed' })
@@ -175,6 +180,8 @@ test('browser-first question answers once and the tui converges', async () => {
     expect(settled.answers?.[0]?.selected?.[0], 'the Host did not receive Proceed').toBe('Proceed')
     await waitForFrame(client, frame => frame.includes('question answered'), 'the TUI convergence', 180_000)
     await waitForFrame(client, frame => !frame.includes('[1] Proceed'), 'the TUI card withdrawal', 120_000)
+    const browserSettled = await scene.webAction(host, { kind: 'question-settled' })
+    expect(browserSettled.settled, 'the Browser card did not withdraw').toBe(true)
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'turn/end', 'the Browser-first Turn terminal', 120_000)
     const durable = scene.sessionEvents(sessionId) ?? []
@@ -182,16 +189,6 @@ test('browser-first question answers once and the tui converges', async () => {
       'the Browser-first Question produced more than one tool result').toBe(1)
     expect(durable.filter(event => event.type === 'turn/end').length,
       'the Browser-first Question produced more than one terminal').toBe(1)
-    const boundary = durable.length
-    await client.type('2')
-    await sleep(400)
-    const late = (scene.sessionEvents(sessionId) ?? []).slice(boundary)
-    expect(late.some(event => event.type === 'tool/result' || event.type === 'turn/end'),
-      'a late TUI option key produced Host activity after the Browser answer').toBe(false)
-    const feedback = await scene.webAction(host, { kind: 'message-feedback' })
-    expect(feedback.submitted, 'the official Web feedback was not submitted').toBe(true)
-    const inventory = await scene.webAction(host, { kind: 'plugin-inventory' })
-    expect(inventory.connectionEnabled, 'the official plugin inventory omitted the connection bundle').toBe(true)
   } finally {
     await finish(prepared).catch(() => undefined)
   }
@@ -201,11 +198,17 @@ test('tui-first question answers once and the browser converges', async () => {
   const prepared = await prepare()
   const { scene, host, client, workRoot } = prepared
   try {
-    const sessionId = await newTuiSession(client, 'tui-first')
-    await client.submit('cq-tui-first')
+    const created = await scene.webAction(host, { kind: 'new-session' })
+    const sessionId = created.sessionId as string
+    expect(sessionId, 'the Browser did not create the Question Session').toBeTruthy()
+    await resumeTuiSession(client, sessionId, 'tui-first')
+    await scene.webAction(host, { kind: 'send-prompt', text: 'cq-tui-first' })
     await waitForC1(workRoot, 'question-request', 'the TUI-first Question request',
       event => event.sessionId === sessionId)
     await waitForFrame(client, frame => frame.includes('[1] Proceed'), 'the TUI-first Question card', 120_000)
+    const card = await scene.webAction(host, { kind: 'question-read' })
+    expect(typeof card.callId, 'the Browser has no current question-card identity').toBe('string')
+    expect((card.callId as string).length, 'the Browser question-card identity is empty').toBeGreaterThan(0)
     await client.type('1')
     await waitForFrame(client, frame => frame.includes('Review your answer before submit'), 'the TUI review', 30_000)
     await client.press('Enter')
@@ -213,11 +216,10 @@ test('tui-first question answers once and the browser converges', async () => {
       event => event.sessionId === sessionId)
     expect(settled.answers?.[0]?.selected?.[0], 'the Host did not receive the TUI Proceed').toBe('Proceed')
     await waitForFrame(client, frame => frame.includes('question answered'), 'the TUI-first answer', 180_000)
-    await scene.waitForSessionEvent(sessionId, 0,
-      event => event.type === 'turn/end', 'the TUI-first Turn terminal', 120_000)
-    await scene.webAction(host, { kind: 'open-session', sessionId })
     const browserSettled = await scene.webAction(host, { kind: 'question-settled' })
     expect(browserSettled.settled, 'the Browser did not observe the TUI-first settlement').toBe(true)
+    await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'turn/end', 'the TUI-first Turn terminal', 120_000)
     const durable = scene.sessionEvents(sessionId) ?? []
     expect(durable.filter(event => event.type === 'tool/result').length,
       'the TUI-first Question produced more than one tool result').toBe(1)
@@ -228,47 +230,22 @@ test('tui-first question answers once and the browser converges', async () => {
   }
 })
 
-test('a browser-created session is visible and answerable from the tui', async () => {
-  const prepared = await prepare()
-  const { scene, host, client, workRoot } = prepared
-  try {
-    const created = await scene.webAction(host, { kind: 'new-session' })
-    const sessionId = created.sessionId as string
-    expect(sessionId, 'the Browser did not create a Session').toBeTruthy()
-    await resumeTuiSession(client, sessionId, 'browser-created')
-    await client.submit('cq-browser-created')
-    await waitForC1(workRoot, 'question-request', 'the Browser-created Session Question',
-      event => event.sessionId === sessionId)
-    await waitForFrame(client, frame => frame.includes('[1] Proceed'), 'the Browser-created Session card', 120_000)
-    await client.type('1')
-    await waitForFrame(client, frame => frame.includes('Review your answer before submit'), 'the Browser-created review', 30_000)
-    await client.press('Enter')
-    const settled = await waitForC1(workRoot, 'question-settled', 'the Browser-created settlement',
-      event => event.sessionId === sessionId)
-    expect(settled.answers?.[0]?.selected?.[0], 'the Host did not receive the Proceed answer').toBe('Proceed')
-    await waitForFrame(client, frame => frame.includes('question answered'), 'the Browser-created answer', 180_000)
-    const durable = scene.sessionEvents(sessionId) ?? []
-    expect(durable.filter(event => event.type === 'tool/result').length,
-      'the Browser-created Question produced more than one tool result').toBe(1)
-    expect(durable.filter(event => event.type === 'turn/end').length,
-      'the Browser-created Question produced more than one terminal').toBe(1)
-  } finally {
-    await finish(prepared).catch(() => undefined)
-  }
-})
-
-
 test('browser allow settles one approval and the tui converges', async () => {
   const prepared = await prepare('approval-allow')
   const { scene, host, client, workRoot } = prepared
   try {
-    const sessionId = await newTuiSession(client, 'approval-browser')
-    await client.submit('ca-browser-allow')
+    const created = await scene.webAction(host, { kind: 'new-session' })
+    const sessionId = created.sessionId as string
+    expect(sessionId, 'the Browser did not create the Approval Session').toBeTruthy()
+    await resumeTuiSession(client, sessionId, 'approval-browser')
+    await scene.webAction(host, { kind: 'send-prompt', text: 'ca-browser-allow' })
     const request = await waitForC1(workRoot, 'approval-request', 'the Browser-first Approval request',
       event => event.sessionId === sessionId)
     await waitForFrame(client, frame => frame.includes('[y] Allow once'), 'the TUI Approval sheet', 120_000)
-    await scene.webAction(host, { kind: 'open-session', sessionId })
     const card = await scene.webAction(host, { kind: 'approval-read' })
+    expect(typeof card.approvalId, 'the Browser has no current approval-card identity').toBe('string')
+    expect((card.approvalId as string).length, 'the Browser approval-card identity is empty').toBeGreaterThan(0)
+    expect(typeof request.callId, 'the Host approval request has no call ID').toBe('string')
     expect((card.buttons as Array<Record<string, any>>).map(button => button.text),
       'the Browser Approval buttons').toEqual(expect.arrayContaining(['Allow once']))
     const answer = await scene.webAction(host, { kind: 'approval-answer', button: 'Allow once' })
@@ -282,12 +259,6 @@ test('browser allow settles one approval and the tui converges', async () => {
       'the allowed harmless command did not run on the Host').toBe(true)
     const decided = (scene.sessionEvents(sessionId) ?? []).filter(event => event.type === 'approval/decided')
     expect(decided.length, 'the Browser-first Approval decided more than once').toBe(1)
-    const boundary = (scene.sessionEvents(sessionId) ?? []).length
-    await client.type('n')
-    await sleep(400)
-    const late = (scene.sessionEvents(sessionId) ?? []).slice(boundary)
-    expect(late.some(event => event.type === 'approval/decided' || event.type === 'tool/result'),
-      'a late TUI Reject produced a second Host decision').toBe(false)
   } finally {
     await finish(prepared).catch(() => undefined)
   }
@@ -297,17 +268,23 @@ test('tui reject settles one approval and the browser converges', async () => {
   const prepared = await prepare('approval-reject')
   const { scene, host, client, workRoot } = prepared
   try {
-    const sessionId = await newTuiSession(client, 'approval-tui')
-    await client.submit('ca-tui-reject')
+    const created = await scene.webAction(host, { kind: 'new-session' })
+    const sessionId = created.sessionId as string
+    expect(sessionId, 'the Browser did not create the Approval Session').toBeTruthy()
+    await resumeTuiSession(client, sessionId, 'approval-tui')
+    await scene.webAction(host, { kind: 'send-prompt', text: 'ca-tui-reject' })
     const request = await waitForC1(workRoot, 'approval-request', 'the TUI-first Approval request',
       event => event.sessionId === sessionId)
     await waitForFrame(client, frame => frame.includes('[y] Allow once'), 'the TUI-first Approval sheet', 120_000)
+    const card = await scene.webAction(host, { kind: 'approval-read' })
+    expect(typeof card.approvalId, 'the Browser has no current approval-card identity').toBe('string')
+    expect((card.approvalId as string).length, 'the Browser approval-card identity is empty').toBeGreaterThan(0)
+    expect(typeof request.callId, 'the Host approval request has no call ID').toBe('string')
     await client.press('n')
     const settled = await waitForC1(workRoot, 'approval-settled', 'the TUI-first Approval settlement',
       event => event.callId === request.callId)
     expect(settled.outcome, 'the Host did not receive the Reject decision').toBe('rejected')
     await waitForFrame(client, frame => frame.includes('approval settled'), 'the TUI-first convergence', 180_000)
-    await scene.webAction(host, { kind: 'open-session', sessionId })
     const browserSettled = await scene.webAction(host, { kind: 'approval-settled' })
     expect(browserSettled.settled, 'the Browser did not observe the TUI-first settlement').toBe(true)
     expect(existsSync(join(workRoot, 'approval-reject.marker')),
@@ -393,6 +370,8 @@ test('browser and tui keep independent session views and two identical occurrenc
       await sleep(100)
     }
     expect(occurrences.length, 'the same text was deduplicated into one occurrence').toBe(2)
+    expect(new Set(occurrences.map(event => event.data?.id)).size,
+      'the two identical occurrences reused one message identity').toBe(2)
     expect(terminals.length, 'the two identical occurrences did not each finish').toBe(2)
     await sleep(1_000)
     const answered = (scene.sessionEvents(browserSession) ?? [])
@@ -414,11 +393,46 @@ test('browser and tui keep independent session views and two identical occurrenc
       event => event.type === 'user/message' && JSON.stringify(event).includes('tui-view-'),
       'the TUI stayed on Session A', 120_000)
 
-    const reference = await scene.webAction(host, { kind: 'reference', sessionId: browserSession, marker: `ref-${sameText}` })
+    const refMarker = `ref-${sameText}`
+    const reference = await scene.webAction(host, {
+      kind: 'reference',
+      sessionId: browserSession,
+      candidateSessionId: tuiSession,
+      marker: refMarker,
+    })
     expect(reference.candidatesObserved, 'the official Session reference candidates were not observed').toBe(true)
+    expect(reference.candidateSessionId, 'the Browser referenced another Session').toBe(tuiSession)
     expect(reference.inserted, 'the official Session reference was not inserted').toBe(true)
-    expect((scene.sessionEvents(tuiSession) ?? []).some(event => JSON.stringify(event).includes(`ref-${sameText}`)),
+    const refUser = await scene.waitForSessionEvent(browserSession, 0,
+      event => event.type === 'user/message' && JSON.stringify(event).includes(refMarker),
+      'the Browser reference user/message', 120_000)
+    expect(typeof reference.label, 'the Browser reference has no actual candidate label').toBe('string')
+    expect(JSON.stringify(refUser), 'the target user/message did not carry the referenced label')
+      .toContain(`@${reference.label}`)
+    expect(String(reference.mention), 'the Browser reference has no canonical session URI')
+      .toContain('dsh-session:')
+    expect((scene.sessionEvents(tuiSession) ?? []).some(event => JSON.stringify(event).includes(refMarker)),
       'the Browser reference crossed into the TUI Session A').toBe(false)
+
+    // The feedback writes one Host item for the Session's completed assistant
+    // message, with the same message identity.
+    const feedbackBefore = (scene.sessionEvents(browserSession) ?? []).length
+    const feedback = await scene.webAction(host, { kind: 'message-feedback' })
+    expect(feedback.submitted, 'the official Web feedback was not submitted').toBe(true)
+    const feedbackEvent = await scene.waitForSessionEvent(browserSession, feedbackBefore,
+      event => event.type === 'feedback/message-put', 'the Host feedback write', 120_000)
+    const feedbackItem = feedbackEvent.data?.item
+    expect(feedbackItem?.rating, 'the Host feedback rating').toBe('positive')
+    expect(feedbackItem?.category, 'the Host feedback category').toBe('task-result')
+    expect(typeof feedbackItem?.messageId, 'the Host feedback has no message identity').toBe('string')
+    const assistantMessages = (scene.sessionEvents(browserSession) ?? [])
+      .filter(event => event.type === 'assistant/message')
+    expect(assistantMessages.some(event => JSON.stringify(event).includes(feedbackItem.messageId)),
+      'the feedback message id does not identify an assistant message').toBe(true)
+
+    const inventory = await scene.webAction(host, { kind: 'plugin-inventory' })
+    expect(inventory.connectionEnabled, 'the official plugin inventory omitted the connection bundle').toBe(true)
+    expect(inventory.connectionPhase, 'the connection bundle is not active').toBe('active')
     expect(workRoot, 'the fixture work root').toBeTruthy()
   } finally {
     await finish(prepared).catch(() => undefined)

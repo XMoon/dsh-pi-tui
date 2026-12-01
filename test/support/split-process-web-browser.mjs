@@ -287,6 +287,7 @@ async function questionCard(page) {
       .map(button => ({ label: button.getAttribute('aria-label') ?? '', checked: button.getAttribute('aria-checked') === 'true', disabled: button.disabled }))
     const submit = buttons.find(button => (button.textContent ?? '').trim() === 'Submit')
     return {
+      key: node.getAttribute('data-question-key'),
       text: (node.innerText ?? '').replace(/\s+/gu, ' '),
       options,
       submit: submit === undefined ? null : { disabled: submit.disabled },
@@ -326,6 +327,7 @@ async function approvalCard(page) {
     const buttons = [...node.querySelectorAll('button')]
       .map(button => ({ text: (button.textContent ?? '').trim(), disabled: button.disabled }))
     return {
+      key: node.getAttribute('data-approval-key'),
       text: (node.innerText ?? '').replace(/\s+/gu, ' '),
       buttons,
       busy: node.getAttribute('aria-busy') === 'true',
@@ -607,7 +609,7 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     },
     async 'question-read'() {
       const card = await waitQuestionCard(currentPage())
-      return { options: card.options, submitDisabled: card.submit?.disabled ?? null, answered: card.answered }
+      return { callId: card.key, options: card.options, submitDisabled: card.submit?.disabled ?? null, answered: card.answered }
     },
     async 'question-settled'() {
       const card = await waitQuestionSettled(currentPage())
@@ -625,7 +627,7 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     },
     async 'approval-read'() {
       const card = await waitApprovalCard(currentPage())
-      return { buttons: card.buttons, busy: card.busy }
+      return { approvalId: card.key, buttons: card.buttons, busy: card.busy }
     },
     async 'approval-settled'() {
       const card = await waitApprovalSettled(currentPage())
@@ -691,11 +693,11 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       }
       return { submitted: false }
     },
-    async reference({ sessionId, marker } = {}) {
+    async reference({ sessionId, candidateSessionId, marker } = {}) {
       const current = currentPage()
       const target = safeText(sessionId, 'reference sessionId', 200)
+      const candidateId = safeText(candidateSessionId, 'reference candidateSessionId', 200)
       const text = safeText(marker, 'reference marker', 400)
-      const siblingId = await newSession(current)
       await openSession(current, target)
       const candidates = current.waitForResponse(response =>
         new URL(response.url()).pathname === '/api/sessionReferenceResolver/candidates'
@@ -709,8 +711,10 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       const payload = await response.json().catch(() => undefined)
       const value = payload?.result?.value ?? payload?.result ?? payload?.value
       const list = Array.isArray(value) ? value : []
-      const candidate = list.find(entry => entry?.sessionId === siblingId)
-      if (candidate === undefined) return { candidatesObserved: true, inserted: false, siblingId }
+      const candidate = list.find(entry => entry?.sessionId === candidateId)
+      if (candidate === undefined) {
+        return { candidatesObserved: true, inserted: false, candidateSessionId: candidateId, target }
+      }
       const label = candidate.displayTitle ?? candidate.label ?? siblingId
       const option = current.getByRole('option').filter({ hasText: label }).first()
       await option.waitFor({ state: 'visible', timeout: 30_000 })
@@ -732,7 +736,14 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
         await clickSend(current)
         await promptRequest
       }
-      return { candidatesObserved: true, inserted, siblingId }
+      return {
+        candidatesObserved: true,
+        inserted,
+        candidateSessionId: candidateId,
+        target,
+        mention: candidate.mention ?? null,
+        label: candidate.displayTitle ?? candidate.label ?? null,
+      }
     },
     async welcome({ theme, acknowledge } = {}) {
       const current = currentPage()

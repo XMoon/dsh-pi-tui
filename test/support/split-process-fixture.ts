@@ -224,6 +224,8 @@ export interface SplitProcessHostHandle {
   /** Supervisor-captured Host kernel birth, re-verified against the live PID. */
   readonly hostBirth?: string | null
   readonly hostStarttime?: string | number | null
+  /** The C1 fixture's official model-request evidence file. */
+  readonly promptEvidencePath?: string | null
   exited: boolean
   exitResult?: { code: number | null; signal: NodeJS.Signals | null }
 }
@@ -773,7 +775,7 @@ export type WebBrowserAction =
   | { readonly kind: 'approval-answer'; readonly button: string }
   | { readonly kind: 'plugin-inventory' }
   | { readonly kind: 'message-feedback' }
-  | { readonly kind: 'reference'; readonly sessionId: string; readonly marker: string }
+  | { readonly kind: 'reference'; readonly sessionId: string; readonly candidateSessionId: string; readonly marker: string }
   | { readonly kind: 'welcome'; readonly theme?: 'dark' | 'light'; readonly acknowledge?: true }
   | { readonly kind: 'appearance-theme'; readonly theme: 'dark' | 'light' }
   | { readonly kind: 'theme-read' }
@@ -1655,6 +1657,7 @@ class ProcessScene implements SplitProcessScene {
       webChangesNonce: payload.webChangesNonce ?? null,
       hostBirth: payload.hostBirth ?? null,
       hostStarttime: payload.hostStarttime ?? null,
+      promptEvidencePath: payload.promptEvidencePath ?? null,
       exited: false,
     }
     return host
