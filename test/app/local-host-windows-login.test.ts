@@ -303,10 +303,15 @@ test('create reuses an owned existing task, refuses a foreign one, and never upd
 test('uninstall is idempotent for exact absence and deletes only an owned idle task', async t => {
   const fx = fixture(t)
   {
-    const fake = deps(fx, [exited({ kind: 'absent' })])
+    const fake = deps(fx, [exited({ kind: 'absent', hresult: '0x80070002' })])
     const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
     assert.deepEqual(result, { kind: 'absent' })
     assert.equal(decodePayload(fake.calls[0]).description, fx.description)
+  }
+  {
+    const fake = deps(fx, [exited({ kind: 'absent', hresult: '0x80070005' })])
+    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    assert.equal(result.kind, 'os-failure', 'a non-exact absence must not be treated as an idempotent uninstall')
   }
   {
     const fake = deps(fx, [exited({ kind: 'deleted', identity: identity(fx) })])

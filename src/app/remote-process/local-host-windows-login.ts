@@ -24,7 +24,7 @@ import { execFile } from 'node:child_process'
 import { lstatSync, realpathSync } from 'node:fs'
 import { isAbsolute, dirname, join, sep } from 'node:path'
 import { installedDshManifest, readManifestObject } from '../../runtime/native-process/installed-dsh.ts'
-import { win32CurrentTokenSid } from '../../runtime/native-process/win32.ts'
+import { win32CurrentTokenSid, win32SystemDirectory } from '../../runtime/native-process/win32.ts'
 import { LocalScopeError, type LocalScopeIdentity } from './local-scope.ts'
 
 /** The deterministic task-name prefix; the full scope id is the suffix. */
@@ -150,13 +150,23 @@ export function buildWindowsLoginActionArgument(data: WindowsLoginActionData): s
 const NATIVE_SCRIPT_PREFIX = String.raw`$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 function Hex([int32]$value) { return ('0x{0:X8}' -f ([BitConverter]::ToUInt32([BitConverter]::GetBytes($value), 0))) }
+function ActualHResult($exception) {
+  $outer = $null
+  if ($exception.HResult) { $outer = Hex $exception.HResult }
+  $inner = $exception.InnerException
+  $innerHr = $null
+  if ($inner -and $inner.HResult) { $innerHr = Hex $inner.HResult }
+  if ($innerHr) { return [ordered]@{ hresult = $innerHr; outerHresult = $outer; innerHresult = $innerHr } }
+  return [ordered]@{ hresult = $outer; outerHresult = $outer; innerHresult = $null }
+}
 function Emit($value) { [Console]::Out.Write(($value | ConvertTo-Json -Compress -Depth 8)) }
 function Get-ExactTask([string]$name) {
   try {
     $task = $folder.GetTask($name)
     return [ordered]@{ present = $true; task = $task; hresult = $null }
   } catch {
-    return [ordered]@{ present = $false; task = $null; hresult = (Hex $_.Exception.HResult) }
+    $hr = ActualHResult $_.Exception
+    return [ordered]@{ present = $false; task = $null; hresult = $hr.hresult; outerHresult = $hr.outerHresult; innerHresult = $hr.innerHresult }
   }
 }
 function Get-Identity($task) {
@@ -188,7 +198,7 @@ try {
     'inspect' {
       $observed = Get-ExactTask ([string]$payload.taskName)
       if (-not $observed.present) {
-        if ($observed.hresult -eq '0x80070002') { Emit ([ordered]@{ kind = 'absent'; hresult = $observed.hresult }) }
+        if ($observed.hresult -eq '0x80070002') { Emit ([ordered]@{ kind = 'absent'; hresult = $observed.hresult; outerHresult = $observed.outerHresult; innerHresult = $observed.innerHresult }) }
         else { Emit ([ordered]@{ kind = 'error'; phase = 'get-task'; hresult = $observed.hresult }) }
       } else {
         Emit ([ordered]@{ kind = 'existing'; identity = (Get-Identity $observed.task) })
@@ -230,7 +240,8 @@ try {
       try {
         $registered = $folder.RegisterTaskDefinition([string]$payload.taskName, $definition, 2, $account, $null, 3, $null)
       } catch {
-        $hresult = Hex $_.Exception.HResult
+        $hr = ActualHResult $_.Exception
+        $hresult = $hr.hresult
         $afterRegister = Get-ExactTask ([string]$payload.taskName)
         if ($afterRegister.present) {
           Emit ([ordered]@{ kind = 'collision'; hresult = $hresult; identity = (Get-Identity $afterRegister.task) })
@@ -272,7 +283,8 @@ try {
       try {
         $folder.DeleteTask([string]$payload.taskName, 0)
       } catch {
-        $hresult = Hex $_.Exception.HResult
+        $hr = ActualHResult $_.Exception
+        $hresult = $hr.hresult
         $afterDelete = Get-ExactTask ([string]$payload.taskName)
         Emit ([ordered]@{ kind = 'delete-error'; hresult = $hresult; after = [ordered]@{ present = $afterDelete.present; hresult = $afterDelete.hresult; identity = $(if ($afterDelete.present) { Get-Identity $afterDelete.task } else { $null }) } })
         exit 0
@@ -289,9 +301,9 @@ try {
     }
   }
 } catch {
-  $hresult = $null
-  if ($_.Exception.HResult) { $hresult = Hex $_.Exception.HResult }
-  if ($committed) { Emit ([ordered]@{ kind = 'uncertain'; phase = 'exception'; hresult = $hresult }) }
+  $hr = ActualHResult $_.Exception
+  $hresult = $hr.hresult
+  if ($committed) { Emit ([ordered]@{ kind = 'uncertain'; phase = 'exception'; hresult = $hresult; outerHresult = $hr.outerHresult; innerHresult = $hr.innerHresult }) }
   else { Emit ([ordered]@{ kind = 'error'; phase = 'exception'; hresult = $hresult }) }
 }
 exit 0`
@@ -302,10 +314,13 @@ function buildNativeScript(payload: Record<string, unknown>): string {
   return NATIVE_SCRIPT_PREFIX.replace('__PAYLOAD__', encoded)
 }
 
-/** The production system Windows PowerShell path. The runner verifies it. */
+/** The production system Windows PowerShell path from kernel32, never the environment. */
 function defaultSystemPowerShell(): string {
-  const root = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'
-  return join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const systemDirectory = win32SystemDirectory()
+  if (systemDirectory === undefined) {
+    throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the Windows system directory is unavailable')
+  }
+  return join(systemDirectory, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 }
 
 /** The production system-PowerShell runner, with a bounded process. */
@@ -370,6 +385,7 @@ interface WindowsLoginFreshFacts {
     readonly arguments: string
     readonly workingDirectory: string
   }
+  readonly systemPowerShell: string
 }
 
 /** Validate the current installed Node/official-CLI/Profile facts for a FRESH task. */
@@ -408,7 +424,7 @@ function freshFacts(profile: WindowsLoginProfile, scope: LocalScopeIdentity, dep
     }),
     workingDirectory: scope.profileRealpath,
   }
-  return { action }
+  return { action, systemPowerShell }
 }
 
 /** Resolve the current token SID or fail closed. */
@@ -424,8 +440,8 @@ function currentSidOf(deps: WindowsLoginAdapterDeps): string {
 async function invokeNative(
   deps: WindowsLoginAdapterDeps,
   script: string,
+  executable: string,
 ): Promise<WindowsPowerShellResult> {
-  const executable = deps.systemPowerShell ?? defaultSystemPowerShell()
   const runner = deps.runPowerShell ?? runWindowsPowerShell
   return await runner(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')])
 }
@@ -489,8 +505,14 @@ export async function inspectWindowsLoginTask(
   const taskName = buildWindowsLoginTaskName(scope.scopeId)
   const description = buildWindowsLoginDescription(scope.scopeId)
   const sid = currentSidOf(deps)
+  let executable: string
   try {
-    const result = await invokeNative(deps, buildNativeScript({ op: 'inspect', taskName }))
+    executable = absoluteRegularFile(deps.systemPowerShell ?? defaultSystemPowerShell(), 'system Windows PowerShell')
+  } catch {
+    return { kind: 'os-failure', reason: 'the system Windows PowerShell is unavailable' }
+  }
+  try {
+    const result = await invokeNative(deps, buildNativeScript({ op: 'inspect', taskName }), executable)
     const output = parseNativeOutput(result)
     if (output === undefined) return { kind: 'os-failure', reason: 'the Task Scheduler inspection did not return a valid result' }
     switch (output.kind) {
@@ -539,7 +561,7 @@ export async function createWindowsLoginTask(
       taskName,
       description,
       action: facts.action,
-    }))
+    }), facts.systemPowerShell)
   } catch {
     return { kind: 'uncertain', reason: 'the Task Scheduler create request could not be confirmed' }
   }
@@ -579,13 +601,19 @@ export async function uninstallWindowsLoginTask(
   const taskName = buildWindowsLoginTaskName(scope.scopeId)
   const description = buildWindowsLoginDescription(scope.scopeId)
   const sid = currentSidOf(deps)
+  let executable: string
+  try {
+    executable = absoluteRegularFile(deps.systemPowerShell ?? defaultSystemPowerShell(), 'system Windows PowerShell')
+  } catch {
+    return { kind: 'os-failure', reason: 'the system Windows PowerShell is unavailable' }
+  }
   let result: WindowsPowerShellResult
   try {
     result = await invokeNative(deps, buildNativeScript({
       op: 'uninstall',
       taskName,
       description,
-    }))
+    }), executable)
   } catch {
     return { kind: 'uncertain', reason: 'the Task Scheduler uninstall request could not be confirmed' }
   }
@@ -593,6 +621,9 @@ export async function uninstallWindowsLoginTask(
   if (output === undefined) return { kind: 'uncertain', reason: 'the Task Scheduler uninstall request could not be confirmed' }
   switch (output.kind) {
     case 'absent':
+      if (output.hresult !== TASK_NOT_FOUND_HRESULT) {
+        return { kind: 'os-failure', reason: 'the Task Scheduler uninstall absence was not confirmed' }
+      }
       return { kind: 'absent' }
     case 'deleted': {
       const identity = parseIdentity(output.identity)

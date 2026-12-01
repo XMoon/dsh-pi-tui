@@ -6,7 +6,7 @@ The Host can keep sessions and turns alive after the terminal Client
 disconnects. It is a **local** mode, not a remote-network login or a second
 session authority. On Windows the supported domain is an ordinary (non-elevated)
 user and an ordinary local fixed-NTFS profile path; plain
-`service install` remains unavailable, while explicit
+`daemon install` remains unavailable, while explicit
 `daemon install --autostart` can register one login-only task that starts the
 Host at logon and never supervises or restarts it. The same independent Host,
 management commands and official Web frontend work as on Linux/macOS, and ACP
