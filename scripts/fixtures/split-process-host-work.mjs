@@ -4023,6 +4023,18 @@ export async function apply(ctx) {
     }
   }
 
+  // One real Agent lifecycle announcement. The passive Native qualification
+  // uses this exact id to distinguish a persisted Session from an activated
+  // Agent; it records no prompt content, token or path.
+  ctx.on('agent/created', payload => {
+    const agent = payload?.agent
+    record('agent-created', {
+      agentId: agent?.id === undefined ? undefined : String(agent.id),
+      sessionId: agent?.session?.header?.id === undefined ? undefined : String(agent.session.header.id),
+      source: typeof payload?.source === 'string' ? payload.source : undefined,
+    })
+  })
+
   // Real Agent status transitions are Host facts, not a boolean this fixture
   // invents. `agent/status` is the official runtime event; the durable
   // Session events remain the smoke's final authority.
