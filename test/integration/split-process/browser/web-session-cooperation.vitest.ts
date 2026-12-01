@@ -177,14 +177,24 @@ async function prepare(
 
 async function finish(prepared: Prepared): Promise<void> {
   const { scene, host, client } = prepared
-  if (!client.closed) await closeTui(client, 'coop TUI')
-  if (!host.exited) await scene.stopHost(host)
-  await scene.dispose()
+  const failures: Error[] = []
+  const asFailure = (error: unknown): Error => error instanceof Error ? error : new Error(String(error))
+  if (!client.closed) {
+    try { await closeTui(client, 'coop TUI') } catch (error) { failures.push(asFailure(error)) }
+  }
+  if (!host.exited) {
+    try { await scene.stopHost(host) } catch (error) { failures.push(asFailure(error)) }
+  }
+  // FINALIZE and the Supervisor exit still run even after a failed close.
+  try { await scene.dispose() } catch (error) { failures.push(asFailure(error)) }
+  if (failures.length === 1) throw failures[0]
+  if (failures.length > 1) throw new AggregateError(failures, 'coop cleanup failed')
 }
 
 test('browser-first question answers once and the tui converges', async () => {
   const prepared = await prepare()
   const { scene, host, client, workRoot } = prepared
+  let primary: unknown
   try {
     // The Browser creates the real Session; the TUI resumes that exact id.
     const created = await scene.webAction(host, { kind: 'new-session' })
@@ -217,14 +227,22 @@ test('browser-first question answers once and the tui converges', async () => {
       'the Browser-first Question produced more than one tool result').toBe(1)
     expect(durable.filter(event => event.type === 'turn/end').length,
       'the Browser-first Question produced more than one terminal').toBe(1)
-  } finally {
-    await finish(prepared).catch(() => undefined)
+  } catch (error) {
+    primary = error
   }
+  try {
+    await finish(prepared)
+  } catch (error) {
+    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
+    throw error
+  }
+  if (primary !== undefined) throw primary
 })
 
 test('tui-first question answers once and the browser converges', async () => {
   const prepared = await prepare()
   const { scene, host, client, workRoot } = prepared
+  let primary: unknown
   try {
     const created = await scene.webAction(host, { kind: 'new-session' })
     const sessionId = created.sessionId as string
@@ -253,14 +271,22 @@ test('tui-first question answers once and the browser converges', async () => {
       'the TUI-first Question produced more than one tool result').toBe(1)
     expect(durable.filter(event => event.type === 'turn/end').length,
       'the TUI-first Question produced more than one terminal').toBe(1)
-  } finally {
-    await finish(prepared).catch(() => undefined)
+  } catch (error) {
+    primary = error
   }
+  try {
+    await finish(prepared)
+  } catch (error) {
+    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
+    throw error
+  }
+  if (primary !== undefined) throw primary
 })
 
 test('browser allow settles one approval and the tui converges', async () => {
   const prepared = await prepare('approval-allow')
   const { scene, host, client, workRoot } = prepared
+  let primary: unknown
   try {
     const created = await scene.webAction(host, { kind: 'new-session' })
     const sessionId = created.sessionId as string
@@ -287,14 +313,22 @@ test('browser allow settles one approval and the tui converges', async () => {
       'the allowed harmless command did not run on the Host').toBe(true)
     const decided = (scene.sessionEvents(sessionId) ?? []).filter(event => event.type === 'approval/decided')
     expect(decided.length, 'the Browser-first Approval decided more than once').toBe(1)
-  } finally {
-    await finish(prepared).catch(() => undefined)
+  } catch (error) {
+    primary = error
   }
+  try {
+    await finish(prepared)
+  } catch (error) {
+    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
+    throw error
+  }
+  if (primary !== undefined) throw primary
 })
 
 test('tui reject settles one approval and the browser converges', async () => {
   const prepared = await prepare('approval-reject')
   const { scene, host, client, workRoot } = prepared
+  let primary: unknown
   try {
     const created = await scene.webAction(host, { kind: 'new-session' })
     const sessionId = created.sessionId as string
@@ -319,9 +353,16 @@ test('tui reject settles one approval and the browser converges', async () => {
       'the rejected command ran on the Host').toBe(false)
     expect((scene.sessionEvents(sessionId) ?? []).filter(event => event.type === 'approval/decided').length,
       'the TUI-first Approval decided more than once').toBe(1)
-  } finally {
-    await finish(prepared).catch(() => undefined)
+  } catch (error) {
+    primary = error
   }
+  try {
+    await finish(prepared)
+  } catch (error) {
+    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
+    throw error
+  }
+  if (primary !== undefined) throw primary
 })
 
 
@@ -334,6 +375,7 @@ test('fresh welcome and appearance persist through the official web settings lay
     const row = rows.filter(entry => entry !== null && typeof entry === 'object' && entry.id === ns).at(-1)
     return row?.config !== null && typeof row?.config === 'object' ? row.config : undefined
   }
+  let primary: unknown
   try {
     expect(userConfig('ui-settings-general')?.welcomeNoticeVersion,
       'the fresh profile already acknowledged the Welcome').toBeUndefined()
@@ -367,15 +409,23 @@ test('fresh welcome and appearance persist through the official web settings lay
     await scene.webAction(host, { kind: 'login-fresh' })
     const persisted = await scene.webAction(host, { kind: 'theme-read' })
     expect(persisted.selected, 'the chosen theme did not survive a fresh authenticated page').toBe('light')
-  } finally {
-    await finish(prepared).catch(() => undefined)
+  } catch (error) {
+    primary = error
   }
+  try {
+    await finish(prepared)
+  } catch (error) {
+    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
+    throw error
+  }
+  if (primary !== undefined) throw primary
 })
 
 
 test('browser and tui keep independent session views and two identical occurrences', async () => {
   const prepared = await prepare('web-workspace-changes')
   const { scene, host, client, workRoot } = prepared
+  let primary: unknown
   try {
     const created = await scene.webAction(host, { kind: 'new-session' })
     const browserSession = created.sessionId as string
@@ -474,9 +524,16 @@ test('browser and tui keep independent session views and two identical occurrenc
     expect(inventory.connectionEnabled, 'the official plugin inventory omitted the connection bundle').toBe(true)
     expect(inventory.connectionPhase, 'the connection bundle is not active').toBe('active')
     expect(workRoot, 'the fixture work root').toBeTruthy()
-  } finally {
-    await finish(prepared).catch(() => undefined)
+  } catch (error) {
+    primary = error
   }
+  try {
+    await finish(prepared)
+  } catch (error) {
+    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
+    throw error
+  }
+  if (primary !== undefined) throw primary
 })
 
 test('browser observes host loss and a cold host resumes the same durable session', async () => {
