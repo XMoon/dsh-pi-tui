@@ -181,6 +181,8 @@ export interface StartProcessHostOptions {
   imageSha256?: string
   commandCancel?: true
   reasoningEffort?: true
+  /** Opt-in only: enable the official session-query index for this Scene's Host. */
+  enableSessionSearch?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -1528,6 +1530,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.imageSha256 === undefined ? {} : { imageSha256: options.imageSha256 }),
       ...(options.commandCancel === undefined ? {} : { commandCancel: options.commandCancel }),
       ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+      ...(options.enableSessionSearch === undefined ? {} : { enableSessionSearch: options.enableSessionSearch }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),

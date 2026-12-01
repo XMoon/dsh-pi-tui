@@ -2058,7 +2058,8 @@ async function readHistory(
   )
 }
 
-function sameImage(left: NativeImageAttachmentRef, right: NativeImageAttachmentRef): boolean {  return left.attachmentId === right.attachmentId
+function sameImage(left: NativeImageAttachmentRef, right: NativeImageAttachmentRef): boolean {
+  return left.attachmentId === right.attachmentId
     && left.mediaType === right.mediaType
     && left.bytes === right.bytes
     && left.width === right.width

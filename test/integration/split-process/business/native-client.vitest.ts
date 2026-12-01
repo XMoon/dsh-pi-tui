@@ -669,7 +669,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
     // 1. Attach/status/realm/close/reattach plus exact Host identity.
     {
-      const host = await scene.startHost({ scenario: 'foreground-tool', holdTool: true, reasoningEffort: true })
+      const host = await scene.startHost({ scenario: 'foreground-tool', holdTool: true, reasoningEffort: true, enableSessionSearch: true })
       let first: NativeClient | undefined
       let second: NativeClient | undefined
       try {
@@ -2693,31 +2693,54 @@ test('qualifies the installed Native Client business and interaction paths', { t
       let pendingRequestId: string | undefined
       let promptPayload: unknown
       let pageCalls = 0
+      let promptHeld = false
       globalThis.fetch = async (input, init) => {
         const method = methodOf(init)
         if (method === 'session/page') pageCalls += 1
-        const response = await originalFetch(input, init)
+        // Capture the request id from the request BEFORE dispatch: the
+        // acceptance proof can arrive on the session stream before the HTTP
+        // receipt, so observing only after the response races the echo
+        // retirement frame.
         if (pendingRequestId === undefined && method === 'session/prompt' && typeof init?.body === 'string') {
           promptPayload = JSON.parse(init.body)
           const requestId = requestIdOfPayload(promptPayload)
-          if (requestId !== undefined) {
-            pendingRequestId = requestId
-            await promptGate.promise
-          }
+          if (requestId !== undefined) pendingRequestId = requestId
+        }
+        const response = await originalFetch(input, init)
+        if (!promptHeld && method === 'session/prompt' && pendingRequestId !== undefined) {
+          promptHeld = true
+          await promptGate.promise
         }
         return response
       }
       try {
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'accepted-echo')
+        // The accepted echo can be published and retired inside one polling
+        // gap, so record every observed publication instead of relying only on
+        // the current snapshot.
+        const observedEchoes = new Set<string>()
+        let echoResolution: Promise<NativePromptResolutionResult> | undefined
+        const offEcho = session.subscribe(result => {
+          if (result.kind !== 'ok' || pendingRequestId === undefined || echoResolution !== undefined) return
+          for (const submission of result.value.snapshot.pendingSubmissions) {
+            observedEchoes.add(submission.requestId)
+            // Capture the accepted-echo resolution in the SAME notification
+            // that publishes it: the durable user message retires the echo on
+            // the next timer frame, and a later resolve would race it.
+            if (submission.requestId === pendingRequestId) echoResolution = session.resolvePrompt(pendingRequestId)
+          }
+        })
         const prompting = session.prompt({ content: [{ type: 'text', text: 'native accepted echo' }] })
         const requestId = defined(await waitFor('pending Native request id', () => pendingRequestId, value => value !== undefined, 15_000)
           .catch(error => { throw new Error(`${error instanceof Error ? error.message : String(error)}; payload=${JSON.stringify(promptPayload)}`) }), 'pending Native request id')
         await waitFor('accepted Native echo', () => {
           const snapshot = session.snapshot()
-          return snapshot.kind === 'ok' && snapshot.value.pendingSubmissions.some(submission => submission.requestId === requestId)
+          return observedEchoes.has(requestId)
+            || (snapshot.kind === 'ok' && snapshot.value.pendingSubmissions.some(submission => submission.requestId === requestId))
         }, value => value, 15_000)
-        const echo = resolved(await session.resolvePrompt(requestId), 'resolve accepted echo')
+        const echo = resolved(await (echoResolution ?? session.resolvePrompt(requestId)), 'resolve accepted echo')
+        offEcho()
         expect(echo).toEqual({ source: 'accepted-echo', requestId })
         expect(pageCalls, 'accepted-echo resolution must not dispatch history').toBe(0)
         promptGate.resolve()
