@@ -8278,6 +8278,8 @@ const READ_AUTHORITY_TERMINALS = {
   workspaces: ['workspaces-ended', 'workspaces-failed', 'failed'],
   'directory-browse': ['directory-browse', 'directory-browse-rejected', 'failed'],
   'answer-continued': ['continued-answer', 'failed'],
+  'settings-stale-cas': ['settings-stale-cas', 'failed'],
+  'settings-negative-writes': ['settings-negative-writes', 'failed'],
 }
 const HISTORY_READ_AUTHORITY_TERMINALS = {
   'history-search': ['result', 'failed'],
@@ -8453,6 +8455,8 @@ function handleProcessClientReadAuthority(message) {
     workspaces: ['op', 'window'],
     'directory-browse': ['op', 'target', 'interruption'],
     'answer-continued': ['op', 'sessionId', 'callId'],
+    'settings-stale-cas': ['op', 'namespace'],
+    'settings-negative-writes': ['op'],
   }
   const unexpected = Object.keys(request).filter(key => !allowedFields[op].includes(key))
   if (unexpected.length > 0) {
@@ -8518,6 +8522,13 @@ function handleProcessClientReadAuthority(message) {
       ...(browsePath === undefined ? {} : { path: browsePath }),
       ...(abort === undefined ? {} : { abort }),
     }
+  } else if (op === 'settings-stale-cas') {
+    if (request.namespace !== 'web' && request.namespace !== 'web-deepseek-api') {
+      throw new Error('INPUT_UNQUALIFIED: settings-stale-cas namespace must be web or web-deepseek-api')
+    }
+    payload = { op, namespace: request.namespace }
+  } else if (op === 'settings-negative-writes') {
+    payload = { op }
   } else {
     const { sessionId, callId } = request
     if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200
@@ -8585,8 +8596,8 @@ async function handleSignalProcessClient(message) {
     if (handle.terminalMode !== 'normal') throw new Error('SIGNAL_PROCESS_CLIENT: SIGUSR1 requires the ordinary terminal contract')
     if (handle.signalIntents.includes('SIGUSR1')) throw new Error('SIGNAL_PROCESS_CLIENT: SIGUSR1 was already sent')
   } else if (signal === 'SIGUSR2') {
-    if (handle.hmr === undefined && !handle.privateRpcProof && !handle.holdSerialize && !handle.readAuthorityProof) {
-      throw new Error('SIGNAL_PROCESS_CLIENT: SIGUSR2 requires a declared HMR/private-RPC/serializer/read-authority mode')
+    if (handle.hmr === undefined && !handle.privateRpcProof && !handle.holdSerialize) {
+      throw new Error('SIGNAL_PROCESS_CLIENT: SIGUSR2 requires a declared HMR/private-RPC/serializer mode')
     }
     if ((handle.hmr !== undefined && handle.hmrSignalled === true)
       || (handle.hmr === undefined && handle.holdSerialize && handle.signalIntents.includes('SIGUSR2'))) {

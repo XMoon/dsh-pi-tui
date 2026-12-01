@@ -137,6 +137,8 @@ export type ProcessReadAuthorityRequest =
       readonly interruption?: 'caller' | 'carrier'
     }
   | { readonly op: 'answer-continued'; readonly sessionId: string; readonly callId: string }
+  | { readonly op: 'settings-stale-cas'; readonly namespace: 'web' | 'web-deepseek-api' }
+  | { readonly op: 'settings-negative-writes' }
   | {
       readonly op: 'history-search'
       readonly scope: 'all'

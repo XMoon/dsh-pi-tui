@@ -11,7 +11,7 @@
 
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { expect, test } from 'vitest'
@@ -297,12 +297,9 @@ test('web search and fetch settings persist through the real page and official C
     await requestOverride(root!, 'clear', 'the cleared Search API override')
 
     // ── The real Settings CAS rejects a stale revision ───────────────────
-    const stalePath = join(dirname(clientA.recordFile), 'read-authority-request.json')
-    const nonce = `web-stale-${String(Date.now())}`
-    writeFileSync(stalePath, JSON.stringify({ nonce, op: 'settings-stale-cas', namespace: WEB_API_NS }), { mode: 0o600 })
-    await clientA.signal('SIGUSR2')
-    const stale = await clientA.waitForRecord(record => record.phase === 'settings-stale-cas',
-      'the official Settings stale CAS witness', 120_000)
+    const staleRequest = await clientA.readAuthority({ op: 'settings-stale-cas', namespace: WEB_API_NS })
+    const stale = await clientA.waitForRecord(record => record.phase === 'settings-stale-cas'
+      && record.nonce === staleRequest.nonce, 'the official Settings stale CAS witness', 120_000)
     expect(stale.firstOk, 'the first CAS mutation was refused').toBe(true)
     expect(stale.secondOk, 'the stale CAS mutation was accepted').toBe(false)
     expect(String(stale.secondMessage), 'the stale CAS did not use the official revision conflict').toMatch(/revision/u)
@@ -312,11 +309,9 @@ test('web search and fetch settings persist through the real page and official C
       web: namespaceConfig(documentPath, WEB_NS),
       webApi: namespaceConfig(documentPath, WEB_API_NS),
     }
-    writeFileSync(stalePath, JSON.stringify({ nonce: `${nonce}-invalid`, op: 'settings-negative-writes' }),
-      { mode: 0o600 })
-    await clientA.signal('SIGUSR2')
-    const invalid = await clientA.waitForRecord(record => record.phase === 'settings-negative-writes',
-      'the official Settings invalid-mutation witness', 120_000)
+    const invalidRequest = await clientA.readAuthority({ op: 'settings-negative-writes' })
+    const invalid = await clientA.waitForRecord(record => record.phase === 'settings-negative-writes'
+      && record.nonce === invalidRequest.nonce, 'the official Settings invalid-mutation witness', 120_000)
     expect(Array.isArray(invalid.attempts), 'the probe reported no invalid attempts').toBe(true)
     expect((invalid.attempts as Array<Record<string, any>>).map(attempt => attempt.attempt).sort(),
       'the probe did not exercise every invalid write').toEqual([
