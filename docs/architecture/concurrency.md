@@ -240,7 +240,12 @@ of admission:
 
 The legacy `SessionTransitionGate.busy` pre-read survives ONLY as the
 attachment-intake UX fence (`sessionTransitionPending()`); no semantic writer
-re-reads it. The live `/preset` swap (the official
+re-reads it. The `/model` open/sessionless-apply admission does NOT read
+`busy`: it uses the COMPLETE navigation-pending observation
+(`gate.pending` — accepted intents held in the pre-gate Workspace preflight
+plus queued/executing tasks — together with `barrier.inTransition`), because an
+accepted sessionless `/new` can be held before the gate ever starts. The live
+`/preset` swap (the official
 `agentPresets.select` blank check + recompose transaction + durable
 `agent-preset/selected` commit) likewise runs INSIDE the transition gate,
 so the captured Session can never be quiesced mid-swap.
@@ -375,8 +380,13 @@ delivery, steer, queue pull-back, `HostCommandPort` submission, shell submit)
 admit through the bound runtime and, once admitted, carry only the
 surface-lifetime fence — an admitted writer is never truncated by a waiting
 transition. Reading `transitionGate.busy` is therefore NOT a writer-admission
-mechanism at all: it has exactly ONE production reader, the attachment-intake
-UX fence (`sessionTransitionPending()`, `src/tui/commands/artifacts.ts`). Every semantic
+mechanism at all, and it has exactly ONE production UX reader: the
+attachment-intake fence (`sessionTransitionPending()`,
+`src/tui/commands/artifacts.ts`), which refuses to START a read. The `/model`
+open/sessionless-apply admission reads the COMPLETE navigation-pending
+observation (accepted intents, queued/executing tasks and
+`barrier.inTransition`), never `busy` alone; it refuses to OPEN a picker or ARM
+a sessionless default write. Neither grants nor refuses a write. Every semantic
 writer — including the `HostCommandPort` submission — admits only through the
 bound runtime, and a `TransitionInProgressError` raised there is settled as a
 PROVEN pre-dispatch refusal (draft restored + the transition notice), never as
@@ -643,8 +653,11 @@ second Session after the first settled.
   the Session generation PLUS the exact session identity (including `undefined`
   for a sessionless surface) — and re-fence it after EVERY await and before any
   UI mutation; a same-generation Session-identity drift is `superseded` exactly
-  like a generation bump, so it is dropped (no repaint, no close/open decision,
-  no notice). A dropped live Session write also makes no default-intent claim:
+  like a generation bump, so the COMMAND drops the result (no repaint, no
+  notice, no marker/presentation decision against any OTHER surface). The
+  presenter retires ONLY its own stale panel through the slot-identity closer;
+  a successor is never touched. A dropped live Session write also makes no
+  default-intent claim:
   the sessionless global-default tracker is never entered by a live Session
   write, so nothing leaks into a later fresh create.
 - Preset selection stays inside the local transition gate as coordination
@@ -661,9 +674,10 @@ second Session after the first settled.
 - A sessionless `/model` choice is a global-default intent. The footer derives
   its sessionless marker from that single tracker: `(selecting…)` while the
   default write is in flight, an explicit `(unconfirmed)` once it settles
-  `indeterminate`, and NOTHING once an authoritative Host read reconciles it
-  (the persisted default either carries the choice — committed — or proves it
-  did not land); a reconciliation that restores an older still-pending intent
+  `indeterminate`, and NOTHING once an authoritative Host read MATCHES it
+  (a matching read confirms the committed choice; a NONMATCHING read is
+  confirm-only and leaves the unresolved intent in place — it never proves the
+  write did not land); a reconciliation that restores an older still-pending intent
   shows `(selecting…)` again. EVERY in-flight
   write (and its fenced correction) is tracked and a fresh create AWAITS their
   settle before dispatching, so the Direct adapter's Host-default activation
@@ -678,6 +692,16 @@ second Session after the first settled.
   global default is BEST-EFFORT Host state: a fencing correction
   that itself fails is warned and leaves the persisted default stale until the
   next save — it never becomes durable Session authority.
+- **Remote bounded pre-create wait.** The SAME barrier's Remote caller uses ONE
+  10-second total budget per `awaitPendingDefaultWrite` call (never per write,
+  never a Host RPC/HMR timeout). Expiry is a normal PRE-DISPATCH create refusal:
+  no Session is created, no workspace chooser opens, no sticky unknown is
+  recorded, and the raw write, barrier entry and default intent all stay owned
+  for their own settlement. The lifetime/navigation abort keeps its own
+  cancellation semantics and wins over a simultaneous expiry. Direct keeps its
+  existing abort-aware, unbounded wait-all. The barrier's `pending` fact is the
+  narrow read the sessionless apply admission uses; that admission itself is
+  owned by [surface-behavior.md](./surface-behavior.md#model-picker-model).
 - Fresh create has NO blind retry: one Host dispatch, and a post-publication
   create error is never reported as "the Session was never created" — the
   requested/published identity is preserved for later reconciliation. `/new`

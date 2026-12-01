@@ -5130,7 +5130,9 @@ async function handleStartHost(message) {
                   ? { webSettingsProbe: true }
                   : scenario === 'f7a-authorization' || scenario === 'f7b-credential-records'
                     ? { officialAuthorization: true, officialCredentials: true }
-                    : {}
+                    : message.enableSessionSearch === true
+                      ? { enableSessionSearch: true }
+                      : {}
         processC1Work = writeC1WorkFixture(scene.installation.profileDir, scene.workDir, fixtureOptions)
         processC1WorkKind = fixtureKind
       }

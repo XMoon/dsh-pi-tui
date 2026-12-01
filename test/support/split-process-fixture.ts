@@ -188,6 +188,8 @@ export interface StartProcessHostOptions {
   webUi?: true | 'fresh'
   /** Opt-in only: one real duplicate Web Loader owner for the refusal case. */
   webFault?: 'duplicate-modules'
+  /** Opt-in only: enable the official session-query index for this Scene's Host. */
+  enableSessionSearch?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -1617,6 +1619,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
       ...(options.webUi === undefined ? {} : { webUi: options.webUi }),
       ...(options.webFault === undefined ? {} : { webFault: options.webFault }),
+      ...(options.enableSessionSearch === undefined ? {} : { enableSessionSearch: options.enableSessionSearch }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),

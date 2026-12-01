@@ -74,15 +74,37 @@ allowing a second composition over a partially disposed resolver.
 The public operations are:
 
 - `status`, `subscribeStatus`, `close`
-- `listSessions`, `listWorkspaces`, `readSession`, `createWorkspace`,
-  `createSession`, `openSession`
+- `listSessions`, `searchSessions`, `readSessionInfo`, `readSessionState`,
+  `waitSession`, `readSession`, `readConfiguration`, `readSessionPolicy`
+- `listWorkspaces`, `createWorkspace`, `createSession`, `openSession`
 - `modelCatalog`, `listPresets`, `permissionCatalog`
 - `NativeSession.snapshot`, `history`, `subscribe`
 - `prompt`, `resolvePrompt`, `cancel`, `updateQueue`, `rename`
-- `configuration`, `selectModel`, `selectPreset`, `selectPermissionPreset`,
-  `selectPlanMode`
+- `selectModel`, `selectPreset`, `selectPermissionPreset`, `selectPlanMode`
 - `commands`, `command`, `skills`, `readFile`, `readAttachment`
 - `observeJobs`, `observeSubagents`
+
+The root passive reads never open, retain or activate a Session.
+`readSessionInfo` consumes one real official `follow` opening as metadata: its
+header preset is the immutable creation fact, not the current dynamic
+configuration, and the opening observation is disposed after its first
+snapshot. `readSessionState` and `waitSession` expose the official passive state
+and wait samples: `queue` is `null` for a Session with no live Agent, and a wait
+reports the official `idle`, `input-required` or `timeout` stopping reason, never
+a prompt or Turn outcome. `searchSessions` is the official literal, host-bounded
+message-content search. `readConfiguration` consumes only exact sequenced
+projections; a cached migration hint or an absent baseline stays unavailable.
+`readSessionPolicy` is the separate live-only policy read: a cold Session is
+`unavailable`, a Host that does not expose the optional method is `unsupported`,
+a missing individual policy service stays a ready read with that side
+`unavailable`, and no policy read gates configuration. `listSessions` projects
+the official row's raw `agentAvailable` fact and title hint without turning a
+missing title into an identity.
+
+The cancellable root reads accept an `AbortSignal`. A signal aborted before
+admission is `not-dispatched`; a cancellation after dispatch is `unavailable`;
+the Client root's generation replacement and close still take precedence over a
+late result. Cancelling a read never cancels or stops the Agent.
 
 `prompt` accepts ordered text, image and file bytes. Staging uses the official
 Host upload/receipt path inside the same authorized request; there is no public
@@ -120,9 +142,15 @@ result type.
 
 - `NativeReadResult<T>` is `ok(value)` plus the actual `rejected`,
   `unsupported`, `unavailable`, `stale` or `closed` failure. Status, roster,
-  Session snapshot/history/projection reads, configuration, commands, skills,
-  file/attachment reads, catalog reads and observations use it. A read is never
-  `accepted`, `committed` or `unknown`.
+  Session snapshot/history/projection reads, root configuration, commands,
+  skills, file/attachment reads, catalog reads and observations use it. A read
+  is never `accepted`, `committed` or `unknown`.
+- `NativeCancellableReadResult<T>` is `NativeReadResult<T>` plus the real
+  `not-dispatched` arm used only by a root passive read whose caller signal was
+  already aborted before admission. `NativeSession.configuration()` and the
+  former aggregate `policy` field are retired: consumers call
+  `client.readConfiguration(sessionId)` and `client.readSessionPolicy(sessionId)`
+  independently.
 - `NativeMutationResult<T>` is `committed(value)` plus the actual write
   failures. Workspace create, rename, model/preset/permission/Plan selection
   and command execution use it. `cancel` and `updateQueue` return
@@ -171,9 +199,11 @@ Host identity and open the Session again. `connected` describes the carrier,
 not aggregate freshness. The Client never restarts the Host or replays a
 mutation.
 
-Independent root reads and creates (`listSessions`, `listWorkspaces`,
-`readSession`, `createWorkspace`, `createSession`) and actual Job observation
-keep their own official generation/stream contracts. A live forwarded
+Independent root reads and creates (`listSessions`, `searchSessions`,
+`readSessionInfo`, `readSessionState`, `waitSession`, `readSession`,
+`readConfiguration`, `readSessionPolicy`, `listWorkspaces`, `createWorkspace`,
+`createSession`) and actual Job observation keep their own official
+generation/stream contracts. A live forwarded
 Question/Approval is likewise governed by its actual invocation identity and
 signal. Continued Questions from a stale aggregate are not offered, and a late
 old answer is revoked.

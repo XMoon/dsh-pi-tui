@@ -382,10 +382,11 @@ export interface DaemonControlIntent {
   /** `logs` only: a validated integer in 1..1000. */
   readonly lines?: number
   /**
-   * `install` only: opt this FRESH macOS LaunchAgent in to launchd login
-   * startup and failure recovery. It is a single installation intent, never a
-   * start request or a persisted preference, and it never changes an existing
-   * user definition.
+   * `install` only: opt a FRESH platform-specific login-startup definition in.
+   * macOS launchd starts the Host at login and restarts it after a failure;
+   * Windows registers one login-only Scheduled Task. It is a single
+   * installation intent, never a start request or a persisted preference, and
+   * it never changes an existing user definition.
    */
   readonly autostart?: boolean
 }
@@ -664,10 +665,10 @@ function tuiCommand(ctx: Context): Command {
   addControlVerb('logs', 'show available source-labelled Host logs without requiring a running Host', command => {
     command.option('--lines <count>', 'number of log lines per source (1-1000, default 100)')
   })
-  addControlVerb('install', 'install this profile service definition (systemd unit or launchd plist) without starting it', command => {
-    command.option('--autostart', 'start the profile Host at login and restart it after a failure (macOS fresh installs only)')
+  addControlVerb('install', 'install this profile service definition (systemd unit, launchd plist or Windows login task) without starting it', command => {
+    command.option('--autostart', 'start the profile Host at login (macOS fresh installs: also restart after a failure; Windows fresh installs: login-only; Linux: use install + enable)')
   })
-  addControlVerb('uninstall', 'remove only this profile managed service definition')
+  addControlVerb('uninstall', 'remove only this profile managed service definition or Windows login task')
   addControlVerb('enable', 'enable this profile systemd unit at login (Linux only); does not start or stop the Host')
   addControlVerb('disable', 'disable this profile systemd unit at login (Linux only); does not start or stop the Host')
   daemon.addHelpText('after', `

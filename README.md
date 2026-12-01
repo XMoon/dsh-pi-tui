@@ -121,13 +121,14 @@ dsh --profile pi-tui daemon logs --lines 200
 dsh --profile pi-tui daemon start
 dsh --profile pi-tui daemon stop
 dsh --profile pi-tui daemon restart
-dsh --profile pi-tui daemon install   # 仅 Linux / macOS
-dsh --profile pi-tui daemon uninstall # 仅 Linux / macOS
+dsh --profile pi-tui daemon install   # Linux / macOS
+dsh --profile pi-tui daemon install --autostart  # macOS 登录+恢复；Windows 仅登录
+dsh --profile pi-tui daemon uninstall # Linux / macOS；Windows 登录任务
 ~~~
 
-Windows 的**当前 main 线（尚未包含在已发布的 0.5.8 npm 包中）**支持独立 Host、交互式 Daemon Client、`status`、`start`、`stop`、`restart`、`logs`、官方 Web 以及本地 ACP（Named Pipe）；`install`/`uninstall` 仍不可用。Windows 的 `/reload-client` 不提供：会在任何 reload 开始前明确拒绝并保留当前 Client/Session/草稿；需要采用更新构建时请 `/exit` 后正常重启。Windows 的 `status` 对已认证 Host 报告 `manager=process`，无 Host 报告 `manager=unmanaged`；`unit=none`，不调用 systemd/launchd；`stop` 通过该实例的原生 stop Event 进入官方 shutdown。
+Windows 的**当前 main 线（尚未包含在已发布的 0.5.8 npm 包中）**支持独立 Host、交互式 Daemon Client、`status`、`start`、`stop`、`restart`、`logs`、官方 Web 以及本地 ACP（Named Pipe）；普通 `daemon install` 仍不可用，`daemon install --autostart` 仅注册当前普通用户登录时启动 Host 的原生 Task Scheduler 任务（不承担异常恢复），`daemon uninstall` 只移除该精确任务而不停止独立 Host；`status`/`start`/`stop`/`restart`/`logs` 不查询 Task Scheduler。Windows 的 `/reload-client` 不提供：会在任何 reload 开始前明确拒绝并保留当前 Client/Session/草稿；需要采用更新构建时请 `/exit` 后正常重启。Windows 的 `status` 对已认证 Host 报告 `manager=process`，无 Host 报告 `manager=unmanaged`；`unit=none`，不调用 systemd/launchd；`stop` 通过该实例的原生 stop Event 进入官方 shutdown。
 
-`daemon install` 仅选择性地创建/验证当前 Profile 的用户服务定义，**不会**自动启动、启用或迁移 Host。`daemon stop` / `restart` 可能中断所有连接 Client 的进行中 Turn/Job；manager 显示运行中不代表 Host 已 Ready，须以认证身份确认。
+`daemon install` 仅选择性地创建/验证当前 Profile 的用户服务定义或 Windows 登录任务，**不会**自动启动、启用或迁移 Host；Windows 的任务仅负责登录时启动，不承担异常恢复。`daemon stop` / `restart` 可能中断所有连接 Client 的进行中 Turn/Job；manager 显示运行中不代表 Host 已 Ready，须以认证身份确认。
 
 同一 **DSH Runtime + Profile** 下，先通过官方插件命令更新 TUI；旧 Host 可以继续提供服务。需要让 Host 采用新包的代码时，再显式 `daemon restart`（会中断在途工作）；无需为同 Profile 的旧安装构建例行先卸载服务定义。**更换 DSH Runtime** 则不是热升级，必须走停止、备份和冷启动流程。详见 [Daemon 用户指南](docs/guides/daemon.md)。
 

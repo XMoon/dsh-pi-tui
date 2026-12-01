@@ -175,6 +175,17 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
       '    model: c1',
       '',
     ]),
+    // The official bounded content search is opt-in (`openAt: never` in the
+    // base bundle). A qualification that proves the Installed official search
+    // path asks for the REAL SQLite index explicitly; no other fixture enables
+    // it, and a scene that never searches opens no index.
+    ...(options.enableSessionSearch === true ? [
+      '- id: session-query-sqlite',
+      '  config:',
+      "    path: ':memory:'",
+      '    openAt: first-search',
+      '',
+    ] : []),
     ...(options.imageProbe === true ? [
       '- id: attachment-local',
       '  config:',

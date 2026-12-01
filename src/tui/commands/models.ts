@@ -49,8 +49,11 @@ type ModelCommandRunner = Pick<
   | 'defaultIntentRecord'
   | 'diag'
   | 'effectivePresetId'
+  | 'isFirstActivationPending'
   | 'isSessionScopeCurrent'
   | 'applyPermissionPreset'
+  | 'backendKind'
+  | 'modelDefaultWritePending'
   | 'pendingPreset'
   | 'requireLiveSessionScope'
   | 'reconcileDefaultIntent'
@@ -58,6 +61,7 @@ type ModelCommandRunner = Pick<
   | 'refreshStandingCatalog'
   | 'refreshStatus'
   | 'sessionBlank'
+  | 'sessionNavigationPending'
   | 'setDefaultIntent'
   | 'setModelSelectionPending'
   | 'settleIntent'
@@ -178,6 +182,27 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
     presentationMode: 'full' | 'quick' = 'full',
   ): Promise<CommandResult> => (async (): Promise<CommandResult> => {
         const presentation = deps.modelPresentation ?? pituiModelPresentation(app)
+        // The SHARED command admission (typed and UI entries alike): a model
+        // picker never opens while the ONE Remote first-owner activation is in
+        // flight, nor while a session transition is replacing a sessionless
+        // surface. The activation fact is the runtime's own synchronous pending
+        // owner — never a `Preparing session` string, the Footer model, a
+        // catalog read or the absence of a session id. The transition fact is
+        // the complete navigation observation (accepted intent + queued/
+        // executing task + in-transition barrier); a live picker keeps its
+        // writer-barrier admission. The typed route already waits on the exact
+        // activation/transition settlement; this guard is the UI entry's
+        // synchronous refusal, stated ONCE and followed by a real re-trigger.
+        const activationPending = runner.isFirstActivationPending?.() === true
+        // The COMPLETE navigation-pending observation, not the executing-only
+        // gate: an accepted sessionless /new can be held at Workspace resolution
+        // before any transition task starts, and that interval must already
+        // refuse the UI entry. A live picker keeps its writer-barrier admission.
+        const navigationPending = runner.sessionNavigationPending?.() === true
+        if (activationPending || (runner.currentSessionId === undefined && navigationPending)) {
+          presentation.notify('Preparing session… — open model selection again when ready', 'info')
+          return { kind: 'success' }
+        }
         const models = runner.catalog.models
         if (!models.available()) return { kind: 'error', text: 'model service unavailable' }
         // The picker belongs to the Session that opened it: capture BOTH the
@@ -190,10 +215,33 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // never a bare session id re-resolved after an await.
         const liveScope = runner.captureLiveSessionScope()
         const ownerCurrent = (): boolean => runner.isSessionScopeCurrent(scope)
+        /** Close the mounted presentation of THIS request (assigned right after
+         *  the presenter opens it). A refusal that keeps the overlay covering the
+         *  notice would hide the explanation; closing is presentation-only and
+         *  never cancels/retries an admitted write. */
+        let closeOwnedPicker: () => void = () => {}
         /** Commit a selection (model, optional effort) and resolve with its
          *  semantic settlement so the picker stays truthful: a rejected write
          *  keeps the picker usable, a committed/indeterminate one dismisses. */
         const apply = async (next: NonNullable<TuiCommandRunner['defaultIntent']>): Promise<ModelApplyOutcome> => {
+          // A sessionless apply is the ONE global-default write: it must be
+          // refused BEFORE any operation token/intent/marker/dispatch when a
+          // newer activation/transition is replacing the surface (the captured
+          // scope can still be current) or when THIS Remote runner already
+          // holds an unsettled raw default write. Refusing never bumps the
+          // write token, so an older admitted operation keeps its settlement.
+          if (scope.sessionId === undefined) {
+            if (runner.isFirstActivationPending?.() === true || runner.sessionNavigationPending?.() === true) {
+              presentation.notify('Preparing session… — the default was not saved; try again when ready', 'info')
+              closeOwnedPicker()
+              return 'cancelled'
+            }
+            if (runner.backendKind === 'remote' && runner.modelDefaultWritePending?.() === true) {
+              presentation.notify('A model default save is still pending — wait for the Host to confirm it', 'info')
+              closeOwnedPicker()
+              return 'cancelled'
+            }
+          }
           // This operation owns its footer pending marker and notices; a newer
           // selection invalidates that ownership even on the same generation.
           const token = ++modelOperationToken
@@ -250,14 +298,15 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             }
             runner.setDefaultIntent(next)
             const intentId = runner.defaultIntentRecord?.id
-            // The sessionless footer marker is DERIVED from the tracker (see the
+            // Register the admitted raw write BEFORE any state notification:
+            // a reentrant second apply in the same stack must observe it and
+            // refuse, instead of dispatching over the first write. The
+            // sessionless footer marker is DERIVED from the tracker (see the
             // runner), so recording the intent is enough to show `(selecting…)`.
-            runner.refreshStatus()
-            runner.updateWelcomeCard()
-            // Track the raw write so a fresh create can await its settle before
-            // dispatching (the Direct adapter reads the persisted Host default).
             const write = models.saveDefaultSelection(next)
             runner.trackDefaultWrite(write)
+            runner.refreshStatus()
+            runner.updateWelcomeCard()
             const outcome = await write
             // Settle the transient intent BEFORE the ownership check: a stale
             // operation must never leak a pending tracker entry (which a later
@@ -328,8 +377,9 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             // A newer `/model` owns the marker and the notices.
             if (token !== modelOperationToken) return 'superseded'
             // The subject moved while the write was in flight (writer release vs
-            // transition commit): this operation no longer owns the surface, so it
-            // makes NO close/open decision and emits no notice (v2 §0.3.1).
+            // transition commit): this operation no longer owns the surface, so
+            // the command emits NO notice and NO repaint (v2 §0.3.1). The
+            // presenter retires its exact panel instead of stranding it.
             if (ownerLost()) return 'superseded'
             runner.setModelSelectionPending(undefined, token)
             // A transition fence is a proven pre-dispatch refusal; the write
@@ -345,10 +395,11 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           // A newer `/model` owns the footer marker and the notices (v2 §0.2.5).
           if (token !== modelOperationToken) return 'superseded'
           // Ownership is superseded either by the port's own fence OR by the
-          // subject moving while the write was in flight. Both mean this result no
-          // longer owns the overlay or the footer marker: v2 §0.3.1 requires NO
-          // close/open decision, NO repaint (even clearing the in-flight marker
-          // repaints a surface this operation no longer owns), and NO stale notice.
+          // subject moving while the write was in flight. Both mean this result
+          // no longer owns the overlay or the footer marker: v2 §0.3.1 requires
+          // NO notice, NO repaint (even clearing the in-flight marker repaints a
+          // surface this operation no longer owns) and NO business outcome. The
+          // presenter retires the exact stale panel through its own handle.
           if (ownerLost() || result.ownership === 'superseded') return 'superseded'
           runner.setModelSelectionPending(undefined, token)
           if (outcome.kind === 'rejected') presentation.notify(`model selection: ${outcome.error.message}`, 'error')
@@ -523,6 +574,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         const picker = effectiveMode === 'quick'
           ? presentation.openQuick!(request)
           : presentation.open(request)
+        closeOwnedPicker = () => { if (!picker.isDisposed()) picker.close() }
         const closer = () => { if (surfaceToken === modelSurfaceToken) picker.close() }
         /** Read (or re-read) the directory through the original owner. Never a
          *  second catalog read: the same `loadDirectory`, scope, signal, token

@@ -3055,10 +3055,17 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
               deps.app().notify(settled.message, 'error')
               return
             }
-            // Activation failed before a live owner existed: /model and /preset
-            // preserve their legitimate sessionless default capability while
-            // /queue, /fork, /rewind refuse truthfully without a Session.
-            if (deps.liveAgent() === undefined && (parsed.name === 'model' || parsed.name === 'preset')) {
+            // Activation failed before a live owner existed. A PROVEN
+            // pre-dispatch `refused` may fall back to /model's legitimate
+            // sessionless default capability; `/preset` keeps its existing
+            // policy. An `unknown` or `published-error` create settlement is
+            // NOT proof that no Session exists: a sessionless Save-default
+            // could durably overwrite the global default behind an uncertain
+            // create, so /model refuses with the activation's own message
+            // instead of degrading.
+            const modelSessionlessFallback = settled.kind === 'refused' && parsed.name === 'model'
+            const presetSessionlessFallback = parsed.name === 'preset'
+            if (deps.liveAgent() === undefined && (modelSessionlessFallback || presetSessionlessFallback)) {
               runLocalCommand(parsed, text, persistHistory, delivery, undefined)
               return
             }

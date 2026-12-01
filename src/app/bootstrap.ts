@@ -640,6 +640,9 @@ export function applyRunnerWithRuntime(
         // closes the physical tenant through the app's ONE revalidation path
         // without changing the owner or fabricating a Session commit.
         surface.retireStaleHistorySeat()
+        // The same synchronous owner/generation invalidation retires a mounted
+        // PiTui /model panel whose captured subject is no longer current.
+        surface.retireStaleModelPicker()
       },
     })
     // Split-Client only: bind the ROOT interaction delivery to this
@@ -1353,6 +1356,9 @@ export function applyRunnerWithRuntime(
         : detachedModelSelection(backend.catalog.models.defaultSelection()),
       currentOf: (agent) => directRuntime()?.modelSelections.current(agent as Agent),
       setCurrentOf: (agent, next) => { directRuntime()?.modelSelections.select(agent as Agent, next as ModelSelection) },
+      // Only the Remote backend adopts the bounded pre-create wait (see
+      // ModelSelectionOwner); Direct keeps its abort-aware wait-all contract.
+      boundedDefaultWriteWait: remoteSources !== undefined,
     })
     const sessionRuntime = bindSessionRuntime(ownership, {
       // M3-4 PR1: the common session-runtime inputs come from the selected
@@ -1411,6 +1417,9 @@ export function applyRunnerWithRuntime(
         // Phase 3B / B3-B: the publication-commit History retirement (see the
         // three `publishOwner` seams in app/session/runtime.ts).
         retireStaleHistorySeat: () => surface.retireStaleHistorySeat(),
+        // The same synchronous publication seam retires a stale PiTui /model
+        // panel before the new owner's first editable frame.
+        retireStaleModelPicker: () => surface.retireStaleModelPicker(),
         setCompletionOwner: (identity) => surface.setCompletionOwner(identity),
         initLiveSession: (owner, readiness) => {
           // PR3-B B3 (findings C/F6): the committed owner takes the
@@ -3357,9 +3366,17 @@ export function applyRunnerWithRuntime(
       session: {
         workspaceNextIntent,
         ensureSession: () => sessionRuntime.ensureSession(),
+        // The COMPLETE navigation-pending observation for UX admission: an
+        // accepted /new still in its pre-gate Workspace resolution, a queued or
+        // executing transition, and an in-transition barrier. `gate.busy`
+        // alone would miss the accepted-intent window.
+        navigationPending: () => ownership.gate.pending || ownership.barrier.inTransition,
         ...(remoteSources === undefined ? {} : {
           activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
           supersedeFirstActivation: (reason) => sessionRuntime.supersedeFirstActivation(reason),
+          // The READ-ONLY first-activation pending fact the shared `/model`
+          // command admission consumes (Remote only; Direct has no activation).
+          isFirstActivationPending: () => sessionRuntime.isFirstActivationPending(),
           onLiveCatalogApplied: (generation, connectionGeneration) => {
             const owner = ownership.owner()
             if (owner !== undefined && ownership.generation() === generation && connectionGeneration !== undefined) {

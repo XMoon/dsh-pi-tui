@@ -1403,6 +1403,15 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
    */
   retireStaleHistorySeat(): void
   /**
+   * Retire a mounted PiTui `/model` panel whose captured Session subject is no
+   * longer current. Same synchronous publication/generation-reset seams as the
+   * History seat: it closes the panel's input/mouse/mount/close eligibility
+   * before the new owner's first frame, never cancels an admitted write and is
+   * a no-op without a PiTui app (TSP, pre-mount, disposed). Strictly
+   * non-throwing.
+   */
+  retireStaleModelPicker(): void
+  /**
    * Attach the A4-7 presentation event routing source (plan §16). The surface
    * owns every routing decision and the apply/paint calls; the runner keeps the
    * Cordis registrations as thin delegations. Called once before the
@@ -3741,6 +3750,11 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       // (no `app`) and a pre-mount/disposed surface are strict no-ops. The app's
       // own entry is state-only and non-throwing.
       if (app !== undefined) app.retireStaleHistorySeat()
+    },
+    retireStaleModelPicker() {
+      // Same renderer/mount ownership as the History seat above: PiTui-only and
+      // non-throwing, with the app owning the exact component close.
+      if (app !== undefined) app.retireStaleModelPicker()
     },
     attachEventRouting(source) {
       routingSource = source
