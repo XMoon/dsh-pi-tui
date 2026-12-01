@@ -52,6 +52,8 @@ const PROCESS_ATS = [
   'public-daemon-before-registry',
   'public-daemon-before-ready-ack',
   'public-daemon-ownership-refused',
+  'account-browser-launch-pending',
+  'account-browser-request-active',
 ]
 /**
  * The three installed-entry windows bind ONE exact business test so the probe
@@ -94,6 +96,16 @@ const PROCESS_AT_TARGETS = new Map([
   ['public-daemon-ownership-refused', {
     file: 'test/integration/split-process/business/public-daemon-entry.vitest.ts',
     title: 'refuses an unproven public Host ownership signal and compensates truthfully',
+  }],
+  ['account-browser-launch-pending', {
+    file: 'test/integration/split-process/browser/account-composition.vitest.ts',
+    title: 'account authorization preserves host ownership across browser, reconnect and sign-out',
+    project: 'split-process-browser',
+  }],
+  ['account-browser-request-active', {
+    file: 'test/integration/split-process/browser/account-composition.vitest.ts',
+    title: 'account authorization preserves host ownership across browser, reconnect and sign-out',
+    project: 'split-process-browser',
   }],
 ])
 const PROCESS_MODES = ['process-worker-kill', 'process-main-signal']
@@ -171,12 +183,12 @@ function pidAlive(pid) {
   }
 }
 
-async function waitUntil(predicate, label, timeoutMs) {
+async function waitUntil(predicate, label, timeoutMs, intervalMs = 100) {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
     const value = await predicate()
     if (value !== undefined && value !== null && value !== false) return value
-    await sleep(100)
+    await sleep(intervalMs)
   }
   fail(`${label}: timed out after ${String(timeoutMs)}ms`)
 }
@@ -1361,7 +1373,7 @@ if (upgradeMode) {
     '--config',
     'vitest.split.config.ts',
     '--project',
-    'split-process-business',
+    target?.project ?? 'split-process-business',
     target === undefined ? PROCESS_TARGET_FILE : target.file,
     ...(target === undefined ? [] : ['-t', target.title]),
   ], {
@@ -1550,6 +1562,47 @@ try {
           if (launch.client === null || identityLiveness(kernel, launch.client.pid, launch.client.birth) !== 'live') return undefined
           return current
         }, 'a ready public daemon launch with a live Host', 900_000)
+      } else if (at === 'account-browser-launch-pending' || at === 'account-browser-request-active') {
+        receipt = await waitUntil(() => {
+          const current = latestProcessReceipt(tmpBase, runId)
+          if (current?.phase === 'NOT_QUIESCED') {
+            fail(`${String(at)}: the Supervisor failed before reaching the requested window (${String(current.errorName ?? 'unknown')})`)
+          }
+          const note = processNote(current, at)
+          const facts = current?.accountBrowser
+          if (note === undefined || facts === undefined) return undefined
+          if (typeof note.detail?.workerPid !== 'number'
+            || identityLiveness(kernel, note.detail.workerPid, note.detail?.workerBirth) !== 'live') {
+            fail(`${String(at)}: the checkpoint does not name the live probe-owned Worker`)
+          }
+          if (at === 'account-browser-launch-pending') {
+            if (facts.launchInvoked !== true || facts.launchPending !== true
+              || facts.launchSettled === true || facts.launchFailed === true) {
+              fail(`account-browser-launch-pending: missed the real pre-handle launch window ${JSON.stringify({
+                launchInvoked: facts.launchInvoked,
+                launchPending: facts.launchPending,
+                launchSettled: facts.launchSettled,
+                launchFailed: facts.launchFailed,
+                browserPid: facts.browserPid,
+              })}`)
+            }
+          } else {
+            if (facts.launchInvoked !== true || facts.launchSettled !== true
+              || facts.browserTerminal !== 'open') return undefined
+            if (facts.platform?.heldRequestActive !== true || facts.navigationPending !== true) return undefined
+            if (typeof facts.browserPid !== 'number' || typeof facts.browserBirth !== 'string'
+              || identityLiveness(kernel, facts.browserPid, facts.browserBirth) !== 'live') {
+              fail('account-browser-request-active: the checkpoint Browser identity is not live')
+            }
+          }
+          current.worker = {
+            ...(current.worker ?? {}),
+            pid: note.detail.workerPid,
+            ppid: note.detail.workerPpid,
+            birth: note.detail.workerBirth,
+          }
+          return current
+        }, `${String(at)} live Browser producer`, 900_000, 10)
       } else {
         receipt = await waitUntil(() => {
           const current = latestProcessReceipt(tmpBase, runId)
@@ -1854,6 +1907,34 @@ try {
           } catch (error) {
             fail(`public-daemon-before-ready-ack: the registry is not strictly present immediately before SIGKILL (${String(error?.code)})`)
           }
+        }
+      }
+      if (at === 'account-browser-launch-pending' || at === 'account-browser-request-active') {
+        const current = latestProcessReceipt(tmpBase, runId)
+        const facts = current?.accountBrowser
+        const note = processNote(current, at)
+        if (note === undefined || facts === undefined
+          || note.detail?.workerPid !== killedWorkerPid
+          || note.detail?.workerBirth !== current.worker?.birth) {
+          fail(`${String(at)}: the live checkpoint closed before the Worker SIGKILL`)
+        }
+        if (at === 'account-browser-launch-pending') {
+          if (facts.launchInvoked !== true || facts.launchPending !== true
+            || facts.launchSettled === true || facts.launchFailed === true) {
+            fail(`account-browser-launch-pending: the real launch producer settled before the Worker SIGKILL ${JSON.stringify({
+              launchInvoked: facts.launchInvoked,
+              launchPending: facts.launchPending,
+              launchSettled: facts.launchSettled,
+              launchFailed: facts.launchFailed,
+              browserPid: facts.browserPid,
+            })}`)
+          }
+        } else if (facts.launchInvoked !== true || facts.launchSettled !== true
+          || facts.launchFailed === true
+          || facts.browserTerminal !== 'open' || facts.platform?.heldRequestActive !== true
+          || facts.navigationPending !== true
+          || identityLiveness(kernel, facts.browserPid, facts.browserBirth) !== 'live') {
+          fail('account-browser-request-active: the live request or Browser closed before the Worker SIGKILL')
         }
       }
       if (process.kill(killedWorkerPid, 'SIGKILL') === false) {
@@ -2290,6 +2371,48 @@ try {
           : undefined
       }, 'public ownership refusal compensation terminal', Math.max(1, deadline - Date.now()))
       : waitProcessTerminal(tmpBase, runId, Math.max(1, deadline - Date.now())))
+  if (at === 'account-browser-launch-pending' || at === 'account-browser-request-active') {
+    const facts = receipt.accountBrowser
+    const platform = receipt.accountPlatform
+    const notes = (receipt.notes ?? []).map(note => note?.event)
+    const acquiredBrowser = Number.isInteger(facts?.browserPid) && facts.browserPid > 0
+    if (facts?.launchInvoked !== true
+      || (facts.launchSettled === true && !acquiredBrowser)
+      || (acquiredBrowser && (facts.launchSettled !== true || facts.launchFailed === true))
+      || (!facts.launchSettled && !facts.launchFailed) || facts.browserClosed !== true
+      || facts.browserGone !== true || !['gone', 'reused', 'not-launched'].includes(facts.browserTerminal)
+      || typeof facts.closeConfirmationSettled !== 'boolean'
+      || facts.navigationPending !== false
+      || (facts.browserTerminal === 'not-launched'
+        ? facts.browserPid !== null
+        : typeof facts.browserPid !== 'number' || typeof facts.browserBirth !== 'string')) {
+      fail(`${String(at)}: the Browser launch/terminal facts are not proven`)
+    }
+    if (at === 'account-browser-request-active'
+      && (facts.launchSettled !== true || facts.launchFailed !== false || !acquiredBrowser)) {
+      fail('account-browser-request-active: the acquired Browser launch did not settle')
+    }
+    if (platform?.closeSettled !== true || platform.listenerClosed !== true
+      || platform.openSockets !== 0 || platform.heldRequestActive !== false
+      || !Number.isInteger(platform.handlerCount) || platform.handlerCount !== 0) {
+      fail(`${String(at)}: the Platform listener/handlers/sockets are not joined`)
+    }
+    if (!notes.includes('account-browser-closed') || !notes.includes('account-platform-closed')) {
+      fail(`${String(at)}: the Supervisor did not record Browser and Platform closure`)
+    }
+    if (facts.browserTerminal !== 'not-launched') {
+      const browserState = identityLiveness(kernel, facts.browserPid, facts.browserBirth)
+      if (browserState !== 'gone' && browserState !== 'foreign') {
+        fail(`${String(at)}: the captured BrowserServer process is ${browserState}`)
+      }
+    }
+    if (at === 'account-browser-request-active' && platform.heldRequestInterrupted !== true) {
+      fail('account-browser-request-active: the held authorize request was not interrupted')
+    }
+    if (receipt.accountHostHold !== null && receipt.accountHostHold !== undefined) {
+      fail(`${String(at)}: the held Host was not released`)
+    }
+  }
   // The exact kernel Host seat this Scene published must be free again.
   if (!(await hostSeatFree(receipt.scope?.hostSeat))) {
     fail('the process Scene Host seat is still held after the terminal receipt')

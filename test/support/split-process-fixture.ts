@@ -62,6 +62,12 @@ interface SplitSmokeSessionsModule {
 const profileModule = await import(
   pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'split-smoke-profile.mjs')).href
 ) as SplitProcessProfileModule
+interface SplitAccountBrowserModule {
+  assertAccountBrowserInput(): void
+}
+const accountBrowserModule = await import(
+  pathToFileURL(join(SUPPORT_DIR, 'split-process-account-browser.mjs')).href
+) as SplitAccountBrowserModule
 const sessionsModule = await import(
   pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'split-smoke-sessions.mjs')).href
 ) as SplitSmokeSessionsModule
@@ -93,6 +99,7 @@ export type ProcessHostScenario =
   | 'client-file-upload' | 'host-command-attachments'
   | 'history-search' | 'history-queue'
   | 'model-defaults' | 'session-policy' | 'session-policy-replay'
+  | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read'
 
@@ -161,6 +168,8 @@ export type ProcessReadAuthorityRequest =
 
 export interface StartProcessHostOptions {
   scenario?: ProcessHostScenario
+  /** Opt-in only: the Supervisor validates and owns a real BrowserServer. */
+  browser?: true
   crashSignal?: 'SIGHUP' | 'SIGKILL'
   shellCompletionLocality?: true
   holdTool?: true
@@ -597,6 +606,7 @@ export type HostAttemptMode =
   | 'scratch-removal-failure'
   | 'early-exit'
   | 'stop-during-publication'
+  | 'deepseek-account-disabled'
 
 export type QualificationClientMode =
   | 'attach'
@@ -725,6 +735,13 @@ export interface DiscoveredHostTerminalFacts {
   scratchEntries: string[]
 }
 
+export type AccountCallbackControl = 'wrong-state' | 'wrong-code'
+
+export type AccountBrowserAction =
+  | { readonly kind: 'prepare' }
+  | { readonly kind: 'complete-oauth'; readonly authorizeUrl: string; readonly holdRequest?: true }
+  | { readonly kind: 'web-menu' }
+
 export interface SplitProcessScene {
   /** The Scenario's unique Supervisor receipt/run identity. */
   readonly runId: string
@@ -744,6 +761,15 @@ export interface SplitProcessScene {
   request(type: string, payload: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, any>>
   startHost(options?: StartProcessHostOptions): Promise<SplitProcessHostHandle>
   hostStatus(host: SplitProcessHostHandle): Promise<Record<string, any>>
+  /** Safe counters and booleans from the Supervisor-owned controlled Platform. */
+  accountObservation(host: SplitProcessHostHandle): Promise<Record<string, any>>
+  /** Fixed Browser actions; no browser object, selector or arbitrary URL leaves the Worker. */
+  accountAction(host: SplitProcessHostHandle, action: AccountBrowserAction): Promise<Record<string, any>>
+  /** Fixed callback controls against the exact current Host loopback listener. */
+  accountCallback(host: SplitProcessHostHandle, control: AccountCallbackControl): Promise<Record<string, any>>
+  /** One SIGSTOP of the exact live Host for a one-shot Client carrier gap. */
+  holdAccountHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
+  releaseAccountHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
   stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts>
   startClient(options: StartProcessClientOptions): Promise<SplitProcessClient>
   /** Stop one real Client inside the same pre-ready start transaction. */
@@ -1490,6 +1516,7 @@ class ProcessScene implements SplitProcessScene {
   async startHost(options: StartProcessHostOptions = {}): Promise<SplitProcessHostHandle> {
     const payload = await this.request('START_HOST', {
       ...(options.scenario === undefined ? {} : { scenario: options.scenario }),
+      ...(options.browser === undefined ? {} : { browser: options.browser }),
       ...(options.crashSignal === undefined ? {} : { crashSignal: options.crashSignal }),
       ...(options.shellCompletionLocality === undefined ? {} : { shellCompletionLocality: options.shellCompletionLocality }),
       ...(options.holdTool === undefined ? {} : { holdTool: options.holdTool }),
@@ -1730,6 +1757,30 @@ class ProcessScene implements SplitProcessScene {
     return await this.request('HOST_STATUS', { hostId: host.hostId }, 60_000)
   }
 
+  async accountObservation(host: SplitProcessHostHandle): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('ACCOUNT_PLATFORM_OBSERVATION', { hostId: host.hostId }, 60_000)
+  }
+
+  async accountAction(host: SplitProcessHostHandle, action: AccountBrowserAction): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('ACCOUNT_BROWSER_ACTION', { hostId: host.hostId, action }, 180_000)
+  }
+
+  async accountCallback(host: SplitProcessHostHandle, control: AccountCallbackControl): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('ACCOUNT_CALLBACK_CONTROL', { hostId: host.hostId, control }, 90_000)
+  }
+
+  async holdAccountHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('HOLD_ACCOUNT_HOST_FOR_CARRIER_GAP', { hostId: host.hostId }, 90_000)
+  }
+
+  async releaseAccountHostCarrierGap(host: SplitProcessHostHandle): Promise<void> {
+    await this.request('RELEASE_ACCOUNT_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
+  }
+
   async stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts> {
     assert(!host.exited, `Host ${host.hostId} is not alive`)
     const payload = await this.request('STOP_HOST', { hostId: host.hostId }, 120_000)
@@ -1967,11 +2018,12 @@ class ProcessScene implements SplitProcessScene {
   }
 }
 
-async function createScene(): Promise<ProcessScene> {
+async function createScene(options: { browser?: true } = {}): Promise<ProcessScene> {
   const tmpBase = requireAbsoluteDirectory('SPLIT_VITEST_TMP_BASE')
   const tarball = requireCandidateTarball()
   const candidate = profileModule.inspectImmutableSplitCandidate(tarball)
   const parentRunId = process.env.SPLIT_VITEST_RUN_ID
+  if (options.browser === true) accountBrowserModule.assertAccountBrowserInput()
   const runId = `split-process-${randomUUID()}`
   const supervisor = new SupervisorClient({ runId })
   try {
@@ -1979,6 +2031,7 @@ async function createScene(): Promise<ProcessScene> {
       tarball: candidate.tarball,
       expectedSha256: candidate.candidateSha256,
       tmpBase,
+      ...(options.browser === undefined ? {} : { browser: options.browser }),
       workerPid: process.pid,
       workerPpid: process.ppid,
       sceneId: runId,
@@ -2003,8 +2056,8 @@ async function createScene(): Promise<ProcessScene> {
  * unique Supervisor receipt and a unique Scene root under the run's private
  * base.
  */
-export async function createSplitProcessScene(): Promise<SplitProcessScene> {
-  return await createScene()
+export async function createSplitProcessScene(options: { browser?: true } = {}): Promise<SplitProcessScene> {
+  return await createScene(options)
 }
 
 const CLIENT_CLOSE_OWNER_KEYS = ['typert', 'connection', 'remote', 'fileUpload', 'sessions', 'jobs'] as const

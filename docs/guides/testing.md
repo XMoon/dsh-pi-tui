@@ -603,6 +603,17 @@ inputs on Linux and macOS. It keeps optional locality checks (such as Client
 Git branch non-attribution in a live Remote Session) explicitly separated from
 the default business project.
 
+`mise exec -- pnpm test:split:process:browser` selects only the
+`split-process-browser` Vitest project for the Account browser composition
+scene. It uses the same private candidate and run-root inputs, requires the
+externally provisioned Playwright/Chromium installation selected by
+`SPLIT_PROCESS_PLAYWRIGHT_ROOT` and `SPLIT_PROCESS_PLAYWRIGHT_BROWSERS`, and
+fails rather than skipping or downloading when that tool is absent. The
+`process-worker-kill` probe windows `account-browser-launch-pending` and
+`account-browser-request-active` exercise the Supervisor-owned browser through
+the same external probe entry point; ordinary business scenes do not require a
+browser.
+
 The bounded `readAuthority` probe includes directory browsing with typed,
 Supervisor-owned Host targets and caller/carrier interruption on the fixture
 target. See the [fixture contract](../../test/support/split-process-fixture.ts)
