@@ -340,6 +340,11 @@ test('a true sessionless Remote default save stays owned while the picker closes
       },
     })
     const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    /** The REAL painted sessionless Footer marker for the pending Alt choice,
+     *  not a copy of the adapter argument: the status owner derives this from
+     *  the DefaultIntentTracker plus the separate default-write barrier. */
+    const pendingFooterMarker = (): boolean =>
+      plain().includes('smoke/smoke-alt') && plain().includes('(selecting…)')
     await waitFor('the sessionless composer is mounted', () => plain().includes('❯'), 20_000)
     // 1. A true sessionless Save default: one dispatched raw write, then the
     //    presentation may close (dismissal is not cancellation).
@@ -359,6 +364,8 @@ test('a true sessionless Remote default save stays owned while the picker closes
     await waitFor('Esc closed the pending presentation', () => plain().includes('Selecting') === false, 20_000)
     assert.equal(saveCalls, 1, 'closing the panel never cancels or re-dispatches the raw write')
     assert.equal(saveSettled, false, 'the owned raw intent/write survives Esc; only presentation was dismissed')
+    assert.equal(pendingFooterMarker(), true,
+      `the painted sessionless Footer keeps the pending Alt marker after Esc:\n${plain()}`)
 
     // 2. Reopening is a browse: a second Save default is refused BEFORE any token
     //    or dispatch while the SAME runner still holds the raw write.
@@ -372,6 +379,8 @@ test('a true sessionless Remote default save stays owned while the picker closes
     // The refused panel retires so the explanation is really visible; the
     // original raw write and its pending fact are untouched.
     await waitFor('the refused panel retired to reveal the notice', () => plain().includes('Smoke Model') === false, 20_000)
+    assert.equal(pendingFooterMarker(), true,
+      `the painted Footer keeps the pending Alt marker after the duplicate refusal:\n${plain()}`)
 
     // 3. `/new` while the raw write is still pending: ONE bounded pre-dispatch
     //    refusal, zero official creates, and no workspace chooser.
@@ -382,6 +391,8 @@ test('a true sessionless Remote default save stays owned while the picker closes
     assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0)
     assert.equal(saveCalls, 1, 'the deadline never aborts or re-dispatches the raw save')
     assert.equal(saveSettled, false, 'the owned raw intent/write survives the /new timeout')
+    assert.equal(pendingFooterMarker(), true,
+      `the painted Footer keeps the pending Alt marker after the bounded /new refusal:\n${plain()}`)
     assert.equal(plain().includes('Choose a Host workspace'), false, 'the timeout opens no workspace chooser')
 
     // 4. Release the real write; the fresh create then succeeds exactly once, and
@@ -420,7 +431,7 @@ test('a true sessionless Remote default save stays owned while the picker closes
     } else {
       assert.deepEqual({ provider: authoritative.provider, model: authoritative.model },
         { provider: 'smoke', model: 'smoke' },
-        'a rejected/unsupported default leaves the authoritative Host launch model, never the optimistic draft')
+        `a ${saveOutcome?.kind ?? 'non-committed'} default leaves the authoritative Host launch model, never the optimistic draft`)
     }
   } finally {
     releaseSave()
