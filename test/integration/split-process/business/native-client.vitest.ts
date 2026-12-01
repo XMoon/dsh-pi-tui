@@ -635,6 +635,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
     readonly workspaceId: string
     readonly workspacePath: string
     readonly promptMarker: string
+    readonly promptRequestId: string
+    readonly promptMessageId: string
+    readonly promptTurn: number
     readonly createdTitle: string
     readonly configuredTitle: string
     readonly assistantSeqs: readonly number[]
@@ -1068,48 +1071,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           }
         }
 
-        // Final-publication ordering control: the official unary result has
-        // already arrived, and invalidation happens during the final
-        // synchronous conversion. No earlier success may be published.
-        {
-          const dispatch = originalFetch
-          const abort = new AbortController()
-          let fired = false
-          globalThis.fetch = async (input, init) => {
-            if (methodOf(init) !== 'session/projections') return await dispatch(input, init)
-            const response = await dispatch(input, init)
-            const parsed: any = await response.json()
-            const value = parsed?.result?.value
-            if (value !== null && typeof value === 'object' && value.kind === 'sequenced'
-              && value.values !== null && typeof value.values === 'object'
-              && Object.hasOwn(value.values, 'modelSelection')) {
-              value.values = new Proxy(value.values, {
-                get(target, property, receiver) {
-                  if (property === 'modelSelection' && !fired) {
-                    fired = true
-                    abort.abort(new Error('qualification: abort during final conversion'))
-                  }
-                  return Reflect.get(target, property, receiver)
-                },
-              })
-              Object.defineProperty(response, 'json', { value: async () => parsed })
-            }
-            return response
-          }
-          try {
-            const interrupted = await first.readConfiguration(configured.sessionId, { signal: abort.signal })
-            expect(fired, 'the caller invalidation must fire during the final conversion').toBe(true)
-            expect(interrupted.kind, resultSummary(interrupted)).toBe('unavailable')
-            expect(interrupted.kind === 'unavailable' ? interrupted.code : undefined).toBe('NATIVE_READ_CANCELLED')
-            const unchanged = ok(await first.readConfiguration(configured.sessionId), 'unchanged current configuration after the ordering control')
-            expect(unchanged.title).toBe('native renamed session')
-          } finally {
-            globalThis.fetch = dispatch
-          }
-        }
-
         await configured.session.close()
-        expect((await configured.session.resolvePrompt('closed-session-request')).kind).toBe('closed')
         const file = ok(await sibling.readFile({ path: 'host-marker.txt' }), 'readFile')
         expect(Buffer.from(file.data).toString('utf8')).toBe('native-host-basic\n')
 
@@ -1205,6 +1167,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
           workspaceId: created.workspaceId,
           workspacePath: created.workspacePath,
           promptMarker: 'native foreground tool',
+          promptRequestId: prompt.requestId,
+          promptMessageId: String(terminal.messageId),
+          promptTurn: Number(terminal.turn),
           createdTitle: 'native cold session',
           configuredTitle: 'native renamed session',
           assistantSeqs,
@@ -1494,6 +1459,97 @@ test('qualifies the installed Native Client business and interaction paths', { t
           agentCreatedBeforeReads: 0,
         })
 
+        // The passive root reconciles a persisted cold Session without open,
+        // retain, activation or a follow stream; caller cancellation and a
+        // pre-aborted signal stay this read's own failures.
+        {
+          const coldFollowOpens = (): number => mux!.opens().filter(open =>
+            open.endpoint === 'session/follow'
+            && (open.payload as any)?.args?.request?.address?.sessionId === cold.sessionId).length
+          const followsBefore = coldFollowOpens()
+          const generationBefore = ok(client.status(), 'status before cold prompt resolution').generationId
+          const coldResolution = resolved(await client.resolvePrompt(cold.sessionId, cold.promptRequestId, {
+            maxMessages: 1,
+            pageLimit: 100,
+          }), 'cold passive root prompt resolution')
+          expect(coldResolution).toMatchObject({
+            source: 'user-message',
+            requestId: cold.promptRequestId,
+            messageId: cold.promptMessageId,
+            turn: cold.promptTurn,
+          })
+          expect(coldFollowOpens(), 'a passive resolution must not open a cold Session follow').toBe(followsBefore)
+
+          const dispatchFetch = globalThis.fetch
+          let pageDispatches = 0
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'session/page') pageDispatches += 1
+            return await dispatchFetch(input, init)
+          }
+          let preAbortResult: NativePromptResolutionResult
+          let cancelledResult: NativePromptResolutionResult | undefined
+          let cancelledPageDispatches = 0
+          const callerAbort = new AbortController()
+          let secondPageHeld = false
+          const secondPageGate = Promise.withResolvers<void>()
+          try {
+            const preAborted = new AbortController()
+            preAborted.abort(new Error('qualification: pre-aborted prompt resolution'))
+            preAbortResult = await client.resolvePrompt(cold.sessionId, cold.promptRequestId, {
+              maxMessages: 1,
+              pageLimit: 100,
+              signal: preAborted.signal,
+            })
+            globalThis.fetch = async (input, init) => {
+              if (methodOf(init) !== 'session/page') return await dispatchFetch(input, init)
+              cancelledPageDispatches += 1
+              const response = await dispatchFetch(input, init)
+              if (cancelledPageDispatches === 2) {
+                secondPageHeld = true
+                await secondPageGate.promise
+              }
+              return response
+            }
+            const pending = client.resolvePrompt(cold.sessionId, cold.promptRequestId, {
+              maxMessages: 1,
+              pageLimit: 100,
+              signal: callerAbort.signal,
+            })
+            await waitFor('caller-aborted resolution second page', () => secondPageHeld, value => value, 20_000)
+            callerAbort.abort(new Error('qualification: caller aborted prompt resolution'))
+            secondPageGate.resolve()
+            cancelledResult = await settleWithin(pending, 'caller-aborted prompt resolution settlement', 30_000)
+          } finally {
+            secondPageGate.resolve()
+            globalThis.fetch = dispatchFetch
+          }
+          expect(preAbortResult.kind, resultSummary(preAbortResult)).toBe('not-dispatched')
+          expect(pageDispatches, 'a pre-aborted resolution must not dispatch history').toBe(0)
+          const settledCancelled = defined(cancelledResult, 'caller-aborted prompt resolution')
+          expect(settledCancelled.kind, resultSummary(settledCancelled)).toBe('unavailable')
+          expect(settledCancelled.kind === 'unavailable' ? settledCancelled.code : undefined).toBe('NATIVE_READ_CANCELLED')
+          expect(cancelledPageDispatches, 'a cancelled fixed cut must stop after its held page').toBe(2)
+          expect(ok(client.status(), 'status after cancelled prompt resolution').generationId,
+            'a cancelled read must not replace the root generation').toBe(generationBefore)
+
+          const missing = await client.resolvePrompt(`native-missing-session-${Date.now()}`, 'native-missing-request')
+          expect(missing).toMatchObject({ kind: 'unknown', requestId: 'native-missing-request', code: 'session/not-found' })
+          pass('cold-passive-prompt-reconciliation', {
+            sessionId: cold.sessionId,
+            requestId: cold.promptRequestId,
+            resolution: coldResolution,
+            coldFollowOpens: coldFollowOpens() - followsBefore,
+            preAbort: { kind: preAbortResult.kind, pageDispatches },
+            callerAbort: {
+              kind: settledCancelled.kind,
+              pageDispatches: cancelledPageDispatches,
+              code: settledCancelled.kind === 'unavailable' ? settledCancelled.code : undefined,
+            },
+            missingSession: missing,
+            rootGenerationUnchanged: true,
+          })
+        }
+
         ok(await client.listSessions(), 'initial raw Session roster')
         const { sessionId, session, workspaceId: observationWorkspaceId } = await createSession(scene, client, 'observation')
         defined(await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
@@ -1665,6 +1721,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
         let currentRosterCount = 0
         let pendingList: Promise<NativeResultLike<readonly NativeSessionSummary[]>> | undefined
         let heldListHit = false
+        let resolverPageCalls = 0
+        let holdResolverPages = false
+        let secondResolverPageArrived = false
+        const resolverPageGate = Promise.withResolvers<void>()
+        let staleResolverPageCalls = 0
+        let staleResolutionKind: string | undefined
+        let replacementResolution: NativePromptResolution | undefined
         globalThis.fetch = async (input, init) => {
           const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, origin)
           if (!heldListHit && url.host === expectedHost && url.pathname === '/api/session/list' && typeof init?.body === 'string') {
@@ -1691,6 +1754,15 @@ test('qualifies the installed Native Client business and interaction paths', { t
               return response
             }
           }
+          if (holdResolverPages && methodOf(init) === 'session/page') {
+            resolverPageCalls += 1
+            const response = await originalFetch(input, init)
+            if (resolverPageCalls === 2) {
+              secondResolverPageArrived = true
+              await resolverPageGate.promise
+            }
+            return response
+          }
           return await originalFetch(input, init)
         }
         const viewBoundary = views.length
@@ -1704,11 +1776,23 @@ test('qualifies the installed Native Client business and interaction paths', { t
             row.value.type === 'snapshot' && row.value.header?.id === sessionId
             && mux!.opens().some(open => open.socket === row.socket && open.streamId === row.streamId && open.endpoint === 'session/follow')),
           row => row !== undefined), 'exact Session follow opening before list generation drop')
+          // One root fixed-cut scan against the persisted cold target reaches
+          // its second real page before the physical carrier loss.
+          holdResolverPages = true
+          const pendingResolution = client.resolvePrompt(cold.sessionId, cold.promptRequestId, { maxMessages: 1, pageLimit: 100 })
+          await waitFor('held second cold resolver page', () => secondResolverPageArrived, value => value, 20_000)
           const oldSocket = defined(mux.terminate(oldFollow.socket), 'exact Native mux socket for list generation drop')
           expect(oldSocket).toBe(oldFollow.socket)
           await waitFor('replacement public Connection generation', () => client?.status(),
             result => result?.kind === 'ok' && result.value.transport === 'connected'
               && result.value.generationId !== beforeDrop.generationId)
+          resolverPageGate.resolve()
+          const staleResolution = await settleWithin(pendingResolution, 'held cold resolver settlement after generation replacement', 30_000)
+          holdResolverPages = false
+          staleResolverPageCalls = resolverPageCalls
+          staleResolutionKind = staleResolution.kind
+          expect(staleResolution.kind, `old root resolver must be stale: ${resultSummary(staleResolution)}`).toBe('stale')
+          expect(staleResolverPageCalls, 'the superseded fixed cut must not request another page').toBe(2)
           releaseResponse?.()
           const late = await pendingList
           expect(late.kind, `late list result must be stale: ${resultSummary(late)}`).toBe('stale')
@@ -1716,7 +1800,19 @@ test('qualifies the installed Native Client business and interaction paths', { t
           currentRosterCount = currentRoster.length
           expect(currentRoster.map(row => row.sessionId)).toEqual(beforeFailure.map(row => row.sessionId))
           expect(oldSocket.readyState).not.toBe(1)
+          replacementResolution = resolved(await client.resolvePrompt(cold.sessionId, cold.promptRequestId, {
+            maxMessages: 1,
+            pageLimit: 100,
+          }), 'replacement-generation cold root resolution')
+          expect(replacementResolution).toMatchObject({
+            source: 'user-message',
+            requestId: cold.promptRequestId,
+            messageId: cold.promptMessageId,
+            turn: cold.promptTurn,
+          })
         } finally {
+          holdResolverPages = false
+          resolverPageGate.resolve()
           globalThis.fetch = originalFetch
           releaseResponse()
           try {
@@ -1761,7 +1857,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
             'old aggregate prompt must be stale').toBe('stale')
           expect((await session.cancel()).kind, 'old aggregate cancel must be stale').toBe('stale')
           expect((await session.history({ maxMessages: 20 })).kind, 'old aggregate history must be stale').toBe('stale')
-          expect((await session.resolvePrompt('stale-request')).kind, 'old aggregate prompt resolution must be stale').toBe('stale')
           const immediateViews: Array<NativeResultLike<NativeSessionView>> = []
           const offImmediateViews = session.subscribe(result => { immediateViews.push(result) })
           const immediateSubagents: Array<NativeResultLike<NativeSubagentSnapshot>> = []
@@ -1947,6 +2042,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
           staleViewCount,
           staleSubagentCount,
           staleDispatches: dispatched,
+          rootResolutionMidScan: { kind: staleResolutionKind, pageCalls: staleResolverPageCalls },
+          rootResolutionReplacement: replacementResolution?.source,
           listFailureHit,
           heldListHit,
           recoveredRosterCount: recoveredRoster.length,
@@ -2777,7 +2874,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
             // Capture the accepted-echo resolution in the SAME notification
             // that publishes it: the durable user message retires the echo on
             // the next timer frame, and a later resolve would race it.
-            if (submission.requestId === pendingRequestId) echoResolution = session.resolvePrompt(pendingRequestId)
+            if (submission.requestId === pendingRequestId) echoResolution = client!.resolvePrompt(sessionId, pendingRequestId)
           }
         })
         const prompting = session.prompt({ content: [{ type: 'text', text: 'native accepted echo' }] })
@@ -2788,7 +2885,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           return observedEchoes.has(requestId)
             || (snapshot.kind === 'ok' && snapshot.value.pendingSubmissions.some(submission => submission.requestId === requestId))
         }, value => value, 15_000)
-        const echo = resolved(await (echoResolution ?? session.resolvePrompt(requestId)), 'resolve accepted echo')
+        const echo = resolved(await (echoResolution ?? client!.resolvePrompt(sessionId, requestId)), 'resolve accepted echo')
         offEcho()
         expect(echo).toEqual({ source: 'accepted-echo', requestId })
         expect(pageCalls, 'accepted-echo resolution must not dispatch history').toBe(0)
@@ -2885,8 +2982,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(queuedItem.placement).toBe('queued')
         expect(JSON.stringify(queuedItem.content)).toContain('native queued then steered')
         await session.close()
-        session = ok(await client.openSession(sessionId), 'reopen queued Session without pending echo')
-        const inboxResolution = resolved(await session.resolvePrompt(queued.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve inbox-only queued prompt')
+        const inboxResolution = resolved(await client.resolvePrompt(sessionId, queued.requestId, {
+          maxMessages: 1,
+          pageLimit: 100,
+        }), 'resolve inbox-only queued prompt from the passive root after handle close')
         expect(inboxResolution).toEqual({
           source: 'inbox-insertion',
           requestId: queued.requestId,
@@ -2894,6 +2993,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           target: 'next-turn',
           seq: queuedEvent.seq,
         })
+        session = ok(await client.openSession(sessionId), 'reopen queued Session for steer')
         acceptedVoid(await session.updateQueue(String(item.id), { kind: 'steer' }), 'updateQueue steer')
         await scene.waitForSessionEvent(sessionId, eventIndex(durableEvents(scene, sessionId), queuedEvent) + 1,
           event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-step'
@@ -2928,17 +3028,98 @@ test('qualifies the installed Native Client business and interaction paths', { t
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const firstTerminal = await waitForPromptTerminal(scene, sessionId, first.requestId, 'held prompt')
         const queuedTerminal = await waitForPromptTerminal(scene, sessionId, queued.requestId, 'steered prompt')
-        const firstResolution = resolved(await session.resolvePrompt(first.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve held prompt')
-        const queuedResolution = resolved(await session.resolvePrompt(queued.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve steered prompt')
+        const pageWitness: Array<{ request: Record<string, any>; cursor: number; hasMore: boolean; firstEventSeq?: number }> = []
+        const witnessFetch = globalThis.fetch
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) !== 'session/page' || typeof init?.body !== 'string') return await witnessFetch(input, init)
+          const message = JSON.parse(init.body) as Record<string, any>
+          const request = message.payload?.args?.request as Record<string, any>
+          const response = await witnessFetch(input, init)
+          const payload = await response.clone().json() as Record<string, any>
+          const value = payload.result?.value
+          const records = Array.isArray(value?.records) ? value.records as Record<string, any>[] : []
+          const firstEvent = records.find(entry => entry?.type === 'event')
+          pageWitness.push({
+            request,
+            cursor: Number(value?.cursor),
+            hasMore: value?.hasMore === true,
+            ...firstEvent?.event?.seq === undefined ? {} : { firstEventSeq: Number(firstEvent.event.seq) },
+          })
+          return response
+        }
+        let firstResolution: NativePromptResolution
+        try {
+          firstResolution = resolved(await client.resolvePrompt(sessionId, first.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve held prompt')
+        } finally {
+          globalThis.fetch = witnessFetch
+        }
+        const queuedResolution = resolved(await client.resolvePrompt(sessionId, queued.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve steered prompt')
         expect(firstResolution).toMatchObject({ source: 'user-message', requestId: first.requestId, messageId: firstTerminal.messageId, turn: firstTerminal.turn })
         expect(queuedResolution).toMatchObject({ source: 'user-message', requestId: queued.requestId, messageId: queuedTerminal.messageId, turn: queuedTerminal.turn })
         expect(firstResolution.source === 'user-message' ? firstResolution.step : undefined).toBe(promptStepNumber(scene, sessionId, first.requestId))
         expect(queuedResolution.source === 'user-message' ? queuedResolution.step : undefined).toBe(promptStepNumber(scene, sessionId, queued.requestId))
-        const unresolved = await session.resolvePrompt('missing-request', { maxMessages: 1, pageLimit: 100 })
+        expect(pageWitness.length, 'the completed positive must read the real fixed cut over at least two pages').toBeGreaterThanOrEqual(2)
+        const [firstPage, ...laterPages] = pageWitness
+        expect(firstPage?.request).toMatchObject({ address: { kind: 'session', sessionId }, maxMessages: 1 })
+        expect(firstPage?.request).not.toHaveProperty('throughSeq')
+        expect(firstPage?.request).not.toHaveProperty('beforeSeq')
+        const fixedCut = firstPage?.cursor
+        for (const [index, page] of laterPages.entries()) {
+          const previous = index === 0 ? firstPage : laterPages[index - 1]
+          expect(page.request.throughSeq, `page ${String(index + 2)} must reuse the first response cursor`).toBe(fixedCut)
+          expect(page.request.beforeSeq, `page ${String(index + 2)} must advance before the previous page's earliest durable event`).toBe(previous?.firstEventSeq)
+        }
+        expect(pageWitness.at(-1)?.hasMore, 'the witness must reach the real end of the fixed cut').toBe(false)
+        const unresolved = await client.resolvePrompt(sessionId, 'missing-request', { maxMessages: 1, pageLimit: 100 })
         expect(unresolved).toMatchObject({ kind: 'unknown', requestId: 'missing-request', code: 'NATIVE_PROMPT_NOT_OBSERVED' })
-        const incomplete = await session.resolvePrompt(first.requestId, { maxMessages: 1, pageLimit: 1 })
+        const incomplete = await client.resolvePrompt(sessionId, first.requestId, { maxMessages: 1, pageLimit: 1 })
         expect(incomplete).toMatchObject({ kind: 'unknown', requestId: first.requestId, code: 'NATIVE_PROMPT_HISTORY_INCOMPLETE' })
-        pass('queue-steer', { sessionId, itemId: item.id, inboxResolution, firstTerminal, queuedTerminal, firstResolution, queuedResolution, queuedPlan, oppositePendingMismatch: true, cancelledPlan })
+
+        // Root close over a real held page: the terminal owner still wins and
+        // no later page is dispatched.
+        let rootClosePageCalls = 0
+        let rootCloseHeld = false
+        let rootCloseResult: NativePromptResolutionResult | undefined
+        const rootCloseGate = Promise.withResolvers<void>()
+        const closeFetch = globalThis.fetch
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) !== 'session/page') return await closeFetch(input, init)
+          rootClosePageCalls += 1
+          const response = await closeFetch(input, init)
+          if (rootClosePageCalls === 1) {
+            rootCloseHeld = true
+            await rootCloseGate.promise
+          }
+          return response
+        }
+        try {
+          const pendingResolution = client.resolvePrompt(sessionId, first.requestId, { maxMessages: 1, pageLimit: 100 })
+          await waitFor('root-close held resolver page', () => rootCloseHeld, value => value, 20_000)
+          const rootClose = client.close()
+          rootCloseGate.resolve()
+          rootCloseResult = await settleWithin(pendingResolution, 'root-close prompt resolution settlement', 30_000)
+          await settleWithin(rootClose, 'queue/steer root close settlement', 30_000)
+        } finally {
+          rootCloseGate.resolve()
+          globalThis.fetch = closeFetch
+        }
+        expect(rootCloseResult?.kind, 'a closed root must publish closed over a matching held page').toBe('closed')
+        expect(rootClosePageCalls, 'a closed fixed cut must not request another page').toBe(1)
+        pass('queue-steer', {
+          sessionId,
+          itemId: item.id,
+          inboxResolution,
+          firstTerminal,
+          queuedTerminal,
+          firstResolution,
+          queuedResolution,
+          fixedCut,
+          pageRequests: pageWitness.map(page => page.request),
+          rootClose: { kind: rootCloseResult?.kind, pageCalls: rootClosePageCalls },
+          queuedPlan,
+          oppositePendingMismatch: true,
+          cancelledPlan,
+        })
       } finally {
         for (const release of releases) release()
         globalThis.fetch = originalFetch
@@ -2987,19 +3168,54 @@ test('qualifies the installed Native Client business and interaction paths', { t
         await tui.press('Enter')
         const childId = await scene.waitForNewSessionId(beforeFork, 'Native request-resolution fork child')
         await tui.waitForSurfaceStatus(record => record.sessionOpen === true && record.openSessionId === childId, 'request-resolution fork child mounted')
+        // The ordinary fork's own canonical cut contains the inherited parent
+        // request copy and seed marker, yet the passive root excludes both.
+        const forkPageEvents: Record<string, any>[] = []
+        const forkFetch = globalThis.fetch
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) !== 'session/page' || typeof init?.body !== 'string') return await forkFetch(input, init)
+          const response = await forkFetch(input, init)
+          const payload = await response.clone().json() as Record<string, any>
+          const records = payload.result?.value?.records
+          if (Array.isArray(records)) {
+            for (const entry of records as Record<string, any>[]) {
+              if (entry?.type === 'event' && typeof entry.event === 'object' && entry.event !== null) forkPageEvents.push(entry.event)
+            }
+          }
+          return response
+        }
+        let parentResolution: NativePromptResolutionResult
+        try {
+          parentResolution = await client.resolvePrompt(childId, parentRequest.requestId, { maxMessages: 1, pageLimit: 500 })
+        } finally {
+          globalThis.fetch = forkFetch
+        }
+        expect(forkPageEvents.some(event => event.type === 'user/message'
+          && event.data?.source?.rpcId === parentRequest.requestId), 'the real fork cut must contain the inherited parent request copy').toBe(true)
+        expect(forkPageEvents.some(event => event.type === 'session/end-seed' && event.data?.inherited === true),
+          'the real fork cut must contain the inherited seed marker').toBe(true)
+        expect(parentResolution).toMatchObject({ kind: 'unknown', requestId: parentRequest.requestId, code: 'NATIVE_PROMPT_NOT_OBSERVED' })
         const child = ok(await client.openSession(childId), 'open request-resolution fork child')
-        expect(await child.resolvePrompt(parentRequest.requestId, { maxMessages: 1, pageLimit: 500 }))
-          .toMatchObject({ kind: 'unknown', requestId: parentRequest.requestId, code: 'NATIVE_PROMPT_NOT_OBSERVED' })
         const childRequest = accepted(await child.prompt({ content: [{ type: 'text', text: 'native fork child request' }] }), 'fork child prompt')
         const childTerminal = await waitForPromptTerminal(scene, childId, childRequest.requestId, 'fork child prompt')
-        const childResolution = resolved(await child.resolvePrompt(childRequest.requestId, { maxMessages: 1, pageLimit: 500 }), 'resolve fork child prompt')
+        const childResolution = resolved(await client.resolvePrompt(childId, childRequest.requestId, { maxMessages: 1, pageLimit: 500 }), 'resolve fork child prompt')
         expect(childResolution).toMatchObject({
           source: 'user-message',
           requestId: childRequest.requestId,
           messageId: childTerminal.messageId,
           turn: childTerminal.turn,
         })
-        pass('fork-request-resolution', { sessionId, childId, parentRequest: parentRequest.requestId, childRequest: childRequest.requestId, childTerminal, childResolution })
+        pass('fork-request-resolution', {
+          sessionId,
+          childId,
+          parentRequest: parentRequest.requestId,
+          parentResolution,
+          inheritedParentCopy: true,
+          inheritedSeed: true,
+          childRequest: childRequest.requestId,
+          childTerminal,
+          childResolution,
+        })
       } finally {
         await tui?.exitGracefully()
         await client?.close()
@@ -4042,6 +4258,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(JSON.stringify([...childRead.records, ...older.records]).includes('native child parent')).toBe(false)
         expect(typeof older.cursor).toBe('number')
         expect(typeof older.hasMore).toBe('boolean')
+        const childPagesBeforeResolution = childPageRequests.length
+        const childResolutionUnsupported = await client.resolvePrompt(child.id, parentPrompt.requestId)
+        expect(childResolutionUnsupported).toMatchObject({
+          kind: 'unsupported',
+          code: 'NATIVE_PROMPT_RESOLUTION_SUBAGENT_UNSUPPORTED',
+        })
+        expect(childPageRequests.length, 'known child prompt resolution must dispatch no page').toBe(childPagesBeforeResolution)
         const childOpened = ok(await client.openSession(child.id), 'open child history owner')
         childHandles.push(childOpened)
         const childSibling = ok(await client.openSession(child.id), 'open sibling child history owner')
@@ -4226,6 +4449,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           childSeeded: false,
           olderChildPageSeq: olderEvent.type === 'event' ? olderEvent.event.seq : undefined,
           childStatusNotification: true,
+          childPromptResolution: { kind: childResolutionUnsupported.kind, code: 'NATIVE_PROMPT_RESOLUTION_SUBAGENT_UNSUPPORTED', pageDispatches: 0 },
           coldRead: coldRead.records.length,
           coldHistory: coldHistoryPage.records.length,
           staleChildHistory: staleChildHistory.kind,

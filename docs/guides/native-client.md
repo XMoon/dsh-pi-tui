@@ -75,11 +75,12 @@ The public operations are:
 
 - `status`, `subscribeStatus`, `close`
 - `listSessions`, `searchSessions`, `readSessionInfo`, `readSessionState`,
-  `waitSession`, `readSession`, `readConfiguration`, `readSessionPolicy`
+  `waitSession`, `readSession`, `readConfiguration`, `readSessionPolicy`,
+  `resolvePrompt`
 - `listWorkspaces`, `createWorkspace`, `createSession`, `openSession`
 - `modelCatalog`, `listPresets`, `permissionCatalog`
 - `NativeSession.snapshot`, `history`, `subscribe`
-- `prompt`, `resolvePrompt`, `cancel`, `updateQueue`, `rename`
+- `prompt`, `cancel`, `updateQueue`, `rename`
 - `selectModel`, `selectPreset`, `selectPermissionPreset`, `selectPlanMode`
 - `commands`, `command`, `skills`, `readFile`, `readAttachment`
 - `observeJobs`, `observeSubagents`
@@ -111,14 +112,21 @@ Host upload/receipt path inside the same authorized request; there is no public
 generic upload-receipt maker. Attachment reads accept only references from the
 current Host Session's native content.
 
-`resolvePrompt(requestId, { maxMessages?, pageLimit? })` is the read-only
-reconciliation path for an ordinary root Session. It returns `accepted` only
-when the current pending echo or a complete fixed history cut contains the
-exact official request evidence; fork-inherited copies are excluded. A bounded
-scan that cannot prove acceptance returns `unknown`, never `rejected`. It does
-not resend, queue, cancel or prove Turn completion. The defaults are 200
-messages per page and 20 pages including the first; `pageLimit` bounds the
-whole scan. Subagent Session handles are not supported by this method.
+`client.resolvePrompt(sessionId, requestId, { maxMessages?, pageLimit?, signal? })`
+is the read-only reconciliation path for an ordinary root Session. It does not
+need an owned handle: the Session may be closed, persisted cold, or reachable
+only through the roster. It returns `accepted` only when the first-generation
+live binding already holds the exact accepted echo, or when a complete fixed
+durable history cut contains the exact official request evidence;
+fork-inherited copies are excluded. A bounded scan that cannot prove acceptance
+returns `unknown`, never `rejected`. It does not resend, queue, cancel or prove
+Turn completion. The defaults are 200 messages per page and 20 pages including
+the first; `pageLimit` bounds the whole scan. The optional caller `signal`
+cancels this read, not the original prompt. Known native child Sessions are
+`unsupported` by this method, while an ordinary fork Session is a normal
+ordinary Session target. A new call may read the current generation's durable
+evidence after a replacement; an older call or an old owned handle never
+revives.
 
 `readSession()` and `NativeSession.history()` also read a currently discovered
 native child through its official direct-parent address. These reads are
