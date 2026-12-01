@@ -340,10 +340,8 @@ test('web search and fetch settings persist through the real page and official C
     const invalidAfter = namespaceConfig(documentPath, WEB_NS)
     expect(invalidAfter?.searchProvider, 'an invalid Search provider persisted')
       .toBe(invalidBefore.web?.searchProvider)
-    expect(invalidAfter?.fetchProvider, 'an invalid Fetch provider persisted')
-      .not.toBe('legacy-custom-fetch')
-    expect(invalidAfter?.fetchProvider, 'an invalid Search provider replaced the Fetch provider')
-      .not.toBe('legacy-custom-search')
+    expect(invalidAfter?.fetchProvider, 'the invalid custom-route seed did not restore the official Fetch provider')
+      .toBe('http')
     expect(namespaceConfig(documentPath, WEB_API_NS), 'an invalid Web mutation persisted a count/route change')
       .toEqual(invalidBefore.webApi)
 

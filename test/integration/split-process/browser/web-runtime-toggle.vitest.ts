@@ -209,12 +209,15 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     }
     expect(recovered, 'the Browser surface never recovered after re-enable').toBe(true)
     await scene.webAction(host, { kind: 'open-session', sessionId })
+    // The durable length immediately before release is the wait boundary; a
+    // seq value is an event field, not an array index.
+    const releaseIndex = (scene.sessionEvents(sessionId) ?? []).length
     writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
     await waitForC1Event(heldRoot!, 'long-turn-released', 'the released Turn marker')
     const answer = await scene.webAction(host,
       { kind: 'conversation', marker, required: ['long-turn answer'], minCount: 1 })
     expect(answer.found, 'the recovered Browser never painted the Turn answer').toBe(true)
-    const terminal = await scene.waitForSessionEvent(sessionId, Number(durableUser.seq),
+    const terminal = await scene.waitForSessionEvent(sessionId, releaseIndex,
       event => event.type === 'turn/end', 'the released Turn terminal', 120_000)
     expect(Number(terminal.seq), 'the released Turn did not terminate').toBeGreaterThan(Number(durableUser.seq))
     const tuiText = await client.text()
