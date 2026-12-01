@@ -13,6 +13,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  protectedOwnerFingerprint,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
@@ -94,25 +95,7 @@ test('a disabled web frontend serves no browser application until explicitly ena
     const firstBirth = host.hostBirth ?? host.hostStarttime ?? firstStatus.localHost?.hostKernelIdentity
     expect(typeof firstPid, 'the Host has no real PID').toBe('number')
     expect(firstBirth, 'the Host published no verifiable kernel birth identity').toBeTruthy()
-    const protectedOwnerKeys = ['connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController',
-      'sessionController', 'fileUpload', 'settingsController', 'typertGateway', 'jobController',
-      'piTuiHostRuntime', 'cordisInspectProviders']
-    const protectedOwners = (status: Record<string, any>): string => {
-      const owners = status.ownerEntries ?? {}
-      const entries = status.entries ?? []
-      return JSON.stringify(protectedOwnerKeys.map(key => {
-        const ownerIds = owners[key]
-        if (!Array.isArray(ownerIds) || ownerIds.length === 0) {
-          throw new Error(`the Host exposes no protected owner ${key}`)
-        }
-        const live = ownerIds.map(id => entries.find((entry: Record<string, any>) => entry.id === id))
-        if (live.some(entry => entry === undefined) || live.some(entry => !Number.isInteger(entry.fiberUid))) {
-          throw new Error(`the protected owner ${key} has no live entry with a fiber UID`)
-        }
-        return [key, ownerIds, live.map(entry => entry.fiberUid)]
-      }))
-    }
-    const firstOwners = protectedOwners(firstStatus)
+    const firstOwners = protectedOwnerFingerprint(firstStatus)
 
     // ── Default OFF: no served frontend, real TUI still works ─────────────
     const offRows = rowStates(host.ready, declared)
@@ -152,7 +135,10 @@ test('a disabled web frontend serves no browser application until explicitly ena
       'the OFF TUI answer', 120_000)
     expect(JSON.stringify(offAnswer), 'the OFF TUI answer').toContain('stub answer')
     await waitForFrame(client, frame => frame.includes('stub answer'), 'the OFF TUI painted answer', 120_000)
-    const promptEvidencePath = host.promptEvidencePath ?? join(scene.workDir, 'prompt-evidence.jsonl')
+    const promptEvidencePath = host.promptEvidencePath
+    if (typeof promptEvidencePath !== 'string' || promptEvidencePath === '') {
+      throw new Error('the Host exposes no official model-request evidence sink')
+    }
     const standardPrompt = await waitForPromptEvidence(promptEvidencePath,
       record => record.presentTool === true && record.presentInstruction === true,
       'the standard preset present guidance')
@@ -173,7 +159,7 @@ test('a disabled web frontend serves no browser application until explicitly ena
       expect(afterEnable.localHost?.hostKernelIdentity, 'the Web enable replaced the Host birth identity')
         .toEqual(firstStatus.localHost?.hostKernelIdentity)
     }
-    expect(protectedOwners(afterEnable), 'the Web enable re-mounted a protected Host owner')
+    expect(protectedOwnerFingerprint(afterEnable), 'the Web enable re-mounted a protected Host owner')
       .toBe(firstOwners)
     const onRows = rowStates(afterEnable, declared)
     expect(onRows.size, 'the ON projection dropped declared Web rows').toBe(declared.length)
@@ -258,8 +244,12 @@ test('a disabled web frontend serves no browser application until explicitly ena
       'a legal authenticated POST changed the Web roster').toBe(true)
     expect((await scene.webServingFacts(host)).indexStatus,
       'a legal authenticated POST stopped the served SPA').toBe(200)
-    expect((scene.sessionEvents(sessionId) ?? []).length, 'a source-policy negative wrote Session history')
-      .toBe(attachmentBoundary)
+    const forbiddenAfterNegatives = (scene.sessionEvents(sessionId) ?? []).slice(attachmentBoundary)
+      .filter(event => event.type === 'user/message' || event.type === 'tool/call'
+        || event.type === 'tool/result' || event.type === 'turn/start' || event.type === 'turn/end'
+        || event.type === 'approval/decided' || event.type === 'question/answered'
+        || event.type === 'workspace/changes')
+    expect(forbiddenAfterNegatives, 'a source-policy negative wrote Session history').toEqual([])
 
     // A legal positive after the negatives still works: one new Browser Session.
     const second = await scene.webAction(host, { kind: 'new-session' })

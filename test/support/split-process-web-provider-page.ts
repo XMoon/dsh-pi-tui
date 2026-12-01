@@ -224,6 +224,25 @@ export async function openWebRow(
   fail(`${label} ${WEB_ROW_LABELS[index]} Detail region timeout; bar=${JSON.stringify(lastBar)}`)
 }
 
+/**
+ * Select the ONE real deployment-default restore row in the open Detail. The
+ * row is identified by the product's own restore note, never by an index or a
+ * guessed candidate label.
+ */
+export async function selectDeploymentDefault(client: SplitProcessClient, label: string): Promise<void> {
+  await client.press('Home')
+  await sleep(140)
+  for (let step = 0; step < 8; step += 1) {
+    const frame = await frameOf(client)
+    const line = frame.split('\n').find(entry => entry.includes('› ')
+      && (entry.includes('deployment default') || entry.includes('the Host selects per request')))
+    if (line !== undefined) return
+    await client.press('Down')
+    await sleep(140)
+  }
+  fail(`${label}: the Detail offered no deployment-default restore row`)
+}
+
 export async function selectCandidate(
   client: SplitProcessClient,
   index: number,

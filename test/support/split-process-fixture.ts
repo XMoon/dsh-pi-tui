@@ -219,7 +219,6 @@ export interface SplitProcessHostHandle {
   readonly commandCancelReleasePath?: string | null
   readonly webUi?: 'acknowledged' | 'fresh' | null
   readonly webFault?: 'duplicate-modules' | null
-  readonly webSettingsSentinelDigest?: string | null
   readonly webChangesNonce?: string | null
   /** Supervisor-captured Host kernel birth, re-verified against the live PID. */
   readonly hostBirth?: string | null
@@ -1655,7 +1654,6 @@ class ProcessScene implements SplitProcessScene {
       commandCancelReleasePath: payload.commandCancelReleasePath ?? null,
       webUi: payload.webUi ?? null,
       webFault: payload.webFault ?? null,
-      webSettingsSentinelDigest: payload.webSettingsSentinelDigest ?? null,
       webChangesNonce: payload.webChangesNonce ?? null,
       hostBirth: payload.hostBirth ?? null,
       hostStarttime: payload.hostStarttime ?? null,
@@ -2240,6 +2238,33 @@ export async function keepAndDisconnect(client: SplitProcessClient, label: strin
       throw new Error(`${label}: ${owner} owner remains (${String(inventory.owners?.[owner])})`)
     }
   }
+}
+
+/**
+ * Fingerprint the real protected Host owners through their declared
+ * `ownerEntries` ids and the live `entries` fiber UIDs. Owner entries are the
+ * Host authority; package-name guesses and tolerant nulls are never accepted.
+ */
+export const PROTECTED_OWNER_KEYS = [
+  'connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController',
+  'sessionController', 'fileUpload', 'settingsController', 'typertGateway',
+  'jobController', 'piTuiHostRuntime', 'cordisInspectProviders',
+] as const
+
+export function protectedOwnerFingerprint(status: Record<string, any>): string {
+  const owners = status.ownerEntries ?? {}
+  const entries = status.entries ?? []
+  return JSON.stringify(PROTECTED_OWNER_KEYS.map(key => {
+    const ownerIds = owners[key]
+    if (!Array.isArray(ownerIds) || ownerIds.length === 0) {
+      throw new Error(`the Host exposes no protected owner ${key}`)
+    }
+    const live = ownerIds.map((id: unknown) => entries.find((entry: Record<string, any>) => entry.id === id))
+    if (live.some(entry => entry === undefined) || live.some(entry => !Number.isInteger(entry.fiberUid))) {
+      throw new Error(`the protected owner ${key} has no live entry with a fiber UID`)
+    }
+    return [key, ownerIds, live.map(entry => entry.fiberUid)]
+  }))
 }
 
 export type { SessionEvent }

@@ -16,6 +16,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  protectedOwnerFingerprint,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
@@ -107,17 +108,6 @@ function profileDigest(scene: SplitProcessScene): string {
   return existsSync(path) ? createHash('sha256').update(readFileSync(path)).digest('hex') : 'absent'
 }
 
-function ownerFingerprint(status: Record<string, any>): string {
-  const owners = status.ownerEntries ?? {}
-  const entries = status.entries ?? []
-  const protectedOwners = ['connection', 'apiRemotes', 'typertGateway', 'sessionController', 'piTuiHostRuntime', 'deepseekAccount']
-  return JSON.stringify(protectedOwners.map(owner => [
-    owner,
-    owners[owner] ?? null,
-    entries.filter((entry: Record<string, any>) => entry.name === `@deepseek-ai/dsh-${owner}`).map((entry: Record<string, any>) => entry.fiberUid),
-  ]))
-}
-
 test('the live web toggle never cancels a held turn and preserves issued browser auth', async () => {
   const scene = await createSplitProcessScene({ browser: true })
   let host: SplitProcessHostHandle | undefined
@@ -130,7 +120,7 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     const firstPid = host.ready.localHost?.hostPid
     const firstInstance = host.ready.localHost?.instanceId
     const beforeProfile = profileDigest(scene)
-    const beforeOwners = ownerFingerprint(await scene.hostStatus(host))
+    const beforeOwners = protectedOwnerFingerprint(await scene.hostStatus(host))
 
     // ── The held Turn starts before Web is enabled ────────────────────────
     client = await scene.startClient({ label: 'toggle-tui', ...clientDirectories(scene, 'toggle-tui') })
@@ -179,7 +169,7 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     const afterDisableStatus = await scene.hostStatus(host)
     expect(afterDisableStatus.localHost?.hostPid, 'the disable replaced the Host PID').toBe(firstPid)
     expect(afterDisableStatus.localHost?.instanceId, 'the disable replaced the Host instance').toBe(firstInstance)
-    const afterDisableOwners = ownerFingerprint(afterDisableStatus)
+    const afterDisableOwners = protectedOwnerFingerprint(afterDisableStatus)
     expect(afterDisableOwners, 'the disable re-mounted a protected Host owner').toBe(beforeOwners)
     expect(profileDigest(scene), 'the runtime toggle wrote the USER profile').toBe(beforeProfile)
     // The held Turn is still held and never terminal.
@@ -228,8 +218,7 @@ test('the live web toggle never cancels a held turn and preserves issued browser
       event => event.type === 'turn/end', 'the released Turn terminal', 120_000)
     expect(Number(terminal.seq), 'the released Turn did not terminate').toBeGreaterThan(Number(durableUser.seq))
     const tuiText = await client.text()
-    expect(tuiText.includes(marker) || tuiText.includes('long-turn answer'),
-      'the TUI lost its Turn after the toggle').toBe(true)
+    expect(tuiText, 'the TUI did not paint the released Turn answer').toContain('long-turn answer')
 
     // ── Final OFF leaves an ordinary Host and a terminal Browser ─────────
     await disableWeb(client, 'T3 final disable')

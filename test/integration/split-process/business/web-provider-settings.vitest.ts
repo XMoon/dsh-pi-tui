@@ -43,6 +43,7 @@ import {
   openWebRow,
   openWebSettingsPage,
   selectCandidate,
+  selectDeploymentDefault,
   settingsDocumentPath,
   snapshot,
   waitForCurrentValue,
@@ -287,8 +288,16 @@ test('web search and fetch settings persist through the real page and official C
     await openWebRow(clientA, ROW.searchBilling, 'A overridden billing')
     const overridden = await waitForScreenText(clientA, 'Overridden by Host YAML', 'A overridden billing fact')
     expect(overridden, 'the overridden Billing row offered a write').not.toContain('Confirm [Enter]')
+    const inertBefore = {
+      web: namespaceConfig(documentPath, WEB_NS),
+      webApi: namespaceConfig(documentPath, WEB_API_NS),
+    }
     await clientA.press('Enter')
     await sleep(300)
+    expect({
+      web: namespaceConfig(documentPath, WEB_NS),
+      webApi: namespaceConfig(documentPath, WEB_API_NS),
+    }, 'an inert Enter on the Host-YAML read-only row wrote the USER layer').toEqual(inertBefore)
     await openWebRow(clientA, ROW.fetchBilling, 'A fetch billing after override')
     await selectCandidate(clientA, 1, 'A fetch billing after override', BILLING_LABELS.account)
     await confirmCandidate(clientA, BILLING_LABELS.account, 'A fetch billing after override write')
@@ -354,6 +363,26 @@ test('web search and fetch settings persist through the real page and official C
     await openWebRow(clientA, ROW.fetchProvider, 'A fetch provider after L5')
     await selectCandidate(clientA, 1, 'A fetch provider after L5', FETCH_API_PROVIDER_LABEL)
     await confirmCandidate(clientA, FETCH_API_PROVIDER_LABEL, 'A fetch provider after L5 write')
+
+    // ── A real deployment-default reset is an UNSET, not an explicit write ─
+    await openWebRow(clientA, ROW.searchProvider, 'A reset set-up')
+    await selectCandidate(clientA, 1, 'A reset set-up', MESSAGES_PROVIDER_LABEL)
+    await confirmCandidate(clientA, MESSAGES_PROVIDER_LABEL, 'A reset set-up write')
+    expect(namespaceConfig(documentPath, WEB_NS)?.searchProvider,
+      'the reset set-up did not persist its explicit provider').toBe('deepseek-official')
+    await openWebRow(clientA, ROW.searchProvider, 'A deployment-default reset')
+    await selectDeploymentDefault(clientA, 'A deployment-default reset')
+    await confirmCandidate(clientA, 'Automatic', 'A deployment-default reset')
+    expect(namespaceConfig(documentPath, WEB_NS)?.searchProvider,
+      'the deployment-default row wrote an explicit provider instead of restoring the USER selection')
+      .toBeUndefined()
+    // The same page still offers the explicit candidate: prove the reset is a
+    // distinct product action, then restore the seed document value.
+    await openWebRow(clientA, ROW.searchProvider, 'A reset explicit set')
+    await selectCandidate(clientA, 2, 'A reset explicit set', SEARCH_API_PROVIDER_LABEL)
+    await confirmCandidate(clientA, SEARCH_API_PROVIDER_LABEL, 'A reset explicit set')
+    expect(namespaceConfig(documentPath, WEB_NS)?.searchProvider,
+      'the explicit candidate after the reset did not persist').toBe('deepseek-search-api')
 
     // ── Restore the shared baseline and leave no sentinel behind ─────────
     await clientA.press('r')

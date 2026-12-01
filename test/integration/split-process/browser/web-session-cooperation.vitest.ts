@@ -422,7 +422,10 @@ test('browser and tui keep independent session views and two identical occurrenc
       'the TUI stayed on Session A', 120_000)
 
     const refMarker = `ref-${sameText}`
-    const promptEvidencePath = host.promptEvidencePath ?? join(scene.workDir, 'prompt-evidence.jsonl')
+    const promptEvidencePath = host.promptEvidencePath
+    if (typeof promptEvidencePath !== 'string' || promptEvidencePath === '') {
+      throw new Error('the Host exposes no official model-request evidence sink')
+    }
     const referenceEvidenceBefore = readPromptEvidence(promptEvidencePath).length
     const reference = await scene.webAction(host, {
       kind: 'reference',

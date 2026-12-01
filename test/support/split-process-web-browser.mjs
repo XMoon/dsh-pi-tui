@@ -457,8 +457,6 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     indexStatus: null,
     shellReady: false,
     currentSessionId: null,
-    sessionCreateCount: 0,
-    uploadedFileName: null,
     hostShellRuns: 0,
     offlineObserved: false,
     consoleErrors: [],
@@ -494,13 +492,32 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
   async function closePageAndContext() {
     const ownedPage = page
     const ownedContext = context
+    let pageError
+    let contextError
+    if (ownedPage !== undefined) {
+      try {
+        await browser.closePage(ownedPage)
+      } catch (error) {
+        pageError = error
+      }
+    }
+    if (ownedContext !== undefined) {
+      try {
+        await browser.closeContext(ownedContext)
+      } catch (error) {
+        contextError = error
+      }
+    }
     page = undefined
     context = undefined
     facts.pageOpened = false
-    if (ownedPage !== undefined) {
-      try { await browser.closePage(ownedPage) } catch { /* the context close below owns it */ }
+    if (contextError !== undefined) {
+      // A failed context close does not cover its pages; keep both obligations.
+      throw pageError === undefined
+        ? contextError
+        : new AggregateError([pageError, contextError], 'the Web Browser page and context close both failed')
     }
-    if (ownedContext !== undefined) await browser.closeContext(ownedContext)
+    if (ownedContext === undefined && pageError !== undefined) throw pageError
   }
 
   /**
@@ -571,7 +588,6 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       const sessionId = workspaceId === undefined
         ? await newSession(currentPage())
         : (await newSessionInWorkspace(currentPage(), workspaceId)).sessionId
-      facts.sessionCreateCount += 1
       facts.currentSessionId = sessionId
       publish('web-browser-new-session')
       return { sessionId }
@@ -717,7 +733,7 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       await composer.click()
       await composer.type('@')
       const response = await candidates
-      if (response === undefined) return { candidatesObserved: false, inserted: false, siblingId }
+      if (response === undefined) return { candidatesObserved: false, inserted: false, candidateSessionId: candidateId, target }
       const payload = await response.json().catch(() => undefined)
       const value = payload?.result?.value ?? payload?.result ?? payload?.value
       const list = Array.isArray(value) ? value : []
@@ -725,7 +741,7 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       if (candidate === undefined) {
         return { candidatesObserved: true, inserted: false, candidateSessionId: candidateId, target }
       }
-      const label = candidate.displayTitle ?? candidate.label ?? siblingId
+      const label = candidate.displayTitle ?? candidate.label ?? candidate.mention ?? candidateId
       const option = current.getByRole('option').filter({ hasText: label }).first()
       await option.waitFor({ state: 'visible', timeout: 30_000 })
       await option.click()
@@ -836,7 +852,6 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
         await current.waitForTimeout(250)
       }
       const painted = await current.evaluate(name => (document.body.innerText ?? '').includes(name), fileName)
-      facts.uploadedFileName = fileName
       return { painted, fileName }
     },
     async 'workspace-shell'({ marker } = {}) {
@@ -928,8 +943,11 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       const text = await current.evaluate(() => document.body.innerText ?? '')
       return { text: text.replace(/\s+/gu, ' ').slice(0, 2000) }
     },
-    async offline({ marks } = {}) {
+    async offline({ hostId, marks } = {}) {
       const current = currentPage()
+      const expectedHost = safeText(hostId, 'offline hostId', 200)
+      assert(bound !== undefined && bound.hostId === expectedHost,
+        'the offline page is not bound to the requested Host generation')
       const start = marks !== undefined && typeof marks === 'object'
         ? { failed: Number(marks.failed ?? 0), console: Number(marks.console ?? 0) }
         : { failed: 0, console: 0 }
@@ -946,9 +964,13 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
         const consoleFailure = facts.consoleErrors.slice(start.console)
           .some(text => /ERR_CONNECTION|ECONNREFUSED|WebSocket|failed to fetch|offline/iu.test(text))
         const bodyFailure = /offline|disconnected|reconnect|connection (?:lost|failed)|cannot connect/iu.test(lastText)
-        if (failed || consoleFailure || bodyFailure) {
+        const networkFailure = failed || consoleFailure
+        // The UI offline state and the new carrier/network failure must be
+        // observed in the SAME bounded window; an early OR return could let a
+        // later assertion see only one of them.
+        if (bodyFailure && networkFailure) {
           facts.offlineObserved = true
-          return { offline: true, observed: bodyFailure, networkFailure: failed || consoleFailure }
+          return { offline: true, observed: true, networkFailure: true }
         }
         await sleep(200)
       }
@@ -1055,9 +1077,6 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       // individual page/context producers.
       return await browser.track(async () => await handler(payload))
     },
-    context() {
-      return context
-    },
     observation() {
       return { ...facts }
     },
@@ -1079,9 +1098,4 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       return await closePromise
     },
   }
-}
-
-/** A stable, non-reversible digest for safe test facts (never a raw value). */
-export function digestOf(value) {
-  return createHash('sha256').update(value).digest('hex').slice(0, 16)
 }

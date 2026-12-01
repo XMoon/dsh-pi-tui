@@ -4906,7 +4906,6 @@ async function handleStartHost(message) {
   let cancelAgentBarrierPath
   let imageProbePath
   let commandCancelReleasePath
-  let webSettingsSentinelDigest
   let webChangesNonce
   const webFault = message.webFault
   if (scene.kind === 'process') {
@@ -5179,7 +5178,6 @@ async function handleStartHost(message) {
         // is a loopback-only sentinel; no search request is ever made.
         env.C1_F3_BASE_URL = 'http://web-user:web-masked@127.0.0.1:9/v1/web-search?token=web-query'
         env.C1_F3_SECRET = `sk-web-sentinel-${randomUUID()}`
-        webSettingsSentinelDigest = createHash('sha256').update(env.C1_F3_SECRET).digest('hex').slice(0, 16)
       }
       if (scenario === 'web-workspace-changes') {
         webChangesNonce = `web-${randomUUID().slice(0, 8)}`
@@ -5442,7 +5440,6 @@ async function handleStartHost(message) {
     commandCancelReleasePath,
     webUi: webUiMode ?? null,
     webFault: webFault ?? null,
-    webSettingsSentinelDigest,
     webChangesNonce,
     child,
     records,
@@ -5594,11 +5591,12 @@ async function handleStartHost(message) {
     commandCancelReleasePath: handle.commandCancelReleasePath ?? null,
     webUi: handle.webUi ?? null,
     webFault: handle.webFault ?? null,
-    webSettingsSentinelDigest: handle.webSettingsSentinelDigest ?? null,
     webChangesNonce: handle.webChangesNonce ?? null,
     hostBirth: handle.birth ?? null,
     hostStarttime: handle.starttime ?? null,
-    promptEvidencePath: processC1Work?.promptEvidencePath ?? null,
+    promptEvidencePath: typeof env?.SPLIT_PROCESS_PROMPT_EVIDENCE === 'string'
+      ? env.SPLIT_PROCESS_PROMPT_EVIDENCE
+      : null,
     buildId: handle.buildId,
     scopeId: expectedScopeId,
     pgid: hostPgid(handle),
@@ -5895,7 +5893,8 @@ async function handleWebBrowserAction(message) {
   if (typeof action.sessionId === 'string' && !sceneSessionExists(action.sessionId)) {
     throw new Error(`WEB_BROWSER_ACTION: ${kind} names an unknown Scene Session`)
   }
-  const payload = await webBrowserOwner().action(kind, action)
+  const payload = await webBrowserOwner().action(kind,
+    kind === 'offline' ? { ...action, hostId: message.hostId } : action)
   return payload
 }
 
@@ -6007,12 +6006,12 @@ async function projectWebCliStdout(verb, stdout, access, exit) {
       && /^web=(enabled|disabled|changing|unavailable)\n$/u.test(stdout)) {
       return { stdout, facts: { state: stdout.slice(4, -1), stdoutShape: 'state-line' } }
     }
-    throw new Error(`WEB_CLI_STDOUT: ${verb} wrote an unexpected failure stdout (${JSON.stringify(stdout.slice(-300))})`)
+    throw new Error(`WEB_CLI_STDOUT: ${verb} wrote an unexpected failure stdout shape (${String(stdout.length)} bytes)`)
   }
   if (verb === 'status' || verb === 'enable' || verb === 'disable') {
     const match = /^web=(enabled|disabled|changing|unavailable)\n$/u.exec(stdout)
     if (match === null) {
-      throw new Error(`WEB_CLI_STDOUT: ${verb} did not print exactly one state line (${JSON.stringify(stdout.slice(-400))})`)
+      throw new Error(`WEB_CLI_STDOUT: ${verb} did not print exactly one state line (${String(stdout.length)} bytes)`)
     }
     return { stdout, facts: { state: match[1], stdoutShape: 'state-line' } }
   }
@@ -6145,9 +6144,6 @@ async function handleWebCli(message) {
   const exit = handleResult.terminal.exit
   const projectionFacts = projection.facts
   if (exit.code === 0) {
-    if (projection.stdout !== '' && verb !== 'open') {
-      // status/enable/disable stdout is already the safe state line.
-    }
     if (stderr !== '') throw new Error('WEB_CLI_STDERR: a successful Web CLI call wrote stderr')
     return {
       verb,
@@ -6203,9 +6199,6 @@ async function handleWebControlNegatives(message) {
   await exchange.body?.cancel()
   if (exchange.status !== 302 || cookie === '') {
     throw new Error('WEB_CONTROL_NEGATIVES: the real /connect handshake did not mint an owner cookie')
-  }
-  if (typeof withInvalidSignature !== 'function') {
-    throw new Error('WEB_CONTROL_NEGATIVES: the shared cookie-signature helper is not loaded')
   }
   const forged = withInvalidSignature(cookie)
   const instanceId = handle.ready?.localHost?.instanceId

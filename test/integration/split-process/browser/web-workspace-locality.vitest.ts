@@ -15,6 +15,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { crc32 } from 'node:zlib'
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -38,6 +39,19 @@ const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
   'base64',
 )
+
+/** A valid 1x1 PNG carrying a run-unique tEXt chunk, so storage bytes can
+ *  never match a fixed constant left by another Scene. */
+function pngWithNonce(nonce: string): Buffer {
+  const text = Buffer.from(`Comment\0${nonce}`, 'latin1')
+  const chunk = Buffer.alloc(12 + text.length)
+  chunk.writeUInt32BE(text.length, 0)
+  chunk.write('tEXt', 4, 'latin1')
+  text.copy(chunk, 8)
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, 8 + text.length)), 8 + text.length)
+  const iend = PNG.indexOf(Buffer.from('IEND', 'latin1'))
+  return Buffer.concat([PNG.subarray(0, iend - 4), chunk, PNG.subarray(iend - 4)])
+}
 
 function clientDirectories(scene: SplitProcessScene, label: string): { cwd: string; home: string } {
   const root = join(scene.workDir, 'clients', label)
@@ -143,7 +157,10 @@ test('web workspace locality uses the registered host workspace without confusin
     host = await scene.startHost({ scenario: 'web-workspace-changes', webUi: true })
     const workRoot = host.workloadRoot as string
     expect(workRoot, 'the workspace Host has no workload root').toBeTruthy()
-    const changesNonce = host.webChangesNonce ?? nonce
+    const changesNonce = host.webChangesNonce
+    if (typeof changesNonce !== 'string' || changesNonce === '') {
+      throw new Error('the workspace Host published no workload nonce')
+    }
     const dirs = clientDirectories(scene, 'locality-tui')
     clientCwd = dirs.cwd
     const hostWorkspacePath = join(scene.workDir, 'host-workspace')
@@ -262,7 +279,8 @@ test('web workspace locality uses the registered host workspace without confusin
 
     // ── TUI Client-local image intake -> Host attachment bytes ───────────
     const imagePath = join(clientCwd, 'tui-local-image.png')
-    writeFileSync(imagePath, PNG, { mode: 0o600 })
+    const image = pngWithNonce(`tui-image-${nonce}`)
+    writeFileSync(imagePath, image, { mode: 0o600 })
     const privatePath = join(clientCwd, 'tui-private-sentinel.txt')
     writeFileSync(privatePath, `tui-private-${nonce}\n`, { mode: 0o600 })
     await client.type(`/image ${imagePath}`)
@@ -274,7 +292,7 @@ test('web workspace locality uses the registered host workspace without confusin
       && JSON.stringify(event).includes(`w5-tui-image-${nonce}`)
       && JSON.stringify(event).includes('"type":"image"'),
     'the TUI Client-local image message', 120_000)
-    expect(hostStorageMatches(scene.installation.dshHome, PNG),
+    expect(hostStorageMatches(scene.installation.dshHome, image),
       'the TUI Client-local image bytes never reached Host storage').toBeTruthy()
     expect(hostStorageMatches(scene.installation.dshHome, `tui-private-${nonce}`),
       'the Host read a TUI-private file that was never attached').toBeUndefined()

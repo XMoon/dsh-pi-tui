@@ -110,6 +110,7 @@ export function createBrowserResource({
     browserGone: false,
     toolVersions: null,
     operationsJoined: 0,
+    producerJoinTimedOut: false,
   }
   // The external D1 probe owns a real pre-handle window: the launch producer
   // is invoked and pending, and no Browser handle exists yet. It is held open
@@ -308,8 +309,22 @@ export function createBrowserResource({
       closePromise = (async () => {
         const producers = [...new Set([launchPromise, ...operations]
           .filter(promise => promise !== undefined))]
-        await Promise.allSettled(producers)
+        // An abnormal close must stay bounded: a Worker disconnect can leave a
+        // long page action in flight, and joining it before closing any
+        // resource could exceed the abort budget. Record the timeout and let
+        // the resource close below reject the pending producers; the kernel
+        // birth terminal still owns the process proof.
+        let producerJoinTimedOut = false
+        if (abnormal && producers.length > 0) {
+          producerJoinTimedOut = await Promise.race([
+            Promise.allSettled(producers).then(() => false),
+            new Promise(resolve => setTimeout(() => resolve(true), BROWSER_CLOSE_TIMEOUT_MS)),
+          ])
+        } else {
+          await Promise.allSettled(producers)
+        }
         facts.operationsJoined = producers.length
+        facts.producerJoinTimedOut = producerJoinTimedOut
         launchPromise = undefined
         if (browserServer !== undefined) {
           const child = browserServer.process()
