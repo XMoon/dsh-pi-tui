@@ -2566,6 +2566,8 @@ try {
 }
 
 main().catch(error => {
+  // MISSED is a deliberate non-pass outcome, not a probe failure.
+  if (process.exitCode === 2) return
   if (process.exitCode !== 1) {
     console.error(`SPLIT_SUPERVISOR_SIGNAL_PROBE_FAIL: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
     process.exitCode = 1
