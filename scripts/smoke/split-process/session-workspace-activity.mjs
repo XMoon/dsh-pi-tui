@@ -48,7 +48,7 @@ export async function runSessionWorkspaceActivity(context) {
   await clientA.waitForScreen('Sessions ·', 'U-D Session Workspace frame', 60_000)
   const folderLine = lines => lines.find(line => /▾ .+ · \d+ .*Current/u.test(line))
   const sessionRow = short => lines => lines.find(line => line.includes(short)
-    && !line.includes('Add directory') && !line.includes('▾'))
+    && !line.includes('Add directory') && !line.includes('+ New session') && !line.includes('▾'))
   const xLine = lines => sessionRow(shortSessionId(sessionX))(lines)
   const yLine = lines => sessionRow(shortSessionId(sessionY))(lines)
   // Only the real Workspace membership notice is the membership authority; the
