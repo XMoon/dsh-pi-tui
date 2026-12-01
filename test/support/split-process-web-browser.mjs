@@ -186,7 +186,13 @@ function captureNextSessionCreate(page, timeoutMs = 120_000) {
     if (new URL(response.url()).pathname !== '/api/session/create') return
     if (response.request().method() !== 'POST') return
     page.off('response', listener)
-    response.json().then(json => resolveBody(json), () => resolveBody(undefined))
+    let requestBody
+    try {
+      requestBody = JSON.parse(response.request().postData() ?? '{}')
+    } catch {
+      requestBody = undefined
+    }
+    response.json().then(json => resolveBody({ body: json, requestBody }), () => resolveBody(undefined))
   }
   page.on('response', listener)
   return {
@@ -208,7 +214,7 @@ async function newSession(page) {
   const capture = captureNextSessionCreate(page)
   await clickNewSession(page)
   const created = await capture.settle()
-  const sessionId = created?.result?.value?.sessionId
+  const sessionId = created?.body?.result?.value?.sessionId
   if (typeof sessionId !== 'string' || sessionId === '') throw new Error('the Web UI created no Host Session')
   return sessionId
 }
@@ -221,36 +227,40 @@ async function clickSend(page) {
   await clickCentre(page, point)
 }
 
-/** Create one Session inside a NAMED Workspace through its own row action. */
-async function newSessionInWorkspace(page, workspaceLabel, timeoutMs = 60_000) {
-  const label = safeText(workspaceLabel, 'workspace label', 200)
-  let rowPoint = null
+/** Create one Session inside the exact Host-issued Workspace row. */
+async function newSessionInWorkspace(page, workspaceId, timeoutMs = 60_000) {
+  const id = safeText(workspaceId, 'workspaceId', 200)
+  const rowKey = `workspace:${id}`
+  let row = null
   const rowDeadline = Date.now() + timeoutMs
-  while (rowPoint === null && Date.now() < rowDeadline) {
-    rowPoint = await page.evaluate(text => {
-      for (const row of document.querySelectorAll('[data-row-key^="workspace:"]')) {
-        if (!(row.innerText ?? '').includes(text)) continue
-        row.scrollIntoView({ block: 'center' })
-        const rect = row.getBoundingClientRect()
-        if (rect.width > 0 && rect.height > 0) return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
-      }
-      return null
-    }, label)
-    if (rowPoint === null) await page.waitForTimeout(250)
+  while (row === null && Date.now() < rowDeadline) {
+    row = await page.evaluate(key => {
+      const node = document.querySelector(`[data-row-key="${key}"]`)
+      if (node === null) return null
+      node.scrollIntoView({ block: 'center' })
+      const rect = node.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return null
+      return { center: { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }, label: (node.innerText ?? '').split('\n')[0].replace(/\s+/gu, ' ').trim() }
+    }, rowKey)
+    if (row === null) await page.waitForTimeout(250)
   }
-  if (rowPoint === null) throw new Error(`the Web sidebar never painted the workspace "${label}"`)
-  await page.mouse.move(rowPoint.x, rowPoint.y)
+  if (row === null) throw new Error(`the Web sidebar never painted the workspace row ${rowKey}`)
+  assert(row.label !== '', `the Web workspace row ${rowKey} has no label`)
+  await page.mouse.move(row.center.x, row.center.y)
   await page.waitForTimeout(300)
   const capture = captureNextSessionCreate(page)
-  const action = page.getByRole('button', { name: `New session in ${label}`, exact: true }).last()
+  const action = page.getByRole('button', { name: `New session in ${row.label}`, exact: true }).last()
   await action.waitFor({ state: 'visible', timeout: 30_000 })
   await action.click()
   const created = await capture.settle()
-  const sessionId = created?.result?.value?.sessionId
+  const sessionId = created?.body?.result?.value?.sessionId
   if (typeof sessionId !== 'string' || sessionId === '') {
-    throw new Error(`the "${label}" New-session action created no Host Session`)
+    throw new Error(`the ${rowKey} New-session action created no Host Session`)
   }
-  return sessionId
+  const requestedWorkspaceId = created?.requestBody?.payload?.args?.request?.workspaceId
+  assert(requestedWorkspaceId === id,
+    `the Session create request used ${JSON.stringify(requestedWorkspaceId)} instead of ${id}`)
+  return { sessionId, requestedWorkspaceId: id }
 }
 
 /** Submit one prompt through the real composer and Send control. */
@@ -556,11 +566,11 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       publish('web-browser-reload')
       return { indexStatus: facts.indexStatus, shellReady: true }
     },
-    async 'new-session'({ workspaceLabel } = {}) {
+    async 'new-session'({ workspaceId } = {}) {
       assert(facts.shellReady, 'the Web shell is not ready')
-      const sessionId = workspaceLabel === undefined
+      const sessionId = workspaceId === undefined
         ? await newSession(currentPage())
-        : await newSessionInWorkspace(currentPage(), workspaceLabel)
+        : (await newSessionInWorkspace(currentPage(), workspaceId)).sessionId
       facts.sessionCreateCount += 1
       facts.currentSessionId = sessionId
       publish('web-browser-new-session')
@@ -966,6 +976,23 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
         instanceId: result.body?.instanceId ?? null,
         origin: result.body?.origin ?? null,
         cookiePresent: true,
+      }
+    },
+    async 'session-markdown'({ sessionId, marker } = {}) {
+      const id = safeText(sessionId, 'sessionId', 200)
+      const expected = marker === undefined ? undefined : safeText(marker, 'markdown marker', 400)
+      const current = currentPage()
+      const result = await current.evaluate(async ({ id: target }) => {
+        const response = await fetch(`/api/session.markdown?sessionId=${encodeURIComponent(target)}`, { cache: 'no-store' })
+        const text = await response.text()
+        return { status: response.status, contentType: response.headers.get('content-type') ?? '', text }
+      }, { id })
+      return {
+        status: result.status,
+        contentType: result.contentType,
+        bytes: Buffer.byteLength(result.text, 'utf8'),
+        sha256: createHash('sha256').update(result.text, 'utf8').digest('hex'),
+        markerPresent: expected === undefined ? null : result.text.includes(expected),
       }
     },
     async 'http-negatives'() {

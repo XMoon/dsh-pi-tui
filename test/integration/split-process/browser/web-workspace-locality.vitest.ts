@@ -14,6 +14,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -176,8 +177,8 @@ test('web workspace locality uses the registered host workspace without confusin
     while ((hostLabel === undefined || otherLabel === undefined) && Date.now() < workspaceDeadline) {
       const listed = await scene.webAction(host, { kind: 'workspaces' })
       const rows = (listed.workspaces as Array<Record<string, any>>)
-      const hostRow = rows.find(entry => String(entry.label).includes(basename(hostWorkspace)))
-      const otherRow = rows.find(entry => String(entry.label).includes(basename(otherWorkspace)))
+      const hostRow = rows.find(entry => entry.key === `workspace:${adopted.workspaceId}`)
+      const otherRow = rows.find(entry => entry.key === `workspace:${adoptedOther.workspaceId}`)
       hostLabel = hostRow === undefined ? undefined : String(hostRow.label)
       hostRowKey = hostRow === undefined ? undefined : String(hostRow.key)
       otherLabel = otherRow === undefined ? undefined : String(otherRow.label)
@@ -187,9 +188,9 @@ test('web workspace locality uses the registered host workspace without confusin
     expect(otherLabel, 'the Browser never observed the second Workspace').toBeTruthy()
     // The row key is the Host-issued Workspace id, not merely a similar label.
     expect(hostRowKey, 'the Browser Workspace row is not bound to the official workspaceId')
-      .toContain(String(adopted.workspaceId))
+      .toBe(`workspace:${adopted.workspaceId}`)
 
-    const created = await scene.webAction(host, { kind: 'new-session', workspaceLabel: hostLabel })
+    const created = await scene.webAction(host, { kind: 'new-session', workspaceId: String(adopted.workspaceId) })
     const sessionId = created.sessionId as string
     expect(sessionId, 'the Browser did not create the Workspace Session').toBeTruthy()
     const header = await scene.waitForSessionEvent(sessionId, 0,
@@ -219,7 +220,7 @@ test('web workspace locality uses the registered host workspace without confusin
     await waitForFrame(client, frame => frame.includes('changed.txt'), 'the TUI changed-file link', 180_000)
     const changed = join(hostWorkspace, 'changed.txt')
     expect(existsSync(changed), 'the Host write did not land in the registered Workspace').toBe(true)
-    expect(readFileSync(changed, 'utf8'), 'the Host change content').toContain(`w5-change-${changesNonce}`)
+    expect(readFileSync(changed, 'utf8'), 'the Host change exact bytes').toBe(`w5-change-${changesNonce}\n`)
     expect(existsSync(join(clientCwd, 'changed.txt')), 'the Host write landed in the TUI cwd').toBe(false)
     expect(existsSync(join(otherWorkspace, 'changed.txt')), 'the Host write landed in the other Workspace').toBe(false)
 
@@ -294,12 +295,55 @@ test('web workspace locality uses the registered host workspace without confusin
     expect(existsSync(join(clientCwd, 'host-shell-marker.txt')), 'the Host shell marker landed in the TUI cwd').toBe(false)
     expect(existsSync(join(otherWorkspace, 'host-shell-marker.txt')), 'the Host shell marker landed in the other Workspace').toBe(false)
 
-    // ── Client-local export: NOT_VERIFIED on this driver ─────────────────
-    // The xtermjs tui-test emulator has no clipboard readback and its
-    // `/copy` leg raises `clipboard access is unavailable`, which faults the
-    // emulator session (the T4 access-link copy recorded the same driver
-    // limit). The Client-local export is therefore NOT_VERIFIED; invoking it
-    // would destroy the terminal instead of proving the product path.
+    // ── Client-local export through the official `/transcript` Save seat ──
+    // The Browser route read is the independent expected bytes; the TUI Save
+    // gesture owns the write, and the Client directory is run-owned.
+    const stableDeadline = Date.now() + 120_000
+    for (;;) {
+      const events = scene.sessionEvents(sessionId) ?? []
+      const starts = events.filter(event => event.type === 'turn/start').length
+      const ends = events.filter(event => event.type === 'turn/end').length
+      if (starts > 0 && starts === ends) break
+      if (Date.now() >= stableDeadline) throw new Error('the Session still has an in-flight Turn before export')
+      await sleep(200)
+    }
+    const official = await scene.webAction(host, { kind: 'session-markdown', sessionId, marker: nonce })
+    expect(official.status, 'the official session markdown route').toBe(200)
+    expect(String(official.contentType), 'the official session markdown content type').toContain('text/markdown')
+    expect(official.markerPresent, 'the official markdown lacks the run marker').toBe(true)
+    const transcriptDir = join(clientCwd, 'transcript-output')
+    mkdirSync(transcriptDir, { recursive: true, mode: 0o700 })
+    expect(readdirSync(transcriptDir), 'the transcript output directory was not empty').toEqual([])
+    await client.type('/transcript')
+    await client.press('Enter')
+    await waitForFrame(client, frame => frame.includes('Save readable transcript'),
+      'the transcript Save seat', 120_000)
+    await client.type('\x15')
+    await client.type(transcriptDir)
+    await waitForFrame(client, frame => frame.includes('Save [Enter]'),
+      'the settled transcript directory action', 120_000)
+    await client.press('Enter')
+    const transcriptDeadline = Date.now() + 120_000
+    for (;;) {
+      if (readdirSync(transcriptDir).some(name => name.endsWith('.md'))) break
+      if (Date.now() >= transcriptDeadline) throw new Error('the TUI transcript Save wrote no markdown file')
+      await sleep(200)
+    }
+    const transcriptFiles = readdirSync(transcriptDir)
+    expect(transcriptFiles.length, 'the transcript Save wrote more than one artifact').toBe(1)
+    const target = join(transcriptDir, transcriptFiles[0])
+    expect(target.endsWith('.md'), 'the transcript artifact is not markdown').toBe(true)
+    const bytes = readFileSync(target)
+    expect(bytes.byteLength, 'the transcript bytes differ from the official markdown').toBe(official.bytes)
+    expect(createHash('sha256').update(bytes).digest('hex'),
+      'the transcript digest differs from the official markdown').toBe(official.sha256)
+    expect(bytes.includes(nonce), 'the transcript lacks the unique run marker').toBe(true)
+    expect(existsSync(join(hostWorkspace, transcriptFiles[0])),
+      'the transcript artifact was written into the Host Workspace').toBe(false)
+    expect(existsSync(join(otherWorkspace, transcriptFiles[0])),
+      'the transcript artifact was written into the other Workspace').toBe(false)
+    await client.waitForSurfaceStatus(status => status.sessionOpen === true && status.openSessionId === sessionId,
+      'the TUI stayed on the exported Session', 60_000)
 
     await closeTui(client, 'locality TUI')
     client = undefined

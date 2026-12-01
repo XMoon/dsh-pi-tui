@@ -762,7 +762,7 @@ export type WebBrowserAction =
   | { readonly kind: 'login' }
   | { readonly kind: 'login-fresh' }
   | { readonly kind: 'reload' }
-  | { readonly kind: 'new-session'; readonly workspaceLabel?: string }
+  | { readonly kind: 'new-session'; readonly workspaceId?: string }
   | { readonly kind: 'workspaces' }
   | { readonly kind: 'open-session'; readonly sessionId: string }
   | { readonly kind: 'send-prompt'; readonly text: string }
@@ -784,6 +784,7 @@ export type WebBrowserAction =
   | { readonly kind: 'changed-files'; readonly sessionId: string }
   | { readonly kind: 'changed-diff'; readonly sessionId: string; readonly seq: number }
   | { readonly kind: 'offline'; readonly marks?: { readonly failed: number; readonly console: number } }
+  | { readonly kind: 'session-markdown'; readonly sessionId: string; readonly marker?: string }
   | { readonly kind: 'http-negatives' }
   | { readonly kind: 'authenticated-source-negatives' }
   | { readonly kind: 'observation-marks' }
