@@ -137,7 +137,7 @@ test('web workspace locality uses the registered host workspace without confusin
   let host: SplitProcessHostHandle | undefined
   let client: SplitProcessClient | undefined
   let clientCwd = ''
-  const nonce = `p3c-t7-${String(Date.now())}`
+  const nonce = `web-locality-${String(Date.now())}`
   try {
     host = await scene.startHost({ scenario: 'web-workspace-changes', webUi: true })
     const workRoot = host.workloadRoot as string
@@ -171,16 +171,23 @@ test('web workspace locality uses the registered host workspace without confusin
 
     let hostLabel: string | undefined
     let otherLabel: string | undefined
+    let hostRowKey: string | undefined
     const workspaceDeadline = Date.now() + 120_000
     while ((hostLabel === undefined || otherLabel === undefined) && Date.now() < workspaceDeadline) {
       const listed = await scene.webAction(host, { kind: 'workspaces' })
-      const labels = (listed.workspaces as Array<Record<string, any>>).map(entry => String(entry.label))
-      hostLabel = labels.find(label => label.includes(basename(hostWorkspace)))
-      otherLabel = labels.find(label => label.includes(basename(otherWorkspace)))
+      const rows = (listed.workspaces as Array<Record<string, any>>)
+      const hostRow = rows.find(entry => String(entry.label).includes(basename(hostWorkspace)))
+      const otherRow = rows.find(entry => String(entry.label).includes(basename(otherWorkspace)))
+      hostLabel = hostRow === undefined ? undefined : String(hostRow.label)
+      hostRowKey = hostRow === undefined ? undefined : String(hostRow.key)
+      otherLabel = otherRow === undefined ? undefined : String(otherRow.label)
       if (hostLabel === undefined || otherLabel === undefined) await sleep(500)
     }
     expect(hostLabel, 'the Browser never observed the adopted host Workspace').toBeTruthy()
     expect(otherLabel, 'the Browser never observed the second Workspace').toBeTruthy()
+    // The row key is the Host-issued Workspace id, not merely a similar label.
+    expect(hostRowKey, 'the Browser Workspace row is not bound to the official workspaceId')
+      .toContain(String(adopted.workspaceId))
 
     const created = await scene.webAction(host, { kind: 'new-session', workspaceLabel: hostLabel })
     const sessionId = created.sessionId as string
@@ -199,7 +206,7 @@ test('web workspace locality uses the registered host workspace without confusin
     writeFileSync(join(hostWorkspace, 'README.md'), `w5-base-${nonce}\n`, { mode: 0o600 })
     expect(gitIn(hostWorkspace, ['add', '--all']).status, 'git add in the host Workspace').toBe(0)
     expect(gitIn(hostWorkspace,
-      ['-c', 'user.name=P3C', '-c', 'user.email=p3c@example.invalid', 'commit', '--quiet', '-m', 'w5 baseline']).status,
+      ['-c', 'user.name=Web Fixture', '-c', 'user.email=web-fixture@example.invalid', 'commit', '--quiet', '-m', 'w5 baseline']).status,
     'git commit in the host Workspace').toBe(0)
 
     await resumeTuiSession(client, sessionId, 'locality')
@@ -219,7 +226,10 @@ test('web workspace locality uses the registered host workspace without confusin
     const changes = await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'workspace/changes', 'the official workspace/changes event', 120_000)
     const changedFiles = await scene.webAction(host, { kind: 'changed-files', sessionId })
-    expect(changedFiles.paths, 'the Browser changed-files card did not list changed.txt')
+    expect(changedFiles.cardVisible, 'the Browser never painted the official Changed Files card').toBe(true)
+    expect(changedFiles.cardPaths, 'the Changed Files card itself did not list changed.txt')
+      .toEqual(['changed.txt'])
+    expect(changedFiles.paths, 'the Browser changed-files region did not list changed.txt')
       .toEqual(expect.arrayContaining(['changed.txt']))
     const changedDiff = await scene.webAction(host,
       { kind: 'changed-diff', sessionId, seq: Number(changes.seq) })

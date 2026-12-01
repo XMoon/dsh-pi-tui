@@ -151,7 +151,7 @@ async function returnToWebList(client: SplitProcessClient, label: string): Promi
       await sleep(150)
       continue
     }
-    await client.write('\x1b')
+    await client.press('Escape')
     await sleep(250)
   }
   const frame = await frameOf(client)
@@ -187,7 +187,7 @@ export async function selectListRow(client: SplitProcessClient, index: number, l
   if (regionOf(frame) !== 'list') fail(`${label}: the list region was lost`)
   let current = selectedPageRowIndex(frame)
   if (current === undefined) {
-    await client.write('\x1b[A')
+    await client.press('Up')
     await sleep(160)
     frame = await frameOf(client)
     current = selectedPageRowIndex(frame)
@@ -195,7 +195,7 @@ export async function selectListRow(client: SplitProcessClient, index: number, l
   if (current === undefined) fail(`${label}: the page list cursor is not readable`)
   const delta = Math.abs(index - current)
   for (let step = 0; step < delta; step += 1) {
-    await client.write(index > current ? '\x1b[B' : '\x1b[A')
+    await client.press(index > current ? 'Down' : 'Up')
     await sleep(160)
     if (regionOf(await frameOf(client)) !== 'list') fail(`${label}: the list region was lost after ${index > current ? 'Down' : 'Up'} ${String(step + 1)}`)
   }
@@ -211,7 +211,7 @@ export async function openWebRow(
   needle = 'Current: ',
 ): Promise<void> {
   await selectListRow(client, index, label)
-  await client.write('\r')
+  await client.press('Enter')
   await waitForScreenText(client, needle, `${label} ${WEB_ROW_LABELS[index]} detail`, 30_000)
   const deadline = Date.now() + 15_000
   let lastBar = ''
@@ -230,10 +230,10 @@ export async function selectCandidate(
   label: string,
   candidateLabel: string,
 ): Promise<void> {
-  await client.write('\x1b[H')
+  await client.press('Home')
   await sleep(140)
   for (let step = 0; step < index; step += 1) {
-    await client.write('\x1b[B')
+    await client.press('Down')
     await sleep(140)
   }
   const frame = await frameOf(client)
@@ -259,7 +259,7 @@ export async function confirmCandidate(
   label: string,
   expectedVerdict = 'Saved',
 ): Promise<void> {
-  await client.write('\r')
+  await client.press('Enter')
   await waitForCurrentValue(client, expectedCurrent, `${label} authoritative read-back`)
   await waitForDetailVerdict(client, expectedVerdict, `${label} ${expectedVerdict} verdict`)
 }
@@ -282,9 +282,9 @@ export async function waitForListRowValue(
 
 export async function openWebSettingsPage(client: SplitProcessClient, label: string): Promise<void> {
   await leaveToComposer(client, `${label} composer`)
-  await client.write('\x15')
+  await client.press('Ctrl+U')
   await client.type('/settings')
-  await client.write('\r')
+  await client.press('Enter')
   await waitForScreenText(client, 'Settings ·', `${label} Settings workspace`)
   await navigateToWebLauncher(client, label)
 }
@@ -297,16 +297,16 @@ async function navigateToWebLauncher(client: SplitProcessClient, label: string):
     return frame.split('\n').some(line => new RegExp(`^\\s*(?:│\\s*)?> (?:${categories.join('|')})\\b`, 'u').test(line))
   }
   if (!(await railFocused())) {
-    await client.write('\t')
+    await client.press('Tab')
     await sleep(200)
   }
   for (let step = 0; step < 16; step += 1) {
     if (/^\s*> Tools\b/mu.test(await frameOf(client))) break
-    await client.write('\x1b[B')
+    await client.press('Down')
     await sleep(160)
   }
   if (!/^\s*> Tools\b/mu.test(await frameOf(client))) fail(`${label}: the Tools category was never selected`)
-  await client.write('\r')
+  await client.press('Enter')
   await waitForScreenText(client, 'Settings · Tools', `${label} Tools rows`)
   await waitForCondition(async () => {
     const frame = await frameOf(client)
@@ -334,7 +334,7 @@ async function navigateToWebLauncher(client: SplitProcessClient, label: string):
   if (!/^> Web Search \/ Fetch(?:\s|$)/mu.test(await frameOf(client)) && selectedToolsRow(launcherFrame) !== 2) {
     fail(`${label}: the Web launcher row was never selected; frame=${JSON.stringify(launcherFrame.slice(-1800))}`)
   }
-  await client.write('\r')
+  await client.press('Enter')
   await waitForScreenText(client, WEB_PAGE_BREADCRUMB, `${label} Web page`)
   await waitForScreenText(client, WEB_ROW_LABELS[0], `${label} Web rows`)
   await waitForCondition(async () => !(await frameOf(client)).includes('Loading…'), `${label} settled Host read`)

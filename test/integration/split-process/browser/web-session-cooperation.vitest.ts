@@ -76,8 +76,7 @@ async function newTuiSession(
   await leaveToComposer(client, `${label} composer`)
   await client.press('Escape').catch(() => undefined)
   await sleep(800)
-  await client.type('/new')
-  await client.press('Enter')
+  await client.submit('/new')
   const status = await client.waitForSurfaceStatus(
     candidate => candidate.sessionOpen === true && typeof candidate.openSessionId === 'string'
       && (previous === undefined || candidate.openSessionId !== previous),
@@ -87,8 +86,7 @@ async function newTuiSession(
 
 async function resumeTuiSession(client: SplitProcessClient, sessionId: string, label: string): Promise<void> {
   await leaveToComposer(client, `${label} composer`)
-  await client.type(`/resume ${sessionId}`)
-  await client.press('Enter')
+  await client.submit(`/resume ${sessionId}`)
   await client.waitForSurfaceStatus(
     candidate => candidate.sessionOpen === true && candidate.openSessionId === sessionId,
     `${label} resumed Session`, 120_000)
@@ -97,8 +95,7 @@ async function resumeTuiSession(client: SplitProcessClient, sessionId: string, l
 async function closeTui(client: SplitProcessClient, label: string): Promise<void> {
   if (client.closed) return
   await leaveToComposer(client, `${label} exit`)
-  await client.type('/exit')
-  await client.press('Enter')
+  await client.submit('/exit')
   const deadline = Date.now() + 60_000
   let choice = false
   for (;;) {
@@ -157,8 +154,7 @@ test('browser-first question answers once and the tui converges', async () => {
   const { scene, host, client, workRoot } = prepared
   try {
     const sessionId = await newTuiSession(client, 'browser-first')
-    await client.type('cq-browser-first')
-    await client.press('Enter')
+    await client.submit('cq-browser-first')
     await waitForC1(workRoot, 'question-request', 'the Browser-first Question request',
       event => event.sessionId === sessionId)
     await waitForFrame(client, frame => frame.includes('[1] Proceed'), 'the TUI Question card', 120_000)
@@ -200,8 +196,7 @@ test('tui-first question answers once and the browser converges', async () => {
   const { scene, host, client, workRoot } = prepared
   try {
     const sessionId = await newTuiSession(client, 'tui-first')
-    await client.type('cq-tui-first')
-    await client.press('Enter')
+    await client.submit('cq-tui-first')
     await waitForC1(workRoot, 'question-request', 'the TUI-first Question request',
       event => event.sessionId === sessionId)
     await waitForFrame(client, frame => frame.includes('[1] Proceed'), 'the TUI-first Question card', 120_000)
@@ -235,8 +230,7 @@ test('a browser-created session is visible and answerable from the tui', async (
     const sessionId = created.sessionId as string
     expect(sessionId, 'the Browser did not create a Session').toBeTruthy()
     await resumeTuiSession(client, sessionId, 'browser-created')
-    await client.type('cq-browser-created')
-    await client.press('Enter')
+    await client.submit('cq-browser-created')
     await waitForC1(workRoot, 'question-request', 'the Browser-created Session Question',
       event => event.sessionId === sessionId)
     await waitForFrame(client, frame => frame.includes('[1] Proceed'), 'the Browser-created Session card', 120_000)
@@ -263,8 +257,7 @@ test('browser allow settles one approval and the tui converges', async () => {
   const { scene, host, client, workRoot } = prepared
   try {
     const sessionId = await newTuiSession(client, 'approval-browser')
-    await client.type('ca-browser-allow')
-    await client.press('Enter')
+    await client.submit('ca-browser-allow')
     const request = await waitForC1(workRoot, 'approval-request', 'the Browser-first Approval request',
       event => event.sessionId === sessionId)
     await waitForFrame(client, frame => frame.includes('[y] Allow once'), 'the TUI Approval sheet', 120_000)
@@ -299,8 +292,7 @@ test('tui reject settles one approval and the browser converges', async () => {
   const { scene, host, client, workRoot } = prepared
   try {
     const sessionId = await newTuiSession(client, 'approval-tui')
-    await client.type('ca-tui-reject')
-    await client.press('Enter')
+    await client.submit('ca-tui-reject')
     const request = await waitForC1(workRoot, 'approval-request', 'the TUI-first Approval request',
       event => event.sessionId === sessionId)
     await waitForFrame(client, frame => frame.includes('[y] Allow once'), 'the TUI-first Approval sheet', 120_000)
@@ -332,6 +324,10 @@ test('fresh welcome and appearance persist through the official web settings lay
     return row?.config !== null && typeof row?.config === 'object' ? row.config : undefined
   }
   try {
+    expect(userConfig('ui-settings-general')?.welcomeNoticeVersion,
+      'the fresh profile already acknowledged the Welcome').toBeUndefined()
+    expect(userConfig('ui-theme')?.preference,
+      'the fresh profile already pinned the target theme').not.toBe('light')
     const welcome = await scene.webAction(host, { kind: 'welcome', acknowledge: true })
     expect(welcome.acknowledged, 'the fresh Welcome acknowledgment was not applied').toBe(true)
     let welcomeVersion
@@ -379,8 +375,7 @@ test('browser and tui keep independent session views and two identical occurrenc
     await scene.waitForSessionEvent(browserSession, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(sameText),
       'the Browser occurrence', 120_000)
-    await client.type(sameText)
-    await client.press('Enter')
+    await client.submit(sameText)
     const sameDeadline = Date.now() + 120_000
     let occurrences: Array<Record<string, any>> = []
     let terminals: Array<Record<string, any>> = []
@@ -408,8 +403,7 @@ test('browser and tui keep independent session views and two identical occurrenc
       'the Browser stayed on Session B', 120_000)
     expect((scene.sessionEvents(tuiSession) ?? []).some(event => JSON.stringify(event).includes(browserOnly)),
       'the Browser prompt crossed into the TUI Session A').toBe(false)
-    await client.type(`tui-view-${String(Date.now())}`)
-    await client.press('Enter')
+    await client.submit(`tui-view-${String(Date.now())}`)
     await scene.waitForSessionEvent(tuiSession, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes('tui-view-'),
       'the TUI stayed on Session A', 120_000)
@@ -458,12 +452,19 @@ test('browser observes host loss and a cold host resumes the same durable sessio
     expect(beforeKill.some(event => event.type === 'assistant/message' || event.type === 'turn/end'),
       'the pending turn settled before the SIGKILL').toBe(false)
 
+    const beforeBody = await scene.webAction(oldHost, { kind: 'body-text' })
+    expect(beforeBody.text, 'the pre-kill Browser body already advertised the offline state')
+      .not.toMatch(/offline|disconnected|reconnect|connection (?:lost|failed)|cannot connect/iu)
+    const marks = await scene.webAction(oldHost, { kind: 'observation-marks' })
     const oldInstance = oldHost.ready.localHost.instanceId
     await scene.signalEntry(oldHost, 'SIGKILL')
     const killed = await scene.finishEntry(oldHost)
     expect(killed.signal, 'the Host was not killed by its declared SIGKILL').toBe('SIGKILL')
-    const offline = await scene.webAction(oldHost, { kind: 'offline' })
+    const offline = await scene.webAction(oldHost,
+      { kind: 'offline', marks: marks as { readonly failed: number; readonly console: number } })
     expect(offline.offline, 'the old Browser page did not observe the Host death').toBe(true)
+    expect(offline.observed, 'the old Browser body did not advertise the Host death').toBe(true)
+    expect(offline.networkFailure, 'the Host death produced no new Browser network/console failure').toBe(true)
     const afterKill = scene.sessionEvents(sessionId) ?? []
     expect(afterKill.filter(event => event.type === 'user/message'
       && JSON.stringify(event).includes(pendingMarker)).length,
@@ -487,12 +488,20 @@ test('browser observes host loss and a cold host resumes the same durable sessio
     expect(beforeNew.filter(event => event.type === 'user/message'
       && JSON.stringify(event).includes(pendingMarker)).length,
     'the cold Host replayed the old pending prompt').toBe(1)
-    // The accepted pending Turn may really resume on the cold Host; an answer
-    // is valid only with the C1 fixture's actual model execution for THIS
-    // Session, never a fabricated terminal.
+    // The accepted pending Turn may really resume on the cold Host, but the
+    // honest failure kind for a SIGKILLed Turn is exactly one interrupted
+    // terminal; a completed/absent terminal is rejected.
+    const pendingUser = beforeNew.find(event => event.type === 'user/message'
+      && JSON.stringify(event).includes(pendingMarker))
     const interrupted = beforeNew.filter(event => event.type === 'turn/end')
-    expect(interrupted.every(event => event.data?.reason?.kind === 'interrupted'),
-      'the cold Host marked the unknown Turn as a completed settlement').toBe(true)
+    expect(interrupted, 'the cold Host did not close the unknown Turn truthfully').toHaveLength(1)
+    expect(interrupted[0].data?.reason?.kind,
+      'the cold Host marked the unknown Turn as a completed settlement').toBe('interrupted')
+    expect(Number(interrupted[0].seq), 'the interrupted terminal precedes the pending prompt')
+      .toBeGreaterThan(Number(pendingUser?.seq))
+    // This durable Session was created for the pending prompt: its first Turn
+    // is the one the cold Host truthfully terminates.
+    expect(interrupted[0].data?.turn, 'the interrupted terminal belongs to another Turn').toBe(1)
     expect(beforeNew.some(event => event.type === 'assistant/message'),
       'the cold Host invented an assistant answer for the interrupted prompt').toBe(false)
 
@@ -527,76 +536,133 @@ test('browser observes host loss and a cold host resumes the same durable sessio
   }
 })
 
-test.skipIf(process.platform !== 'linux')('tui terminal owner loss keeps the browser page and the durable session', async () => {
+type WebTuiFailureMode = 'terminal-owner-loss' | 'business-kill'
+
+/**
+ * Browser owns the Session first; the TUI opens it by sessionId (never by
+ * typing on a restricted terminal mode), the real TUI failure happens, the
+ * SAME Browser page continues, and a fresh TUI reads the durable transcript.
+ * Linux exercises the real PTY terminal-owner loss; macOS uses the supported
+ * business-process kill. The two failure kinds stay explicit.
+ */
+async function webTuiContinuity(mode: WebTuiFailureMode): Promise<void> {
   const scene = await createSplitProcessScene({ browser: true })
   let host: SplitProcessHostHandle | undefined
+  let enabler: SplitProcessClient | undefined
   let owner: SplitProcessClient | undefined
   let fresh: SplitProcessClient | undefined
   try {
     host = await scene.startHost({ scenario: 'web-workspace-changes', webUi: true })
-    owner = await scene.startClient({
-      label: 'owner-loss',
-      ...clientDirectories(scene, 'owner-loss'),
-      terminal: 'terminal-owner-loss',
-    })
-    await enableWeb(owner, 'owner loss enable')
-    await closeWebPage(owner, 'owner loss enable')
+    // The Host's Web frontend is off by default; a normal TUI enables it. The
+    // failing TUI below never needs input, so its restricted terminal mode is
+    // not bypassed.
+    enabler = await scene.startClient({ label: `${mode}-enabler`, ...clientDirectories(scene, `${mode}-enabler`) })
+    await enableWeb(enabler, `${mode} enable`)
+    await closeWebPage(enabler, `${mode} enable`)
+    await closeTui(enabler, `${mode} enabler`)
+    enabler = undefined
+
     const login = await scene.webAction(host, { kind: 'login' })
-    expect(login.shellReady, 'the Browser shell never became ready').toBe(true)
+    expect(login.shellReady, `${mode}: the Browser shell never became ready`).toBe(true)
     const created = await scene.webAction(host, { kind: 'new-session' })
     const sessionId = created.sessionId as string
-    await resumeTuiSession(owner, sessionId, 'owner loss')
-    const before = `owner-before-${String(Date.now())}`
-    await owner.type(before)
-    await owner.press('Enter')
+    expect(sessionId, `${mode}: the Browser created no Session`).toBeTruthy()
+    const hostBefore = await scene.hostStatus(host)
+    owner = await scene.startClient({
+      label: `${mode}-owner`,
+      ...clientDirectories(scene, `${mode}-owner`),
+      terminal: mode,
+      sessionId,
+    })
+    expect(owner.ready.surfaceMounted, `${mode}: the owner TUI mounted no surface`).toBe(true)
+    const before = `${mode}-before-${String(Date.now())}`
+    await scene.webAction(host, { kind: 'send-prompt', text: before })
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(before),
-      'the owner-before occurrence', 120_000)
-    await scene.webAction(host, { kind: 'open-session', sessionId })
-    const browserBefore = await scene.webAction(host,
-      { kind: 'conversation', marker: before, required: [before] })
-    expect(browserBefore.found, 'the Browser did not read the owner-before Turn').toBe(true)
+      `${mode} browser-before occurrence`, 120_000)
+    await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'turn/end', `${mode} browser-before settlement`, 120_000)
+    await waitForFrame(owner, frame => frame.includes(before), `${mode} owner durable view`, 120_000)
     const observed = await scene.webAction(host, { kind: 'observation' })
     const businessPid = owner.ready.businessPid
-    expect(Number.isInteger(businessPid), 'the owner TUI published no business PID').toBe(true)
-    const terminal = await owner.loseTerminalOwner()
-    expect(terminal.kind, 'the TUI terminal loss kind').toBe('owner-loss')
-    expect(terminal.ownerExit, 'the PTY owner terminal').toEqual({ code: null, signal: 'SIGKILL' })
-    const after = `owner-after-${String(Date.now())}`
+    expect(Number.isInteger(businessPid), `${mode}: the owner TUI published no business PID`).toBe(true)
+    if (mode === 'terminal-owner-loss') {
+      const terminal = await owner.loseTerminalOwner()
+      expect(terminal.kind, 'the TUI terminal loss kind').toBe('owner-loss')
+      expect(terminal.ownerExit, 'the PTY owner terminal').toEqual({ code: null, signal: 'SIGKILL' })
+      expect(terminal.hostPid, 'the terminal loss replaced the Host').toBe(hostBefore.localHost?.hostPid)
+    } else {
+      const killed = await owner.killBusiness()
+      expect(killed.pid, 'the business kill targeted another process').toBe(businessPid)
+      expect(killed.signal, 'the business kill signal').toBe('SIGKILL')
+      const exit = await owner.waitForExit(120_000)
+      expect([{ code: null, signal: 'SIGKILL' }, { code: 137, signal: null }],
+        'the business kill terminal').toContainEqual({ code: exit.code, signal: exit.signal })
+      const closed = await owner.close()
+      expect([{ code: null, signal: 'SIGKILL' }, { code: 137, signal: null }],
+        'the business kill verified terminal').toContainEqual({ code: closed.code, signal: closed.signal })
+    }
+    owner = undefined
+    const hostAfterFailure = await scene.hostStatus(host)
+    expect(hostAfterFailure.localHost?.hostPid, `${mode}: the TUI failure replaced the Host PID`)
+      .toBe(hostBefore.localHost?.hostPid)
+    expect(hostAfterFailure.localHost?.instanceId, `${mode}: the TUI failure replaced the Host instance`)
+      .toBe(hostBefore.localHost?.instanceId)
+
+    const after = `${mode}-after-${String(Date.now())}`
     await scene.webAction(host, { kind: 'send-prompt', text: after })
-    await scene.waitForSessionEvent(sessionId, 0,
+    const afterUser = await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(after),
-      'the Browser continuation occurrence', 120_000)
+      `${mode} browser-after occurrence`, 120_000)
+    await scene.waitForSessionEvent(sessionId, Number(afterUser.seq),
+      event => event.type === 'turn/end', `${mode} browser-after settlement`, 120_000)
     const browserAfter = await scene.webAction(host,
       { kind: 'conversation', marker: after, required: [before, after] })
-    expect(browserAfter.found, 'the Browser continuation did not see the owner-before Turn').toBe(true)
+    expect(browserAfter.found, `${mode}: the Browser continuation lost the durable transcript`).toBe(true)
     const observedAfter = await scene.webAction(host, { kind: 'observation' })
-    expect(observedAfter.pageOpened, 'the Browser page was reopened after the TUI owner loss').toBe(true)
-    expect(observedAfter.contextCount, 'the Browser context count changed after the TUI owner loss')
+    expect(observedAfter.pageOpened, `${mode}: the Browser page was reopened`).toBe(true)
+    expect(observedAfter.contextCount, `${mode}: the Browser context count changed`)
       .toBe(observed.contextCount)
-    expect(observedAfter.browserPid, 'the Browser process changed after the TUI owner loss')
-      .toBe(observed.browserPid)
-    expect(observedAfter.currentSessionId, 'the Browser left the shared Session').toBe(sessionId)
+    expect(observedAfter.browserPid, `${mode}: the Browser process changed`).toBe(observed.browserPid)
+    expect(observedAfter.currentSessionId, `${mode}: the Browser left the shared Session`).toBe(sessionId)
 
-    fresh = await scene.startClient({ label: 'owner-loss-fresh', ...clientDirectories(scene, 'owner-loss-fresh'), sessionId })
+    fresh = await scene.startClient({
+      label: `${mode}-fresh`,
+      ...clientDirectories(scene, `${mode}-fresh`),
+      sessionId,
+    })
     const frame = await waitForFrame(fresh, value => value.includes(before) && value.includes(after),
-      'the fresh TUI before+after durable view', 180_000)
-    expect(frame, 'the fresh TUI lost one side of the durable transcript').toContain(before)
+      `${mode} fresh TUI before+after durable view`, 180_000)
+    expect(frame, `${mode}: the fresh TUI lost one side of the durable transcript`).toContain(before)
     const events = scene.sessionEvents(sessionId) ?? []
     expect(events.filter(event => event.type === 'user/message' && JSON.stringify(event).includes(before)).length,
-      'the owner-before prompt was duplicated').toBe(1)
+      `${mode}: the browser-before prompt was duplicated`).toBe(1)
     expect(events.filter(event => event.type === 'user/message' && JSON.stringify(event).includes(after)).length,
-      'the Browser continuation was duplicated or missing').toBe(1)
+      `${mode}: the browser-after prompt was duplicated or missing`).toBe(1)
 
-    await closeTui(fresh, 'owner loss fresh TUI')
+    await closeTui(fresh, `${mode} fresh TUI`)
     fresh = undefined
     await scene.stopHost(host)
     host = undefined
   } finally {
+    if (enabler !== undefined && !enabler.closed) {
+      await closeTui(enabler, `${mode} enabler cleanup`).catch(async () => { await enabler?.close().catch(() => undefined) })
+    }
+    if (owner !== undefined && !owner.closed) {
+      await owner.close().catch(() => undefined)
+    }
     if (fresh !== undefined && !fresh.closed) {
-      await closeTui(fresh, 'owner loss cleanup').catch(async () => { await fresh?.close().catch(() => undefined) })
+      await closeTui(fresh, `${mode} fresh cleanup`).catch(async () => { await fresh?.close().catch(() => undefined) })
     }
     if (host !== undefined && !host.exited) await scene.stopHost(host).catch(() => undefined)
     await scene.dispose()
   }
+}
+
+test.skipIf(process.platform !== 'linux')('tui terminal owner loss keeps the browser page and the durable session', async () => {
+  await webTuiContinuity('terminal-owner-loss')
+})
+
+test.skipIf(process.platform !== 'darwin')('tui business process kill keeps the browser page and the durable session', async () => {
+  await webTuiContinuity('business-kill')
 })

@@ -188,6 +188,11 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     // authenticated non-Web Host route while the SPA is off.
     const control = await scene.webAction(host, { kind: 'authenticated-control' })
     expect(control.status, 'the issued Browser auth stopped working after disable').toBe(200)
+    // The same issued auth reaches an official non-Web Host API (the plugin
+    // inventory Remote), not only the Web control route.
+    const officialApi = await scene.webAction(host, { kind: 'authenticated-api' })
+    expect(officialApi.status, 'the issued Browser auth failed on an official non-Web Host API')
+      .toBe(200)
     expect(scene.sessionEvents(sessionId)?.some(event => event.type === 'turn/end'),
       'the non-Web route use settled the held Turn').not.toBe(true)
 

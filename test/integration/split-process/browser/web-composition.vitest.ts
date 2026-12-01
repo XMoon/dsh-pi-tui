@@ -20,6 +20,7 @@ import {
 import {
   closeWebPage,
   enableWeb,
+  expectServing,
   leaveToComposer,
   openWebPage,
   selectRow,
@@ -59,12 +60,30 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect(declared.length, 'the installed candidate declares no Web rows').toBeGreaterThan(0)
 
     host = await scene.startHost({ webUi: true })
-    const firstPid = host.ready.localHost?.hostPid
-    const firstInstance = host.ready.localHost?.instanceId
+    const firstStatus = await scene.hostStatus(host)
+    const firstPid = firstStatus.localHost?.hostPid
+    const firstInstance = firstStatus.localHost?.instanceId
+    const firstBirth = firstStatus.localHost?.hostKernelIdentity
     expect(typeof firstPid, 'the Host has no real PID').toBe('number')
+    // The native Host status projects hostKernelIdentity on macOS; the Linux
+    // candidate status does not, so the birth assertion is conditional there
+    // and the PID + instance + protected-owner identities remain mandatory.
+    if (process.platform === 'darwin') {
+      expect(firstBirth, 'the Host published no kernel birth identity').toBeTruthy()
+    }
+    const protectedOwners = (status: Record<string, any>): string => {
+      const owners = status.ownerEntries ?? {}
+      const entries = status.entries ?? []
+      const ids = ['connection', 'apiRemotes', 'typertGateway', 'piTuiHostRuntime', 'workspaceRegistry']
+      return JSON.stringify(ids.map(id => [id, owners[id] ?? null,
+        entries.filter((entry: Record<string, any>) => entry.name === `@deepseek-ai/dsh-${id}`)
+          .map((entry: Record<string, any>) => entry.fiberUid)]))
+    }
+    const firstOwners = protectedOwners(firstStatus)
 
     // ── Default OFF: no served frontend, real TUI still works ─────────────
     const offRows = rowStates(host.ready, declared)
+    expect(offRows.size, 'the OFF projection dropped declared Web rows').toBe(declared.length)
     expect([...offRows.values()].every(state => state === 'absent' || state === 'state-4'),
       'the default Host mounted a Web row before enablement').toBe(true)
     const off = await scene.webServingFacts(host)
@@ -88,7 +107,14 @@ test('a disabled web frontend serves no browser application until explicitly ena
     const afterEnable = await scene.hostStatus(host)
     expect(afterEnable.localHost?.hostPid, 'the Web enable replaced the Host PID').toBe(firstPid)
     expect(afterEnable.localHost?.instanceId, 'the Web enable replaced the Host instance').toBe(firstInstance)
+    if (firstBirth !== undefined) {
+      expect(afterEnable.localHost?.hostKernelIdentity, 'the Web enable replaced the Host birth identity')
+        .toEqual(firstBirth)
+    }
+    expect(protectedOwners(afterEnable), 'the Web enable re-mounted a protected Host owner')
+      .toBe(firstOwners)
     const onRows = rowStates(afterEnable, declared)
+    expect(onRows.size, 'the ON projection dropped declared Web rows').toBe(declared.length)
     expect([...onRows.values()].every(state => state === 'active'),
       'the enabled Host did not activate every declared Web row').toBe(true)
     for (const id of ['workspace-changes', 'ui-deliverables']) {
@@ -101,6 +127,7 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect(serving.cookieIssued, 'the token exchange minted no cookie').toBe(true)
     expect(serving.hasModuleLoader, 'the index carries no official module loader').toBe(true)
     expect(serving.graphEntries, 'the index carries no browser graph').toBeGreaterThan(0)
+    expect(serving.graphBatches.length, 'the index carries no startup bundle').toBeGreaterThan(0)
     expect(serving.graphBatches.every((batch: Record<string, any>) => batch.status === 200),
       'a declared startup bundle did not load').toBe(true)
     expect(serving.unknownPluginStatus, 'an unknown browser plugin was served').toBe(404)
@@ -160,7 +187,7 @@ test('a disabled web frontend serves no browser application until explicitly ena
     const unchanged = await scene.webServingFacts(host)
     expect(unchanged.indexStatus, 'a source-policy negative changed the serving state').toBe(200)
     expect((scene.sessionEvents(sessionId) ?? []).length, 'a source-policy negative wrote Session history')
-      .toBeGreaterThanOrEqual(attachmentBoundary)
+      .toBe(attachmentBoundary)
 
     // A legal positive after the negatives still works: one new Browser Session.
     const second = await scene.webAction(host, { kind: 'new-session' })
@@ -178,7 +205,7 @@ test('a disabled web frontend serves no browser application until explicitly ena
 })
 
 
-test('a duplicate web loader owner refuses enablement and serves no partial graph', async () => {
+test('an incomplete web composition refuses enablement and serves no partial graph', async () => {
   const scene = await createSplitProcessScene({ browser: true })
   let host: SplitProcessHostHandle | undefined
   let client: SplitProcessClient | undefined
@@ -198,6 +225,7 @@ test('a duplicate web loader owner refuses enablement and serves no partial grap
       .toMatch(/modules-duplicate|second\s+"@deepseek-ai\/dsh-client-modules"/u)
     const status = await scene.hostStatus(host)
     const rows = rowStates(status, declared)
+    expect(rows.size, 'the refusal projection dropped declared Web rows').toBe(declared.length)
     expect([...rows.values()].every(state => state !== 'active'),
       'a partial Web roster stayed active after the refused enable').toBe(true)
     const duplicate = (status.entries as Array<Record<string, any>>).find(entry => entry.id === 'modules-duplicate')

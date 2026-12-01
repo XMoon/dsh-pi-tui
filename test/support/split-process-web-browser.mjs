@@ -17,7 +17,7 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
-import { join } from 'node:path'
+import { basename, join, relative, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 function assert(condition, message) {
@@ -94,11 +94,6 @@ async function waitShell(page, timeoutMs = SHELL_TIMEOUT_MS) {
     await page.waitForTimeout(200)
   }
   throw new Error('the Browser never painted the official Web composer')
-}
-
-async function noPreviewNotice(page) {
-  const notice = await page.evaluate(() => document.querySelector('[role=dialog][aria-label="Preview Notice"]') !== null)
-  assert(!notice, 'the isolated Web fixture did not pre-acknowledge the official first-run notice')
 }
 
 /** The conversation region holding one unique marker (never the sidebar/draft). */
@@ -797,8 +792,12 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       const current = currentPage()
       const fileName = safeText(file, 'upload file name', 120)
       const prompt = safeText(marker, 'upload marker', 400)
+      assert(basename(fileName) === fileName, 'WEB_BROWSER_ACTION: the upload file must be a basename')
       assert(runRoot !== undefined && runRoot !== '', 'the Web Browser facade has no owned upload root')
       const path = join(runRoot, fileName)
+      const relativePath = relative(runRoot, path)
+      assert(relativePath !== '' && relativePath !== '..' && !relativePath.startsWith(`..${sep}`),
+        'WEB_BROWSER_ACTION: the upload file escapes the owned root')
       writeFileSync(path, `browser-local-${prompt}\n`, { mode: 0o600 })
       chmodSync(path, 0o600)
       const input = current.locator('input[type=file]').last()
@@ -843,7 +842,8 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       await textarea.click({ timeout: 10_000 })
       await current.keyboard.type('pwd > host-shell-pwd.txt\r')
       await current.waitForTimeout(1_000)
-      await current.keyboard.type(`printf ${token} > host-shell-marker.txt\r`)
+      const shellToken = token.replaceAll("'", `'\\''`)
+      await current.keyboard.type(`printf '%s' '${shellToken}' > host-shell-marker.txt\r`)
       await current.waitForTimeout(1_000)
       facts.hostShellRuns += 1
       return { marker: token, typed: true }
@@ -854,18 +854,34 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       await openSession(current, id)
       // The official Changed Files card is part of the ui-deliverables surface.
       const card = await findControlMatching(current, /changed files|changes/i, 30_000)
-      if (card === null) return { cardVisible: false, paths: [] }
+      if (card === null) return { cardVisible: false, paths: [], cardPaths: [], region: null }
       await clickCentre(current, card)
       const deadline = Date.now() + 60_000
       while (Date.now() < deadline) {
         const body = await current.evaluate(() => document.body.innerText ?? '')
         if (/Changed Files|Diff|changed\.txt|changed2\.txt/u.test(body)) {
           const paths = [...new Set([...body.matchAll(/\b(changed2?\.txt)\b/gu)].map(match => match[1]))]
-          return { cardVisible: true, paths }
+          const regions = await current.evaluate(() => [...document.querySelectorAll('section,[role=dialog],[role=region],aside,article')]
+            .filter(element => {
+              const text = element.innerText ?? ''
+              return /Review\s*·\s*turn|Choose the file to review|changed files/iu.test(`${element.getAttribute('aria-label') ?? ''} ${text}`)
+            })
+            .slice(0, 12)
+            .map(element => ({
+              tag: element.tagName,
+              label: element.getAttribute('aria-label'),
+              text: (element.innerText ?? '').replace(/\s+/gu, ' ').slice(0, 600),
+            })))
+          const cardRegion = regions.find(region => /Review\s*·\s*turn|Choose the file to review/iu.test(region.text))
+          if (cardRegion === undefined) {
+            return { cardVisible: false, paths, cardPaths: [], region: null }
+          }
+          const cardPaths = [...new Set([...cardRegion.text.matchAll(/\b(changed2?\.txt)\b/gu)].map(match => match[1]))]
+          return { cardVisible: true, paths, cardPaths, region: cardRegion.text }
         }
         await current.waitForTimeout(200)
       }
-      return { cardVisible: true, paths: [] }
+      return { cardVisible: false, paths: [], cardPaths: [], region: null }
     },
     async 'changed-diff'({ sessionId, seq } = {}) {
       const id = safeText(sessionId, 'changed-diff sessionId', 200)
@@ -885,6 +901,11 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
         }
         return { summaryStatus, summary, diffStatus, diff }
       }, { sessionId: id, seq })
+    },
+    async 'body-text'() {
+      const current = currentPage()
+      const text = await current.evaluate(() => document.body.innerText ?? '')
+      return { text: text.replace(/\s+/gu, ' ').slice(0, 2000) }
     },
     async offline({ marks } = {}) {
       const current = currentPage()
@@ -911,6 +932,15 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
         await sleep(200)
       }
       return { offline: false, observed: false, networkFailure: false }
+    },
+    async 'authenticated-api'() {
+      const access = hostBinding()
+      const cookies = await context.cookies(access.origin)
+      const cookie = cookies.map(item => `${item.name}=${item.value}`).join('; ')
+      assert(cookie !== '', 'the authenticated Browser has no cookie for the official API probe')
+      const status = await httpStatus(`${access.origin}/api/pluginInventory/list`,
+        { cookie, 'content-type': 'application/json' }, 'POST', '{}')
+      return { status, cookiePresent: true }
     },
     async 'http-negatives'() {
       const access = hostBinding()
@@ -949,27 +979,13 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     async observation() {
       return { ...facts }
     },
-    async close() {
-      await closePageAndContext()
-      facts.shellReady = false
-      publish('web-browser-closed')
-      return { closed: true }
-    },
   }
 
   return {
     async action(name, payload = {}) {
       const handler = actions[name]
       assert(handler !== undefined, `WEB_BROWSER_ACTION: unsupported action ${JSON.stringify(name)}`)
-      if (closePromise !== undefined) {
-        const result = await closePromise
-        if (name === 'close') return result
-        throw new Error('WEB_BROWSER_ACTION: the Web Browser page is closed')
-      }
-      if (name === 'close') {
-        if (closePromise === undefined) closePromise = handler(payload)
-        return await closePromise
-      }
+      if (closePromise !== undefined) throw new Error('WEB_BROWSER_ACTION: the Web Browser page is closed')
       return await handler(payload)
     },
     context() {

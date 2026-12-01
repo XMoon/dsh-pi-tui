@@ -335,8 +335,6 @@ export interface SplitProcessClient {
   close(): Promise<SplitProcessClientExitFacts>
   /** Use the existing current-frame safe /exit path, then close. */
   exitGracefully(): Promise<void>
-  /** Write raw terminal key bytes (the legacy real-gesture path). */
-  write(data: string): Promise<void>
   /** Send one declared product signal to the real business Client PID. */
   signal(signal: 'SIGUSR1' | 'SIGUSR2' | 'SIGINT' | 'SIGTERM'): Promise<void>
   /** The ONE declared terminal-owner loss; returns the tagged verified fact. */
@@ -782,7 +780,8 @@ export type WebBrowserAction =
   | { readonly kind: 'authenticated-source-negatives' }
   | { readonly kind: 'observation-marks' }
   | { readonly kind: 'observation' }
-  | { readonly kind: 'close' }
+  | { readonly kind: 'body-text' }
+  | { readonly kind: 'authenticated-api' }
 
 /** The official generated workspace.create result of one qualification Peer. */
 export interface SplitProcessWorkspaceCreateFacts {
@@ -1146,10 +1145,6 @@ class ProcessClient implements SplitProcessClient {
 
   async type(text: string): Promise<void> {
     await this.#scene.clientRequest(this.clientId, 'PROCESS_CLIENT_INPUT', { input: { type: 'type', text } })
-  }
-
-  async write(data: string): Promise<void> {
-    await this.#scene.clientRequest(this.clientId, 'PROCESS_CLIENT_INPUT', { input: { type: 'write', data } })
   }
 
   async paste(text: string): Promise<void> {

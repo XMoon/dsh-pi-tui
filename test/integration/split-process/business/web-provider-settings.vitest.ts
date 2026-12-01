@@ -51,7 +51,7 @@ import {
 } from '../../../support/split-process-web-provider-page.ts'
 
 const SEED_COUNT = 10
-const SEED_BASE_URL = 'http://p3c-user:p3c-masked@127.0.0.1:9/v1/web-search?token=p3c-query'
+const SEED_BASE_URL = 'http://web-user:web-masked@127.0.0.1:9/v1/web-search?token=web-query'
 
 function clientDirectories(scene: SplitProcessScene, label: string): { cwd: string; home: string } {
   const root = join(scene.workDir, 'clients', label)
@@ -96,14 +96,14 @@ async function requestWebProvider(
   mode: 'automatic' | 'custom' | 'observe',
   value?: string,
 ): Promise<Record<string, any>> {
-  const nonce = `p3c-provider-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`
+  const nonce = `web-provider-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`
   writeFileSync(join(root, WEB_PROVIDER_REQUEST_FILE),
     JSON.stringify({ nonce, mode, ...(value === undefined ? {} : { value }) }), { mode: 0o600 })
   return await waitForC1(root, 'f3-web-provider', label, event => event.nonce === nonce)
 }
 
 async function requestOverride(root: string, op: 'set' | 'clear', label: string): Promise<Record<string, any>> {
-  const nonce = `p3c-override-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`
+  const nonce = `web-override-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`
   writeFileSync(join(root, OVERRIDE_REQUEST_FILE), JSON.stringify({ nonce, op }), { mode: 0o600 })
   return await waitForC1(root, 'f3-search-override', label, event => event.nonce === nonce)
 }
@@ -282,7 +282,7 @@ test('web search and fetch settings persist through the real page and official C
     await sleep(500)
     await openWebRow(clientA, ROW.searchAdvanced, 'A search override')
     const overrideDetail = await waitForScreenText(clientA, 'Host YAML:', 'A masked override fact')
-    expect(overrideDetail.includes('p3c-masked') || overrideDetail.includes('p3c-query'),
+    expect(overrideDetail.includes('web-masked') || overrideDetail.includes('web-query'),
       'the page painted the raw override credential/query').toBe(false)
     await openWebRow(clientA, ROW.searchBilling, 'A overridden billing')
     const overridden = await waitForScreenText(clientA, 'Overridden by Host YAML', 'A overridden billing fact')
@@ -298,7 +298,7 @@ test('web search and fetch settings persist through the real page and official C
 
     // ── The real Settings CAS rejects a stale revision ───────────────────
     const stalePath = join(dirname(clientA.recordFile), 'read-authority-request.json')
-    const nonce = `p3c-stale-${String(Date.now())}`
+    const nonce = `web-stale-${String(Date.now())}`
     writeFileSync(stalePath, JSON.stringify({ nonce, op: 'settings-stale-cas', namespace: WEB_API_NS }), { mode: 0o600 })
     await clientA.signal('SIGUSR2')
     const stale = await clientA.waitForRecord(record => record.phase === 'settings-stale-cas',
@@ -306,6 +306,42 @@ test('web search and fetch settings persist through the real page and official C
     expect(stale.firstOk, 'the first CAS mutation was refused').toBe(true)
     expect(stale.secondOk, 'the stale CAS mutation was accepted').toBe(false)
     expect(String(stale.secondMessage), 'the stale CAS did not use the official revision conflict').toMatch(/revision/u)
+
+    // ── The mounted Remote ConfigPort refuses invalid writes (L5) ────────
+    const invalidBefore = {
+      web: namespaceConfig(documentPath, WEB_NS),
+      webApi: namespaceConfig(documentPath, WEB_API_NS),
+    }
+    writeFileSync(stalePath, JSON.stringify({ nonce: `${nonce}-invalid`, op: 'settings-negative-writes' }),
+      { mode: 0o600 })
+    await clientA.signal('SIGUSR2')
+    const invalid = await clientA.waitForRecord(record => record.phase === 'settings-negative-writes',
+      'the official Settings invalid-mutation witness', 120_000)
+    expect(Array.isArray(invalid.attempts), 'the probe reported no invalid attempts').toBe(true)
+    expect((invalid.attempts as Array<Record<string, any>>).map(attempt => attempt.attempt).sort(),
+      'the probe did not exercise every invalid write').toEqual([
+      'count-51',
+      'count-zero',
+      'invalid-fetch-provider',
+      'invalid-search-provider',
+    ])
+    expect((invalid.attempts as Array<Record<string, any>>).every(attempt => attempt.rejected === true),
+      'the mounted Remote ConfigPort accepted an invalid Web mutation').toBe(true)
+    expect(invalid.customRouteSeeded, 'the official custom-route seed was refused').toBe(true)
+    expect((invalid.customRouteRefusal as Record<string, any> | undefined)?.rejected,
+      'the mounted port replaced an official custom provider route').toBe(true)
+    // The L5 probe's custom-route seed is its own real official write (restored
+    // to the default route); the INVALID attempts themselves must persist
+    // nothing: no invalid provider, count or route reaches the profile.
+    const invalidAfter = namespaceConfig(documentPath, WEB_NS)
+    expect(invalidAfter?.searchProvider, 'an invalid Search provider persisted')
+      .toBe(invalidBefore.web?.searchProvider)
+    expect(invalidAfter?.fetchProvider, 'an invalid Fetch provider persisted')
+      .not.toBe('legacy-custom-fetch')
+    expect(invalidAfter?.fetchProvider, 'an invalid Search provider replaced the Fetch provider')
+      .not.toBe('legacy-custom-search')
+    expect(namespaceConfig(documentPath, WEB_API_NS), 'an invalid Web mutation persisted a count/route change')
+      .toEqual(invalidBefore.webApi)
 
     // ── Client A reconnects its real carrier; values do not roll back ────
     const beforeReconnect = await clientA.waitForSurfaceStatus(
@@ -316,6 +352,13 @@ test('web search and fetch settings persist through the real page and official C
     await openWebSettingsPage(clientA, 'A reconnect page')
     await openWebRow(clientA, ROW.count, 'A count after reconnect')
     await waitForCurrentValue(clientA, '11', 'A count after reconnect')
+
+    // The L5 custom-route seed restores the official default route; put the
+    // Fetch API provider back so the remaining Billing/readback rows stay on
+    // their declared route.
+    await openWebRow(clientA, ROW.fetchProvider, 'A fetch provider after L5')
+    await selectCandidate(clientA, 1, 'A fetch provider after L5', FETCH_API_PROVIDER_LABEL)
+    await confirmCandidate(clientA, FETCH_API_PROVIDER_LABEL, 'A fetch provider after L5 write')
 
     // ── Restore the shared baseline and leave no sentinel behind ─────────
     await clientA.press('r')
@@ -339,7 +382,7 @@ test('web search and fetch settings persist through the real page and official C
       readFileSync(documentPath, 'utf8'),
       ...readC1Events(root!).map(event => JSON.stringify(event)),
     ].join('\n')
-    expect(corpus.includes('sk-p3c-sentinel') || /\bsk-[A-Za-z0-9]{8,}/u.test(corpus),
+    expect(corpus.includes('sk-web-sentinel') || /\bsk-[A-Za-z0-9]{8,}/u.test(corpus),
       'the stored credential value leaked into the page, document or diagnostics').toBe(false)
 
     await closeClient(clientA, 'A')
@@ -351,7 +394,7 @@ test('web search and fetch settings persist through the real page and official C
     const restored = await waitForC1(root!, 'f3-credential-restored', 'the credential restore')
     expect(restored.hadPrevious, 'the fixture restored no previous credential').toBe(false)
     const credentials = readFileSync(join(scene.installation.dshHome, '.credentials.yaml'), 'utf8')
-    expect(credentials.includes('sk-p3c-sentinel'), 'the fixture sentinel survived teardown').toBe(false)
+    expect(credentials.includes('sk-web-sentinel'), 'the fixture sentinel survived teardown').toBe(false)
     expect(seed.sentinelDigest, 'the seed carried no sentinel digest').toMatch(/^[0-9a-f]{16}$/u)
   } finally {
     if (clientA !== undefined && !clientA.closed) await closeClient(clientA, 'A cleanup').catch(() => undefined)

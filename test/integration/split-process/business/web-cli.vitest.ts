@@ -82,6 +82,9 @@ test('the installed web cli controls only the authenticated current host and exp
     expect([401, 403], 'the authenticated wrong-Host GET was not refused').toContain(negatives.wrongHostAuthenticated)
     expect([401, 403], 'the authenticated wrong-Origin POST was not refused').toContain(negatives.wrongOriginAuthenticated)
     expect([401, 403], 'the authenticated cross-site POST was not refused').toContain(negatives.crossSiteAuthenticated)
+    expect(negatives.wrongInstance, 'a real authenticated request for a foreign Host instance was admitted').toBe(409)
+    expect(negatives.unknownOp, 'an unknown control op was not a shape refusal').toBe(400)
+    expect(negatives.extraField, 'an extra control field was not a shape refusal').toBe(400)
     expect((await scene.webCli('status')).stdout, 'a refused probe changed the Web state').toBe('web=disabled\n')
 
     // ── Enable through the real CLI on the SAME Host identity ─────────────

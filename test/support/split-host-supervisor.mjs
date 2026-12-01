@@ -100,6 +100,7 @@ const hosts = []
 let activeQualificationClient
 /** Every self-owned one-shot qualification Client, in creation order. */
 const qualificationClients = []
+const workspacePeers = new Set()
 /** Detached Hosts a Scene Client's discovery fallback started, reclaimed by this Supervisor. */
 const fallbackHosts = []
 /** Scratch directories that already existed when the current Host was declared dead. */
@@ -1131,6 +1132,19 @@ async function terminateAllProcessEntries(reason) {
   }
   for (const handle of [...qualificationHelpers].reverse()) {
     await reclaim(handle, `${reason}: ${entryKindLabel(handle)}`)
+  }
+  for (const peer of [...workspacePeers].reverse()) {
+    try {
+      if (!peer.exited) {
+        try { peer.child.kill('SIGKILL') } catch { /* already gone */ }
+        await Promise.race([peer.closePromise ?? Promise.resolve(), sleep(10_000)])
+      }
+      if (!peer.exited) throw new Error(`${reason}: the ${peer.label} did not exit after SIGKILL`)
+    } catch (error) {
+      problems.push({ entryId: null, kind: 'workspace-create-peer', error: boundedErrorText(error) })
+    } finally {
+      workspacePeers.delete(peer)
+    }
   }
   return problems
 }
@@ -5157,8 +5171,8 @@ async function handleStartHost(message) {
         // The fixture seeds the official rc.2 sections and stores the unique
         // non-functional credential through the official services. The endpoint
         // is a loopback-only sentinel; no search request is ever made.
-        env.C1_F3_BASE_URL = 'http://p3c-user:p3c-masked@127.0.0.1:9/v1/web-search?token=p3c-query'
-        env.C1_F3_SECRET = `sk-p3c-sentinel-${randomUUID()}`
+        env.C1_F3_BASE_URL = 'http://web-user:web-masked@127.0.0.1:9/v1/web-search?token=web-query'
+        env.C1_F3_SECRET = `sk-web-sentinel-${randomUUID()}`
         webSettingsSentinelDigest = createHash('sha256').update(env.C1_F3_SECRET).digest('hex').slice(0, 16)
       }
       if (scenario === 'web-workspace-changes') {
@@ -5830,7 +5844,8 @@ const WEB_BROWSER_ACTION_FIELDS = new Map([
   ['authenticated-source-negatives', new Set()],
   ['observation-marks', new Set()],
   ['observation', new Set()],
-  ['close', new Set()],
+  ['body-text', new Set()],
+  ['authenticated-api', new Set()],
 ])
 
 function sceneSessionExists(sessionId) {
@@ -5845,6 +5860,7 @@ function sceneSessionExists(sessionId) {
 }
 
 async function handleWebBrowserAction(message) {
+  assertLifecycleOpen('WEB_BROWSER_ACTION')
   const action = message.action
   if (action === null || typeof action !== 'object' || Array.isArray(action)) {
     throw new Error('WEB_BROWSER_ACTION: action must be an object')
@@ -5947,8 +5963,8 @@ function webCliOpenerStub(origin) {
       '#!/bin/sh',
       'umask 077',
       'url="$1"',
-      'origin="$P3C_WEB_OPEN_ORIGIN"',
-      'log="$P3C_WEB_OPEN_LOG"',
+      'origin="$WEB_OPEN_ORIGIN"',
+      'log="$WEB_OPEN_LOG"',
       'same=0',
       'token=0',
       'single=0',
@@ -6080,8 +6096,8 @@ async function handleWebCli(message) {
   const env = {
     ...scene.installation.base.env,
     PATH: `${opener.bin}:${scene.installation.base.env.PATH ?? process.env.PATH ?? '/usr/bin:/bin'}`,
-    P3C_WEB_OPEN_LOG: opener.log,
-    P3C_WEB_OPEN_ORIGIN: access?.origin ?? '',
+    WEB_OPEN_LOG: opener.log,
+    WEB_OPEN_ORIGIN: access?.origin ?? '',
   }
   const handleResult = await runTrackedOnce(
     scene.installation.dshInvocation,
@@ -6176,6 +6192,18 @@ async function handleWebControlNegatives(message) {
   }
   const wrongHost = await httpStatus(route, { cookie, Host: 'wrong-host.example' })
   const wrongOrigin = await httpStatus(route, { cookie, origin: 'http://wrong-origin.example', 'content-type': 'application/json' }, 'POST', bodyFor('disable'))
+  // A real authenticated request for a FOREIGN Host instance is the legacy
+  // admission negative: it is not a forged cookie and must not dispatch here.
+  const foreignInstance = '22222222-2222-4222-8222-222222222222'
+  const wrongInstance = await httpStatus(route,
+    { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId: foreignInstance, op: 'enable' }))
+  const unknownOp = await httpStatus(route,
+    { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op: 'destroy' }))
+  const extraField = await httpStatus(route,
+    { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op: 'enable', extra: true }))
   const crossSite = await httpStatus(route, {
     cookie,
     'content-type': 'application/json',
@@ -6191,9 +6219,10 @@ async function handleWebControlNegatives(message) {
     ownerState: ownerState ?? null,
     wrongHostAuthenticated: wrongHost,
     wrongOriginAuthenticated: wrongOrigin,
+    wrongInstance,
+    unknownOp,
+    extraField,
     crossSiteAuthenticated: crossSite,
-    anonymousGetBodySafe: true,
-    anonymousPostBodySafe: true,
   }
 }
 
@@ -7205,6 +7234,7 @@ function createPeerRecordStream(child, label) {
   const records = []
   let buffer = ''
   let error
+  let parseError
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', chunk => {
     buffer += chunk
@@ -7215,16 +7245,20 @@ function createPeerRecordStream(child, label) {
       try {
         records.push(JSON.parse(line))
       } catch {
-        throw new Error(`${label}: the Peer emitted a non-JSON record`)
+        parseError = `${label}: the Peer emitted a non-JSON record: ${line.slice(0, 240)}`
       }
     }
   })
   child.stderr.setEncoding('utf8')
   child.stderr.on('data', chunk => { error = `${error ?? ''}${chunk}`.slice(-16_384) })
+  child.stdin.on('error', streamError => {
+    error = `${error ?? ''}stdin: ${streamError instanceof Error ? streamError.message : String(streamError)}`.slice(-16_384)
+  })
   return {
     wait: async (predicate, waitLabel, timeoutMs = 120_000) => {
       const started = Date.now()
       for (;;) {
+        if (parseError !== undefined) throw new Error(parseError)
         const record = records.find(predicate)
         if (record !== undefined) return record
         if (child.exitCode !== null || child.signalCode !== null) {
@@ -7273,17 +7307,25 @@ async function handleWorkspaceCreate(message) {
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
+  const peerLedgerEntry = { child, label: 'WORKSPACE_CREATE Peer', exited: false, closePromise: undefined }
+  workspacePeers.add(peerLedgerEntry)
   const stream = createPeerRecordStream(child, 'WORKSPACE_CREATE Peer')
   let peerExit
   const exited = new Promise(resolveExit => {
     child.on('close', (code, signal) => {
       peerExit = { code, signal }
+      peerLedgerEntry.exited = true
+      workspacePeers.delete(peerLedgerEntry)
       resolveExit(peerExit)
     })
   })
+  peerLedgerEntry.closePromise = exited
   const shutdown = async (reason) => {
-    if (child.exitCode !== null || child.signalCode !== null) return
-    child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`)
+    if (child.exitCode !== null || child.signalCode !== null) {
+      workspacePeers.delete(peerLedgerEntry)
+      return
+    }
+    try { child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`) } catch { /* the exit/kill below owns it */ }
     await Promise.race([exited, sleep(10_000)])
     if (child.exitCode === null && child.signalCode === null) {
       try { child.kill('SIGKILL') } catch { /* already gone */ }
@@ -8122,16 +8164,6 @@ async function handleProcessClientInput(message) {
       throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT submit text must be a string')
     }
     body = () => (input.text === undefined ? handle.terminal.submit() : handle.terminal.submit(input.text))
-  } else if (input.type === 'write') {
-    if (typeof input.data !== 'string' || input.data === ''
-      || Buffer.byteLength(input.data, 'utf8') > 65_536
-      || input.data.includes('\0')) {
-      throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT write requires non-empty UTF-8 data (<= 64KiB) without NUL')
-    }
-    if (typeof handle.terminal.write !== 'function') {
-      throw new Error('PROCESS_CLIENT_INPUT: installed terminal backend does not expose write(data)')
-    }
-    body = () => handle.terminal.write(input.data)
   } else if (input.type === 'paste') {
     if (typeof input.text !== 'string' || input.text.length === 0
       || Buffer.byteLength(input.text, 'utf8') > 65_536
@@ -8143,7 +8175,7 @@ async function handleProcessClientInput(message) {
     }
     body = () => handle.terminal.write(`\x1b[200~${input.text}\x1b[201~`)
   } else {
-    throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT type must be one of type/press/submit/paste/write')
+    throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT type must be one of type/press/submit/paste')
   }
   await withProcessNativeOperation(`client-${String(input.type)}`, handle.clientId, body)
   return { ok: true }
