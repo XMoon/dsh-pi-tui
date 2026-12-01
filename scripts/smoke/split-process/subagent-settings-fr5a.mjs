@@ -212,7 +212,7 @@ export async function runSubagentSettingsFr5A(context) {
     // Whether the shared document-updated event has already refreshed A's mirror
     // or A discovers the revision at Save, the real Settings page refuses the
     // stale intent and the bytes remain B's committed value.
-    await waitForPattern(clientA, /Settings · Agent · Subagent settings[\s\S]*Current: 1 · Unsaved/u,
+    await waitForPattern(clientA, /Settings · Agent · Subagent settings[\s\S]*Last confirmed: 1 · Unsaved/u,
       'FR5-A Client A actual staged frame before its stale save')
     clientA.send('s')
     const aFrame = await waitForPattern(clientA,
