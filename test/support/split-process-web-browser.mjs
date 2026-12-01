@@ -322,9 +322,11 @@ async function waitQuestionSettled(page, key, timeoutMs = 120_000) {
   while (Date.now() < deadline) {
     last = await questionCard(page)
     if (last === null) return null
-    // The observed card is gone or replaced: only that specific card's
-    // settlement is in scope here.
-    if (last.key !== key) return last
+    // Only the observed card's removal or terminal presentation is evidence;
+    // a different card is not this card's settlement.
+    if (last.key !== key) {
+      throw new Error(`the observed question card was replaced by another card (${String(last.key)})`)
+    }
     const answerable = (last.submit !== null && last.submit.disabled === false)
       || last.options.some(option => option.disabled === false)
     // A disabled Submit with still-enabled choices is a pending, answerable
@@ -370,7 +372,9 @@ async function waitApprovalSettled(page, key, timeoutMs = 120_000) {
   while (Date.now() < deadline) {
     last = await approvalCard(page)
     if (last === null) return null
-    if (last.key !== key) return last
+    if (last.key !== key) {
+      throw new Error(`the observed approval card was replaced by another card (${String(last.key)})`)
+    }
     const answerable = last.buttons.some(button => button.disabled === false)
     const terminal = /\b(approved|allowed|denied|rejected|settled|declined)\b/iu.test(last.text)
     // Temporarily disabled buttons are not a terminal card. Require the
