@@ -210,6 +210,7 @@ type NativeAdmissionFailure =
 export interface NativePromptResolutionOptions {
   readonly maxMessages?: number
   readonly pageLimit?: number
+  readonly signal?: AbortSignal
 }
 
 export type NativePromptResolution =
@@ -777,7 +778,6 @@ export interface NativeSession {
   history(options?: NativeHistoryOptions): Promise<NativeReadResult<NativeHistoryPage>>
   subscribe(listener: (result: NativeReadResult<NativeSessionView>) => void): () => void
   prompt(input: NativePromptInput): Promise<NativePromptResult>
-  resolvePrompt(requestId: string, options?: NativePromptResolutionOptions): Promise<NativePromptResolutionResult>
   cancel(): Promise<NativeAdmissionResult<undefined>>
   updateQueue(itemId: string, action: NativeQueueAction): Promise<NativeAdmissionResult<undefined>>
   rename(title: string): Promise<NativeMutationResult<{ readonly title: string; readonly seq: number }>>
@@ -805,6 +805,11 @@ export interface NativeClient {
   waitSession(sessionId: string, options?: NativeWaitOptions): Promise<NativeCancellableReadResult<NativeSessionWaitResult>>
   listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<NativeHistoryPage>>
+  resolvePrompt(
+    sessionId: string,
+    requestId: string,
+    options?: NativePromptResolutionOptions,
+  ): Promise<NativePromptResolutionResult>
   createWorkspace(path: string): Promise<NativeMutationResult<NativeWorkspaceCreateResult>>
   createSession(input?: {
     readonly workspaceId?: string
@@ -1522,6 +1527,136 @@ async function readRootHistory(
       () => state.remote.session.page(historyRequest(target.address, options), admission.signal),
     )
     return finalizeRootRead(state, admission, rootReadCandidate(outcome, historyPageOf))
+  } finally {
+    admission.release()
+  }
+}
+
+/**
+ * One synchronous fast path before the durable scan: borrow the already
+ * retained first-generation binding's accepted echo, or recognize a known
+ * native child that this read does not support. A missing/retired binding is
+ * not an error; it simply has no echo authority and falls through to history.
+ */
+function initialPromptResolution(
+  state: NativeClientState,
+  sessionId: string,
+  requestId: string,
+): NativePromptResolutionResult | undefined {
+  if (isInitialGenerationCurrent(state)) {
+    const binding = state.sessions.binding(sessionId as SessionId)
+    if (binding !== undefined) {
+      let snapshot: SessionSnapshot
+      try {
+        snapshot = binding.session.getSnapshot()
+      } catch {
+        return unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session snapshot is unusable.')
+      }
+      if (snapshot.subagent !== null) {
+        return unsupportedResult('NATIVE_PROMPT_RESOLUTION_SUBAGENT_UNSUPPORTED', 'Prompt resolution is supported only for an ordinary root Session.')
+      }
+      if (snapshot.pendingSubmissions.some(submission => submission.requestId === requestId)) {
+        return { kind: 'accepted', requestId, value: { source: 'accepted-echo', requestId } }
+      }
+      return undefined
+    }
+  }
+  const knownChild = state.sessions.subagentAddress(sessionId as SessionId) !== undefined
+    || state.sessions.list.getSnapshot().byId[sessionId as SessionId]?.origin === 'subagent'
+  if (!knownChild) return undefined
+  if (!isInitialGenerationCurrent(state)) return staleResult()
+  return unsupportedResult('NATIVE_PROMPT_RESOLUTION_SUBAGENT_UNSUPPORTED', 'Prompt resolution is supported only for an ordinary root Session.')
+}
+
+/**
+ * One passive prompt reconciliation. It never opens, retains or activates the
+ * Session: the accepted echo is borrowed from the exact live binding, and the
+ * durable scan is one fixed official history cut bounded by the caller budget.
+ */
+async function resolveRootPrompt(
+  state: NativeClientState,
+  sessionId: string,
+  requestId: string,
+  options: NativePromptResolutionOptions | undefined,
+): Promise<NativePromptResolutionResult> {
+  requireNonEmpty(sessionId, 'sessionId')
+  requireNonEmpty(requestId, 'requestId')
+  const maxMessages = options?.maxMessages ?? 200
+  const pageLimit = options?.pageLimit ?? 20
+  validateHistoryOptions({ maxMessages })
+  if (!Number.isSafeInteger(pageLimit) || pageLimit <= 0) {
+    throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'pageLimit is invalid')
+  }
+  const admission = admitRootRead(state, options?.signal)
+  if ('kind' in admission) return asPromptResolutionFailure(admission, requestId)
+  try {
+    const immediate = initialPromptResolution(state, sessionId, requestId)
+    if (immediate !== undefined) return rootReadInterruption(state, admission) ?? immediate
+    const pages: NativeSessionEvent[][] = []
+    let throughSeq: number | undefined
+    let beforeSeq: number | undefined
+    for (let pageNumber = 0; pageNumber < pageLimit; pageNumber += 1) {
+      const interrupted = rootReadInterruption(state, admission)
+      if (interrupted !== undefined) return interrupted
+      const page = rootReadCandidate(
+        await awaitRootRead(
+          admission,
+          () => state.remote.session.page(historyRequest(ordinaryAddress(sessionId), {
+            maxMessages,
+            ...throughSeq === undefined ? {} : { throughSeq },
+            ...beforeSeq === undefined ? {} : { beforeSeq },
+          }), admission.signal),
+        ),
+        historyPageOf,
+      )
+      if (page.kind !== 'ok') {
+        const failure = rootReadInterruption(state, admission) ?? page
+        return failure.kind === 'rejected'
+          ? { kind: 'unknown', requestId, code: failure.code, message: failure.message }
+          : failure
+      }
+      const interruptedAfterRead = rootReadInterruption(state, admission)
+      if (interruptedAfterRead !== undefined) return interruptedAfterRead
+      const history = page.value
+      pages.push(history.records.filter(entry => entry.type === 'event').map(entry => entry.event))
+      throughSeq ??= history.cursor
+      if (!history.hasMore) {
+        const events = pages.slice().reverse().flat()
+        let resolution: NativePromptResolution | undefined
+        try {
+          resolution = promptResolutionOf(events, requestId)
+        } catch {
+          return asPromptResolutionFailure(unavailableResult('NATIVE_INVALID_RESPONSE', 'The official prompt evidence is unusable.'), requestId)
+        }
+        const candidate: NativePromptResolutionResult = resolution === undefined
+          ? {
+              kind: 'unknown',
+              requestId,
+              code: 'NATIVE_PROMPT_NOT_OBSERVED',
+              message: 'The complete fixed Session cut contains no positive evidence for this request.',
+            }
+          : { kind: 'accepted', requestId, value: resolution }
+        return rootReadInterruption(state, admission) ?? candidate
+      }
+      const first = history.records[0]
+      if (first?.type !== 'event') {
+        return rootReadInterruption(state, admission)
+          ?? asPromptResolutionFailure(unavailableResult('NATIVE_PROMPT_HISTORY_STALLED', 'The official history did not advance while resolving the prompt.'), requestId)
+      }
+      const next = first.event.seq
+      if (next <= 0 || (beforeSeq !== undefined && next >= beforeSeq)) {
+        return rootReadInterruption(state, admission)
+          ?? asPromptResolutionFailure(unavailableResult('NATIVE_PROMPT_HISTORY_STALLED', 'The official history did not advance while resolving the prompt.'), requestId)
+      }
+      beforeSeq = next
+    }
+    const incomplete: NativePromptResolutionResult = {
+      kind: 'unknown',
+      requestId,
+      code: 'NATIVE_PROMPT_HISTORY_INCOMPLETE',
+      message: 'The bounded history scan ended before the fixed Session cut was complete.',
+    }
+    return rootReadInterruption(state, admission) ?? incomplete
   } finally {
     admission.release()
   }
@@ -2572,93 +2707,6 @@ class OwnedNativeSession implements NativeSession {
         if (!dispatched) submission.abandon()
       }
     })())
-  }
-
-  async resolvePrompt(requestId: string, options?: NativePromptResolutionOptions): Promise<NativePromptResolutionResult> {
-    requireNonEmpty(requestId, 'requestId')
-    const maxMessages = options?.maxMessages ?? 200
-    const pageLimit = options?.pageLimit ?? 20
-    validateHistoryOptions({ maxMessages })
-    if (!Number.isSafeInteger(pageLimit) || pageLimit <= 0) {
-      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'pageLimit is invalid')
-    }
-    const admission = this.admission()
-    if ('kind' in admission) return asPromptResolutionFailure(admission, requestId)
-    const operation = (async (): Promise<NativePromptResolutionResult> => {
-      try {
-        const snapshot = this.binding.session.getSnapshot()
-        if (snapshot.subagent !== null) {
-          return asPromptResolutionFailure(unsupportedResult('NATIVE_PROMPT_RESOLUTION_SUBAGENT_UNSUPPORTED', 'Prompt resolution is supported only for an ordinary root Session.'), requestId)
-        }
-        if (snapshot.pendingSubmissions.some(submission => submission.requestId === requestId)) {
-          return { kind: 'accepted', requestId, value: { source: 'accepted-echo', requestId } }
-        }
-      } catch {
-        return asPromptResolutionFailure(unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session snapshot is unusable.'), requestId)
-      }
-      const pages: NativeSessionEvent[][] = []
-      let throughSeq: number | undefined
-      let beforeSeq: number | undefined
-      for (let pageNumber = 0; pageNumber < pageLimit; pageNumber += 1) {
-        const interrupted = this.recheck(admission.generation)
-        if (interrupted !== undefined) return asPromptResolutionFailure(interrupted, requestId)
-        const page = await readHistory(this.state, historyRequest(ordinaryAddress(this.sessionId), {
-          maxMessages,
-          ...throughSeq === undefined ? {} : { throughSeq },
-          ...beforeSeq === undefined ? {} : { beforeSeq },
-        }), admission.signal)
-        if (page.kind !== 'ok') {
-          const failure = this.recheck(admission.generation) ?? page
-          return failure.kind === 'rejected'
-            ? { kind: 'unknown', requestId, code: failure.code, message: failure.message }
-            : asPromptResolutionFailure(failure, requestId)
-        }
-        const interruptedAfterRead = this.recheck(admission.generation)
-        if (interruptedAfterRead !== undefined) return asPromptResolutionFailure(interruptedAfterRead, requestId)
-        const pageEvents: NativeSessionEvent[] = []
-        for (const entry of page.value.records) {
-          if (entry.type === 'event') pageEvents.push(entry.event)
-        }
-        pages.push(pageEvents)
-        throughSeq ??= page.value.cursor
-        if (!page.value.hasMore) {
-          const events = pages.slice().reverse().flat()
-          let resolution: NativePromptResolution | undefined
-          try {
-            resolution = promptResolutionOf(events, requestId)
-          } catch {
-            return asPromptResolutionFailure(unavailableResult('NATIVE_INVALID_RESPONSE', 'The official prompt evidence is unusable.'), requestId)
-          }
-          if (resolution === undefined) {
-            return {
-              kind: 'unknown',
-              requestId,
-              code: 'NATIVE_PROMPT_NOT_OBSERVED',
-              message: 'The complete fixed Session cut contains no positive evidence for this request.',
-            }
-          }
-          const interruptedBeforePublish = this.recheck(admission.generation)
-          if (interruptedBeforePublish !== undefined) return asPromptResolutionFailure(interruptedBeforePublish, requestId)
-          return { kind: 'accepted', requestId, value: resolution }
-        }
-        const first = page.value.records[0]
-        if (first?.type !== 'event') {
-          return asPromptResolutionFailure(unavailableResult('NATIVE_PROMPT_HISTORY_STALLED', 'The official history did not advance while resolving the prompt.'), requestId)
-        }
-        const next = first.event.seq
-        if (next <= 0 || (beforeSeq !== undefined && next >= beforeSeq)) {
-          return asPromptResolutionFailure(unavailableResult('NATIVE_PROMPT_HISTORY_STALLED', 'The official history did not advance while resolving the prompt.'), requestId)
-        }
-        beforeSeq = next
-      }
-      return {
-        kind: 'unknown',
-        requestId,
-        code: 'NATIVE_PROMPT_HISTORY_INCOMPLETE',
-        message: 'The bounded history scan ended before the fixed Session cut was complete.',
-      }
-    })()
-    return await this.track(operation)
   }
 
   async cancel(): Promise<NativeAdmissionResult<undefined>> {
@@ -3838,6 +3886,10 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         isClosed: () => activeState.closed,
       }, error => readFailure(error, false))),
       readSession: (sessionId, options) => trackClientOperation(activeState, readRootHistory(activeState, sessionId, options)),
+      resolvePrompt: (sessionId, requestId, options) => trackClientOperation(
+        activeState,
+        resolveRootPrompt(activeState, sessionId, requestId, options),
+      ),
       createWorkspace: path => trackClientOperation(activeState, (async () => {
         requireNonEmpty(path, 'path')
         if (!isAbsolute(path)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'workspace path must be absolute')

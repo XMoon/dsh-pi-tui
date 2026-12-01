@@ -29,6 +29,7 @@ import type {
   NativePermissionCatalog,
   NativePresetRoster,
   NativePromptInput,
+  NativePromptResolution,
   NativePromptResolutionOptions,
   NativePromptResolutionResult,
   NativePromptResult,
@@ -88,6 +89,11 @@ const _clientShape: AssertAssignable<NativeClient, {
   waitSession(sessionId: string, options?: NativeWaitOptions): Promise<NativeCancellableReadResult<NativeSessionWaitResult>>
   listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<unknown>>
+  resolvePrompt(
+    sessionId: string,
+    requestId: string,
+    options?: NativePromptResolutionOptions,
+  ): Promise<NativePromptResolutionResult>
   createWorkspace(path: string): Promise<NativeMutationResult<unknown>>
   createSession(input?: { readonly workspaceId?: string; readonly sessionId?: string; readonly agentPreset?: string }): Promise<NativeCreateResult>
   openSession(sessionId: string): Promise<NativeOpenResult>
@@ -103,7 +109,6 @@ const _sessionShape: AssertAssignable<NativeSession, {
   history(): Promise<NativeReadResult<unknown>>
   subscribe(listener: (result: NativeReadResult<unknown>) => void): () => void
   prompt(input: NativePromptInput): Promise<NativePromptResult>
-  resolvePrompt(requestId: string, options?: NativePromptResolutionOptions): Promise<NativePromptResolutionResult>
   cancel(): Promise<NativeAdmissionResult<undefined>>
   updateQueue(itemId: string, action: { readonly kind: 'remove' }): Promise<NativeAdmissionResult<undefined>>
   rename(title: string): Promise<NativeMutationResult<{ readonly title: string; readonly seq: number }>>
@@ -280,7 +285,17 @@ const _configurationShape: AssertAssignable<NativeSessionConfiguration, {
 const _promptResolutionOptionsShape: AssertAssignable<NativePromptResolutionOptions, {
   readonly maxMessages?: number
   readonly pageLimit?: number
+  readonly signal?: AbortSignal
 }> = true
+const _promptResolutionAcceptedCorrelation: AssertAssignable<
+  Extract<NativePromptResolutionResult, { readonly kind: 'accepted' }>,
+  { readonly requestId: string; readonly value: NativePromptResolution }
+> = true
+const _promptResolutionUnknownCorrelation: AssertAssignable<
+  Extract<NativePromptResolutionResult, { readonly kind: 'unknown' }>,
+  { readonly requestId: string; readonly code: string; readonly message: string }
+> = true
+const _sessionResolvePromptRemoved: AssertEqual<'resolvePrompt' extends keyof NativeSession ? true : false, false> = true
 const _promptResolutionResultShape: AssertAssignable<NativePromptResolutionResult, {
   readonly kind: 'accepted' | 'unknown' | 'not-dispatched' | 'rejected' | 'unsupported' | 'unavailable' | 'stale' | 'closed'
   readonly requestId?: string
@@ -419,6 +434,9 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_waitResultShape)
   assert.ok(_configurationShape)
   assert.ok(_promptResolutionOptionsShape)
+  assert.ok(_promptResolutionAcceptedCorrelation)
+  assert.ok(_promptResolutionUnknownCorrelation)
+  assert.ok(_sessionResolvePromptRemoved)
   assert.ok(_promptResolutionResultShape)
   assert.ok(_questionShape)
   assert.ok(_questionHasNoPrompt)
