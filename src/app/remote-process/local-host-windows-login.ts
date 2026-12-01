@@ -262,7 +262,7 @@ try {
     'uninstall' {
       $observed = Get-ExactTask ([string]$payload.taskName)
       if (-not $observed.present) {
-        if ($observed.hresult -eq '0x80070002') { Emit ([ordered]@{ kind = 'absent' }) }
+        if ($observed.hresult -eq '0x80070002') { Emit ([ordered]@{ kind = 'absent'; hresult = $observed.hresult; outerHresult = $observed.outerHresult; innerHresult = $observed.innerHresult }) }
         else { Emit ([ordered]@{ kind = 'error'; phase = 'get-task'; hresult = $observed.hresult }) }
         exit 0
       }
@@ -272,7 +272,7 @@ try {
       if ($before.state -ne 1 -and $before.state -ne 3) { Emit ([ordered]@{ kind = 'busy'; identity = $before }); exit 0 }
       $recheck = Get-ExactTask ([string]$payload.taskName)
       if (-not $recheck.present) {
-        if ($recheck.hresult -eq '0x80070002') { Emit ([ordered]@{ kind = 'absent' }) }
+        if ($recheck.hresult -eq '0x80070002') { Emit ([ordered]@{ kind = 'absent'; hresult = $recheck.hresult; outerHresult = $recheck.outerHresult; innerHresult = $recheck.innerHresult }) }
         else { Emit ([ordered]@{ kind = 'error'; phase = 'recheck'; hresult = $recheck.hresult }) }
         exit 0
       }

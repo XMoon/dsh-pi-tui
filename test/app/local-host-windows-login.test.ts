@@ -314,6 +314,11 @@ test('uninstall is idempotent for exact absence and deletes only an owned idle t
     assert.equal(result.kind, 'os-failure', 'a non-exact absence must not be treated as an idempotent uninstall')
   }
   {
+    const fake = deps(fx, [exited({ kind: 'absent' })])
+    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    assert.equal(result.kind, 'os-failure', 'a missing absence HRESULT must not be treated as success')
+  }
+  {
     const fake = deps(fx, [exited({ kind: 'deleted', identity: identity(fx) })])
     const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
     assert.deepEqual(result, { kind: 'deleted' })
