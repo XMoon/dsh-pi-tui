@@ -195,7 +195,7 @@ export async function runReadAuthority(context) {
       const activity = await waitProbe(clientA, activityNonce,
         record => record.phase === 'activity-result', 'UA activity observation result', 60_000)
       const counters = activity.counters ?? {}
-      assert.equal(counters.state, 0,
+      assert(counters.state === 0,
         `UA the initial generation must not run state recovery: ${JSON.stringify(counters)}`)
       assert(typeof counters.projections === 'number' && counters.projections >= 1,
         `UA the observation never exact-read an already-bound row: ${JSON.stringify(counters)}`)
@@ -213,11 +213,11 @@ export async function runReadAuthority(context) {
       const xFacts = activitySnapshots
         .map(snapshot => (snapshot.facts ?? []).find(fact => fact.sessionId === sessionX))
         .filter(fact => fact !== undefined)
-      assert.ok(xFacts.every(fact => fact.pendingKinds === undefined
+      assert(xFacts.every(fact => fact.pendingKinds === undefined
         && !(Array.isArray(fact.continuedQuestionCallIds) && fact.continuedQuestionCallIds.length > 0)
         && fact.attention === 'unknown'),
         `UA the incremental probe fabricated a pending/continued fact without the root token: ${JSON.stringify(xFacts)}`)
-      assert.equal(xFacts.find(fact => fact.sessionId === sessionX)?.running, true,
+      assert(xFacts.find(fact => fact.sessionId === sessionX)?.running === true,
         'UA the official list still owns X running truth')
       assert(typeof rosterSnapshot.rosterRevision === 'number'
         && typeof rosterSnapshot.revision === 'number',
@@ -639,12 +639,12 @@ export async function runReadAuthority(context) {
           (record.facts ?? []).some(entry => entry.sessionId === sessionX))
         assert(activitySnap !== undefined,
           `UA cold incremental observation published no row: ${JSON.stringify(activityResult.counters)}`)
-        assert.equal(activityResult.counters?.state, 0,
+        assert(activityResult.counters?.state === 0,
           `UA cold observation dispatched state: ${JSON.stringify(activityResult.counters)}`)
-        assert.equal(activityResult.counters?.projections, 0,
+        assert(activityResult.counters?.projections === 0,
           `UA cold observation dispatched projections: ${JSON.stringify(activityResult.counters)}`)
         const coldFact = activitySnap.facts.find(entry => entry.sessionId === sessionX)
-        assert.equal(coldFact.continuedQuestionCallIds, undefined,
+        assert(coldFact.continuedQuestionCallIds === undefined,
           'UA cold observation fabricated a continued candidate')
         trace('ua-05c', {
           oldHostPid: hostBefore.hostPid,
