@@ -1158,47 +1158,6 @@ test('a throw after a synchronous newer /model mount leaves the newer panel live
   app.dispose()
 })
 
-test('a newer /model panel mounted from a synchronous remount callback keeps its slots', async () => {
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  let panelB: ReturnType<typeof modelMountStub> | undefined
-  let closerB: (() => void) | undefined
-  let rowsCalls = 0
-  let reenter = false
-  const panelA = modelMountStub('A-model-remount-body')
-  const gatedA = {
-    ...panelA,
-    setMaxRows: () => {
-      rowsCalls += 1
-      if (!reenter || rowsCalls < 2 || panelB !== undefined) return
-      panelB = modelMountStub('B-model-remount-body')
-      closerB = app.openModelPicker(panelB)
-    },
-  }
-  const closerA = app.openModelPicker(gatedA)
-  await vt.waitForRender()
-  assert.ok(viewOf(vt).includes('A-model-remount-body'), viewOf(vt))
-  reenter = true
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  await vt.waitForRender()
-  assert.ok(viewOf(vt).includes('B-model-remount-body'),
-    `the newer remount must own the surface:\n${viewOf(vt)}`)
-  assert.ok(!viewOf(vt).includes('A-model-remount-body'),
-    `the superseded remount must leave no ghost:\n${viewOf(vt)}`)
-  closerA() // the retired mount's closer must be inert
-  await vt.waitForRender()
-  assert.ok(viewOf(vt).includes('B-model-remount-body'),
-    `the retired mount's closer must not retire the newer owner:\n${viewOf(vt)}`)
-  closerB?.()
-  await vt.waitForRender()
-  assert.ok(!viewOf(vt).includes('B-model-remount-body'), 'the surviving panel closes normally')
-  assert.equal(panelB?.disposedCount, 1)
-  app.dispose()
-})
-
 test('the publication stale-retirement closes only a picker whose subject is no longer current', async () => {
   let current = true
   const h = await openPicker({

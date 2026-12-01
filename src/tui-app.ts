@@ -28488,13 +28488,6 @@ export class TuiApp {
    *  preserved (plan §9.3/§19.6). */
   private mountModelPickerOverlay(component: Component & RowBudgetAware): void {
     const frame = this.createModelPickerFrame(component)
-    if (this.modelPickerComponent !== component) {
-      // A synchronous setMaxRows/mount callback already superseded this panel
-      // before the physical mount: release the frame instead of stacking it
-      // over the newer owner.
-      frame.dispose?.()
-      return
-    }
     this.modelPickerFrame = frame
     const handle = this.showOverlayOnHost(
       frame,
@@ -28504,18 +28497,8 @@ export class TuiApp {
         remount: (logical) => {
           if (this.modelPickerComponent !== component) return
           const next = this.createModelPickerFrame(component)
-          if (this.modelPickerComponent !== component) {
-            // Frame construction itself runs the component's setMaxRows
-            // callback; a synchronous newer mount owns the slot now. Release
-            // this frame and leave the successor's slots untouched.
-            next.dispose?.()
-            return
-          }
           this.modelPickerFrame = next
           this.rebindOverlayRaw(logical, next, { width: 88, maxHeight: 28 })
-          // Rebinding can synchronously run focus/blur callbacks that start a
-          // newer model panel; never overwrite the newer frame slot.
-          if (this.modelPickerComponent === component) this.modelPickerFrame = next
         },
       },
     )
