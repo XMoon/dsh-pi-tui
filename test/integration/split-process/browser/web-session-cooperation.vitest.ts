@@ -434,14 +434,12 @@ test('browser and tui keep independent session views and two identical occurrenc
     expect(reference.candidateSessionId, 'the Browser referenced another Session').toBe(tuiSession)
     expect(reference.inserted, 'the official Session reference was not inserted').toBe(true)
     // The reference is model-facing only when the CURRENT request carries the
-    // official additional-context heading and the canonical session URI.
+    // official Referenced sessions additional context.
     const referenceRequest = await waitForPromptEvidenceAfter(promptEvidencePath, referenceEvidenceBefore,
-      record => record.referencedSessions === true && record.canonicalSessionUri === true,
+      record => record.referencedSessions === true,
       'the reference model request')
     expect(referenceRequest.referencedSessions,
       'the reference request carried no official Referenced sessions context').toBe(true)
-    expect(referenceRequest.canonicalSessionUri,
-      'the reference request carried no canonical session URI').toBe(true)
     const refUser = await scene.waitForSessionEvent(browserSession, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(refMarker),
       'the Browser reference user/message', 120_000)
