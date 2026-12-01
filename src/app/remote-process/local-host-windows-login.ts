@@ -245,7 +245,6 @@ try {
       $committed = $true
       try {
         $registered = $folder.RegisterTaskDefinition([string]$payload.taskName, $definition, 2, $account, $null, 3, $null)
-        Emit ([ordered]@{ kind = 'created'; identity = (Get-Identity $registered) })
       } catch {
         $hr = ActualHResult $_.Exception
         $hresult = $hr.hresult
@@ -259,6 +258,7 @@ try {
         }
         exit 0
       }
+      Emit ([ordered]@{ kind = 'created'; identity = (Get-Identity $registered) })
     }
     'uninstall' {
       $observed = Get-ExactTask ([string]$payload.taskName)
@@ -334,7 +334,8 @@ export const runWindowsPowerShell: WindowsPowerShellRunner = async (executable, 
     return { kind: 'spawn-error', error: error as NodeJS.ErrnoException }
   }
   return await new Promise<WindowsPowerShellResult>(resolve => {
-    execFile(executable, [...args], {
+    let child: ReturnType<typeof execFile> | undefined
+    child = execFile(executable, [...args], {
       timeout: WINDOWS_LOGIN_TIMEOUT_MS,
       maxBuffer: WINDOWS_LOGIN_MAX_OUTPUT_BYTES,
       encoding: 'utf8',
@@ -354,7 +355,7 @@ export const runWindowsPowerShell: WindowsPowerShellRunner = async (executable, 
           resolve({ kind: 'exited', code: failure.code, stdout: String(stdout), stderr: String(stderr) })
           return
         }
-        if (typeof failure.code === 'string') {
+        if (child?.pid === undefined) {
           resolve({ kind: 'spawn-error', error: failure })
           return
         }

@@ -23,6 +23,7 @@ import {
   buildWindowsLoginTaskName,
   createWindowsLoginTask,
   inspectWindowsLoginTask,
+  runWindowsPowerShell,
   uninstallWindowsLoginTask,
   type WindowsLoginProfile,
   type WindowsLoginTaskIdentity,
@@ -137,6 +138,15 @@ function withDeps(fx: Fixture, fake: ReturnType<typeof deps>) {
     systemPowerShell: fx.systemPowerShell,
   }
 }
+
+test('the real runner distinguishes a definite spawn failure from a launched exit', async t => {
+  const fx = fixture(t)
+  const failed = await runWindowsPowerShell(fx.systemPowerShell, [])
+  assert.equal(failed.kind, 'spawn-error', 'a regular but non-executable file must not count as a spawned process')
+  const launched = await runWindowsPowerShell(process.execPath, ['-e', 'process.exit(7)'])
+  assert.equal(launched.kind, 'exited')
+  if (launched.kind === 'exited') assert.equal(launched.code, 7)
+})
 
 test('windows login task name and description are deterministic full-scope metadata', t => {
   const fx = fixture(t)
