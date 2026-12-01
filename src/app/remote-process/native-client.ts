@@ -36,6 +36,7 @@ import type { MountedRemoteClientDomains, MountedRemoteClientDomainPrerequisites
 import type { InstalledLocalClientTransport, LocalClientTransport, LocalTransportStatus } from './local-transport.ts'
 import type { LocalInstanceRecord } from './local-discovery.ts'
 import type { PiTuiSessionPolicyNamespace } from '../../runtime/remote/pi-tui-session-policy-contract.ts'
+import type { SessionPolicyRead } from '../../runtime/session-policy-port.ts'
 import type { RemoteConnectionGenerationSource } from '../../runtime/remote/session-reader-remote.ts'
 import type { RemoteFileReceiptUploader } from '../../runtime/remote/file-upload-remote.ts'
 import type { RemoteWriteFailure } from '../../runtime/remote/write-failure.ts'
@@ -1168,22 +1169,19 @@ function rootReadInterruption(state: NativeClientState, admission: RootReadAdmis
   return undefined
 }
 
-async function settleRootRemote<T>(
-  state: NativeClientState,
+/** One official unary result, or the transport failure that replaced it. */
+type RootRemoteOutcome<T> = RemoteResult<T> | NativeReadFailure
+
+/** Await one official unary read without publishing it. */
+async function awaitRootRead<T>(
   admission: RootReadAdmission,
   call: () => Promise<RemoteResult<T>>,
-): Promise<RootReadValue<T>> {
-  let result: RemoteResult<T>
+): Promise<RootRemoteOutcome<T>> {
   try {
-    result = await call()
+    return await call()
   } catch (error) {
-    const interrupted = rootReadInterruption(state, admission)
-    return interrupted ?? readFailure(error, false)
+    return readFailure(error, false)
   }
-  const interrupted = rootReadInterruption(state, admission)
-  if (interrupted !== undefined) return interrupted
-  if (!result.ok) return readFailure(result.error, true)
-  return { kind: 'ok', value: result.value }
 }
 
 function mapRootValue<T, U>(result: RootReadValue<T>, map: (value: T) => U): RootReadValue<U> {
@@ -1195,13 +1193,20 @@ function mapRootValue<T, U>(result: RootReadValue<T>, map: (value: T) => U): Roo
   }
 }
 
-async function settleRootRead<T, U>(
-  state: NativeClientState,
-  admission: RootReadAdmission,
-  call: () => Promise<RemoteResult<T>>,
-  map: (value: T) => U,
-): Promise<RootReadValue<U>> {
-  return mapRootValue(await settleRootRemote(state, admission, call), map)
+/** Convert one already-awaited official unary result, including its mapping. */
+function rootReadCandidate<T, U>(outcome: RootRemoteOutcome<T>, map: (value: T) => U): RootReadValue<U> {
+  if (!('ok' in outcome)) return outcome
+  if (!outcome.ok) return readFailure(outcome.error, true)
+  return mapRootValue({ kind: 'ok', value: outcome.value }, map)
+}
+
+/**
+ * The owning read's final publication boundary. This MUST stay the last
+ * synchronous step before the owning read returns: conversion happened first,
+ * and no await may follow the check.
+ */
+function finalizeRootRead<T>(state: NativeClientState, admission: RootReadAdmission, candidate: RootReadValue<T>): RootReadValue<T> {
+  return rootReadInterruption(state, admission) ?? candidate
 }
 
 async function settleWrite<T, U>(
@@ -1512,12 +1517,11 @@ async function readRootHistory(
     return target
   }
   try {
-    return await settleRootRead(
-      state,
+    const outcome = await awaitRootRead(
       admission,
       () => state.remote.session.page(historyRequest(target.address, options), admission.signal),
-      historyPageOf,
     )
+    return finalizeRootRead(state, admission, rootReadCandidate(outcome, historyPageOf))
   } finally {
     admission.release()
   }
@@ -1627,12 +1631,11 @@ async function readRootSessionState(
   const admission = admitRootRead(state, signal)
   if ('kind' in admission) return admission
   try {
-    return await settleRootRead(
-      state,
+    const outcome = await awaitRootRead(
       admission,
       () => state.remote.session.state({ sessionId: sessionId as SessionId }, admission.signal),
-      sessionStateOf,
     )
+    return finalizeRootRead(state, admission, rootReadCandidate(outcome, sessionStateOf))
   } finally {
     admission.release()
   }
@@ -1647,8 +1650,7 @@ async function readRootSessionWait(
   const admission = admitRootRead(state, options?.signal)
   if ('kind' in admission) return admission
   try {
-    return await settleRootRead(
-      state,
+    const outcome = await awaitRootRead(
       admission,
       () => state.remote.session.wait({
         sessionId: sessionId as SessionId,
@@ -1656,8 +1658,8 @@ async function readRootSessionWait(
         ...options?.afterSeq === undefined ? {} : { afterSeq: options.afterSeq },
         ...options?.maxMessages === undefined ? {} : { maxMessages: options.maxMessages },
       }, admission.signal),
-      sessionWaitValueOf,
     )
+    return finalizeRootRead(state, admission, rootReadCandidate(outcome, sessionWaitValueOf))
   } finally {
     admission.release()
   }
@@ -1672,12 +1674,11 @@ async function readRootSessionSearch(
   const admission = admitRootRead(state, signal)
   if ('kind' in admission) return admission
   try {
-    return await settleRootRead(
-      state,
+    const outcome = await awaitRootRead(
       admission,
       () => state.remote.session.search({ query }, admission.signal),
-      sessionSearchResultOf,
     )
+    return finalizeRootRead(state, admission, rootReadCandidate(outcome, sessionSearchResultOf))
   } finally {
     admission.release()
   }
@@ -1692,23 +1693,30 @@ async function readRootConfiguration(
   const admission = admitRootRead(state, signal)
   if ('kind' in admission) return admission
   try {
-    const result = await settleRootRemote(
-      state,
+    const outcome = await awaitRootRead(
       admission,
       () => state.remote.session.projections({ sessionId: sessionId as SessionId }, admission.signal),
     )
-    if (result.kind !== 'ok') return result
-    if (result.value === null) {
-      return unavailableResult('NATIVE_PROJECTIONS_ABSENT', 'No exact Session projection baseline exists.')
-    }
-    const values = sequencedConfigurationValues(result.value)
-    if (values === undefined) {
-      return unavailableResult('NATIVE_PROJECTIONS_MIGRATION_REQUIRED', 'The Session projections require migration; cached hints are not current values.')
-    }
-    return mapRootValue({ kind: 'ok', value: values }, configurationOf)
+    return finalizeRootRead(state, admission, configurationCandidate(outcome))
   } finally {
     admission.release()
   }
+}
+
+/** Convert the exact projection response without ever falling back to hints. */
+function configurationCandidate(
+  outcome: RootRemoteOutcome<SessionProjectionsValue>,
+): RootReadValue<NativeSessionConfiguration> {
+  if (!('ok' in outcome)) return outcome
+  if (!outcome.ok) return readFailure(outcome.error, true)
+  if (outcome.value === null) {
+    return unavailableResult('NATIVE_PROJECTIONS_ABSENT', 'No exact Session projection baseline exists.')
+  }
+  const values = sequencedConfigurationValues(outcome.value)
+  if (values === undefined) {
+    return unavailableResult('NATIVE_PROJECTIONS_MIGRATION_REQUIRED', 'The Session projections require migration; cached hints are not current values.')
+  }
+  return mapRootValue({ kind: 'ok', value: values }, configurationOf)
 }
 
 async function readRootSessionPolicy(
@@ -1724,20 +1732,28 @@ async function readRootSessionPolicy(
     if (namespace === undefined) {
       return unsupportedResult('NATIVE_SESSION_POLICY_UNAVAILABLE', 'The Host does not expose the optional Session policy read.')
     }
-    const result = await settleRootRemote(state, admission, () => namespace.read(sessionId, admission.signal))
-    if (result.kind !== 'ok') {
-      return result.kind === 'rejected' && result.code === 'gateway/invocation-unavailable'
-        ? unsupportedResult(result.code, 'The Host does not expose the optional Session policy read.')
-        : result
-    }
-    const policy = result.value
-    if (policy.kind === 'unavailable') {
-      return unavailableResult('NATIVE_SESSION_NOT_LIVE', 'No live Agent exists for this Session.')
-    }
-    return { kind: 'ok', value: policy }
+    const outcome = await awaitRootRead(admission, () => namespace.read(sessionId, admission.signal))
+    return finalizeRootRead(state, admission, policyCandidate(outcome))
   } finally {
     admission.release()
   }
+}
+
+/** Convert the optional live policy response without inventing a default. */
+function policyCandidate(
+  outcome: RootRemoteOutcome<SessionPolicyRead>,
+): RootReadValue<NativeSessionPolicyRead> {
+  if (!('ok' in outcome)) return outcome
+  if (!outcome.ok) {
+    const failure = readFailure(outcome.error, true)
+    return failure.kind === 'rejected' && failure.code === 'gateway/invocation-unavailable'
+      ? unsupportedResult(failure.code, 'The Host does not expose the optional Session policy read.')
+      : failure
+  }
+  if (outcome.value.kind === 'unavailable') {
+    return unavailableResult('NATIVE_SESSION_NOT_LIVE', 'No live Agent exists for this Session.')
+  }
+  return { kind: 'ok', value: outcome.value }
 }
 
 function sessionSummaryOf(row: SessionListRow): NativeSessionSummary {
@@ -3802,12 +3818,11 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         const admission = admitRootRead(activeState, options?.signal)
         if ('kind' in admission) return admission
         try {
-          return await settleRootRead(
-            activeState,
+          const outcome = await awaitRootRead(
             admission,
             () => activeState.remote.session.list({}, admission.signal),
-            value => value.items.map(sessionSummaryOf),
           )
+          return finalizeRootRead(activeState, admission, rootReadCandidate(outcome, value => value.items.map(sessionSummaryOf)))
         } finally {
           admission.release()
         }

@@ -1068,6 +1068,46 @@ test('qualifies the installed Native Client business and interaction paths', { t
           }
         }
 
+        // Final-publication ordering control: the official unary result has
+        // already arrived, and invalidation happens during the final
+        // synchronous conversion. No earlier success may be published.
+        {
+          const dispatch = originalFetch
+          const abort = new AbortController()
+          let fired = false
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) !== 'session/projections') return await dispatch(input, init)
+            const response = await dispatch(input, init)
+            const parsed: any = await response.json()
+            const value = parsed?.result?.value
+            if (value !== null && typeof value === 'object' && value.kind === 'sequenced'
+              && value.values !== null && typeof value.values === 'object'
+              && Object.hasOwn(value.values, 'modelSelection')) {
+              value.values = new Proxy(value.values, {
+                get(target, property, receiver) {
+                  if (property === 'modelSelection' && !fired) {
+                    fired = true
+                    abort.abort(new Error('qualification: abort during final conversion'))
+                  }
+                  return Reflect.get(target, property, receiver)
+                },
+              })
+              Object.defineProperty(response, 'json', { value: async () => parsed })
+            }
+            return response
+          }
+          try {
+            const interrupted = await first.readConfiguration(configured.sessionId, { signal: abort.signal })
+            expect(fired, 'the caller invalidation must fire during the final conversion').toBe(true)
+            expect(interrupted.kind, resultSummary(interrupted)).toBe('unavailable')
+            expect(interrupted.kind === 'unavailable' ? interrupted.code : undefined).toBe('NATIVE_READ_CANCELLED')
+            const unchanged = ok(await first.readConfiguration(configured.sessionId), 'unchanged current configuration after the ordering control')
+            expect(unchanged.title).toBe('native renamed session')
+          } finally {
+            globalThis.fetch = dispatch
+          }
+        }
+
         await configured.session.close()
         expect((await configured.session.resolvePrompt('closed-session-request')).kind).toBe('closed')
         const file = ok(await sibling.readFile({ path: 'host-marker.txt' }), 'readFile')
@@ -1306,9 +1346,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
         mux = await installNativeMuxControl(nativeEntry, origin, { holdEndpoint: 'session/follow', observeEndpoints: ['session/follow'] })
         client = await attach(scene, host)
         const cold = defined(coldTarget, 'basic producer Session facts')
+        // Both exact persisted targets participate in the lifecycle witness:
+        // the read target and the target of the configuration read.
+        const coldTargetIds = [cold.sessionId, cold.configuredSessionId] as const
         const coldAgentEvents = (): Record<string, any>[] => fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
-          .filter(event => event.kind === 'agent-created' && event.agentId === cold.sessionId)
-        expect(coldAgentEvents(), 'the persisted cold Session must not have a live Agent yet').toHaveLength(0)
+          .filter(event => event.kind === 'agent-created' && coldTargetIds.includes(event.agentId))
+        expect(coldAgentEvents(), 'the persisted cold Sessions must not have a live Agent yet').toHaveLength(0)
 
         // Passive reads never open, retain or activate the cold Session.
         const coldRoster = ok(await client.listSessions(), 'cold raw Session roster')
@@ -1433,8 +1476,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         const coldRosterAfter = ok(await client.listSessions(), 'cold raw roster after passive reads')
         expect(defined(coldRosterAfter.find(row => row.sessionId === cold.sessionId), 'cold row after reads').agentAvailable).toBe(false)
+        expect(defined(coldRosterAfter.find(row => row.sessionId === cold.configuredSessionId), 'cold configured row after reads').agentAvailable).toBe(false)
         expect(ok(await client.readConfiguration(cold.configuredSessionId), 'configuration after header release').title).toBe(cold.configuredTitle)
-        expect(coldAgentEvents(), 'passive reads must not activate the cold Session').toHaveLength(0)
+        expect(coldAgentEvents(), 'passive reads must not activate either cold target').toHaveLength(0)
         pass('cold-passive-discovery', {
           sessionId: cold.sessionId,
           configuredSessionId: cold.configuredSessionId,
@@ -1446,6 +1490,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           idleTruncated: coldIdle.output.truncated,
           tailTruncated: coldTail.output.truncated,
           policy: coldPolicy.kind,
+          lifecycleTargets: coldTargetIds,
           agentCreatedBeforeReads: 0,
         })
 
@@ -1464,6 +1509,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           'observed held Native turn')
         const coldRosterFinal = ok(await client.listSessions(), 'cold roster after the positive control')
         expect(defined(coldRosterFinal.find(row => row.sessionId === cold.sessionId), 'final cold row').agentAvailable).toBe(false)
+        expect(defined(coldRosterFinal.find(row => row.sessionId === cold.configuredSessionId), 'final configured cold row').agentAvailable).toBe(false)
         expect(coldAgentEvents(), 'the active new Session must not produce a cold-target event').toHaveLength(0)
         const views: Array<NativeResultLike<NativeSessionView>> = []
         const off = session.subscribe(result => { views.push(result) })
