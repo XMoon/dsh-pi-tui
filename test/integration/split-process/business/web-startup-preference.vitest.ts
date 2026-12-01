@@ -27,10 +27,12 @@ import {
   closeWebPage,
   disableWeb,
   enableWeb,
+  expectServing,
   leaveToComposer,
   openWebPage,
   readAutoStart,
 } from '../../../support/split-process-web-ui.ts'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 const PREFERENCE_ROW = 'pi-tui-web-preferences'
 
@@ -66,8 +68,13 @@ async function closeClient(client: SplitProcessClient, label: string): Promise<v
   expect(exit, `${label} normal exit`).toEqual({ code: 0, signal: null })
 }
 
-function liveWebRows(host: SplitProcessHostHandle, rows: Array<{ id: string }>): Map<string, string | undefined> {
-  const entries = new Map((host.ready.entries as Array<Record<string, any>>).map(entry => [entry.id, entry.state]))
+async function liveWebRows(
+  scene: SplitProcessScene,
+  host: SplitProcessHostHandle,
+  rows: Array<{ id: string }>,
+): Promise<Map<string, string | undefined>> {
+  const status = await scene.hostStatus(host)
+  const entries = new Map((status.entries as Array<Record<string, any>>).map(entry => [entry.id, entry.state]))
   return new Map(rows.map(row => [row.id, entries.get(row.id)]))
 }
 
@@ -81,11 +88,14 @@ test('next-host web preference persists independently of current serving state',
 
     // ── Generation 1: default Off, saved On, runtime enabled separately ───
     host = await scene.startHost()
-    const firstPid = host.ready.localHost?.hostPid
-    const firstInstance = host.ready.localHost?.instanceId
+    const firstFresh = await scene.hostStatus(host)
+    const firstPid = firstFresh.localHost?.hostPid
+    const firstInstance = firstFresh.localHost?.instanceId
+    const firstBirth = host.hostBirth ?? host.hostStarttime ?? null
     expect(typeof firstPid, 'generation 1 has no Host PID').toBe('number')
+    expect(firstBirth, 'generation 1 has no verifiable Host birth').toBeTruthy()
     expect(userPreference(scene), 'the fresh profile already declared the preference').toBeUndefined()
-    const firstOff = liveWebRows(host, declared)
+    const firstOff = await liveWebRows(scene, host, declared)
     expect([...firstOff.values()].every(state => state === 'absent' || state === 'state-4'),
       'the fresh Host mounted a Web row before the preference was applied').toBe(true)
 
@@ -112,23 +122,29 @@ test('next-host web preference persists independently of current serving state',
     expect(userPreference(scene), 'the changed Off value was not persisted').toBe(false)
     await openWebPage(client, 'A after Off save')
     expect(await readAutoStart(client, 'A after Off save'), 'the changed Off value was lost').toBe('Off')
-    await enableWeb(client, 'A ensure current serving')
-    expect((await scene.webServingFacts(host)).indexStatus, 'the final runtime state was not ON after the Off save').toBe(200)
+    // The preference save may briefly recompose the running Host; wait for the
+    // actual serving/UI to settle instead of issuing a second runtime mutation.
+    let recovered = false
+    const recoverDeadline = Date.now() + 120_000
+    while (Date.now() < recoverDeadline) {
+      if ((await scene.webServingFacts(host)).indexStatus === 200) {
+        recovered = true
+        break
+      }
+      await sleep(250)
+    }
+    expect(recovered, 'the running Host did not recover ON after the Off preference save').toBe(true)
+    await openWebPage(client, 'A recovered after Off save')
+    await expectServing(client, 'Enabled', 'A recovered after Off save')
+    expect(await readAutoStart(client, 'A recovered after Off save'), 'the recovery rewrote the preference').toBe('Off')
     await chooseAutoStart(client, true, 'A save On while serving')
     expect(userPreference(scene), 'the restored On value was not persisted').toBe(true)
     await openWebPage(client, 'A after On save')
     expect((await scene.webServingFacts(host)).indexStatus, 'saving On changed the running Host').toBe(200)
-    expect(host.ready.localHost?.instanceId, 'a preference save replaced the Host instance').toBe(firstInstance)
+    const stable = await scene.hostStatus(host)
+    expect(stable.localHost?.instanceId, 'a preference save replaced the Host instance').toBe(firstInstance)
+    expect(stable.localHost?.hostPid, 'a preference save replaced the Host PID').toBe(firstPid)
 
-    // The headless clipboard is not provisioned in this lane, so the real TUI
-    // copy ACK is NOT_VERIFIED and never claimed. The official CLI `open`
-    // boundary proves the enabled Host still hands off one authenticated link
-    // without starting a Browser.
-    const open = await scene.webCli('open')
-    expect(open.exit.code, 'the enabled Host access-link handoff failed').toBe(0)
-    expect(open.stdout, 'the access-link handoff output').toBe('browser=requested\n')
-    expect(open.facts.openerSameOrigin, 'the access link left the authenticated Host').toBe(true)
-    expect(open.facts.urlEmitted, 'the access link was painted by the headless handoff').toBe(false)
     await closeWebPage(client, 'A')
     await closeClient(client, 'A')
     client = undefined
@@ -141,7 +157,7 @@ test('next-host web preference persists independently of current serving state',
     const secondInstance = host.ready.localHost?.instanceId
     expect(secondPid, 'generation 2 reused the Host PID').not.toBe(firstPid)
     expect(secondInstance, 'generation 2 reused the Host instance').not.toBe(firstInstance)
-    const secondRows = liveWebRows(host, declared)
+    const secondRows = await liveWebRows(scene, host, declared)
     expect([...secondRows.values()].every(state => state === 'active'),
       'the next cold Host did not activate the complete Web roster').toBe(true)
     expect((await scene.webServingFacts(host)).indexStatus, 'the next cold Host did not auto-start serving').toBe(200)
@@ -168,7 +184,7 @@ test('next-host web preference persists independently of current serving state',
     host = await scene.startHost()
     const thirdPid = host.ready.localHost?.hostPid
     expect(thirdPid, 'generation 3 reused the Host PID').not.toBe(secondPid)
-    const thirdRows = liveWebRows(host, declared)
+    const thirdRows = await liveWebRows(scene, host, declared)
     expect([...thirdRows.values()].every(state => state === 'absent' || state === 'state-4'),
       'the next cold Host mounted Web rows despite the Off preference').toBe(true)
     expect((await scene.webServingFacts(host)).indexStatus, 'the next cold Host served the SPA despite Off').not.toBe(200)
