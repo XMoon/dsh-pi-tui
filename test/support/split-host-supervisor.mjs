@@ -7293,29 +7293,22 @@ async function handleWorkspaceCreate(message) {
   const entryId = `workspace-peer-${String(++qualificationHelperSequence)}-${String(child.pid)}-${String(Date.now())}`
   const handle = registerHelperHandle({ entryId, kind: 'workspace-peer', label: 'WORKSPACE_CREATE Peer', child, dir: peerDir })
   const closePeer = async reason => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      await assertHostGroupGone(handle, reason)
-      handle.exitResult ??= { code: child.exitCode, signal: child.signalCode }
-      return handle.exitResult
-    }
-    try { child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`) } catch { /* the exit waiter owns it */ }
-    let exit
-    try {
-      exit = await waitForEntryClose(handle, `${reason} graceful shutdown`, 30_000)
-    } catch {
-      try { child.kill('SIGKILL') } catch { /* already gone */ }
-      exit = await waitForEntryClose(handle, `${reason} SIGKILL`, 30_000)
-      if (exit.code !== null || exit.signal !== 'SIGKILL') {
-        throw new Error(`${reason}: the Peer did not terminate with SIGKILL (${JSON.stringify(exit)})`)
+    // The registered close event is the only close authority, including for a
+    // Peer that already exited. Exit codes never substitute for that event.
+    let writeFailure
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`)
+      } catch (error) {
+        writeFailure = error instanceof Error ? error.message : String(error)
       }
-      await assertHostGroupGone(handle, reason)
-      handle.finished = true
-      handle.terminal = { outcome: 'workspace-peer-killed', exit }
-      syncQualificationHelpersReceipt()
-      throw new Error(`${reason}: the Peer required a forced kill (${JSON.stringify(exit)})`)
+    }
+    const exit = await waitForEntryClose(handle, `${reason} close`, 30_000)
+    if (writeFailure !== undefined) {
+      throw new Error(`${reason}: the Peer shutdown request failed (${writeFailure})`)
     }
     if (exit.code !== 0 || exit.signal !== null) {
-      throw new Error(`${reason}: the Peer shutdown exited ${JSON.stringify(exit)}`)
+      throw new Error(`${reason}: the Peer did not close cleanly (${JSON.stringify(exit)})`)
     }
     await assertHostGroupGone(handle, reason)
     handle.finished = true
@@ -7355,7 +7348,7 @@ async function handleWorkspaceCreate(message) {
   } catch (error) {
     let cleanupError
     try {
-      await closePeer('WORKSPACE_CREATE failure')
+      await terminateOwnedEntry(handle, 'WORKSPACE_CREATE failure')
     } catch (failure) {
       cleanupError = failure
     }
@@ -14260,10 +14253,13 @@ function installedChunk(prefix) {
   return join(packageRoot, 'dist', file)
 }
 
-function registerHelperHandle({ entryId, kind, label, child, dir, extra = {} }) {
+function registerHelperHandle({ entryId, kind, label, child, dir, extra = {}, projected = false }) {
   const records = []
   const stderr = { text: '' }
-  if (child.stdout !== null) {
+  // A credential-bearing projected invocation has exactly one reader: the
+  // caller's temporary buffers that feed the safe projector. Its bytes never
+  // enter the helper records or the retained diagnostic text.
+  if (!projected && child.stdout !== null) {
     createInterface({ input: child.stdout }).on('line', line => {
       const trimmed = line.trim()
       if (trimmed === '') return
@@ -14274,7 +14270,7 @@ function registerHelperHandle({ entryId, kind, label, child, dir, extra = {} }) 
       }
     })
   }
-  if (child.stderr !== null) {
+  if (!projected && child.stderr !== null) {
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', chunk => {
       if (stderr.text.length < 64_000) stderr.text += chunk
@@ -14327,24 +14323,33 @@ async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs, opti
     detached: true,
   })
   const entryId = `installed-cli-${String(++qualificationHelperSequence)}-${String(child.pid)}-${String(Date.now())}`
-  const handle = registerHelperHandle({ entryId, kind: 'bootstrap-cli', label, child, dir: cwd })
+  const projected = options.projectStdout !== undefined
+  const handle = registerHelperHandle({ entryId, kind: 'bootstrap-cli', label, child, dir: cwd, projected })
   const output = { stdout: '', stderr: '', truncated: false }
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', chunk => {
-    if (output.stdout.length + chunk.length > 64_000) { output.truncated = true; return }
-    output.stdout += chunk
+    if (projected) {
+      if (output.stdout.length + chunk.length > 64_000) { output.truncated = true; return }
+      output.stdout += chunk
+      return
+    }
+    if (output.stdout.length < 64_000) output.stdout += chunk
   })
   child.stderr.setEncoding('utf8')
   child.stderr.on('data', chunk => {
-    if (output.stderr.length + chunk.length > 64_000) { output.truncated = true; return }
-    output.stderr += chunk
+    if (projected) {
+      if (output.stderr.length + chunk.length > 64_000) { output.truncated = true; return }
+      output.stderr += chunk
+      return
+    }
+    if (output.stderr.length < 64_000) output.stderr += chunk
   })
   const exit = await waitForEntryClose(handle, label, timeoutMs)
   // A credential-bearing caller projects both streams BEFORE the merged
   // rawOutput/outputText exists; unrelated callers keep the raw behavior.
   let safeStdout = output.stdout
   let projectionFailure
-  handle.outputTruncated = output.truncated
+  if (projected) handle.outputTruncated = output.truncated
   if (options.projectStdout !== undefined) {
     try {
       const projection = await options.projectStdout(output.stdout, exit,
