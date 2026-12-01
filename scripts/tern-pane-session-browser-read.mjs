@@ -131,7 +131,7 @@ export default async function (h) {
     initialReady && frame?.layout === 'tree' && frame?.scope === undefined
     && currentFolder?.open === true && currentFolder?.depth === 0
     && otherFolder?.open === false && otherFolder?.depth === 0
-    && bootIds[0] === 'workspace:ws-current' && bootIds[1] === 'session:session-current',
+    && bootIds[0] === 'workspace:ws-current' && bootIds[1] === 'session:session-long',
     JSON.stringify({ layout: frame?.layout, scope: frame?.scope, ids: bootIds, current: currentFolder, other: otherFolder }))
   h.check('the Current Folder is labelled Current, owns eight expanded ordinary rows and a Show more row',
     String(currentFolder?.label).startsWith('Current · Project')
@@ -142,14 +142,19 @@ export default async function (h) {
     otherFolder !== undefined
     && !bootIds.some((id) => id.startsWith('session:session-other-') || id === 'session:session-content' || id === 'more:ws-other'),
     JSON.stringify({ ids: bootIds }))
-  h.check('the first page keeps the current Session selected and separately marked as current',
-    frame?.selected === 'session:session-current'
-    && JSON.stringify(frame?.current) === JSON.stringify(['session:session-current']),
-    JSON.stringify({ selected: frame?.selected, current: frame?.current }))
+  h.check('the hidden current quiet blank paints no item/current marker; its existing New action carries Current',
+    frame?.selected === 'workspace:ws-current'
+    && JSON.stringify(frame?.current ?? []) === JSON.stringify([])
+    && (frame?.actions ?? []).some((action) => String(action.label) === 'New session · Current'),
+    JSON.stringify({ selected: frame?.selected, current: frame?.current,
+      actions: (frame?.actions ?? []).map((action) => action.label) }))
 
   // ── 1b. The selected Session's native side Inspector summary ──────────────
-  const previewReady = await waitFrame(h, (value) => value?.page === 'browse' && value?.state === 'ready',
-    'the selected Session Inspector preview')
+  const folderPreviewReady = await waitFrame(h, (value) => value?.page === 'browse' && value?.state === 'ready'
+    && (value?.texts ?? []).some((entry) => String(entry.text) === 'No session selected'),
+    'the selected Folder quiet preview')
+  await h.key('Down', 500)
+  const previewReady = await waitFrame(h, (value) => value?.selected === 'session:session-long', 'select the first listed Session')
   await h.sleep(300)
   const previewSnap = h.snapshot()
   const previewGrid = h.classNodes(previewSnap, 'sf-kv')[0]
@@ -157,15 +162,28 @@ export default async function (h) {
   const previewTurns = clientFact(h, previewSnap, 'Turns')
   const previewTotal = clientFact(h, previewSnap, 'Total')
   const previewModel = clientFact(h, previewSnap, 'Model')
-  h.check('the selected CURRENT Session paints ITS OWN exact native cut (not a fixture-wide value)',
-    previewReady && previewTurns === '3' && previewTotal === '12k'
-    && previewModel === 'deepseek/deepseek-v4-flash',
+  h.check('the first listed Session paints ITS OWN exact native cut (not a fixture-wide value)',
+    folderPreviewReady && previewReady && previewTurns === '21' && previewTotal === '2.3M'
+    && previewModel === 'deepseek/deepseek-v4-pro',
     JSON.stringify({ turns: previewTurns, total: previewTotal, model: previewModel }))
   h.check('the side Inspector grid is fully inside its real ancestor clip',
     previewGrid !== undefined && containedXY(previewSnap.chains, previewGrid),
     JSON.stringify({ grid: previewGrid === undefined ? 'missing' : rect(previewGrid) }))
   h.capture('session-browser-inspector-preview-1280x800',
     'Session Browser: the selected Session native side Inspector summary')
+
+  // Exact unmodified F2 through the FINAL production presenter (not only the
+  // private primitive probe): open the same Details, then Back to the same row.
+  await h.key('F2', 500)
+  const f2Details = await waitFrame(h, (value) => value?.page === 'details'
+    && value?.readerBodyKey !== undefined, 'final presenter exact F2 Details', 160)
+  h.check('exact unmodified F2 opens the same Details reading in the final production presenter',
+    f2Details, JSON.stringify({ page: lastFrame(h)?.page, selected: lastFrame(h)?.selected }))
+  await h.key('Escape', 700)
+  const f2Back = await waitFrame(h, (value) => value?.page === 'browse'
+    && value?.selected === 'session:session-long', 'final presenter F2 Back', 160)
+  h.check('F2 Back returns to the same selected Session row', f2Back,
+    JSON.stringify({ page: lastFrame(h)?.page, selected: lastFrame(h)?.selected }))
 
   // The client animates an entered list row (class `arr-a`): let the layout settle
   // before a rect is used as a visibility/containment proof.
@@ -257,10 +275,10 @@ export default async function (h) {
     && itemById(frame, 'more:ws-other')?.detail.startsWith('3 remaining') === true
     && itemById(frame, 'session:session-other-10') === undefined,
     JSON.stringify({ secondBatch, more: itemById(frame, 'more:ws-other') }))
-  h.check('the Current Folder stays expanded and separately marked while the other Folder grows',
+  h.check('the Current Folder stays expanded with no fabricated current child or marker while the other Folder grows',
     itemById(frame, 'workspace:ws-current')?.open === true
-    && itemById(frame, 'session:session-current') !== undefined
-    && JSON.stringify(frame?.current) === JSON.stringify(['session:session-current']),
+    && itemById(frame, 'session:session-current') === undefined
+    && JSON.stringify(frame?.current ?? []) === JSON.stringify([]),
     JSON.stringify({ current: itemById(frame, 'workspace:ws-current'), marker: frame?.current }))
   await press(h, 'Up', 6)
   const otherRowSelected = await waitFrame(h, (value) => value?.selected === 'session:session-other-04', 'keyboard selects a revealed other-Workspace Session')
@@ -318,20 +336,19 @@ export default async function (h) {
     && itemById(lastFrame(h), 'more:ws-other') !== undefined,
     JSON.stringify({ expandClicked, selected: lastFrame(h)?.selected, rows: sessionIds(lastFrame(h)).length }))
 
-  // ── 4. Current row disabled Resume; keyboard and pointer Session selection ─
+  // ── 4. Hidden quiet current blank: Folder New carries Current, no resume ──
   await press(h, 'Home', 1)
-  await press(h, 'Down', 1)
-  const currentSelected = await waitFrame(h, (value) => value?.selected === 'session:session-current', 'select the Current Session row')
-  const currentResume = lastFrame(h)?.actions?.find((action) => String(action.label).startsWith('Resume'))
-  const currentResumeButton = buttonFor(h, h.snapshot(), 'Resume')
-  h.check('the Current Session row keeps the primary Resume disabled with the action-metadata reason',
-    currentSelected
-    && currentResume?.primary === true
-    && currentResume?.disabled === 'The current session is already active.'
-    && currentResumeButton !== undefined && hasClass(currentResumeButton, 'off'),
-    JSON.stringify({ selected: lastFrame(h)?.selected, action: currentResume, button: currentResumeButton?.class }))
-  h.capture('session-browser-footer-current-disabled-1280x800',
-    'Current Session row: Resume stays primary and disabled; the reason is action metadata')
+  const currentFolderSelected = await waitFrame(h, (value) => value?.selected === 'workspace:ws-current', 'select the Current Folder')
+  const folderLabels = (lastFrame(h)?.actions ?? []).map((action) => String(action.label))
+  h.check('the hidden current quiet blank leaves only its New-action Current marker and no Session Details/Resume buttons',
+    currentFolderSelected
+    && folderLabels.includes('New session · Current')
+    && folderLabels.includes('Add directory')
+    && folderLabels.includes('Close')
+    && !folderLabels.some((label) => label.startsWith('Resume') || label.startsWith('Details')),
+    JSON.stringify({ selected: lastFrame(h)?.selected, actions: lastFrame(h)?.actions }))
+  h.capture('session-browser-footer-current-blank-1280x800',
+    'Hidden current blank: the existing Folder New action carries Current; inapplicable Session actions are omitted')
 
   await press(h, 'Down', 1)
   const longSelected = await waitFrame(h, (value) => value?.selected === 'session:session-long', 'keyboard selects the long row')
@@ -352,7 +369,7 @@ export default async function (h) {
   const pointerSelected = await waitFrame(h, (value) => value?.selected === 'session:session-other-05', 'real pointer selects a Session row')
   h.check('a real pointer click on a Session row changes selection only: no Resume intent, no switch',
     pointerClicked && pointerSelected
-    && JSON.stringify(lastFrame(h)?.current) === JSON.stringify(['session:session-current'])
+    && JSON.stringify(lastFrame(h)?.current ?? []) === JSON.stringify([])
     && !records(h).some((entry) => entry.resumeIntent)
     && !records(h).some((entry) => entry.switchSession || entry.apply),
     JSON.stringify({ pointerClicked, selected: lastFrame(h)?.selected, current: lastFrame(h)?.current,
@@ -365,11 +382,11 @@ export default async function (h) {
 
   // ── 5. Details via the real footer action; Esc returns to the same Browser ─
   await press(h, 'Home', 1)
-  await press(h, 'Down', 2)
+  await press(h, 'Down', 1)
   await waitFrame(h, (value) => value?.selected === 'session:session-long', 'select the long title Session for Details')
   await h.key('Tab', 500)
   const footerFocused = await waitFrame(h, (value) => Array.isArray(value?.actions)
-    && value.actions.some((action) => String(action.label) === 'Details [Enter]'), 'Tab focuses the Details footer action')
+    && value.actions.some((action) => String(action.label) === 'Details [F2] [Enter]'), 'Tab focuses the Details footer action')
   await h.key('Return', 900)
   const detailsOpened = await waitFrame(h, (value) => value?.page === 'details' && value?.readerBodyKey !== undefined, 'Details Reader')
   frame = lastFrame(h)
@@ -451,9 +468,30 @@ export default async function (h) {
   await h.resize(400, 600)
   const narrowTree = await waitFrame(h, (value) => value?.page === 'browse' && value?.layout === 'tree'
     && value?.selected === 'session:session-long', 'the 400x600 tree with the same selection')
+  await press(h, 'Home', 1, 500)
+  const narrowFolder = await waitFrame(h, (value) => value?.selected === 'workspace:ws-current', '400x600 current Folder selection')
+  const folderActionSnap = h.snapshot()
+  const folderActions = nodesWith(folderActionSnap, 'pk-btn').map((node) => {
+    const label = h.descendantsText(node).replace(' [Enter]', '')
+    return { label, contained: containedXY(folderActionSnap.chains, node) }
+  })
+  h.measure('400x600 Folder action pointer geometry', JSON.stringify(folderActions))
+  // Measure every action, not only the required exit. The 400-wide client
+  // action bar is a client-owned constraint; this records which enabled
+  // existing actions are completely pointer-contained instead of asserting a
+  // layout the presenter cannot observe.
+  h.measure('400x600 Folder action pointer containment', JSON.stringify(folderActions))
+  h.check('400x600: the current Folder state keeps New/Add/Close pointer-contained',
+    folderActions.some((entry) => entry.label === 'New session · Current' && entry.contained)
+    && folderActions.some((entry) => entry.label === 'Add directory' && entry.contained)
+    && folderActions.some((entry) => entry.label === 'Close' && entry.contained)
+    && !folderActions.some((entry) => entry.label === 'Details' || entry.label === 'Resume'),
+    JSON.stringify(folderActions))
+  await press(h, 'Down', 1, 500)
+  await waitFrame(h, (value) => value?.selected === 'session:session-long', '400x600 restore selected Session')
   await h.key('Tab', 500)
   const narrowFooter = await waitFrame(h, (value) => Array.isArray(value?.actions)
-    && value.actions.some((action) => String(action.label) === 'Details [Enter]'), '400x600 Footer Details')
+    && value.actions.some((action) => String(action.label) === 'Details [F2] [Enter]'), '400x600 Footer Details')
   await h.key('Return', 900)
   const narrowDetails = await waitFrame(h, (value) => value?.page === 'details'
     && value?.readerBodyKey !== undefined, '400x600 Details')
@@ -526,6 +564,22 @@ export default async function (h) {
   const longNode = sessionRow(h, longSnap, 'Needle long session title')
   if (longNode !== undefined) await h.click(longSnap.chains, longNode)
   await waitFrame(h, (value) => value?.selected === 'session:session-long', 'return to the long card for Details')
+  // Actual rendered compact bound: the selected long card's side preview must
+  // clamp the Host excerpt to at most three text lines. The full Details copy
+  // is asserted separately below, so this proves the compact/full split.
+  await h.sleep(300)
+  const longPreviewSnap = h.snapshot()
+  const excerptNode = longPreviewSnap.nodes.find((node) =>
+    String(node.text ?? '').startsWith('The Host-selected excerpt starts away from the matched text.'))
+  const excerptHeight = excerptNode === undefined ? undefined : rect(excerptNode)[3]
+  // This client renders a compact text line at ~19.5px; the accepted bound is
+  // three lines, so the rendered node must be between two and three lines high.
+  // The complete Details tail is asserted separately at the short pane.
+  h.check('the long card compact preview clamps the Host excerpt to at most three rendered lines',
+    excerptHeight !== undefined && excerptHeight >= 39 && excerptHeight <= 60,
+    JSON.stringify({ excerptHeight }))
+  h.capture('session-browser-compact-long-excerpt-1280x800',
+    'Long Host excerpt in the compact side preview: rendered bounded, not the full Details copy')
 
   for (const size of TREE_SIZES) {
     await h.resize(size.w, size.h)
@@ -605,7 +659,7 @@ export default async function (h) {
     migrationItem !== undefined && String(migrationItem.detail).includes('Migration required'),
     JSON.stringify({ migrationItem }))
   await press(h, 'Home', 1)
-  await press(h, 'Down', 3)
+  await press(h, 'Down', 2)
   await waitFrame(h, (value) => value?.selected === 'session:session-migration', 'select the migration row')
   await h.key('Tab', 500)
   await h.key('Return', 900)
@@ -656,6 +710,16 @@ export default async function (h) {
       ready && lastFrame(h)?.pickerKey === bootPickerKey && lastFrame(h)?.query === ''
       && (lastFrame(h)?.actions ?? []).length === 2,
       JSON.stringify({ title: lastFrame(h)?.title, actions: lastFrame(h)?.actions }))
+    if (size.name === '400x600') {
+      const pathSnap = h.snapshot()
+      const useDirectory = buttonFor(h, pathSnap, 'Use directory')
+      const cancel = buttonFor(h, pathSnap, 'Cancel')
+      h.check('400x600: path-mode Use directory and Cancel are pointer-contained',
+        useDirectory !== undefined && cancel !== undefined
+        && containedXY(pathSnap.chains, useDirectory) && containedXY(pathSnap.chains, cancel),
+        JSON.stringify({ useDirectory: useDirectory === undefined ? 'missing' : rect(useDirectory),
+          cancel: cancel === undefined ? 'missing' : rect(cancel) }))
+    }
     h.capture(`session-browser-path-mode-${size.name}`, `Host absolute-path mode at ${size.name}`)
   }
   await h.resize(1280, 800)
@@ -738,17 +802,17 @@ export default async function (h) {
   const statusApplied = await waitFrame(h, (value) => value?.page === 'browse' && value?.layout === 'tree'
     && String(itemById(value, 'session:session-long')?.detail).includes('Working · 2 running children')
     && String(itemById(value, 'session:session-migration')?.detail).includes('Completed · unread')
-    && itemById(value, 'session:session-current') !== undefined, 'shared status facts in the native tree', 160)
+    && itemById(value, 'session:session-current') === undefined, 'shared status facts in the native tree', 160)
   frame = lastFrame(h)
-  h.check('a live parent catalog child, a proved non-current completion and the committed blank all reach the native tree',
+  h.check('a live parent catalog child and a proved non-current completion reach the native tree; the quiet current blank stays hidden',
     statusApplied
     && String(itemById(frame, 'session:session-long')?.detail).includes('Working · 2 running children')
     && String(itemById(frame, 'session:session-migration')?.detail).includes('Completed · unread')
-    && itemById(frame, 'session:session-current') !== undefined,
+    && itemById(frame, 'session:session-current') === undefined,
     JSON.stringify({ long: itemById(frame, 'session:session-long'), migration: itemById(frame, 'session:session-migration'),
       current: itemById(frame, 'session:session-current') }))
   h.capture('session-browser-status-tree-1280x800',
-    'Working child count, completed unread and the committed quiet blank in the real native tree')
+    'Working child count, completed unread and the hidden quiet current blank in the real native tree')
 
   await keyText(h, 'needle')
   const statusSearch = await waitFrame(h, (value) => value?.layout === 'cards' && value?.query === 'needle'
@@ -765,7 +829,7 @@ export default async function (h) {
   const narrowStatus = await waitFrame(h, (value) => value?.layout === 'tree'
     && String(itemById(value, 'session:session-long')?.detail).includes('Working · 2 running children')
     && String(itemById(value, 'session:session-migration')?.detail).includes('Completed · unread')
-    && itemById(value, 'session:session-current') !== undefined, 'narrow status tree', 160)
+    && itemById(value, 'session:session-current') === undefined, 'narrow status tree', 160)
   const narrowStatusSnap = h.snapshot()
   const narrowLongRow = h.classNodes(narrowStatusSnap, 'pk-row')
     .find((node) => h.descendantsText(node).includes('long'))
@@ -801,11 +865,26 @@ export default async function (h) {
   await h.sleep(400)
   h.check('a second footer Resume click during the pending settlement dispatches no extra intent',
     records(h).filter((entry) => entry.resumeIntent).length === 1
-    && lastFrame(h)?.current?.[0] === 'session:session-current',
+    && (lastFrame(h)?.current ?? []).length === 0,
     JSON.stringify({ pendingRepeat, intents: records(h).filter((entry) => entry.resumeIntent).length,
       disabled: (lastFrame(h)?.actions ?? []).find((action) => String(action.label).startsWith('Resume'))?.disabled }))
   h.capture('session-browser-footer-resume-pending-1280x800',
     'Resume intent is pending; this read harness never performs a business Session switch')
+
+  // Final production presenter: select the current Folder and click the exact
+  // New label. The subject records the one Workspace intent; no Session switch
+  // or create is implied by this read harness.
+  await press(h, 'Home', 1, 500)
+  const newFolder = await waitFrame(h, (value) => value?.selected === 'workspace:ws-current', 'New intent Folder selection')
+  const newSnap = h.snapshot()
+  const newButton = buttonFor(h, newSnap, 'New session · Current')
+  const newClicked = newButton !== undefined && await h.click(newSnap.chains, newButton)
+  const newIntentSeen = await waitFrame(h, () => records(h).some((entry) => entry.newSessionIntent), 'final presenter New intent', 80)
+  const newIntents = records(h).filter((entry) => entry.newSessionIntent)
+  h.check('the final production presenter click on New session · Current emits the exact proved Workspace intent',
+    newFolder && newClicked && newIntentSeen && newIntents.length === 1
+    && newIntents[0]?.newSessionIntent?.workspaceId === 'ws-current',
+    JSON.stringify({ newClicked, intents: newIntents, selected: lastFrame(h)?.selected }))
 
   h.measure('run totals', JSON.stringify({
     frames: frames(h).length,

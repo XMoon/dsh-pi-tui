@@ -271,7 +271,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     return panel.rosterRows.filter(row =>
       classifySessionBrowserRow(
         row, activityById.get(row.id), panel.answerEligibility,
-        panel.statusSnapshot?.rows.get(row.id), panel.subject.currentSessionId,
+        panel.statusSnapshot?.rows.get(row.id),
       ).browseEligible)
   }
 

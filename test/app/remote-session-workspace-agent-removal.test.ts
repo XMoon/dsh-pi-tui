@@ -251,18 +251,18 @@ test('real status transitions and a replacement generation paint through the pro
   owner.open()
   try {
     await waitFor('the real PiTUI Browser paints the idle current Session', () =>
-      view().includes(shortSessionId(SESSION)) && view().includes('Running No'), 30_000)
+      view().includes(shortSessionId(SESSION)) && view().includes('Overview'), 30_000)
   } catch (error) {
     throw new Error(`${error instanceof Error ? error.message : String(error)}\nlast frame:\n${view()}\nlist=${JSON.stringify(client.sessions.list.getSnapshot())}`)
   }
 
   agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hold the painted turn' }], source: { kind: 'user' } }))
-  await waitFor('the real status=true publication repaints Running Yes', () =>
-    view().includes('Running Yes'), 30_000)
+  await waitFor('the real status=true publication repaints the compact Working status', () =>
+    view().includes('‣ Working'), 30_000)
   adapter.release()
-  await waitFor('the real status=false publication repaints Running No', () =>
+  await waitFor('the real status=false publication retires the compact Working status', () =>
     statusEvents.some(entry => entry.sessionId === SESSION && entry.running === false)
-    && view().includes('Running No'), 30_000)
+    && !view().includes('‣ Working'), 30_000)
 
   const activityRevisionBeforeReconnect = snapshots.at(-1)?.workspace?.activityRevision ?? 0
   const generationBefore = client.connection.generation.getSnapshot()
@@ -275,6 +275,7 @@ test('real status transitions and a replacement generation paint through the pro
     client.sessions.list.getSnapshot().phase === 'ready'
     && (snapshots.at(-1)?.workspace?.activityRevision ?? 0) > activityRevisionBeforeReconnect
     && snapshots.at(-1)?.workspace?.activity?.some(fact => fact.sessionId === SESSION && fact.running === false) === true
-    && view().includes('Running No'), 30_000)
+    && view().includes(shortSessionId(SESSION))
+    && !view().includes('‣ Working'), 30_000)
   assert.equal(removed.includes(SESSION), false, 'normal turn completion was misclassified as Session removal')
 })

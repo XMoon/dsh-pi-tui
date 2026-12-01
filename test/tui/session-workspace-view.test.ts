@@ -299,7 +299,7 @@ test('same title/cwd/age rows keep distinct ids, and a subagent child never ente
   assert.equal(built.rowsById.has('session-child'), false)
 })
 
-test('known quiet blanks are hidden while proved Needs/Working blanks remain active', () => {
+test('known quiet blanks are hidden, including the committed current row, and its Workspace is derived before the skip', () => {
   const rows = [
     row('session-current-blank', 7_000, { blank: true }),
     row('session-other-blank', 6_000, { blank: true }),
@@ -321,15 +321,20 @@ test('known quiet blanks are hidden while proved Needs/Working blanks remain act
       activity('session-unknown', { attention: 'none', attentionSourceState: 'known' }),
     ],
     eligibility: [live('session-needs-blank')],
+    status: new Map([
+      ['session-other-blank', { sessionId: 'session-other-blank', main: true, running: false, completionUnread: true }],
+    ]),
   })
 
   assert.equal(built.currentWorkspaceId, 'ws-current')
+  assert.equal(built.currentQuietBlankWorkspaceId, 'ws-current',
+    'the hidden current blank derives its ONE proved official Workspace in the SAME pass')
   assert.deepEqual(built.listIds, [
-    'session-needs-blank', 'session-working-blank', 'session-current-blank', 'session-started', 'session-unknown',
+    'session-needs-blank', 'session-working-blank', 'session-started', 'session-unknown',
   ])
-  assert.equal(built.rowsById.has('session-current-blank'), true, 'the committed current blank is browsable')
-  assert.equal(built.rowsById.has('session-other-blank'), false)
-  assert.equal(built.groups[0]?.ids.length, 5, 'the visible corpus, not the raw roster, owns the group count')
+  assert.equal(built.rowsById.has('session-current-blank'), false, 'the committed current quiet blank is NOT browsable')
+  assert.equal(built.rowsById.has('session-other-blank'), false, 'unread alone never makes a known blank browsable')
+  assert.equal(built.groups[0]?.ids.length, 4, 'the visible corpus, not the raw roster, owns the group count')
 
   const visible = visibleWorkspaceBrowserRows(
     built,
@@ -337,13 +342,70 @@ test('known quiet blanks are hidden while proved Needs/Working blanks remain act
     'session-current-blank',
     'session-current-blank',
   )
-  assert.ok(visible.some(entry => entry.kind === 'session' && entry.sessionId === 'session-current-blank'),
-    'the committed current blank stays browsable even at zero ordinary history quota')
-  assert.equal(visible.find(entry => entry.kind === 'folder')?.total, 5,
-    'only an ordinary non-current quiet blank is excluded from the Workspace quota/count')
+  assert.ok(visible.every(entry => entry.kind !== 'session' || entry.sessionId !== 'session-current-blank'),
+    'the hidden current blank is never forced back by the watermark/current inputs')
+  assert.equal(visible.find(entry => entry.kind === 'folder')?.total, 4,
+    'the hidden current blank is excluded from the Workspace quota/count')
   assert.deepEqual(visible.filter(entry => entry.kind === 'session').map(entry => entry.sessionId), [
-    'session-needs-blank', 'session-working-blank', 'session-current-blank',
-  ], 'active exceptions bypass history quotas; the current blank is forced visible; ordinary history remains watermarked')
+    'session-needs-blank', 'session-working-blank', 'session-started',
+  ], 'active exceptions bypass history quotas; ordinary history remains watermarked')
+})
+
+test('the hidden current blank Workspace marker is derived per snapshot and never outlives its proof', () => {
+  const base = [row('current-blank', 1_000, { blank: true }), row('peer', 900)]
+  const workspaces = [workspace('ws-a', ['current-blank', 'peer'])]
+  const quiet = view({ rows: base, workspaces, proven: true, currentSessionId: 'current-blank' })
+  assert.equal(quiet.currentQuietBlankWorkspaceId, 'ws-a')
+  assert.equal(quiet.listIds.includes('current-blank'), false)
+
+  const working = view({
+    rows: base,
+    workspaces,
+    proven: true,
+    currentSessionId: 'current-blank',
+    activity: [activity('current-blank', { running: true, attention: 'none', attentionSourceState: 'known' })],
+  })
+  assert.equal(working.currentQuietBlankWorkspaceId, undefined, 'a real Working current row paints its own Current marker')
+  assert.equal(working.rowsById.get('current-blank')?.isCurrent, true)
+
+  const unread = view({
+    rows: base,
+    workspaces,
+    proven: true,
+    currentSessionId: 'current-blank',
+    status: new Map([
+      ['current-blank', { sessionId: 'current-blank', main: true, running: false, completionUnread: true }],
+    ]),
+  })
+  assert.equal(unread.currentQuietBlankWorkspaceId, 'ws-a', 'unread alone never upgrades a blank row')
+  assert.equal(unread.listIds.includes('current-blank'), false)
+
+  const nonblank = view({
+    rows: [row('current-blank', 1_000, { blank: false })],
+    workspaces,
+    proven: true,
+    currentSessionId: 'current-blank',
+  })
+  assert.equal(nonblank.currentQuietBlankWorkspaceId, undefined, 'a non-blank current row needs no New marker')
+
+  const ambiguous = view({
+    rows: base,
+    workspaces: [workspace('ws-a', ['current-blank', 'peer']), workspace('ws-b', ['current-blank'])],
+    proven: true,
+    currentSessionId: 'current-blank',
+  })
+  assert.equal(ambiguous.currentQuietBlankWorkspaceId, undefined, 'ambiguous membership never fabricates a New marker')
+
+  const unproven = view({ rows: base, proven: false, currentSessionId: 'current-blank' })
+  assert.equal(unproven.currentQuietBlankWorkspaceId, undefined, 'an unproven baseline never fabricates a Workspace')
+
+  const nextOnly = view({
+    rows: [row('peer', 900)],
+    workspaces,
+    proven: true,
+    currentSessionId: undefined,
+  })
+  assert.equal(nextOnly.currentQuietBlankWorkspaceId, undefined, 'no committed current Session means no hidden-current proof')
 })
 
 test('a root predecessor never outvotes the accepted parent Activity authority', () => {

@@ -89,7 +89,6 @@ export function classifySessionBrowserRow(
   activity: SessionActivityFact | undefined,
   eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
   status?: SessionBrowserStatusRow | undefined,
-  currentSessionId?: string | undefined,
 ): SessionBrowserRowClassification {
   const exactActivity = activity?.sessionId === row.id ? activity : undefined
   const exactStatus = status?.sessionId === row.id ? status : undefined
@@ -111,7 +110,7 @@ export function classifySessionBrowserRow(
     completionUnread,
     answerable,
     source: exactActivity?.attentionSourceState ?? 'unknown',
-    browseEligible: normal && (row.blank !== true || answerable || working || row.id === currentSessionId),
+    browseEligible: normal && (row.blank !== true || answerable || working),
     searchEligible: normal && row.blank !== true,
   }
 }

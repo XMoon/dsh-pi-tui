@@ -107,7 +107,25 @@ async function waitFramePredicate(
 }
 
 function sessionRow(frame: string, sessionId: string): string | undefined {
-  return frame.split('\n').find(line => line.includes(shortSessionId(sessionId)))
+  const token = shortSessionId(sessionId)
+  const boundary = (line: string): boolean => {
+    const at = line.indexOf(token)
+    if (at < 0) return false
+    const before = line[at - 1]
+    const after = line[at + token.length]
+    return (before === undefined || before === ' ')
+      && (after === undefined || after === ' ')
+  }
+  const lines = frame.split('\n')
+  // A titled selected row may paint its short id only in the right Overview on
+  // the SAME physical line. The selected left row is unambiguous.
+  const selected = lines.find(line => line.startsWith('>   ') && boundary(line))
+  if (selected !== undefined) return selected
+  // Non-selected rows: exact id in the left tree column. A right-pane id is
+  // past the left column and never wins this locator.
+  return lines.find(line => line.startsWith('    ')
+    && line.slice(4, 60).trim() !== '' && line.indexOf(token) >= 4 && line.indexOf(token) < 60
+    && boundary(line))
 }
 
 function composerDraft(frame: string): string | undefined {
@@ -264,7 +282,7 @@ async function openWorkspace(client: SplitProcessClient, label: string): Promise
   await waitFrame(client, 'Sessions ·', `${label}: Session Workspace opened`, 30_000)
 }
 
-async function focusSearchResult(client: SplitProcessClient, sessionId: string, label: string): Promise<void> {
+async function focusSearchResult(client: SplitProcessClient, sessionId: string, label: string): Promise<string> {
   await client.press('/')
   await waitFrame(client, 'Search all workspaces', `${label}: search entered`, 30_000)
   // Re-entering search preserves the previous query. Clear it through the real
@@ -274,7 +292,15 @@ async function focusSearchResult(client: SplitProcessClient, sessionId: string, 
   await client.type(sessionId)
   // The first Enter only focuses the first result row; it never resumes it.
   await client.press('Enter')
-  await waitFrame(client, `> ${shortSessionId(sessionId)}`, `${label}: result row focused`, 60_000)
+  const frame = await waitFramePredicate(client, value => {
+    const selected = value.split('\n').find(line => line.startsWith('> '))
+    return selected !== undefined && value.includes(`Search: ${sessionId}`)
+      && (value.includes('Open [Enter]') || value.includes('Return [Enter]'))
+  }, `${label}: result row focused`, 60_000)
+  const selected = frame.split('\n').find(line => line.startsWith('> '))!
+  // The actual title-first row identity, not the retired ID-first prefix. The
+  // exact query above and the selected action bar make this the unique target.
+  return selected.slice(2).split('  ')[0]!.trim()
 }
 
 async function leaveSearchToBrowse(client: SplitProcessClient, label: string): Promise<void> {
@@ -397,7 +423,7 @@ test('keeps Session Workspace read-only through activity refresh until a Session
       return sessionRow(frame, sessionX) !== undefined && sessionRow(frame, sessionY) !== undefined
         && lines.some(line => line.includes('▾') || line.includes('▸'))
     }, 'the grouped official Workspace lists both Sessions')
-    await focusSearchResult(clientA, sessionX, 'A selects the sibling Session in search')
+    const focusedTitle = await focusSearchResult(clientA, sessionX, 'A selects the sibling Session in search')
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'opening the Workspace switched A').toBe(sessionY)
     const workIndex = workEvents(host).length
     const eventIndex = durableEvents(scene, sessionX).length
@@ -412,7 +438,7 @@ test('keeps Session Workspace read-only through activity refresh until a Session
     'A reconnected on a new generation with the Workspace open')
     await waitFramePredicate(clientA,
       frame => frame.includes('Search all workspaces')
-        && frame.includes(`> ${shortSessionId(sessionX)}`)
+        && frame.includes(`> ${focusedTitle}`)
         && !frame.includes('Workspace membership unavailable'),
     'the recovered Workspace kept the focused result row and no revocation')
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'the carrier recovery switched A').toBe(sessionY)
@@ -422,7 +448,7 @@ test('keeps Session Workspace read-only through activity refresh until a Session
     const callId = await triggerQuestion(scene, host, clientB, sessionX,
       'workspace activity question seed', 'late Question arrival')
     await waitFramePredicate(clientA,
-      frame => frame.includes(`> ${shortSessionId(sessionX)}`) && !frame.includes('[1] Proceed'),
+      frame => frame.includes(`> ${focusedTitle}`) && !frame.includes('[1] Proceed'),
       'the search selection stayed on X with no answerable modal')
     // The grouped Needs fact belongs to the browse tree: use the panel's direct
     // Backspace -> Shift+Tab state transition, prove the exact X/Y rows while
@@ -676,10 +702,16 @@ test('paints a real running subagent as a parent Working count without a child r
     expect(parentFact?.running, 'the real parent Activity fact is idle').toBe(false)
 
     await openWorkspace(client, 'parent opens Workspace while its real child runs')
+    const childShort = shortSessionId(childId)
+    const hasChildTopRow = (frame: string): boolean => frame.split('\n').some(line =>
+      line.startsWith('    ') && line.slice(4, 60).includes(childShort))
     await waitFramePredicate(client, frame => {
-      const row = sessionRow(frame, parent)
-      return row !== undefined && /Working/.test(row) && /child/u.test(row)
-        && !frame.includes(shortSessionId(childId))
+      // The parent is the current selected titled row; its short id can sit in
+      // the adjacent New-row preview. The painted outcome is the selected row's
+      // real Working child count, with no child top-level row.
+      const row = frame.split('\n').find(line => line.startsWith('>   ')
+        && /Working/.test(line) && /child/u.test(line))
+      return row !== undefined && !hasChildTopRow(frame)
     }, 'parent carries a real running-child count and no child top-level row', 60_000)
 
     await client.press('Escape')
@@ -690,9 +722,9 @@ test('paints a real running subagent as a parent Working count without a child r
       'official subagent end')
     await openWorkspace(client, 'parent reopens Workspace after the real child ended')
     await waitFramePredicate(client, frame => {
-      const row = sessionRow(frame, parent)
+      const row = frame.split('\n').find(line => line.startsWith('>   '))
       return row !== undefined && !/Working/.test(row) && !/child/u.test(row)
-        && !frame.includes(shortSessionId(childId))
+        && !hasChildTopRow(frame)
     }, 'the parent child count is withdrawn with the real child', 60_000)
     await client.press('Escape')
     await waitFrameGone(client, 'Sessions ·', 'Workspace closed after withdrawal')

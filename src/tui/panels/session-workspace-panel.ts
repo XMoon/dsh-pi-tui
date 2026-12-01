@@ -185,8 +185,9 @@ const WIDE_RIGHT_MIN_CELLS = 34
  *  per row; below it every fact owns its own full-width label/value rows. */
 const WIDE_TWO_FACT_MIN_COLUMNS = 120
 /** One Inspector identity region (title/status/freshness/notice) plus at least
- *  one fact row. The split decision never depends on loading/error data. */
-const INSPECTOR_SPLIT_MIN_BUDGET = 5
+ *  one real compact fact row. The split decision never depends on loading/error
+ *  data. */
+const INSPECTOR_SPLIT_MIN_BUDGET = 6
 /** The two plain cells that make a Session a CHILD of its Folder row. `> ` stays
  *  in the fixed tree gutter, so the bullet and the identity move together. */
 const SESSION_TREE_INDENT = 2
@@ -333,47 +334,62 @@ function projectInputLine(rawLine: string, width: number, value: string): SafeIn
   return { line: fit(safeLine, width), safe: safeValue }
 }
 
-/** The minimum cells a row's IDENTITY (title, or the short id when untitled)
- *  owns before secondary meta may use the row: two same-cwd Sessions must stay
- *  distinguishable even in a narrow terminal. */
-const MIN_IDENTITY_CELLS = 12
+/** The current-value state chip of a Session row. ONE whole device: it is never
+ *  sliced and never recoloured by selection. */
+const CURRENT_CHIP_TEXT = '[current]'
+const CURRENT_CHIP_CELLS = 1 + visibleWidth(CURRENT_CHIP_TEXT)
 
-/**
- * Split one row into an identity column and a secondary column. The identity
- * gets its full width when short, otherwise at least {@link MIN_IDENTITY_CELLS}
- * and at most 60% of the available cells; a meta column that cannot fit a
- * two-cell gap plus one word is dropped entirely so the identity never collapses
- * to `…`.
- */
-function rowColumns(titleWidth: number, width: number): { readonly identity: number; readonly meta: number } {
-  const available = Math.max(1, width - 4)
-  const identity = Math.min(
-    available,
-    Math.max(1, Math.min(titleWidth, Math.max(MIN_IDENTITY_CELLS, Math.floor(available * 0.6)))),
-  )
-  let meta = Math.max(0, available - identity)
-  if (meta < 3) return { identity: available, meta: 0 }
-  meta -= 2 // the two-cell gap between the columns
-  return { identity, meta }
+/** How an existing identity budget is split between the title and the optional
+ *  disambiguating short id / current chip. A title-less row paints its canonical
+ *  short id as the identity. */
+function identityCells(
+  cells: number,
+  shortId: string,
+  current: boolean,
+  showId: boolean,
+  titled: boolean,
+): { readonly label: number; readonly id: number; readonly chip: number } {
+  const chip = current && cells >= CURRENT_CHIP_CELLS + 1 ? CURRENT_CHIP_CELLS : 0
+  const id = titled && showId && cells > chip + 2 + visibleWidth(shortId)
+    ? 2 + visibleWidth(shortId)
+    : 0
+  return { label: Math.max(0, cells - chip - id), id, chip }
 }
 
-/** Compose the row IDENTITY: the stable short Session id always precedes the
- *  title (a title alone can repeat across Sessions whose id, cwd and age are
- *  otherwise identical). The id stays visible; the title uses the remaining
- *  identity cells and yields to the id, never the reverse. */
-function identityText(shortId: string, title: string | undefined, selected: boolean): string {
-  if (title === undefined || title === '') {
-    // An untitled row's ID *is* its identity: it takes the normal text role and
-    // the selected strong role, not the secondary dim role.
-    return selected ? color.textStrong(shortId) : color.text(shortId)
+/** Compose the title-first identity: title (or the canonical short id when the
+ *  sanitized title is empty), then only the necessary short id, then the whole
+ *  current chip. The caller has already reserved the cells. */
+function composeIdentity(
+  title: string | undefined,
+  shortId: string,
+  cells: number,
+  options: { readonly selected: boolean; readonly showId: boolean; readonly current: boolean },
+): string {
+  const titled = title !== undefined && title.trim() !== ''
+  const split = identityCells(Math.max(0, cells), shortId, options.current, options.showId, titled)
+  const chip = split.chip === 0 ? '' : color.textMuted(` ${CURRENT_CHIP_TEXT}`)
+  if (!titled) {
+    const label = truncateToWidth(shortId, Math.max(0, cells - split.chip), '…', false)
+    return `${options.selected ? color.textStrong(label) : color.text(label)}${chip}`
   }
-  const paintedTitle = selected ? color.textStrong(title) : color.text(title)
-  return `${color.textDim(shortId)}  ${paintedTitle}`
+  const label = truncateToWidth(title, split.label, '…', false)
+  const painted = options.selected ? color.textStrong(label) : color.text(label)
+  const id = split.id === 0 ? '' : `  ${color.textDim(shortId)}`
+  return `${painted}${id}${chip}`
 }
 
-/** The visible text width of the identity composition (title + stable id). */
-function identityWidth(shortId: string, title: string | undefined): number {
-  return title === undefined || title === '' ? visibleWidth(shortId) : visibleWidth(shortId) + 2 + visibleWidth(title)
+/** The visible title prefix this row really paints in its identity slot before
+ *  any disambiguating id is added. Two rows sharing it would be
+ *  indistinguishable on screen, so only that colliding set keeps its short id. */
+function identityTitlePrefix(
+  title: string | undefined,
+  shortId: string,
+  cells: number,
+  current: boolean,
+): string {
+  if (title === undefined || title.trim() === '') return shortId
+  const split = identityCells(Math.max(0, cells), shortId, current, false, true)
+  return truncateToWidth(title, split.label, '…', false)
 }
 
 /** Pad one already-truncated column to its exact cell budget. */
@@ -550,6 +566,11 @@ export class SessionWorkspacePanel implements Component {
   private lastPaintedBrowseIds: string[] = []
   private lastPaintedTreeIds: string[] = []
   private lastPaintedResultIds: string[] = []
+  /** The visible-title collisions of THIS frame's real identity slots. Only a
+   *  colliding row keeps its short Session id; there is no persistent map and no
+   *  render-triggered IO. */
+  private browseIdentityIds: ReadonlySet<string> = new Set()
+  private searchIdentityIds: ReadonlySet<string> = new Set()
   /** The ordered groups of the last painted frame (the stable tie-break for
    *  rows whose official `updatedAt` collides). */
   private paintedGroups: readonly SessionWorkspaceGroupView[] = []
@@ -598,14 +619,7 @@ export class SessionWorkspacePanel implements Component {
   /** The selected Session whose inline Inspector this frame really painted (the
    *  two-column right pane). Used only for presentation-only repaint admission. */
   private lastPaintedInlineInspectorSessionId: string | undefined
-  /** The inline right Inspector's semantic reading anchor and the id it belongs
-   *  to. Switching id starts at the top; same-id refresh/resize re-projects the
-   *  anchor so the same (or nearest surviving) fact stays at the top. */
-  private inlineInspectorAnchor: InspectorReadingAnchor | undefined
-  private inlineInspectorAnchorId: string | undefined
-  /** The body this frame really painted, used by the wheel/page scroll verbs. */
-  private lastInlineInspectorLines: readonly InspectorReadingLine[] = []
-  private lastInlineInspectorBodyRows = 0
+  /** The body this frame really painted for the full-width page's own scroll. */
   private lastInspectorPageLines: readonly InspectorReadingLine[] = []
   private lastInspectorPageBodyRows = 0
   /** The per-open mouse gesture: one press identity, cleared by ANY content
@@ -944,6 +958,7 @@ export class SessionWorkspacePanel implements Component {
       mode: this.options.initialDirectoryChooser === true ? 'choose-directory' : 'browse',
       canAddDirectory: this.host.onAddDirectory !== undefined,
       canNewSession: this.host.onNewSession !== undefined,
+      currentQuietBlankWorkspaceId: view.currentQuietBlankWorkspaceId,
     })
     this.treeRowsCache = rows
     return rows
@@ -1935,11 +1950,11 @@ export class SessionWorkspacePanel implements Component {
         this.scrollReader(delta)
         return consumed
       case 'wheel-inspector':
+        // Only the full-width reading page owns an inspector scroll region. The
+        // inline right Overview is passive: the root consumed the wheel but the
+        // pane owns no scrollport, no selection and no anchor.
         this.pressed = undefined
         if (this.focus === 'inspector' && this.inspectorPage !== undefined) this.scrollInspectorPage(delta)
-        // The inline Inspector never steals the list's keyboard focus: the wheel
-        // scrolls only its own painted body while the typed selection stays put.
-        else if (this.focus === 'list' || this.focus === 'search-results') this.scrollInlineInspector(delta)
         return consumed
     }
   }
@@ -2065,6 +2080,8 @@ export class SessionWorkspacePanel implements Component {
     this.lastPaintedBrowseIds = []
     this.lastPaintedTreeIds = []
     this.lastPaintedResultIds = []
+    this.browseIdentityIds = new Set()
+    this.searchIdentityIds = new Set()
     this.lastPaintedInlineInspectorSessionId = undefined
     this.inspectorPagePainted = false
     this.inspectorScrollPainted = false
@@ -2244,7 +2261,7 @@ export class SessionWorkspacePanel implements Component {
       return this.renderSingleColumn(width, budget)
     }
     const leftWidth = Math.min(
-      Math.max(WIDE_LEFT_MIN_CELLS, Math.floor(width * 0.55)),
+      Math.max(WIDE_LEFT_MIN_CELLS, Math.floor(width * 0.65)),
       width - 2 - WIDE_RIGHT_MIN_CELLS,
     )
     const rightWidth = width - leftWidth - 2
@@ -2385,6 +2402,7 @@ export class SessionWorkspacePanel implements Component {
         mode: this.options.initialDirectoryChooser === true ? 'choose-directory' : 'browse',
         canAddDirectory: this.host.onAddDirectory !== undefined,
         canNewSession: this.host.onNewSession !== undefined,
+        currentQuietBlankWorkspaceId: view.currentQuietBlankWorkspaceId,
       },
     )
     if (finalRows.length > listCapacity) return
@@ -2462,7 +2480,16 @@ export class SessionWorkspacePanel implements Component {
       offset = rebaseOffset(base, selectedIndex, rows.length, capacity)
     }
     offset = Math.min(Math.max(0, offset), Math.max(0, rows.length - 1))
-    const visibleRows = rows.slice(offset)
+    const visibleRows = rows.slice(offset, offset + Math.max(1, budget - lines.length))
+    this.browseIdentityIds = this.collidingIdentityIds(visibleRows.flatMap((entry) => {
+      if (entry.kind !== 'session') return []
+      const row = this.snapshot.rows.find(candidate => candidate.id === entry.sessionId)
+      const fact = view.rowsById.get(entry.sessionId)
+      if (row === undefined || fact === undefined) return []
+      const grouped = this.rowGroupedUnderOfficialWorkspace(entry.workspaceId)
+      const prefix = this.browseRowLayout(row, fact, grouped, width, false, false).titlePrefix
+      return [{ id: entry.sessionId, prefix, title: row.title === undefined ? '' : sanitizedPhysicalLine(row.title) }]
+    }))
     let painted = 0
     for (const entry of visibleRows) {
       if (lines.length >= budget) break
@@ -2546,7 +2573,14 @@ export class SessionWorkspacePanel implements Component {
       return true
     }
     if (entry.kind === 'newSession') {
-      lines.push(fit(`${marker}  ${color.textMuted('+ ')}${selected ? color.textStrong('New session') : color.text('New session')}`, width))
+      // A proved hidden quiet current blank moves its marker onto this EXISTING
+      // action: `+ New session [current]`. The chip is atomic and the action's
+      // real identity/press route is unchanged.
+      const prefix = `${marker}  ${color.textMuted('+ ')}`
+      const chip = entry.current ? color.textMuted(` ${CURRENT_CHIP_TEXT}`) : ''
+      const labelCells = Math.max(0, width - visibleWidth(prefix) - visibleWidth(chip))
+      const label = selected ? color.textStrong('New session') : color.text('New session')
+      lines.push(fit(`${prefix}${truncateToWidth(label, labelCells, '…', false)}${chip}`, width))
       regions.push({ kind: 'tree-row', id: entry.id, xStart: 0, xEnd: Math.max(0, width - 1), line })
       this.lastPaintedTreeIds.push(entry.id)
       return true
@@ -2561,7 +2595,8 @@ export class SessionWorkspacePanel implements Component {
     const row = this.snapshot.rows.find(candidate => candidate.id === entry.sessionId)
     const fact = this.frameView().rowsById.get(entry.sessionId)
     if (row === undefined || fact === undefined) return false
-    lines.push(this.browseRowLine(row, fact, selected, width))
+    const grouped = this.rowGroupedUnderOfficialWorkspace(entry.workspaceId)
+    lines.push(this.browseRowLine(row, fact, grouped, selected, width))
     regions.push({ kind: 'tree-row', id: entry.id, xStart: 0, xEnd: Math.max(0, width - 1), line })
     this.lastPaintedBrowseIds.push(entry.sessionId)
     this.lastPaintedTreeIds.push(entry.id)
@@ -2743,6 +2778,11 @@ export class SessionWorkspacePanel implements Component {
     const selectedIndex = Math.max(0, rows.findIndex(result => result.row.id === this.selectedSearchSessionId))
     this.resultScroll = rebaseOffset(this.resultScroll, selectedIndex, rows.length, rowBudget)
     const visible = rows.slice(this.resultScroll, this.resultScroll + rowBudget)
+    this.searchIdentityIds = this.collidingIdentityIds(visible.map((result) => ({
+      id: result.row.id,
+      prefix: this.searchRowLayout(result, false, width, false).titlePrefix,
+      title: result.row.title === undefined ? '' : sanitizedPhysicalLine(result.row.title),
+    })))
     for (const result of visible) {
       if (lines.length >= budget) break
       regions.push({ kind: 'result', id: result.row.id, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length })
@@ -2764,35 +2804,9 @@ export class SessionWorkspacePanel implements Component {
         lines.push(color.textMuted('No result selected'))
         return { lines: lines.slice(0, budget), regions: [] }
       }
-      const row = result.row
-      // Keep the accepted Host hit's provenance beside the SAME Inspector read:
-      // the excerpt is display-only and never starts another read.
-      const provenance: string[] = [`${color.textDim('Match: ')}${color.text(result.source)}`]
-      if (result.snippet !== undefined) {
-        provenance.push(color.textDim('Excerpt:'))
-        const wrapped = wrapTextWithAnsi(sanitizedPhysicalLine(result.snippet), width)
-        for (let index = 0; index < Math.min(3, wrapped.length); index += 1) {
-          const excerptLine = index === 2 && wrapped.length > 3
-            ? `${truncateToWidth(wrapped[index]!, Math.max(0, width - 1), '', false)}…`
-            : truncateToWidth(wrapped[index]!, width, '…', false)
-          provenance.push(color.text(excerptLine))
-        }
-      }
-      // Provenance may use only what remains after the FIXED Inspector identity
-      // plus one real fact row; a tiny pane drops provenance, never the fact.
-      const reserve = Math.min(provenance.length, Math.max(0, budget - INSPECTOR_SPLIT_MIN_BUDGET))
-      const inspector = this.renderInspectorPaneLines(
-        row.id,
-        'search',
-        width,
-        Math.max(1, budget - reserve),
-        terminalWidth,
-        false,
-      )
-      return {
-        lines: [...inspector.lines, ...provenance].slice(0, budget),
-        regions: inspector.regions,
-      }
+      // The accepted Host source + excerpt are part of the compact Overview
+      // itself (one provenance, no duplicated preview block).
+      return this.renderInspectorPaneLines(result.row.id, 'search', width, budget, terminalWidth)
     }
     const row = this.selectedBrowseRow()
     if (row === undefined) {
@@ -2867,7 +2881,7 @@ export class SessionWorkspacePanel implements Component {
         return { lines: lines.slice(0, budget), regions: [] }
       }
       case 'session': {
-        return this.renderInspectorPaneLines(row.sessionId, 'browse', width, budget, terminalWidth, true)
+        return this.renderInspectorPaneLines(row.sessionId, 'browse', width, budget, terminalWidth)
       }
     }
   }
@@ -2890,9 +2904,9 @@ export class SessionWorkspacePanel implements Component {
       workspaces: this.workspaceFacts(),
       workspaceBaselineProven: this.workspaces.proven,
       currentSessionId: this.options.currentSessionId,
-      ...(result === undefined || result.snippet === undefined
+      ...(result === undefined
         ? {}
-        : { excerpt: { source: result.source, snippet: result.snippet } }),
+        : { excerpt: { source: result.source, ...(result.snippet === undefined ? {} : { snippet: result.snippet }) } }),
     })
   }
 
@@ -3026,25 +3040,25 @@ export class SessionWorkspacePanel implements Component {
     return line === undefined ? undefined : { token: line.token, offset: line.offset, ordinal: Math.max(0, index) }
   }
 
-  /** The inline right-pane Inspector: a FIXED identity/status region plus the
-   *  scrollable fact groups. The list keeps keyboard focus; the wheel scrolls
-   *  only this painted body. */
+  /** The inline right-pane OVERVIEW: a FIXED identity/status region plus the
+   *  SAME compact summary groups both renderers consume. It is passive: the list
+   *  keeps keyboard focus and the right pane owns no scrollport/anchor. */
   private renderInspectorPaneLines(
     sessionId: string,
     origin: 'browse' | 'search',
     width: number,
     budget: number,
     terminalWidth: number,
-    includeExcerpt: boolean,
   ): PaneRender {
     const view = this.inspectorViewFor(sessionId, origin)
     if (view === undefined) {
       return { lines: [color.textMuted(fit('Session unavailable', width))].slice(0, budget), regions: [] }
     }
-    // The identity/status/freshness/scope-or-notice budget is FIXED by geometry,
-    // not by data state: a loading update never steals the fact rows or changes
-    // the list/right split.
+    // The identity/status/freshness/notice budget is FIXED by geometry, not by
+    // data state: a loading update never steals the fact rows or changes the
+    // list/right split.
     const fixed = [
+      fit(color.textMuted('Overview'), width),
       fit(color.textStrong(truncateToWidth(view.title, width, '…', false)), width),
       fit(color.textDim(truncateToWidth(`${view.shortId} · ${view.stateLabel}`, width, '…', false)), width),
       fit(color.textDim(truncateToWidth(view.freshness, width, '…', false)), width),
@@ -3052,27 +3066,65 @@ export class SessionWorkspacePanel implements Component {
         ? color.textMuted(truncateToWidth('Read-only statistics', width, '…', false))
         : this.inspectorNotice(view, width), width),
     ]
-    if (this.inlineInspectorAnchorId !== sessionId) {
-      this.inlineInspectorAnchorId = sessionId
-      this.inlineInspectorAnchor = undefined
-    }
     const bodyBudget = Math.max(0, budget - fixed.length)
-    const all = bodyBudget <= 0
+    const body = bodyBudget <= 0
       ? []
-      : this.inspectorGroupLines(view.groups, width, terminalWidth >= WIDE_TWO_FACT_MIN_COLUMNS, includeExcerpt)
-    const start = this.inspectorReadingStart(this.inlineInspectorAnchor, all, bodyBudget)
-    const body = all.slice(start, start + bodyBudget)
-    if (body.length > 0) this.inlineInspectorAnchor = this.inspectorAnchorAt(all, start)
-    this.lastInlineInspectorLines = all
-    this.lastInlineInspectorBodyRows = Math.min(bodyBudget, all.length)
+      : this.compactSummaryLines(view.summaryGroups, width, terminalWidth >= WIDE_TWO_FACT_MIN_COLUMNS, bodyBudget)
     this.lastPaintedInlineInspectorSessionId = sessionId
-    const regions: HitRegion[] = body.length === 0
-      ? []
-      : this.wheelZoneRegions('wheel-inspector', fixed.length, fixed.length + body.length, width)
     return {
       lines: [...fixed, ...body.map(line => line.text)].slice(0, budget),
-      regions,
+      regions: [],
     }
+  }
+
+  /** The bounded compact Overview lines: group heads plus their real facts, in
+   *  P0->P3 order. The accepted Search excerpt is capped at three content lines;
+   *  everything else is the shared summary projection. */
+  private compactSummaryLines(
+    groups: readonly SessionInspectorGroup[],
+    width: number,
+    twoPerRow: boolean,
+    bodyBudget: number,
+  ): InspectorReadingLine[] {
+    const lines: InspectorReadingLine[] = []
+    for (const group of groups) {
+      if (lines.length >= bodyBudget) break
+      // A non-prose group head without one real value is an orphan; withhold
+      // the heading rather than paint a misleading section label. When only a
+      // single row remains, paint its first real fact without the heading; the
+      // prose Match head is itself the accepted source fact and may stand alone.
+      if (group.prose !== true && bodyBudget - lines.length < 2) {
+        const first = this.inspectorFactLines(group.facts, group.id, width, twoPerRow)[0]
+        if (first !== undefined && lines.length < bodyBudget) lines.push(first)
+        break
+      }
+      lines.push({
+        text: color.textMuted(truncateToWidth(group.head, width, '…', false)),
+        token: `${group.id}/@head`,
+        offset: 0,
+      })
+      if (group.prose === true) {
+        for (const fact of group.facts) {
+          if (bodyBudget - lines.length < 2) break
+          const wrapped = wrapTextWithAnsi(fact.value, Math.max(1, width))
+          const shown = wrapped.slice(0, 3)
+          lines.push({ text: color.textDim(truncateToWidth(fact.label, width, '…', false)), token: `${group.id}/${fact.label}`, offset: 0 })
+          shown.forEach((line, index) => {
+            if (lines.length >= bodyBudget) return
+            const text = index === shown.length - 1 && wrapped.length > shown.length
+              ? `${truncateToWidth(line, Math.max(0, width - 1), '', false)}…`
+              : truncateToWidth(line, width, '…', false)
+            lines.push({ text: color.text(text), token: `${group.id}/${fact.label}`, offset: index + 1 })
+          })
+        }
+        continue
+      }
+      for (const line of this.inspectorFactLines(group.facts, group.id, width, twoPerRow)) {
+        if (lines.length >= bodyBudget) break
+        lines.push(line)
+      }
+    }
+    return lines
   }
 
   /** The full-width Inspector page: fixed identity/status lines and the ONE
@@ -3148,24 +3200,6 @@ export class SessionWorkspacePanel implements Component {
       lines: [...fixedShown, ...body.map(line => line.text)].slice(0, budget),
       regions,
     }
-  }
-
-  private scrollInlineInspector(delta: number): void {
-    const sessionId = this.lastPaintedInlineInspectorSessionId
-    if (sessionId === undefined) return
-    if (this.inlineInspectorAnchorId !== sessionId) {
-      this.inlineInspectorAnchorId = sessionId
-      this.inlineInspectorAnchor = undefined
-    }
-    const bodyRows = this.lastInlineInspectorBodyRows
-    if (bodyRows <= 0) return
-    const start = this.inspectorReadingStart(this.inlineInspectorAnchor, this.lastInlineInspectorLines, bodyRows)
-    const next = Math.min(
-      Math.max(0, start + delta),
-      Math.max(0, this.lastInlineInspectorLines.length - bodyRows),
-    )
-    this.inlineInspectorAnchor = this.inspectorAnchorAt(this.lastInlineInspectorLines, next)
-    this.host.requestRender()
   }
 
   /** The Reader's ONE scrollable body. The global Action Bar is the only exit
@@ -3291,135 +3325,201 @@ export class SessionWorkspacePanel implements Component {
     return count > 0 ? `Working · ${count} running ${count === 1 ? 'child' : 'children'}` : 'Working'
   }
 
-  private browseRowLine(row: SessionBrowserRow, fact: SessionWorkspaceRowFact, selected: boolean, width: number): string {
+  /** Whether the row is painted as a CHILD of a real official Workspace. Only
+   *  then is its cwd redundant; flat fallback, synthetic groups and Search keep
+   *  their real path hint. */
+  private rowGroupedUnderOfficialWorkspace(workspaceId: string): boolean {
+    return this.workspaces.proven && this.workspaces.byId.has(workspaceId)
+  }
+
+  /** The visible-title collisions of the REAL painted set. A row whose visible
+   *  title prefix equals another painted row keeps its short id; every other
+   *  row is title-first. One pass, no persistent map and no render IO. */
+  private collidingIdentityIds(entries: readonly { readonly id: string; readonly prefix: string; readonly title?: string }[]): ReadonlySet<string> {
+    const groups = new Map<string, string[]>()
+    const add = (key: string, id: string): void => {
+      if (key === '') return
+      const group = groups.get(key) ?? []
+      group.push(id)
+      groups.set(key, group)
+    }
+    for (const entry of entries) {
+      add(`prefix:${entry.prefix}`, entry.id)
+      // Two exact same titles collide even when a variable source/status width
+      // makes their painted prefix lengths differ. This is the identity fact,
+      // not a second layout solver.
+      if (entry.title !== undefined && entry.title.trim() !== '') add(`title:${entry.title}`, entry.id)
+    }
+    const collisions = new Set<string>()
+    for (const ids of groups.values()) {
+      if (ids.length < 2) continue
+      for (const id of ids) collisions.add(id)
+    }
+    return collisions
+  }
+
+  /** Compose ONE browse Session row. The title owns the identity slot first;
+   *  the current chip and the necessary short id stay whole. A grouped official
+   *  child never repeats its Workspace path; age/cwd and the status group yield
+   *  before the title is cut to a useless prefix. */
+  private browseRowLayout(
+    row: SessionBrowserRow,
+    fact: SessionWorkspaceRowFact,
+    grouped: boolean,
+    width: number,
+    showId: boolean,
+    selected: boolean,
+  ): { readonly line: string; readonly titlePrefix: string } {
     const current = row.id === this.options.currentSessionId
     const marker = selected ? color.primary('> ') : '  '
-    const currentMark = current ? color.success('● ') : ''
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
     const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
-    // A Session is painted as a CHILD of its Folder: the fixed `> ` gutter stays
-    // in the tree root column while the bullet, the identity and the status all
-    // start two cells further right.
+    const titled = title !== undefined && title.trim() !== ''
+    const contentWidth = Math.max(1, width - 2 - SESSION_TREE_INDENT)
+    const age = color.textMuted(formatSessionAge(row.updatedAt))
+    const cwd = grouped ? undefined : color.textDim(workspaceKey(row.cwd))
+    const baseIdentity = (titled ? visibleWidth(title) : visibleWidth(shortId))
+      + (showId && titled ? 2 + visibleWidth(shortId) : 0)
+      + (current ? CURRENT_CHIP_CELLS : 0)
     const status = this.browseStatusParts(fact)
     if (status === undefined) {
-      const meta = [
-        color.textMuted(formatSessionAge(row.updatedAt)),
-        color.textDim(workspaceKey(row.cwd)),
-      ].join(color.textMuted(' · '))
-      const columns = rowColumns(identityWidth(shortId, title), Math.max(1, width - SESSION_TREE_INDENT))
-      const label = truncateToWidth(identityText(shortId, title, selected), columns.identity, '…', false)
-      const secondary = columns.meta > 0 ? truncateToWidth(meta, columns.meta, '…', false) : ''
-      return fit(
-        `${marker}${' '.repeat(SESSION_TREE_INDENT)}${currentMark}${padColumn(label, columns.identity)}${secondary === '' ? '' : `  ${secondary}`}`,
-        width,
-      )
+      const meta = [age, ...(cwd === undefined ? [] : [cwd])].join(color.textMuted(' · '))
+      const metaCells = visibleWidth(meta)
+      if (metaCells > 0 && baseIdentity + 2 + metaCells <= contentWidth) {
+        const identityBudget = contentWidth - 2 - metaCells
+        const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+        return {
+          line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${padColumn(identity, identityBudget)}  ${meta}`, width),
+          titlePrefix: identityTitlePrefix(title, shortId, identityBudget, current),
+        }
+      }
+      return {
+        line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
+        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
+      }
     }
     // The status group is reserved WHOLE at the right edge before the identity
-    // is laid out: full key state > short id > title prefix > age > cwd. The
-    // `Working` secondary segment is dropped whole first on a narrow row.
-    const fixed = 2 + SESSION_TREE_INDENT + (current ? 2 : 0)
-    const contentWidth = Math.max(1, width - fixed)
-    const idWidth = visibleWidth(shortId)
-    const minimumIdentity = idWidth + 2 + Math.min(visibleWidth(title ?? ''), MIN_TITLE_CELLS)
+    // is laid out: key status and the current chip outrank the title tail. The
+    // title gets the remaining cells (a long title yields), and age/cwd only
+    // use cells left after the real identity. A collision id is part of that
+    // identity reservation, never an optional afterthought.
     const full = status.secondary === undefined
       ? status.primary
       : `${status.primary}${color.textMuted(' · ')}${status.secondary}`
+    const idCells = showId && titled ? 2 + visibleWidth(shortId) : 0
+    const chipCells = current ? CURRENT_CHIP_CELLS : 0
+    const minimumTitle = titled ? Math.min(visibleWidth(title), MIN_TITLE_CELLS) : Math.min(visibleWidth(shortId), 1)
     const candidates = [
       full,
       ...(status.compact === undefined || status.compact === full ? [] : [status.compact]),
       ...(status.primary === full ? [] : [status.primary]),
     ]
-    const statusFits = (text: string): boolean => visibleWidth(text) + 2 + minimumIdentity <= contentWidth
-    const statusText = candidates.find(statusFits) ?? status.primary
-    const identityBudget = Math.max(0, contentWidth - visibleWidth(statusText) - 2)
-    const identity = identityText(shortId, title, selected)
-    let left = truncateToWidth(identity, identityBudget, '…', false)
-    // Age/cwd are inline secondary facts (no status marker). Each whole fact is
-    // added only when the complete identity already fits and the row still has
-    // room for it; the title never shrinks to make room for them.
-    if (visibleWidth(identity) <= identityBudget) {
-      const facts = [
-        color.textMuted(formatSessionAge(row.updatedAt)),
-        color.textDim(workspaceKey(row.cwd)),
-      ]
-      let room = identityBudget - visibleWidth(identity)
-      for (const factText of facts) {
-        const cost = 3 + visibleWidth(factText)
-        if (cost > room) continue
-        left = `${left}${color.textMuted(' · ')}${factText}`
-        room -= cost
-      }
+    const fitsWith = (identityCells: number): string | undefined =>
+      candidates.find((text) => visibleWidth(text) + 2 + identityCells <= contentWidth)
+    // Prefer a recognisable title, but a key status never disappears merely to
+    // keep more title cells: retry with the smallest truthful identity.
+    const statusText = fitsWith(idCells + chipCells + minimumTitle)
+      ?? fitsWith(idCells + chipCells + 1)
+      // Extreme combined current+collision+status grant: preserve the key
+      // status/current chip and a readable title; the complete ID remains in
+      // the existing F2/Details reading. Disambiguation yields before status.
+      ?? fitsWith(chipCells + 1)
+    const identityBudget = statusText === undefined
+      ? contentWidth
+      : Math.max(0, contentWidth - visibleWidth(statusText) - 2)
+    let identityCellsBudget = identityBudget
+    let tail = ''
+    const identityFull = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+    let room = identityBudget - visibleWidth(identityFull)
+    for (const factText of [age, ...(cwd === undefined ? [] : [cwd])]) {
+      const cost = 3 + visibleWidth(factText)
+      if (cost > room) continue
+      tail = `${tail}${color.textMuted(' · ')}${factText}`
+      room -= cost
     }
-    return fit(
-      `${marker}${' '.repeat(SESSION_TREE_INDENT)}${currentMark}${padColumn(left, identityBudget)}  ${statusText}`,
-      width,
-    )
+    identityCellsBudget = Math.max(0, identityBudget - visibleWidth(tail))
+    const identity = composeIdentity(title, shortId, identityCellsBudget, { selected, showId, current })
+    const left = `${identity}${tail}`
+    return {
+      line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${padColumn(left, identityBudget)}${statusText === undefined ? '' : `  ${statusText}`}`, width),
+      titlePrefix: identityTitlePrefix(title, shortId, identityCellsBudget, current),
+    }
   }
 
-  private searchRowLine(result: SessionBrowserSearchResult, selected: boolean, width: number): string {
+  private browseRowLine(row: SessionBrowserRow, fact: SessionWorkspaceRowFact, grouped: boolean, selected: boolean, width: number): string {
+    return this.browseRowLayout(row, fact, grouped, width, this.browseIdentityIds.has(row.id), selected).line
+  }
+
+  /** Compose ONE Search result row with the SAME title-first identity. The
+   *  accepted Host source word and a bounded excerpt stay real facts; the
+   *  excerpt yields whole before identity/source. */
+  private searchRowLayout(
+    result: SessionBrowserSearchResult,
+    selected: boolean,
+    width: number,
+    showId: boolean,
+  ): { readonly line: string; readonly titlePrefix: string } {
     const row = result.row
     const current = row.id === this.options.currentSessionId
     const marker = selected ? color.primary('> ') : '  '
-    const currentMark = current ? color.success('● ') : ''
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
     const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
-    // The full source word is projected as-is: a metadata row never borrows a
-    // content tone, and a content/both row keeps the official `Content`/`Both`.
+    const titled = title !== undefined && title.trim() !== ''
+    const contentWidth = Math.max(1, width - 2)
     const source = result.source
+    const idCells = showId && titled ? 2 + visibleWidth(shortId) : 0
+    const chipCells = current ? CURRENT_CHIP_CELLS : 0
+    const minimumTitle = titled ? 1 : Math.min(visibleWidth(shortId), 1)
+    const fixedIdentity = idCells + chipCells + minimumTitle
+    const sourcePrefix = `  ${color.textDim(source)}`
+    const sourceCells = visibleWidth(sourcePrefix)
+    // The source word is a required accepted fact; a long title/excerpt yields
+    // before it. Only an actual extreme-width impossibility drops the source.
+    if (sourceCells + fixedIdentity > contentWidth) {
+      return {
+        line: fit(`${marker}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
+        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
+      }
+    }
     if (result.snippet === undefined) {
-      const meta = [
-        color.textMuted(`${source} · ${formatSessionAge(row.updatedAt)}`),
-        color.textDim(workspaceKey(row.cwd)),
-      ].join(color.textMuted(' · '))
-      const columns = rowColumns(identityWidth(shortId, title), width)
-      const label = truncateToWidth(identityText(shortId, title, selected), columns.identity, '…', false)
-      const secondary = columns.meta > 0 ? truncateToWidth(meta, columns.meta, '…', false) : ''
-      return fit(
-        `${marker}${currentMark}${padColumn(label, columns.identity)}${secondary === '' ? '' : `  ${secondary}`}`,
-        width,
-      )
+      // Metadata-only Search never reserves a nonexistent excerpt. The source
+      // word is whole; age/cwd use only cells left after the real identity.
+      const identityBudget = contentWidth - sourceCells
+      const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+      const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
+      const meta = [color.textMuted(formatSessionAge(row.updatedAt))]
+      if (row.cwd !== undefined) meta.push(color.textDim(workspaceKey(row.cwd)))
+      let extra = ''
+      let room = identityBudget - visibleWidth(identity)
+      for (const factText of meta) {
+        const cost = 3 + visibleWidth(factText)
+        if (cost > room) continue
+        extra += `${color.textMuted(' · ')}${factText}`
+        room -= cost
+      }
+      return {
+        line: fit(`${marker}${identity}${sourcePrefix}${extra}`, width),
+        titlePrefix,
+      }
     }
-
-    // A Host excerpt outranks age/cwd. Preserve the stable short id, a
-    // recognisable title prefix, the WHOLE source word, then as much of the
-    // terminal-cell-safe excerpt as the row can hold; a title tail is the only
-    // lower-priority claimant. A source that cannot fit whole is omitted whole.
+    // Content Search reserves a readable excerpt when the row has room, but
+    // never at the cost of the source or the necessary collision id.
+    const excerptReserve = 8
+    const canReserveExcerpt = contentWidth >= sourceCells + fixedIdentity + 1 + 2 + excerptReserve
+    const identityBudget = contentWidth - sourceCells - (canReserveExcerpt ? 2 + excerptReserve : 0)
+    const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+    const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
     const snippet = sanitizedPhysicalLine(result.snippet)
-    const contentWidth = Math.max(0, width - visibleWidth(marker) - visibleWidth(currentMark))
-    const idWidth = visibleWidth(shortId)
-    if (contentWidth <= idWidth) {
-      return fit(`${marker}${currentMark}${truncateToWidth(color.textDim(shortId), contentWidth, '', false)}`, width)
-    }
-    const titleWidth = title === undefined ? 0 : visibleWidth(title)
-    let titleCells = titleWidth === 0 ? 0 : Math.min(MIN_TITLE_CELLS, titleWidth, Math.max(1, contentWidth - idWidth - 2))
-    const paintTitle = (cells: number): string => {
-      if (cells <= 0 || title === undefined) return ''
-      const prefix = truncateToWidth(title, cells, '…', false)
-      return `  ${selected ? color.textStrong(prefix) : color.text(prefix)}`
-    }
-    let remaining = contentWidth - idWidth - (titleCells === 0 ? 0 : 2 + titleCells)
-    const sourceWidth = visibleWidth(source)
-    let sourceSegment = ''
-    let excerptCells = 0
-    if (remaining >= 2 + sourceWidth + 3 + 2 + 1) {
-      sourceSegment = `  ${color.textDim(source)}${color.textMuted(' · ')}`
-      remaining -= 2 + sourceWidth + 3
-      excerptCells = Math.max(0, remaining - 2)
-    } else if (remaining >= 2 + 2 + 1) {
-      sourceSegment = '  '
-      remaining -= 2
-      excerptCells = Math.max(0, remaining - 2)
-    }
-    if (excerptCells >= visibleWidth(snippet) && titleCells > 0 && titleWidth > titleCells) {
-      const extra = Math.min(excerptCells - visibleWidth(snippet), titleWidth - titleCells)
-      titleCells += extra
-      excerptCells -= extra
-    }
-    let line = `${marker}${currentMark}${color.textDim(shortId)}${paintTitle(titleCells)}${sourceSegment}`
+    const excerptCells = Math.max(0, contentWidth - sourceCells - visibleWidth(identity) - 2)
+    let line = excerptCells > 0 ? `${marker}${identity}${sourcePrefix}${color.textMuted(' · ')}` : `${marker}${identity}${sourcePrefix}`
     if (excerptCells > 0) {
       line += color.textMuted(`…${truncateToWidth(snippet, excerptCells, '', false)}…`)
     }
-    return fit(line, width)
+    return { line: fit(line, width), titlePrefix }
+  }
+
+  private searchRowLine(result: SessionBrowserSearchResult, selected: boolean, width: number): string {
+    return this.searchRowLayout(result, selected, width, this.searchIdentityIds.has(result.row.id)).line
   }
 
   /** The ONE status projection shared by every mode. Never a fabricated

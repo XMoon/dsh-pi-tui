@@ -51,9 +51,13 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   folders in Host follow order. The shared read owner keeps the complete official
   roster, but the visible Browse corpus excludes `origin === 'subagent'` rows and
   known quiet blank Sessions (`blank === true`) unless the exact accepted
-  Activity sample proves that row Needs attention or Working, OR that row is the
-  committed current Session of the captured subject. `blank === false`
-  and an absent blank fact remain ordinary rows; a non-current quiet blank stays
+  Activity sample proves that row Needs attention or Working. The committed
+  current Session is NOT an exception: a quiet current blank has no Session row.
+  If and only if that hidden current row is uniquely assigned by the proven
+  official baseline, its ONE Workspace's existing `+ New session` action carries
+  the `[current]` state chip; no synthetic row, hidden id or second action is
+  created. `blank === false`
+  and an absent blank fact remain ordinary rows; a non-current or current quiet blank stays
   hidden even when it has a Client-local completion-unread bit, and selection or
   title enrichment never force a hidden row back into the list. Within each folder,
   visible active priorities are Needs, Working, Completed unread, then ordinary
@@ -124,9 +128,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   authority and owner dispositions are owned by
   [Host/Client workspace New](host-client.md) and
   [actual-id adoption](concurrency.md#actual-id-create-adoption-and-exact-binding-reuse).
-- **The cursor is ONE typed row identity.** `> ` marks the selection; `●` marks
-  the current opened Session, and `· Current` marks the one official Workspace
-  that uniquely contains it. Selection never changes Current, the Host working
+- **The cursor is ONE typed row identity.** `> ` marks the selection; the current
+  opened Session carries the neutral `[current]` state chip on its own Session
+  row, while a hidden quiet current blank moves that ONE chip onto its proved
+  Workspace's `+ New session` action. No `●` bullet or second current device
+  exists. Selection never changes Current, the Host working
   directory or Workspace order. `Right` expands a collapsed Folder and then
   enters its first visible child, `Left` moves from a child to its parent Folder
   and collapses an expanded Folder, and `Enter` runs the selected row's own verb
@@ -139,23 +145,29 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   eligibility change that removes the selected row applies the same rebase before
   publication: its Reader/Inspector is disposed and stale Enter/pointer/read
   completions cannot revive the hidden id.
-- **A Session row is a tree CHILD of its Folder.** The `> ` selection gutter
-  keeps the tree's leftmost two cells, while a Session's `●` current bullet,
-  its identity and its metadata start two cells further right; the bullet
-  therefore follows the same indent instead of staying in the root column. The
-  folder row, its disclosure, `+ New session`, `Add directory` and `Show more`
-  keep their own relative indent, and the flat search-result list keeps its old,
-  unindented geometry. A Session row reserves its right-hand key-fact group
-  before secondary facts: `‣ Needs attention · Question|Approval|Plan review|Late answer`
+- **A Session row is a title-first tree CHILD of its Folder.** The `> ` selection
+  gutter keeps the tree's leftmost two cells while a Session's identity starts
+  two cells further right; the folder row, its disclosure, `+ New session`,
+  `Add directory` and `Show more` keep their own relative indent, and the flat
+  search-result list keeps its unindented geometry. A sanitized non-empty title
+  owns the identity slot first and a title-less row paints its canonical short
+  id. The stable short id is added only when two rows of the ACTUAL painted list
+  share the same visible title prefix in their identity slots (or the native
+  presenter sees the same title twice); a title is never the identity authority
+  and is never used to match a row. The neutral `[current]` state chip is atomic
+  and never recoloured by selection. A grouped official Workspace child omits its
+  redundant path/cwd; flat fallback, synthetic groups and Search keep the real
+  path hint. A Session row reserves its right-hand key-fact group before
+  secondary facts: `‣ Needs attention · Question|Approval|Plan review|Late answer`
   (with a whole `Working · N running child/children` secondary segment when it fits),
   `‣ Working · N running child/children`, the neutral `‣ Completed · unread`, or
   `‣ Pending unverified` for a pending candidate without this Client's answerability. Ordinary history
-  carries no status marker, and age/cwd stay inline secondary facts. The status
+  carries no status marker; age stays an inline secondary fact. The status
   group uses the existing warning/primary/textDim role inks and is never cut
   mid-word: on a narrow row the Working secondary segment is dropped whole
-  first, then age and cwd, while the stable short Session id and a recognisable
-  title prefix stay. See [design-language.md](./design-language.md) for the
-  role inks and the one `‣` marker.
+  first, then age and cwd, while the current chip and a recognisable title prefix
+  stay. See [design-language.md](./design-language.md) for the role inks, the
+  `[current]` chip and the one `‣` marker.
 - **A sessionless destination is not a Current Session.** A Host-verified
   next-create Workspace is ordered first and painted `Next` with the same
   eight-row base history watermark; it never renders as `Current`, because Current
@@ -407,29 +419,37 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Return authority. Its presentation and lifecycle are owned here (PiTUI) and
   in [tsp/session-browser.md](../tsp/session-browser.md) (native).
 - **The Inspector is ONE read-only reading of the SAME admitted target.** The
-  inline right pane is the default at wide/mid sizes; `F2` (the painted
-  `Inspect [F2]` verb) opens the SAME id's full-width Inspector page, and
-  `Esc`/the painted Back returns to the exact previous focus, typed selection,
-  query, expansion and scroll anchors. Opening Inspect never changes the
-  selection, starts no second read and never resumes/returns/writes a Session.
-  The page's fixed identity region shows the row's own title/full identity,
-  truthful Current/Live/Persisted/Migration/Running/Pending facts and the
-  row's `Updated` freshness; its scrollable body groups Whole session / Activity /
-  Token usage / Performance / Workspace & dates / Goal & todo / Lineage (+ an
-  accepted Search excerpt). The notice row is part of the fixed geometry, so a
-  loading/error update never changes the split or steals a granted fact row; a
-  short page drops nonessential decoration before its body and keeps at least
-  one fact row, while a complete safe failure reason remains scroll-readable.
-  The reading position is the semantic group/fact (plus its line offset), not a
-  physical row number: same-id data-only wrapping, packing or width changes keep
-  the same (or nearest surviving) fact at the top, and a temporarily unpaintable
-  body keeps that anchor for the next real paint. A missing exact cut is
+  wide/mid right pane is a PASSIVE compact Overview of the same selected id;
+  `F2` (the painted `Inspect [F2]` verb) opens the SAME id's full-width complete
+  Inspector page, and `Esc`/the painted Back returns to the exact previous focus,
+  typed selection, query, expansion and scroll anchors. Opening Inspect never
+  changes the selection, starts no second read and never resumes/returns/writes a
+  Session. The compact Overview keeps the fixed identity/status/relative-Updated
+  region plus only real compact groups in P0→P3 order: identity/current activity/
+  restriction and one status notice, the accepted Match source (and at most
+  three Host excerpt lines), Model & Context, Activity & Goal (typed counts and
+  real parent only) and Usage. Missing goal/todo/parent/model/zero facts add no
+  fake `Unknown`/`—` entry; a source-only accepted hit still names its source,
+  and the complete excerpt lives in F2. The page's fixed identity region shows
+  the row's own title/full identity, truthful Current/Live/Persisted/Migration/
+  Running/Pending facts and the row's `Updated` freshness; its scrollable body
+  keeps the complete groups Whole session / Activity / Token usage /
+  Performance / Workspace & dates / Goal & todo / Lineage (+ an accepted Search
+  excerpt). The notice row is part of the fixed geometry, so a loading/error
+  update never changes the split or steals a granted fact row; a short page
+  drops nonessential decoration before its body and keeps at least one fact row,
+  while a complete safe failure reason remains scroll-readable. The reading
+  position is the semantic group/fact (plus its line offset), not a physical row
+  number: same-id data-only wrapping, packing or width changes keep the same (or
+  nearest surviving) fact at the top, and a temporarily unpaintable body keeps
+  that anchor for the next real paint. A missing exact cut is
   `Loading statistics…` with roster facts still shown; a cut whose own data names
   a different Session is treated the same way, never as ready facts. A
   failed/denied/unavailable/migration state says so and never fabricates zero.
-  The full page paints `↑↓ Scroll`, `PgUp/PgDn Page` and `Back [Esc]`; a frame
-  too short to paint the page's own identity reports no target and offers only
-  the real Back. Data-only Inspector publications repaint a visible Inspector
+  The full page paints `↑↓ Scroll`, `PgUp/PgDn Page` and `Back [Esc]`; the
+  compact Overview paints no scroll verb and owns no scrollport. A frame too
+  short to paint the page's own identity reports no target and offers only the
+  real Back. Data-only Inspector publications repaint a visible Inspector
   (including a cleared/revoked cut) without normalizing the selection or
   advancing the Browser's action/target revision. The Inspector title is its
   own display; the roster title is never rewritten. The Sessionless chooser
@@ -443,19 +463,20 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   is a no-op), and never enter a second focus ring. `Up`/`Down`, `Home`/`End`
   and `PageUp`/`PageDown` move within the actually visible rows. The wide
   read-only right pane follows the typed node (Folder facts, New, Add, Show more
-  or the selected Session's Inspector); the action bar advertises only the
-  selected row's real `Enter` verb. From `80x12` the frame is two columns when
-  the body really grants an Inspector identity plus at least one fact row: the
-  list keeps at least 44 cells, a two-cell gap, and a right Inspector of at
-  least 34 cells (55% left, capped so both minimums hold). Below `80` columns or
-  `12` rows it is one column. From `120` columns the Inspector may paint two
+  or the selected Session's compact Overview); the action bar advertises only
+  the selected row's real `Enter` verb. From `80x12` the frame is two columns when
+  the body really grants an Overview identity plus at least one compact fact
+  row: the list keeps at least 44 cells, a two-cell gap, and a right Overview of
+  at least 34 cells (65% left, capped so both minimums hold). Below `80` columns
+  or `12` rows it is one column. From `120` columns the Overview may paint two
   complete facts per row; below that every fact keeps its own full-width
-  label/value rows. The Inspector identity is fixed; its fact body scrolls
-  independently with the wheel and never moves the list selection or keyboard
-  focus. The other right-pane branches keep their existing Folder/New/Add/
-  Show-more facts and are inert to the wheel. The Reader and the full-width
-  Inspector are the exceptions: in every layout they take the whole body width
-  and paint no Browse column or right pane. Frame-level facts (search editor,
+  label/value rows. The Overview identity/freshness/notice region is fixed; the
+  pane is passive and owns no scrollport, wheel target or reading anchor, so it
+  never moves the list selection or keyboard focus. The other right-pane
+  branches keep their existing Folder/New/Add/Show-more facts and are inert to
+  the wheel. The Reader and the full-width Inspector are the exceptions: in
+  every layout they take the whole body width and paint no Browse column or
+  right pane. Frame-level facts (search editor,
   status and Host error lines) span the full width; the Esc action bar is
   always the last physical row, and a short frame withholds activation instead
   of opening a row it did not paint. The inline Add editor keeps the FULL body
@@ -502,16 +523,16 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   rows and their trailing blank), the Search result selection over the real
   painted result rows (a wheel there moves focus from the Search editor to that
   result list), the Reader body over its actual painted Markdown rows, and the
-  selected Session Inspector body over its own fixed-identity scroll region.
-  The inline Inspector wheel leaves the list keyboard focus and typed selection
-  untouched; the full-width Inspector wheel scrolls its own body only. It uses
+  full-width Inspector body over its own fixed-identity scroll region. The
+  compact right Overview has NO wheel scroll region: it consumes the wheel
+  without moving content, selection, focus or any reading position. It uses
   the fork's already-computed signed line count — the Wheel Lines
   setting and the Alt acceleration are never applied a second time — and only
   acts on zones derived from the LAST painted frame and its live terminal
   grant. Header, Reader context, status, the Search Input, the column gap, the
-  other right-pane branches, the Action Bar and the inline Host-directory
-  editor are inert; a wheel never activates, resumes, queries, expands or
-  writes. The leased root consumes every wheel, so an inert wheel never scrolls
+  compact Overview, the other right-pane branches, the Action Bar and the inline
+  Host-directory editor are inert; a wheel never activates, resumes, queries,
+  expands or writes. The leased root consumes every wheel, so an inert wheel never scrolls
   the background Transcript; a real navigation hit retires an old press while
   an inert wheel leaves a legal press intact.
 - **One lifecycle.** Each open keeps exactly one Workspace follow, one roster

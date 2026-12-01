@@ -495,6 +495,7 @@ const owner = createSessionBrowserReadOwner({
   // the continued candidate below is therefore admitted with an empty live set.
   forwardedAnswerEligibility: () => [],
   onAddDirectory: addDirectory,
+  onWorkspaceNewSession: (workspaceId) => note({ newSessionIntent: { workspaceId } }),
   onResumeIntent: (intent) => note({ resumeIntent: intent }),
 })
 
