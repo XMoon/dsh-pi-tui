@@ -108,19 +108,24 @@ async function waitFramePredicate(
 
 function sessionRow(frame: string, sessionId: string): string | undefined {
   const token = shortSessionId(sessionId)
-  return frame.split('\n').find(line => {
-    // These split Sessions are untitled, so the exact short id is the left-row
-    // identity. Require the tree gutter and a token boundary; a short id in the
-    // right Overview (or as a prefix of a longer id) is not this row.
-    const gutter = line.slice(0, 4)
-    if (gutter !== '>   ' && gutter !== '    ') return false
+  const boundary = (line: string): boolean => {
     const at = line.indexOf(token)
-    if (at < 0 || at >= 60) return false
+    if (at < 0) return false
     const before = line[at - 1]
     const after = line[at + token.length]
     return (before === undefined || before === ' ')
       && (after === undefined || after === ' ')
-  })
+  }
+  const lines = frame.split('\n')
+  // A titled selected row may paint its short id only in the right Overview on
+  // the SAME physical line. The selected left row is unambiguous.
+  const selected = lines.find(line => line.startsWith('>   ') && boundary(line))
+  if (selected !== undefined) return selected
+  // Non-selected rows: exact id in the left tree column. A right-pane id is
+  // past the left column and never wins this locator.
+  return lines.find(line => line.startsWith('    ')
+    && line.slice(4, 60).trim() !== '' && line.indexOf(token) >= 4 && line.indexOf(token) < 60
+    && boundary(line))
 }
 
 function composerDraft(frame: string): string | undefined {
@@ -697,10 +702,16 @@ test('paints a real running subagent as a parent Working count without a child r
     expect(parentFact?.running, 'the real parent Activity fact is idle').toBe(false)
 
     await openWorkspace(client, 'parent opens Workspace while its real child runs')
+    const childShort = shortSessionId(childId)
+    const hasChildTopRow = (frame: string): boolean => frame.split('\n').some(line =>
+      line.startsWith('    ') && line.slice(4, 60).includes(childShort))
     await waitFramePredicate(client, frame => {
-      const row = sessionRow(frame, parent)
-      return row !== undefined && /Working/.test(row) && /child/u.test(row)
-        && !frame.includes(shortSessionId(childId))
+      // The parent is the current selected titled row; its short id can sit in
+      // the adjacent New-row preview. The painted outcome is the selected row's
+      // real Working child count, with no child top-level row.
+      const row = frame.split('\n').find(line => line.startsWith('>   ')
+        && /Working/.test(line) && /child/u.test(line))
+      return row !== undefined && !hasChildTopRow(frame)
     }, 'parent carries a real running-child count and no child top-level row', 60_000)
 
     await client.press('Escape')
@@ -711,9 +722,9 @@ test('paints a real running subagent as a parent Working count without a child r
       'official subagent end')
     await openWorkspace(client, 'parent reopens Workspace after the real child ended')
     await waitFramePredicate(client, frame => {
-      const row = sessionRow(frame, parent)
+      const row = frame.split('\n').find(line => line.startsWith('>   '))
       return row !== undefined && !/Working/.test(row) && !/child/u.test(row)
-        && !frame.includes(shortSessionId(childId))
+        && !hasChildTopRow(frame)
     }, 'the parent child count is withdrawn with the real child', 60_000)
     await client.press('Escape')
     await waitFrameGone(client, 'Sessions ·', 'Workspace closed after withdrawal')
