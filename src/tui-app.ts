@@ -4436,8 +4436,9 @@ export class TuiApp {
   private historyLease: { close(): void } | undefined
   /** The `/model` picker component while one is open: retained across a
    *  fullscreen screen swap (the remountable overlay opts out of
-   *  disposeOnHide, so the SAME component keeps its query/view/selection). */
-  private modelPickerComponent: (Component & RowBudgetAware) | undefined
+   *  disposeOnHide, so the SAME component keeps its query/view/selection).
+   *  The optional stale-retirement seam is presentation-only. */
+  private modelPickerComponent: (Component & RowBudgetAware & { retireIfStale?(): void }) | undefined
   /** The live overlay handle of the /model picker (hide() closes it). */
   private modelPickerOverlay: OverlayHandle | undefined
   /** The live responsive frame of the /model picker. */
@@ -28266,17 +28267,64 @@ export class TuiApp {
    * an older loading/completed panel hidden beneath the new one waiting to
    * reappear.
    */
-  openModelPicker(component: Component & RowBudgetAware): () => void {
+  openModelPicker(component: Component & RowBudgetAware & { retireIfStale?(): void }): () => void {
+    if (this.disposed) {
+      component.dispose?.()
+      return () => {}
+    }
     // A new `/model` interaction retires any previous Team-disable confirmation
     // seat: that seat belongs to the previous interaction's exact capture.
     this.closeTeamDisableConfirmation()
     if (this.modelPickerComponent !== undefined) this.closeModelPicker()
+    // Retiring the previous panel can synchronously run a hide/dispose callback
+    // that mounts a NEWER panel. That newer owner already published its slot;
+    // this invocation must retire itself instead of overwriting it.
+    if (this.modelPickerComponent !== undefined) {
+      component.dispose?.()
+      return () => {}
+    }
     this.modelPickerComponent = component
-    this.mountModelPickerOverlay(component)
-    // The closer targets the CURRENT handle: a fullscreen screen swap
-    // remounts the SAME component behind a fresh handle, and the user's
-    // close must still reach it.
-    return () => this.closeModelPicker()
+    try {
+      this.mountModelPickerOverlay(component)
+    } catch (error) {
+      // A synchronous focus/blur callback inside the mount may already have
+      // superseded this component with a newer panel. Only clear the slot this
+      // mount still owns; never retire the newer owner.
+      if (this.modelPickerComponent === component) {
+        this.modelPickerComponent = undefined
+        this.modelPickerOverlay = undefined
+        this.modelPickerFrame = undefined
+      }
+      component.dispose?.()
+      throw error
+    }
+    // EXACT component closure: a fullscreen screen swap remounts the SAME
+    // component behind a fresh handle (the user's close must still reach it),
+    // while a stale closer from a replaced panel must never close panel B.
+    return () => {
+      if (this.modelPickerComponent !== component) return
+      this.closeModelPicker()
+    }
+  }
+
+  /**
+   * Retire the mounted `/model` panel when its captured Session subject (owner
+   * or generation) is no longer current. Called from the SAME synchronous
+   * publication-commit seams and generation reset as the History seat: before
+   * the new owner's first editable frame, not after an async notification.
+   * Presentation only — it closes THIS panel's input/mouse/mount/close
+   * eligibility and never cancels an admitted write, clears a business marker
+   * or touches a successor. Strictly non-throwing.
+   */
+  retireStaleModelPicker(): void {
+    if (this.disposed) return
+    const component = this.modelPickerComponent
+    if (component === undefined || component.retireIfStale === undefined) return
+    try {
+      component.retireIfStale()
+    } catch (error) {
+      this.routeTerminalSettlementFailure('model picker publication retirement', error)
+    }
   }
 
   /**
@@ -28454,6 +28502,15 @@ export class TuiApp {
         },
       },
     )
+    if (this.modelPickerComponent !== component) {
+      // A synchronous focus/blur callback during the physical mount started a
+      // newer model panel. This raw handle belongs to the retired one: drop its
+      // remount registration and hide it, but NEVER overwrite the newer
+      // owner's slot/close handle.
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return
+    }
     this.modelPickerOverlay = handle
   }
 

@@ -349,6 +349,11 @@ export interface TuiCommandRunner {  ctx: Context
   ensureSession(): Promise<void>
   /** Remote-only (RBS-2): trigger or join the ONE first-owner workspace activation. */
   activateFirstSession?(trigger: import('./app/session/runtime.ts').FirstSessionActivationTrigger): import('./app/session/runtime.ts').FirstSessionActivationAttempt
+  /** Remote-only (RBS-2): TRUE while that ONE first-owner activation is in
+   *  flight, including the published-but-not-ready window. It is the exact
+   *  synchronous pending fact the shared `/model` admission consumes; Direct
+   *  composes none (never fabricate an activation). */
+  isFirstActivationPending?(): boolean
   /** Remote-only (RBS-2): synchronously revoke takeover authority of an in-flight
    *  first-owner activation before explicit navigation (`/new`, selected Resume). */
   supersedeFirstActivation?(reason: 'navigation' | 'workspace-changed'): void
@@ -402,6 +407,12 @@ export interface TuiCommandRunner {  ctx: Context
    * signal aborts, so a hung Host save can never block first creation past
    * shutdown. */
   awaitPendingDefaultWrite(signal?: AbortSignal): Promise<void>
+  /** TRUE while the SAME barrier holds any real in-flight sessionless default
+   *  write. The Remote sessionless `/model` apply reads only this narrow
+   *  pending fact to refuse a second write; Direct keeps its overlapping-write
+   *  contract and never consults it. Optional only for narrow command fixtures;
+   *  the production surface facade always forwards it. */
+  modelDefaultWritePending?(): boolean
   /** Register one sessionless `/model` global-default write. The barrier
    * tracks ALL of them: an older write can still be settling (and re-asserting
    * the newest committed value) after a newer one resolved. */
@@ -941,14 +952,23 @@ export interface TuiCommandRunner {  ctx: Context
    */
   openRewindPicker(): void
   /**
-   * The session-transition write fence: true while a session transition is
-   * in flight (quiesce → commit). Agent-write entry points (plain submits,
-   * steers, skill invocations, shell submits) check it right before the
-   * write and refuse — the old agent may be woken again between whenIdle
-   * and the lock handover, so a write in that window would target a
-   * session whose lock is about to be released.
+   * The attachment-intake UX fence: true while a session transition is
+   * EXECUTING. It is READ-ONLY presentation admission, never a
+   * writer-admission mechanism: the attachment-intake owner refuses to start a
+   * read. Agent-write entry points admit through the operation barrier
+   * (`withWriter`); no semantic writer re-checks this flag.
    */
   sessionTransitionPending(): boolean
+  /**
+   * The COMPLETE session-navigation pending observation for UX admission:
+   * accepted navigation intents still in their pre-gate Workspace preflight,
+   * queued/executing transition tasks, and an in-transition operation barrier.
+   * The shared `/model` admission uses THIS fact (never `busy` alone): a
+   * sessionless `/new` accepted but still resolving its Workspace must already
+   * refuse the model UI/apply before any global-default write. UX admission
+   * only; no semantic writer consumes it.
+   */
+  sessionNavigationPending?(): boolean
   /**
    * Run one destructive session-transition workflow exclusively through the
    * process-local single-writer gate. Host-owned fork dispatch is intentionally

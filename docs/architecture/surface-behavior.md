@@ -814,6 +814,19 @@ The overlay requests the `88×28` wide step and subtracts those four fixed rows
 from the list's row grant, so the list keeps more rows than the old narrow step
 and no control row is clipped at `min(terminal, 88×28)`.
 
+A Remote first-owner activation — including the published-but-not-ready window —
+is NOT a stable sessionless surface. While it is in flight, every Footer/TSP UI
+entry refuses synchronously with one `Preparing session…` notice: no panel, no
+directory read, no queued auto-open. The typed `/model`/`/preset` keep waiting
+for the exact activation settlement. Only a PROVEN `refused` activation may fall
+back to the true sessionless default capability for `/model`; `/preset` keeps
+its own policy. An `unknown` or
+`published-error` settlement must not, because a global-default save cannot
+stand in for an uncertain create. A session transition that is replacing a
+sessionless surface — including an accepted `/new` still in its pre-gate
+Workspace preflight, before the transition gate starts — refuses the same UI
+entry, and a sessionless apply is refused before any token/intent/write.
+
 Keyboard is a three-zone state machine over the SAME component:
 
 - **Models** (initial): `↑/↓/PageUp/PageDown` and typing stay the list's;
@@ -851,6 +864,21 @@ the seat safely without claiming the write landed, and a `stale` authority
 (superseded Session / lost Connection) retires it automatically; a transiently
 `unavailable` readback stays `Checking…` but remains exitable.
 
+**Pending model writes and sessionless dismissal.** Pending Team writes offer no
+second commit, and a LIVE in-flight model apply offers no second commit or
+cancellation action. A SESSIONLESS model-default save is different: its panel is
+presentation over an already-dispatched raw write, so the full panel keeps its
+existing `Close [Esc]` — keyboard and the complete painted Fullscreen span
+only — to dismiss the panel. Closing never cancels, aborts or retries the Host
+write and never clears the pending tracker. The SAME Remote runner refuses a
+SECOND sessionless default apply while that raw write is unsettled, with one
+visible `A model default save is still pending…` notice; opening to browse stays
+allowed. A stale panel (owner/generation replaced) is retired synchronously at
+publication and never keeps keys, pointer or a late close claim; a
+same-generation port-superseded result also retires ONLY its own panel through
+the slot-identity closer, never a successor. The command itself emits no
+notice or repaint for a superseded result.
+
 The Fullscreen pointer contract follows the same last-painted-frame rule:
 complete visible Team `On`/`Off` tokens, Effort candidates and currently reachable
 Action Bar spans are hittable. The bar replays the existing keyboard handlers:
@@ -858,7 +886,9 @@ Models offers `Effort [Enter]` or `Select [Enter]` for a valid selected route an
 `Close [Esc]`; Effort offers `Select [Enter]` and `Back [Esc]`; Team offers
 `Toggle [Enter]`, a failed write's `Retry [Enter]`, or an unknown outcome's
 read-only `Recheck [R]`, plus `Back [Esc]`. Pending Team writes offer no second
-commit, and an in-flight model apply offers no commit or cancellation action.
+commit, a LIVE in-flight model apply offers no commit or cancellation action,
+and a sessionless pending default save keeps only its one `Close [Esc]`
+dismissal (see above).
 Loading, error and non-model rows never offer model selection or a catalog Retry.
 When the list or Effort strip is not granted by a short row budget, its hidden
 model/Effort commit action is not offered; a visible Team row keeps only its own

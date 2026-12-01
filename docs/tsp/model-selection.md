@@ -185,6 +185,15 @@ semantic operation directly for a live Session (see *Composer quick menu*).
 - Sessionless `/model` writes the Host global default and is awaited before a
   fresh create; a failed latest intent is walked back in the UI and is never
   seeded into create. The sessionless marker derives from that one intent tracker.
+- **Shared admission, both renderers.** The activation/transition open refusal,
+  the `refused`-only sessionless fallback and the one-unsettled-sessionless-write
+  admission are owned by
+  [surface-behavior.md](../architecture/surface-behavior.md#model-picker-model).
+  On this renderer they mean: no native pane is mounted and no directory is read
+  while an entry is refused; the existing full-panel `Save default` bar stays
+  the only sessionless default write; and closing the pending panel is
+  presentation dismissal, never cancellation. Direct keeps its overlapping
+  default-write contract.
 - No blind retry: an unknown post-dispatch outcome is reconciled by
   authoritative reread, never claimed as success.
 

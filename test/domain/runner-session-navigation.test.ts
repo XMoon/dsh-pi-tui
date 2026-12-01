@@ -3367,6 +3367,7 @@ test('a reopen of the Session a /new command replaced waits for its deferred rel
     withdrawReplacedPresentation: () => {},
     beginInputHistoryScope: () => {},
     bindInputRecallScope: () => {},
+    retireStaleModelPicker: () => {},
     retireStaleHistorySeat: () => {},
     reportSwitchFailure: () => {},
     warnCommittedDurability: () => {},

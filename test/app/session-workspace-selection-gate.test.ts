@@ -52,6 +52,7 @@ function surface(options: {
     clearUnpinnedDrafts: () => {},
     withdrawReplacedPresentation: () => {},
     clearResumeFailure: () => {},
+    retireStaleModelPicker: () => {},
     retireStaleHistorySeat: () => {},
     beginInputHistoryScope: record,
     bindInputRecallScope: () => {},

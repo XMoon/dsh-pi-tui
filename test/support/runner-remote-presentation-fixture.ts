@@ -212,6 +212,10 @@ export async function mountRemoteRunner(
     ) => void | Promise<void>
     /** Mount the production TSP renderer over the scripted pane instead of PiTui. */
     renderer?: 'pi-tui' | 'tsp'
+    /** Advertise the TSP native composer + model picker/quick kinds. The base
+     *  pane does not negotiate them, so a model-entry test must opt in exactly
+     *  as the real client does. */
+    modelControls?: boolean
     /** Advertise the TSP Session Browser presenter (for /sessions and /resume). */
     sessionBrowser?: boolean
     /** Advertise native image + blobs when the TSP renderer is selected. */
@@ -284,6 +288,7 @@ export async function mountRemoteRunner(
       nativeImages: options.nativeImages,
       nativeChart: options.nativeChart,
       sessionBrowser: options.sessionBrowser,
+      ...(options.modelControls === true ? { composerActions: true, modelPicker: true, modelQuick: true } : {}),
     })
     life.defer(() => pane?.restore())
     process.env.DSH_PI_TUI_RENDERER = 'tsp'
