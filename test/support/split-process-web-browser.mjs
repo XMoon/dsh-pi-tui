@@ -947,9 +947,11 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       const index = await httpStatus(`${access.origin}/`)
       const api = await httpStatus(`${access.origin}/api`)
       const plugins = await httpStatus(`${access.origin}/plugins/events`)
+      const noCookiePost = await httpStatus(`${access.origin}/api`,
+        { 'content-type': 'application/json' }, 'POST', '{}')
       const wrongHost = await httpStatus(`${access.origin}/`, { Host: 'wrong-host.example' })
       const wrongOrigin = await httpStatus(`${access.origin}/api`, { Origin: 'http://wrong-origin.example' })
-      return { index, api, plugins, wrongHost, wrongOrigin }
+      return { index, api, plugins, noCookiePost, wrongHost, wrongOrigin }
     },
     async 'authenticated-control'() {
       const access = hostBinding()

@@ -25,6 +25,7 @@ import {
   disableWeb,
   enableWeb,
   openWebPage,
+  waitForFrame,
 } from '../../../support/split-process-web-ui.ts'
 
 function clientDirectories(scene: SplitProcessScene, label: string): { cwd: string; home: string } {
@@ -148,6 +149,8 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     await step('type prompt', () => client!.type(marker))
     await step('enter prompt', () => client!.press('Enter'))
     const sessionId = surface.openSessionId as string
+    await waitForFrame(client, frame => frame.includes(sessionId) && /❯/u.test(frame),
+      'T3 composer ready', 60_000)
     const durableUser = await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(marker),
       'the TUI durable user message', 120_000)

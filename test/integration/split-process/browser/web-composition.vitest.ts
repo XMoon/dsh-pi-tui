@@ -95,6 +95,7 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect(offNegatives.index, 'the default Host served the SPA root').toBe(404)
     expect(offNegatives.plugins, 'the default Host served a browser bundle').not.toBe(200)
     expect(offNegatives.api, 'the unauthenticated /api route must stay 401').toBe(401)
+    expect([401, 403], 'an unauthenticated POST of /api was admitted').toContain(offNegatives.noCookiePost)
 
     client = await scene.startClient({ label: 'web-comp', ...clientDirectories(scene, 'web-comp') })
     await openWebPage(client, 'TUI')
@@ -186,6 +187,16 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect(authenticated.cookiePresent, 'the Browser context carried no authenticated cookie').toBe(true)
     const unchanged = await scene.webServingFacts(host)
     expect(unchanged.indexStatus, 'a source-policy negative changed the serving state').toBe(200)
+    // A legal authenticated POST (the official plugin-inventory Remote) must
+    // stay a read and cannot change the Web host state.
+    const legalPost = await scene.webAction(host, { kind: 'authenticated-api' })
+    expect(legalPost.status, 'a legal authenticated POST was refused').toBe(200)
+    const afterLegal = await scene.hostStatus(host)
+    const legalRows = rowStates(afterLegal, declared)
+    expect([...legalRows.values()].every(state => state === 'active'),
+      'a legal authenticated POST changed the Web roster').toBe(true)
+    expect((await scene.webServingFacts(host)).indexStatus,
+      'a legal authenticated POST stopped the served SPA').toBe(200)
     expect((scene.sessionEvents(sessionId) ?? []).length, 'a source-policy negative wrote Session history')
       .toBe(attachmentBoundary)
 
@@ -205,7 +216,7 @@ test('a disabled web frontend serves no browser application until explicitly ena
 })
 
 
-test('an incomplete web composition refuses enablement and serves no partial graph', async () => {
+test('a duplicate web loader owner refuses enablement and serves no partial graph', async () => {
   const scene = await createSplitProcessScene({ browser: true })
   let host: SplitProcessHostHandle | undefined
   let client: SplitProcessClient | undefined

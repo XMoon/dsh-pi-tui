@@ -81,7 +81,13 @@ async function newTuiSession(
     candidate => candidate.sessionOpen === true && typeof candidate.openSessionId === 'string'
       && (previous === undefined || candidate.openSessionId !== previous),
     `${label} Session`, 120_000)
-  return status.openSessionId as string
+  const sessionId = status.openSessionId as string
+  // A new Session can report open before its composer is the committed surface.
+  // Wait for the public frame to paint THIS Session and its composer before the
+  // first prompt; this is readiness, not a longer timeout or a replay.
+  await waitForFrame(client, frame => frame.includes(sessionId) && /❯/u.test(frame),
+    `${label} composer ready`, 60_000)
+  return sessionId
 }
 
 async function resumeTuiSession(client: SplitProcessClient, sessionId: string, label: string): Promise<void> {
