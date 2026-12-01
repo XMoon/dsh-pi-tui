@@ -5989,7 +5989,7 @@ function webCliOpenerStub(origin) {
       '  *\\?token=*\\&*) single=0;;',
       '  *\\?token=*) single=1;;',
       'esac',
-      'printf \'{"sameOrigin":%s,"token":%s,"singleToken":%s}\\n\' "$same" "$token" "$single" > "$log"',
+      'printf \'{"sameOrigin":%s,"token":%s,"singleToken":%s}\\n\' "$same" "$token" "$single" >> "$log"',
       'exit 0',
       '',
     ].join('\n'), { mode: 0o755 })
@@ -6066,13 +6066,27 @@ async function projectWebCliStdout(verb, stdout, access, exit) {
       throw new Error('WEB_CLI_STDOUT: open did not print exactly browser=requested')
     }
     if (webCliOpener === undefined) throw new Error('WEB_CLI_STDOUT: the opener stub was not installed')
-    await sleep(400)
-    if (!existsSync(webCliOpener.log)) throw new Error('WEB_CLI_STDOUT: the opener stub was never invoked')
-    const text = readFileSync(webCliOpener.log, 'utf8').trim()
-    if (text === '') throw new Error('WEB_CLI_STDOUT: the opener stub wrote no fact')
+    // Wait for the opener's OWN complete record instead of a fixed delay. The
+    // stub appends one line per real invocation, so the count is observed, not
+    // assumed.
+    const openerDeadline = Date.now() + 5_000
+    let text = ''
+    for (;;) {
+      const current = existsSync(webCliOpener.log) ? readFileSync(webCliOpener.log, 'utf8') : ''
+      if (current.endsWith('\n') && current.trim() !== '') {
+        text = current
+        break
+      }
+      if (Date.now() >= openerDeadline) throw new Error('WEB_CLI_STDOUT: the opener stub was never invoked')
+      await sleep(25)
+    }
+    const invocations = text.split('\n').filter(line => line !== '')
+    if (invocations.length !== 1) {
+      throw new Error(`WEB_CLI_STDOUT: the opener stub ran ${String(invocations.length)} times`)
+    }
     let parsed
     try {
-      parsed = JSON.parse(text)
+      parsed = JSON.parse(invocations[0])
     } catch {
       throw new Error('WEB_CLI_STDOUT: the opener stub wrote an unreadable fact')
     }
@@ -6082,7 +6096,7 @@ async function projectWebCliStdout(verb, stdout, access, exit) {
     return {
       stdout,
       facts: {
-        openerInvocations: 1,
+        openerInvocations: invocations.length,
         openerSameOrigin: true,
         openerTokenPresent: true,
         openerSingleToken: true,
