@@ -316,14 +316,21 @@ async function waitQuestionCard(page, timeoutMs = 120_000) {
   throw new Error('the Browser never painted the official question card')
 }
 
-async function waitQuestionSettled(page, timeoutMs = 120_000) {
+async function waitQuestionSettled(page, key, timeoutMs = 120_000) {
   const deadline = Date.now() + timeoutMs
   let last = null
   while (Date.now() < deadline) {
     last = await questionCard(page)
     if (last === null) return null
-    const answerable = last.submit !== null && last.submit.disabled === false
-    if (!answerable) return last
+    // The observed card is gone or replaced: only that specific card's
+    // settlement is in scope here.
+    if (last.key !== key) return last
+    const answerable = (last.submit !== null && last.submit.disabled === false)
+      || last.options.some(option => option.disabled === false)
+    // A disabled Submit with still-enabled choices is a pending, answerable
+    // card, not a settled one. Require the real terminal presentation with no
+    // remaining answerable control.
+    if (!answerable && last.answered === true) return last
     await page.waitForTimeout(200)
   }
   throw new Error(`the official question card never settled (last ${JSON.stringify(last)})`)
@@ -357,13 +364,18 @@ async function waitApprovalCard(page, timeoutMs = 120_000) {
   throw new Error(`the Browser never painted the official approval card (last ${JSON.stringify(last)})`)
 }
 
-async function waitApprovalSettled(page, timeoutMs = 120_000) {
+async function waitApprovalSettled(page, key, timeoutMs = 120_000) {
   const deadline = Date.now() + timeoutMs
   let last = null
   while (Date.now() < deadline) {
     last = await approvalCard(page)
     if (last === null) return null
-    if (!last.buttons.some(button => button.disabled === false)) return last
+    if (last.key !== key) return last
+    const answerable = last.buttons.some(button => button.disabled === false)
+    const terminal = /\b(approved|allowed|denied|rejected|settled|declined)\b/iu.test(last.text)
+    // Temporarily disabled buttons are not a terminal card. Require the
+    // resolved presentation for this exact approval with no answerable control.
+    if (!answerable && last.busy !== true && terminal) return last
     await page.waitForTimeout(200)
   }
   throw new Error(`the official approval card never settled (last ${JSON.stringify(last)})`)
@@ -411,25 +423,39 @@ async function findControl(page, match, timeoutMs = 3_000) {
   return null
 }
 
-/** Install the network/console recorders on one page (safe counters only). */
+/** A fixed navigation failure class: the SDK error may embed the token URL. */
+function safeNavigationFailure(error) {
+  const name = error instanceof Error && /^[A-Za-z][A-Za-z0-9]*$/u.test(error.name) ? error.name : 'Error'
+  return `WEB_NAVIGATION_FAILED:${name}`
+}
+
+/** Classify one console/request failure without retaining its text or URL. */
+function networkFailureCategory(text) {
+  if (/ERR_CONNECTION|ERR_INCOMPLETE|ERR_NAME|ERR_NETWORK|ECONNREFUSED|net::/iu.test(text)) return 'network'
+  if (/WebSocket|socket|remote\.mux/iu.test(text)) return 'websocket'
+  if (/failed to fetch|fetch|request/iu.test(text)) return 'fetch'
+  return 'other'
+}
+
+/** Install the network/console recorders on one page (classified counters only). */
 function observePage(page, facts) {
   page.on('console', message => {
     if (message.type() !== 'error' || facts.consoleErrors.length >= 30) return
-    facts.consoleErrors.push(String(message.text()).slice(0, 300))
+    facts.consoleErrors.push(networkFailureCategory(message.text()))
   })
   page.on('requestfailed', request => {
     if (facts.failedRequests.length >= 40) return
-    let path = '<unparseable>'
-    try { path = new URL(request.url()).pathname } catch { /* bounded */ }
-    facts.failedRequests.push({ method: request.method(), path, error: String(request.failure()?.errorText ?? 'failed') })
+    facts.failedRequests.push({
+      method: request.method(),
+      category: networkFailureCategory(String(request.failure()?.errorText ?? 'failed')),
+    })
   })
   page.on('response', response => {
-    let path = '<unparseable>'
+    let path = ''
     try { path = new URL(response.url()).pathname } catch { return }
     if (!(path.startsWith('/api') || path.startsWith('/plugins') || path.endsWith('.js'))) return
-    facts.responses.push({ method: response.request().method(), path, status: response.status() })
     if (response.status() >= 400 && facts.failedRequests.length < 40) {
-      facts.failedRequests.push({ method: response.request().method(), path, status: response.status() })
+      facts.failedRequests.push({ method: response.request().method(), category: 'http', status: response.status() })
     }
   })
 }
@@ -461,7 +487,6 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     offlineObserved: false,
     consoleErrors: [],
     failedRequests: [],
-    responses: [],
   }
   let context
   let page
@@ -548,7 +573,12 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     facts.shellReady = false
     facts.currentSessionId = null
     await openContext()
-    const response = await page.goto(access.launchUrl, { waitUntil: 'load', timeout: 120_000 })
+    let response
+    try {
+      response = await page.goto(access.launchUrl, { waitUntil: 'load', timeout: 120_000 })
+    } catch (error) {
+      throw new Error(`the authenticated Web navigation failed (${safeNavigationFailure(error)})`)
+    }
     facts.indexStatus = response?.status() ?? null
     assert(facts.indexStatus === 200, 'the authenticated Web index did not load')
     await waitShell(page)
@@ -576,7 +606,12 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     },
     async reload() {
       assert(facts.shellReady, 'the Web shell is not ready to reload')
-      const response = await currentPage().reload({ waitUntil: 'load', timeout: 120_000 })
+      let response
+      try {
+        response = await currentPage().reload({ waitUntil: 'load', timeout: 120_000 })
+      } catch (error) {
+        throw new Error(`the authenticated Web reload failed (${safeNavigationFailure(error)})`)
+      }
       facts.indexStatus = response?.status() ?? null
       await waitShell(currentPage())
       facts.shellReady = true
@@ -637,8 +672,9 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       const card = await waitQuestionCard(currentPage())
       return { callId: card.key, options: card.options, submitDisabled: card.submit?.disabled ?? null, answered: card.answered }
     },
-    async 'question-settled'() {
-      const card = await waitQuestionSettled(currentPage())
+    async 'question-settled'({ callId } = {}) {
+      const key = safeText(callId, 'question card key', 200)
+      const card = await waitQuestionSettled(currentPage(), key)
       return { settled: true, card }
     },
     async 'question-answer'({ option } = {}) {
@@ -648,15 +684,16 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
         'the requested Question option is not offered by the current card')
       await clickQuestionOption(currentPage(), label)
       await clickTextButton(currentPage(), 'Submit')
-      const settled = await waitQuestionSettled(currentPage())
+      const settled = await waitQuestionSettled(currentPage(), card.key)
       return { selected: label, settled: settled !== null }
     },
     async 'approval-read'() {
       const card = await waitApprovalCard(currentPage())
       return { approvalId: card.key, buttons: card.buttons, busy: card.busy }
     },
-    async 'approval-settled'() {
-      const card = await waitApprovalSettled(currentPage())
+    async 'approval-settled'({ approvalId } = {}) {
+      const key = safeText(approvalId, 'approval card key', 200)
+      const card = await waitApprovalSettled(currentPage(), key)
       return { settled: true, card }
     },
     async 'approval-answer'({ button } = {}) {
@@ -667,7 +704,7 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       await clickTextButton(currentPage(), label)
       // A settled Approval may retain a disabled review card OR be removed;
       // waitApprovalSettled only returns on one of those two real outcomes.
-      const settled = await waitApprovalSettled(currentPage())
+      const settled = await waitApprovalSettled(currentPage(), card.key)
       return { button: label, settled: true, card: settled }
     },
     async 'plugin-inventory'() {
@@ -960,9 +997,10 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
           lastText = ''
         }
         const failed = facts.failedRequests.slice(start.failed)
-          .some(entry => /ERR_CONNECTION|ERR_INCOMPLETE|remote\.mux/iu.test(`${entry.error ?? ''}${entry.status ?? ''}`))
+          .some(entry => entry.category === 'network' || entry.category === 'websocket'
+            || entry.category === 'http')
         const consoleFailure = facts.consoleErrors.slice(start.console)
-          .some(text => /ERR_CONNECTION|ECONNREFUSED|WebSocket|failed to fetch|offline/iu.test(text))
+          .some(category => category === 'network' || category === 'websocket' || category === 'fetch')
         const bodyFailure = /offline|disconnected|reconnect|connection (?:lost|failed)|cannot connect/iu.test(lastText)
         const networkFailure = failed || consoleFailure
         // The UI offline state and the new carrier/network failure must be
@@ -1064,7 +1102,19 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       return { failed: facts.failedRequests.length, console: facts.consoleErrors.length }
     },
     async observation() {
-      return { ...facts }
+      // Only bounded, non-credential facts cross the Worker boundary; the raw
+      // console/request records stay inside the Supervisor.
+      return {
+        pageOpened: facts.pageOpened,
+        contextCount: facts.contextCount,
+        indexStatus: facts.indexStatus,
+        shellReady: facts.shellReady,
+        currentSessionId: facts.currentSessionId,
+        hostShellRuns: facts.hostShellRuns,
+        offlineObserved: facts.offlineObserved,
+        consoleErrorCount: facts.consoleErrors.length,
+        failedRequestCount: facts.failedRequests.length,
+      }
     },
   }
 

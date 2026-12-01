@@ -112,11 +112,6 @@ export function createBrowserResource({
     operationsJoined: 0,
     producerJoinTimedOut: false,
   }
-  // The external D1 probe owns a real pre-handle window: the launch producer
-  // is invoked and pending, and no Browser handle exists yet. It is held open
-  // until the resource owner closes, so the external Worker SIGKILL lands on
-  // this window instead of racing a fast local Chromium launch.
-  const holdPendingLaunch = process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'account-browser-launch-pending'
   let inputs
   let launchPromise
   let browserServer
@@ -195,16 +190,11 @@ export function createBrowserResource({
     if (launchPromise !== undefined) return await launchPromise
     inputs ??= browserInputs()
     facts.toolVersions = inputs.versions
-    facts.launchPending = true
-    facts.launchInvoked = true
+    // The tracked closure invokes the real public launch synchronously and
+    // registers its actual in-flight promise; the pending checkpoint below
+    // therefore describes a real acquisition under the shared admission. The
+    // pre-handle window is naturally short and may be missed.
     launchPromise = track(async () => {
-      if (holdPendingLaunch) {
-        while (admissionOpen) await sleep(25)
-        facts.launchFailed = true
-        facts.launchPending = false
-        publish()
-        throw new Error('the Browser launch was aborted while the D1 window was held')
-      }
       let server
       try {
         server = await inputs.playwright.chromium.launchServer({
@@ -229,6 +219,8 @@ export function createBrowserResource({
       publish()
       return server
     })
+    facts.launchInvoked = true
+    facts.launchPending = true
     publish(`${checkpointPrefix}-launch-pending`)
     return await launchPromise
   }
@@ -258,8 +250,8 @@ export function createBrowserResource({
     async disposeConnection() {
       if (connection === undefined) return
       const owned = connection
-      connection = undefined
       await owned.close()
+      if (connection === owned) connection = undefined
     },
     /** One persistent connection to the owned BrowserServer. */
     async connection() {
@@ -309,17 +301,18 @@ export function createBrowserResource({
       closePromise = (async () => {
         const producers = [...new Set([launchPromise, ...operations]
           .filter(promise => promise !== undefined))]
+        const producersSettled = Promise.allSettled(producers)
         // An abnormal close must stay bounded: a Worker disconnect can leave a
-        // long page action in flight, and joining it before closing any
-        // resource could exceed the abort budget. Record the timeout and let
-        // the resource close below reject the pending producers; the kernel
-        // birth terminal still owns the process proof.
+        // long page action or the real launch in flight. On timeout the
+        // resources below are closed to reject the pending producers, then the
+        // SAME producers must reach a real settlement; an unsettled producer is
+        // a failure, never a clean terminal.
         let producerJoinTimedOut = false
         if (abnormal && producers.length > 0) {
           let joinTimer
           try {
             producerJoinTimedOut = await Promise.race([
-              Promise.allSettled(producers).then(() => false),
+              producersSettled.then(() => false),
               new Promise(resolve => {
                 joinTimer = setTimeout(() => resolve(true), BROWSER_CLOSE_TIMEOUT_MS)
               }),
@@ -328,11 +321,9 @@ export function createBrowserResource({
             clearTimeout(joinTimer)
           }
         } else {
-          await Promise.allSettled(producers)
+          await producersSettled
         }
-        facts.operationsJoined = producers.length
         facts.producerJoinTimedOut = producerJoinTimedOut
-        launchPromise = undefined
         if (browserServer !== undefined) {
           const child = browserServer.process()
           if (child.pid !== facts.browserPid) throw new Error('the BrowserServer process handle is not the captured Browser')
@@ -356,9 +347,37 @@ export function createBrowserResource({
         if (!forced && connection !== undefined) {
           forced = await closeResource(connection, 'Browser connection', abnormal, closePromises)
         }
+        let serverClosed = false
         if (!forced && browserServer !== undefined) {
           forced = await closeResource(browserServer, 'BrowserServer', abnormal, closePromises)
+          serverClosed = true
         }
+        // The pending launch may settle while the abort is closing resources:
+        // that is a real late acquisition. It must be closed and its terminal
+        // proven, never published as `not-launched`.
+        if (!forced && browserServer !== undefined && !serverClosed) {
+          forced = await closeResource(browserServer, 'BrowserServer', abnormal, closePromises)
+          serverClosed = true
+        }
+        if (producerJoinTimedOut) {
+          let settleTimer
+          const joined = await Promise.race([
+            producersSettled.then(() => true),
+            new Promise(resolve => {
+              settleTimer = setTimeout(() => resolve(false), BROWSER_CLOSE_TIMEOUT_MS)
+            }),
+          ])
+          clearTimeout(settleTimer)
+          if (!joined) throw new Error('the Browser close left a launch/action producer unsettled')
+          // A launch that settled after the resource loops acquired a server
+          // too late for the first close attempt.
+          if (!forced && browserServer !== undefined && !serverClosed) {
+            forced = await closeResource(browserServer, 'BrowserServer', abnormal, closePromises)
+            serverClosed = true
+          }
+        }
+        facts.operationsJoined = producers.length
+        launchPromise = undefined
         if (forced) {
           facts.browserForcedClose = true
           assert(browserServer !== undefined, 'the forced Browser terminal has no owned BrowserServer')

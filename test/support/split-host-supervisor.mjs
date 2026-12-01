@@ -100,7 +100,6 @@ const hosts = []
 let activeQualificationClient
 /** Every self-owned one-shot qualification Client, in creation order. */
 const qualificationClients = []
-const workspacePeers = new Set()
 /** Detached Hosts a Scene Client's discovery fallback started, reclaimed by this Supervisor. */
 const fallbackHosts = []
 /** Scratch directories that already existed when the current Host was declared dead. */
@@ -1132,19 +1131,6 @@ async function terminateAllProcessEntries(reason) {
   }
   for (const handle of [...qualificationHelpers].reverse()) {
     await reclaim(handle, `${reason}: ${entryKindLabel(handle)}`)
-  }
-  for (const peer of [...workspacePeers].reverse()) {
-    try {
-      if (!peer.exited) {
-        try { peer.child.kill('SIGKILL') } catch { /* already gone */ }
-        await Promise.race([peer.closePromise ?? Promise.resolve(), sleep(10_000)])
-      }
-      if (!peer.exited) throw new Error(`${reason}: the ${peer.label} did not exit after SIGKILL`)
-    } catch (error) {
-      problems.push({ entryId: null, kind: 'workspace-create-peer', error: boundedErrorText(error) })
-    } finally {
-      workspacePeers.delete(peer)
-    }
   }
   return problems
 }
@@ -5830,10 +5816,10 @@ const WEB_BROWSER_ACTION_FIELDS = new Map([
   ['send-prompt', new Set(['text'])],
   ['conversation', new Set(['marker', 'required', 'minCount'])],
   ['question-read', new Set()],
-  ['question-settled', new Set()],
+  ['question-settled', new Set(['callId'])],
   ['question-answer', new Set(['option'])],
   ['approval-read', new Set()],
-  ['approval-settled', new Set()],
+  ['approval-settled', new Set(['approvalId'])],
   ['approval-answer', new Set(['button'])],
   ['plugin-inventory', new Set()],
   ['message-feedback', new Set()],
@@ -5962,7 +5948,7 @@ async function handleWebServingFacts(message) {
 }
 
 /** The isolated platform opener stub: it records only safe URL-shape facts. */
-function webCliOpenerStub(origin) {
+function webCliOpenerStub(origin, token) {
   if (webCliOpener === undefined) {
     const bin = join(scene.workDir, 'web-cli-bin')
     mkdirSync(bin, { recursive: true, mode: 0o700 })
@@ -5978,42 +5964,80 @@ function webCliOpenerStub(origin) {
       'same=0',
       'token=0',
       'single=0',
+      'match=0',
       'case "$url" in',
       '  "$origin"/\\?token=*) same=1;;',
-      'esac',
-      'case "$url" in',
-      '  *\\?token=*) token=1;;',
       'esac',
       'case "$url" in',
       '  *\\?token=*\\&*) single=0;;',
       '  *\\?token=*) single=1;;',
       'esac',
-      'printf \'{"sameOrigin":%s,"token":%s,"singleToken":%s}\\n\' "$same" "$token" "$single" >> "$log"',
+      'case "$url" in',
+      '  *\\?token=*) token=1; got="${url#*\\?token=}"; got="${got%%&*}" ;;',
+      '  *) got="" ;;',
+      'esac',
+      'if [ "$token" = "1" ] && [ "$got" = "$WEB_OPEN_TOKEN" ]; then match=1; fi',
+      'printf \'{"sameOrigin":%s,"token":%s,"tokenMatch":%s,"singleToken":%s}\\n\' "$same" "$token" "$match" "$single" >> "$log"',
       'exit 0',
       '',
     ].join('\n'), { mode: 0o755 })
     webCliOpener = { bin, log, name }
   }
-  // The expected origin is per invocation: the current active Host's origin.
-  return { ...webCliOpener, origin }
+  // The expected origin/token are per invocation: the current active Host's
+  // own launch material. The token is passed only through the opener's
+  // environment and is never written to a file.
+  return { ...webCliOpener, origin, token }
 }
 
-/** Validate and project one Web CLI stdout without retaining the URL. */
-async function projectWebCliStdout(verb, stdout, access, exit) {
+/** Classify both Web CLI streams and project one safe result. */
+async function projectWebCliStdout(verb, stdout, stderr, access, exit, truncated) {
+  if (truncated) throw new Error(`WEB_CLI_OUTPUT: ${verb} exceeded the bounded capture`)
+  if (/https?:\/\//iu.test(stderr) || /token=/iu.test(stderr) || /cookie=/iu.test(stderr)) {
+    throw new Error('WEB_CLI_STDERR: a Web CLI diagnostic leaked credential material')
+  }
+  const stderrLines = stderr.split('\n').map(line => line.trim()).filter(line => line !== '')
+  if (stderrLines.length > 1) {
+    throw new Error('WEB_CLI_STDERR: the Web CLI wrote more than one diagnostic line')
+  }
+  const codeMatch = stderrLines.length === 0
+    ? null
+    : /^dsh-pi-tui web: ([A-Z_]+): (.+)$/u.exec(stderrLines[0])
+  if (stderrLines.length === 1 && codeMatch === null) {
+    throw new Error('WEB_CLI_STDERR: the Web CLI wrote an unrecognized diagnostic')
+  }
+  const stderrFacts = {
+    stderrEmpty: stderrLines.length === 0,
+    stderrCode: codeMatch?.[1] ?? null,
+    recoveryHint: codeMatch === null ? false : /daemon start/u.test(codeMatch[2]),
+  }
+  const stderrSummary = codeMatch === null ? '' : codeMatch[1]
   if (exit !== undefined && exit.code !== 0) {
-    if (stdout === '') return { stdout: '', facts: {} }
+    // A failed `open` must not have invoked the local opener at all.
+    const openerFacts = verb === 'open' && webCliOpener !== undefined
+      ? {
+          openerInvocations: existsSync(webCliOpener.log)
+            ? readFileSync(webCliOpener.log, 'utf8').split('\n').filter(line => line !== '').length
+            : 0,
+        }
+      : {}
+    if (stdout === '') return { stdout: '', facts: { ...stderrFacts, ...openerFacts }, stderrSummary }
     if ((verb === 'enable' || verb === 'disable' || verb === 'status')
       && /^web=(enabled|disabled|changing|unavailable)\n$/u.test(stdout)) {
-      return { stdout, facts: { state: stdout.slice(4, -1), stdoutShape: 'state-line' } }
+      return {
+        stdout,
+        facts: { state: stdout.slice(4, -1), stdoutShape: 'state-line', ...stderrFacts, ...openerFacts },
+        stderrSummary,
+      }
     }
     throw new Error(`WEB_CLI_STDOUT: ${verb} wrote an unexpected failure stdout shape (${String(stdout.length)} bytes)`)
   }
+  if (stderrLines.length > 0) throw new Error('WEB_CLI_STDERR: a successful Web CLI call wrote stderr')
   if (verb === 'status' || verb === 'enable' || verb === 'disable') {
     const match = /^web=(enabled|disabled|changing|unavailable)\n$/u.exec(stdout)
     if (match === null) {
       throw new Error(`WEB_CLI_STDOUT: ${verb} did not print exactly one state line (${String(stdout.length)} bytes)`)
     }
-    return { stdout, facts: { state: match[1], stdoutShape: 'state-line' } }
+    return { stdout, facts: { state: match[1], stdoutShape: 'state-line', ...stderrFacts }, stderrSummary: '' }
   }
   if (verb === 'url') {
     if (!stdout.endsWith('\n') || stdout.slice(0, -1).includes('\n')) {
@@ -6057,7 +6081,9 @@ async function projectWebCliStdout(verb, stdout, access, exit) {
         cookieIssued: true,
         indexStatus: index.status,
         hasModuleLoader: true,
+        ...stderrFacts,
       },
+      stderrSummary: '',
     }
   }
   if (verb === 'open') {
@@ -6065,9 +6091,8 @@ async function projectWebCliStdout(verb, stdout, access, exit) {
       throw new Error('WEB_CLI_STDOUT: open did not print exactly browser=requested')
     }
     if (webCliOpener === undefined) throw new Error('WEB_CLI_STDOUT: the opener stub was not installed')
-    // Wait for the opener's OWN complete record instead of a fixed delay. The
-    // stub appends one line per real invocation, so the count is observed, not
-    // assumed.
+    // The owned CLI helper has already reached its terminal; the opener's own
+    // complete record is read only now, never during a partial write.
     const openerDeadline = Date.now() + 5_000
     let text = ''
     for (;;) {
@@ -6089,8 +6114,8 @@ async function projectWebCliStdout(verb, stdout, access, exit) {
     } catch {
       throw new Error('WEB_CLI_STDOUT: the opener stub wrote an unreadable fact')
     }
-    if (parsed.sameOrigin !== 1 || parsed.token !== 1 || parsed.singleToken !== 1) {
-      throw new Error('WEB_CLI_STDOUT: the opener did not receive one canonical same-origin URL')
+    if (parsed.sameOrigin !== 1 || parsed.token !== 1 || parsed.tokenMatch !== 1 || parsed.singleToken !== 1) {
+      throw new Error('WEB_CLI_STDOUT: the opener did not receive the current Host canonical token URL')
     }
     return {
       stdout,
@@ -6098,9 +6123,12 @@ async function projectWebCliStdout(verb, stdout, access, exit) {
         openerInvocations: invocations.length,
         openerSameOrigin: true,
         openerTokenPresent: true,
+        openerTokenMatch: true,
         openerSingleToken: true,
         urlEmitted: false,
+        ...stderrFacts,
       },
+      stderrSummary: '',
     }
   }
   throw new Error(`WEB_CLI_STDOUT: unsupported verb ${JSON.stringify(verb)}`)
@@ -6116,12 +6144,14 @@ async function handleWebCli(message) {
   const handle = activeHost
   const live = handle !== undefined && !handle.exited
   const access = live ? webHostAccess(handle) : undefined
-  const opener = webCliOpenerStub(access?.origin ?? '')
+  const openerToken = access === undefined ? undefined : new URL(access.launchUrl).searchParams.get('token') ?? undefined
+  const opener = webCliOpenerStub(access?.origin ?? '', openerToken)
   const env = {
     ...scene.installation.base.env,
     PATH: `${opener.bin}:${scene.installation.base.env.PATH ?? process.env.PATH ?? '/usr/bin:/bin'}`,
     WEB_OPEN_LOG: opener.log,
     WEB_OPEN_ORIGIN: access?.origin ?? '',
+    WEB_OPEN_TOKEN: opener.token ?? '',
   }
   const handleResult = await runTrackedOnce(
     scene.installation.dshInvocation,
@@ -6131,53 +6161,20 @@ async function handleWebCli(message) {
     `installed web CLI ${verb}`,
     180_000,
     {
-      projectStdout: async (stdout, exit) => await projectWebCliStdout(verb, stdout, access, exit),
-      rejectStderrLeak: true,
+      projectStdout: async (stdout, exit, meta) =>
+        await projectWebCliStdout(verb, stdout, meta.stderr, access, exit, meta.truncated),
     },
   )
   const projection = handleResult.cliProjection ?? { stdout: '', facts: {} }
-  const stderrRaw = String(handleResult.capturedStderr ?? '')
-  const stderr = stderrRaw.trim()
-  if (/https?:\/\//iu.test(stderr) || /token=/iu.test(stderr) || /cookie=/iu.test(stderr)) {
-    throw new Error('WEB_CLI_STDERR: a Web CLI diagnostic leaked credential material')
-  }
-  const exit = handleResult.terminal.exit
-  const projectionFacts = projection.facts
-  if (exit.code === 0) {
-    if (stderr !== '') throw new Error('WEB_CLI_STDERR: a successful Web CLI call wrote stderr')
-    return {
-      verb,
-      exit,
-      stdout: projection.stdout,
-      stderr: '',
-      stderrEmpty: true,
-      stderrCode: null,
-      facts: projectionFacts,
-      helperEntryId: handleResult.entryId,
-    }
-  }
-  // A failure is reported only as its documented product code, or as an empty
-  // stderr when the CLI already reported the refusal on its state stdout. Any
-  // other diagnostic shape is rejected in the owner; raw stderr never reaches
-  // the Worker, and the documented recovery hint is classified here.
-  const stderrLines = stderr.split('\n').map(line => line.trim()).filter(line => line !== '')
-  if (stderrLines.length > 1) {
-    throw new Error('WEB_CLI_STDERR: the Web CLI wrote more than one failure diagnostic')
-  }
-  const codeMatch = stderrLines.length === 0
-    ? null
-    : /^dsh-pi-tui web: ([A-Z_]+): (.+)$/u.exec(stderrLines[0])
-  if (stderrLines.length === 1 && codeMatch === null) {
-    throw new Error('WEB_CLI_STDERR: the Web CLI wrote an unrecognized failure diagnostic')
-  }
+  const facts = projection.facts
   return {
     verb,
-    exit,
+    exit: handleResult.terminal.exit,
     stdout: projection.stdout,
     stderr: '',
-    stderrEmpty: stderrLines.length === 0,
-    stderrCode: codeMatch?.[1] ?? null,
-    facts: { ...projectionFacts, recoveryHint: codeMatch === null ? false : /daemon start/u.test(codeMatch[2]) },
+    stderrEmpty: facts.stderrEmpty === true,
+    stderrCode: facts.stderrCode ?? null,
+    facts,
     helperEntryId: handleResult.entryId,
   }
 }
@@ -7259,55 +7256,10 @@ function assertDomainAbsenceClientEntry(label) {
   return { ...scene.installFacts, entries: { ...scene.installFacts.entries, client: actual } }
 }
 
-/** Read JSONL records from one short-lived qualification Peer's stdout. */
-function createPeerRecordStream(child, label) {
-  const records = []
-  let buffer = ''
-  let error
-  let parseError
-  child.stdout.setEncoding('utf8')
-  child.stdout.on('data', chunk => {
-    buffer += chunk
-    for (let newline = buffer.indexOf('\n'); newline >= 0; newline = buffer.indexOf('\n')) {
-      const line = buffer.slice(0, newline).trim()
-      buffer = buffer.slice(newline + 1)
-      if (line === '') continue
-      try {
-        records.push(JSON.parse(line))
-      } catch {
-        parseError = `${label}: the Peer emitted a non-JSON record: ${line.slice(0, 240)}`
-      }
-    }
-  })
-  child.stderr.setEncoding('utf8')
-  child.stderr.on('data', chunk => { error = `${error ?? ''}${chunk}`.slice(-16_384) })
-  child.stdin.on('error', streamError => {
-    error = `${error ?? ''}stdin: ${streamError instanceof Error ? streamError.message : String(streamError)}`.slice(-16_384)
-  })
-  return {
-    wait: async (predicate, waitLabel, timeoutMs = 120_000) => {
-      const started = Date.now()
-      for (;;) {
-        if (parseError !== undefined) throw new Error(parseError)
-        const record = records.find(predicate)
-        if (record !== undefined) return record
-        if (child.exitCode !== null || child.signalCode !== null) {
-          throw new Error(`${label}: the Peer exited before ${waitLabel} (${String(child.exitCode)}/${String(child.signalCode)}): ${error ?? ''}`)
-        }
-        if (Date.now() - started >= timeoutMs) throw new Error(`${label}: timed out waiting for ${waitLabel}`)
-        await sleep(25)
-      }
-    },
-    stderr: () => error ?? '',
-  }
-}
-
 /**
  * Adopt ONE existing canonical directory through the official generated
- * `workspace.create` Remote, using the same qualification Peer entry the
- * legacy product lane uses. This is a test-support control only: it never
- * writes the Workspace registry, starts no Host and returns only the public
- * workspace id/created facts.
+ * `workspace.create` Remote, using the ordinary registered helper lifecycle
+ * (`qualificationHelpers`) instead of a parallel peer ledger.
  */
 async function handleWorkspaceCreate(message) {
   requireProcessScene('WORKSPACE_CREATE')
@@ -7336,37 +7288,43 @@ async function handleWorkspaceCreate(message) {
       SPLIT_PROCESS_SCRATCH: scratch,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
+    detached: true,
   })
-  const peerLedgerEntry = { child, label: 'WORKSPACE_CREATE Peer', exited: false, closePromise: undefined }
-  workspacePeers.add(peerLedgerEntry)
-  const stream = createPeerRecordStream(child, 'WORKSPACE_CREATE Peer')
-  let peerExit
-  const exited = new Promise(resolveExit => {
-    child.on('close', (code, signal) => {
-      peerExit = { code, signal }
-      peerLedgerEntry.exited = true
-      workspacePeers.delete(peerLedgerEntry)
-      resolveExit(peerExit)
-    })
-  })
-  peerLedgerEntry.closePromise = exited
-  const shutdown = async (reason) => {
+  const entryId = `workspace-peer-${String(++qualificationHelperSequence)}-${String(child.pid)}-${String(Date.now())}`
+  const handle = registerHelperHandle({ entryId, kind: 'workspace-peer', label: 'WORKSPACE_CREATE Peer', child, dir: peerDir })
+  const closePeer = async reason => {
     if (child.exitCode !== null || child.signalCode !== null) {
-      workspacePeers.delete(peerLedgerEntry)
-      return
+      await assertHostGroupGone(handle, reason)
+      handle.exitResult ??= { code: child.exitCode, signal: child.signalCode }
+      return handle.exitResult
     }
-    try { child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`) } catch { /* the exit/kill below owns it */ }
-    await Promise.race([exited, sleep(10_000)])
-    if (child.exitCode === null && child.signalCode === null) {
+    try { child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`) } catch { /* the exit waiter owns it */ }
+    let exit
+    try {
+      exit = await waitForEntryClose(handle, `${reason} graceful shutdown`, 30_000)
+    } catch {
       try { child.kill('SIGKILL') } catch { /* already gone */ }
-      await Promise.race([exited, sleep(10_000)])
+      exit = await waitForEntryClose(handle, `${reason} SIGKILL`, 30_000)
+      if (exit.code !== null || exit.signal !== 'SIGKILL') {
+        throw new Error(`${reason}: the Peer did not terminate with SIGKILL (${JSON.stringify(exit)})`)
+      }
+      await assertHostGroupGone(handle, reason)
+      handle.finished = true
+      handle.terminal = { outcome: 'workspace-peer-killed', exit }
+      syncQualificationHelpersReceipt()
+      throw new Error(`${reason}: the Peer required a forced kill (${JSON.stringify(exit)})`)
     }
-    if (child.exitCode === null && child.signalCode === null) {
-      throw new Error(`WORKSPACE_CREATE: the Peer did not exit after ${reason}`)
+    if (exit.code !== 0 || exit.signal !== null) {
+      throw new Error(`${reason}: the Peer shutdown exited ${JSON.stringify(exit)}`)
     }
+    await assertHostGroupGone(handle, reason)
+    handle.finished = true
+    handle.terminal = { outcome: 'workspace-peer-closed', exit }
+    syncQualificationHelpersReceipt()
+    return exit
   }
   try {
-    const ready = await stream.wait(record => record?.m4a0 === 'ready', 'the Peer ready', 180_000)
+    const ready = await waitForEntryRecord(handle, { m4a0: 'ready' }, 'the Peer ready', 180_000)
     if (typeof ready.hostPid !== 'number' || ready.hostPid !== activeHost.child.pid) {
       throw new Error('WORKSPACE_CREATE: the Peer attached to another Host')
     }
@@ -7376,26 +7334,34 @@ async function handleWorkspaceCreate(message) {
       requestId,
       workspacePath,
     })}\n`)
-    const record = await stream.wait(candidate => candidate?.op === 'workspace-create'
-      && candidate.requestId === requestId, 'the official workspace.create result', 120_000)
+    const record = await waitForEntryRecord(handle,
+      { op: 'workspace-create', requestId }, 'the official workspace.create result', 120_000)
     if (record.ok !== true) {
       throw new Error(`WORKSPACE_CREATE: the official workspace.create failed: ${JSON.stringify(record.errorCode ?? null)}`)
     }
     if (typeof record.workspaceId !== 'string' || record.workspaceId === '') {
       throw new Error('WORKSPACE_CREATE: the official workspace.create returned no workspace id')
     }
-    await shutdown('success')
+    const exit = await closePeer('WORKSPACE_CREATE')
     return {
       ok: true,
       created: record.created === true,
       workspaceId: record.workspaceId,
       peerPid: child.pid,
+      peerEntryId: entryId,
+      peerExit: exit,
       workspacePath,
     }
   } catch (error) {
-    await shutdown('failure').catch(cleanupError => {
+    let cleanupError
+    try {
+      await closePeer('WORKSPACE_CREATE failure')
+    } catch (failure) {
+      cleanupError = failure
+    }
+    if (cleanupError !== undefined) {
       throw new AggregateError([error, cleanupError], 'WORKSPACE_CREATE failed and its Peer cleanup also failed')
-    })
+    }
     throw error
   }
 }
@@ -12649,6 +12615,7 @@ function entryKindLabel(handle) {
     case 'qualification-client': return 'qualification Client'
     case 'bootstrap-cli': return 'installed CLI'
     case 'identity-witness': return 'identity witness'
+    case 'workspace-peer': return 'workspace Peer'
     default: return 'entry'
   }
 }
@@ -14361,24 +14328,27 @@ async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs, opti
   })
   const entryId = `installed-cli-${String(++qualificationHelperSequence)}-${String(child.pid)}-${String(Date.now())}`
   const handle = registerHelperHandle({ entryId, kind: 'bootstrap-cli', label, child, dir: cwd })
-  const output = { stdout: '', stderr: '' }
+  const output = { stdout: '', stderr: '', truncated: false }
   child.stdout.setEncoding('utf8')
-  child.stdout.on('data', chunk => { if (output.stdout.length < 64_000) output.stdout += chunk })
+  child.stdout.on('data', chunk => {
+    if (output.stdout.length + chunk.length > 64_000) { output.truncated = true; return }
+    output.stdout += chunk
+  })
   child.stderr.setEncoding('utf8')
-  child.stderr.on('data', chunk => { if (output.stderr.length < 64_000) output.stderr += chunk })
+  child.stderr.on('data', chunk => {
+    if (output.stderr.length + chunk.length > 64_000) { output.truncated = true; return }
+    output.stderr += chunk
+  })
   const exit = await waitForEntryClose(handle, label, timeoutMs)
-  // A credential-bearing caller projects its stdout BEFORE the merged
+  // A credential-bearing caller projects both streams BEFORE the merged
   // rawOutput/outputText exists; unrelated callers keep the raw behavior.
   let safeStdout = output.stdout
   let projectionFailure
-  // The helper ledger intentionally treats non-JSON stdout as diagnostic
-  // text; a plain-output CLI needs its real stderr kept separately so the
-  // caller can distinguish a clean run from a warning. Non-enumerable: it is
-  // never serialized into the helper receipt.
-  Object.defineProperty(handle, 'capturedStderr', { value: output.stderr, enumerable: false })
+  handle.outputTruncated = output.truncated
   if (options.projectStdout !== undefined) {
     try {
-      const projection = await options.projectStdout(output.stdout, exit)
+      const projection = await options.projectStdout(output.stdout, exit,
+        { stderr: output.stderr, truncated: output.truncated })
       if (projection === null || typeof projection !== 'object' || typeof projection.stdout !== 'string') {
         throw new Error(`${label}: the stdout projector returned no safe projection`)
       }
@@ -14388,8 +14358,9 @@ async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs, opti
       projectionFailure = error
     }
   }
-  const stderrForHandle = options.rejectStderrLeak === true
-    ? output.stderr.replace(/(?:https?:\/\/|token=|cookie=)[^\s]*/giu, '<redacted>')
+  // A credential-bearing projection never lets the raw stderr into rawOutput.
+  const stderrForHandle = options.projectStdout !== undefined && projectionFailure === undefined
+    ? String(handle.cliProjection?.stderrSummary ?? '')
     : output.stderr
   handle.rawOutput = projectionFailure === undefined ? `${safeStdout}\n${stderrForHandle}` : '<projection-failed>'
   await assertHostGroupGone(handle, label)

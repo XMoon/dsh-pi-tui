@@ -767,10 +767,10 @@ export type WebBrowserAction =
   | { readonly kind: 'send-prompt'; readonly text: string }
   | { readonly kind: 'conversation'; readonly marker: string; readonly required: string[]; readonly minCount?: number }
   | { readonly kind: 'question-read' }
-  | { readonly kind: 'question-settled' }
+  | { readonly kind: 'question-settled'; readonly callId: string }
   | { readonly kind: 'question-answer'; readonly option: string }
   | { readonly kind: 'approval-read' }
-  | { readonly kind: 'approval-settled' }
+  | { readonly kind: 'approval-settled'; readonly approvalId: string }
   | { readonly kind: 'approval-answer'; readonly button: string }
   | { readonly kind: 'plugin-inventory' }
   | { readonly kind: 'message-feedback' }

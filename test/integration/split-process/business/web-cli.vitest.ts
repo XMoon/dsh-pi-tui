@@ -69,7 +69,9 @@ test('the installed web cli controls only the authenticated current host and exp
     expect(idempotent.stdout, 'the idempotent disable output').toBe('web=disabled\n')
 
     expectFailure(await scene.webCli('url'), 'WEB_DISABLED', 4)
-    expectFailure(await scene.webCli('open'), 'WEB_DISABLED', 4)
+    const disabledOpen = await scene.webCli('open')
+    expectFailure(disabledOpen, 'WEB_DISABLED', 4)
+    expect(disabledOpen.facts.openerInvocations, 'a disabled open invoked the local opener').toBe(0)
 
     // ── The Owner-only control route fences before the handler ────────────
     const negatives = await scene.webControlNegatives(host)

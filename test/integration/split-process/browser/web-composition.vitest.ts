@@ -292,6 +292,13 @@ test('a duplicate web loader owner refuses enablement and serves no partial grap
     expect(settled, 'the duplicate-modules Host painted the Web roster enabled').not.toMatch(/Serving\s+Enabled/u)
     expect(settled, 'the duplicate-modules refusal did not name the second module owner')
       .toMatch(/modules-duplicate|second\s+"@deepseek-ai\/dsh-client-modules"/u)
+    // The UI must not be the only witness: a live `web enable` request is
+    // admitted by the existing CLI and must be refused by the real roster.
+    const liveEnable = await scene.webCli('enable')
+    expect(liveEnable.exit.code, 'the duplicate roster accepted a live enable').toBe(4)
+    expect(liveEnable.stdout, 'the duplicate enable did not report unavailable').toBe('web=unavailable\n')
+    // The decisive check is the live roster/index AFTER the refusal: a failed
+    // mutation that left a partial graph must not be mistaken for success.
     const status = await scene.hostStatus(host)
     const rows = rowStates(status, declared)
     expect(rows.size, 'the refusal projection dropped declared Web rows').toBe(declared.length)
@@ -300,12 +307,7 @@ test('a duplicate web loader owner refuses enablement and serves no partial grap
     const duplicate = (status.entries as Array<Record<string, any>>).find(entry => entry.id === 'modules-duplicate')
     expect(duplicate?.state, 'the duplicate module owner became active').not.toBe('active')
     expect((await scene.webServingFacts(host)).indexStatus,
-      'the refused duplicate composition served a partial SPA').not.toBe(200)
-    // The UI must not be the only witness: a live `web enable` request is
-    // admitted by the existing CLI and must be refused by the real roster.
-    const liveEnable = await scene.webCli('enable')
-    expect(liveEnable.exit.code, 'the duplicate roster accepted a live enable').toBe(4)
-    expect(liveEnable.stdout, 'the duplicate enable did not report unavailable').toBe('web=unavailable\n')
+      'the refused duplicate composition served a partial SPA after the refusal').not.toBe(200)
     await closeWebPage(client, 'duplicate')
     await closeClient(client, 'duplicate TUI')
     client = undefined

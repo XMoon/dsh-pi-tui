@@ -211,6 +211,9 @@ test('browser-first question answers once and the tui converges', async () => {
     expect((card.callId as string).length, 'the Browser question-card identity is empty').toBeGreaterThan(0)
     expect((card.options as Array<Record<string, any>>).map(option => option.label),
       'the Browser Question options').toEqual(expect.arrayContaining(['Proceed', 'Cancel']))
+    expect(card.answered, 'the Browser Question was already answered before the winner acted').toBe(false)
+    expect((card.options as Array<Record<string, any>>).some(option => option.disabled === false),
+      'the Browser Question had no answerable option before the winner acted').toBe(true)
     const answered = await scene.webAction(host, { kind: 'question-answer', option: 'Proceed' })
     expect(answered.selected, 'the Browser selected another option').toBe('Proceed')
     const settled = await waitForC1(workRoot, 'question-settled', 'the Browser-first settlement',
@@ -218,7 +221,7 @@ test('browser-first question answers once and the tui converges', async () => {
     expect(settled.answers?.[0]?.selected?.[0], 'the Host did not receive Proceed').toBe('Proceed')
     await waitForFrame(client, frame => frame.includes('question answered'), 'the TUI convergence', 180_000)
     await waitForFrame(client, frame => !frame.includes('[1] Proceed'), 'the TUI card withdrawal', 120_000)
-    const browserSettled = await scene.webAction(host, { kind: 'question-settled' })
+    const browserSettled = await scene.webAction(host, { kind: 'question-settled', callId: card.callId })
     expect(browserSettled.settled, 'the Browser card did not withdraw').toBe(true)
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'turn/end', 'the Browser-first Turn terminal', 120_000)
@@ -255,6 +258,9 @@ test('tui-first question answers once and the browser converges', async () => {
     const card = await scene.webAction(host, { kind: 'question-read' })
     expect(typeof card.callId, 'the Browser has no current question-card identity').toBe('string')
     expect((card.callId as string).length, 'the Browser question-card identity is empty').toBeGreaterThan(0)
+    expect(card.answered, 'the Browser Question was already answered before the TUI acted').toBe(false)
+    expect((card.options as Array<Record<string, any>>).some(option => option.disabled === false),
+      'the Browser Question had no answerable option before the TUI acted').toBe(true)
     await client.type('1')
     await waitForFrame(client, frame => frame.includes('Review your answer before submit'), 'the TUI review', 30_000)
     await client.press('Enter')
@@ -262,7 +268,7 @@ test('tui-first question answers once and the browser converges', async () => {
       event => event.sessionId === sessionId)
     expect(settled.answers?.[0]?.selected?.[0], 'the Host did not receive the TUI Proceed').toBe('Proceed')
     await waitForFrame(client, frame => frame.includes('question answered'), 'the TUI-first answer', 180_000)
-    const browserSettled = await scene.webAction(host, { kind: 'question-settled' })
+    const browserSettled = await scene.webAction(host, { kind: 'question-settled', callId: card.callId })
     expect(browserSettled.settled, 'the Browser did not observe the TUI-first settlement').toBe(true)
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'turn/end', 'the TUI-first Turn terminal', 120_000)
@@ -302,6 +308,9 @@ test('browser allow settles one approval and the tui converges', async () => {
     expect(typeof request.callId, 'the Host approval request has no call ID').toBe('string')
     expect((card.buttons as Array<Record<string, any>>).map(button => button.text),
       'the Browser Approval buttons').toEqual(expect.arrayContaining(['Allow once']))
+    expect((card.buttons as Array<Record<string, any>>).some(button => button.disabled === false),
+      'the Browser Approval had no answerable decision before the winner acted').toBe(true)
+    expect(card.busy, 'the Browser Approval was already busy before the winner acted').toBe(false)
     const answer = await scene.webAction(host, { kind: 'approval-answer', button: 'Allow once' })
     expect(answer.settled, 'the Browser Allow did not settle the card').toBe(true)
     const settled = await waitForC1(workRoot, 'approval-settled', 'the Browser-first Approval settlement',
@@ -342,12 +351,15 @@ test('tui reject settles one approval and the browser converges', async () => {
     expect(typeof card.approvalId, 'the Browser has no current approval-card identity').toBe('string')
     expect((card.approvalId as string).length, 'the Browser approval-card identity is empty').toBeGreaterThan(0)
     expect(typeof request.callId, 'the Host approval request has no call ID').toBe('string')
+    expect((card.buttons as Array<Record<string, any>>).some(button => button.disabled === false),
+      'the Browser Approval had no answerable decision before the TUI acted').toBe(true)
+    expect(card.busy, 'the Browser Approval was already busy before the TUI acted').toBe(false)
     await client.press('n')
     const settled = await waitForC1(workRoot, 'approval-settled', 'the TUI-first Approval settlement',
       event => event.callId === request.callId)
     expect(settled.outcome, 'the Host did not receive the Reject decision').toBe('rejected')
     await waitForFrame(client, frame => frame.includes('approval settled'), 'the TUI-first convergence', 180_000)
-    const browserSettled = await scene.webAction(host, { kind: 'approval-settled' })
+    const browserSettled = await scene.webAction(host, { kind: 'approval-settled', approvalId: card.approvalId })
     expect(browserSettled.settled, 'the Browser did not observe the TUI-first settlement').toBe(true)
     expect(existsSync(join(workRoot, 'approval-reject.marker')),
       'the rejected command ran on the Host').toBe(false)
