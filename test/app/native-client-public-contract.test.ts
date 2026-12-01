@@ -13,22 +13,31 @@ import { pathToFileURL } from 'node:url'
 import test, { describe } from 'node:test'
 import ts from 'typescript'
 import type {
+  NativeAdmissionResult,
   NativeAttachOptions,
   NativeApprovalOutcome,
   NativeClient,
   NativeClientStatus,
+  NativeCreateResult,
   NativeHostIdentity,
   NativeJsonValue,
+  NativeModelCatalog,
+  NativeMutationResult,
+  NativeOpenResult,
+  NativePendingSubmission,
+  NativePermissionCatalog,
+  NativePresetRoster,
   NativePromptInput,
   NativePromptResolutionOptions,
   NativePromptResolutionResult,
   NativePromptResult,
-  NativePendingSubmission,
   NativeQuestionAnswer,
   NativeQuestionItem,
   NativeQuestionRequest,
-  NativeResult,
+  NativeReadFailure,
+  NativeReadResult,
   NativeSession,
+  NativeUnknownFailure,
   NativeSessionConfiguration,
   NativeSessionEvent,
   NativeSessionSummary,
@@ -41,12 +50,14 @@ import { abortable } from '../../src/app/remote-process/native-client-operations
 import { completeNativeClientRealm, reserveNativeClientRealm } from '../../src/app/remote-process/native-client-realm.ts'
 import { readNativeWorkspaceBaseline } from '../../src/app/remote-process/native-client-workspace.ts'
 import { nativePromptWriteFailure, nativeWriteFailure } from '../../src/app/remote-process/native-client-write-result.ts'
+import { publishedSessionIdOfCreateError } from '../../src/app/remote-process/session-create-facts.ts'
 import { classifyRemoteWriteFailure } from '../../src/runtime/remote/write-failure.ts'
 
 const packageRoot = join(import.meta.dirname, '..', '..')
 
 type AssertAssignable<A, B> = A extends B ? true : never
 type AssertEqual<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never
+type UnknownOf<T> = Extract<T, { readonly kind: 'unknown' }>
 
 const _attachOptionsShape: AssertAssignable<NativeAttachOptions, {
   readonly dshAnchor: string
@@ -57,38 +68,40 @@ const _attachOptionsShape: AssertAssignable<NativeAttachOptions, {
 }> = true
 const _packageRootRemoved: AssertEqual<'packageRoot' extends keyof NativeAttachOptions ? true : false, false> = true
 const _clientShape: AssertAssignable<NativeClient, {
-  status(): NativeResult<NativeClientStatus>
-  subscribeStatus(listener: (result: NativeResult<NativeClientStatus>) => void): () => void
-  listSessions(): Promise<NativeResult<readonly NativeSessionSummary[]>>
-  listWorkspaces(): Promise<NativeResult<readonly NativeWorkspaceSummary[]>>
-  readSession(sessionId: string): Promise<NativeResult<unknown>>
-  createWorkspace(path: string): Promise<NativeResult<unknown>>
-  createSession(input?: { readonly workspaceId?: string; readonly sessionId?: string; readonly agentPreset?: string }): Promise<NativeResult<{ readonly sessionId: string }>>
-  openSession(sessionId: string): Promise<NativeResult<NativeSession>>
-  catalog(): Promise<NativeResult<unknown>>
+  status(): NativeReadResult<NativeClientStatus>
+  subscribeStatus(listener: (result: NativeReadResult<NativeClientStatus>) => void): () => void
+  listSessions(): Promise<NativeReadResult<readonly NativeSessionSummary[]>>
+  listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
+  readSession(sessionId: string): Promise<NativeReadResult<unknown>>
+  createWorkspace(path: string): Promise<NativeMutationResult<unknown>>
+  createSession(input?: { readonly workspaceId?: string; readonly sessionId?: string; readonly agentPreset?: string }): Promise<NativeCreateResult>
+  openSession(sessionId: string): Promise<NativeOpenResult>
+  modelCatalog(): Promise<NativeReadResult<NativeModelCatalog>>
+  listPresets(): Promise<NativeReadResult<NativePresetRoster>>
+  permissionCatalog(): Promise<NativeReadResult<NativePermissionCatalog>>
   close(): Promise<void>
 }> = true
 const _sessionShape: AssertAssignable<NativeSession, {
-  snapshot(): NativeResult<unknown>
-  history(): Promise<NativeResult<unknown>>
-  subscribe(listener: (result: NativeResult<unknown>) => void): () => void
+  snapshot(): NativeReadResult<unknown>
+  history(): Promise<NativeReadResult<unknown>>
+  subscribe(listener: (result: NativeReadResult<unknown>) => void): () => void
   prompt(input: NativePromptInput): Promise<NativePromptResult>
   resolvePrompt(requestId: string, options?: NativePromptResolutionOptions): Promise<NativePromptResolutionResult>
-  cancel(): Promise<NativeResult<undefined>>
-  updateQueue(itemId: string, action: { readonly kind: 'remove' }): Promise<NativeResult<undefined>>
-  rename(title: string): Promise<NativeResult<{ readonly title: string; readonly seq: number }>>
-  configuration(): Promise<NativeResult<NativeSessionConfiguration>>
-  selectModel(input: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }): Promise<NativeResult<unknown>>
-  selectPreset(presetId: string): Promise<NativeResult<string>>
-  selectPermissionPreset(presetId: string): Promise<NativeResult<unknown>>
-  selectPlanMode(active: boolean): Promise<NativeResult<unknown>>
-  commands(): Promise<NativeResult<unknown>>
-  command(line: string): Promise<NativeResult<unknown>>
-  skills(): Promise<NativeResult<readonly NativeSkillDescriptor[]>>
-  readFile(input: { readonly path: string }): Promise<NativeResult<unknown>>
-  readAttachment(attachment: unknown): Promise<NativeResult<unknown>>
-  observeJobs(listener: (result: NativeResult<unknown>) => void): () => void
-  observeSubagents(listener: (result: NativeResult<unknown>) => void): () => void
+  cancel(): Promise<NativeAdmissionResult<undefined>>
+  updateQueue(itemId: string, action: { readonly kind: 'remove' }): Promise<NativeAdmissionResult<undefined>>
+  rename(title: string): Promise<NativeMutationResult<{ readonly title: string; readonly seq: number }>>
+  configuration(): Promise<NativeReadResult<NativeSessionConfiguration>>
+  selectModel(input: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }): Promise<NativeMutationResult<unknown>>
+  selectPreset(presetId: string): Promise<NativeMutationResult<string>>
+  selectPermissionPreset(presetId: string): Promise<NativeMutationResult<unknown>>
+  selectPlanMode(active: boolean): Promise<NativeMutationResult<unknown>>
+  commands(): Promise<NativeReadResult<unknown>>
+  command(line: string): Promise<NativeMutationResult<unknown>>
+  skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
+  readFile(input: { readonly path: string }): Promise<NativeReadResult<unknown>>
+  readAttachment(attachment: unknown): Promise<NativeReadResult<unknown>>
+  observeJobs(listener: (result: NativeReadResult<unknown>) => void): () => void
+  observeSubagents(listener: (result: NativeReadResult<unknown>) => void): () => void
   close(): Promise<void>
 }> = true
 const _skillDescriptorShape: AssertAssignable<NativeSkillDescriptor, {
@@ -103,8 +116,90 @@ const _workspaceSummaryShape: AssertAssignable<NativeWorkspaceSummary, {
   readonly title: string
   readonly sessionIds: readonly string[]
 }> = true
-const _resultKinds: AssertEqual<NativeResult<string>['kind'],
-  'ok' | 'accepted' | 'committed' | 'not-dispatched' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
+const _readKinds: AssertEqual<NativeReadResult<string>['kind'],
+  'ok' | 'rejected' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
+const _mutationKinds: AssertEqual<NativeMutationResult<string>['kind'],
+  'committed' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
+const _admissionKinds: AssertEqual<NativeAdmissionResult<undefined>['kind'],
+  'accepted' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
+const _readHasNoWriteKinds:
+  AssertEqual<Extract<NativeReadResult<string>, { readonly kind: 'accepted' | 'committed' | 'unknown' }>, never> = true
+const _mutationHasNoOk: AssertEqual<Extract<NativeMutationResult<string>, { readonly kind: 'ok' }>, never> = true
+const _admissionHasNoCommitted:
+  AssertEqual<Extract<NativeAdmissionResult<undefined>, { readonly kind: 'ok' | 'committed' }>, never> = true
+const _createPartialIdRequired: AssertAssignable<
+  Extract<NativeCreateResult, { readonly kind: 'published-with-error' }>,
+  { readonly sessionId: string; readonly code: string; readonly message: string }
+> = true
+const _baseUnknownHasNoCorrelation: AssertEqual<
+  Extract<'requestedSessionId' | 'commandId', keyof NativeUnknownFailure>,
+  never
+> = true
+const _createUnknownRequiresRequestedId: AssertEqual<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string } extends NativeCreateResult ? true : false,
+  false
+> = true
+const _openUnknownRequiresRequestedId: AssertEqual<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string } extends NativeOpenResult ? true : false,
+  false
+> = true
+const _createUnknownRequestedShape: AssertAssignable<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly requestedSessionId: string },
+  NativeCreateResult
+> = true
+const _openUnknownRequestedShape: AssertAssignable<
+  { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly requestedSessionId: string },
+  NativeOpenResult
+> = true
+const _mutationUnknownHasNoRequestedId: AssertEqual<
+  Extract<'requestedSessionId', keyof UnknownOf<NativeMutationResult<unknown>>>,
+  never
+> = true
+const _mutationUnknownHasNoCommandId: AssertEqual<
+  Extract<'commandId', keyof UnknownOf<NativeMutationResult<unknown>>>,
+  never
+> = true
+const _permissionUnknownExposesCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectPermissionPreset']>>> ? true : false,
+  true
+> = true
+const _permissionUnknownCommandIdType: AssertEqual<
+  UnknownOf<Awaited<ReturnType<NativeSession['selectPermissionPreset']>>>['commandId'],
+  string | undefined
+> = true
+const _planUnknownExposesCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectPlanMode']>>> ? true : false,
+  true
+> = true
+const _planUnknownCommandIdType: AssertEqual<
+  UnknownOf<Awaited<ReturnType<NativeSession['selectPlanMode']>>>['commandId'],
+  string | undefined
+> = true
+const _renameUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['rename']>>> ? true : false,
+  false
+> = true
+const _modelUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectModel']>>> ? true : false,
+  false
+> = true
+const _presetUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['selectPreset']>>> ? true : false,
+  false
+> = true
+const _workspaceUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeClient['createWorkspace']>>> ? true : false,
+  false
+> = true
+const _cancelUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['cancel']>>> ? true : false,
+  false
+> = true
+const _queueUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['updateQueue']>>> ? true : false,
+  false
+> = true
+const _catalogEntryRemoved: AssertEqual<'catalog' extends keyof NativeClient ? true : false, false> = true
 const _promptResolutionOptionsShape: AssertAssignable<NativePromptResolutionOptions, {
   readonly maxMessages?: number
   readonly pageLimit?: number
@@ -206,7 +301,31 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_sessionShape)
   assert.ok(_skillDescriptorShape)
   assert.ok(_workspaceSummaryShape)
-  assert.ok(_resultKinds)
+  assert.ok(_readKinds)
+  assert.ok(_mutationKinds)
+  assert.ok(_admissionKinds)
+  assert.ok(_readHasNoWriteKinds)
+  assert.ok(_mutationHasNoOk)
+  assert.ok(_admissionHasNoCommitted)
+  assert.ok(_createPartialIdRequired)
+  assert.ok(_baseUnknownHasNoCorrelation)
+  assert.ok(_createUnknownRequiresRequestedId)
+  assert.ok(_openUnknownRequiresRequestedId)
+  assert.ok(_createUnknownRequestedShape)
+  assert.ok(_openUnknownRequestedShape)
+  assert.ok(_mutationUnknownHasNoRequestedId)
+  assert.ok(_mutationUnknownHasNoCommandId)
+  assert.ok(_permissionUnknownExposesCommandId)
+  assert.ok(_permissionUnknownCommandIdType)
+  assert.ok(_planUnknownExposesCommandId)
+  assert.ok(_planUnknownCommandIdType)
+  assert.ok(_renameUnknownHasNoCommandId)
+  assert.ok(_modelUnknownHasNoCommandId)
+  assert.ok(_presetUnknownHasNoCommandId)
+  assert.ok(_workspaceUnknownHasNoCommandId)
+  assert.ok(_cancelUnknownHasNoCommandId)
+  assert.ok(_queueUnknownHasNoCommandId)
+  assert.ok(_catalogEntryRemoved)
   assert.ok(_promptResolutionOptionsShape)
   assert.ok(_promptResolutionResultShape)
   assert.ok(_questionShape)
@@ -221,8 +340,25 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_pendingImagePreviewOptional)
 })
 
+describe('shared Session create fact decoder', () => {
+  test('recognizes only the exact official partial error with a non-empty actual id', () => {
+    assert.equal(publishedSessionIdOfCreateError({
+      code: 'session/workspace-attach-failed',
+      details: { sessionId: 'session-real', workspaceId: 'workspace-real' },
+    }), 'session-real')
+    assert.equal(publishedSessionIdOfCreateError({ code: 'session/workspace-attach-failed', details: { sessionId: '' } }), undefined)
+    assert.equal(publishedSessionIdOfCreateError({ code: 'session/workspace-attach-failed' }), undefined)
+    assert.equal(publishedSessionIdOfCreateError({ code: 'session/workspace-attach-failed', details: { sessionId: 1 } }), undefined)
+    assert.equal(publishedSessionIdOfCreateError({
+      code: 'agent-preset/invalid',
+      details: { sessionId: 'session-real' },
+    }), undefined)
+    assert.equal(publishedSessionIdOfCreateError(null), undefined)
+  })
+})
+
 describe('one-shot Workspace baseline reader', () => {
-  const unavailable = (error: unknown): NativeResult<never> => ({
+  const unavailable = (error: unknown): NativeReadFailure => ({
     kind: 'unavailable', code: 'TEST_READ_FAILURE', message: String(error),
   })
 

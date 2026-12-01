@@ -30,7 +30,6 @@ import type {
   NativePromptResult,
   NativePromptResolution,
   NativePromptResolutionResult,
-  NativeResult,
   NativeSession,
   NativeSessionEvent,
   NativeSessionSummary,
@@ -86,19 +85,38 @@ function isUser(event: SessionEvent | undefined, text: string): boolean {
   return event?.type === 'user/message' && eventText(event) === text
 }
 
+/** Local structural helper union for generic result assertions; not a product export. */
+type NativeResultLike<T> =
+  | { readonly kind: 'ok'; readonly value: T }
+  | { readonly kind: 'accepted'; readonly value?: T }
+  | { readonly kind: 'committed'; readonly value: T }
+  | {
+    readonly kind: 'published-with-error'
+    readonly sessionId: string
+    readonly code: string
+    readonly message: string
+    readonly requestedSessionId?: string
+  }
+  | {
+    readonly kind: 'not-dispatched' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'
+    readonly code: string
+    readonly message: string
+    readonly commandId?: string
+  }
+
 function resultSummary(result: { readonly kind: string; readonly code?: string; readonly message?: string }): string {
   return result.kind === 'ok' || result.kind === 'committed' || result.kind === 'accepted'
     ? result.kind
     : JSON.stringify({ kind: result.kind, code: result.code, message: result.message })
 }
 
-function ok<T>(result: NativeResult<T>, label: string): T {
+function ok<T>(result: NativeResultLike<T>, label: string): T {
   expect(result.kind, `${label}: ${resultSummary(result)}`).toBe('ok')
   assert(result.kind === 'ok')
   return result.value
 }
 
-function committed<T>(result: NativeResult<T>, label: string): T {
+function committed<T>(result: NativeResultLike<T>, label: string): T {
   expect(result.kind, `${label}: ${resultSummary(result)}`).toBe('committed')
   assert(result.kind === 'committed')
   return result.value
@@ -156,7 +174,7 @@ function abortPromise(signal: AbortSignal | null | undefined): Promise<never> {
   })
 }
 
-function acceptedVoid(result: NativeResult<undefined>, label: string): void {
+function acceptedVoid(result: NativeResultLike<undefined>, label: string): void {
   expect(result.kind, `${label}: ${resultSummary(result)}`).toBe('accepted')
   assert(result.kind === 'accepted')
 }
@@ -672,7 +690,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         } else {
           expect(identity.kernel).toEqual({ platform: 'linux', hostStarttime: host.ready.localHost.hostStarttime })
         }
-        const statuses: NativeResult<NativeClientStatus>[] = []
+        const statuses: NativeResultLike<NativeClientStatus>[] = []
         const offStatus = first.subscribeStatus(result => { statuses.push(result) })
         expect(statuses.length).toBeGreaterThan(0)
         offStatus()
@@ -767,10 +785,58 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(selectedAfterCreate.sessionIds).toContain(selectedCreated.sessionId)
         expect(otherAfterCreate.sessionIds).not.toContain(selectedCreated.sessionId)
         expect(otherAfterCreate.sessionIds).toEqual(discoveredWorkspaces.find(row => row.workspaceId === otherWorkspaceId)?.sessionIds)
-        const catalog = ok(await first.catalog(), 'catalog')
-        expect(catalog.models.groups.some(group => group.id === 'c1-qualification')).toBe(true)
-        expect(catalog.presets.presets.some(preset => preset.id === 'standard')).toBe(true)
-        expect(catalog.permissions.options.some(option => option.value === 'read-only')).toBe(true)
+        const models = ok(await first.modelCatalog(), 'model catalog')
+        const presets = ok(await first.listPresets(), 'preset roster')
+        const permissions = ok(await first.permissionCatalog(), 'permission catalog')
+        expect(models.groups.some(group => group.id === 'c1-qualification')).toBe(true)
+        expect(presets.presets.some(preset => preset.id === 'standard')).toBe(true)
+        expect(permissions.options.some(option => option.value === 'read-only')).toBe(true)
+        {
+          const originalFetch = globalThis.fetch
+          const calls = { modelCatalog: 0, presetRoster: 0, permissionCatalog: 0 }
+          globalThis.fetch = async (input, init) => {
+            const method = methodOf(init)
+            if (method === 'session/modelCatalog') calls.modelCatalog += 1
+            else if (method === 'agentPresets/list') calls.presetRoster += 1
+            else if (method === 'permissionPresets/catalog') calls.permissionCatalog += 1
+            return await originalFetch(input, init)
+          }
+          try {
+            const isolatedModels = ok(await first.modelCatalog(), 'isolated model catalog')
+            expect(isolatedModels.groups.some(group => group.id === 'c1-qualification')).toBe(true)
+            expect(calls).toEqual({ modelCatalog: 1, presetRoster: 0, permissionCatalog: 0 })
+            const isolatedPresets = ok(await first.listPresets(), 'isolated preset roster')
+            expect(isolatedPresets.presets.some(preset => preset.id === 'standard')).toBe(true)
+            expect(calls).toEqual({ modelCatalog: 1, presetRoster: 1, permissionCatalog: 0 })
+            const isolatedPermissions = ok(await first.permissionCatalog(), 'isolated permission catalog')
+            expect(isolatedPermissions.options.some(option => option.value === 'read-only')).toBe(true)
+            expect(calls).toEqual({ modelCatalog: 1, presetRoster: 1, permissionCatalog: 1 })
+          } finally {
+            globalThis.fetch = originalFetch
+          }
+        }
+        {
+          const originalFetch = globalThis.fetch
+          let delivered = 0
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) !== 'permissionPresets/catalog') return await originalFetch(input, init)
+            delivered += 1
+            await originalFetch(input, init)
+            throw new Error('permission catalog response delivery failed')
+          }
+          try {
+            expect(ok(await first.modelCatalog(), 'model catalog after permission delivery failure')
+              .groups.some(group => group.id === 'c1-qualification')).toBe(true)
+            expect(ok(await first.listPresets(), 'preset roster after permission delivery failure')
+              .presets.some(preset => preset.id === 'standard')).toBe(true)
+            const failedPermission = await first.permissionCatalog()
+            expect(failedPermission.kind, resultSummary(failedPermission)).toBe('unavailable')
+            expect(failedPermission).not.toHaveProperty('value')
+            expect(delivered, 'one failing permission delivery must not be retried').toBe(1)
+          } finally {
+            globalThis.fetch = originalFetch
+          }
+        }
         const commands = ok(await configured.session.commands(), 'commands')
         expect(commands.some(command => command.name === 'plan')).toBe(true)
         expect(commands.some(command => command.name === 'footer')).toBe(false)
@@ -782,7 +848,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect('matched' in command ? command.matched : command.result.kind).toBe('success')
         await waitFor('plan active after /plan', async () => ok(await configured.session.configuration(), 'configuration').plan,
           plan => plan?.active === true)
-        const effortModel = catalog.models.groups.flatMap(group => group.models).find(model => model.id === 'c1')
+        const effortModel = models.groups.flatMap(group => group.models).find(model => model.id === 'c1')
         expect(effortModel?.reasoning?.defaultEffort).toBe('low')
         expect(effortModel?.reasoning?.efforts.map(effort => effort.id)).toContain('high')
         const modelBeforeMissing = ok(await configured.session.configuration(), 'configuration before missing model').currentModel
@@ -927,7 +993,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
           terminal,
           toolCallId: toolCall.data?.callId,
           toolResultSeq: seqOf(toolResult),
-          catalog: { models: catalog.models.routableProviders, presets: catalog.presets.presets.map(preset => preset.id) },
+          catalogs: {
+            models: models.routableProviders,
+            presets: presets.presets.map(preset => preset.id),
+            permissionDefault: permissions.defaultPreset,
+            independentDispatch: true,
+            permissionFailure: 'unavailable',
+          },
           genuineRefusals: { lockedPreset: 'agent-preset/locked', missingModel: 'session/model-unavailable' },
         })
         pass('workspace-discovery-and-selected-create', {
@@ -1046,7 +1118,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
           'observed held Native turn')
-        const views: Array<NativeResult<NativeSessionView>> = []
+        const views: Array<NativeResultLike<NativeSessionView>> = []
         const off = session.subscribe(result => { views.push(result) })
         const initial = defined(await waitFor('initial Native Session cut', () => views.at(-1),
           result => result?.kind === 'ok'), 'initial Native Session cut')
@@ -1136,7 +1208,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         offSibling()
         expect(session.snapshot().kind).toBe('ok')
 
-        const subagentViews: Array<NativeResult<NativeSubagentSnapshot>> = []
+        const subagentViews: Array<NativeResultLike<NativeSubagentSnapshot>> = []
         const offSubagents = session.observeSubagents(result => { subagentViews.push(result) })
         const initialSubagents = defined(await waitFor('initial Native subagent observation', () => subagentViews.at(-1),
           result => result?.kind === 'ok'), 'initial Native subagent observation')
@@ -1175,7 +1247,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           }
           return await originalFetch(input, init)
         }
-        let failedList: NativeResult<readonly NativeSessionSummary[]> | undefined
+        let failedList: NativeResultLike<readonly NativeSessionSummary[]> | undefined
         try {
           failedList = await client.listSessions()
         } finally {
@@ -1198,7 +1270,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           }
         })
         let currentRosterCount = 0
-        let pendingList: Promise<NativeResult<readonly NativeSessionSummary[]>> | undefined
+        let pendingList: Promise<NativeResultLike<readonly NativeSessionSummary[]>> | undefined
         let heldListHit = false
         globalThis.fetch = async (input, init) => {
           const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, origin)
@@ -1298,9 +1370,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect((await session.history({ maxMessages: 20 })).kind, 'old aggregate history must be stale').toBe('stale')
           expect((await session.resolvePrompt('stale-request')).kind, 'old aggregate prompt resolution must be stale').toBe('stale')
           expect((await session.configuration()).kind, 'old aggregate configuration must be stale').toBe('stale')
-          const immediateViews: Array<NativeResult<NativeSessionView>> = []
+          const immediateViews: Array<NativeResultLike<NativeSessionView>> = []
           const offImmediateViews = session.subscribe(result => { immediateViews.push(result) })
-          const immediateSubagents: Array<NativeResult<NativeSubagentSnapshot>> = []
+          const immediateSubagents: Array<NativeResultLike<NativeSubagentSnapshot>> = []
           const offImmediateSubagents = session.observeSubagents(result => { immediateSubagents.push(result) })
           expect(immediateViews).toEqual([expect.objectContaining({ kind: 'stale', code: 'NATIVE_GENERATION_STALE' })])
           expect(immediateSubagents).toEqual([expect.objectContaining({ kind: 'stale', code: 'NATIVE_GENERATION_STALE' })])
@@ -1339,7 +1411,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const beforeWorkspaceGeneration = ok(workspaceClient.status(), 'status before held Workspace baseline')
         const workspaceOpensBeforeHold = workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length
         workspaceMux.arm('workspace/follow')
-        let heldWorkspaceSettled: NativeResult<readonly NativeWorkspaceSummary[]> | undefined
+        let heldWorkspaceSettled: NativeResultLike<readonly NativeWorkspaceSummary[]> | undefined
         const pendingWorkspaces = workspaceClient.listWorkspaces().then(result => {
           heldWorkspaceSettled = result
           return result
@@ -1395,8 +1467,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
           const workspaceOpensBeforeCloseHold = workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length
           workspaceMux.arm('workspace/follow')
-          let closedRead: NativeResult<readonly NativeWorkspaceSummary[]> | undefined
-          let closeWorkspaceSettled: NativeResult<readonly NativeWorkspaceSummary[]> | undefined
+          let closedRead: NativeResultLike<readonly NativeWorkspaceSummary[]> | undefined
+          let closeWorkspaceSettled: NativeResultLike<readonly NativeWorkspaceSummary[]> | undefined
           const pendingCloseRead = workspaceClient.listWorkspaces().then(result => {
             closeWorkspaceSettled = result
             return result
@@ -1603,17 +1675,22 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const eventCut = (scene.sessionEvents(sessionId) ?? []).length
 
         let executions = 0
-        await withFetch(async (input, init) => {
+        let permissionHandlerCommandId: string | undefined
+        const permissionHandler = await withFetch(async (input, init) => {
           if (methodOf(init) === 'commands/execute') {
             executions += 1
             return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              permissionHandlerCommandId = payload.result?.value?.commandId
+              assert(typeof permissionHandlerCommandId === 'string' && permissionHandlerCommandId !== '')
               payload.result.value.result = { kind: 'error', text: 'canonical permission refusal' }
             })
           }
           return await originalFetch(input, init)
-        }, async () => {
-          expect(await session.selectPermissionPreset('read-only')).toMatchObject({ kind: 'unknown', code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN' })
-        })
+        }, async () => session.selectPermissionPreset('read-only'))
+        expect(permissionHandler).toMatchObject({ kind: 'unknown', code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN' })
+        assert(permissionHandler.kind === 'unknown')
+        assert(typeof permissionHandler.commandId === 'string' && permissionHandler.commandId !== '')
+        expect(permissionHandler.commandId).toBe(permissionHandlerCommandId)
         expect(executions).toBe(1)
         await scene.waitForSessionEvent(sessionId, eventCut,
           event => event.type === 'permission/preset' && event.data?.preset === 'read-only',
@@ -1636,17 +1713,22 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(executions, 'a noncanonical permission command must not dispatch').toBe(0)
 
         executions = 0
-        await withFetch(async (input, init) => {
+        let planHandlerCommandId: string | undefined
+        const planHandler = await withFetch(async (input, init) => {
           if (methodOf(init) === 'commands/execute') {
             executions += 1
             return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              planHandlerCommandId = payload.result?.value?.commandId
+              assert(typeof planHandlerCommandId === 'string' && planHandlerCommandId !== '')
               payload.result.value.result = { kind: 'error', text: 'canonical plan refusal' }
             })
           }
           return await originalFetch(input, init)
-        }, async () => {
-          expect(await session.selectPlanMode(true)).toMatchObject({ kind: 'unknown', code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN' })
-        })
+        }, async () => session.selectPlanMode(true))
+        expect(planHandler).toMatchObject({ kind: 'unknown', code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN' })
+        assert(planHandler.kind === 'unknown')
+        assert(typeof planHandler.commandId === 'string' && planHandler.commandId !== '')
+        expect(planHandler.commandId).toBe(planHandlerCommandId)
         expect(executions).toBe(1)
         await scene.waitForSessionEvent(sessionId, eventCut,
           event => event.type === 'plan/mode' && event.data?.active === true,
@@ -1670,6 +1752,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         executions = 0
         let projectionReads = 0
+        let postDispatch: NativeResultLike<NativePermissionSelection> | undefined
         await withFetch(async (input, init) => {
           const method = methodOf(init)
           if (method === 'commands/execute') {
@@ -1683,8 +1766,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
           if (method === 'session/projections') projectionReads += 1
           return await originalFetch(input, init)
         }, async () => {
-          expect(await session.selectPermissionPreset('workspace-write')).toMatchObject({ kind: 'unknown', code: 'session/agent-busy' })
+          postDispatch = await session.selectPermissionPreset('workspace-write')
+          expect(postDispatch).toMatchObject({ kind: 'unknown', code: 'session/agent-busy' })
         })
+        const postDispatchResult = defined(postDispatch, 'post-dispatch permission result')
+        assert(postDispatchResult.kind === 'unknown')
+        expect(postDispatchResult.commandId, 'an unproven command must not fabricate a command id').toBeUndefined()
         expect(executions, 'the post-dispatch wire error must not be replayed').toBe(1)
         expect(projectionReads, 'a command error must not be laundered through readback').toBe(0)
         await scene.waitForSessionEvent(sessionId, eventCut,
@@ -1693,29 +1780,43 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         const readbackCase = async (
           rewrite: (payload: any) => void,
-          operation: () => Promise<NativeResult<unknown>>,
+          operation: () => Promise<NativeResultLike<unknown>>,
           expected: Record<string, unknown>,
-        ): Promise<void> => {
+        ): Promise<string> => {
           let caseExecutions = 0
           let rewritten = false
+          let commandId: string | undefined
           await withFetch(async (input, init) => {
-            if (methodOf(init) === 'commands/execute') caseExecutions += 1
-            if (!rewritten && methodOf(init) === 'session/projections') {
+            const method = methodOf(init)
+            if (method === 'commands/execute') {
+              caseExecutions += 1
+              return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+                commandId = payload.result?.value?.commandId
+                assert(typeof commandId === 'string' && commandId !== '')
+              })
+            }
+            if (!rewritten && method === 'session/projections') {
               rewritten = true
               return await rewriteRemoteResponse(await originalFetch(input, init), rewrite)
             }
             return await originalFetch(input, init)
           }, async () => {
-            expect(await operation()).toMatchObject(expected)
+            const result = await operation()
+            expect(result).toMatchObject(expected)
+            assert(result.kind === 'unknown')
+            assert(typeof commandId === 'string' && commandId !== '')
+            expect(result.commandId, 'the readback unknown must retain the actual settled command id').toBe(commandId)
           })
           expect(caseExecutions, 'a readback failure must not cause a second business write').toBe(1)
           expect(rewritten).toBe(true)
+          assert(typeof commandId === 'string' && commandId !== '')
+          return commandId
         }
 
-        await readbackCase(payload => { delete payload.result.value.values.permissions },
+        const permissionReadbackCommandId = await readbackCase(payload => { delete payload.result.value.values.permissions },
           () => session.selectPermissionPreset('read-only'),
           { kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISSING' })
-        await readbackCase(payload => { delete payload.result.value.values.plan },
+        const planReadbackCommandId = await readbackCase(payload => { delete payload.result.value.values.plan },
           () => session.selectPlanMode(false),
           { kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISSING' })
 
@@ -1740,7 +1841,22 @@ test('qualifies the installed Native Client business and interaction paths', { t
           await closing
         })
         expect(closedExecutions).toBe(1)
-        pass('config-negative-readbacks', { canonicalPermissionError: true, permissionEffectObserved: true, noncanonicalPermissionBlocked: true, canonicalPlanError: true, planEffectObserved: true, noncanonicalPlanBlocked: true, postDispatchWireErrorUnknown: true, projectionsAfterCommandError: 0, missing: true, closed: true })
+        pass('config-negative-readbacks', {
+          canonicalPermissionError: true,
+          permissionEffectObserved: true,
+          noncanonicalPermissionBlocked: true,
+          canonicalPlanError: true,
+          planEffectObserved: true,
+          noncanonicalPlanBlocked: true,
+          postDispatchWireErrorUnknown: true,
+          projectionsAfterCommandError: 0,
+          missing: true,
+          closed: true,
+          permissionCommandId: permissionHandlerCommandId,
+          planCommandId: planHandlerCommandId,
+          readbackCommandIds: [permissionReadbackCommandId, planReadbackCommandId],
+          postDispatchCommandId: postDispatchResult.commandId ?? null,
+        })
       } finally {
         globalThis.fetch = originalFetch
         await client?.close()
@@ -1778,7 +1894,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
         return { seen: seen.promise, release: gate.resolve }
       }
       const replaceGeneration = async (label: string): Promise<void> => {
-        const socket = defined(await waitFor(`${label}: Native mux socket`, () => mux?.opens()[0]?.socket, value => value !== undefined), `${label}: Native mux socket`)
+        const socket = defined(await waitFor(`${label}: Native mux socket`,
+          () => mux?.opens().findLast(open => open.socket.readyState === 1)?.socket, value => value !== undefined), `${label}: Native mux socket`)
         const before = ok(client!.status(), `${label}: status before replacement`)
         mux!.terminate(socket)
         await waitFor(`${label}: replacement generation`, () => {
@@ -1790,7 +1907,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         client = await attach(scene, host)
         mux = await installNativeMuxControl(evidence.nativeEntry, host.ready.localHost.origin!)
         const { sessionId, session } = await createSession(scene, client, 'ack-currentness')
-        await client.catalog()
         const renameHold = holdMethods(['session/rename'], 1)
         const renaming = session.rename('native historical title')
         await settleWithin(renameHold.seen, 'rename ACK hold')
@@ -1860,11 +1976,23 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const [permissionReadback, planReadback] = await Promise.all([restoringPermission, disablingPlan])
         expect(permissionReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
         expect(planReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
+
+        const catalogHold = holdMethods(['session/modelCatalog'], 1)
+        const heldCatalog = client.modelCatalog()
+        await settleWithin(catalogHold.seen, 'catalog response hold before generation replacement')
+        await replaceGeneration('catalog currentness')
+        expect(reopened.snapshot()).toMatchObject({ kind: 'stale' })
+        catalogHold.release()
+        const staleCatalog = await settleWithin(heldCatalog, 'held catalog settlement after generation replacement', 30_000)
+        expect(staleCatalog.kind, resultSummary(staleCatalog)).toBe('stale')
+        const currentCatalog = ok(await client.modelCatalog(), 'independent catalog on the current generation')
+        expect(currentCatalog.groups.some(group => group.id === 'c1-qualification')).toBe(true)
         pass('ack-and-readback-currentness', {
           historicalAcks: ['rename', 'selectModel', 'selectPreset'],
           commandResults: [permission.kind, plan.kind],
           configuration: configuration.kind,
           projectionResults: [permissionReadback.kind, planReadback.kind],
+          catalogCurrentness: { held: staleCatalog.kind, current: currentCatalog.groups.length, staleHandle: reopened.snapshot().kind },
         })
       } finally {
         for (const release of releases) release()
@@ -1882,7 +2010,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
       const originalFetch = globalThis.fetch
       const gate = Promise.withResolvers<void>()
       const releases: Array<() => void> = [gate.resolve]
-      let selecting: Promise<NativeResult<NativePermissionSelection>> | undefined
+      let selecting: Promise<NativeResultLike<NativePermissionSelection>> | undefined
       try {
         client = await attach(scene, host)
         const { session } = await createSession(scene, client, 'discovery-close')
@@ -1904,12 +2032,188 @@ test('qualifies the installed Native Client business and interaction paths', { t
         gate.resolve()
         expect(await selecting).toMatchObject({ kind: 'closed' })
         expect(executions, 'an invalidated discovery must not dispatch a command').toBe(0)
+
+        const rootClient = client
+        const rootCatalogGate = Promise.withResolvers<void>()
+        const rootCatalogSeen = Promise.withResolvers<void>()
+        releases.push(rootCatalogGate.resolve)
+        let rootCatalogDispatches = 0
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) !== 'session/modelCatalog') return await originalFetch(input, init)
+          rootCatalogDispatches += 1
+          const response = await originalFetch(input, init)
+          rootCatalogSeen.resolve()
+          await Promise.race([rootCatalogGate.promise, abortPromise(init?.signal)])
+          return response
+        }
+        const heldRootCatalog = rootClient.modelCatalog()
+        await settleWithin(rootCatalogSeen.promise, 'held root catalog')
+        const closingRoot = rootClient.close()
+        rootCatalogGate.resolve()
+        const closedCatalog = await settleWithin(heldRootCatalog, 'held root catalog settlement', 30_000)
+        expect(closedCatalog.kind, resultSummary(closedCatalog)).toBe('closed')
+        await closingRoot
+        const catalogAfterClose = await rootClient.modelCatalog()
+        expect(catalogAfterClose.kind).toBe('closed')
+        expect(rootCatalogDispatches, 'a closed root must not dispatch another catalog read').toBe(1)
         pass('pre-execute-discovery-invalidation', { executions })
+        pass('catalog-root-close-currentness', {
+          held: closedCatalog.kind,
+          afterClose: catalogAfterClose.kind,
+          dispatches: rootCatalogDispatches,
+        })
       } finally {
         for (const release of releases) release()
         globalThis.fetch = originalFetch
         if (selecting !== undefined) await Promise.allSettled([selecting])
         try { await client?.close() } finally { await scene.stopHost(host) }
+      }
+    }
+
+    // Create outcomes keep a real published identity, a definite pre-effect
+    // rejection, and an unproven domain failure as distinct facts.
+    {
+      const host = await scene.startHost({ scenario: 'long-turn' })
+      let client: NativeClient | undefined
+      const originalFetch = globalThis.fetch
+      try {
+        client = await attach(scene, host)
+        const workspacePath = join(scene.workDir, 'native-workspace-create-truth')
+        mkdirSync(workspacePath, { recursive: true, mode: 0o700 })
+        const workspace = committed(await client.createWorkspace(workspacePath), 'create truth workspace')
+        const workspaceId = workspace.workspace.workspaceId
+        const anchor = committed(await client.createSession({ workspaceId, agentPreset: 'standard' }), 'started anchor create')
+        const anchorSession = ok(await client.openSession(anchor.sessionId), 'started anchor open')
+        accepted(await anchorSession.prompt({ content: [{ type: 'text', text: 'ns1 published identity anchor' }] }), 'started anchor prompt')
+        await scene.waitForSessionEvent(anchor.sessionId, 0,
+          event => event.type === 'turn/start',
+          'started anchor turn')
+
+        let createDispatches = 0
+        let publishedId: string | undefined
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) !== 'session/create') return await originalFetch(input, init)
+          createDispatches += 1
+          const response = await originalFetch(input, init)
+          return await rewriteRemoteResponse(response, payload => {
+            publishedId = payload.result?.value?.sessionId
+            assert(typeof publishedId === 'string' && publishedId !== '')
+            payload.result.ok = false
+            payload.result.error = {
+              code: 'session/workspace-attach-failed',
+              message: 'the Session was published but its workspace attachment failed',
+              details: { sessionId: publishedId, workspaceId },
+            }
+            delete payload.result.value
+          })
+        }
+        const partial = await client.createSession({
+          workspaceId,
+          sessionId: anchor.sessionId,
+          agentPreset: 'standard',
+        })
+        expect(partial.kind, resultSummary(partial)).toBe('published-with-error')
+        assert(partial.kind === 'published-with-error')
+        expect(partial.requestedSessionId).toBe(anchor.sessionId)
+        expect(partial.sessionId).toBe(publishedId)
+        expect(partial.sessionId).not.toBe(anchor.sessionId)
+        expect(partial.code).toBe('session/workspace-attach-failed')
+        expect(createDispatches, 'a partial create must dispatch exactly once').toBe(1)
+        const partialRoster = ok(await client.listSessions(), 'roster after partial publication')
+        expect(partialRoster.some(row => row.sessionId === partial.sessionId)).toBe(true)
+
+        createDispatches = 0
+        let ambiguousId: string | undefined
+        let ambiguousRequestedId: string | undefined
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) !== 'session/create') return await originalFetch(input, init)
+          createDispatches += 1
+          if (typeof init?.body === 'string') {
+            const message = JSON.parse(init.body) as {
+              readonly payload?: { readonly args?: { readonly request?: { readonly sessionId?: unknown } } }
+            }
+            const requested = message.payload?.args?.request?.sessionId
+            if (typeof requested === 'string') ambiguousRequestedId = requested
+          }
+          const response = await originalFetch(input, init)
+          return await rewriteRemoteResponse(response, payload => {
+            ambiguousId = payload.result?.value?.sessionId
+            assert(typeof ambiguousId === 'string' && ambiguousId !== '')
+            payload.result.ok = false
+            payload.result.error = {
+              code: 'agent-preset/invalid',
+              message: 'the preset setup failed after publication',
+              details: { agentPreset: 'standard', reason: 'controlled' },
+            }
+            delete payload.result.value
+          })
+        }
+        const ambiguous = await client.createSession({ workspaceId, agentPreset: 'standard' })
+        expect(ambiguous.kind, resultSummary(ambiguous)).toBe('unknown')
+        assert(ambiguous.kind === 'unknown')
+        assert(typeof ambiguousRequestedId === 'string' && ambiguousRequestedId !== '')
+        expect(ambiguous.requestedSessionId).toBe(ambiguousRequestedId)
+        expect(ambiguous).not.toHaveProperty('sessionId')
+        expect(ambiguous.code).toBe('agent-preset/invalid')
+        expect(createDispatches, 'an unproven create must not be retried').toBe(1)
+        const ambiguousRoster = ok(await client.listSessions(), 'roster after ambiguous create')
+        expect(ambiguousRoster.some(row => row.sessionId === ambiguousId)).toBe(true)
+
+        const controlledWorkspacePath = join(scene.workDir, 'native-workspace-create-truth-controlled')
+        mkdirSync(controlledWorkspacePath, { recursive: true, mode: 0o700 })
+        let workspaceDispatches = 0
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) !== 'workspace/create') return await originalFetch(input, init)
+          workspaceDispatches += 1
+          const response = await originalFetch(input, init)
+          return await rewriteRemoteResponse(response, payload => {
+            payload.result.ok = false
+            payload.result.error = {
+              code: 'workspace/invalid-path',
+              message: 'controlled failure after the registry create',
+              details: { path: controlledWorkspacePath },
+            }
+            delete payload.result.value
+          })
+        }
+        const workspaceUnknown = await client.createWorkspace(controlledWorkspacePath)
+        expect(workspaceUnknown.kind, resultSummary(workspaceUnknown)).toBe('unknown')
+        assert(workspaceUnknown.kind === 'unknown')
+        expect(workspaceDispatches, 'an unproven Workspace create must not be retried').toBe(1)
+        const afterWorkspace = ok(await client.listWorkspaces(), 'Workspace roster after controlled invalid-path')
+        expect(afterWorkspace.some(row => row.path === controlledWorkspacePath)).toBe(true)
+
+        globalThis.fetch = originalFetch
+        const beforeRejects = ok(await client.listSessions(), 'roster before missing-Workspace create')
+        const missing = await client.createSession({ workspaceId: 'workspace-missing', agentPreset: 'standard' })
+        expect(missing.kind, resultSummary(missing)).toBe('rejected')
+        assert(missing.kind === 'rejected')
+        expect(missing).toMatchObject({ code: 'workspace/not-found' })
+        const afterRejects = ok(await client.listSessions(), 'roster after missing-Workspace create')
+        expect(afterRejects.map(row => row.sessionId)).toEqual(beforeRejects.map(row => row.sessionId))
+        pass('create-truth', {
+          partial: {
+            kind: partial.kind,
+            requestedSessionId: partial.requestedSessionId,
+            sessionId: partial.sessionId,
+            distinctIdentity: partial.sessionId !== partial.requestedSessionId,
+            code: partial.code,
+            dispatched: 1,
+          },
+          ambiguous: {
+            kind: ambiguous.kind,
+            requestedSessionId: ambiguous.requestedSessionId,
+            publishedClaimAbsent: !('sessionId' in ambiguous),
+            code: ambiguous.code,
+            actualInRoster: ambiguousRoster.some(row => row.sessionId === ambiguousId),
+          },
+          workspace: { kind: workspaceUnknown.kind, code: workspaceUnknown.code, listed: afterWorkspace.some(row => row.path === controlledWorkspacePath) },
+          missingWorkspace: { kind: missing.kind, code: missing.code, noNewSession: afterRejects.length === beforeRejects.length },
+        })
+      } finally {
+        globalThis.fetch = originalFetch
+        await client?.close()
+        await scene.stopHost(host)
       }
     }
 
@@ -1946,7 +2250,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'o5-root')
         const sibling = ok(await client.openSession(sessionId), 'open O5 sibling')
-        await client.catalog()
 
         const renameA = await holdOne('session/rename', () => session.rename('A title'))
         committed(await sibling.rename('B title'), 'later rename B')
@@ -2376,9 +2679,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
         client = await attach(scene, host)
         const created = await createSession(scene, client, 'held-live-recovery')
         const sibling = ok(await client.openSession(created.sessionId), 'held-live sibling open')
-        const views: Array<NativeResult<NativeSessionView>> = []
+        const views: Array<NativeResultLike<NativeSessionView>> = []
         const off = created.session.subscribe(result => { views.push(result) })
-        const subagentViews: Array<NativeResult<NativeSubagentSnapshot>> = []
+        const subagentViews: Array<NativeResultLike<NativeSubagentSnapshot>> = []
         const offSubagents = created.session.observeSubagents(result => { subagentViews.push(result) })
         defined(await waitFor('held-live initial subagent observation', () => subagentViews.at(-1),
           result => result?.kind === 'ok'), 'held-live initial subagent observation')
@@ -2466,7 +2769,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const followOpensBeforeFresh = mux!.opens().filter(open => open.endpoint === 'session/follow').length
         client = await attach(scene, host)
         const reopened = ok(await client.openSession(created.sessionId), 'held-live fresh root open')
-        const freshViews: Array<NativeResult<NativeSessionView>> = []
+        const freshViews: Array<NativeResultLike<NativeSessionView>> = []
         const offFresh = reopened.subscribe(result => { freshViews.push(result) })
         const freshFollow = defined(await waitFor('held-live fresh follow opening', () => {
           const freshOpens = mux?.opens().filter(open => open.endpoint === 'session/follow').slice(followOpensBeforeFresh) ?? []
@@ -2544,8 +2847,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
         mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!, { observeEndpoints: ['job/list'] })
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'jobs')
-        const rows: Array<NativeResult<readonly NativeJob[]>> = []
-        const releasedRows: Array<NativeResult<readonly NativeJob[]>> = []
+        const rows: Array<NativeResultLike<readonly NativeJob[]>> = []
+        const releasedRows: Array<NativeResultLike<readonly NativeJob[]>> = []
         const offFirst = session.observeJobs(result => { releasedRows.push(result) })
         const offSecond = session.observeJobs(result => { rows.push(result) })
         const prompt = accepted(await session.prompt({ content: [{ type: 'text', text: 'c1-job-start' }] }), 'job prompt')
@@ -2618,7 +2921,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const cut = ok(await reopened.history({ throughSeq: seqOf(user), maxMessages: 20 }), 'cold cut history after reconnect')
         expect(cut.records.filter(entry => entry.type === 'event' && entry.event.type === 'user/message'
           && (entry.event.data as { source?: { rpcId?: string } } | undefined)?.source?.rpcId === prompt.requestId)).toHaveLength(1)
-        const recoveredRows: Array<NativeResult<readonly NativeJob[]>> = []
+        const recoveredRows: Array<NativeResultLike<readonly NativeJob[]>> = []
         const offRecovered = reopened.observeJobs(result => { recoveredRows.push(result) })
         const recovered = defined(await waitFor('Native Job row recovered after reconnect', () => recoveredRows.at(-1),
           result => result?.kind === 'ok' && result.value.some(item => item.id === job.id && item.status === 'running')),
@@ -3073,8 +3376,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
       try {
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'image')
-        const imageCatalog = ok(await client.catalog(), 'image model catalog')
-        expect(imageCatalog.models.groups.find(group => group.id === 'c1-qualification')?.models.some(model => model.id === 'c1-text-only')).toBe(true)
+        const imageCatalog = ok(await client.modelCatalog(), 'image model catalog')
+        expect(imageCatalog.groups.find(group => group.id === 'c1-qualification')?.models.some(model => model.id === 'c1-text-only')).toBe(true)
         committed(await session.selectModel({ provider: 'c1-qualification', model: 'c1-text-only' }), 'select text-only model')
         const beforeNegative = durableEvents(scene, sessionId).filter(event => event.type === 'user/message').length
         const negative = await session.prompt({ content: [
@@ -3174,7 +3477,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!, { observeEndpoints: ['job/list', '$events'] })
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'child')
-        const snapshots: Array<NativeResult<NativeSubagentSnapshot>> = []
+        const snapshots: Array<NativeResultLike<NativeSubagentSnapshot>> = []
         const offFirst = session.observeSubagents(result => { snapshots.push(result) })
         const offSecond = session.observeSubagents(result => { snapshots.push(result) })
         const parentPrompt = accepted(await session.prompt({ content: [{ type: 'text', text: 'native child parent' }] }), 'child parent prompt')
@@ -3254,7 +3557,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(childHistoryPage.records.some(entry => entry.type === 'event' && entry.event.seq === seqOf(childUser))).toBe(true)
         const addressedOwnedPageAddress = childPageRequests.at(-1)?.address
         expect(addressedOwnedPageAddress).toEqual(childAddress)
-        const childViews: Array<NativeResult<NativeSessionView>> = []
+        const childViews: Array<NativeResultLike<NativeSessionView>> = []
         const offChild = childOpened.subscribe(result => { childViews.push(result) })
         defined(await waitFor('public child opening baseline', () => childViews.at(-1),
           result => result?.kind === 'ok'
@@ -3331,7 +3634,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         const followOpensBeforeReentry = mux!.opens().filter(open => open.endpoint === 'session/follow').length
         const reentrantSession = ok(await client.openSession(sessionId), 'reopen Session for observer close reentry')
-        const reentrantViews: Array<NativeResult<NativeSubagentSnapshot>> = []
+        const reentrantViews: Array<NativeResultLike<NativeSubagentSnapshot>> = []
         let closeAdmitted = false
         let callbacksAtCloseAdmission = 0
         let reentrantClose: Promise<void> | undefined
@@ -3379,7 +3682,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(freshStatus.identity.scopeId).toBe(scene.scope.scopeId)
           expect(freshStatus.identity.instanceId).toBe(host.ready.localHost.instanceId)
           const freshSession = ok(await freshClient.openSession(sessionId), 'fresh parent open after child generation loss')
-          const freshSnapshots: Array<NativeResult<NativeSubagentSnapshot>> = []
+          const freshSnapshots: Array<NativeResultLike<NativeSubagentSnapshot>> = []
           const offFresh = freshSession.observeSubagents(result => { freshSnapshots.push(result) })
           const freshChild = defined(await waitFor('fresh child rediscovery', () => freshSnapshots.at(-1),
             result => result?.kind === 'ok'

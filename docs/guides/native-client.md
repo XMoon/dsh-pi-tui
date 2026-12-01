@@ -76,6 +76,7 @@ The public operations are:
 - `status`, `subscribeStatus`, `close`
 - `listSessions`, `listWorkspaces`, `readSession`, `createWorkspace`,
   `createSession`, `openSession`
+- `modelCatalog`, `listPresets`, `permissionCatalog`
 - `NativeSession.snapshot`, `history`, `subscribe`
 - `prompt`, `resolvePrompt`, `cancel`, `updateQueue`, `rename`
 - `configuration`, `selectModel`, `selectPreset`, `selectPermissionPreset`,
@@ -114,22 +115,45 @@ its literal `/name ...` prompt; the Host owns skill-body admission.
 
 ## Results and currentness
 
-Business calls return `NativeResult<T>`:
+Each operation family returns its own truthful outcome; there is no universal
+result type.
 
-- `ok` for a verified read or successful actual return;
-- `accepted` for an official request acceptance, with the official request id;
-- `committed` for a confirmed mutation commit;
-- `not-dispatched` only when the call provably never left the Client;
-- `rejected` for an authoritative refusal;
-- `unknown` when dispatch or readback cannot prove the outcome; prompt unknowns
-  retain the known request id;
-- `unsupported`, `unavailable`, `stale` or `closed` for the exact real state.
+- `NativeReadResult<T>` is `ok(value)` plus the actual `rejected`,
+  `unsupported`, `unavailable`, `stale` or `closed` failure. Status, roster,
+  Session snapshot/history/projection reads, configuration, commands, skills,
+  file/attachment reads, catalog reads and observations use it. A read is never
+  `accepted`, `committed` or `unknown`.
+- `NativeMutationResult<T>` is `committed(value)` plus the actual write
+  failures. Workspace create, rename, model/preset/permission/Plan selection
+  and command execution use it. `cancel` and `updateQueue` return
+  `NativeAdmissionResult<undefined>`: `accepted` is an official admission
+  acknowledgement, not proof that a Turn stopped or queue content changed.
+- `createSession` returns `NativeCreateResult`: `committed({sessionId})` for an
+  actual official identity; `published-with-error` when the official
+  `session/workspace-attach-failed` error carries the actual, non-empty
+  published Session id; or a truthful failure. An `unknown` create never
+  invents a published id, never retries and may be reconciled through the
+  Session roster.
+- `openSession` returns `NativeOpenResult` (`ok(NativeSession)` or the actual
+  open failure). Prompt and prompt resolution keep their accepted / unknown
+  request-id contract.
+
+`modelCatalog()`, `listPresets()` and `permissionCatalog()` are three
+independent one-shot reads. Each dispatches exactly its own official service
+call; none depends on the other two, and there is no aggregate catalog entry.
+Each captures the actual current Connection generation and root lifetime before
+dispatch: a close before publication is `closed`, a replaced generation is
+`stale`, and a later call on a new current generation may succeed. A held
+successful response never revives a superseded read. Independent calls make no
+cross-namespace atomicity promise.
 
 A committed `rename`, `selectModel` or `selectPreset` result is the historical
 Host commit acknowledged by that call; a later configuration change or failed
 independent read does not rewrite it. `selectPermissionPreset` and
 `selectPlanMode` return the real matching projection, including a legitimately
-queued Plan target, and remain `unknown` when that target cannot be confirmed.
+queued Plan target, and remain `unknown` when that target cannot be confirmed;
+such an unknown may retain the already-settled official `commandId` for
+correlation. An `unknown` result is never retried automatically.
 
 A successful prompt acceptance is not a Turn terminal. Durable history and live
 events carry the authoritative message/turn/seq join. Old generations, foreign

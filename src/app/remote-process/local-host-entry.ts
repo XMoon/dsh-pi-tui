@@ -35,6 +35,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { attachEntryControl, createEntryDiag, writeEntryRecord, type EntryControlChannel } from './entry-control.ts'
 import { isAbsolutePath } from './local-acp-projections.ts'
+import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
 import { initializeHostEnvironment } from './host-environment.ts'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../host/features/web-roster.ts'
@@ -1194,8 +1195,8 @@ export function createHostAcpSessionAccess(
         // later step (e.g. `workspace.attachSession`). Its details carry the real
         // created Session id, which the caller must preserve rather than treating
         // the whole create as unconfirmed.
-        const sessionId = remoteErrorSessionId(error)
-        if (code === 'session/workspace-attach-failed' && sessionId !== undefined) {
+        const sessionId = publishedSessionIdOfCreateError(error)
+        if (sessionId !== undefined) {
           return { kind: 'published-with-error', sessionId, code }
         }
         return { kind: 'indeterminate', code }
@@ -1848,16 +1849,6 @@ function remoteErrorCode(error: unknown): string | undefined {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const code = (error as { readonly code?: unknown }).code
     if (typeof code === 'string') return code
-  }
-  return undefined
-}
-
-/** The authoritative created Session id an official `published-with-error` carries. */
-function remoteErrorSessionId(error: unknown): string | undefined {
-  if (typeof error === 'object' && error !== null && 'details' in error) {
-    const details = (error as { readonly details?: { readonly sessionId?: unknown } }).details
-    const sessionId = details?.sessionId
-    if (typeof sessionId === 'string' && sessionId !== '') return sessionId
   }
   return undefined
 }
