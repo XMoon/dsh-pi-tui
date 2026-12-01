@@ -674,9 +674,10 @@ second Session after the first settled.
 - A sessionless `/model` choice is a global-default intent. The footer derives
   its sessionless marker from that single tracker: `(selecting…)` while the
   default write is in flight, an explicit `(unconfirmed)` once it settles
-  `indeterminate`, and NOTHING once an authoritative Host read reconciles it
-  (the persisted default either carries the choice — committed — or proves it
-  did not land); a reconciliation that restores an older still-pending intent
+  `indeterminate`, and NOTHING once an authoritative Host read MATCHES it
+  (a matching read confirms the committed choice; a NONMATCHING read is
+  confirm-only and leaves the unresolved intent in place — it never proves the
+  write did not land); a reconciliation that restores an older still-pending intent
   shows `(selecting…)` again. EVERY in-flight
   write (and its fenced correction) is tracked and a fresh create AWAITS their
   settle before dispatching, so the Direct adapter's Host-default activation

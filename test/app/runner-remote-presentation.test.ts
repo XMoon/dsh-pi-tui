@@ -6310,7 +6310,8 @@ test('a held Remote activation refuses the model UI entry, waits the typed model
     // The REAL pointer route: press + release on the painted footer model cell.
     fixture.vt.sendInput(`\x1b[<0;${cell.column + 1};${cell.row + 1}M`)
     fixture.vt.sendInput(`\x1b[<0;${cell.column + 1};${cell.row + 1}m`)
-    await waitFor('one visible preparing notice', () => plain().includes('Preparing session'), 20_000)
+    await waitFor('the gesture-specific preparing refusal', () =>
+      plain().includes('open model selection again when ready'), 20_000)
     await fixture.vt.waitForRender()
     assert.equal(plain().includes('Loading models'), false, 'the refused gesture opens no picker/loading panel')
     assert.equal(directoryReads, readsBefore, 'the refused gesture starts no picker directory read')
@@ -6355,7 +6356,6 @@ test('a held accepted sessionless /new refuses the reachable model UI entry befo
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
   const workspaceGate = testGate()
   const workspaceRelease = testGate()
-  let holdNextResolve = false
   let creates = 0
   let directoryReads = 0
   let defaultSaves = 0
@@ -6369,11 +6369,14 @@ test('a held accepted sessionless /new refuses the reachable model UI entry befo
       launchWorkspace: launchProof(host.anchorDir),
       beforeRunnerMount: (_presentation, aggregate) => {
         const lifecycle = aggregate.selected.backend.sessionLifecycle as unknown as {
-          resolveWorkspace(intent: unknown, signal?: AbortSignal): Promise<unknown>
+          resolveWorkspace(intent: unknown, signal?: AbortSignal, capture?: unknown): Promise<unknown>
         }
         const origResolve = lifecycle.resolveWorkspace
-        lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: [unknown, AbortSignal?]) {
-          if (holdNextResolve) {
+        lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: [unknown, AbortSignal?, unknown?]) {
+          // Only an accepted /new carries a New-conversation capture; the
+          // mount's own Workspace preflight has none, so this park cannot be
+          // attributed to the wrong producer.
+          if (args[2] !== undefined) {
             workspaceGate.open()
             await workspaceRelease.promise
           }
@@ -6417,11 +6420,6 @@ test('a held accepted sessionless /new refuses the reachable model UI entry befo
     app.setFullscreen(true)
     await waitFor('the fullscreen footer paints the real model placement', () =>
       modelFooterCellOf(fixture.vt) !== undefined, 20_000)
-    // Let the mount's own first-workspace preflight finish; then hold the NEXT
-    // resolveWorkspace, which belongs to the accepted /new command (bounded
-    // observation window so the mount preflight is not the call we park).
-    await new Promise(resolve => setTimeout(resolve, 100))
-    holdNextResolve = true
     app.setDraft('/new')
     app.submitDraft()
     await waitForGate(workspaceGate, 'the accepted /new is held in its pre-gate Workspace resolution')
@@ -6443,7 +6441,6 @@ test('a held accepted sessionless /new refuses the reachable model UI entry befo
     assert.equal(creates, 0, 'the refused gesture dispatches no Session create')
 
     // Release the accepted navigation: normal /new must still work.
-    holdNextResolve = false
     workspaceRelease.open()
     let actualId: string | undefined
     await waitFor('the accepted /new commits one Session after release', () => {
@@ -6481,6 +6478,7 @@ test('a typed /model waiting on an unknown activation settlement refuses instead
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
   let officialCreateDispatches = 0
   let defaultSaves = 0
+  let directoryReads = 0
   try {
     const fixture = await mountRemoteRunner(life, {
       presetId,
@@ -6504,6 +6502,13 @@ test('a typed /model waiting on an unknown activation settlement refuses instead
         life.defer(() => { sessions.create = origCreate })
 
         const models = aggregate.selected.backend.catalog.models
+        const origLoad = models.loadDirectory
+        models.loadDirectory = async function patchedLoad(this: unknown, signal?: AbortSignal) {
+          directoryReads += 1
+          return origLoad.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoad })
+
         const origSaveDefault = models.saveDefaultSelection
         models.saveDefaultSelection = async function patchedSaveDefault(this: unknown, selection: never) {
           defaultSaves += 1
@@ -6516,6 +6521,10 @@ test('a typed /model waiting on an unknown activation settlement refuses instead
     await waitFor('composer is painted while the activation is held', () =>
       fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
     const editor = mountedEditor(fixture)
+    // A sessionless mount may already have its OWN standing model read; the
+    // observation below is about a NEW picker-directory read caused by the
+    // waiting gesture, not that unrelated mount subscription.
+    const readsBefore = directoryReads
     editor.setDraft('/model')
     editor.submitDraft()
     await fixture.vt.waitForRender()
@@ -6529,8 +6538,10 @@ test('a typed /model waiting on an unknown activation settlement refuses instead
     await fixture.vt.waitForRender()
     const text = fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
     assert.equal(defaultSaves, 0, 'an unknown create outcome NEVER degrades into a global-default Save')
+    assert.equal(directoryReads, readsBefore, 'the typed command settled without a picker-directory read')
     assert.equal(text.includes('Loading models'), false, 'no sessionless model picker was opened')
     assert.equal(text.includes('Save default'), false, 'the unknown settlement offers no Save-default path')
+    assert.equal(text.includes('Smoke Model'), false, 'no hydrated picker rows are present after the decision')
     assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0,
       'the controlled failure created no Session')
     assert.equal(officialCreateDispatches, 1, 'exactly one dispatched create attempt, never retried')

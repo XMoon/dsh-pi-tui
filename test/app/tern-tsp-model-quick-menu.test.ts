@@ -52,6 +52,7 @@ import {
   waitFor,
 } from '../support/direct-tsp-fixture.ts'
 import { DirectModelCatalog } from '../../src/runtime/direct/catalog-direct.ts'
+import { launchProof, mountRemotePresentationHost, mountRemoteRunner } from '../support/runner-remote-presentation-fixture.ts'
 
 const STACK_ID = 'dock.quiet-composer.composer-controls.composer-right.composer-model-stack'
 const MENU_PREFIX = `${STACK_ID}.composer-quick-menu-`
@@ -1717,4 +1718,112 @@ test('the Direct backend keeps its overlapping sessionless default writes', asyn
   // The newer operation owns the display token, so the older settlement reports
   // `superseded` presentation ownership — while both raw writes really settled.
   assert.equal(await first, 'superseded')
+})
+
+/* ================= native capable entry → shared activation admission */
+
+test('the capable native TSP model control refuses the held pre-C activation, then opens the live quick menu', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-tsp-pre-c-admission'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  let entered = false
+  let releaseWorkspace!: () => void
+  const workspaceHeld = new Promise<void>((resolve) => { releaseWorkspace = resolve })
+  let creates = 0
+  let directoryReads = 0
+  let defaultSaves = 0
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      renderer: 'tsp',
+      modelControls: true,
+      productionSerializer: true,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const lifecycle = aggregate.selected.backend.sessionLifecycle as unknown as {
+          resolveWorkspace(intent: unknown, signal?: AbortSignal): Promise<unknown>
+        }
+        const origResolve = lifecycle.resolveWorkspace
+        lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: [unknown, AbortSignal?]) {
+          entered = true
+          await workspaceHeld
+          return origResolve.apply(this, args)
+        }
+        life.defer(() => { lifecycle.resolveWorkspace = origResolve })
+
+        const sessions = aggregate.wire.client.sessions as unknown as {
+          create(input: unknown): Promise<unknown>
+        }
+        const origCreate = sessions.create
+        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+          creates += 1
+          return origCreate.call(this, input)
+        }
+        life.defer(() => { sessions.create = origCreate })
+
+        const models = aggregate.selected.backend.catalog.models
+        const origLoad = models.loadDirectory
+        models.loadDirectory = async function patchedLoad(this: unknown, signal?: AbortSignal) {
+          directoryReads += 1
+          return origLoad.call(this, signal)
+        }
+        life.defer(() => { models.loadDirectory = origLoad })
+
+        const origSave = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
+          defaultSaves += 1
+          return origSave.call(this, selection)
+        }
+        life.defer(() => { models.saveDefaultSelection = origSave })
+      },
+    })
+    const pane = fixture.pane
+    assert.ok(pane, 'the TSP renderer is mounted')
+    const trigger = (): WireNode | undefined => wireNodes(pane!).find(node => nodeKey(node).startsWith('composer-model-quick'))
+    await waitUntil('the capable native composer mounted', () =>
+      wireNodes(pane!).some(node => node.id === 'dock.quiet-composer'), 20_000)
+    await waitUntil('the native model trigger painted', () => trigger() !== undefined, 20_000)
+    await waitUntil('the activation is held at workspace resolution', () => entered, 20_000)
+    const readsBefore = directoryReads
+    clickTrigger(pane!)
+    await waitUntil('the gesture-specific preparing refusal is visible', () =>
+      pane!.output.text().includes('open model selection again when ready'), 20_000)
+    await settle(80)
+    assert.equal(menuMounted(pane!), false, 'no quick menu mounts during the held pre-C activation')
+    assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
+      'no full model pane mounts during the held pre-C activation')
+    assert.equal(directoryReads, readsBefore, 'the refused native entry starts no model-directory read')
+    assert.equal(defaultSaves, 0, 'the refused native entry writes no default')
+    assert.equal(creates, 0, 'the held activation dispatched no create')
+
+    releaseWorkspace()
+    await waitFor('the activation publishes one Session', () =>
+      host.ctx.sessions.list().some(session => !before.has(String(session.id))), 25_000)
+    await waitUntil('the live model projection paints on the trigger', () => {
+      const node = trigger()
+      return node !== undefined && /smoke/iu.test(text(pane!, node))
+    }, 20_000)
+    const readsReady = directoryReads
+    // The activation's readiness settlement has no exposed UI event; the
+    // production notice tells the user to open the control again when ready.
+    // Retry the SAME native gesture at a bounded human-plausible cadence.
+    let readyMenu = menuMounted(pane!)
+    for (let attempt = 0; attempt < 25 && !readyMenu; attempt += 1) {
+      clickTrigger(pane!)
+      await new Promise(resolve => setTimeout(resolve, 200)) // bounded retry window after the Preparing notice
+      readyMenu = menuMounted(pane!)
+    }
+    assert.ok(readyMenu, `the ready native entry opens the quick menu:\n${pane!.output.text().slice(-400)}`)
+    await waitUntil('the native quick menu hydrates on the live Session', () =>
+      menuMounted(pane!) && menuBodyRows(pane!).length >= 1, 20_000)
+    assert.equal(directoryReads, readsReady + 1, 'the ready native entry reads the directory once')
+    assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
+      'a live Session uses the quick menu, never the full pane')
+    assert.equal(creates, 1, 'exactly one create across the held activation')
+  } finally {
+    releaseWorkspace()
+  }
 })
