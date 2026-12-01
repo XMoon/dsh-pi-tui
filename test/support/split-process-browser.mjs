@@ -111,6 +111,11 @@ export function createBrowserResource({
     toolVersions: null,
     operationsJoined: 0,
   }
+  // The external D1 probe owns a real pre-handle window: the launch producer
+  // is invoked and pending, and no Browser handle exists yet. It is held open
+  // until the resource owner closes, so the external Worker SIGKILL lands on
+  // this window instead of racing a fast local Chromium launch.
+  const holdPendingLaunch = process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'account-browser-launch-pending'
   let inputs
   let launchPromise
   let browserServer
@@ -192,6 +197,13 @@ export function createBrowserResource({
     facts.launchPending = true
     facts.launchInvoked = true
     launchPromise = track(async () => {
+      if (holdPendingLaunch) {
+        while (admissionOpen) await sleep(25)
+        facts.launchFailed = true
+        facts.launchPending = false
+        publish()
+        throw new Error('the Browser launch was aborted while the D1 window was held')
+      }
       let server
       try {
         server = await inputs.playwright.chromium.launchServer({
