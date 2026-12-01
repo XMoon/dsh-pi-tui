@@ -7,45 +7,106 @@
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-01
+
 ### 新增
 
-- **Windows 登录自启（login-only）**：Windows 当前 main 线新增显式 `dsh --profile pi-tui daemon install --autostart`，仅注册当前普通用户登录时启动 Host 的原生 Task Scheduler 任务；它不监督 Host、不在异常退出后自动恢复，也不把任务状态当作 Host readiness。`daemon uninstall` 只移除精确归属的登录任务且不停止独立 Host；`status`/`start`/`stop`/`restart`/`logs` 不查询 Task Scheduler；普通 `daemon install` 仍不支持。
-- **Windows 本地 ACP**：当前 main 线的原生 Windows Daemon Host 现在通过每个 Profile 的本地 Named Pipe 提供 ACP v1 入口；`/acp`、`acp status|enable|disable`、`acp stdio` 与下次启动 autoStart 沿用 Linux/macOS 语义。Listener 只有在一次性所有者 ACL（同时拒绝 NETWORK）成功生效后才会报告 enabled，其他普通 OS 账户无法连接；默认仍为 Off，Direct 及 Linux/macOS 行为不变。
-- **ACP v1 客户端系统提示追加**：兼容的本地 ACP v1 客户端可以在 `session/new` / `session/resume` / `session/load` 中以标准 `systemPrompt` 的 append 模式为本次 View 追加普通系统提示。`sessionCapabilities.systemPrompt` 只在真实共享 Session View 与官方作用域的 SystemPrompt seam 同时装配时公布；文本按字面量拼接并受 1 MiB 上限约束，只作用于该精确 Agent 的已提交 View，并在 close、同连接重新附加、null、EOF/Off、失败与 Agent 释放时由官方 disposer 退役。官方组合保留最终文本权力，完整 persona 可以合法覆盖普通追加（已接受的 ACP v1 一致性限制）；工具、权限与当前模型不受影响。
-- **终端恢复记录（OSC 7577 v0.5 发送端）**：当运行终端注入 `OSC7577_TOKEN` 时，Direct 与 Daemon Client 会把已提交主 Session 的精确恢复命令作为 OSC 7577 记录提供给终端；Daemon 记录使用稳定的 supervisor PID，正常兼容 Client reload 不会丢失记录身份；若 replacement 能验证继承的 v1 handoff 但当前 launch 带非空 `DSH_PI_TUI_PRESET`，会发送一次 best-effort clear 且不再 report，旧版替换目标也会在接受 reload 时撤销旧记录。手工退出会撤销记录，信号、终端丢失、崩溃与 HMR 不撤销；Token 不进入 argv、Session、日志或独立的 Host/manager/ACP 子进程；Direct 同进程 snapshot 按 same-UID 信任边界保留。Rex 0.1.0-preview.25 的 Direct/Daemon 记录接受与 Direct 精确命令手动重放已验证；自动重启恢复、跨 Server 重启持久化与信任规则自动执行尚未验证。
+#### Daemon 与跨平台支持
 
-- **ACP 设置统一到 Host · ACP access 页**：PiTui 的 `/acp` 与 `/settings → Host → ACP access` 现在打开同一个 Settings 页面，集中展示当前 Host 的本地 ACP Listener 状态、Enable/Disable（关闭前二次确认）、一键复制当前已验证 Profile 的 `acp stdio` 客户端命令、下次 Host 启动的 `Start automatically` 偏好以及客户端接入说明。运行状态只影响当前 Host，偏好只影响下次启动，两者互不改变；原 `/settings → Tools → ACP Server` 与 `Host → Start ACP automatically` 两行以及旧 `/acp` 弹出菜单已退役。
-- **无 TUI 的 ACP 管理命令**：`dsh --profile pi-tui acp status|enable|disable` 可在不打开 TUI、不启动 Host 的情况下查看并切换当前 Profile 已运行 Host 的本地 ACP Listener。`status` 只读并输出 Host 的真实状态；`enable` / `disable` 各自只发送一次写入，状态未确认或响应丢失时明确报告结果未知，不会猜测成功。它们不改变下次冷启动的自动启动设置，也不会停止 Host、Agent、Session 或 TUI。
+- **Windows 原生 Daemon 模式**：支持 Windows 11 x64 下的独立后台 Host、可断开的 TUI Client、官方 Web 前端和本地 ACP。关闭终端或退出 Client 后，Host 可以继续运行，多个客户端共享同一 Agent Session。适用于普通用户、本地固定 NTFS Profile 及真实交互式终端。
+- **跨平台 Daemon 登录自启**：
+  - Linux：新增 `daemon enable` / `daemon disable`，通过 systemd 用户服务管理登录自启，不影响当前正在运行的 Host。
+  - macOS：`daemon install --autostart` 支持登录时启动 Host，并在异常退出后由 launchd 重新启动。
+  - Windows：`daemon install --autostart` 支持通过 Task Scheduler 在当前用户登录时启动 Host，不提供异常退出恢复。
+  - 自启动始终需要显式启用，不会自动修改已有服务配置。
+- **Windows PowerShell 支持**：Direct 与 Daemon 模式下的 `!` / `!!` 使用 DSH 官方 PowerShell 执行能力，支持 Host 工作目录及会话相关的 Shell 操作。
+
+#### ACP v1
+
+- **标准 ACP stdio 接入**：外部 ACP 客户端可以通过 `dsh --profile pi-tui acp stdio` 连接已有 Daemon Host，无需自行发现本地 Socket 或 Named Pipe。
+- **无 TUI 的 ACP 管理**：新增 `acp status|enable|disable`，直接查看和管理当前 Profile 的 ACP Listener，无需打开 TUI，也不会隐式启动 Host。
+- **多 Session 支持**：同一 ACP 连接最多可管理 8 个 Session View，支持 Session 列表查询、恢复、历史加载、关闭及重新附加。关闭 ACP View 不会删除共享 Session。
+- **更完整的实时交互**：支持流式回答、Thinking、工具执行进度、计划更新、审批及交互式问题，改善外部 ACP 客户端中的实时执行体验。
+- **Session 模式与配置**：支持兼容客户端查看和修改当前 Session 的模型、Reasoning Effort、Plan Mode 和 Agent Team 设置，以及可用命令、Skills 和手动上下文压缩。
+- **Session 级 MCP**：支持 ACP 客户端声明 stdio 和 Streamable HTTP MCP Server，每个 Session 最多 4 个，不修改 Profile 全局 MCP 配置。
+- **附件与嵌入资源**：支持标准 ACP 嵌入式文本和文件资源输入，并向兼容客户端提供已提交消息及工具结果中的文件附件。
+- **Session 级系统提示追加**：兼容客户端可通过标准 `systemPrompt` append 模式为当前 Session View 追加系统提示，不修改全局配置。
+
+ACP 仍为默认关闭、仅同一操作系统用户可访问的本地 Limited ACP v1 接口，不提供公网监听或完整 ACP 协议能力。
+
+#### 终端集成
+
+- **OSC 7577 Program Resume Protocol**：支持向 Rex 等兼容终端提供当前 Session 的精确恢复命令。Direct 与 Daemon 均可使用，兼容的 Daemon Client 重载会保留恢复记录，正常手动退出时撤销记录。实际自动恢复取决于终端的协议支持与信任规则，目前已验证记录接收及 Direct 恢复命令的手动重放。
 
 ### 改进
 
-- **Remote 空白 Session 可复用同目录输入历史**：Daemon 模式下，Host 证明当前普通 Session 尚未开始且没有已接受输入后，`↑`/`↓` 与 `Ctrl+R` 会临时使用同一 Host 工作目录的历史；当前 Session 一旦接受任何输入就立即撤回归属。旧 Host、无法证明的空白状态与真正的空结果保持区分，Direct 模式不变。
-- **Job Workspace 新增自适应命令预览与完整鼠标交互**：在全屏 Job 详情页的 Output 视图中，已观察到的 Shell Job（`bash` / `pwsh`）默认在页头展示安全折行的多行 Command 预览（按剩余正文预算上限 60% 且至少保留 6 行 Output，超长命令以 `… N more rows` 省略；不随日志行数跳动；短屏自动回退为紧凑单行摘要），支持 `F2` 或点击 `Hide [F2]` / `Show [F2]` 在当前打开实例内显隐、`Copy Command` 一键复制原始命令字节，以及 `Tab` / `Expand [Tab]` 进入完整 Command 阅读页。同时补齐了搜索行（`Search [Enter]`、`Prev [Shift+N]`、`Next [N]`、`Edit`）与底栏（`Resume [End]`、实时 Find、`Copy Output [C]` 及状态相关的 `Esc` 动作）的完整鼠标点击交互，滚动固定区域不会误滚日志正文或打断原生文本拖选，Stop 仍保持键盘专用。
-- **默认 Transcript 展示改为 Compact**：未配置展示偏好的 Profile 默认折叠过程细节，保留对话与工作摘要；已明确设置的 Full / Compact / Focus 不变，旧 Focus 配置迁移与 `/focus off` 兼容语义不变。
-- **Subagent Viewer 历史浏览更稳定**：Daemon 模式下，子代理查看器在已无更早历史可加载时，于历史顶部继续向上滚动不会强制收起手动展开的 Activity 或 Thought；真实加载更早历史仍由官方窗口更新驱动，Direct 模式不变。
-- **Computer Use 设置改为分组概览 + 应用工作台**：`/settings → Tools → Computer Use` 现在在同一 Detail 内按 Availability → Permissions → Authorization → Application access → Help 连续展示真实事实，短屏优先保留 Bundle/Host、首个缺失权限与对应的 Request 动作（`44×8` 也能完成）；点击行只选中，`Enter`/右方向键或显式 Open 才挂载页面，选中行不会产生任何 CUA 查询。`Manage applications` 打开同一租约内的应用工作台：按 `Always allowed` / `Refused` 分组的本地 List/Detail，点击行只选中，显式打开后才出现 `Revoke access…` / `Allow asking again…`，并且必须风险与精确目标同屏完整可见才能确认；取消/确认后回到同一实例，rail Back 也不会销毁页面或重新读取。`Set PTC default` 改为使用已捕获的 Host 设置权威与精确 revision 的一次守卫写入：替换的 Host/设置权威或变化的 revision 会在写入前被拒绝且从不改写，只有同权威的新读回读取到 `ptc` 才显示已确认。读取中的 Back 不再被阻塞，已接受的动作会立即显示 `Waiting…` 并拒绝第二次动作，旧帧上的键盘/点击不会再触发任何写入；结果未知时必须先 Refresh 读取新的权威状态，才允许下一次写入，明确不支持的 Host 不再提供任何 CUA 写入。应用工作台会在当前投影内保留读取回执与官方回读、提供同一份可滚动的 Help，单栏授权只发布真正画出的区域，滚轮跟随指针所在区域；没有 body 的极短帧只保留安全的 Back/Waiting/Cancel 条。守卫预设在真正派发前还会复证页面完整的 CUA 捕获资格，排在其他设置写入之后也不会用过期观察落盘；应用工作台会在当前投影内优先显示带原目标安全身份的回执，滚轮按实际行数滚动指针所在区域，未确认结果需显式 Refresh 后才恢复写入。
+#### Session Workspace 与历史搜索
 
-- **Host 仍在建索引时即可搜索历史**：Daemon 模式下，`Ctrl+R` 首次冷重建期间会先显示已完成验证的 Session 输入，不再等待整个索引；现有 Results 行显示 `Indexing settled/total (n%)`，这些行支持精确正文 Copy/Restore，并会随着更多 Session 完成而自动更新，同时保持所选行与其已验证正文不变。完整结果、翻页、ready 空态和所有真实失败状态仍只在真正得到证明后出现；Direct 模式不变。
-- **Remote 历史浏览连续分页**：Daemon 模式的 `Ctrl+R` 结果列表在首次通过方向键/`PgDn`、滚轮或点击到达已加载末项时自动读取下一页；加载中保持当前选择，追加后继续向下可选新行，无更多结果时停在末项。手动 More 仍可用，Direct 与 TSP 行为不变。
+- **更快的 Session 列表**：使用实时状态更新及按需数据加载，不再等待全部历史 Session 完成状态读取；改善大型 Session 列表的首屏响应、状态刷新及断线重连体验。
+- **更准确的 Session 状态**：改善 Needs、Working、Unread 和 Recent 分组，支持子代理运行状态汇总、Late answer 提示，以及查看器关闭期间完成工作的未读提示。
+- **全新的 Session 概览**：列表以 Session 标题为主体，减少重复目录信息；右侧自动展示模型、上下文、Activity、Goal、Usage 等可用信息。通过 `F2` 打开完整只读详情。
+- **完整 Transcript 阅读器**：在 `/sessions` 中按 `Space` 即可阅读所选 Session 的完整已提交 Transcript，无需切换当前 Session。退出阅读器后保留原列表选择、搜索和展开状态。
+- **改进 Session 搜索**：提高列表空间利用率，减少状态提示造成的界面跳动，改善搜索来源、匹配结果、空状态和不可用状态的展示。
+- **Daemon 历史搜索重构**：`Ctrl+R` 使用 Host 端已接受的输入历史，跨 Client、Session 和工作目录搜索并恢复原始输入；支持增量索引、跨 Host 重启复用索引、冷重建时逐步展示结果及滚动到底部自动加载下一页。
+- **更自然的输入历史召回**：Daemon 模式的上下方向键恢复当前 Session 的输入历史；尚未使用的空白 Session 可以临时借用同一工作目录的历史，首次接受输入后恢复独立的 Session 历史。
+- **空白 Session 复用**：Daemon 模式下，新建 Session 或进入已知 Workspace 时优先复用符合条件的空白 Session，减少重复的空会话，并在首次发送消息前准备好当前 Workspace 的 Session。
 
-- **`/sessions` 以标题优先并直接阅读 Session 概览**：PiTui 的 Session 行以真实标题为主体，官方 Workspace 子行不再重复 cwd，仅在同一可见标题冲突时补短 ID；Current 使用中性的 `[current]` chip。宽/中屏右侧是只读紧凑概览，列出真实身份、状态、Updated、提示与可用的 Model & Context、Activity & Goal、Usage 和搜索命中片段；它不抢列表焦点，也不独立滚动。按 `F2` 或点击 `Inspect [F2]` 打开同一目标的完整只读详情页，`Esc`/Back 返回原列表、查询、展开状态和选择。TSP 原生 Browser 复用同一概览，启用的 Details 动作标注 `Details [F2]`，精确未修饰的 `F2` 打开同一阅读；选中 Folder 时省略不适用的 Details/Resume，保留 Close/New/Add 的完整指针可达。被隐藏的 quiet current blank 不新增行或 action，只由同一 Workspace 的既有 `New session · Current` 承载 Current。两种呈现都只读，不改变已提交 Session、选择、Resume/Return 或 Session 写入语义。
-- **Session 列表状态加载更快、更稳**：PiTui/TSP 的 `/sessions` 不再周期性全量刷新并等待所有 Session 的状态读取完成，而是订阅官方 Session 列表的推送更新，只读取真正需要确认的 Session；首屏列表和 `Working` 状态立即出现，慢的冷 Session 不再拖住其他行。Daemon/Remote 下断线重连后，列表状态与 Workspace 归属会自动恢复，无需退出页面；真实失败仍如实提示。Direct 模式行为不变。
-- **Shell 执行改为在 Detail 内分组编辑**：`/settings → Tools → Shell execution` 不再整页打开旧的 Apply→Save 表单，而是在同一个 Detail 面板内编辑 Host 所服务执行器的两个上限：行本身显示真实 timeout/output cap 与执行器，点击行只选中，`Enter` / 右方向键或正文的 `Open…` 才进入分组。组内 `↑`/`↓`、`Tab`/`Shift+Tab` 只切换字段，`Enter`/右方向键或 `Edit` 才打开该字段输入，`Stage` 只修改本地草稿；两个字段的 set/reset 由**一次 Save** 作为同一条修订校验的官方批次提交。正文区分每个字段的候选值与真实 Current，并在脏草稿时显示真实未保存计数；`Details`/`?` 打开当前字段的 effective/inherited/比较/修订/作用域，`Reset to inherited…` 只把官方 unset **暂存**到 Save（即使有效值已等于继承值也算真实脏改动），由宿主回读决定最终值。未保存时返回会询问 `Save` / `Discard and leave` / `Keep`，普通 `Discard` 只清本地草稿不离开，`Refresh` 在丢弃草稿前确认；空值/非法值给出真实错误且零写入。宿主拒绝、结果未知或执行器行已更换时如实显示 `Not saved` / `Unverified` / `Outcome unconfirmed` 并保留草稿，不会自动重试或伪装成功；短屏保留所选字段数值、单位、真实状态与完整动作。脏草稿的离开确认在正常中屏完整保留 `Save` / `Discard and leave` / `Keep`，更窄时把完整的 `Discard and leave…` 放进正文，连说明都无法同屏时才只留 `Keep`；普通 `Discard` 在栏位放不下时也保留正文入口。结果未知时旧行明确标为 `Last-known`、旧值标为 `Last confirmed`，不提供普通 `Discard`，刷新后才可重新编辑和保存。科学计数法等长数字会在真实宽度内完整折行显示；无法完整显示时不提供 `Stage`。
-- **Subagent 设置改为在 Detail 内分组编辑**：`/settings → Agent → Subagent settings` 不再整页打开旧的表单，而是在同一个 Detail 面板内分组编辑 Limits（Maximum depth / Parallelism）与 Model selection（Enabled / Allowed models）两组四字段。点击行只选中，`Enter`/右方向键或正文 `Open…` 才进入分组；组内 `Tab`/`Shift+Tab` 只切换字段，数字字段的 `Edit`、Enabled 的 `Toggle`、Allowed models 的 `Manage` 才是显式修改，`Stage` 与显式 Add/Remove 只改本地草稿。一次 Save 依次对 Limits、Selection 各做一次修订校验写入（Selection 仍要求原 Host generation 当前），两个命名空间独立结算与回读，成功的一侧不会被另一侧的失败回滚或掩盖。`Details`/`?` 打开当前字段的 effective/inherited/比较/修订/作用域，`Reset to inherited…` 只暂存官方 unset。脏草稿离开时 `Save` 留页、`Discard and leave` 丢弃并离开、`Keep` 留下；结果未知时改用 `Leave anyway` 且不声称回滚，旧值明确标为 `Last confirmed`，不再提供新的 Save/Retry，需显式 Refresh。模型目录按完整 `(provider, model)` 身份展示，搜索与返回保留查询、字段、已选路由和滚动位置；不可用目录仍保留可移除的已保存路由，只有成功读取的 ready 目录才声明该路由未在当前目录列出，不推断物理删除或未来可路由。短屏优先保留所选字段、真实未保存计数、状态与完整动作。
-- **Settings 行的真实动作可直接点击**：设置页 Rows 底栏现在按当前行显示真实的 `Open` / `Choose` / `Details` 前进动作，已完整绘出的提示可直接点击，并与键盘 Enter 走同一条路径；不可用或未装配的专业页面不会被误标为 `Open`。点击行本身仍只选中，不改变原有窄屏行为。
+#### Settings 与配置管理
 
-- **Agent 并行工具调用改为在 Detail 内直接编辑**：`/settings → Agent` 的原 `Agent loop` 行更名为 `Parallel tool calls`（内部 id 与官方命名空间不变），行内直接显示当前有效值。选中行不会打开任何页面，`Enter` / 右方向键或正文的 `Change` 才进入同一 Detail 内的数字输入，**一次确认**即提交一次官方写入；`Details [?]` 或不输入直接按 `?` 可展开 effective/inherited/修订号与官方 unset 的高级信息。空值或非法值留在输入框并给出真实错误、零写入；与当前值相同的输入显示 `No changes` 而不是伪造成功；依赖宿主回读的 `Verified` / `Not saved` / `Unverified` / `Outcome unconfirmed` 与父级面板导航的脏草稿确认都会如实展示。
+- **统一 Settings 设计与交互**：改善宽屏、分屏及窄屏下的自适应布局，统一选择、打开、编辑、保存、返回、错误提示及鼠标操作。
+- **分组配置编辑**：Parallel tool calls、Shell execution 和 Subagent settings 可在详情区域直接编辑，支持查看当前值、继承值、暂存修改、重置及明确保存。
+- **Web UI 与 ACP 管理统一**：`/web` 和 `/acp` 分别直接打开 Settings 中对应的 Host 页面，集中管理当前运行状态、接入方式及下次启动时的自动启动偏好。
+- **Web Search / Fetch 工作台**：采用自适应 List/Detail 布局，改善 Provider 浏览、配置、授权状态及切换体验。
+- **MCP Servers 工作台**：重新设计 MCP Server 列表、详情、新增、编辑及删除流程，改善长内容阅读、窄屏操作及配置结果反馈。
+- **Computer Use 设置重构**：集中展示可用性、系统权限、授权策略及应用访问状态，新增应用管理工作台，支持撤销已授权应用及重新允许授权请求。
+- **更清晰的配置结果**：统一保存中、保存成功、未保存、无变更和结果未确认等状态，避免将失败或未知结果误显示为保存成功。
+
+#### TUI 与日常操作
+
+- **默认使用 Compact 展示**：未显式设置展示模式的 Profile 默认折叠执行过程细节，保留对话及工作摘要。已有 Full、Compact 或 Focus 偏好保持不变。
+- **Preset 目录与详情重构**：`/preset` 提供可搜索的内置和自定义 Preset 目录、完整说明及 Mode Guide，明确区分当前、下次会话及默认 Preset，浏览不会隐式修改配置。
+- **Job Workspace 优化**：Job 详情支持自适应多行命令预览、完整命令阅读及一键复制命令，补齐输出搜索、实时跟随和复制等鼠标操作。
+- **自动主题改进**：根据实际终端背景选择明暗主题，更可靠地响应终端主题切换。
+
+#### Daemon 运维
+
+- **改善 Host 工具发现**：Linux/macOS Daemon Host 冷启动时补充常见用户工具目录，例如 mise、asdf、Cargo、Go、Volta、Bun 和 pnpm，使 Agent Shell 与后台 Job 更容易找到已安装的工具，同时保留原有 PATH 优先级。可通过 `DSH_PI_TUI_HOST_PATH_MODE=inherit` 禁用。
+- **更可靠的 Host 管理**：改善启动、停止、重启、连接恢复及兼容性状态识别，减少不必要的管理操作，保留用户已有的 systemd 和 launchd 配置。
+- **改善 Host 日志诊断**：`daemon logs` 在 Host 未启动成功或已退出时仍可读取可用的历史日志，按日志来源展示 Linux journal、macOS launchd 日志及 Host 日志，单个来源失败不再妨碍读取其他可用日志。
 
 ### 修复
 
-- **环境变量选择 preset 不再生成丢失 preset 的恢复记录**：通过 `DSH_PI_TUI_PRESET` 选择 Agent preset 时，OSC 7577 发送端会与 `--preset` 一样拒绝注册记录，避免终端重启后把尚未开始首次 Turn 的 Session 按另一个默认 preset 重新打开；兼容升级重载时还会对旧版本已生成的错误记录发送一次 best-effort clear，失败时可能保留旧记录。
-- **完整技能目录刷新不再打断同一段 Activity**：当真实工具执行已经建立连续 Activity 后，完整替换的技能目录（`update`、没有 `incomplete`）会随该 Work 一起折叠，展开后仍按原位置显示完整目录行，不再单独成行或提前切断 Activity 计时。首次目录、发现不完整、混合集群以及重要通知仍保持独立可见。
-- **同轮投递证据更可靠、且不会误折叠**：只有真实插入、官方整批 claim 并在同一开放 Turn 实际落地的消息才获得 same-turn 投递事实；部分移除、越界片段、跨 Turn、取消或被拒绝的 claim 都不再留下可复用的投递证据。投递事实与“能否折叠”分离：真实投递但来源未获准的通知仍保持独立显示。
-- **Daemon Host 能发现常见工具**：由 systemd、launchd 或 detached 启动的 Host 在官方启动前会把已存在的常见用户工具目录补到继承的 `PATH` 后面（如 `~/.local/bin`、mise/asdf shims、Cargo/Go/Volta/Bun/pnpm 的 bin 目录以及平台包管理器目录），因此在继承的 `PATH` 未覆盖这些目录、且工具已正确安装时，Agent 的 Shell、后台 Job 和子进程可以避免反复 `mise exec` 或修改 `.zshrc`。原有 `PATH` 顺序保持不变，同名系统工具仍可能优先；在 Host 的实际环境中设置 `DSH_PI_TUI_HOST_PATH_MODE=inherit` 可完全关闭补充。该设置只影响冷启动，已有的 managed Host 升级后执行 `daemon restart` 生效。
-- **命令边界正确冻结 Activity 时长**：真实命令出现时（包括与手动压缩融合后的代表卡片），它前面的 Activity 时长会停在命令自身真实的首次出现时间，不再被之后的完成事件或后续 Work 延长，也不会丢失。命令本身仍不是 Work、Action 或 token/usage 输入。
-- **空闲压缩不再借用上一轮 Turn**：独立压缩（含无命令的空闲压缩）不再被归到上一轮或当前打开 Turn，不会产生虚假的历史 Thought、额外摘要或错误的 Turn 统计；完整 Turn 内的自动压缩仍保留其真实归属。
-- **一个 Turn 只显示一张 Focus 摘要**：进行中的回答里执行会话内命令（如 `/model`）或手动压缩时，Focus 不再出现两张内容相同的实时状态卡片；命令卡片仍按真实时间顺序单独显示一次，展开后保留命令前后的 Work 顺序与最终回答。
+- **Ctrl+C 优先清空输入**：存在可编辑的非空输入草稿时，第一次 Ctrl+C 优先清空草稿，而不是中止正在执行的 Agent；空输入时保留原有取消行为。退出二次确认窗口延长至 3 秒，Ctrl+D 行为不变。
+- 修复 Daemon 模式下 Session 和 Workspace 状态更新滞后、重连后状态未及时恢复及模型配置显示不准确的问题。
+- 修复首次准备 Session 时打开 `/model` 可能意外修改全局默认模型的问题，并改善模型选择期间的取消和恢复行为。
+- 修复 Subagent Viewer 在历史顶部继续向上滚动时，已手动展开的 Activity 或 Thinking 被意外折叠的问题。
+- 修复重复工具提醒、完整技能目录刷新及部分同轮内部消息意外拆分 Compact / Focus 工作分组的问题。
+- 修复 PTC 上下文图片缺失，以及部分上下文内容未能正确随所属工作展示的问题。
+- 修复 Focus 模式下执行会话内命令或手动压缩后出现重复状态卡片的问题。
+- 修复独立压缩被错误归入上一轮对话、Activity 执行时长被后续命令或工作错误延长的问题。
+- 修复 ACP 将 DSH 自身注入的上下文误判为其他用户消息，导致正常 Prompt 被错误拒绝的问题。
+- 改善 ACP 流式输出、历史回放、取消、连接关闭及高输出压力下的稳定性。
+- 修复 Windows 下打开 Web URL、Shell 执行结束确认及相关进程生命周期问题。
+- 修复通过环境变量指定 Preset 时生成不完整的终端恢复命令的问题。
 
+### 兼容性与升级
+
+- Direct 仍为默认运行模式，Daemon 需要显式启用。
+- Windows Daemon 不支持 `/reload-client`，更新后需要退出并重新打开 Client。
+- Linux、macOS 和 Windows 的登录自启及异常恢复能力不同，具体使用方法见 [Daemon 指南](docs/guides/daemon.md)。
+- 更新 DSH Runtime 前，请先完成正在运行的任务、停止旧 Host 并备份 Profile 与 Session 数据。更新 TUI 后，可通过 `daemon restart` 显式让后台 Host 使用新版本；重启会中断当前 Host 上的工作。
+
+**安装配对**：Node.js ≥24.9.0，DSH ≥0.2.2-rc.3，推荐 DSH 0.2.2-rc.5。
+
+~~~sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.5.9
+dsh --profile pi-tui
+~~~
+旧 DSH 版本的兼容配对：
+
+- `@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`
+- `@deepseek-ai/dsh@0.2.1-rc.5` + `@xmoon76/dsh-pi-tui@0.5.5`
 
 ## [0.5.8] - 2026-11-22
 
@@ -1835,7 +1896,8 @@ dsh --profile pi-tui
 - 全屏布局、Ctrl+F 搜索、主题系统。
 - 单包发布模型。
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...HEAD
+[0.5.9]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.6...v0.5.8
 [0.5.6]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.4...v0.5.5

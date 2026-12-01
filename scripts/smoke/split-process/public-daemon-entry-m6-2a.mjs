@@ -461,6 +461,76 @@ class RealDshScreen {
   }
 }
 
+/**
+ * The SAME public CLI under a normal tmux terminal. The raw `script` PTY used
+ * elsewhere in this scene delivers a legacy arrow as separate bytes to the
+ * Settings overlay; tmux is the real-terminal path that sends one key event.
+ * Used only for the A14 Settings interaction, with an isolated private server.
+ */
+class TmuxDshScreen {
+  constructor(installation, backend, args = [], extraEnv = {}, profileName = 'pi-tui') {
+    const { dshInvocation, env, profileDir } = installation
+    this.installation = installation
+    this.socket = `dsh-a14-${process.pid}-${Math.random().toString(36).slice(2)}`
+    this.session = 'a14'
+    const command = [dshInvocation[0], ...dshInvocation.slice(1), '--profile', profileName, ...args]
+    const childEnv = {
+      ...env,
+      ...(backend === undefined ? {} : { DSH_PI_TUI_BACKEND: backend }),
+      ...extraEnv,
+      COLUMNS: '100',
+      LINES: '30',
+    }
+    const envAssign = Object.entries(childEnv)
+      .map(([key, value]) => `${key}=${shellQuote(value)}`)
+      .join(' ')
+    const shell = `cd ${shellQuote(profileDir)} && exec env ${envAssign} ${command.map(shellQuote).join(' ')}`
+    const created = this.tmux('new-session', '-d', '-s', this.session, '-x', '100', '-y', '30', shell)
+    assert(created.status === 0, `A14 tmux session failed: ${created.stderr}`)
+  }
+
+  tmux(...args) {
+    return spawnSync('tmux', ['-L', this.socket, ...args], { encoding: 'utf8' })
+  }
+
+  async viewport() {
+    const result = this.tmux('capture-pane', '-p', '-J', '-t', this.session)
+    return result.status === 0 ? result.stdout : ''
+  }
+
+  sendText(text) { this.tmux('send-keys', '-t', this.session, '-l', text) }
+
+  sendKey(key) { this.tmux('send-keys', '-t', this.session, key) }
+
+  async waitFor(predicate, label, timeoutMs = 30_000) {
+    const started = Date.now()
+    while (Date.now() - started < timeoutMs) {
+      const frame = await this.viewport()
+      if (predicate(frame)) return frame
+      await sleep(80)
+    }
+    throw new SplitSmokeAssertionError(`${label}: timed out; frame=${JSON.stringify(await this.viewport())}`)
+  }
+
+  async waitForSettled(predicate, label, timeoutMs = 30_000, minMatches = 2) {
+    const started = Date.now()
+    let consecutive = 0
+    while (Date.now() - started < timeoutMs) {
+      const frame = await this.viewport()
+      consecutive = predicate(frame) ? consecutive + 1 : 0
+      if (consecutive >= minMatches) return frame
+      await sleep(80)
+    }
+    throw new SplitSmokeAssertionError(`${label}: timed out; frame=${JSON.stringify(await this.viewport())}`)
+  }
+
+  async waitForAny(needles, label, timeoutMs = 30_000) {
+    return this.waitForSettled(frame => needles.some(needle => frame.includes(needle)), label, timeoutMs)
+  }
+
+  async dispose() { this.tmux('kill-server') }
+}
+
 /** Seed the offline stub LLM into the installed PROFILE patch so the Host that
  *  actually runs the turn loads it (per-turn Host deletes SPLIT_PROCESS_EXTRA_PATCH). */
 function ensureProfileStubLlm(installation) {
@@ -869,27 +939,85 @@ async function runSceneAcceptance(installation, trace) {
 
   // A14 real-terminal Settings reachability + A03 persisted backend.
   {
-    const s = new RealDshScreen(installation, 'daemon', [])
+    const s = new TmuxDshScreen(installation, 'daemon', [])
+    const a14Clients = new Set()
     try {
       await s.waitForAny(['type a message', '╭'], 'A14 paint', 90_000)
-      s.send('/settings\r')
-      await s.waitForAny(['Settings'], 'A14 settings open', 30_000)
-      s.send('\x1b[B'); await sleep(250); s.send('\r'); await sleep(500); s.send('\r'); await sleep(500)
-      await s.waitForAny(['Backend', 'Daemon'], 'A14 backend detail', 30_000)
-      s.send('\x1b[B'); await sleep(250); s.send('\r')
-      await s.waitForAny(['Applies on next launch', 'Verified'], 'A14 next-launch', 30_000)
+      await s.waitForSettled(frame => frame.includes('❯') && frame.includes('[workspace-write]')
+        && !frame.includes('Settings ·'), 'A14 main input', 30_000, 4)
+      s.sendText('/settings'); s.sendKey('Enter')
+      await s.waitForSettled(frame => frame.includes('Settings · Categories') && /^>\s*About\b/mu.test(frame)
+        && frame.includes('Up/Down navigate'), 'A14 Settings About frame', 30_000, 4)
+      // About -> Host: the right Host rows replace the About detail.
+      s.sendKey('Down')
+      await s.waitForSettled(frame => frame.includes('Settings · Categories')
+        && /^>\s*Host\b/mu.test(frame) && frame.includes('Rows (4)')
+        && frame.includes('Backend') && frame.includes('Direct (default)')
+        && frame.includes('Up/Down select'), 'A14 Host rows', 30_000)
+      // The initial preference is Direct; this action must change it to Daemon.
+      s.sendKey('Enter')
+      await s.waitForSettled(frame => frame.includes('Settings · Host · Rows')
+        && frame.includes('Backend') && frame.includes('Change…')
+        && frame.includes('Up/Down select'), 'A14 Backend detail', 30_000)
+      s.sendKey('Enter')
+      await s.waitForSettled(frame => frame.includes('Settings · Host · Backend')
+        && frame.includes('Choose value') && /^\s*>\s*Direct\b/mu.test(frame)
+        && frame.includes('[current]') && frame.includes('Daemon')
+        && frame.includes('Up/Down choose'), 'A14 Backend choice', 30_000)
+      // Explicit choice, then the explicit confirm/save.
+      s.sendKey('Down')
+      await s.waitForSettled(frame => frame.includes('Settings · Host · Backend')
+        && /^\s*>\s*Daemon\b/mu.test(frame)
+        && frame.includes('Up/Down choose'), 'A14 Daemon selected', 30_000)
+      s.sendKey('Enter')
+      const saved = await s.waitForSettled(frame => frame.includes('Settings · Host · Backend')
+        && /Value\s+Daemon/u.test(frame)
+        && (frame.includes('Saved') || frame.includes('Optional OS supervision'))
+        && frame.includes('Enter choose'), 'A14 Backend saved', 30_000, 4)
+      assert(saved.includes('Daemon'), 'A14: the saved Backend value is not Daemon')
+      if (saved.includes('Optional OS supervision')) {
+        // The optional service stays uninstalled; its default choice is Not now.
+        assert(saved.includes('Not installed by this action'),
+          'A14: the optional service was installed by the save')
+        s.sendKey('Escape')
+        await s.waitForSettled(frame => frame.includes('Settings · Host · Backend')
+          && /Value\s+Daemon/u.test(frame) && !frame.includes('Optional OS supervision'),
+        'A14 service prompt dismissed', 15_000)
+      }
+      assert(unitDefinitionAbsent(unitFactsFor(installation).unitPath),
+        'A14: the optional Settings service installed an OS unit')
+      // Walk the real Settings back path, then exit the Client normally.
+      s.sendKey('Escape')
+      await s.waitForSettled(frame => frame.includes('Settings · Host · Rows')
+        && frame.includes('Up/Down select'), 'A14 back to Host rows', 15_000)
+      s.sendKey('Escape')
+      await s.waitForSettled(frame => frame.includes('Settings · Categories')
+        && (frame.includes('Up/Down navigate') || frame.includes('Up/Down select')),
+      'A14 back to Categories', 15_000)
+      s.sendKey('Escape')
+      await s.waitForSettled(frame => !frame.includes('Settings ·') && frame.includes('❯'),
+        'A14 main surface', 30_000)
+      for (const pid of findIsolatedProcesses(installation.dshHome)) {
+        if (classify(pid) === 'client') a14Clients.add(pid)
+      }
+      s.sendText('/exit'); s.sendKey('Enter')
       out.a14Settings = 'PASS'
-      s.send('\x1b'); await sleep(300); s.send('/exit\r')
-      await Promise.race([s.exit, sleep(15_000)])
     } finally { await s.dispose() }
-    // A03: the committed Profile backend is persisted, and a NEW process launched
-    // WITHOUT DSH_PI_TUI_BACKEND selects Daemon from the Profile alone.
+    await waitForProcesses(installation.dshHome, () => findIsolatedProcesses(installation.dshHome)
+      .every(pid => !a14Clients.has(pid)), 'A14 Client exit', 30_000)
+    // A03: the committed tui-startup.backend is the authoritative preference,
+    // and a FRESH process without DSH_PI_TUI_BACKEND selects it from the Profile.
     const profilePatch = readFileSync(join(installation.profileDir, 'cordis.patch.yml'), 'utf8')
-    assert(/backend:\s*daemon/u.test(profilePatch), 'A03: the committed Profile backend was not persisted as daemon')
+    const startupBlock = profilePatch.split(/\n(?=- id: )/u)
+      .find(block => /^- id:\s*tui-startup\b/mu.test(block))
+    assert(startupBlock !== undefined && /\n\s+backend:\s*daemon\b/u.test(startupBlock),
+      `A03: the committed Profile tui-startup.backend was not persisted as daemon; patch=${JSON.stringify(profilePatch)}`)
     const s2 = new RealDshScreen(installation, undefined, [])
     try {
-      const counts = await waitForProcesses(installation.dshHome, c => c.host >= 1 && c.client >= 1, 'A03 no-env daemon', 90_000)
-      assert(counts.host >= 1 && counts.client >= 1, 'A03: a no-ENV launch did not select the daemon path')
+      const fresh = await waitForProcesses(installation.dshHome, () => findIsolatedProcesses(installation.dshHome)
+        .some(pid => classify(pid) === 'client' && !a14Clients.has(pid)),
+      'A03 fresh no-env daemon Client', 90_000)
+      assert(fresh.host >= 1, 'A03: a no-ENV launch did not start the daemon Host')
       out.a03Persisted = 'PASS'
     } finally { await s2.dispose() }
   }

@@ -1235,6 +1235,16 @@ jobs:
             --distribution "$RUNNER_TEMP/dsh-source-pack" \
             --workspace "$GITHUB_WORKSPACE"
 
+      # The A14 Settings scene drives the real public CLI through a normal tmux
+      # terminal because the raw `script` PTY splits a legacy arrow. This is a
+      # qualification prerequisite only; tmux never enters the product tarball or
+      # the runtime dependency graph.
+      - name: Install tmux for the normal-terminal Settings driver
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y tmux
+
       # The product Browser x real Split TUI qualification runs on the SAME
       # release-tag job as the packed smoke, against the SAME downloaded
       # candidate. Playwright Chromium lives in an isolated tools directory and

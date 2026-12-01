@@ -167,13 +167,28 @@ export function createDualSurfaceSceneTools(context) {
     const short = String(sessionId).replace(/^session[-_]/i, '').slice(0, 8)
     const deadline = Date.now() + timeoutMs
     let lastFrame = []
+    let probedSearchFocus = false
     while (Date.now() < deadline) {
       const frame = await client.viewport()
       lastFrame = frame
       const cursorIndex = frame.findIndex(line => line.startsWith('> '))
       const targetIndex = frame.findIndex(line => line.includes(short)
-        && !line.includes('Add directory') && !/[▸▾]/u.test(line))
+        && !line.includes('Add directory') && !line.includes('+ New session') && !/[▸▾]/u.test(line))
       if (cursorIndex >= 0 && targetIndex >= 0 && cursorIndex === targetIndex) return
+      // The Session Workspace opens with the search editor focused; its empty
+      // query keeps Down inside the editor. Tab (empty query) leaves the search
+      // and hands the arrows to the real browse list.
+      if (!probedSearchFocus && cursorIndex >= 0 && frame[cursorIndex].includes('New session')
+        && frame.some(line => line.includes('/ Search'))) {
+        client.send('\t')
+        probedSearchFocus = true
+        // The search editor and the browse list share the physical TUI focus;
+        // the Tab handoff has no separate painted focus fact. This bounded
+        // terminal handoff window is followed by the loop's painted
+        // cursor/target check before every arrow.
+        await sleep(200)
+        continue
+      }
       if (targetIndex < 0) {
         const moreIndex = frame.findIndex(line => line.includes('Show more sessions ·'))
         if (moreIndex >= 0) {

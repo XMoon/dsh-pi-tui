@@ -1,6 +1,6 @@
 {
   "name": "@xmoon76/dsh-pi-tui",
-  "version": "0.5.8",
+  "version": "0.5.9",
   "dshPiTuiInternalCapabilities": {
     "osc7577ClientHandoff": 1
   },
