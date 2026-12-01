@@ -5846,6 +5846,7 @@ const WEB_BROWSER_ACTION_FIELDS = new Map([
   ['changed-diff', new Set(['sessionId', 'seq'])],
   ['offline', new Set(['marks'])],
   ['session-markdown', new Set(['sessionId', 'marker'])],
+  ['old-auth-probe', new Set()],
   ['http-negatives', new Set()],
   ['authenticated-source-negatives', new Set()],
   ['observation-marks', new Set()],

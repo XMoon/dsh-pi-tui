@@ -978,6 +978,24 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
         cookiePresent: true,
       }
     },
+    async 'old-auth-probe'() {
+      const access = hostBinding()
+      if (context === undefined) {
+        return { status: null, cookiePresent: false, oldOrigin: null, newOrigin: access.origin }
+      }
+      const oldPage = context.pages()[0]
+      if (oldPage === undefined) {
+        return { status: null, cookiePresent: false, oldOrigin: null, newOrigin: access.origin }
+      }
+      const oldOrigin = new URL(oldPage.url()).origin
+      const cookies = await context.cookies(oldOrigin)
+      const cookie = cookies.map(item => `${item.name}=${item.value}`).join('; ')
+      if (cookie === '') {
+        return { status: null, cookiePresent: false, oldOrigin, newOrigin: access.origin }
+      }
+      const status = await httpStatus(`${access.origin}/api/pi-tui.local-host`, { cookie })
+      return { status, cookiePresent: true, oldOrigin, newOrigin: access.origin }
+    },
     async 'session-markdown'({ sessionId, marker } = {}) {
       const id = safeText(sessionId, 'sessionId', 200)
       const expected = marker === undefined ? undefined : safeText(marker, 'markdown marker', 400)

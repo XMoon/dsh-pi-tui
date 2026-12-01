@@ -497,8 +497,15 @@ test('browser observes host loss and a cold host resumes the same durable sessio
     freshTui = await scene.startClient({ label: 'loss-fresh', ...clientDirectories(scene, 'loss-tui') })
     await enableWeb(freshTui, 'loss fresh enable')
     await closeWebPage(freshTui, 'loss fresh enable')
+    const oldAuth = await scene.webAction(nextHost, { kind: 'old-auth-probe' })
+    expect([401, 403], 'the killed Host credential was accepted by the cold Host').toContain(oldAuth.status)
+    expect(oldAuth.cookiePresent, 'the old Browser carried no credential to revoke').toBe(true)
+    expect(oldAuth.oldOrigin, 'the old and cold Host share one origin').not.toBe(oldAuth.newOrigin)
     const relogin = await scene.webAction(nextHost, { kind: 'login-fresh' })
     expect(relogin.shellReady, 'the fresh Browser context did not authenticate to the cold Host').toBe(true)
+    const newAuth = await scene.webAction(nextHost, { kind: 'authenticated-local-host' })
+    expect(newAuth.status, 'the fresh Browser auth failed on the cold Host').toBe(200)
+    expect(newAuth.instanceId, 'the fresh Browser auth reached another Host').toBe(nextHost.ready.localHost?.instanceId)
     await scene.webAction(nextHost, { kind: 'open-session', sessionId })
     await resumeTuiSession(freshTui, sessionId, 'loss fresh')
     const frame = await waitForFrame(freshTui, value => value.includes(pendingMarker),
@@ -526,13 +533,15 @@ test('browser observes host loss and a cold host resumes the same durable sessio
       'the cold Host invented an assistant answer for the interrupted prompt').toBe(false)
 
     const nextMarker = `${nonce}-after`
+    const afterIndex = (scene.sessionEvents(sessionId) ?? []).length
     await scene.webAction(nextHost, { kind: 'send-prompt', text: nextMarker })
-    const afterNew = await scene.waitForSessionEvent(sessionId, 0,
+    const afterNew = await scene.waitForSessionEvent(sessionId, afterIndex,
       event => event.type === 'user/message' && JSON.stringify(event).includes(nextMarker),
       'the explicit post-cold-resume prompt', 120_000)
     expect(afterNew.type, 'the new prompt was not one durable user message').toBe('user/message')
-    await scene.waitForSessionEvent(sessionId, 0,
-      event => event.type === 'turn/end', 'the post-cold-resume Turn terminal', 120_000)
+    await scene.waitForSessionEvent(sessionId, afterIndex,
+      event => event.type === 'turn/end' && Number(event.seq) > Number(afterNew.seq),
+      'the post-cold-resume Turn terminal', 120_000)
     const finalEvents = scene.sessionEvents(sessionId) ?? []
     expect(finalEvents.filter(event => event.type === 'user/message'
       && JSON.stringify(event).includes(nextMarker)).length,
@@ -628,14 +637,17 @@ async function webTuiContinuity(mode: WebTuiFailureMode): Promise<void> {
       .toBe(hostBefore.localHost?.hostPid)
     expect(hostAfterFailure.localHost?.instanceId, `${mode}: the TUI failure replaced the Host instance`)
       .toBe(hostBefore.localHost?.instanceId)
+    expect(host.hostBirth ?? host.hostStarttime, `${mode}: the Host birth is not verifiable`).toBeTruthy()
 
     const after = `${mode}-after-${String(Date.now())}`
+    const afterIndex = (scene.sessionEvents(sessionId) ?? []).length
     await scene.webAction(host, { kind: 'send-prompt', text: after })
-    const afterUser = await scene.waitForSessionEvent(sessionId, 0,
+    const afterUser = await scene.waitForSessionEvent(sessionId, afterIndex,
       event => event.type === 'user/message' && JSON.stringify(event).includes(after),
       `${mode} browser-after occurrence`, 120_000)
-    await scene.waitForSessionEvent(sessionId, Number(afterUser.seq),
-      event => event.type === 'turn/end', `${mode} browser-after settlement`, 120_000)
+    await scene.waitForSessionEvent(sessionId, afterIndex,
+      event => event.type === 'turn/end' && Number(event.seq) > Number(afterUser.seq),
+      `${mode} browser-after settlement`, 120_000)
     const browserAfter = await scene.webAction(host,
       { kind: 'conversation', marker: after, required: [before, after] })
     expect(browserAfter.found, `${mode}: the Browser continuation lost the durable transcript`).toBe(true)

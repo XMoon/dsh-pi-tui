@@ -785,6 +785,7 @@ export type WebBrowserAction =
   | { readonly kind: 'changed-diff'; readonly sessionId: string; readonly seq: number }
   | { readonly kind: 'offline'; readonly marks?: { readonly failed: number; readonly console: number } }
   | { readonly kind: 'session-markdown'; readonly sessionId: string; readonly marker?: string }
+  | { readonly kind: 'old-auth-probe' }
   | { readonly kind: 'http-negatives' }
   | { readonly kind: 'authenticated-source-negatives' }
   | { readonly kind: 'observation-marks' }
