@@ -940,6 +940,7 @@ async function runSceneAcceptance(installation, trace) {
   // A14 real-terminal Settings reachability + A03 persisted backend.
   {
     const s = new TmuxDshScreen(installation, 'daemon', [])
+    const a14Clients = new Set()
     try {
       await s.waitForAny(['type a message', '╭'], 'A14 paint', 90_000)
       await s.waitForSettled(frame => frame.includes('❯') && frame.includes('[workspace-write]')
@@ -983,6 +984,8 @@ async function runSceneAcceptance(installation, trace) {
           && /Value\s+Daemon/u.test(frame) && !frame.includes('Optional OS supervision'),
         'A14 service prompt dismissed', 15_000)
       }
+      assert(unitDefinitionAbsent(unitFactsFor(installation).unitPath),
+        'A14: the optional Settings service installed an OS unit')
       // Walk the real Settings back path, then exit the Client normally.
       s.sendKey('Escape')
       await s.waitForSettled(frame => frame.includes('Settings · Host · Rows')
@@ -994,9 +997,14 @@ async function runSceneAcceptance(installation, trace) {
       s.sendKey('Escape')
       await s.waitForSettled(frame => !frame.includes('Settings ·') && frame.includes('❯'),
         'A14 main surface', 30_000)
+      for (const pid of findIsolatedProcesses(installation.dshHome)) {
+        if (classify(pid) === 'client') a14Clients.add(pid)
+      }
       s.sendText('/exit'); s.sendKey('Enter')
       out.a14Settings = 'PASS'
     } finally { await s.dispose() }
+    await waitForProcesses(installation.dshHome, () => findIsolatedProcesses(installation.dshHome)
+      .every(pid => !a14Clients.has(pid)), 'A14 Client exit', 30_000)
     // A03: the committed tui-startup.backend is the authoritative preference,
     // and a FRESH process without DSH_PI_TUI_BACKEND selects it from the Profile.
     const profilePatch = readFileSync(join(installation.profileDir, 'cordis.patch.yml'), 'utf8')
@@ -1006,8 +1014,10 @@ async function runSceneAcceptance(installation, trace) {
       `A03: the committed Profile tui-startup.backend was not persisted as daemon; patch=${JSON.stringify(profilePatch)}`)
     const s2 = new RealDshScreen(installation, undefined, [])
     try {
-      const counts = await waitForProcesses(installation.dshHome, c => c.host >= 1 && c.client >= 1, 'A03 no-env daemon', 90_000)
-      assert(counts.host >= 1 && counts.client >= 1, 'A03: a no-ENV launch did not select the daemon path')
+      const fresh = await waitForProcesses(installation.dshHome, () => findIsolatedProcesses(installation.dshHome)
+        .some(pid => classify(pid) === 'client' && !a14Clients.has(pid)),
+      'A03 fresh no-env daemon Client', 90_000)
+      assert(fresh.host >= 1, 'A03: a no-ENV launch did not start the daemon Host')
       out.a03Persisted = 'PASS'
     } finally { await s2.dispose() }
   }

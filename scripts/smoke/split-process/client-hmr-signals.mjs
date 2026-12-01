@@ -171,15 +171,15 @@ export async function runClientHmrSignals(context) {
       await client.waitForScreen('long-turn answer', 'T57 new TTY paint', 120_000)
 
 
+      // The replacement revision binds its composer input after the
+      // surface-ready status; allow that mount window before the first key.
+      await new Promise(resolve => setTimeout(resolve, 1_500))
       // The new composer is empty: a real Up recalls the accepted prompt from
       // the Host accepted-history read (the disk history is gone since before
       // the HMR). The recall is asynchronous, so wait for the exact recalled
       // draft to paint before Enter; the submission must be that text as a
       // SECOND official occurrence.
       client.send('\x1b[A')
-      // The replacement revision binds its composer input after the
-      // surface-ready status; allow that mount window before the first key.
-      await new Promise(resolve => setTimeout(resolve, 1_500))
       await client.waitForComposerDraft('t57 prompt', 30_000)
       client.send('\r')
       const recalledOccurrence = await waitForHostSessionEventAfter(

@@ -182,6 +182,10 @@ export function createDualSurfaceSceneTools(context) {
         && frame.some(line => line.includes('/ Search'))) {
         client.send('\t')
         probedSearchFocus = true
+        // The search editor and the browse list share the physical TUI focus;
+        // the Tab handoff has no separate painted focus fact. This bounded
+        // terminal handoff window is followed by the loop's painted
+        // cursor/target check before every arrow.
         await sleep(200)
         continue
       }
