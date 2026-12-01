@@ -63,7 +63,7 @@ All commands below select the same Profile explicitly:
 | Stop the verified Profile Host | `dsh --profile pi-tui daemon stop` |
 | Restart with manager/identity checks | `dsh --profile pi-tui daemon restart` |
 | Inspect available Host logs | `dsh --profile pi-tui daemon logs` |
-| Install the optional user service definition (Linux/macOS; Windows only with `--autostart`) | `dsh --profile pi-tui daemon install` |
+| Install the optional user service definition (Linux/macOS only; Windows plain install exits 3) | `dsh --profile pi-tui daemon install` |
 | Install a fresh login-start definition (macOS: login + crash recovery; Windows: login-only) | `dsh --profile pi-tui daemon install --autostart` |
 | Enable the installed unit at login (Linux only; does not start the Host) | `dsh --profile pi-tui daemon enable` |
 | Disable the installed unit at login (Linux only; does not stop the Host) | `dsh --profile pi-tui daemon disable` |
@@ -99,7 +99,8 @@ queries no manager, walks no build and performs no `ensure`, spawn or write. A
 successful `install` prints exactly `profile=<sanitized name>` and
 `unit=<verified unit/label>` (Windows: `task=<full deterministic task name>`);
 it does not read or authenticate a Host or perform a post-install manager
-query. A Windows `uninstall` prints `profile=<sanitized name>` and `task=none`,
+query; the native adapter verifies its own Task Scheduler registration result.
+A Windows `uninstall` prints `profile=<sanitized name>` and `task=none`,
 whether the exact task existed or was removed. Cold `start` and `restart` retain the full status
 block; `restart` also prints `previous=` and the interruption notice. Run
 `daemon status` when you need full diagnostics.
@@ -219,8 +220,10 @@ its short action settles, and the task itself is not shown as Host readiness or
 as a manager in `daemon status`. It never changes an existing definition: for a
 plist or task that already exists the flag only prints a stderr note saying the
 existing definition was preserved, and the product never rewrites or repairs
-user launchd/task configuration. To change an existing definition, edit or
-remove it yourself, or uninstall it and install it again with the option.
+user launchd/task configuration. To change an existing definition, inspect,
+edit or remove it with the native manager (Task Scheduler on Windows), or
+uninstall and reinstall with the option; after the installed Node/DSH paths
+move, explicitly uninstall and reinstall instead of repairing the definition.
 `daemon stop` removes only the current loaded Host/job: the plist/task and its
 login/recovery policy are kept, so a later login or an explicit `daemon start`
 can start the Host again. On Windows, `daemon uninstall` removes only the exact

@@ -39,8 +39,9 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   per-instance stop Event follow the management contract below. The one native
   Scheduled Task is only a logon-start request: it is never a
   supervision/readiness authority, never creates `manager=task-scheduler`, and
-  never restarts a Host. `daemon install --autostart` registers it; no other
-  Windows management verb queries it.
+  never restarts a Host. `daemon install --autostart` registers it and
+  `daemon uninstall` queries the exact task; no other Windows management verb
+  (`status`, `start`, `stop`, `restart`, `logs`) queries it.
 - **The installed service definition is the ONLY manager-IO admission.** A
   public cold start first authenticates and reuses a live Host. Only when it
   must start one does it inspect whether THIS Profile has an installed service
@@ -318,8 +319,8 @@ and `restart` retain the full status block; `restart` prefixes it with
 `previous=` and prints the interruption notice. Warm `start` and `install` omit
 fields they did not query; scripts requiring full diagnostics run `status`. An
 `install` reads or authenticates no Host and performs no post-install
-status/manager query; the native adapter owns the real install/reuse and source
-or load verification.
+Host/status/manager query; the native adapter's Task Scheduler registration
+result is the verification it owns (no extra polling).
 
 - **Status is a pure read.** The management command performs no Host
   control-plane mutation: it does not create the profile run directory or a

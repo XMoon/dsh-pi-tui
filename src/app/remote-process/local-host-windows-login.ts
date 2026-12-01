@@ -22,7 +22,7 @@
 
 import { execFile } from 'node:child_process'
 import { lstatSync, realpathSync } from 'node:fs'
-import { isAbsolute, dirname, join, sep } from 'node:path'
+import { isAbsolute, dirname, join, posix, sep } from 'node:path'
 import { installedDshManifest, readManifestObject } from '../../runtime/native-process/installed-dsh.ts'
 import { win32CurrentTokenSid, win32SystemDirectory } from '../../runtime/native-process/win32.ts'
 import { LocalScopeError, type LocalScopeIdentity } from './local-scope.ts'
@@ -40,6 +40,10 @@ const TASK_STATE_DISABLED = 1
 const TASK_STATE_READY = 3
 /** The exact Task Scheduler COM not-found HRESULT. */
 const TASK_NOT_FOUND_HRESULT = '0x80070002'
+/** The only supported official DSH CLI entry inside the installed package. */
+const OFFICIAL_DSH_BIN = 'lib/bin.js'
+/** Safe operator hint for a possibly-committed uninstall. */
+const WINDOWS_UNINSTALL_UNCERTAIN = 'the Task Scheduler uninstall may already be committed; inspect the native Task Scheduler task before deciding'
 
 /** The structural Profile facts this adapter consumes (never guessed paths). */
 export interface WindowsLoginProfile {
@@ -92,6 +96,7 @@ export type WindowsPowerShellResult =
   | { readonly kind: 'exited'; readonly code: number; readonly stdout: string; readonly stderr: string }
   | { readonly kind: 'timeout' }
   | { readonly kind: 'spawn-error'; readonly error: NodeJS.ErrnoException }
+  | { readonly kind: 'runner-error'; readonly error: NodeJS.ErrnoException }
   | { readonly kind: 'output-overflow' }
 
 /** The narrow injectable system-PowerShell runner (production uses execFile). */
@@ -159,6 +164,7 @@ function ActualHResult($exception) {
   if ($innerHr) { return [ordered]@{ hresult = $innerHr; outerHresult = $outer; innerHresult = $innerHr } }
   return [ordered]@{ hresult = $outer; outerHresult = $outer; innerHresult = $null }
 }
+function Exact([string]$left, [string]$right) { return [string]::Equals($left, $right, [StringComparison]::Ordinal) }
 function Emit($value) { [Console]::Out.Write(($value | ConvertTo-Json -Compress -Depth 8)) }
 function Get-ExactTask([string]$name) {
   try {
@@ -239,6 +245,7 @@ try {
       $committed = $true
       try {
         $registered = $folder.RegisterTaskDefinition([string]$payload.taskName, $definition, 2, $account, $null, 3, $null)
+        Emit ([ordered]@{ kind = 'created'; identity = (Get-Identity $registered) })
       } catch {
         $hr = ActualHResult $_.Exception
         $hresult = $hr.hresult
@@ -252,12 +259,6 @@ try {
         }
         exit 0
       }
-      try {
-        $created = $folder.GetTask([string]$payload.taskName)
-        Emit ([ordered]@{ kind = 'created'; identity = (Get-Identity $created) })
-      } catch {
-        Emit ([ordered]@{ kind = 'uncertain'; phase = 'created-readback'; hresult = (Hex $_.Exception.HResult) })
-      }
     }
     'uninstall' {
       $observed = Get-ExactTask ([string]$payload.taskName)
@@ -267,7 +268,7 @@ try {
         exit 0
       }
       $before = Get-Identity $observed.task
-      $owned = $before.name -eq [string]$payload.taskName -and $before.path -eq ('\' + [string]$payload.taskName) -and $before.description -eq [string]$payload.description -and $before.principalSid -eq $sid
+      $owned = (Exact $before.name ([string]$payload.taskName)) -and (Exact $before.path ('\' + [string]$payload.taskName)) -and (Exact $before.description ([string]$payload.description)) -and (Exact $before.principalSid $sid)
       if (-not $owned) { Emit ([ordered]@{ kind = 'refused'; identity = $before }); exit 0 }
       if ($before.state -ne 1 -and $before.state -ne 3) { Emit ([ordered]@{ kind = 'busy'; identity = $before }); exit 0 }
       $recheck = Get-ExactTask ([string]$payload.taskName)
@@ -277,7 +278,7 @@ try {
         exit 0
       }
       $current = Get-Identity $recheck.task
-      $same = $current.name -eq $before.name -and $current.description -eq $before.description -and $current.principalSid -eq $before.principalSid -and $current.state -eq $before.state
+      $same = (Exact $current.name $before.name) -and (Exact $current.path $before.path) -and (Exact $current.description $before.description) -and (Exact $current.principalSid $before.principalSid) -and ($current.state -eq $before.state)
       if (-not $same) { Emit ([ordered]@{ kind = 'uncertain'; reason = 'changed' }); exit 0 }
       $committed = $true
       try {
@@ -353,7 +354,11 @@ export const runWindowsPowerShell: WindowsPowerShellRunner = async (executable, 
           resolve({ kind: 'exited', code: failure.code, stdout: String(stdout), stderr: String(stderr) })
           return
         }
-        resolve({ kind: 'spawn-error', error: failure })
+        if (typeof failure.code === 'string') {
+          resolve({ kind: 'spawn-error', error: failure })
+          return
+        }
+        resolve({ kind: 'runner-error', error: failure })
         return
       }
       resolve({ kind: 'exited', code: 0, stdout: String(stdout), stderr: String(stderr) })
@@ -400,17 +405,23 @@ function freshFacts(profile: WindowsLoginProfile, scope: LocalScopeIdentity, dep
     throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the installed DSH version does not match the profile')
   }
   const binField = manifest.bin
-  const bin = typeof binField === 'string'
+  const declaredBin = typeof binField === 'string'
     ? binField
     : (binField !== null && typeof binField === 'object' && !Array.isArray(binField)
         && typeof (binField as Record<string, unknown>).dsh === 'string'
       ? (binField as Record<string, string>).dsh
       : undefined)
-  if (bin === undefined || bin === '') {
-    throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the installed DSH manifest has no dsh bin')
+  if (declaredBin === undefined || posix.normalize(declaredBin) !== OFFICIAL_DSH_BIN) {
+    throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the installed DSH manifest does not declare the supported official dsh bin')
   }
-  const cli = absoluteRegularFile(join(dirname(anchor), bin), 'official dsh bin')
-  if (!cli.startsWith(`${dirname(anchor)}${sep}`) && cli !== join(dirname(anchor), bin)) {
+  let packageDir: string
+  try {
+    packageDir = realpathSync.native(dirname(anchor))
+  } catch (error) {
+    throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the installed DSH package directory is unavailable', error)
+  }
+  const cli = absoluteRegularFile(join(packageDir, OFFICIAL_DSH_BIN), 'official dsh bin')
+  if (!cli.startsWith(`${packageDir}${sep}`)) {
     throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the official dsh bin escapes its package')
   }
   const systemPowerShell = absoluteRegularFile(deps.systemPowerShell ?? defaultSystemPowerShell(), 'system Windows PowerShell')
@@ -565,6 +576,7 @@ export async function createWindowsLoginTask(
   } catch {
     return { kind: 'uncertain', reason: 'the Task Scheduler create request could not be confirmed' }
   }
+  if (result.kind === 'spawn-error') return { kind: 'os-failure', reason: 'the Task Scheduler create PowerShell could not be started' }
   const output = parseNativeOutput(result)
   if (output === undefined) return { kind: 'uncertain', reason: 'the Task Scheduler create request could not be confirmed' }
   switch (output.kind) {
@@ -615,10 +627,11 @@ export async function uninstallWindowsLoginTask(
       description,
     }), executable)
   } catch {
-    return { kind: 'uncertain', reason: 'the Task Scheduler uninstall request could not be confirmed' }
+    return { kind: 'uncertain', reason: WINDOWS_UNINSTALL_UNCERTAIN }
   }
+  if (result.kind === 'spawn-error') return { kind: 'os-failure', reason: 'the Task Scheduler uninstall PowerShell could not be started' }
   const output = parseNativeOutput(result)
-  if (output === undefined) return { kind: 'uncertain', reason: 'the Task Scheduler uninstall request could not be confirmed' }
+  if (output === undefined) return { kind: 'uncertain', reason: WINDOWS_UNINSTALL_UNCERTAIN }
   switch (output.kind) {
     case 'absent':
       if (output.hresult !== TASK_NOT_FOUND_HRESULT) {
@@ -628,7 +641,7 @@ export async function uninstallWindowsLoginTask(
     case 'deleted': {
       const identity = parseIdentity(output.identity)
       if (identity === undefined || !isOwnedIdentity(identity, taskName, description, sid)) {
-        return { kind: 'uncertain', reason: 'the deleted Task Scheduler identity could not be confirmed' }
+        return { kind: 'uncertain', reason: WINDOWS_UNINSTALL_UNCERTAIN }
       }
       return { kind: 'deleted' }
     }
@@ -637,7 +650,7 @@ export async function uninstallWindowsLoginTask(
     case 'busy': {
       const identity = parseIdentity(output.identity)
       const state = identity?.state
-      if (state === undefined) return { kind: 'uncertain', reason: 'the busy Task Scheduler state could not be confirmed' }
+      if (state === undefined) return { kind: 'uncertain', reason: WINDOWS_UNINSTALL_UNCERTAIN }
       return { kind: 'busy', state, reason: 'the login task is running or queued; wait for the short action to settle and retry' }
     }
     case 'delete-error': {
@@ -650,16 +663,16 @@ export async function uninstallWindowsLoginTask(
           && (identity.state === TASK_STATE_READY || identity.state === TASK_STATE_DISABLED)) {
           return { kind: 'os-failure', reason: 'the Task Scheduler delete failed and the owned task remains' }
         }
-        return { kind: 'uncertain', reason: 'the Task Scheduler delete result could not be confirmed' }
+        return { kind: 'uncertain', reason: WINDOWS_UNINSTALL_UNCERTAIN }
       }
       if (after !== undefined && after.present === false && after.hresult === TASK_NOT_FOUND_HRESULT) {
         return { kind: 'deleted' }
       }
-      return { kind: 'uncertain', reason: 'the Task Scheduler delete result could not be confirmed' }
+      return { kind: 'uncertain', reason: WINDOWS_UNINSTALL_UNCERTAIN }
     }
     case 'error':
       return { kind: 'os-failure', reason: 'the Task Scheduler uninstall failed' }
     default:
-      return { kind: 'uncertain', reason: 'the Task Scheduler uninstall outcome could not be confirmed' }
+      return { kind: 'uncertain', reason: WINDOWS_UNINSTALL_UNCERTAIN }
   }
 }

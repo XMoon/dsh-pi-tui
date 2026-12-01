@@ -194,6 +194,7 @@ test('inspect distinguishes owned from foreign exact task identities', async t =
   }
   for (const overrides of [
     { description: 'dsh-pi-tui login-only scope=other' },
+    { description: fx.description.replace(/^d/u, 'D') },
     { principalSid: 'S-1-5-21-other' },
     { name: 'other-task' },
     { path: '\\other-task' },
@@ -266,6 +267,23 @@ test('fresh create fails closed before spawning PowerShell when installed facts 
   assert.equal(fake.calls.length, 0, 'invalid fresh facts must not dispatch a native process')
 })
 
+test('fresh create rejects non-official and escaping manifest bins before native dispatch', async t => {
+  const fx = fixture(t)
+  writeFileSync(join(fx.root, 'outside.js'), 'process.exit(0)\n')
+  writeFileSync(join(fx.root, 'dsh', 'lib', 'other.js'), 'process.exit(0)\n')
+  for (const bin of ['lib/other.js', '../outside.js']) {
+    writeFileSync(fx.profile.installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_VERSION, bin: { dsh: bin } }))
+    const fake = deps(fx, [])
+    const result = await createWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    assert.equal(result.kind, 'os-failure', bin)
+    assert.equal(fake.calls.length, 0, `${bin} must not dispatch a native process`)
+  }
+  writeFileSync(fx.profile.installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_VERSION, bin: { dsh: './lib/bin.js' } }))
+  const fake = deps(fx, [exited({ kind: 'created', identity: identity(fx) })])
+  const result = await createWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+  assert.equal(result.kind, 'created', 'an equivalent lexical official bin remains accepted')
+})
+
 test('create reuses an owned existing task, refuses a foreign one, and never updates', async t => {
   const fx = fixture(t)
   {
@@ -297,6 +315,16 @@ test('create reuses an owned existing task, refuses a foreign one, and never upd
     const fake = deps(fx, [{ kind: 'timeout' }])
     const result = await createWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
     assert.equal(result.kind, 'uncertain')
+  }
+  {
+    const fake = deps(fx, [{ kind: 'spawn-error', error: Object.assign(new Error('missing PowerShell'), { code: 'ENOENT' }) }])
+    const result = await createWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    assert.equal(result.kind, 'os-failure', 'a definite no-spawn must be an OS failure')
+  }
+  {
+    const fake = deps(fx, [{ kind: 'runner-error', error: new Error('unknown runner failure') }])
+    const result = await createWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    assert.equal(result.kind, 'uncertain', 'an unclassified runner error is not a known no-spawn')
   }
 })
 
@@ -362,5 +390,22 @@ test('uninstall distinguishes a confirmed removal, a definite delete failure and
     const fake = deps(fx, [{ kind: 'output-overflow' }])
     const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
     assert.equal(result.kind, 'uncertain')
+  }
+  {
+    const fake = deps(fx, [{ kind: 'spawn-error', error: Object.assign(new Error('missing PowerShell'), { code: 'ENOENT' }) }])
+    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    assert.equal(result.kind, 'os-failure', 'a definite no-spawn must be an OS failure')
+  }
+  {
+    const fake = deps(fx, [{ kind: 'timeout' }])
+    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    assert.equal(result.kind, 'uncertain')
+    if (result.kind === 'uncertain') assert.match(result.reason, /native Task Scheduler/u)
+  }
+  {
+    const fake = deps(fx, [{ kind: 'runner-error', error: new Error('unknown runner failure') }])
+    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    assert.equal(result.kind, 'uncertain')
+    if (result.kind === 'uncertain') assert.match(result.reason, /native Task Scheduler/u)
   }
 })
