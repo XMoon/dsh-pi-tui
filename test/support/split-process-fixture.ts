@@ -76,6 +76,8 @@ export interface SplitProcessInstallation {
   workDir: string
   dshHome: string
   profileDir: string
+  /** The installed `@xmoon76/dsh-pi-tui` package root (packed candidate). */
+  profilePackage: string
   entries: { host: string; client: string }
   anchor: string
   base: { cwd: string; env: Record<string, string> }
@@ -100,6 +102,7 @@ export type ProcessHostScenario =
   | 'history-search' | 'history-queue'
   | 'model-defaults' | 'session-policy' | 'session-policy-replay'
   | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
+  | 'web-provider-settings' | 'web-workspace-changes'
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read'
 
@@ -134,6 +137,8 @@ export type ProcessReadAuthorityRequest =
       readonly interruption?: 'caller' | 'carrier'
     }
   | { readonly op: 'answer-continued'; readonly sessionId: string; readonly callId: string }
+  | { readonly op: 'settings-stale-cas'; readonly namespace: 'web' | 'web-deepseek-api' }
+  | { readonly op: 'settings-negative-writes' }
   | {
       readonly op: 'history-search'
       readonly scope: 'all'
@@ -181,6 +186,10 @@ export interface StartProcessHostOptions {
   imageSha256?: string
   commandCancel?: true
   reasoningEffort?: true
+  /** Opt-in only: the isolated Web UI fixture (welcome notice/documents). */
+  webUi?: true | 'fresh'
+  /** Opt-in only: one real duplicate Web Loader owner for the refusal case. */
+  webFault?: 'duplicate-modules'
   /** Opt-in only: enable the official session-query index for this Scene's Host. */
   enableSessionSearch?: true
 }
@@ -208,6 +217,14 @@ export interface SplitProcessHostHandle {
   readonly cancelAgentBarrierPath?: string | null
   readonly imageProbePath?: string | null
   readonly commandCancelReleasePath?: string | null
+  readonly webUi?: 'acknowledged' | 'fresh' | null
+  readonly webFault?: 'duplicate-modules' | null
+  readonly webChangesNonce?: string | null
+  /** Supervisor-captured Host kernel birth, re-verified against the live PID. */
+  readonly hostBirth?: string | null
+  readonly hostStarttime?: string | number | null
+  /** The C1 fixture's official model-request evidence file. */
+  readonly promptEvidencePath?: string | null
   exited: boolean
   exitResult?: { code: number | null; signal: NodeJS.Signals | null }
 }
@@ -739,6 +756,72 @@ export interface DiscoveredHostTerminalFacts {
 
 export type AccountCallbackControl = 'wrong-state' | 'wrong-code'
 
+/** The fixed Worker-selected Web Browser actions (no URL/selector/page). */
+export type WebBrowserAction =
+  | { readonly kind: 'login' }
+  | { readonly kind: 'login-fresh' }
+  | { readonly kind: 'reload' }
+  | { readonly kind: 'new-session'; readonly workspaceId?: string }
+  | { readonly kind: 'workspaces' }
+  | { readonly kind: 'open-session'; readonly sessionId: string }
+  | { readonly kind: 'send-prompt'; readonly text: string }
+  | { readonly kind: 'conversation'; readonly marker: string; readonly required: string[]; readonly minCount?: number }
+  | { readonly kind: 'question-read' }
+  | { readonly kind: 'question-settled'; readonly callId: string }
+  | { readonly kind: 'question-answer'; readonly option: string }
+  | { readonly kind: 'approval-read' }
+  | { readonly kind: 'approval-settled'; readonly approvalId: string }
+  | { readonly kind: 'approval-answer'; readonly button: string }
+  | { readonly kind: 'plugin-inventory' }
+  | { readonly kind: 'message-feedback' }
+  | { readonly kind: 'reference'; readonly sessionId: string; readonly candidateSessionId: string; readonly marker: string }
+  | { readonly kind: 'welcome'; readonly theme?: 'dark' | 'light'; readonly acknowledge?: true }
+  | { readonly kind: 'appearance-theme'; readonly theme: 'dark' | 'light' }
+  | { readonly kind: 'theme-read' }
+  | { readonly kind: 'upload'; readonly file: string; readonly marker: string }
+  | { readonly kind: 'workspace-shell'; readonly marker: string }
+  | { readonly kind: 'changed-files'; readonly sessionId: string }
+  | { readonly kind: 'changed-diff'; readonly sessionId: string; readonly seq: number }
+  | { readonly kind: 'offline'; readonly marks?: { readonly failed: number; readonly console: number } }
+  | { readonly kind: 'session-markdown'; readonly sessionId: string; readonly marker?: string }
+  | { readonly kind: 'old-auth-probe' }
+  | { readonly kind: 'http-negatives' }
+  | { readonly kind: 'authenticated-source-negatives' }
+  | { readonly kind: 'observation-marks' }
+  | { readonly kind: 'observation' }
+  | { readonly kind: 'body-text' }
+  | { readonly kind: 'authenticated-api' }
+  | { readonly kind: 'authenticated-local-host' }
+
+/** The official generated workspace.create result of one qualification Peer. */
+export interface SplitProcessWorkspaceCreateFacts {
+  readonly ok: true
+  readonly created: boolean
+  readonly workspaceId: string
+  readonly workspacePath: string
+  readonly peerPid: number
+}
+
+/** The five real installed Web CLI verbs. */
+export type WebCliVerb = 'status' | 'enable' | 'disable' | 'url' | 'open'
+
+export interface WebCliFacts {
+  verb: WebCliVerb
+  exit: { code: number | null; signal: string | null }
+  stdout: string
+  stderr: string
+  stderrEmpty: boolean
+  stderrCode: string | null
+  facts: Record<string, any>
+  helperEntryId: string
+}
+
+export interface DeclaredWebRow {
+  id: string
+  name: string
+  disabled: boolean
+}
+
 export type AccountBrowserAction =
   | { readonly kind: 'prepare' }
   | { readonly kind: 'complete-oauth'; readonly authorizeUrl: string; readonly holdRequest?: true }
@@ -767,6 +850,18 @@ export interface SplitProcessScene {
   accountObservation(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** Fixed Browser actions; no browser object, selector or arbitrary URL leaves the Worker. */
   accountAction(host: SplitProcessHostHandle, action: AccountBrowserAction): Promise<Record<string, any>>
+  /** Fixed Web Browser actions; no page, URL, token or selector leaves the Worker. */
+  webAction(host: SplitProcessHostHandle, action: WebBrowserAction): Promise<Record<string, any>>
+  /** Adopt one canonical directory through the official generated workspace.create Remote. */
+  workspaceCreate(workspacePath: string): Promise<SplitProcessWorkspaceCreateFacts>
+  /** The installed Web row declaration, never live state. */
+  webDeclaredRows(): Promise<DeclaredWebRow[]>
+  /** Safe authenticated index/graph/SSE facts of the current Host. */
+  webServingFacts(host: SplitProcessHostHandle): Promise<Record<string, any>>
+  /** One real installed `dsh --profile pi-tui web <verb>` run. */
+  webCli(verb: WebCliVerb): Promise<WebCliFacts>
+  /** Fixed anonymous/wrong-source/forged-cookie probes of the Web control route. */
+  webControlNegatives(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** Fixed callback controls against the exact current Host loopback listener. */
   accountCallback(host: SplitProcessHostHandle, control: AccountCallbackControl): Promise<Record<string, any>>
   /** One SIGSTOP of the exact live Host for a one-shot Client carrier gap. */
@@ -1530,6 +1625,8 @@ class ProcessScene implements SplitProcessScene {
       ...(options.imageSha256 === undefined ? {} : { imageSha256: options.imageSha256 }),
       ...(options.commandCancel === undefined ? {} : { commandCancel: options.commandCancel }),
       ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+      ...(options.webUi === undefined ? {} : { webUi: options.webUi }),
+      ...(options.webFault === undefined ? {} : { webFault: options.webFault }),
       ...(options.enableSessionSearch === undefined ? {} : { enableSessionSearch: options.enableSessionSearch }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
@@ -1555,6 +1652,12 @@ class ProcessScene implements SplitProcessScene {
       cancelAgentBarrierPath: payload.cancelAgentBarrierPath ?? null,
       imageProbePath: payload.imageProbePath ?? null,
       commandCancelReleasePath: payload.commandCancelReleasePath ?? null,
+      webUi: payload.webUi ?? null,
+      webFault: payload.webFault ?? null,
+      webChangesNonce: payload.webChangesNonce ?? null,
+      hostBirth: payload.hostBirth ?? null,
+      hostStarttime: payload.hostStarttime ?? null,
+      promptEvidencePath: payload.promptEvidencePath ?? null,
       exited: false,
     }
     return host
@@ -1768,6 +1871,34 @@ class ProcessScene implements SplitProcessScene {
   async accountAction(host: SplitProcessHostHandle, action: AccountBrowserAction): Promise<Record<string, any>> {
     assert(!host.exited, `Host ${host.hostId} is not alive`)
     return await this.request('ACCOUNT_BROWSER_ACTION', { hostId: host.hostId, action }, 180_000)
+  }
+
+  async webAction(host: SplitProcessHostHandle, action: WebBrowserAction): Promise<Record<string, any>> {
+    assert(!host.exited || action.kind === 'offline', `Host ${host.hostId} is not alive`)
+    return await this.request('WEB_BROWSER_ACTION', { hostId: host.hostId, action }, 300_000)
+  }
+
+  async workspaceCreate(workspacePath: string): Promise<SplitProcessWorkspaceCreateFacts> {
+    return await this.request('WORKSPACE_CREATE', { workspacePath }, 240_000) as SplitProcessWorkspaceCreateFacts
+  }
+
+  async webDeclaredRows(): Promise<DeclaredWebRow[]> {
+    const payload = await this.request('WEB_DECLARED_ROWS', {}, 60_000)
+    return payload.rows as DeclaredWebRow[]
+  }
+
+  async webServingFacts(host: SplitProcessHostHandle): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('WEB_SERVING_FACTS', { hostId: host.hostId }, 120_000)
+  }
+
+  async webCli(verb: WebCliVerb): Promise<WebCliFacts> {
+    return await this.request('WEB_CLI', { verb }, 300_000) as WebCliFacts
+  }
+
+  async webControlNegatives(host: SplitProcessHostHandle): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('WEB_CONTROL_NEGATIVES', { hostId: host.hostId }, 120_000)
   }
 
   async accountCallback(host: SplitProcessHostHandle, control: AccountCallbackControl): Promise<Record<string, any>> {
@@ -2107,6 +2238,33 @@ export async function keepAndDisconnect(client: SplitProcessClient, label: strin
       throw new Error(`${label}: ${owner} owner remains (${String(inventory.owners?.[owner])})`)
     }
   }
+}
+
+/**
+ * Fingerprint the real protected Host owners through their declared
+ * `ownerEntries` ids and the live `entries` fiber UIDs. Owner entries are the
+ * Host authority; package-name guesses and tolerant nulls are never accepted.
+ */
+export const PROTECTED_OWNER_KEYS = [
+  'connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController',
+  'sessionController', 'fileUpload', 'settingsController', 'typertGateway',
+  'jobController', 'piTuiHostRuntime', 'cordisInspectProviders',
+] as const
+
+export function protectedOwnerFingerprint(status: Record<string, any>): string {
+  const owners = status.ownerEntries ?? {}
+  const entries = status.entries ?? []
+  return JSON.stringify(PROTECTED_OWNER_KEYS.map(key => {
+    const ownerIds = owners[key]
+    if (!Array.isArray(ownerIds) || ownerIds.length === 0) {
+      throw new Error(`the Host exposes no protected owner ${key}`)
+    }
+    const live = ownerIds.map((id: unknown) => entries.find((entry: Record<string, any>) => entry.id === id))
+    if (live.some(entry => entry === undefined) || live.some(entry => !Number.isInteger(entry.fiberUid))) {
+      throw new Error(`the protected owner ${key} has no live entry with a fiber UID`)
+    }
+    return [key, ownerIds, live.map(entry => entry.fiberUid)]
+  }))
 }
 
 export type { SessionEvent }

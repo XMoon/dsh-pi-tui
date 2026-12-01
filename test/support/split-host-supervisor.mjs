@@ -27,6 +27,7 @@ import { spawn, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { request as httpRequest } from 'node:http'
 import { userInfo } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -69,6 +70,14 @@ import {
   assertKernelGroupSignalOwnership,
   kernelGroupLiveMemberPids,
 } from './split-kernel-group-ownership.mjs'
+import {
+  PR_A_WELCOME_NOTICE_VERSION,
+  readDeclaredWebRows,
+  readHostWebIndex,
+  sseProbe,
+} from '../../scripts/smoke/split-process/web-helpers.mjs'
+import { fetchStatus } from '../../scripts/lib/split-smoke-processes.mjs'
+import { withInvalidSignature } from '../../scripts/lib/split-smoke-cookie.mjs'
 
 const SUPERVISOR_STARTED_AT = new Date().toISOString()
 const HOST_READY_TIMEOUT_MS = 180_000
@@ -196,7 +205,9 @@ let readJsonFile
 let processC1Work
 let processC1WorkKind
 let processBrowserIntent = false
-let accountAdmissionOpen = true
+let browserAdmissionOpen = true
+let browserModule
+let browserResource
 let accountBrowserModule
 let accountPlatform
 let accountPlatformPatchText
@@ -206,6 +217,12 @@ let accountSettlementPromise
 let accountSettlementFailure
 let accountBrowserClosedPromise
 let releaseAccountBrowserClosed
+let webBrowserModule
+let webBrowser
+let webUiMode
+let webUploadRoot
+let webWorkspaceRoot
+let webCliOpener
 const SUPERVISOR_DIR = fileURLToPath(new URL('.', import.meta.url))
 const PROCESS_PTY_OWNER = fileURLToPath(new URL('./split-process-pty-owner.mjs', import.meta.url))
 const PROCESS_HOST_SCENARIOS = new Set([
@@ -217,6 +234,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'history-search', 'history-queue',
   'model-defaults', 'session-policy', 'session-policy-replay',
   'f7a-authorization', 'f7b-credential-records', 'account-composition',
+  'web-provider-settings', 'web-workspace-changes',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
@@ -631,26 +649,34 @@ function accountBrowserProcessTerminal(pid, birth) {
 
 function accountResourcesPresent() {
   return accountSettlementPromise !== undefined || accountPlatform !== undefined
-    || accountBrowser !== undefined || accountHostHold !== undefined
+    || accountBrowser !== undefined || webBrowser !== undefined || accountHostHold !== undefined
 }
 
 function settleAccountResources(reason, { hostOperations = Promise.resolve(), abnormal = false } = {}) {
   if (accountSettlementPromise !== undefined) return accountSettlementPromise
   if (!accountResourcesPresent()) return Promise.resolve()
-  accountAdmissionOpen = false
+  browserAdmissionOpen = false
   accountBrowserClosedPromise = new Promise(resolve => { releaseAccountBrowserClosed = resolve })
   accountSettlementPromise = (async () => {
-    let browser
+    let account
+    let web
     let platform
     try {
       await releaseAccountHostHold(`account-settle:${reason}`)
       writeReceipt({ accountHostHold: null })
       if (accountBrowser !== undefined) {
-        browser = accountBrowser
-        await browser.close({ abnormal })
+        account = accountBrowser
+        await account.close({ abnormal })
         accountBrowser = undefined
-        writeReceipt({ accountBrowser: { ...(receipt.accountBrowser ?? {}), ...browser.observation() } })
+        writeReceipt({ accountBrowser: { ...(receipt.accountBrowser ?? {}), ...account.observation() } })
         appendNote('account-browser-closed', { reason: `account-settle:${reason}` })
+      }
+      if (webBrowser !== undefined) {
+        web = webBrowser
+        await web.close({ abnormal })
+        webBrowser = undefined
+        writeReceipt({ webBrowser: { ...(receipt.webBrowser ?? {}), ...web.observation() } })
+        appendNote('web-browser-closed', { reason: `account-settle:${reason}` })
       }
     } catch (error) {
       accountSettlementFailure = accountSettlementFailure ?? error
@@ -664,8 +690,8 @@ function settleAccountResources(reason, { hostOperations = Promise.resolve(), ab
         accountPlatform = undefined
         writeReceipt({
           accountPlatform: platform.observation(),
-          ...(browser === undefined ? {} : {
-            accountBrowser: { ...(receipt.accountBrowser ?? {}), ...browser.observation(), platform: platform.observation() },
+          ...(account === undefined ? {} : {
+            accountBrowser: { ...(receipt.accountBrowser ?? {}), ...account.observation(), platform: platform.observation() },
           }),
         })
         appendNote('account-platform-closed', { reason: `account-settle:${reason}` })
@@ -673,12 +699,16 @@ function settleAccountResources(reason, { hostOperations = Promise.resolve(), ab
     } catch (error) {
       accountSettlementFailure = accountSettlementFailure ?? error
     }
-    const browserFacts = browser?.observation()
+    const accountFacts = account?.observation()
+    const webFacts = web?.observation()
     const platformFacts = platform?.observation()
-    if (browserFacts !== undefined || platformFacts !== undefined) {
+    if (accountFacts !== undefined || webFacts !== undefined || platformFacts !== undefined) {
       writeReceipt({
-        ...(browserFacts === undefined ? {} : {
-          accountBrowser: { ...(receipt.accountBrowser ?? {}), ...browserFacts },
+        ...(accountFacts === undefined ? {} : {
+          accountBrowser: { ...(receipt.accountBrowser ?? {}), ...accountFacts },
+        }),
+        ...(webFacts === undefined ? {} : {
+          webBrowser: { ...(receipt.webBrowser ?? {}), ...webFacts },
         }),
         ...(platformFacts === undefined ? {} : {
           accountPlatform: { ...(receipt.accountPlatform ?? {}), ...platformFacts },
@@ -3911,6 +3941,7 @@ function publicInstallation(installation) {
     workDir: installation.workDir,
     dshHome: installation.dshHome,
     profileDir: installation.profileDir,
+    profilePackage: installation.profilePackage,
     entries: installation.entries,
     anchor: installation.anchor,
     base: installation.base,
@@ -4042,6 +4073,8 @@ async function handleBootstrapProcess(message) {
   if (processBrowserIntent) {
     accountBrowserModule = await import(pathToFileURL(join(SUPERVISOR_DIR, 'split-process-account-browser.mjs')).href)
     accountBrowserModule.assertAccountBrowserInput()
+    browserModule = await import(pathToFileURL(join(SUPERVISOR_DIR, 'split-process-browser.mjs')).href)
+    webBrowserModule = await import(pathToFileURL(join(SUPERVISOR_DIR, 'split-process-web-browser.mjs')).href)
   }
   // The resource owner mirrors the Worker wrapper's canonical-input contract: a
   // symlink alias is refused BEFORE any receipt, root or install exists. The
@@ -4814,6 +4847,21 @@ async function handleStartHost(message) {
   }
   if (activeHost !== undefined) throw new Error('START_HOST: one active Host per scene is supported')
   if (scene.kind === 'process') assertNoBootstrapCliPatch('START_HOST')
+  if (message.webUi !== undefined && message.webUi !== true && message.webUi !== 'fresh') {
+    throw codedInputError('INPUT_WEB_UI_MODE', 'START_HOST: webUi must be omitted, true or fresh')
+  }
+  if (message.webFault !== undefined && message.webFault !== 'duplicate-modules') {
+    throw codedInputError('INPUT_WEB_FAULT', 'START_HOST: webFault must be omitted or duplicate-modules')
+  }
+  if (scene.kind !== 'process' && (message.webUi !== undefined || message.webFault !== undefined)) {
+    throw new Error('START_HOST: only a process Scene accepts the Web UI fixture')
+  }
+  webUiMode = message.webUi === undefined
+    ? undefined
+    : message.webUi === 'fresh' ? 'fresh' : 'acknowledged'
+  if (webUiMode !== undefined && scene.kind === 'process' && !processBrowserIntent && webUiMode === 'fresh') {
+    throw new Error('START_HOST: a fresh Web Welcome requires the Scene Browser intent')
+  }
   if (scene.kind !== 'process' && message.crashSignal !== undefined) {
     throw new Error('START_HOST: only a process Scene accepts a declared Host crash signal')
   }
@@ -4844,6 +4892,8 @@ async function handleStartHost(message) {
   let cancelAgentBarrierPath
   let imageProbePath
   let commandCancelReleasePath
+  let webChangesNonce
+  const webFault = message.webFault
   if (scene.kind === 'process') {
     scenario = message.scenario
     crashSignal = message.crashSignal
@@ -5046,7 +5096,9 @@ async function handleStartHost(message) {
             ? 'history-extra'
             : scenario === 'model-defaults'
               ? 'model-defaults'
-              : 'default'
+              : scenario === 'web-provider-settings'
+                ? 'web-settings-probe'
+                : 'default'
       if (processC1Work !== undefined && processC1WorkKind !== fixtureKind) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST fixture options (${fixtureKind}) conflict with earlier Host workload (${String(processC1WorkKind)})`)
       }
@@ -5059,11 +5111,13 @@ async function handleStartHost(message) {
               ? { historyExtra: true }
               : fixtureKind === 'model-defaults'
                 ? { keepBaseDefaultModel: true }
-                : scenario === 'f7a-authorization' || scenario === 'f7b-credential-records'
-                  ? { officialAuthorization: true, officialCredentials: true }
-                  : message.enableSessionSearch === true
-                    ? { enableSessionSearch: true }
-                    : {}
+                : fixtureKind === 'web-settings-probe'
+                  ? { webSettingsProbe: true }
+                  : scenario === 'f7a-authorization' || scenario === 'f7b-credential-records'
+                    ? { officialAuthorization: true, officialCredentials: true }
+                    : message.enableSessionSearch === true
+                      ? { enableSessionSearch: true }
+                      : {}
         processC1Work = writeC1WorkFixture(scene.installation.profileDir, scene.workDir, fixtureOptions)
         processC1WorkKind = fixtureKind
       }
@@ -5088,7 +5142,9 @@ async function handleStartHost(message) {
                   ? 'session-policy-f8'
                   : scenario === 'session-policy-replay'
                     ? 'session-policy-f8-replay'
-                    : scenario
+                    : scenario === 'web-provider-settings'
+                      ? 'web-settings-f3'
+                      : scenario
       if (accountPatchPath === undefined) {
         env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.patchPath
       } else {
@@ -5098,6 +5154,21 @@ async function handleStartHost(message) {
       }
       env.C1_SCENARIO = c1Selector
       env.C1_WORK_ROOT = workloadRoot
+      // The C1 workload owns the same official model-request evidence sink the
+      // offline surface fixture created for the Scene. Keep that Scene input
+      // when the C1 fixture has no per-workload path of its own.
+      env.SPLIT_PROCESS_PROMPT_EVIDENCE = processC1Work.promptEvidencePath ?? env.SPLIT_PROCESS_PROMPT_EVIDENCE
+      if (scenario === 'web-provider-settings') {
+        // The fixture seeds the official rc.2 sections and stores the unique
+        // non-functional credential through the official services. The endpoint
+        // is a loopback-only sentinel; no search request is ever made.
+        env.C1_F3_BASE_URL = 'http://web-user:web-masked@127.0.0.1:9/v1/web-search?token=web-query'
+        env.C1_F3_SECRET = `sk-web-sentinel-${randomUUID()}`
+      }
+      if (scenario === 'web-workspace-changes') {
+        webChangesNonce = `web-${randomUUID().slice(0, 8)}`
+        env.C1_CHANGES_NONCE = webChangesNonce
+      }
       if (scenario === 'model-defaults') {
         env.C1_EXTRA_MODEL = 'c1-pro'
       }
@@ -5221,6 +5292,42 @@ async function handleStartHost(message) {
         env.C1_CANCEL_AGENT = cancelAgentBarrierPath
       }
     }
+    if (webUiMode !== undefined) {
+      // The isolated Web fixture facts the official Browser needs: the
+      // first-run notice acknowledgement (except the fresh-Welcome case) and
+      // the Workspace Controller's private Documents override. Neither enables
+      // a Web row, seeds the auto-start preference or writes a user Welcome.
+      const basePatch = env.SPLIT_PROCESS_EXTRA_PATCH
+      const rows = []
+      if (basePatch !== undefined) rows.push(readFileSync(basePatch, 'utf8').trimEnd())
+      if (webUiMode !== 'fresh') {
+        rows.push(
+          '- id: ui-settings-general',
+          '  config:',
+          `    welcomeNoticeVersion: '${PR_A_WELCOME_NOTICE_VERSION}'`,
+        )
+      }
+      const documentsDirectory = join(workRoot, 'documents')
+      mkdirSync(documentsDirectory, { recursive: true, mode: 0o700 })
+      rows.push(
+        '- id: workspace-controller',
+        '  config:',
+        `    documentsDirectory: '${documentsDirectory}'`,
+      )
+      const webUiPatchPath = join(workRoot, 'web-ui-fixture.patch.yml')
+      writeFileSync(webUiPatchPath, `${rows.join('\n')}\n`, { mode: 0o600 })
+      env.SPLIT_PROCESS_EXTRA_PATCH = webUiPatchPath
+    }
+    if (webFault === 'duplicate-modules') {
+      // One real second Loader owner for the official client-modules package.
+      // The Web roster's official singleton admission must refuse the enable and
+      // withdraw whatever it mounted; no production service is patched.
+      const basePatch = env.SPLIT_PROCESS_EXTRA_PATCH
+      const base = basePatch === undefined ? '' : `${readFileSync(basePatch, 'utf8').trimEnd()}\n`
+      const faultPatchPath = join(workRoot, 'web-duplicate-modules.patch.yml')
+      writeFileSync(faultPatchPath, `${base}- insert:\n    - id: modules-duplicate\n      name: '@deepseek-ai/dsh-client-modules'\n      disabled: true\n`, { mode: 0o600 })
+      env.SPLIT_PROCESS_EXTRA_PATCH = faultPatchPath
+    }
     if (accountPatchPath !== undefined && env.SPLIT_PROCESS_EXTRA_PATCH !== accountPatchPath) {
       const basePatch = readFileSync(env.SPLIT_PROCESS_EXTRA_PATCH, 'utf8').trimEnd()
       writeFileSync(accountPatchPath, `${basePatch}\n${accountPlatformPatchText}`, { mode: 0o600 })
@@ -5317,6 +5424,9 @@ async function handleStartHost(message) {
     cancelAgentBarrierPath,
     imageProbePath,
     commandCancelReleasePath,
+    webUi: webUiMode ?? null,
+    webFault: webFault ?? null,
+    webChangesNonce,
     child,
     records,
     workRoot,
@@ -5465,6 +5575,14 @@ async function handleStartHost(message) {
     cancelAgentBarrierPath: handle.cancelAgentBarrierPath ?? null,
     imageProbePath: handle.imageProbePath ?? null,
     commandCancelReleasePath: handle.commandCancelReleasePath ?? null,
+    webUi: handle.webUi ?? null,
+    webFault: handle.webFault ?? null,
+    webChangesNonce: handle.webChangesNonce ?? null,
+    hostBirth: handle.birth ?? null,
+    hostStarttime: handle.starttime ?? null,
+    promptEvidencePath: typeof env?.SPLIT_PROCESS_PROMPT_EVIDENCE === 'string'
+      ? env.SPLIT_PROCESS_PROMPT_EVIDENCE
+      : null,
     buildId: handle.buildId,
     scopeId: expectedScopeId,
     pgid: hostPgid(handle),
@@ -5498,7 +5616,7 @@ async function handleHostStatus(message) {
 
 function requireAccountSceneHost(message, label) {
   requireProcessScene(label)
-  if (!accountAdmissionOpen) throw new Error(`${label}: Account resource admission is closed`)
+  if (!browserAdmissionOpen) throw new Error(`${label}: Browser resource admission is closed`)
   const handle = activeHost
   if (handle === undefined || handle.hostId !== message.hostId) throw new Error(`${label}: unknown hostId`)
   if (handle.exited) throw new Error(`${label}: Host already exited`)
@@ -5507,13 +5625,12 @@ function requireAccountSceneHost(message, label) {
 }
 
 function accountBrowserOwner() {
-  if (!accountAdmissionOpen) throw new Error('ACCOUNT_BROWSER_ACTION: Account resource admission is closed')
+  if (!browserAdmissionOpen) throw new Error('ACCOUNT_BROWSER_ACTION: Browser resource admission is closed')
   if (accountBrowser === undefined) {
     if (accountBrowserModule === undefined) throw new Error('ACCOUNT_BROWSER_ACTION: the Browser owner module is not loaded')
     accountBrowser = accountBrowserModule.createAccountBrowser({
       platform: accountPlatform,
-      captureKernelIdentity: pid => workerKernelBirth(pid) ?? null,
-      browserProcessTerminal: accountBrowserProcessTerminal,
+      browser: sharedBrowserResource(),
       onCheckpoint: (point, detail) => {
         appendNote(point, { ...detail, workerPid: receipt.worker?.pid, workerPpid: receipt.worker?.ppid, workerBirth: receipt.worker?.birth })
         writeReceipt({ accountBrowser: { ...(receipt.accountBrowser ?? {}), point, ...detail, ...accountBrowser?.observation(), workerPid: receipt.worker?.pid } })
@@ -5563,6 +5680,610 @@ async function handleAccountBrowserAction(message) {
     return await accountBrowserOwner().readWebAccountMenu(authenticated.href)
   }
   throw new Error(`ACCOUNT_BROWSER_ACTION: unsupported action ${JSON.stringify(action.kind)}`)
+}
+
+/**
+ * The ONE shared Browser resource of this Supervisor. Account and Web are
+ * consumers of the same launch/connection/context/close ownership; the
+ * Supervisor never lets either consumer create a second Chromium world.
+ */
+function sharedBrowserResource() {
+  if (browserResource === undefined) {
+    if (browserModule === undefined) throw new Error('the shared Browser module is not loaded')
+    browserResource = browserModule.createBrowserResource({
+      checkpointPrefix: 'process-browser',
+      captureKernelIdentity: pid => workerKernelBirth(pid) ?? null,
+      browserProcessTerminal: accountBrowserProcessTerminal,
+      onCheckpoint: (point, detail) => publishSharedBrowserCheckpoint(point, detail),
+    })
+  }
+  return browserResource
+}
+
+/** Publish one shared-resource checkpoint under the ACTIVE consumer's receipt. */
+function publishSharedBrowserCheckpoint(point, detail) {
+  const suffix = point.startsWith('process-browser')
+    ? point.slice('process-browser'.length)
+    : `-${point}`
+  const worker = {
+    workerPid: receipt.worker?.pid,
+    workerPpid: receipt.worker?.ppid,
+    workerBirth: receipt.worker?.birth,
+  }
+  if (accountBrowser !== undefined) {
+    const mapped = `account-browser${suffix}`
+    appendNote(mapped, { ...detail, ...worker })
+    writeReceipt({
+      accountBrowser: {
+        ...(receipt.accountBrowser ?? {}),
+        point: mapped,
+        ...detail,
+        ...accountBrowser.observation(),
+        workerPid: receipt.worker?.pid,
+      },
+    })
+    return
+  }
+  if (webBrowser !== undefined) {
+    const mapped = `web-browser${suffix}`
+    appendNote(mapped, { ...detail, ...worker })
+    writeReceipt({
+      webBrowser: {
+        ...(receipt.webBrowser ?? {}),
+        point: mapped,
+        ...detail,
+        ...webBrowser.observation(),
+        workerPid: receipt.worker?.pid,
+      },
+    })
+    return
+  }
+  appendNote(point, { ...detail, ...worker })
+}
+
+function requireWebSceneHost(message, label) {
+  requireProcessScene(label)
+  if (!browserAdmissionOpen) throw new Error(`${label}: Browser resource admission is closed`)
+  const handle = activeHost
+  if (handle === undefined || handle.hostId !== message.hostId) throw new Error(`${label}: unknown hostId`)
+  if (handle.exited) throw new Error(`${label}: Host already exited`)
+  return handle
+}
+
+/**
+ * The current Host's official launch material. The raw token never leaves this
+ * function's caller; the Web consumer receives only the index URL it must
+ * navigate to, and no Worker payload ever carries it.
+ */
+function webHostAccess(handle = activeHost) {
+  requireProcessScene('WEB_HOST_ACCESS')
+  if (handle === undefined || handle.exited) throw new Error('WEB_HOST_ACCESS: no live Host')
+  const scopeId = handle.ready?.localHost?.scopeId ?? processScope?.scopeId
+  if (typeof scopeId !== 'string' || scopeId === '') throw new Error('WEB_HOST_ACCESS: the Host scope is not recorded')
+  const files = readScopeFiles(scene.installation.dshHome, scopeId)
+  const launch = files.launch
+  const origin = handle.ready?.localHost?.origin
+  if (typeof launch?.connectUrl !== 'string') throw new Error('WEB_HOST_ACCESS: the Host launch material is missing')
+  let connect
+  try {
+    connect = new URL(launch.connectUrl)
+  } catch {
+    throw new Error('WEB_HOST_ACCESS: the Host launch material is unreadable')
+  }
+  if (connect.origin !== origin) throw new Error('WEB_HOST_ACCESS: the launch material does not match the authenticated Host')
+  const token = connect.searchParams.get('token')
+  if (typeof token !== 'string' || token === '') throw new Error('WEB_HOST_ACCESS: the launch material carries no token')
+  const launchUrl = new URL('/', origin)
+  launchUrl.searchParams.set('token', token)
+  return {
+    hostId: handle.hostId,
+    instanceId: handle.ready?.localHost?.instanceId ?? null,
+    origin,
+    launchUrl: launchUrl.href,
+  }
+}
+
+function webBrowserOwner() {
+  if (!browserAdmissionOpen) throw new Error('WEB_BROWSER_ACTION: Browser resource admission is closed')
+  if (!processBrowserIntent) throw new Error('WEB_BROWSER_ACTION: this Scene has no Browser intent')
+  if (webBrowser === undefined) {
+    if (webBrowserModule === undefined) throw new Error('WEB_BROWSER_ACTION: the Web Browser module is not loaded')
+    if (webUploadRoot === undefined) {
+      webUploadRoot = join(scene.workDir, 'web-upload')
+      mkdirSync(webUploadRoot, { recursive: true, mode: 0o700 })
+    }
+    webBrowser = webBrowserModule.createWebBrowser({
+      browser: sharedBrowserResource(),
+      hostAccess: () => webHostAccess(),
+      runRoot: webUploadRoot,
+      onCheckpoint: (point, detail) => {
+        appendNote(point, { ...detail, workerPid: receipt.worker?.pid, workerPpid: receipt.worker?.ppid, workerBirth: receipt.worker?.birth })
+        writeReceipt({ webBrowser: { ...(receipt.webBrowser ?? {}), point, ...detail, ...webBrowser?.observation(), workerPid: receipt.worker?.pid } })
+      },
+    })
+  }
+  return webBrowser
+}
+
+/** The fixed Web Browser action vocabulary and its Worker-supplied fields. */
+const WEB_BROWSER_ACTION_FIELDS = new Map([
+  ['login', new Set()],
+  ['login-fresh', new Set()],
+  ['reload', new Set()],
+  ['new-session', new Set(['workspaceId'])],
+  ['workspaces', new Set()],
+  ['open-session', new Set(['sessionId'])],
+  ['send-prompt', new Set(['text'])],
+  ['conversation', new Set(['marker', 'required', 'minCount'])],
+  ['question-read', new Set()],
+  ['question-settled', new Set(['callId'])],
+  ['question-answer', new Set(['option'])],
+  ['approval-read', new Set()],
+  ['approval-settled', new Set(['approvalId'])],
+  ['approval-answer', new Set(['button'])],
+  ['plugin-inventory', new Set()],
+  ['message-feedback', new Set()],
+  ['reference', new Set(['sessionId', 'candidateSessionId', 'marker'])],
+  ['welcome', new Set(['theme', 'acknowledge'])],
+  ['appearance-theme', new Set(['theme'])],
+  ['theme-read', new Set()],
+  ['upload', new Set(['file', 'marker'])],
+  ['workspace-shell', new Set(['marker'])],
+  ['changed-files', new Set(['sessionId'])],
+  ['changed-diff', new Set(['sessionId', 'seq'])],
+  ['offline', new Set(['marks'])],
+  ['session-markdown', new Set(['sessionId', 'marker'])],
+  ['old-auth-probe', new Set()],
+  ['http-negatives', new Set()],
+  ['authenticated-source-negatives', new Set()],
+  ['observation-marks', new Set()],
+  ['observation', new Set()],
+  ['body-text', new Set()],
+  ['authenticated-api', new Set()],
+  ['authenticated-local-host', new Set()],
+])
+
+function sceneSessionExists(sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return false
+  const root = join(scene.installation.dshHome, 'sessions')
+  if (!existsSync(root)) return false
+  for (const project of readdirSync(root, { withFileTypes: true })) {
+    if (!project.isDirectory()) continue
+    if (existsSync(join(root, project.name, sessionId))) return true
+  }
+  return false
+}
+
+async function handleWebBrowserAction(message) {
+  assertLifecycleOpen('WEB_BROWSER_ACTION')
+  const action = message.action
+  if (action === null || typeof action !== 'object' || Array.isArray(action)) {
+    throw new Error('WEB_BROWSER_ACTION: action must be an object')
+  }
+  const kind = action.kind
+  if (typeof kind !== 'string' || !WEB_BROWSER_ACTION_FIELDS.has(kind)) {
+    throw new Error(`WEB_BROWSER_ACTION: unsupported action ${JSON.stringify(kind)}`)
+  }
+  // `offline` is the one read that survives the observed Host death: it
+  // observes the SAME Browser page already bound to the killed Host. Every
+  // other action requires the live current Host.
+  const crashedOffline = kind === 'offline'
+    && typeof message.hostId === 'string'
+    && hosts.some(handle => handle.hostId === message.hostId && (handle.exited === true || handle.finished === true))
+  if (!crashedOffline) requireWebSceneHost(message, 'WEB_BROWSER_ACTION')
+  const allowed = WEB_BROWSER_ACTION_FIELDS.get(kind)
+  const unexpected = Object.keys(action).filter(key => key !== 'kind' && !allowed.has(key))
+  if (unexpected.length > 0) {
+    throw new Error(`WEB_BROWSER_ACTION: ${kind} rejects fields ${unexpected.join(', ')}`)
+  }
+  if (typeof action.sessionId === 'string' && !sceneSessionExists(action.sessionId)) {
+    throw new Error(`WEB_BROWSER_ACTION: ${kind} names an unknown Scene Session`)
+  }
+  const payload = await webBrowserOwner().action(kind,
+    kind === 'offline' ? { ...action, hostId: message.hostId } : action)
+  return payload
+}
+
+/** The installed candidate's declared Web Loader rows (never live state). */
+async function handleWebDeclaredRows() {
+  requireProcessScene('WEB_DECLARED_ROWS')
+  const rows = readDeclaredWebRows(scene.installation.profilePackage)
+  return { rows: rows.map(row => ({ id: row.id, name: row.name, disabled: row.disabled })) }
+}
+
+/**
+ * The authenticated index / graph / SSE facts of the CURRENT Host. The raw
+ * token and cookie stay inside this function; only statuses and public graph
+ * facts cross the Worker boundary.
+ */
+async function handleWebServingFacts(message) {
+  const handle = requireWebSceneHost(message, 'WEB_SERVING_FACTS')
+  const access = webHostAccess(handle)
+  const files = readScopeFiles(scene.installation.dshHome, handle.ready.localHost.scopeId)
+  const facts = await readHostWebIndex(access.origin, files.launch, 'WEB_SERVING_FACTS')
+  const graph = facts.graph
+  const graphBatches = []
+  if (graph !== undefined && Array.isArray(graph.batches)) {
+    for (const batch of graph.batches) {
+      if (typeof batch?.url !== 'string') continue
+      const response = await fetchStatus(new URL(batch.url, `${access.origin}/`).href)
+      graphBatches.push({ phase: batch.phase ?? null, status: response.status, bytes: response.body.length })
+    }
+  }
+  const unknownPlugin = await fetchStatus(`${access.origin}/plugins/@deepseek-ai/dsh-client-does-not-exist/client.js`)
+  const sse = await sseProbe(access.origin, '/plugins/events')
+  let sseFirst
+  if (sse.chunk !== '') {
+    const data = sse.chunk.split('\n')
+      .filter(line => line.startsWith('data: '))
+      .map(line => line.slice(6))[0]
+    if (data !== undefined) {
+      try {
+        const parsed = JSON.parse(data)
+        sseFirst = { type: parsed.type ?? null, rev: parsed.graph?.rev ?? parsed.rev ?? null }
+      } catch {
+        sseFirst = { type: 'unparsed', rev: null }
+      }
+    }
+  }
+  return {
+    tokenPresent: typeof facts.token === 'string' && facts.token !== '',
+    exchangeStatus: facts.exchange.status,
+    exchangeNoStore: /\bno-store\b/iu.test(facts.exchange.headers.get('cache-control') ?? ''),
+    cookieIssued: facts.cookie !== '',
+    indexStatus: facts.index.status,
+    hasModuleLoader: facts.hasModuleLoader,
+    graphReleaseVersion: graph?.release?.version ?? null,
+    graphRev: graph?.rev ?? null,
+    graphEntries: Array.isArray(graph?.entries) ? graph.entries.length : 0,
+    graphEntryIds: Array.isArray(graph?.entries)
+      ? graph.entries.map(entry => entry?.id).filter(id => typeof id === 'string').slice(0, 300)
+      : [],
+    graphBatches,
+    unknownPluginStatus: unknownPlugin.status,
+    sseStatus: sse.status,
+    sseContentType: sse.contentType,
+    sseFirst: sseFirst ?? null,
+  }
+}
+
+/** The isolated platform opener stub: it records only safe URL-shape facts. */
+function webCliOpenerStub(origin, token) {
+  if (webCliOpener === undefined) {
+    const bin = join(scene.workDir, 'web-cli-bin')
+    mkdirSync(bin, { recursive: true, mode: 0o700 })
+    const log = join(scene.workDir, 'web-cli-opener.json')
+    const name = process.platform === 'darwin' ? 'open' : 'xdg-open'
+    const script = join(bin, name)
+    writeFileSync(script, [
+      '#!/bin/sh',
+      'umask 077',
+      'url="$1"',
+      'origin="$WEB_OPEN_ORIGIN"',
+      'log="$WEB_OPEN_LOG"',
+      'same=0',
+      'token=0',
+      'single=0',
+      'match=0',
+      'case "$url" in',
+      '  "$origin"/\\?token=*) same=1;;',
+      'esac',
+      'case "$url" in',
+      '  *\\?token=*\\&*) single=0;;',
+      '  *\\?token=*) single=1;;',
+      'esac',
+      'case "$url" in',
+      '  *\\?token=*) token=1; got="${url#*\\?token=}"; got="${got%%&*}" ;;',
+      '  *) got="" ;;',
+      'esac',
+      'if [ "$token" = "1" ] && [ "$got" = "$WEB_OPEN_TOKEN" ]; then match=1; fi',
+      'printf \'{"sameOrigin":%s,"token":%s,"tokenMatch":%s,"singleToken":%s}\\n\' "$same" "$token" "$match" "$single" >> "$log"',
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o755 })
+    webCliOpener = { bin, log, name }
+  }
+  // The expected origin/token are per invocation: the current active Host's
+  // own launch material. The token is passed only through the opener's
+  // environment and is never written to a file.
+  return { ...webCliOpener, origin, token }
+}
+
+/** Classify both Web CLI streams and project one safe result. */
+async function projectWebCliStdout(verb, stdout, stderr, access, exit, truncated) {
+  if (truncated) throw new Error(`WEB_CLI_OUTPUT: ${verb} exceeded the bounded capture`)
+  if (/https?:\/\//iu.test(stderr) || /token=/iu.test(stderr) || /cookie=/iu.test(stderr)) {
+    throw new Error('WEB_CLI_STDERR: a Web CLI diagnostic leaked credential material')
+  }
+  const stderrLines = stderr.split('\n').map(line => line.trim()).filter(line => line !== '')
+  if (stderrLines.length > 1) {
+    throw new Error('WEB_CLI_STDERR: the Web CLI wrote more than one diagnostic line')
+  }
+  const codeMatch = stderrLines.length === 0
+    ? null
+    : /^dsh-pi-tui web: ([A-Z_]+): (.+)$/u.exec(stderrLines[0])
+  if (stderrLines.length === 1 && codeMatch === null) {
+    throw new Error('WEB_CLI_STDERR: the Web CLI wrote an unrecognized diagnostic')
+  }
+  const stderrFacts = {
+    stderrEmpty: stderrLines.length === 0,
+    stderrCode: codeMatch?.[1] ?? null,
+    recoveryHint: codeMatch === null ? false : /daemon start/u.test(codeMatch[2]),
+  }
+  const stderrSummary = codeMatch === null ? '' : codeMatch[1]
+  if (exit !== undefined && exit.code !== 0) {
+    // A failed `open` must not have invoked the local opener at all.
+    const openerFacts = verb === 'open' && webCliOpener !== undefined
+      ? {
+          openerInvocations: existsSync(webCliOpener.log)
+            ? readFileSync(webCliOpener.log, 'utf8').split('\n').filter(line => line !== '').length
+            : 0,
+        }
+      : {}
+    if (stdout === '') return { stdout: '', facts: { ...stderrFacts, ...openerFacts }, stderrSummary }
+    if ((verb === 'enable' || verb === 'disable' || verb === 'status')
+      && /^web=(enabled|disabled|changing|unavailable)\n$/u.test(stdout)) {
+      return {
+        stdout,
+        facts: { state: stdout.slice(4, -1), stdoutShape: 'state-line', ...stderrFacts, ...openerFacts },
+        stderrSummary,
+      }
+    }
+    throw new Error(`WEB_CLI_STDOUT: ${verb} wrote an unexpected failure stdout shape (${String(stdout.length)} bytes)`)
+  }
+  if (stderrLines.length > 0) throw new Error('WEB_CLI_STDERR: a successful Web CLI call wrote stderr')
+  if (verb === 'status' || verb === 'enable' || verb === 'disable') {
+    const match = /^web=(enabled|disabled|changing|unavailable)\n$/u.exec(stdout)
+    if (match === null) {
+      throw new Error(`WEB_CLI_STDOUT: ${verb} did not print exactly one state line (${String(stdout.length)} bytes)`)
+    }
+    return { stdout, facts: { state: match[1], stdoutShape: 'state-line', ...stderrFacts }, stderrSummary: '' }
+  }
+  if (verb === 'url') {
+    if (!stdout.endsWith('\n') || stdout.slice(0, -1).includes('\n')) {
+      throw new Error('WEB_CLI_STDOUT: url must print exactly one line')
+    }
+    if (access === undefined) throw new Error('WEB_CLI_STDOUT: url succeeded without a live Host')
+    let url
+    try {
+      url = new URL(stdout.trim())
+    } catch {
+      throw new Error('WEB_CLI_STDOUT: url stdout is not a URL')
+    }
+    if (url.protocol !== 'http:' || url.origin !== access.origin || url.pathname !== '/'
+      || url.username !== '' || url.password !== '' || url.hash !== ''
+      || [...url.searchParams.keys()].length !== 1
+      || url.searchParams.getAll('token').length !== 1
+      || url.searchParams.get('token') === '') {
+      throw new Error('WEB_CLI_STDOUT: url stdout is not one canonical authenticated loopback URL')
+    }
+    const exchange = await fetch(url.href, { redirect: 'manual', cache: 'no-store' })
+    const setCookie = exchange.headers.getSetCookie?.() ?? []
+    const cookie = setCookie[0]?.split(';', 1)[0] ?? ''
+    await exchange.body?.cancel()
+    if (exchange.status !== 303 || cookie === ''
+      || !/\bno-store\b/iu.test(exchange.headers.get('cache-control') ?? '')) {
+      throw new Error('WEB_CLI_STDOUT: the url token exchange did not produce the official cookie')
+    }
+    const index = await fetch(`${access.origin}/`, { headers: { cookie }, redirect: 'manual', cache: 'no-store' })
+    const body = await index.text()
+    if (index.status !== 200 || !body.includes('__ModuleLoader__')) {
+      throw new Error('WEB_CLI_STDOUT: the url cookie did not reach the official Web index')
+    }
+    // The URL is deliberately not returned, retained or written anywhere.
+    return {
+      stdout: '',
+      facts: {
+        urlShape: 'canonical',
+        tokenPresent: true,
+        exchangeStatus: exchange.status,
+        exchangeNoStore: true,
+        cookieIssued: true,
+        indexStatus: index.status,
+        hasModuleLoader: true,
+        ...stderrFacts,
+      },
+      stderrSummary: '',
+    }
+  }
+  if (verb === 'open') {
+    if (stdout !== 'browser=requested\n') {
+      throw new Error('WEB_CLI_STDOUT: open did not print exactly browser=requested')
+    }
+    if (webCliOpener === undefined) throw new Error('WEB_CLI_STDOUT: the opener stub was not installed')
+    // The owned CLI helper has already reached its terminal; the opener's own
+    // complete record is read only now, never during a partial write.
+    const openerDeadline = Date.now() + 5_000
+    let text = ''
+    for (;;) {
+      const current = existsSync(webCliOpener.log) ? readFileSync(webCliOpener.log, 'utf8') : ''
+      if (current.endsWith('\n') && current.trim() !== '') {
+        text = current
+        break
+      }
+      if (Date.now() >= openerDeadline) throw new Error('WEB_CLI_STDOUT: the opener stub was never invoked')
+      await sleep(25)
+    }
+    const invocations = text.split('\n').filter(line => line !== '')
+    if (invocations.length !== 1) {
+      throw new Error(`WEB_CLI_STDOUT: the opener stub ran ${String(invocations.length)} times`)
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(invocations[0])
+    } catch {
+      throw new Error('WEB_CLI_STDOUT: the opener stub wrote an unreadable fact')
+    }
+    if (parsed.sameOrigin !== 1 || parsed.token !== 1 || parsed.tokenMatch !== 1 || parsed.singleToken !== 1) {
+      throw new Error('WEB_CLI_STDOUT: the opener did not receive the current Host canonical token URL')
+    }
+    return {
+      stdout,
+      facts: {
+        openerInvocations: invocations.length,
+        openerSameOrigin: true,
+        openerTokenPresent: true,
+        openerTokenMatch: true,
+        openerSingleToken: true,
+        urlEmitted: false,
+        ...stderrFacts,
+      },
+      stderrSummary: '',
+    }
+  }
+  throw new Error(`WEB_CLI_STDOUT: unsupported verb ${JSON.stringify(verb)}`)
+}
+
+async function handleWebCli(message) {
+  requireProcessScene('WEB_CLI')
+  assertLifecycleOpen('WEB_CLI')
+  const verb = message.verb
+  if (verb !== 'status' && verb !== 'enable' && verb !== 'disable' && verb !== 'url' && verb !== 'open') {
+    throw codedInputError('INPUT_WEB_CLI_VERB', `WEB_CLI: unknown verb ${JSON.stringify(verb)}`)
+  }
+  const handle = activeHost
+  const live = handle !== undefined && !handle.exited
+  const access = live ? webHostAccess(handle) : undefined
+  const openerToken = access === undefined ? undefined : new URL(access.launchUrl).searchParams.get('token') ?? undefined
+  const opener = webCliOpenerStub(access?.origin ?? '', openerToken)
+  const env = {
+    ...scene.installation.base.env,
+    PATH: `${opener.bin}:${scene.installation.base.env.PATH ?? process.env.PATH ?? '/usr/bin:/bin'}`,
+    WEB_OPEN_LOG: opener.log,
+    WEB_OPEN_ORIGIN: access?.origin ?? '',
+    WEB_OPEN_TOKEN: opener.token ?? '',
+  }
+  const handleResult = await runTrackedOnce(
+    scene.installation.dshInvocation,
+    ['--profile', 'pi-tui', 'web', verb],
+    scene.installation.profileDir,
+    env,
+    `installed web CLI ${verb}`,
+    180_000,
+    {
+      projectStdout: async (stdout, exit, meta) =>
+        await projectWebCliStdout(verb, stdout, meta.stderr, access, exit, meta.truncated),
+    },
+  )
+  const projection = handleResult.cliProjection ?? { stdout: '', facts: {} }
+  const facts = projection.facts
+  return {
+    verb,
+    exit: handleResult.terminal.exit,
+    stdout: projection.stdout,
+    stderr: '',
+    stderrEmpty: facts.stderrEmpty === true,
+    stderrCode: facts.stderrCode ?? null,
+    facts,
+    helperEntryId: handleResult.entryId,
+  }
+}
+
+/**
+ * Fixed anonymous / wrong-source / forged-cookie probes against the ONE
+ * Owner-only Web control route. The owner cookie is derived through the real
+ * launch token so a valid-but-wrong-source request is actually authenticated.
+ */
+async function handleWebControlNegatives(message) {
+  const handle = requireWebSceneHost(message, 'WEB_CONTROL_NEGATIVES')
+  const access = webHostAccess(handle)
+  const files = readScopeFiles(scene.installation.dshHome, handle.ready.localHost.scopeId)
+  const connectUrl = new URL(files.launch.connectUrl)
+  connectUrl.searchParams.set('interactions', 'answer')
+  const exchange = await fetch(connectUrl, { redirect: 'manual', cache: 'no-store' })
+  const setCookie = exchange.headers.getSetCookie?.() ?? []
+  const cookie = setCookie[0]?.split(';', 1)[0]?.trim() ?? ''
+  await exchange.body?.cancel()
+  if (exchange.status !== 302 || cookie === '') {
+    throw new Error('WEB_CONTROL_NEGATIVES: the real /connect handshake did not mint an owner cookie')
+  }
+  const forged = withInvalidSignature(cookie)
+  const instanceId = handle.ready?.localHost?.instanceId
+  if (typeof instanceId !== 'string' || instanceId === '') {
+    throw new Error('WEB_CONTROL_NEGATIVES: the Host has no published instance id')
+  }
+  const route = `${access.origin}/api/pi-tui.web-control`
+  const bodyFor = op => JSON.stringify({ schema: 1, instanceId, op })
+  const anonymousGet = await httpStatus(route)
+  const anonymousPost = await httpStatus(route, { 'content-type': 'application/json' }, 'POST', bodyFor('enable'))
+  const forgedGet = await httpStatus(route, { cookie: forged })
+  const forgedEnable = await httpStatus(route, { 'content-type': 'application/json', cookie: forged }, 'POST', bodyFor('enable'))
+  const ownerGet = await rawHttp(route, { cookie })
+  const ownerBody = ownerGet.body
+  let ownerState
+  try {
+    const parsed = JSON.parse(ownerBody)
+    if (parsed?.schema === 1 && parsed.instanceId === instanceId) ownerState = parsed.state
+  } catch {
+    ownerState = undefined
+  }
+  const wrongHost = await httpStatus(route, { cookie, Host: 'wrong-host.example' })
+  const wrongOrigin = await httpStatus(route, { cookie, origin: 'http://wrong-origin.example', 'content-type': 'application/json' }, 'POST', bodyFor('disable'))
+  // A real authenticated request for a FOREIGN Host instance is the legacy
+  // admission negative: it is not a forged cookie and must not dispatch here.
+  const foreignInstance = '22222222-2222-4222-8222-222222222222'
+  const wrongInstance = await httpStatus(route,
+    { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId: foreignInstance, op: 'enable' }))
+  const unknownOp = await httpStatus(route,
+    { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op: 'destroy' }))
+  const extraField = await httpStatus(route,
+    { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op: 'enable', extra: true }))
+  const crossSite = await httpStatus(route, {
+    cookie,
+    'content-type': 'application/json',
+    origin: 'http://evil.example',
+    'sec-fetch-site': 'cross-site',
+  }, 'POST', bodyFor('disable'))
+  return {
+    anonymousGet,
+    anonymousPost,
+    forgedGet,
+    forgedEnable,
+    ownerGet: ownerGet.status,
+    ownerState: ownerState ?? null,
+    wrongHostAuthenticated: wrongHost,
+    wrongOriginAuthenticated: wrongOrigin,
+    wrongInstance,
+    unknownOp,
+    extraField,
+    crossSiteAuthenticated: crossSite,
+  }
+}
+
+/** One bounded raw HTTP status with explicit headers (no Browser API). */
+function httpStatus(url, headers = {}, method = 'GET', body) {
+  return new Promise(resolve => {
+    const request = httpRequest(url, { method, headers, timeout: 10_000 }, response => {
+      response.destroy()
+      resolve(response.statusCode ?? 0)
+    })
+    request.on('timeout', () => { request.destroy(); resolve('timeout') })
+    request.on('error', error => resolve(`refused:${error?.code ?? error?.name ?? 'error'}`))
+    if (body !== undefined) request.write(body)
+    request.end()
+  })
+}
+
+/** One raw HTTP read bounded by a short timeout (body text, no secrets retained). */
+function rawHttp(url, headers = {}, method = 'GET', body) {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(url, { method, headers, timeout: 10_000 }, response => {
+      const chunks = []
+      response.on('data', chunk => { chunks.push(chunk) })
+      response.on('end', () => resolve({
+        status: response.statusCode ?? 0,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }))
+      response.on('error', reject)
+    })
+    request.on('timeout', () => { request.destroy(new Error('WEB_CONTROL_NEGATIVES: request timed out')) })
+    request.on('error', reject)
+    if (body !== undefined) request.write(body)
+    request.end()
+  })
 }
 
 async function handleAccountCallback(message) {
@@ -6535,6 +7256,109 @@ function assertDomainAbsenceClientEntry(label) {
   return { ...scene.installFacts, entries: { ...scene.installFacts.entries, client: actual } }
 }
 
+/**
+ * Adopt ONE existing canonical directory through the official generated
+ * `workspace.create` Remote, using the ordinary registered helper lifecycle
+ * (`qualificationHelpers`) instead of a parallel peer ledger.
+ */
+async function handleWorkspaceCreate(message) {
+  requireProcessScene('WORKSPACE_CREATE')
+  assertLifecycleOpen('WORKSPACE_CREATE')
+  assertNoBootstrapCliPatch('WORKSPACE_CREATE')
+  if (activeHost === undefined || activeHost.exited || activeHost.child.exitCode !== null
+    || activeHost.child.signalCode !== null || activeHost.ready === undefined) {
+    throw new Error('WORKSPACE_CREATE: no live ready Scene Host')
+  }
+  const workspacePath = requireProcessSceneDirectory(message.workspacePath, 'workspacePath')
+  const facts = assertProcessInstalledFacts('WORKSPACE_CREATE')
+  const peerDir = join(scene.workDir, 'peers', `workspace-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`)
+  const home = join(peerDir, 'home')
+  const scratch = join(peerDir, 'scratch')
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  mkdirSync(scratch, { recursive: true, mode: 0o700 })
+  const child = spawn(process.execPath, [facts.entries.client], {
+    cwd: scene.workDir,
+    env: {
+      ...scene.installation.base.env,
+      HOME: home,
+      DSH_PI_TUI_ENTRY_RECORDS: '1',
+      SPLIT_PROCESS_DSH_ANCHOR: scene.installation.anchor,
+      SPLIT_PROCESS_PROFILE: 'pi-tui',
+      SPLIT_PROCESS_CLIENT_MODE: 'peer',
+      SPLIT_PROCESS_SCRATCH: scratch,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: true,
+  })
+  const entryId = `workspace-peer-${String(++qualificationHelperSequence)}-${String(child.pid)}-${String(Date.now())}`
+  const handle = registerHelperHandle({ entryId, kind: 'workspace-peer', label: 'WORKSPACE_CREATE Peer', child, dir: peerDir })
+  const closePeer = async reason => {
+    // The registered close event is the only close authority, including for a
+    // Peer that already exited. Exit codes never substitute for that event.
+    let writeFailure
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`)
+      } catch (error) {
+        writeFailure = error instanceof Error ? error.message : String(error)
+      }
+    }
+    const exit = await waitForEntryClose(handle, `${reason} close`, 30_000)
+    if (writeFailure !== undefined) {
+      throw new Error(`${reason}: the Peer shutdown request failed (${writeFailure})`)
+    }
+    if (exit.code !== 0 || exit.signal !== null) {
+      throw new Error(`${reason}: the Peer did not close cleanly (${JSON.stringify(exit)})`)
+    }
+    await assertHostGroupGone(handle, reason)
+    handle.finished = true
+    handle.terminal = { outcome: 'workspace-peer-closed', exit }
+    syncQualificationHelpersReceipt()
+    return exit
+  }
+  try {
+    const ready = await waitForEntryRecord(handle, { m4a0: 'ready' }, 'the Peer ready', 180_000)
+    if (typeof ready.hostPid !== 'number' || ready.hostPid !== activeHost.child.pid) {
+      throw new Error('WORKSPACE_CREATE: the Peer attached to another Host')
+    }
+    const requestId = `workspace-create-${randomUUID()}`
+    child.stdin.write(`${JSON.stringify({
+      op: 'qualification-workspace-create',
+      requestId,
+      workspacePath,
+    })}\n`)
+    const record = await waitForEntryRecord(handle,
+      { op: 'workspace-create', requestId }, 'the official workspace.create result', 120_000)
+    if (record.ok !== true) {
+      throw new Error(`WORKSPACE_CREATE: the official workspace.create failed: ${JSON.stringify(record.errorCode ?? null)}`)
+    }
+    if (typeof record.workspaceId !== 'string' || record.workspaceId === '') {
+      throw new Error('WORKSPACE_CREATE: the official workspace.create returned no workspace id')
+    }
+    const exit = await closePeer('WORKSPACE_CREATE')
+    return {
+      ok: true,
+      created: record.created === true,
+      workspaceId: record.workspaceId,
+      peerPid: child.pid,
+      peerEntryId: entryId,
+      peerExit: exit,
+      workspacePath,
+    }
+  } catch (error) {
+    let cleanupError
+    try {
+      await terminateOwnedEntry(handle, 'WORKSPACE_CREATE failure')
+    } catch (failure) {
+      cleanupError = failure
+    }
+    if (cleanupError !== undefined) {
+      throw new AggregateError([error, cleanupError], 'WORKSPACE_CREATE failed and its Peer cleanup also failed')
+    }
+    throw error
+  }
+}
+
 async function handleStartProcessClient(message) {
   requireProcessScene('START_PROCESS_CLIENT')
   assertLifecycleOpen('START_PROCESS_CLIENT')
@@ -7441,6 +8265,8 @@ const READ_AUTHORITY_TERMINALS = {
   workspaces: ['workspaces-ended', 'workspaces-failed', 'failed'],
   'directory-browse': ['directory-browse', 'directory-browse-rejected', 'failed'],
   'answer-continued': ['continued-answer', 'failed'],
+  'settings-stale-cas': ['settings-stale-cas', 'failed'],
+  'settings-negative-writes': ['settings-negative-writes', 'failed'],
 }
 const HISTORY_READ_AUTHORITY_TERMINALS = {
   'history-search': ['result', 'failed'],
@@ -7616,6 +8442,8 @@ function handleProcessClientReadAuthority(message) {
     workspaces: ['op', 'window'],
     'directory-browse': ['op', 'target', 'interruption'],
     'answer-continued': ['op', 'sessionId', 'callId'],
+    'settings-stale-cas': ['op', 'namespace'],
+    'settings-negative-writes': ['op'],
   }
   const unexpected = Object.keys(request).filter(key => !allowedFields[op].includes(key))
   if (unexpected.length > 0) {
@@ -7681,6 +8509,13 @@ function handleProcessClientReadAuthority(message) {
       ...(browsePath === undefined ? {} : { path: browsePath }),
       ...(abort === undefined ? {} : { abort }),
     }
+  } else if (op === 'settings-stale-cas') {
+    if (request.namespace !== 'web' && request.namespace !== 'web-deepseek-api') {
+      throw new Error('INPUT_UNQUALIFIED: settings-stale-cas namespace must be web or web-deepseek-api')
+    }
+    payload = { op, namespace: request.namespace }
+  } else if (op === 'settings-negative-writes') {
+    payload = { op }
   } else {
     const { sessionId, callId } = request
     if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200
@@ -11773,6 +12608,7 @@ function entryKindLabel(handle) {
     case 'qualification-client': return 'qualification Client'
     case 'bootstrap-cli': return 'installed CLI'
     case 'identity-witness': return 'identity witness'
+    case 'workspace-peer': return 'workspace Peer'
     default: return 'entry'
   }
 }
@@ -13417,10 +14253,13 @@ function installedChunk(prefix) {
   return join(packageRoot, 'dist', file)
 }
 
-function registerHelperHandle({ entryId, kind, label, child, dir, extra = {} }) {
+function registerHelperHandle({ entryId, kind, label, child, dir, extra = {}, projected = false }) {
   const records = []
   const stderr = { text: '' }
-  if (child.stdout !== null) {
+  // A credential-bearing projected invocation has exactly one reader: the
+  // caller's temporary buffers that feed the safe projector. Its bytes never
+  // enter the helper records or the retained diagnostic text.
+  if (!projected && child.stdout !== null) {
     createInterface({ input: child.stdout }).on('line', line => {
       const trimmed = line.trim()
       if (trimmed === '') return
@@ -13431,7 +14270,7 @@ function registerHelperHandle({ entryId, kind, label, child, dir, extra = {} }) 
       }
     })
   }
-  if (child.stderr !== null) {
+  if (!projected && child.stderr !== null) {
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', chunk => {
       if (stderr.text.length < 64_000) stderr.text += chunk
@@ -13476,7 +14315,7 @@ function registerHelperHandle({ entryId, kind, label, child, dir, extra = {} }) 
   return handle
 }
 
-async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs) {
+async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs, options = {}) {
   const child = spawn(invocation[0], [...invocation.slice(1), ...args], {
     cwd,
     env,
@@ -13484,24 +14323,62 @@ async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs) {
     detached: true,
   })
   const entryId = `installed-cli-${String(++qualificationHelperSequence)}-${String(child.pid)}-${String(Date.now())}`
-  const handle = registerHelperHandle({ entryId, kind: 'bootstrap-cli', label, child, dir: cwd })
-  const output = { stdout: '', stderr: '' }
+  const projected = options.projectStdout !== undefined
+  const handle = registerHelperHandle({ entryId, kind: 'bootstrap-cli', label, child, dir: cwd, projected })
+  const output = { stdout: '', stderr: '', truncated: false }
   child.stdout.setEncoding('utf8')
-  child.stdout.on('data', chunk => { if (output.stdout.length < 64_000) output.stdout += chunk })
+  child.stdout.on('data', chunk => {
+    if (projected) {
+      if (output.stdout.length + chunk.length > 64_000) { output.truncated = true; return }
+      output.stdout += chunk
+      return
+    }
+    if (output.stdout.length < 64_000) output.stdout += chunk
+  })
   child.stderr.setEncoding('utf8')
-  child.stderr.on('data', chunk => { if (output.stderr.length < 64_000) output.stderr += chunk })
+  child.stderr.on('data', chunk => {
+    if (projected) {
+      if (output.stderr.length + chunk.length > 64_000) { output.truncated = true; return }
+      output.stderr += chunk
+      return
+    }
+    if (output.stderr.length < 64_000) output.stderr += chunk
+  })
   const exit = await waitForEntryClose(handle, label, timeoutMs)
-  handle.rawOutput = `${output.stdout}\n${output.stderr}`
+  // A credential-bearing caller projects both streams BEFORE the merged
+  // rawOutput/outputText exists; unrelated callers keep the raw behavior.
+  let safeStdout = output.stdout
+  let projectionFailure
+  if (projected) handle.outputTruncated = output.truncated
+  if (options.projectStdout !== undefined) {
+    try {
+      const projection = await options.projectStdout(output.stdout, exit,
+        { stderr: output.stderr, truncated: output.truncated })
+      if (projection === null || typeof projection !== 'object' || typeof projection.stdout !== 'string') {
+        throw new Error(`${label}: the stdout projector returned no safe projection`)
+      }
+      safeStdout = projection.stdout
+      handle.cliProjection = projection
+    } catch (error) {
+      projectionFailure = error
+    }
+  }
+  // A credential-bearing projection never lets the raw stderr into rawOutput.
+  const stderrForHandle = options.projectStdout !== undefined && projectionFailure === undefined
+    ? String(handle.cliProjection?.stderrSummary ?? '')
+    : output.stderr
+  handle.rawOutput = projectionFailure === undefined ? `${safeStdout}\n${stderrForHandle}` : '<projection-failed>'
   await assertHostGroupGone(handle, label)
   handle.finished = true
   handle.terminal = {
     outcome: 'cli',
     exit: { code: exit.code, signal: exit.signal },
     markers: entryStderrMarkers(handle),
-    stdoutBytes: output.stdout.length,
-    stderrBytes: output.stderr.length,
+    stdoutBytes: projectionFailure === undefined ? safeStdout.length : 0,
+    stderrBytes: projectionFailure === undefined ? stderrForHandle.length : 0,
   }
   syncQualificationHelpersReceipt()
+  if (projectionFailure !== undefined) throw projectionFailure
   return handle
 }
 
@@ -14415,6 +15292,11 @@ async function dispatch(message) {
         if (requestId !== undefined) reply(requestId, payload)
         break
       }
+      case 'WORKSPACE_CREATE': {
+        const payload = await handleWorkspaceCreate(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
       case 'PROCESS_CLIENT_READ_AUTHORITY': {
         const payload = handleProcessClientReadAuthority(message)
         if (requestId !== undefined) reply(requestId, payload)
@@ -14530,6 +15412,31 @@ async function dispatch(message) {
       }
       case 'ACCOUNT_BROWSER_ACTION': {
         const payload = await handleAccountBrowserAction(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'WEB_BROWSER_ACTION': {
+        const payload = await handleWebBrowserAction(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'WEB_SERVING_FACTS': {
+        const payload = await handleWebServingFacts(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'WEB_DECLARED_ROWS': {
+        const payload = await handleWebDeclaredRows()
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'WEB_CLI': {
+        const payload = await handleWebCli(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'WEB_CONTROL_NEGATIVES': {
+        const payload = await handleWebControlNegatives(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }

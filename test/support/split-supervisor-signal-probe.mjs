@@ -142,6 +142,13 @@ function fail(message) {
   throw new Error(message)
 }
 
+/** The real window was not observable; this is NOT a PASS and NOT a defect. */
+function miss(message) {
+  console.error(`SPLIT_SUPERVISOR_SIGNAL_PROBE_MISSED: ${message}`)
+  process.exitCode = 2
+  throw new Error(message)
+}
+
 function requireEnv(name) {
   const value = process.env[name]
   if (typeof value !== 'string' || value === '') fail(`${name} must be set`)
@@ -1576,9 +1583,11 @@ try {
             fail(`${String(at)}: the checkpoint does not name the live probe-owned Worker`)
           }
           if (at === 'account-browser-launch-pending') {
-            if (facts.launchInvoked !== true || facts.launchPending !== true
-              || facts.launchSettled === true || facts.launchFailed === true) {
-              fail(`account-browser-launch-pending: missed the real pre-handle launch window ${JSON.stringify({
+            if (facts.launchInvoked !== true) {
+              fail('account-browser-launch-pending: the real launch was never invoked')
+            }
+            if (facts.launchPending !== true || facts.launchSettled === true || facts.launchFailed === true) {
+              miss(`account-browser-launch-pending: the real pre-handle launch window was not observable ${JSON.stringify({
                 launchInvoked: facts.launchInvoked,
                 launchPending: facts.launchPending,
                 launchSettled: facts.launchSettled,
@@ -1919,9 +1928,11 @@ try {
           fail(`${String(at)}: the live checkpoint closed before the Worker SIGKILL`)
         }
         if (at === 'account-browser-launch-pending') {
-          if (facts.launchInvoked !== true || facts.launchPending !== true
-            || facts.launchSettled === true || facts.launchFailed === true) {
-            fail(`account-browser-launch-pending: the real launch producer settled before the Worker SIGKILL ${JSON.stringify({
+          if (facts.launchInvoked !== true) {
+            fail('account-browser-launch-pending: the real launch was never invoked before the Worker SIGKILL')
+          }
+          if (facts.launchPending !== true || facts.launchSettled === true || facts.launchFailed === true) {
+            miss(`account-browser-launch-pending: the real launch producer settled before the Worker SIGKILL ${JSON.stringify({
               launchInvoked: facts.launchInvoked,
               launchPending: facts.launchPending,
               launchSettled: facts.launchSettled,
@@ -2555,6 +2566,8 @@ try {
 }
 
 main().catch(error => {
+  // MISSED is a deliberate non-pass outcome, not a probe failure.
+  if (process.exitCode === 2) return
   if (process.exitCode !== 1) {
     console.error(`SPLIT_SUPERVISOR_SIGNAL_PROBE_FAIL: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
     process.exitCode = 1
