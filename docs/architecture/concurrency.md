@@ -240,7 +240,12 @@ of admission:
 
 The legacy `SessionTransitionGate.busy` pre-read survives ONLY as the
 attachment-intake UX fence (`sessionTransitionPending()`); no semantic writer
-re-reads it. The live `/preset` swap (the official
+re-reads it. The `/model` open/sessionless-apply admission does NOT read
+`busy`: it uses the COMPLETE navigation-pending observation
+(`gate.pending` — accepted intents held in the pre-gate Workspace preflight
+plus queued/executing tasks — together with `barrier.inTransition`), because an
+accepted sessionless `/new` can be held before the gate ever starts. The live
+`/preset` swap (the official
 `agentPresets.select` blank check + recompose transaction + durable
 `agent-preset/selected` commit) likewise runs INSIDE the transition gate,
 so the captured Session can never be quiesced mid-swap.
@@ -375,12 +380,13 @@ delivery, steer, queue pull-back, `HostCommandPort` submission, shell submit)
 admit through the bound runtime and, once admitted, carry only the
 surface-lifetime fence — an admitted writer is never truncated by a waiting
 transition. Reading `transitionGate.busy` is therefore NOT a writer-admission
-mechanism at all: it has exactly two production UX readers — the
+mechanism at all, and it has exactly ONE production UX reader: the
 attachment-intake fence (`sessionTransitionPending()`,
-`src/tui/commands/artifacts.ts`) and the `/model` open/sessionless-apply
-admission (`src/tui/commands/models.ts`). Neither grants or refuses a write:
-the first refuses to START an intake read, the second refuses to OPEN a picker
-or ARM a sessionless default write. Every semantic
+`src/tui/commands/artifacts.ts`), which refuses to START a read. The `/model`
+open/sessionless-apply admission reads the COMPLETE navigation-pending
+observation (accepted intents, queued/executing tasks and
+`barrier.inTransition`), never `busy` alone; it refuses to OPEN a picker or ARM
+a sessionless default write. Neither grants nor refuses a write. Every semantic
 writer — including the `HostCommandPort` submission — admits only through the
 bound runtime, and a `TransitionInProgressError` raised there is settled as a
 PROVEN pre-dispatch refusal (draft restored + the transition notice), never as

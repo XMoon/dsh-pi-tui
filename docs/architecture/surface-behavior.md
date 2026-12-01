@@ -819,11 +819,13 @@ is NOT a stable sessionless surface. While it is in flight, every Footer/TSP UI
 entry refuses synchronously with one `Preparing session…` notice: no panel, no
 directory read, no queued auto-open. The typed `/model`/`/preset` keep waiting
 for the exact activation settlement. Only a PROVEN `refused` activation may fall
-back to the true sessionless default capability; an `unknown` or
+back to the true sessionless default capability for `/model`; `/preset` keeps
+its own policy. An `unknown` or
 `published-error` settlement must not, because a global-default save cannot
 stand in for an uncertain create. A session transition that is replacing a
-sessionless surface refuses the same UI entry, and a sessionless apply is
-refused before any token/intent/write.
+sessionless surface — including an accepted `/new` still in its pre-gate
+Workspace preflight, before the transition gate starts — refuses the same UI
+entry, and a sessionless apply is refused before any token/intent/write.
 
 Keyboard is a three-zone state machine over the SAME component:
 

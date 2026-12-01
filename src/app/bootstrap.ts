@@ -3366,6 +3366,11 @@ export function applyRunnerWithRuntime(
       session: {
         workspaceNextIntent,
         ensureSession: () => sessionRuntime.ensureSession(),
+        // The COMPLETE navigation-pending observation for UX admission: an
+        // accepted /new still in its pre-gate Workspace resolution, a queued or
+        // executing transition, and an in-transition barrier. `gate.busy`
+        // alone would miss the accepted-intent window.
+        navigationPending: () => ownership.gate.pending || ownership.barrier.inTransition,
         ...(remoteSources === undefined ? {} : {
           activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
           supersedeFirstActivation: (reason) => sessionRuntime.supersedeFirstActivation(reason),

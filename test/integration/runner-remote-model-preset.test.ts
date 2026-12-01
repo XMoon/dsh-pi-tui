@@ -297,8 +297,10 @@ test('a true sessionless Remote default save stays owned while the picker closes
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
   let creates = 0
   let saveCalls = 0
+  let saveSettled = false
   let releaseSave!: () => void
   const heldSave = new Promise<void>((resolve) => { releaseSave = resolve })
+  t.after(() => releaseSave())
   const fixture = await mountRemoteRunner(life, {
     presetId,
     host,
@@ -323,7 +325,11 @@ test('a true sessionless Remote default save stays owned while the picker closes
       models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
         saveCalls += 1
         await heldSave
-        return origSave.call(this, selection)
+        try {
+          return await origSave.call(this, selection)
+        } finally {
+          saveSettled = true
+        }
       }
       life.defer(() => { models.saveDefaultSelection = origSave })
     },
@@ -369,16 +375,88 @@ test('a true sessionless Remote default save stays owned while the picker closes
   // 4. Release the real write; the fresh create then succeeds exactly once, and
   //    a picker left open is retired at that first publication.
   releaseSave()
-  await waitFor('the released default save settles and the directory reconciles', () => saveCalls === 1, 20_000)
+  // `saveCalls === 1` was already true before the release; wait for the REAL
+  // Remote adapter call to settle (it may legitimately return an unsupported
+  // outcome in this fixture — the contract under test is the raw ownership).
+  await waitFor('the released Remote default write settles at the adapter', () => saveSettled, 20_000)
   submit(fixture.runnerApp(), '/model')
   await waitFor('the picker reopens after the save settled', () =>
     plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
   submit(fixture.runnerApp(), '/new')
-  await waitFor('the fresh Session is committed exactly once', () => creates === 1, 25_000)
+  let actualId: string | undefined
+  await waitFor('the fresh Session is published and bound exactly once', () => {
+    const created = host.ctx.sessions.list().map(session => String(session.id)).find(id => !before.has(id))
+    if (created === undefined) return false
+    actualId = created
+    return fixture.aggregate.wire.client.sessions.binding(SessionId(created)) !== undefined
+  }, 25_000)
   await waitFor('the first publication retired the open model picker', () =>
     plain().includes('Smoke Model') === false, 20_000)
+  assert.equal(creates, 1, 'exactly one create was dispatched')
   assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 1)
+  assert.ok(actualId !== undefined)
   assert.equal(saveCalls, 1, 'no automatic retry or extra default write')
+  assert.equal(saveSettled, true, 'the held raw write settled at the real Remote adapter')
+})
+
+test('an existing Session resume while a sessionless default save is held does not consume or wait on that raw write', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'rbs-3-held-resume-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  const seedId = 'rbs-3-held-resume'
+  await host.harness.create(SessionId(seedId), undefined, { cwd: host.anchorDir })
+  let saveCalls = 0
+  let saveSettled = false
+  let releaseSave!: () => void
+  const heldSave = new Promise<void>((resolve) => { releaseSave = resolve })
+  t.after(() => releaseSave())
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId,
+      host,
+      productionSerializer: true,
+      launchWorkspace: launchProof(host.anchorDir),
+      beforeRunnerMount: (_presentation, aggregate) => {
+        const models = aggregate.selected.backend.catalog.models
+        const origSave = models.saveDefaultSelection
+        models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
+          saveCalls += 1
+          await heldSave
+          try {
+            return await origSave.call(this, selection)
+          } finally {
+            saveSettled = true
+          }
+        }
+        life.defer(() => { models.saveDefaultSelection = origSave })
+      },
+    })
+    const plain = (): string => fixture.vt.getViewport().join('\n').replace(/\x1b\[[0-9;]*m/g, '')
+    await waitFor('the sessionless composer is mounted', () => plain().includes('❯'), 20_000)
+    submit(fixture.runnerApp(), '/model')
+    await waitFor('the sessionless picker hydrated', () =>
+      plain().includes('Smoke Model') && plain().includes('Alt Model'), 20_000)
+    fixture.vt.sendInput('\r')
+    await waitFor('the default save is dispatched and pending', () =>
+      plain().includes('Selecting') && plain().includes('Close [Esc]'), 20_000)
+    assert.equal(saveCalls, 1)
+    fixture.vt.sendInput('\x1b')
+    await waitFor('the pending presentation closed', () => plain().includes('Selecting') === false, 20_000)
+
+    // An EXISTING Session resume is independent of the global-default write:
+    // it must open while the raw save is still unsettled.
+    submit(fixture.runnerApp(), `/resume ${seedId}`)
+    await waitFor('the existing Session opens while the default save is still held', () =>
+      fixture.aggregate.wire.client.sessions.binding(SessionId(seedId)) !== undefined, 20_000)
+    assert.equal(saveSettled, false, 'Resume neither consumed nor waited on the raw default write')
+    assert.equal(saveCalls, 1, 'Resume never re-dispatched the held default write')
+    assert.equal(plain().includes('A model default save is still pending'), false,
+      'Resume is not refused by the sessionless default-write barrier')
+    await waitFor('the resumed Session is painted', () => plain().includes('❯'), 20_000)
+  } finally {
+    releaseSave()
+    if (saveCalls > 0) await waitFor('the held save settles during teardown', () => saveSettled, 20_000)
+  }
 })
 
 test('a first input that joins a held default save refuses pre-dispatch, restores the draft, then creates once after release', async (t) => {
@@ -388,8 +466,10 @@ test('a first input that joins a held default save refuses pre-dispatch, restore
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
   let creates = 0
   let saveCalls = 0
+  let saveSettled = false
   let releaseSave!: () => void
   const heldSave = new Promise<void>((resolve) => { releaseSave = resolve })
+  t.after(() => releaseSave())
   const fixture = await mountRemoteRunner(life, {
     presetId,
     host,
@@ -411,7 +491,11 @@ test('a first input that joins a held default save refuses pre-dispatch, restore
       models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
         saveCalls += 1
         await heldSave
-        return origSave.call(this, selection)
+        try {
+          return await origSave.call(this, selection)
+        } finally {
+          saveSettled = true
+        }
       }
       life.defer(() => { models.saveDefaultSelection = origSave })
     },
@@ -444,6 +528,7 @@ test('a first input that joins a held default save refuses pre-dispatch, restore
   assert.equal(plain().includes('Choose a Host workspace'), false, 'the timeout opens no workspace chooser')
 
   releaseSave()
+  await waitFor('the released Remote default write settles at the adapter', () => saveSettled, 20_000)
   app.submitDraft()
   let actualId: string | undefined
   await waitFor('the second input creates one Session and delivers the draft', () => {

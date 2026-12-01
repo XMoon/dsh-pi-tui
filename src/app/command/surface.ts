@@ -359,6 +359,10 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     /** Remote-only (read-only): the ONE first-owner activation is in flight
      *  (including the published-but-not-ready window). Direct composes none. */
     isFirstActivationPending?: TuiCommandRunner['isFirstActivationPending']
+    /** The COMPLETE navigation-pending UX observation (accepted intents,
+     *  queued/executing transitions and the in-transition barrier). Forwarded
+     *  unchanged from the ownership core; never a writer admission. */
+    navigationPending?: TuiCommandRunner['sessionNavigationPending']
     onLiveCatalogApplied?(generation: number, connectionGeneration?: unknown): void
     awaitWorkspacePreflight?(): Promise<void>
     validateAutoWorkspace?(): Promise<boolean>
@@ -1587,6 +1591,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       ...(deps.session.activateFirstSession === undefined ? {} : { activateFirstSession: deps.session.activateFirstSession }),
       ...(deps.session.supersedeFirstActivation === undefined ? {} : { supersedeFirstActivation: deps.session.supersedeFirstActivation }),
       ...(deps.session.isFirstActivationPending === undefined ? {} : { isFirstActivationPending: deps.session.isFirstActivationPending }),
+      ...(deps.session.navigationPending === undefined ? {} : { sessionNavigationPending: deps.session.navigationPending }),
       awaitWorkspacePreflight: deps.session.awaitWorkspacePreflight === undefined
         ? undefined
         : () => deps.session.awaitWorkspacePreflight!(),

@@ -1341,7 +1341,7 @@ function commandOwner(options: {
     trackDefaultWrite() {},
     settleIntent() {},
     ...(options.activationPending === undefined ? {} : { isFirstActivationPending: options.activationPending }),
-    sessionTransitionPending: () => options.transitionPending?.() === true,
+    sessionNavigationPending: () => options.transitionPending?.() === true,
     backendKind: options.backendKind ?? 'direct',
     modelDefaultWritePending: () => options.defaultWritePending?.() === true,
   }

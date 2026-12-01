@@ -61,7 +61,7 @@ type ModelCommandRunner = Pick<
   | 'refreshStandingCatalog'
   | 'refreshStatus'
   | 'sessionBlank'
-  | 'sessionTransitionPending'
+  | 'sessionNavigationPending'
   | 'setDefaultIntent'
   | 'setModelSelectionPending'
   | 'settleIntent'
@@ -187,14 +187,19 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // flight, nor while a session transition is replacing a sessionless
         // surface. The activation fact is the runtime's own synchronous pending
         // owner — never a `Preparing session` string, the Footer model, a
-        // catalog read or the absence of a session id. A transition only
-        // disqualifies a still-sessionless surface (a live picker keeps its
-        // writer-barrier admission). The typed route already waits on the exact
+        // catalog read or the absence of a session id. The transition fact is
+        // the complete navigation observation (accepted intent + queued/
+        // executing task + in-transition barrier); a live picker keeps its
+        // writer-barrier admission. The typed route already waits on the exact
         // activation/transition settlement; this guard is the UI entry's
         // synchronous refusal, stated ONCE and followed by a real re-trigger.
         const activationPending = runner.isFirstActivationPending?.() === true
-        const transitionPending = runner.sessionTransitionPending()
-        if (activationPending || (runner.currentSessionId === undefined && transitionPending)) {
+        // The COMPLETE navigation-pending observation, not the executing-only
+        // gate: an accepted sessionless /new can be held at Workspace resolution
+        // before any transition task starts, and that interval must already
+        // refuse the UI entry. A live picker keeps its writer-barrier admission.
+        const navigationPending = runner.sessionNavigationPending?.() === true
+        if (activationPending || (runner.currentSessionId === undefined && navigationPending)) {
           presentation.notify('Preparing session… — open model selection again when ready', 'info')
           return { kind: 'success' }
         }
@@ -226,7 +231,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           // holds an unsettled raw default write. Refusing never bumps the
           // write token, so an older admitted operation keeps its settlement.
           if (scope.sessionId === undefined) {
-            if (runner.isFirstActivationPending?.() === true || runner.sessionTransitionPending()) {
+            if (runner.isFirstActivationPending?.() === true || runner.sessionNavigationPending?.() === true) {
               presentation.notify('Preparing session… — the default was not saved; try again when ready', 'info')
               closeOwnedPicker()
               return 'cancelled'

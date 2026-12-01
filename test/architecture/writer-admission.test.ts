@@ -676,11 +676,10 @@ function span(source: string, start: string, end: string): string {
   return source.slice(from, to)
 }
 
-test('exit: sessionTransitionPending() is used ONLY by the two sanctioned UX fences', () => {
+test('exit: sessionTransitionPending() is used ONLY by the attachment-intake UX fence', () => {
   const commands = readFileSync(new URL('../../src/commands.ts', import.meta.url), 'utf8')
   // TS1 moved the attachment-intake fence into the artifacts command owner.
   const artifacts = readFileSync(new URL('../../src/tui/commands/artifacts.ts', import.meta.url), 'utf8')
-  const models = readFileSync(new URL('../../src/tui/commands/models.ts', import.meta.url), 'utf8')
   // The /skill semantic write enters through withWriter: no gate.busy re-check.
   const skill = span(commands, 'const loadSkill = async (', '\n  const replaceSkillCommands = ')
   assert.equal(skill.includes('sessionTransitionPending()'), false,
@@ -766,35 +765,16 @@ test('exit: sessionTransitionPending() is used ONLY by the two sanctioned UX fen
   // The lock scans EVERY production source, not just commands.ts (A5b review
   // finding): deriving `all` from the same file as `fenced` made a second
   // caller in any other module invisible. Every occurrence across src/** must
-  // be the three fence checks in the artifacts owner, the ONE interface
-  // declaration in src/commands.ts, and the TWO model-command UI-admission
-  // checks (opener + sessionless apply). Neither is a semantic writer re-check.
+  // be the three fence checks in the artifacts owner plus the ONE interface
+  // declaration in src/commands.ts.
   const sites = productionSources().flatMap(({ rel, source }) =>
     Array.from(source.matchAll(/sessionTransitionPending\(\)/g), () => rel),
   )
   assert.deepEqual(
     sites,
-    [
-      'src/commands.ts',
-      ...Array.from({ length: entryChecks + 1 }, () => 'src/tui/commands/artifacts.ts'),
-      'src/tui/commands/models.ts',
-      'src/tui/commands/models.ts',
-    ],
-    'the artifacts owner holds its entry+helper fences, models.ts holds the opener and sessionless-apply fences, and the only other site is the src/commands.ts interface declaration',
+    ['src/commands.ts', ...Array.from({ length: entryChecks + 1 }, () => 'src/tui/commands/artifacts.ts')],
+    'the artifacts owner holds EXACTLY the entry check plus the helper-body check; the only other site is the interface declaration in src/commands.ts (whole-tree)',
   )
-  // The model command's two reads are UX ADMISSION, not a writer fence: the
-  // opener one precedes any directory read/panel creation, and the apply one
-  // precedes the write token. Assert their positions so a future edit cannot
-  // silently turn either into a post-admission writer re-check.
-  const openerAt = models.indexOf('runner.sessionTransitionPending()')
-  const catalogAt = models.indexOf('const models = runner.catalog.models')
-  assert.ok(openerAt > 0 && catalogAt > openerAt,
-    'the model opener fence must precede the directory read')
-  const applyAt = models.indexOf('const apply = async')
-  const tokenAt = models.indexOf('const token = ++modelOperationToken', applyAt)
-  const applyFenceAt = models.indexOf('runner.sessionTransitionPending()', openerAt + 1)
-  assert.ok(applyAt > 0 && applyFenceAt > applyAt && applyFenceAt < tokenAt,
-    'the sessionless apply fence must precede the operation token')
 })
 
 test('exit: SessionRuntime is the SOLE operation-barrier writer admission owner', () => {

@@ -952,14 +952,23 @@ export interface TuiCommandRunner {  ctx: Context
    */
   openRewindPicker(): void
   /**
-   * The session-transition UX fence: true while a session transition is in
-   * flight (quiesce → commit). It is READ-ONLY presentation admission, never a
-   * writer-admission mechanism: the attachment-intake fence refuses to start a
-   * read, and the shared `/model` admission refuses to open a picker or arm a
-   * sessionless default write. Agent-write entry points admit through the
-   * operation barrier (`withWriter`); no semantic writer re-checks this flag.
+   * The attachment-intake UX fence: true while a session transition is
+   * EXECUTING. It is READ-ONLY presentation admission, never a
+   * writer-admission mechanism: the attachment-intake owner refuses to start a
+   * read. Agent-write entry points admit through the operation barrier
+   * (`withWriter`); no semantic writer re-checks this flag.
    */
   sessionTransitionPending(): boolean
+  /**
+   * The COMPLETE session-navigation pending observation for UX admission:
+   * accepted navigation intents still in their pre-gate Workspace preflight,
+   * queued/executing transition tasks, and an in-transition operation barrier.
+   * The shared `/model` admission uses THIS fact (never `busy` alone): a
+   * sessionless `/new` accepted but still resolving its Workspace must already
+   * refuse the model UI/apply before any global-default write. UX admission
+   * only; no semantic writer consumes it.
+   */
+  sessionNavigationPending?(): boolean
   /**
    * Run one destructive session-transition workflow exclusively through the
    * process-local single-writer gate. Host-owned fork dispatch is intentionally
