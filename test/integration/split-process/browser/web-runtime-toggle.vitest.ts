@@ -24,6 +24,7 @@ import {
   closeWebPage,
   disableWeb,
   enableWeb,
+  leaveToComposer,
   openWebPage,
   waitForFrame,
 } from '../../../support/split-process-web-ui.ts'
@@ -39,14 +40,14 @@ function clientDirectories(scene: SplitProcessScene, label: string): { cwd: stri
 
 async function closeClient(client: SplitProcessClient, label: string): Promise<void> {
   if (client.closed) return
-  // The TUI created its Session through real keys, so the tui-test harness has
-  // no separate active-session handle for `submit`; `/exit` must travel as the
-  // same real editor keys. The Supervisor then owns the normal terminal close.
+  // Return to the real composer seat and clear any draft before submitting
+  // `/exit`; a leftover draft would turn the command into an ordinary prompt.
+  await leaveToComposer(client, `${label} exit`)
+  await client.press('Ctrl+U')
   try {
-    await client.type('/exit')
-    await client.press('Enter')
+    await client.submit('/exit')
   } catch (error) {
-    throw new Error(`${label}: /exit could not be typed: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`${label}: /exit could not be submitted: ${error instanceof Error ? error.message : String(error)}`)
   }
   const deadline = Date.now() + 60_000
   let choiceTaken = false
@@ -141,16 +142,16 @@ test('the live web toggle never cancels a held turn and preserves issued browser
         throw new Error(`${label}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    await step('type /new', () => client!.type('/new'))
-    await step('enter /new', () => client!.press('Enter'))
+    await step('open TUI session', () => client!.submit('/new'))
     const surface = await step('wait TUI session', () => client!.waitForSurfaceStatus(
       status => status.sessionOpen === true && typeof status.openSessionId === 'string',
       'TUI Session', 120_000))
-    await step('type prompt', () => client!.type(marker))
-    await step('enter prompt', () => client!.press('Enter'))
     const sessionId = surface.openSessionId as string
+    // Type the prompt ONLY once the opened Session's real composer seat is
+    // painted; typing into the `/new` transition leaves the draft unsubmitted.
     await waitForFrame(client, frame => frame.includes(sessionId) && /❯/u.test(frame),
       'T3 composer ready', 60_000)
+    await step('submit prompt', () => client!.submit(marker))
     const durableUser = await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(marker),
       'the TUI durable user message', 120_000)
