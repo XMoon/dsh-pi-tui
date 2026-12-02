@@ -320,6 +320,10 @@ test('-c fails closed with one notice when the Host Workspace authority refuses 
     create: async () => { throw new Error('workspace/path-invalid') },
     get: () => undefined,
     list: () => [],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    archiveSession: async () => {},
+    unarchiveSession: async () => {},
   }
   const fixture = await mountCli(life, {
     sessions: [listedSession('/placeholder', 's-anywhere', 4_000)],

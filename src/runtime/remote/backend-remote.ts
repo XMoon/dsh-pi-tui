@@ -41,6 +41,7 @@ import type { DeliveredFileReadPort } from '../deliverables-port.ts'
 import type { WebAccessPort } from '../web-access-port.ts'
 import type { AcpAccessPort } from '../acp-access-port.ts'
 import type { SessionWorkspaceFactsPort } from '../session-workspace-facts-port.ts'
+import type { SessionArchiveMutationPort } from '../session-archive-mutation-port.ts'
 import type { SchedulePort } from '../schedule-port.ts'
 import type { HostDirectoryBrowsePort } from '../host-directory-browse-port.ts'
 import type { SessionPolicyPort } from '../session-policy-port.ts'
@@ -77,6 +78,8 @@ export interface RemoteBackendParts {
   readonly acpAccess: AcpAccessPort
   /** The Remote read-authority adapter (M5-U-A). */
   readonly sessionWorkspaceFacts: SessionWorkspaceFactsPort
+  /** SB-3: the official generated Workspace archive mutation. */
+  readonly sessionArchiveMutation?: SessionArchiveMutationPort
   /** The official generated `schedule` namespace adapter (S5-PR4). */
   readonly schedule: SchedulePort
   /** The official generated `directoryPicker` read adapter (Session Workspace PR1). */

@@ -51,12 +51,11 @@ interface ScriptedHandle extends WorkspaceFactsHandle {
 function scriptedFacts(): ScriptedFacts {
   const handles: ScriptedHandle[] = []
   let follows = 0
-  const state: ScriptedFacts = {
+  const state = {
     handles,
     follows: () => follows,
-    generation: { id: 'gen-1' },
-    generationListeners: new Set(),
-    port: undefined as unknown as SessionWorkspaceFactsPort,
+    generation: { id: 'gen-1' } as object | undefined,
+    generationListeners: new Set<() => void>(),
   }
   const makeHandle = (signal: AbortSignal | undefined): ScriptedHandle => {
     const queue: WorkspaceFactsFrame[] = []
@@ -122,7 +121,7 @@ function scriptedFacts(): ScriptedFacts {
     }
     return handle
   }
-  state.port = {
+  const port: SessionWorkspaceFactsPort = {
     readActivity: async () => [],
     observeActivity: () => ({
       setRoster: () => {},
@@ -145,7 +144,7 @@ function scriptedFacts(): ScriptedFacts {
     },
     connectionGeneration: () => state.generation,
   }
-  return state
+  return { ...state, port }
 }
 
 function startObservation(facts: ScriptedFacts): {

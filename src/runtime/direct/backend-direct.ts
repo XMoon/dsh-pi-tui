@@ -46,6 +46,7 @@ import { createHostShellPathCompletionBridge } from '../remote/pi-tui-host-user-
 import type { WorkingDirectoryServiceLike } from './working-directory-direct.ts'
 import { DirectDeliveredFileReadPort } from './deliverables-direct.ts'
 import { DirectSessionWorkspaceFacts } from './session-workspace-facts-direct.ts'
+import { DirectSessionArchiveMutation } from './session-archive-mutation-direct.ts'
 import { DirectSchedulePort } from './schedule-direct.ts'
 import { DirectHostDirectoryBrowsePort } from './host-directory-browse-direct.ts'
 import { DirectSessionPolicyPort } from './session-policy-direct.ts'
@@ -281,5 +282,7 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
     // and every settlement is generation-bound.
     mcpServers,
     cuaAccess,
+    // SB-3: the official in-process Workspace archive mutation.
+    new DirectSessionArchiveMutation(deps.ctx),
   )
 }

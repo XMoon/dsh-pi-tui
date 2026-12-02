@@ -31,6 +31,7 @@ import type { DeliveredFileReadPort } from './deliverables-port.ts'
 import type { WebAccessPort } from './web-access-port.ts'
 import type { AcpAccessPort } from './acp-access-port.ts'
 import type { SessionWorkspaceFactsPort } from './session-workspace-facts-port.ts'
+import type { SessionArchiveMutationPort } from './session-archive-mutation-port.ts'
 import type { SchedulePort } from './schedule-port.ts'
 import type { HostDirectoryBrowsePort } from './host-directory-browse-port.ts'
 import type { SessionPolicyPort } from './session-policy-port.ts'
@@ -106,6 +107,10 @@ export interface Backend {
    *  the caller's authorized roster plus the ONE official Workspace stream.
    *  Read-only; it owns no writer, store or cross-session cache. */
   readonly sessionWorkspaceFacts: SessionWorkspaceFactsPort
+  /** SB-3: the official Workspace archive/unarchive mutation. A backend that
+   *  cannot prove the mutation contract omits it (the archive action then
+   *  stays unavailable); production Direct and Remote both serve it. */
+  readonly sessionArchiveMutation?: SessionArchiveMutationPort
   /** The Host Schedule management port (S5-PR4): the official Host task
    *  domain with its CAS writes and delivery receipts. Direct forwards to the
    *  in-process service, Remote to the authenticated generated namespace; the
@@ -169,6 +174,7 @@ export function createDirectBackend(
   teamBoard: TeamBoardReadPort,
   mcpServers: McpServerPort,
   cuaAccess: CuaAccessPort,
+  sessionArchiveMutation: SessionArchiveMutationPort,
 ): Backend {
   return {
     kind: 'direct',
@@ -193,6 +199,7 @@ export function createDirectBackend(
     webAccess,
     acpAccess,
     sessionWorkspaceFacts,
+    sessionArchiveMutation,
     schedule,
     hostDirectoryBrowse,
     sessionPolicy,
