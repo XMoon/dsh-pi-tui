@@ -817,8 +817,22 @@ test('an external archive keeps a current draft restricted, then clears and deta
     await clientB.press('Enter')
     await waitFrame(clientB, 'Session archived', 'B archives A\'s current Session', 60_000)
 
-    // The archived current owner stays A while its draft is unresolved; clearing
-    // the draft is the content-disposition edge that re-proves live→none.
+    // The archived current owner stays A while its draft is unresolved.
+    const restricted = await clientA.text()
+    expect(restricted.includes('keep this draft'), 'the unresolved draft stays in the editor').toBe(true)
+    expect(lastSurfaceStatus(clientA)?.openSessionId,
+      'the archived current owner is still the exact restricted A').toBe(sessionY)
+    const restrictedCut = durableEvents(scene, sessionY).length
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Session archived', 'a restricted write states the archive fact')
+    expect(durableEvents(scene, sessionY).slice(restrictedCut).some(event => event.type === 'user/message'),
+      'no message reached the archived Session').toBe(false)
+    expect((await clientA.text()).includes('keep this draft'),
+      'the refused submission keeps the exact draft').toBe(true)
+    expect(lastSurfaceStatus(clientA)?.openSessionId,
+      'a refused write never detaches the restricted owner').toBe(sessionY)
+
+    // Clearing the draft is the content-disposition edge that re-proves live→none.
     await clientA.press('Ctrl+U')
     await clientA.waitForSurfaceStatus(record => record.sessionOpen === false,
       'A detaches to sessionless after the draft is cleared', 60_000)
@@ -865,7 +879,26 @@ test('an active sibling offers the explicit Stop and archive confirmation in the
     const confirm = await waitFrame(clientA, 'Stop and archive?', 'the Host active refusal offers the explicit confirmation', 60_000)
     expect(confirm).toContain('Cancel')
     expect(confirm).toContain('Stop & Archive')
-    // Cancel is the default; Down selects the explicit stop.
+    expect(confirm).toContain('Work will be requested to stop')
+    expect(confirm).toContain('Session history will be retained')
+    expect(confirm).toMatch(/Running turn|Queued|active work/u)
+    // Cancel is the default and dispatches NOTHING: the active Question keeps
+    // its real lifetime and no archive is written.
+    const cancelCut = durableEvents(scene, sessionX).length
+    await clientA.press('Escape')
+    await waitFrame(clientA, 'Session Actions', 'Cancel returns to the Actions page')
+    await clientA.press('Escape')
+    await waitFrameGone(clientA, 'Stop and archive?', 'Cancel leaves the danger page')
+    await waitFrame(clientB, '[1] Proceed', 'Cancel archived nothing; the active Question remains')
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A reopens the Actions page')
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Stop and archive?', 'the explicit confirmation is offered again')
+    expect(durableEvents(scene, sessionX).slice(cancelCut).some(event =>
+      event.type === 'approval/decided' || event.type === 'turn/end'),
+    'Cancel settled no Host work').toBe(false)
+    // Down selects the explicit stop.
     await clientA.press('Down')
     await clientA.press('Enter')
     await waitFrame(clientA, 'Archived · Stop requested', 'the explicit stop-and-archive request was accepted', 60_000)
@@ -888,5 +921,71 @@ test('an active sibling offers the explicit Stop and archive confirmation in the
     throw error
   } finally {
     await disposeScene(scene, primary, 'Workspace active archive')
+  }
+})
+
+test('an archived sibling stays archived and read-only after a real Host restart', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  let clientA: SplitProcessClient | undefined
+  let clientB: SplitProcessClient | undefined
+  try {
+    let host = await scene.startHost({ scenario: 'question' })
+    clientA = await scene.startClient({ label: 'workspace-restart-a', ...clientDirectories(scene, 'workspace-restart-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'restart A own Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'restart A seed')
+    clientB = await scene.startClient({ label: 'workspace-restart-b', ...clientDirectories(scene, 'workspace-restart-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'restart B sibling Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'restart B seed')
+
+    await openWorkspace(clientA, 'A opens the Workspace to archive the sibling')
+    await focusSearchResult(clientA, sessionX, 'A selects the sibling')
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A Actions page')
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Session archived', 'the Host durably archived the sibling')
+    const archivedCut = durableEvents(scene, sessionX)
+
+    // Leave both Clients and restart the real Host process on the SAME
+    // DSH_HOME: the archive fact is Host-owned, so a fresh Client must read it.
+    for (let step = 0; step < 3 && (await clientA.text()).includes('Sessions ·'); step += 1) {
+      await clientA.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientA, 'Sessions ·', 'A closes the Workspace')
+    await exitClientNormally(clientA, 'restart A')
+    clientA = undefined
+    await exitClientNormally(clientB, 'restart B')
+    clientB = undefined
+    await scene.stopHost(host)
+    host = await scene.startHost({ scenario: 'question' })
+
+    const clientC = await scene.startClient({ label: 'workspace-restart-c', ...clientDirectories(scene, 'workspace-restart-c') })
+    clientA = clientC
+    await openEmptySession(scene, clientC, 'restart C own Session')
+    await openWorkspace(clientC, 'the fresh Client opens the Workspace after the restart')
+    await waitFramePredicate(clientC, frame => frame.includes('Sessions ·') && frame.includes('▾'),
+      'the fresh Client reads the restored membership', 60_000)
+    const hidden = await clientC.text()
+    expect(sessionRow(hidden, sessionX), 'the archived sibling is still hidden under Hide').toBeUndefined()
+    await clientC.press('F4')
+    await waitFrame(clientC, 'View Options', 'the fresh Client opens View')
+    await clientC.press('Down')
+    await clientC.press('Down')
+    await clientC.press('Enter')
+    const only = await waitFramePredicate(clientC, frame =>
+      frame.includes('Archived only') && frame.includes('Archived ·'),
+    'the archived sibling is still listed under Only after the restart', 60_000)
+    expect(only).toContain(shortSessionId(sessionX))
+    expect(durableEvents(scene, sessionX), 'archive read-back never mutates Session history').toEqual(archivedCut)
+    await exitClientNormally(clientC, 'restart C')
+    clientA = undefined
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace durable archive restart')
   }
 })

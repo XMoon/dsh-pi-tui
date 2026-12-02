@@ -78,7 +78,12 @@ function scriptedFacts(): ScriptedFacts {
       get disposed() { return disposed },
       push: (frame) => {
         if (done || signal?.aborted === true) return
-        queue.push(frame)
+        // The producer stamps the physical generation at the yield; this
+        // scripted handle models that by stamping the LIVE generation unless
+        // the case supplies its own provenance (a queued stale frame).
+        queue.push(frame.transportGeneration === undefined && frame.type !== 'invalidated'
+          ? { ...frame, transportGeneration: state.generation }
+          : frame)
         wake()
       },
       finish: () => {
@@ -418,3 +423,36 @@ test('a transport generation replacement withdraws the ready proof synchronously
   await changed
   assert.equal(observation.archiveState('s1'), 'current', 'the fresh baseline proves the new transport generation')
 })
+
+test('a queued frame from a replaced generation never restores ready or rewrites the sets', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  let changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE], ['s1']))
+  await changed
+  assert.equal(observation.archiveState('s1'), 'archived')
+
+  const replaced = { id: 'gen-replaced' }
+  facts.generation = { id: 'gen-2' }
+  for (const listener of facts.generationListeners) listener()
+  assert.equal(observation.archiveState('s1'), 'unknown', 'the replacement withdraws the old proof')
+
+  // The old physical attempt already yielded this baseline; the consumer
+  // receives it AFTER the replacement. It must not become the new proof.
+  facts.handles[0]!.push({
+    type: 'baseline', items: [WORKSPACE], archivedSessionIds: [], pinnedSessionIds: [],
+    transportGeneration: replaced,
+  })
+  await tick()
+  assert.equal(observation.snapshot().state, 'unknown', 'the stale baseline never restores ready')
+  assert.equal(observation.archiveState('s1'), 'unknown', 'the stale set never rewrites the archive fact')
+
+  // Only the NEW generation's own baseline proves the new transport.
+  changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE], []))
+  await changed
+  assert.equal(observation.snapshot().state, 'ready')
+  assert.equal(observation.archiveState('s1'), 'current')
+})
+
+const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })

@@ -921,15 +921,17 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   // never the required `No archived sessions` empty state. The empty corpus is
   // the ONE truthful presentation of that view; an unknown/failed archive view
   // never takes this branch.
+  // The Picker's `empty` text is NOT a zero-row proof, and the VISIBLE tree is
+  // not the archive corpus either: an archived Session may sit in a collapsed
+  // Folder (a non-current Workspace without needs/working/unread). Only the
+  // complete filtered corpus decides the archived-only empty state; otherwise
+  // the real Folder/selection/expansion stays intact and expandable.
   const onlyEmpty = !pathEntry && !searching
     && panel.snapshot.archiveFilter === 'only'
     && panel.snapshot.listState === 'ready'
     && panel.snapshot.workspace?.state === 'ready'
     && panel.snapshot.workspace.baselineProven
-    // The Picker's `empty` text is NOT a zero-row proof: `No archived
-    // sessions` is also its fallback label for a ready Only view. Force the
-    // empty corpus ONLY when the real row projection produced no Session.
-    && !rows.some(item => item.id.startsWith('session:'))
+    && eligibleBrowseRows(panel).length === 0
   const visibleItems: readonly PickerItem[] = onlyEmpty ? [] : rows
   const selected = pathEntry || onlyEmpty
     ? undefined

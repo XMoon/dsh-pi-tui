@@ -166,8 +166,10 @@ export interface TransitionSteps<T> {
   onPublished?: () => void
   /** SB-3: re-prove the target's archive admission at the FINAL synchronous
    *  publication cut, after the lifecycle open returned. Existing-target
-   *  navigation sets it; first/New creation does not. */
-  requireArchiveCurrent?: boolean
+   *  navigation supplies the operation-local predicate (the root fact may be
+   *  unknown while the SAME generation's bounded proof admitted the target);
+   *  first/New creation omits it. */
+  requireArchiveCurrent?: () => boolean
   /** Create or resume the child. A rejection is NEVER retried: the old
    * session stays current and the caller may retry. */
   create: () => Promise<T>

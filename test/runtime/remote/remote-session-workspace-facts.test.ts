@@ -1298,10 +1298,12 @@ test('UA-12 a recovering follow invalidates membership on a carrier failure and 
   handle.dispose()
   await iterator.next()
   assert.deepEqual(frames, [
-    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'old', path: '/host/old', title: 'Workspace old', sessionIds: [] }] },
+    // SB-3: every fact frame carries the Connection generation of its own
+    // physical attempt (captured at the yield, never re-read by the consumer).
+    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], transportGeneration: { id: 'gen-1' }, items: [{ workspaceId: 'old', path: '/host/old', title: 'Workspace old', sessionIds: [] }] },
     { type: 'invalidated', reason: 'reconnecting' },
-    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'new', path: '/host/new', title: 'Workspace new', sessionIds: [] }] },
-    { type: 'upsert', workspace: { workspaceId: 'extra', path: '/host/extra', title: 'Workspace extra', sessionIds: [] } },
+    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], transportGeneration: { id: 'gen-1' }, items: [{ workspaceId: 'new', path: '/host/new', title: 'Workspace new', sessionIds: [] }] },
+    { type: 'upsert', workspace: { workspaceId: 'extra', path: '/host/extra', title: 'Workspace extra', sessionIds: [] }, transportGeneration: { id: 'gen-1' } },
   ])
   assert.equal(stream.carrierFailures.length, 1)
   assert.equal(stream.carrierFailures[0]!.constructor, TestRemoteStreamCarrierError,

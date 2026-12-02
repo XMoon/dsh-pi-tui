@@ -106,13 +106,19 @@ class ControlledFactsHandle implements WorkspaceFactsHandle {
 
   push(frame: WorkspaceFactsFrame): void {
     if (this.done || this.signal?.aborted === true) return
+    // The producer stamps the PHYSICAL attempt generation at the yield; the
+    // scripted handle models that with its current attempt identity (a
+    // replacement attempt is set by the case before its fresh baseline).
+    const stamped = frame.transportGeneration === undefined && frame.type !== 'invalidated'
+      ? { ...frame, transportGeneration: this.attempted }
+      : frame
     const resolve = this.resolveNext
     if (resolve !== undefined) {
       this.resolveNext = undefined
-      resolve({ done: false, value: frame })
+      resolve({ done: false, value: stamped })
       return
     }
-    this.queue.push(frame)
+    this.queue.push(stamped)
   }
 
   /** The official stream ENDS normally (no error): the membership proof is

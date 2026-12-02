@@ -207,6 +207,11 @@ export interface SessionRuntimeDeps {
    *  never re-read after dispatch. The composition always supplies it; a
    *  sessionless surface never reaches `withWriter`. */
   archiveEligibility(sessionId: string): 'current' | 'archived' | 'unknown'
+  /** The archive observation revision, when the composition can provide it.
+   *  The final publication cut uses it to distinguish a still-unknown root
+   *  fact (the SAME generation the operation-local bounded proof admitted)
+   *  from a NEWER archive fact observed while the open was in flight. */
+  archiveRevision?(): number
   /** ONE synchronous scope capture over the same authority (a navigation
    *  intent pins the owner/generation it is leaving BEFORE its first await). */
   captureScope(): SessionScope
@@ -824,8 +829,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           // The FINAL synchronous target cut: the lifecycle open has returned,
           // but the archive fact could have changed during its last await. A
           // never-published acquired owner is released exactly once here.
-          if (steps.requireArchiveCurrent === true && steps.target.id !== undefined
-            && deps.archiveEligibility(steps.target.id) !== 'current') {
+          if (steps.requireArchiveCurrent !== undefined
+            && steps.target.id !== undefined
+            && !steps.requireArchiveCurrent()) {
             if (nextOwner !== oldOwner) {
               preCommitRelease = deps.retirement.retire(nextOwner, 'transition').then(report => {
                 for (const failure of report.failures) {
@@ -1244,9 +1250,28 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * generation. A refused or unproven stop keeps the CURRENT session live and
    * says why.
    */
+  /** SB-3: the archive admission of ONE navigation target. It runs BEFORE the
+   *  barrier's navigation stop, so a target the Client already proves
+   *  archived/unknown never stops the current owner. A `detach-client` backend
+   *  sends no Host stop and delegates an unknown view to the ONE lifecycle
+   *  open's bounded authoritative proof. */
+  const archiveNavigationRefusal = (targetSessionId: string): SessionSwitchOutcome | undefined => {
+    const state = deps.archiveEligibility(targetSessionId)
+    const refusesUnknown = deps.retirement.navigationKind !== 'detach-client'
+    if (state !== 'archived' && !(state === 'unknown' && refusesUnknown)) return undefined
+    deps.surface.settlePendingQueueRecalls(false)
+    return {
+      kind: 'failed',
+      message: state === 'archived'
+        ? `session "${targetSessionId}" is archived; unarchive it before opening`
+        : `session "${targetSessionId}" cannot be opened: the archive state is unknown`,
+    }
+  }
   const switchSessionOutcome = (sessionId: string, expectedScope?: SessionScope): Promise<SessionSwitchOutcome> => {
     /** The barrier half of this switch (the gate wrapper is added below). */
     const runLocked = (scope: SessionScope): Promise<SessionSwitchOutcome> => {
+      const refused = archiveNavigationRefusal(sessionId)
+      if (refused !== undefined) return Promise.resolve(refused)
       const intent: NavigationIntent = { scope, admission: { oldStopAccepted: false } }
       return runNavigationTransition(intent, async () => {
         try {
@@ -1342,35 +1367,41 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     let oldOwnerQuiesced = false
     try {
       if (deps.lifecycleSignal.aborted) return { kind: 'cancelled' }
-      // SB-3: an archived target is refused before any open. An UNPROVABLE
-      // target is refused here on a `stop-and-quiesce` backend (no bounded
-      // async proof exists before the old owner would be stopped). On a
-      // `detach-client` backend the navigation owns no Host stop, so the ONE
-      // lifecycle open performs its bounded authoritative baseline read and
-      // refuses archived/unknown before acquisition — that is the same proof
-      // the open path already uses.
-      const archive = deps.archiveEligibility(sessionId)
-      if (archive === 'archived'
-        || (archive === 'unknown' && deps.retirement.navigationKind !== 'detach-client')) {
-        return {
-          kind: 'failed',
-          message: archive === 'archived'
-            ? `session "${sessionId}" is archived; unarchive it before opening`
-            : `session "${sessionId}" cannot be opened: the archive state is unknown`,
-        }
-      }
+      // The SAME admission applies again at this later synchronous cut: a
+      // target archived between the pre-stop check and the body never reaches
+      // an open (the legal stop already accepted remains reported truthfully).
+      const refusedNow = archiveNavigationRefusal(sessionId)
+      if (refusedNow !== undefined) return refusedNow
+      const archiveRevisionAtAdmission = deps.archiveRevision?.()
+      let lifecycleArchiveProof = false
       const result = await transitionTo({
         target: { id: sessionId },
-        requireArchiveCurrent: true,
+        // The final publication cut: an OBSERVED archived fact always refuses,
+        // and a newer archive revision refuses too. A still-unknown root is
+        // admissible only when the lifecycle's OWN bounded proof (same
+        // operation, same generation) admitted the target and no newer root
+        // fact arrived while the open was in flight.
+        requireArchiveCurrent: () => {
+          const state = deps.archiveEligibility(sessionId)
+          if (state === 'current') return true
+          if (state === 'archived' || !lifecycleArchiveProof) return false
+          return deps.archiveRevision === undefined || deps.archiveRevision() === archiveRevisionAtAdmission
+        },
         // The quiesce callback is the ONLY proof that the old Turn reached
         // idle; the failure note below distinguishes it from a stop request.
         onOldOwnerQuiesced: () => { oldOwnerQuiesced = true },
         // A rejected open leaves the target untouched: no pin, no retry — the
         // CURRENT session stays live and the user can retry the switch.
-        create: async () => requireOpened(await deps.lifecycle.open({
-          sessionId,
-          signal: deps.lifecycleSignal,
-        })),
+        create: async () => {
+          const opened = requireOpened(await deps.lifecycle.open({
+            sessionId,
+            signal: deps.lifecycleSignal,
+          }))
+          // The lifecycle open returned only after its own archive proof
+          // (Direct pre/post acquire checks; Remote bounded pre/post baseline).
+          lifecycleArchiveProof = true
+          return opened
+        },
       })
       if (!result.ok) {
         if (result.error instanceof LifecycleError) {

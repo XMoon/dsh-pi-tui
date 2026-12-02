@@ -210,6 +210,14 @@ export function createSplitClientInteractionDelivery(
     committed: boolean
   }
   const eligibleRequests = new Map<ForwardedAnswerEligibility, EligibleEntry>()
+  /**
+   * SB-3: committed human dispositions whose OFFICIAL invocation has not
+   * returned/aborted yet. Display eligibility may be pruned by a generation
+   * change, but the admitted settlement responsibility retires ONLY at that
+   * invocation's own return/abort (or root disposal) — never from an
+   * eligibility prune, a UI close or a local epoch.
+   */
+  const committedPending = new Map<ForwardedAnswerEligibility, EligibleEntry>()
   const eligibilityListeners = new Set<() => void>()
   const rootLifetime = new AbortController()
 
@@ -236,6 +244,14 @@ export function createSplitClientInteractionDelivery(
     if (entry === undefined) return
     eligibleRequests.delete(token)
     entry.offAbort?.()
+    notifyEligibility()
+  }
+
+  /** Retire the admitted responsibility of ONE invocation at its own official
+   *  settlement. Called from the invocation's `finally` only. */
+  const retireInvocation = (entry: EligibleEntry): void => {
+    if (committedPending.get(entry.token) !== entry) return
+    committedPending.delete(entry.token)
     notifyEligibility()
   }
 
@@ -367,6 +383,10 @@ export function createSplitClientInteractionDelivery(
         if (!isCommittedSubject(sessionId)) return false
         if ((archiveEligibility?.(sessionId) ?? 'current') !== 'current') return false
         entry.committed = true
+        committedPending.set(entry.token, entry)
+        // A committed disposition is a presentation responsibility change: the
+        // archived-current detach proof re-reads it.
+        notifyEligibility()
         return true
       },
     })
@@ -398,6 +418,26 @@ export function createSplitClientInteractionDelivery(
       !disposed
       && lifetime.aborted !== true
       && Object.is(entry.generation, options.generation.getSnapshot())
+    /**
+     * The official invocation no longer belongs to this Client generation. Its
+     * OWN lifetime is the authority: a replaced generation aborts the Gateway
+     * delivery (the same fact that withdrew the presentation). The stale local
+     * decision is never forwarded; this waits for the real official
+     * termination, exactly like a disposed root withholds.
+     */
+    const withholdForStaleDisposition = async (): Promise<never> => {
+      if (requestSignal !== undefined) {
+        await new Promise<never>((_resolve, reject) => {
+          if (requestSignal.aborted) {
+            reject(abortReason(requestSignal))
+            return
+          }
+          requestSignal.addEventListener('abort', () => { reject(abortReason(requestSignal)) }, { once: true })
+        })
+      }
+      // No official request lifetime to wait for: nothing can answer now.
+      return await new Promise<never>(() => {})
+    }
     for (;;) {
       if (disposed) return await withholdForDisposedRoot()
       try {
@@ -433,7 +473,7 @@ export function createSplitClientInteractionDelivery(
         // local epoch is not a substitute for the invocation's generation.
         if (entry.committed) {
           if (committedDispositionCurrent()) return result
-          throw new Error('client interaction delivery: the committed invocation generation ended before its result')
+          return await withholdForStaleDisposition()
         }
         if (current === attachment
           && navigationHold === hold
@@ -449,7 +489,7 @@ export function createSplitClientInteractionDelivery(
         // generation/lifetime proof applies before forwarding it.
         if (entry.committed) {
           if (committedDispositionCurrent()) throw error
-          throw new Error('client interaction delivery: the committed invocation generation ended before its failure')
+          return await withholdForStaleDisposition()
         }
         if (current === attachment
           && navigationHold === hold
@@ -490,6 +530,7 @@ export function createSplitClientInteractionDelivery(
         attachment.onQuestion({ ...view, commit }, nextOnce))
     } finally {
       removeEligible(eligible.token)
+      retireInvocation(eligible)
     }
   }
 
@@ -514,6 +555,7 @@ export function createSplitClientInteractionDelivery(
         attachment.onApproval({ ...view, commit }, nextOnce))
     } finally {
       removeEligible(eligible.token)
+      retireInvocation(eligible)
     }
   }
 
@@ -524,8 +566,8 @@ export function createSplitClientInteractionDelivery(
 
   return {
     hasCommittedPending(sessionId): boolean {
-      for (const entry of eligibleRequests.values()) {
-        if (entry.committed && entry.token.sessionId === sessionId) return true
+      for (const entry of committedPending.values()) {
+        if (entry.token.sessionId === sessionId) return true
       }
       return false
     },
@@ -613,6 +655,7 @@ export function createSplitClientInteractionDelivery(
       bindingDisposal = undefined
       for (const entry of eligibleRequests.values()) entry.offAbort?.()
       eligibleRequests.clear()
+      committedPending.clear()
       notifyEligibility()
       rootLifetime.abort(disposedReason())
       wakeWaiters()

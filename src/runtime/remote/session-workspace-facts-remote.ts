@@ -1442,6 +1442,17 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
     return Object.is(current, this.attemptedPhysicalGeneration) ? 'admit' : 'restart'
   }
 
+  /**
+   * Bind one yielded frame to the physical Connection generation that produced
+   * it. Captured HERE, in the same synchronous stack as the yield: the
+   * consumer's async boundary can never relabel an old frame with a newer live
+   * generation. An unstarted attempt yields the frame unstamped.
+   */
+  private stampProvenance(frame: WorkspaceFactsFrame): WorkspaceFactsFrame {
+    const generation = this.attemptedPhysicalGeneration
+    return generation === undefined ? frame : { ...frame, transportGeneration: generation }
+  }
+
   /** Drain the invalidations recorded by the callbacks. */
   private *drainInvalidations(): Generator<WorkspaceFactsFrame> {
     while (this.invalidations.length > 0) {
@@ -1553,7 +1564,7 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
           item.accept()
           acceptedGeneration = item.generation
           this.resumeDeadline = undefined
-          yield frame
+          yield this.stampProvenance(frame)
           continue
         }
         if (frame.type === 'baseline') {
@@ -1562,7 +1573,7 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
           // them, so accepting it would silently rewrite the proven baseline.
           throw new Error('the Host Workspace stream repeated an opening baseline')
         }
-        yield frame
+        yield this.stampProvenance(frame)
       }
     } finally {
       this.logical = undefined

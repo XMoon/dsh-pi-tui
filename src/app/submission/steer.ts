@@ -69,6 +69,14 @@ export interface SteerDeps {
   /** The semantic pending-input read projection. Queue placement and running
    * state are read here; the runner never reads Direct inbox collections. */
   pendingInputReader: PendingInputReader
+  /**
+   * SB-3: the FINAL synchronous dispatch admission of this gesture. It runs
+   * immediately before EVERY draft/occurrence write, after all async
+   * preparation, so a delivery target whose own authority (e.g. a viewed
+   * child's archive fact) changed in the meantime dispatches nothing. A throw
+   * settles the gesture through the archive/refusal path below.
+   */
+  dispatchAdmission?: () => void
   /** The session WRITE delivery seam. Ordinary prompts and occurrence-level
    * queue mutations always go through the semantic SessionWriter. */
   writer: Pick<SessionWriter, 'prompt' | 'updateQueue'>
@@ -256,35 +264,37 @@ export async function steerAll(deps: SteerDeps, text: string, options: SteerAllO
   // refusal below only covers writers that START during a transition.
   const writerSection = deps.writerSection
   const sessionId = deps.currentSubject()?.session.id
-  if (writerSection !== undefined && sessionId !== undefined) {
-    try {
-      return await writerSection(() => steerAllCore(deps, text, options))
-    } catch (error) {
-      // A frozen transition and a superseded capture are DIFFERENT refusals
-      // (both mean "this gesture did not send"): restore the draft and report the
-      // refusal that actually happened — never the transition notice for a stale
-      // capture.
-      if (error instanceof TransitionInProgressError) {
-        deps.restoreDraft(text)
-        deps.notify(deps.fenceNotice !== undefined ? deps.fenceNotice() : deps.staleNotice(), 'info')
-        return 'stale'
-      }
-      if (error instanceof SessionArchivedAdmissionError) {
-        // SB-3: a proven archive refusal keeps the exact draft and states the
-        // archive fact; the steer gesture did not send anything.
-        deps.restoreDraft(text)
-        deps.notify(sessionArchivedAdmissionNotice(error), 'info')
-        return 'stale'
-      }
-      if (error instanceof SessionScopeSupersededError) {
-        deps.restoreDraft(text)
-        deps.notify(deps.staleNotice(), 'info')
-        return 'stale'
-      }
-      throw error
+  try {
+    // A writer section that cannot be opened falls through to the core; a
+    // dispatch admission (SB-3 child-archive) is settled by the SAME refusal
+    // handling in both paths.
+    return writerSection !== undefined && sessionId !== undefined
+      ? await writerSection(() => steerAllCore(deps, text, options))
+      : await steerAllCore(deps, text, options)
+  } catch (error) {
+    // A frozen transition and a superseded capture are DIFFERENT refusals
+    // (both mean "this gesture did not send"): restore the draft and report the
+    // refusal that actually happened — never the transition notice for a stale
+    // capture.
+    if (error instanceof TransitionInProgressError) {
+      deps.restoreDraft(text)
+      deps.notify(deps.fenceNotice !== undefined ? deps.fenceNotice() : deps.staleNotice(), 'info')
+      return 'stale'
     }
+    if (error instanceof SessionArchivedAdmissionError) {
+      // SB-3: a proven archive refusal keeps the exact draft and states the
+      // archive fact; the steer gesture did not send anything.
+      deps.restoreDraft(text)
+      deps.notify(sessionArchivedAdmissionNotice(error), 'info')
+      return 'stale'
+    }
+    if (error instanceof SessionScopeSupersededError) {
+      deps.restoreDraft(text)
+      deps.notify(deps.staleNotice(), 'info')
+      return 'stale'
+    }
+    throw error
   }
-  return steerAllCore(deps, text, options)
 }
 
 /** Deliver one ordinary message through the semantic writer seam. */
@@ -399,6 +409,7 @@ async function steerAllCore(deps: SteerDeps, text: string, options: SteerAllOpti
     // gesture waited on the submit FIFO.
     const message = deps.createDraft(text)
     const mode = options.draftDelivery ?? (pending.running ? 'steer' : 'queue')
+    deps.dispatchAdmission?.()
     const outcome = await deliverPrompt(deps, now, message, mode)
     return handleWriteOutcome(deps, text, outcome)
   }
@@ -418,6 +429,7 @@ async function steerAllCore(deps: SteerDeps, text: string, options: SteerAllOpti
       deps.notify(deps.fenceNotice !== undefined ? deps.fenceNotice() : deps.staleNotice(), 'info')
       return 'stale'
     }
+    deps.dispatchAdmission?.()
     const outcome = await deliverQueued(deps, current, message.id)
     if (outcome.kind === 'committed') {
       steeredCount += 1

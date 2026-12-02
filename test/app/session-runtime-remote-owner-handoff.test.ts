@@ -3038,3 +3038,57 @@ test('a target archived while its open was in flight is released before publicat
   assert.equal(h.core.generation(), before, 'a never-published target does not bump the surface generation')
   assert.equal(h.countRefs('session-b'), 0, 'the acquired target is released exactly once')
 })
+
+test('an archived Direct target is refused BEFORE the navigation stop', async () => {
+  let stops = 0
+  const h = harness({
+    archive: () => 'archived',
+    retirement: {
+      navigationKind: 'stop-and-quiesce',
+      cancelForNavigation: async () => { stops += 1; return { kind: 'committed' as const } },
+    },
+  })
+  h.publishRetained('session-a')
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archived/u)
+  assert.equal(stops, 0, 'the already-proven archived target never stops the current owner')
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the current owner and its draft stay live')
+  assert.deepEqual(h.calls.opens, [], 'no open was attempted')
+  assert.equal(h.countRefs('session-a'), 1)
+})
+
+test('a held navigation gate never lets a stale archive detach re-target the new owner', async () => {
+  // A is the archived current owner; the switch target B is admissible, so the
+  // switch really enters the gate/barrier and waits inside its open.
+  const h = harness({ archive: id => (id === 'session-a' ? 'archived' : 'current') })
+  h.publishRetained('session-a')
+  let beginOpen: () => void = () => {}
+  const opening = new Promise<void>(resolve => { beginOpen = resolve })
+  let releaseOpen: () => void = () => {}
+  const release = new Promise<void>(resolve => { releaseOpen = resolve })
+  h.arms.set('session-b', {
+    duringOpen: async () => { beginOpen(); await release },
+  })
+  const switching = h.runtime.switchSessionOutcome('session-b')
+  await opening
+  // The switch owns the gate/barrier and is waiting inside its open. The
+  // archive task for A is queued behind it.
+  const detaching = h.runtime.detachArchivedCurrent('session-a', () => false)
+  releaseOpen()
+  assert.equal((await switching).kind, 'committed')
+  assert.deepEqual(await detaching, { kind: 'skipped', reason: 'superseded' },
+    'the queued A task observes the replaced owner before entering the barrier')
+  assert.equal(h.core.currentSessionId(), 'session-b')
+  assert.equal(h.countRefs('session-b'), 1, 'the new owner reference is untouched')
+})
+
+test('an unknown root admits the bounded lifecycle proof at the final publication cut', async () => {
+  const h = harness({ archive: () => 'unknown' })
+  h.publishRetained('session-a')
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'committed',
+    'the lifecycle bounded pre/post proof admits the target while the root stays unproven')
+  assert.equal(h.core.currentSessionId(), 'session-b')
+  assert.equal(h.countRefs('session-b'), 1)
+})

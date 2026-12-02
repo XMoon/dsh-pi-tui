@@ -111,7 +111,18 @@ export interface WorkspaceInvalidatedFrame {
  * `archived`/`pinned` are independent complete-set increments: each replaces
  * its own set and never rewrites the other.
  */
-export type WorkspaceFactsFrame =
+/**
+ * SB-3 local provenance: the Connection generation whose PHYSICAL attempt
+ * produced this frame. It is captured by the adapter at the moment the frame is
+ * handed to the consumer (never re-read later), so an async delivery boundary
+ * cannot relabel an old frame with the consumer's current generation. A port
+ * without a transport generation (Direct) omits it.
+ */
+export interface WorkspaceFactsFrameProvenance {
+  readonly transportGeneration?: unknown
+}
+
+export type WorkspaceFactsFrame = WorkspaceFactsFrameProvenance & (
   | {
     readonly type: 'baseline' | 'replace'
     readonly items: readonly SessionWorkspaceFact[]
@@ -124,6 +135,7 @@ export type WorkspaceFactsFrame =
   | { readonly type: 'archived'; readonly archivedSessionIds: readonly string[] }
   | { readonly type: 'pinned'; readonly pinnedSessionIds: readonly string[] }
   | WorkspaceInvalidatedFrame
+)
 
 /**
  * Validate ONE official complete id list (the registry-global Session sets or

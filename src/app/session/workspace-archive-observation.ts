@@ -248,7 +248,26 @@ export class WorkspaceArchiveObservation {
     handle?.dispose()
   }
 
+  /**
+   * Admit ONE frame against the transport generation that produced it. The
+   * producer stamps the generation at the yield; a frame consumed after a
+   * replacement must never restore the old archive/membership proof (or
+   * relabel it with the new generation). A Direct port has no transport face:
+   * its registered handle lifetime is the proof.
+   */
+  private frameProvenanceCurrent(frame: WorkspaceFactsFrame): boolean {
+    // An invalidation carries no membership/archive fact: it must always be
+    // applied so a lost generation is never silently kept.
+    if (frame.type === 'invalidated') return true
+    if (this.facts.connectionGeneration === undefined) return true
+    const live = this.facts.connectionGeneration()
+    return live !== undefined
+      && frame.transportGeneration !== undefined
+      && Object.is(frame.transportGeneration, live)
+  }
+
   private apply(frame: WorkspaceFactsFrame): void {
+    if (!this.frameProvenanceCurrent(frame)) return
     switch (frame.type) {
       case 'baseline':
       case 'replace': {
@@ -258,11 +277,10 @@ export class WorkspaceArchiveObservation {
           if (!this.itemsById.has(item.workspaceId)) this.order.push(item.workspaceId)
           this.itemsById.set(item.workspaceId, item)
         }
-        // Bind the accepted view to the generation the follow attempt was
-        // opened against; a later replacement invalidates this proof
-        // synchronously (not after an async invalidation frame).
-        this.acceptedTransportGeneration = this.facts.connectionGeneration?.()
-          ?? this.handle?.attemptedGeneration?.()
+        // Bind the accepted view to the generation THIS frame was produced by
+        // (captured at the producer's yield, never re-read here). A later
+        // replacement invalidates this proof synchronously.
+        this.acceptedTransportGeneration = frame.transportGeneration
         this.view = {
           items: this.itemsOf(),
           archivedSessionIds: new Set(frame.archivedSessionIds),

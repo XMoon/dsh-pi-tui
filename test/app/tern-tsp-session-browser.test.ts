@@ -2825,3 +2825,50 @@ test('Only keeps a real archived row instead of forcing the empty corpus over it
     'the archived row keeps its shared marker')
   assert.ok(items(pane).length > 0, 'a non-empty archived corpus is never replaced by the empty text')
 })
+
+test('Only keeps a folded non-empty archived Workspace expandable instead of claiming an empty corpus', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: 'baseline',
+          archivedSessionIds: ['session-archived'],
+          pinnedSessionIds: [] as const,
+          items: [
+            { workspaceId: 'ws-current', path: '/srv/current', title: 'Current Project', sessionIds: ['session-current', 'session-other'] },
+            { workspaceId: 'ws-other', path: '/srv/other', title: 'Other', sessionIds: ['session-archived'] },
+          ],
+        }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, facts, {
+    onAddDirectory: () => {},
+    sessionBrowserView: view,
+  })
+  const { pane } = m
+  await waitUntil('Only paints both official Folders', () =>
+    items(pane).some((item) => item.id === 'workspace:ws-other'))
+  // The Picker's `empty` prop is a fallback label, not a rendered fact: the
+  // painted sheet must not claim the archive corpus is empty while the Folder
+  // items really exist.
+  assert.ok(!sheetText(pane, BROWSER).includes('No archived sessions'))
+  assert.ok(items(pane).length > 0, 'the real Folder corpus is never replaced by an empty state')
+  assert.ok(!items(pane).some((item) => item.id === 'session:session-archived'),
+    'the archived row starts folded')
+  sendSelect(pane, 'workspace:ws-other', picker(pane)!.id)
+  await waitUntil('the folded Folder is selected', () => props(pane).selected === 'workspace:ws-other')
+  pane.key('\x1b[C')
+  await waitUntil('Right expands the folded Folder', () =>
+    items(pane).some((item) => item.id === 'session:session-archived'))
+  assert.ok(items(pane).some((item) => String(item.label).startsWith('Archived · ')),
+    'the revealed row keeps the archived marker')
+})

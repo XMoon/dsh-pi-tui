@@ -1412,6 +1412,7 @@ export function applyRunnerWithRuntime(
       lifecycle: selectedRuntime.backend.sessionLifecycle,
       lifecycleSignal: lifecycleController.signal,
       archiveEligibility: sessionId => workspaceArchive.archiveState(sessionId),
+      archiveRevision: () => workspaceArchive.revision(),
       workspaceNextIntent,
       // M6-1/F5-B: the AUTO launch-cwd candidate's live re-proof (absent for a
       // Direct/sessionless launch proposal, whose cwd IS this Host process's).

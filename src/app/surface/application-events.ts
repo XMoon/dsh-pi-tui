@@ -35,6 +35,7 @@
 import type { DraftFileStore } from '../../client/media/attachment/file-draft.ts'
 import type { OwnedTaskOptions } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
+import { SessionArchivedAdmissionError } from '../session/archive-admission.ts'
 import type { DraftImageStore } from '../../client/media/image/draft-store.ts'
 import { checkImageLimits } from '../../client/media/image/intake.ts'
 import { draftHasAttachments, draftHasImages, pruneUnreferencedDraftAttachments } from '../../client/media/draft-attachments.ts'
@@ -807,6 +808,20 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
           if (!deps.lifecycle.isCleanedUp()) app.restoreSubagentDraft(submit.childSessionId, text)
           return false
         }
+        // SB-3: the child steer-all mutates the CHILD's inbox, so the child's
+        // own archive admission (plus the committed parent) must hold at the
+        // writer admission — the main-surface writer section only proves the
+        // parent. The dispatch thunk below re-proves it in the same synchronous
+        // stack as each write, after all async preparation.
+        const childArchiveAdmission = (): void => {
+          const child = deps.archiveEligibility?.(submit.childSessionId) ?? 'current'
+          const parent = deps.archiveEligibility?.(submit.parentSessionId) ?? 'current'
+          if (child === 'current' && parent === 'current') return
+          throw new SessionArchivedAdmissionError(
+            child === 'current' ? submit.parentSessionId : submit.childSessionId,
+            child === 'archived' || parent === 'archived' ? 'archived' : 'unknown',
+          )
+        }
         deps.lifecycle.runOwned('subagent queue steer', () => steerAll({
           currentSubject: () => deps.subagentDelivery.queueSubjectFor(submit.childSessionId),
           currentGeneration: () => app.getViewerGeneration(),
@@ -825,6 +840,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
           pendingInputReader: deps.subagentDelivery.pendingInputReader,
           writer: deps.subagentDelivery.writer,
           writerSection: deps.subagentDelivery.writerSection,
+          dispatchAdmission: childArchiveAdmission,
         }, submit.text, { draftHasPayload: false }), {
           sessionId: () => deps.subagentDelivery.queueSubjectFor(submit.childSessionId)?.session.id,
           onError: (error) => {
