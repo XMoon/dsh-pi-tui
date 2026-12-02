@@ -1840,6 +1840,16 @@ export class SessionWorkspacePanel implements Component {
       this.host.onClose()
       return
     }
+    // SB-3: an archived row is READ-ONLY. It stays inspectable/searchable but
+    // never resumes; Unarchive is the explicit path (Actions).
+    const fact = this.searchMode
+      ? undefined
+      : this.frameView().rowsById.get(target)
+    if (fact?.openable === false) {
+      this.statusMessage = 'Session archived — resolve or unarchive'
+      this.host.requestRender()
+      return
+    }
     this.host.onResume(target)
   }
 
@@ -3412,10 +3422,13 @@ export class SessionWorkspacePanel implements Component {
   ): { readonly line: string; readonly titlePrefix: string } {
     const current = row.id === this.options.currentSessionId
     const marker = selected ? color.primary('> ') : '  '
+    // SB-3: an archived row carries the explicit shared marker; it consumes
+    // the row's own cells, never the status/current identity reservation.
+    const archiveMark = row.archive === 'archived' ? color.textDim('Archived · ') : ''
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
     const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
     const titled = title !== undefined && title.trim() !== ''
-    const contentWidth = Math.max(1, width - 2 - SESSION_TREE_INDENT)
+    const contentWidth = Math.max(1, width - 2 - SESSION_TREE_INDENT - visibleWidth(archiveMark))
     const age = color.textMuted(formatSessionAge(row.updatedAt))
     const cwd = grouped ? undefined : color.textDim(workspaceKey(row.cwd))
     const baseIdentity = (titled ? visibleWidth(title) : visibleWidth(shortId))
@@ -3429,12 +3442,12 @@ export class SessionWorkspacePanel implements Component {
         const identityBudget = contentWidth - 2 - metaCells
         const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
         return {
-          line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${padColumn(identity, identityBudget)}  ${meta}`, width),
+          line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${padColumn(identity, identityBudget)}  ${meta}`, width),
           titlePrefix: identityTitlePrefix(title, shortId, identityBudget, current),
         }
       }
       return {
-        line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
+        line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
         titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
       }
     }
@@ -3481,7 +3494,7 @@ export class SessionWorkspacePanel implements Component {
     const identity = composeIdentity(title, shortId, identityCellsBudget, { selected, showId, current })
     const left = `${identity}${tail}`
     return {
-      line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${padColumn(left, identityBudget)}${statusText === undefined ? '' : `  ${statusText}`}`, width),
+      line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${padColumn(left, identityBudget)}${statusText === undefined ? '' : `  ${statusText}`}`, width),
       titlePrefix: identityTitlePrefix(title, shortId, identityCellsBudget, current),
     }
   }
@@ -3502,10 +3515,11 @@ export class SessionWorkspacePanel implements Component {
     const row = result.row
     const current = row.id === this.options.currentSessionId
     const marker = selected ? color.primary('> ') : '  '
+    const archiveMark = row.archive === 'archived' ? color.textDim('Archived · ') : ''
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
     const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
     const titled = title !== undefined && title.trim() !== ''
-    const contentWidth = Math.max(1, width - 2)
+    const contentWidth = Math.max(1, width - 2 - visibleWidth(archiveMark))
     const source = result.source
     const idCells = showId && titled ? 2 + visibleWidth(shortId) : 0
     const chipCells = current ? CURRENT_CHIP_CELLS : 0
@@ -3517,7 +3531,7 @@ export class SessionWorkspacePanel implements Component {
     // before it. Only an actual extreme-width impossibility drops the source.
     if (sourceCells + fixedIdentity > contentWidth) {
       return {
-        line: fit(`${marker}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
+        line: fit(`${marker}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
         titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
       }
     }
@@ -3538,7 +3552,7 @@ export class SessionWorkspacePanel implements Component {
         room -= cost
       }
       return {
-        line: fit(`${marker}${identity}${sourcePrefix}${extra}`, width),
+        line: fit(`${marker}${archiveMark}${identity}${sourcePrefix}${extra}`, width),
         titlePrefix,
       }
     }
@@ -3593,7 +3607,7 @@ export class SessionWorkspacePanel implements Component {
     } else if (!this.searchMode && snapshot.listState === 'empty') {
       push('No readable sessions')
     } else if (!this.searchMode && snapshot.listState === 'ready' && this.visibleSessionCount() === 0) {
-      push('No visible sessions')
+      push(snapshot.archiveFilter === 'only' ? 'No archived sessions' : 'No visible sessions')
     } else if (!this.searchMode && snapshot.listState === 'loading') {
       push('Loading sessions…')
     }

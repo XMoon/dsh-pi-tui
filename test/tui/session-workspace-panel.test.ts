@@ -6904,3 +6904,32 @@ test('PR3 visual checklist: the Inspector holds the frozen size matrix and palet
     h.dispose()
   }
 })
+
+test('an archived row paints the shared marker and is read-only on Enter', async () => {
+  const h = harness()
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session' }),
+      row(OTHER, 2_000, { title: 'Other session', archive: 'archived' }),
+    ],
+    archiveFilter: 'show',
+  }))
+  await h.paint()
+  assert.match(h.view(), /Archived · Other session/u, 'the archived row carries the shared marker')
+  assert.doesNotMatch(h.view(), /Archived · Current session/u, 'a current row is not marked')
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(h.resumes, [], 'an archived row never emits a resume intent')
+  assert.match(h.raw(), /Session archived — resolve or unarchive/u, 'the refusal is stated truthfully')
+  h.dispose()
+})
+
+test('the Only archive filter paints the archived-only empty state', async () => {
+  const h = harness()
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' })], archiveFilter: 'only' }))
+  await h.paint()
+  assert.match(h.raw(), /No archived sessions/u)
+  h.dispose()
+})

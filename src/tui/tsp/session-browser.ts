@@ -535,7 +535,9 @@ function rowItem(
 ): PickerItem {
   const title = titleIdentity(row)
   const shortId = sanitizeTerminalText(shortSessionId(row.id))
-  const label = showId ? `${title} · ${shortId}` : title
+  // SB-3: the explicit shared marker; an archived row is read-only.
+  const archivePrefix = row.archive === 'archived' ? 'Archived · ' : ''
+  const label = `${archivePrefix}${showId ? `${title} · ${shortId}` : title}`
   // Host-authoritative on-disk format state: a read-only label with no new
   // control. `current` and absent add nothing.
   const migration = row.formatStatus === 'migration-required' ? 'Migration required' : undefined
@@ -1185,6 +1187,12 @@ export class TspSessionBrowser {
         return
       case 'resume': {
         if (panel.snapshot.resumePending || !visibleRows(panel).some((row) => row.id === intent.sessionId)) return
+        // SB-3: an archived row is READ-ONLY. It remains inspectable, but
+        // Resume is refused before any intent reaches the application.
+        if (visibleRows(panel).find(row => row.id === intent.sessionId)?.archive === 'archived') {
+          this.notify('Session archived — resolve or unarchive', 'error')
+          return
+        }
         // Activating the Session this Browser was opened from closes it: it is
         // a return to the same Session, never a Resume intent. The native
         // Footer Resume stays disabled for that row with its existing reason.
