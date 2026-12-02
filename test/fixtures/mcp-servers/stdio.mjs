@@ -10,7 +10,7 @@
  * argv: <mode> <log-path>
  *   healthy    answers initialize/ping/tools/list/tools/call, exits 0 on EOF
  *   fail       exits 1 immediately
- *   give-up    answers initialize, then drops the transport and exits 1
+ *   give-up    refuses initialize with a JSON-RPC error, then exits 0
  *   nonclosing answers and ignores EOF/SIGTERM, keeping the event loop alive
  *
  * Every start/initialize/tools event appends one JSON line to the private log

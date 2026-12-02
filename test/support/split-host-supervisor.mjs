@@ -5388,6 +5388,27 @@ async function handleSetExtensionFixtureBytes(message) {
   if (lstatSync(entryReal).isSymbolicLink() || !statSync(entryReal).isFile()) {
     throw new Error('SET_EXTENSION_FIXTURE_BYTES: the installed fixture ./tui entry is not a regular file')
   }
+  // Exact A leaf admission: the RECORDED canonical package root, the canonical
+  // parent, lstat of the recorded entry (not a symlink/retarget) and
+  // entryReal === entryPath. No dependency-tree scan or identity ledger.
+  const packageRoot = realpathSync(pkg.dir)
+  if (packageRoot !== pkg.dir) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the recorded fixture A package root is not canonical')
+  }
+  const relativePackage = relative(packageRoot, entryPath)
+  if (relativePackage === '' || relativePackage === '..' || relativePackage.startsWith(`..${sep}`)) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the recorded ./tui entry is outside fixture A')
+  }
+  if (entryReal !== entryPath) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the resolved ./tui leaf is a retargeted path')
+  }
+  if (lstatSync(entryPath).isSymbolicLink() || !lstatSync(entryPath).isFile()) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the recorded ./tui leaf is not a regular file')
+  }
+  const relativeParent = relative(packageRoot, parent)
+  if (relativeParent === '' || relativeParent === '..' || relativeParent.startsWith(`..${sep}`)) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the ./tui parent is outside fixture A')
+  }
   const stagingPath = join(processExtensionFixtures.stagingDir, 'a', 'dist', 'tui.mjs')
   const original = readFileSync(stagingPath)
   const originalText = original.toString('utf8')

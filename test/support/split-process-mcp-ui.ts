@@ -120,18 +120,26 @@ export function userMcpServerNames(profileDir: string): string[] {
 }
 
 export async function openMcpPage(client: SplitProcessClient, label: string): Promise<void> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    await openMcpPageOnce(client, `${label}${attempt === 0 ? '' : ' retry'}`)
-    // A queued Escape from the previous lease can arrive just after the page
-    // paints; re-open instead of letting the next gesture hit the composer.
-    await sleep(150)
-    if ((await frameOf(client)).includes(MCP_PAGE)) return
+  await openMcpPageOnce(client, label)
+  // Read-only settle: the page must STAY mounted. Never re-send navigation
+  // after an ambiguous transition.
+  const started = Date.now()
+  while (!(await frameOf(client)).includes(MCP_PAGE)) {
+    if (Date.now() - started >= 2_000) {
+      throw new Error(`${label}: the MCP page did not stay mounted:\n${await frameOf(client)}`)
+    }
+    await sleep(100)
   }
-  throw new Error(`${label}: the MCP page did not stay mounted:\n${await frameOf(client)}`)
 }
 
 async function openMcpPageOnce(client: SplitProcessClient, label: string): Promise<void> {
   await leaveToComposer(client, `${label} composer`)
+  // Let a queued Escape from the previous lease land on the composer before
+  // starting the next submission.
+  await sleep(150)
+  if (!(await frameOf(client)).includes('❯') || (await frameOf(client)).includes('Settings ·')) {
+    throw new Error(`${label}: the composer was not stable before /settings`)
+  }
   await client.press('Ctrl+U')
   await client.type('/settings')
   await client.press('Enter')
@@ -219,6 +227,19 @@ export async function backToMcpList(client: SplitProcessClient, label: string): 
  * may tail-omit a long name, so the painted list marker is not a reliable
  * identity; the filtered result and the Detail's complete `Server:` row are.
  */
+/** Fresh-lease proof that an exact server name is absent from the manager roster. */
+export async function expectNoServer(client: SplitProcessClient, name: string, label: string): Promise<void> {
+  await openMcpPage(client, label)
+  await client.press('/')
+  await sleep(150)
+  await client.press('Ctrl+U')
+  await client.type(name)
+  await sleep(200)
+  await client.press('Enter')
+  await sleep(200)
+  await waitForScreenText(client, 'No managed MCP servers match', `${label}: ${name} is absent`)
+}
+
 export async function openServerRow(client: SplitProcessClient, name: string, label: string): Promise<void> {
   // A form/detail Escape may already have yielded the whole Settings lease
   // (or returned to another Settings surface). Re-enter through the real

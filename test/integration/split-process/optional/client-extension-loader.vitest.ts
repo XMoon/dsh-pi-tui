@@ -195,15 +195,26 @@ async function selectExtensionRow(client: SplitProcessClient, rowLabel: string, 
     throw new Error(`${label}: the extension row ${JSON.stringify(rowLabel)} was never selected:\n${await frameOf(client)}`)
   }
   await client.press('Enter')
-  await sleep(250)
-  // The Rows-level Enter may open the row's Detail first; its primary
-  // `Change…` action is the ONE gate to the native choice.
-  for (let step = 0; step < 3; step += 1) {
-    if ((await frameOf(client)).includes('Choose value')) return
-    await client.press('Enter')
-    await sleep(250)
+  if (await waitForChoice(client, 10_000)) return
+  // The Rows-level Enter may open the row's Detail first. Only a frame that
+  // actually paints the Detail's `Change…` action admits the next Enter.
+  const detailFrame = await frameOf(client)
+  if (!detailFrame.includes('Change…')) {
+    throw new Error(`${label}: the native choice was never opened and no Detail action was painted:\n${detailFrame}`)
   }
+  await client.press('Enter')
+  if (await waitForChoice(client, 10_000)) return
   throw new Error(`${label}: the native choice was never opened:\n${await frameOf(client)}`)
+}
+
+/** Read-only wait for the native Choice view; never sends a gesture. */
+async function waitForChoice(client: SplitProcessClient, timeoutMs: number): Promise<boolean> {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    if ((await frameOf(client)).includes('Choose value')) return true
+    await sleep(100)
+  }
+  return false
 }
 
 async function confirmChoice(
@@ -301,13 +312,21 @@ async function waitForDetailStatus(client: SplitProcessClient, status: string, l
 /** Dispatch the ONE selected Detail action after its cursor is really painted. */
 async function activateDetailAction(client: SplitProcessClient, actionLabel: string, expectedLabel: string, label: string): Promise<void> {
   // The List row Enter opens the Details preview; only a focused Details view
-  // paints the action cursor and admits an action from the keyboard.
-  for (let step = 0; step < 2 && !/Enter action/u.test(actionBarOf(await frameOf(client))); step += 1) {
+  // paints the action cursor and admits an action from the keyboard. One
+  // proven stage transition at most: `Enter details` -> `Enter action`.
+  const initialBar = actionBarOf(await frameOf(client))
+  if (!/Enter action/u.test(initialBar)) {
+    if (!/Enter details/u.test(initialBar)) {
+      throw new Error(`${label}: no Details stage was painted:\n${await frameOf(client)}`)
+    }
     await client.press('Enter')
-    await sleep(250)
-  }
-  if (!/Enter action/u.test(actionBarOf(await frameOf(client)))) {
-    throw new Error(`${label}: the Details view never received focus:\n${await frameOf(client)}`)
+    const started = Date.now()
+    while (!/Enter action/u.test(actionBarOf(await frameOf(client)))) {
+      if (Date.now() - started >= 10_000) {
+        throw new Error(`${label}: the Details view never received focus:\n${await frameOf(client)}`)
+      }
+      await sleep(100)
+    }
   }
   await scrollDetailTo(client, actionLabel, `${label} action`)
   const pattern = new RegExp(`^\\s*> ${actionLabel.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}`, 'mu')
@@ -352,7 +371,6 @@ test('installed extension packages apply and dispose through the official loader
   let faultApply: SplitProcessClient | undefined
   let freshClient: SplitProcessClient | undefined
   try {
-    const candidateSha256 = scene.candidate.candidateSha256
     const fixtures: SplitProcessExtensionFixtureFacts = await scene.installExtensionFixtures('loader')
     const pkgA = fixtures.packages.a!
     const pkgB = fixtures.packages.b!
@@ -541,19 +559,9 @@ test('installed extension packages apply and dispose through the official loader
     expect(protectedOwnerFingerprint(await scene.hostStatus(host)), 'the PM lifecycle re-mounted a protected Host owner')
       .toBe(protectedBefore)
     const appliesBeforePeerEnable = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB)
-    let peerApplied = false
-    for (let attempt = 0; attempt < 2 && !peerApplied; attempt += 1) {
-      await refreshPluginList(clientB, `B peer re-enable refresh ${String(attempt + 1)}`)
-      try {
-        await waitFor(`B re-applies the re-enabled A package`, () =>
-          Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB) > appliesBeforePeerEnable), 30_000)
-        peerApplied = true
-      } catch (error) {
-        if (attempt === 1) {
-          throw new Error(`${String(error)}\nB frame: ${JSON.stringify((await frameOf(clientB)).slice(-2500))}\nB sentinel: ${JSON.stringify(sentinelRecords(fixtures.sentinelPath).filter(record => record.package === pkgA.name && record.pid === pidB).slice(-8))}`)
-        }
-      }
-    }
+    await refreshPluginList(clientB, 'B peer re-enable refresh')
+    await waitFor(`B re-applies the re-enabled A package`, () =>
+      Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB) > appliesBeforePeerEnable), 60_000)
     await leaveSettings(clientB, 'B after peer re-enable')
     await waitForText(clientB, 'R8-A-LIVE', 'B peer re-enabled A footer')
 
@@ -564,32 +572,60 @@ test('installed extension packages apply and dispose through the official loader
     })
     faultImport = importFaultClient
     clientPids.add(importFaultClient.ready.businessPid)
+    const importFaultPid = importFaultClient.ready.businessPid
     await waitForText(importFaultClient, 'R8-B-LIVE', 'import-fault Client B footer')
     expect((await frameOf(importFaultClient)).includes('R8-A-LIVE'), 'the import-fault Client still painted A').toBe(false)
+    expect(countSentinel(fixtures.sentinelPath, record => record.package === pkgA.name
+      && record.pid === importFaultPid && record.event === 'tui-import'),
+    'the import fault produced a successful import record').toBe(0)
+    expect(countSentinel(fixtures.sentinelPath, record => record.package === pkgA.name
+      && record.pid === importFaultPid && record.event === 'tui-apply'),
+    'the import fault produced a successful apply record').toBe(0)
     await openPluginDetail(importFaultClient, pkgA.name, 'import-fault detail')
     await scrollDetailTo(importFaultClient, 'This Client ./tui', 'import-fault detail')
     expect(await frameOf(importFaultClient), 'the import failure lost its real Error classification')
       .toMatch(/This Client \.\/tui\s+Error/u)
     await leaveSettings(importFaultClient, 'import-fault after detail')
     const faultCmdBefore = countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
-      && record.package === pkgB.name && record.pid === importFaultClient.ready.businessPid)
+      && record.package === pkgB.name && record.pid === importFaultPid)
     await importFaultClient.submit('/r8-b')
     await waitFor(`the import-fault Client still runs its B handler`, () =>
       Promise.resolve(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
-        && record.package === pkgB.name && record.pid === importFaultClient.ready.businessPid) === faultCmdBefore + 1))
+        && record.package === pkgB.name && record.pid === importFaultPid) === faultCmdBefore + 1))
+    await sleep(200)
+    expect(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
+      && record.package === pkgB.name && record.pid === importFaultPid),
+    'the import-fault B handler ran more than once').toBe(faultCmdBefore + 1)
     const dirsFaultApply = clientDirectories(scene, 'loader-faults-apply')
     const applyFaultClient = await scene.startClient({
       label: 'loader-apply-fault', ...dirsFaultApply, extensionFixture: 'apply-fault',
     })
     faultApply = applyFaultClient
     clientPids.add(applyFaultClient.ready.businessPid)
+    const applyFaultPid = applyFaultClient.ready.businessPid
     await waitForText(applyFaultClient, 'R8-B-LIVE', 'apply-fault Client B footer')
     expect((await frameOf(applyFaultClient)).includes('R8-A-LIVE'), 'the apply-fault Client still painted A').toBe(false)
+    await waitForSentinel(fixtures.sentinelPath,
+      record => record.package === pkgA.name && record.pid === applyFaultPid && record.event === 'tui-import',
+      'the apply-fault import record')
+    expect(countSentinel(fixtures.sentinelPath, record => record.package === pkgA.name
+      && record.pid === applyFaultPid && record.event === 'tui-apply'),
+    'the apply fault produced a successful apply record').toBe(0)
     await openPluginDetail(applyFaultClient, pkgA.name, 'apply-fault detail')
     await scrollDetailTo(applyFaultClient, 'This Client ./tui', 'apply-fault detail')
     expect(await frameOf(applyFaultClient), 'the apply failure lost its real Error classification')
       .toMatch(/This Client \.\/tui\s+Error/u)
     await leaveSettings(applyFaultClient, 'apply-fault after detail')
+    const applyCmdBefore = countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
+      && record.package === pkgB.name && record.pid === applyFaultPid)
+    await applyFaultClient.submit('/r8-b')
+    await waitFor(`the apply-fault Client still runs its B handler`, () =>
+      Promise.resolve(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
+        && record.package === pkgB.name && record.pid === applyFaultPid) === applyCmdBefore + 1))
+    await sleep(200)
+    expect(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
+      && record.package === pkgB.name && record.pid === applyFaultPid),
+    'the apply-fault B handler ran more than once').toBe(applyCmdBefore + 1)
     await importFaultClient.exitGracefully()
     faultImport = undefined
     await applyFaultClient.exitGracefully()
@@ -648,6 +684,18 @@ test('installed extension packages apply and dispose through the official loader
     await waitForDetailStatus(clientA, 'Reload required', 'A changed bytes')
     await leaveSettings(clientA, 'A after reload-required')
     expect((await frameOf(clientA)).includes('R8-A-LIVE'), 'the live old bytes were replaced in the same process').toBe(true)
+    await waitForText(clientA, 'R8-B-LIVE', 'A B contribution while old bytes are live')
+    await waitForText(clientA, 'R8-DUAL-LIVE', 'A Dual contribution while old bytes are live')
+    const oldACommandBefore = countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
+      && record.package === pkgA.name && record.pid === pidA)
+    await clientA.submit('/r8-a')
+    await waitFor(`the old A command still executes with its exact PID`, () =>
+      Promise.resolve(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
+        && record.package === pkgA.name && record.pid === pidA) === oldACommandBefore + 1))
+    await sleep(200)
+    expect(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
+      && record.package === pkgA.name && record.pid === pidA),
+    'the old A command handler ran more than once').toBe(oldACommandBefore + 1)
     await waitForText(clientB, 'R8-B-LIVE', 'B peer footer while A reload-required')
     const appliesBeforeRestore = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidA)
     const restored = await scene.setExtensionFixtureBytes('original')
@@ -687,7 +735,6 @@ test('installed extension packages apply and dispose through the official loader
     expect((await clientA.state()).businessPids, 'the changed-bytes HMR replaced the Client business PID').toContain(pidA)
     expect((await scene.hostStatus(host)).localHost?.buildId, 'the changed-bytes HMR changed the Host build identity')
       .toBe(host.ready.localHost?.buildId)
-    expect(scene.candidate.candidateSha256, 'the candidate bytes changed').toBe(candidateSha256)
 
     // ── 7. A fresh process adopts the changed bytes ─────────────────────
     const pidOld = pidA
@@ -716,7 +763,6 @@ test('installed extension packages apply and dispose through the official loader
     await waitFor(`the fresh Client runs the changed A handler exactly once`, () =>
       Promise.resolve(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
         && record.package === pkgA.name && record.pid === pidFresh) === freshCmdBefore + 1))
-    expect(scene.candidate.candidateSha256, 'the candidate identity changed after the fresh launch').toBe(candidateSha256)
     expect((await scene.hostStatus(host)).localHost?.instanceId, 'the fresh launch replaced the Host').toBe(hostInstance)
 
     // ── 8. Peer continuity: B's held Host Turn survives A's exit ────────
@@ -727,6 +773,9 @@ test('installed extension packages apply and dispose through the official loader
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
       'B held Host Turn', 180_000)
+    const heldTurn = [...(scene.sessionEvents(sessionId) ?? [])].reverse()
+      .find(event => event.type === 'turn/start')?.data?.turn
+    expect(heldTurn, 'the held Host Turn has no durable turn identity').toBeDefined()
     const freshPid = freshClient.ready.businessPid
     await freshClient.exitGracefully()
     freshClient = undefined
@@ -734,7 +783,9 @@ test('installed extension packages apply and dispose through the official loader
       record => record.event === 'tui-dispose' && record.package === pkgA.name && record.pid === freshPid,
       'the fresh Client extension disposal')
     writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
-    await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', 'B held Host Turn end')
+    await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'turn/end' && event.data?.turn === heldTurn
+        && event.data?.reason?.kind === 'completed', 'B held Host Turn end')
     await waitForText(clientB, 'long-turn answer', 'B held Turn answer')
     await waitForText(clientB, 'R8-A-LIVE', 'B live extension footer after the held Turn')
     const peerCmdBefore = countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'

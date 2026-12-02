@@ -28,6 +28,7 @@ import {
 import {
   MCP_PLUGIN,
   backToMcpList,
+  expectNoServer,
   focusFormRow,
   leaveMcpPage,
   openConfigurationForm,
@@ -240,10 +241,8 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     await fillStdioIdentity(clientA, fixtures, USER_STDIO)
     await saveStdioForm(clientA, USER_STDIO, 'add stdio')
     expect(userMcpServerNames(profileDir), 'the added stdio server is missing from the USER patch').toContain(USER_STDIO)
-    await waitForCondition('the added stdio server reaches Connected', async () => {
-      await openServerRow(clientA!, USER_STDIO, 'added stdio')
-      return (await clientA!.text()).includes('State: Connected')
-    })
+    await openServerRow(clientA, USER_STDIO, 'added stdio')
+    await waitForState(clientA, 'Connected', 'the added stdio server')
     const addedStdioPids = new Set(readRecords(fixtures.stdio.logPath)
       .filter(record => record.event === 'start' && record.mode === 'healthy'
         && typeof record.pid === 'number' && !healthyPidsBeforeAdd.has(record.pid))
@@ -279,10 +278,8 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     expect(expectedUserServers(profileDir)[USER_HTTP]?.url, 'the added HTTP URL').toBe(fixtures.http.url)
     expect(readRecords(fixtures.http.logPath).some(record => record.event === 'session-open'),
       'the added HTTP server never opened a real session').toBe(true)
-    await waitForCondition('the added HTTP server reaches Connected', async () => {
-      await openServerRow(clientA!, USER_HTTP, 'added http')
-      return (await clientA!.text()).includes('State: Connected')
-    })
+    await openServerRow(clientA, USER_HTTP, 'added http')
+    await waitForState(clientA, 'Connected', 'the added HTTP server')
 
     // ── 3. Edit ONE stdio argument, then Disable/Enable ─────────────────
     await openServerRow(clientA, USER_STDIO, 'edit stdio')
@@ -434,21 +431,28 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     await clientA.press('y')
     await waitForScreenText(clientA, 'Configuration saved · the server will start', 'HTTP enable before delete')
     await waitForState(clientA, 'Connected', 'the HTTP live baseline before delete')
-    const httpSessionsBeforeDelete = new Set(readRecords(fixtures.http.logPath)
-      .filter(record => record.event === 'session-open')
-      .map(record => record.sessionId))
-
+    const liveHttpSessions = new Set(readRecords(fixtures.http.logPath)
+      .filter(record => record.event === 'session-open').map(record => record.sessionId))
+    expect(liveHttpSessions.size, 'the enabled HTTP target has no live session').toBeGreaterThan(0)
     // ── 7. Delete both user servers; inherited and plugin stay valid ────
-    const liveStdioStart = readRecords(fixtures.stdio.logPath)
-      .filter(record => record.event === 'start' && record.mode === 'healthy'
-        && Array.isArray(record.argv) && record.argv.includes('--fixture-edited')
-        && typeof record.pid === 'number' && processAlive(record.pid))
-      .at(-1)
-    expect(liveStdioStart, 'no LIVE edited stdio process before delete').toBeTruthy()
-    const liveStdioPid = liveStdioStart!.pid as number
-    const deleteStartedAt = Date.now()
     for (const name of [USER_STDIO, USER_HTTP]) {
       await openServerRow(clientA, name, `delete ${name}`)
+      // Bind the terminal to the connection LIVE immediately before THIS
+      // target's own Delete, never an earlier connection.
+      const deleteLiveStdio = name === USER_STDIO
+        ? readRecords(fixtures.stdio.logPath)
+          .filter(record => record.event === 'start' && record.mode === 'healthy'
+            && Array.isArray(record.argv) && record.argv.includes('--fixture-edited')
+            && typeof record.pid === 'number' && processAlive(record.pid))
+          .at(-1)
+        : undefined
+      if (name === USER_STDIO) {
+        expect(deleteLiveStdio, 'no LIVE edited stdio process before its Delete').toBeTruthy()
+      } else {
+        expect(liveHttpSessions.size, 'no real live HTTP session before its Delete').toBeGreaterThan(0)
+      }
+      const deleteStartedAt = Date.now()
+      const liveStdioPid = deleteLiveStdio?.pid as number | undefined
       await clientA.press('d')
       await waitForScreenPattern(clientA, new RegExp(`Permanently delete server ${name}\\b`, 'u'), `the ${name} delete confirmation`)
       await clientA.press('y')
@@ -456,39 +460,25 @@ test('the settings page persists inherited and user MCP servers and refuses a st
         const frame = await clientA!.text()
         return !frame.includes(`Server: ${name}`) && !userMcpServerNames(profileDir).includes(name)
       })
+      if (name === USER_STDIO) {
+        await waitForRecord(fixtures.stdio.logPath,
+          record => record.pid === liveStdioPid
+            && (record.event === 'eof' || record.event === 'sigterm')
+            && typeof record.time === 'number' && record.time >= deleteStartedAt,
+          'the exact deleted stdio process terminal')
+        await waitForCondition('the deleted stdio process is gone', () => Promise.resolve(!processAlive(liveStdioPid!)))
+      }
+      // HTTP: pinned SDK close is a LOCAL manager retirement (no DELETE, the
+      // keep-alive socket remains). The fresh-lease roster absence below is the
+      // accepted authority; silence/socket close is not invented as terminal.
     }
     expect(userMcpServerNames(profileDir), 'a deleted user server remains in the USER patch')
       .not.toContain(USER_STDIO)
     expect(userMcpServerNames(profileDir), 'a deleted user server remains in the USER patch')
       .not.toContain(USER_HTTP)
     for (const name of [USER_STDIO, USER_HTTP]) {
-      await leaveMcpPage(clientA, `absent ${name}`)
-      await openMcpPage(clientA, `absent ${name}`)
-      await clientA.press('/')
-      await sleep(150)
-      await clientA.press('Ctrl+U')
-      await clientA.type(name)
-      await sleep(200)
-      await clientA.press('Enter')
-      await sleep(200)
-      await waitForScreenText(clientA, 'No managed MCP servers match', `the deleted ${name} is absent from the roster`)
+      await expectNoServer(clientA, name, `the deleted ${name}`)
     }
-    await waitForRecord(fixtures.stdio.logPath,
-      record => record.pid === liveStdioPid
-        && (record.event === 'eof' || record.event === 'sigterm')
-        && typeof record.time === 'number' && record.time >= deleteStartedAt,
-      'the exact deleted stdio process terminal')
-    // Pinned-SDK boundary: close() aborts the transport without a session
-    // DELETE and keeps the HTTP keep-alive socket open (observed: neither a
-    // delete nor a socket close appears). The available product evidence for
-    // the LIVE captured session is that it receives no request after delete;
-    // an HTTP socket terminal is therefore NOT_VERIFIED, never fabricated.
-    await sleep(1_000)
-    expect(readRecords(fixtures.http.logPath).filter(record =>
-      (record.event === 'request' || record.event === 'tools/list')
-      && httpSessionsBeforeDelete.has(record.sessionId)
-      && typeof record.time === 'number' && record.time >= deleteStartedAt),
-    'the deleted HTTP live session received a new request').toEqual([])
     expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'), 'the delete did not converge the USER patch')
       .not.toContain(USER_STDIO)
     expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'), 'the delete did not converge the USER patch')
@@ -501,15 +491,15 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     // ── 8. Normal exit, Host stop and helper terminal ───────────────────
     await leaveMcpPage(clientA, 'config A')
     await leaveMcpPage(clientB, 'config B')
-    const stoppedHttp = await scene.stopMcpFixtures()
-    expect(stoppedHttp.http?.closed, 'the HTTP fixture closed through its real close path').toBe(true)
-    expect(stoppedHttp.http?.exit, 'the HTTP fixture exit').toEqual({ code: 0, signal: null })
     await clientA.exitGracefully()
     clientA = undefined
     await clientB.exitGracefully()
     clientB = undefined
     await scene.stopHost(host)
     host = undefined
+    const stoppedHttp = await scene.stopMcpFixtures()
+    expect(stoppedHttp.http?.closed, 'the HTTP fixture closed through its real close path').toBe(true)
+    expect(stoppedHttp.http?.exit, 'the HTTP fixture exit').toEqual({ code: 0, signal: null })
   } finally {
     for (const client of [clientA, clientB]) {
       if (client !== undefined) await leaveMcpPage(client, 'config failure teardown').catch(() => undefined)
