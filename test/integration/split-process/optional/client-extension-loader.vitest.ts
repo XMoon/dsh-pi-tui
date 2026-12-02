@@ -214,8 +214,16 @@ async function confirmChoice(
 ): Promise<void> {
   await client.press('Enter')
   const started = Date.now()
+  let confirmed = false
   for (;;) {
     if (await settled()) return
+    const frame = await frameOf(client)
+    // The Settings editor can interpose its OWN confirmation step for a
+    // Config write. That is a distinct gesture, not a repeat of the choice.
+    if (!confirmed && /Enter confirm/u.test(actionBarOf(frame))) {
+      await client.press('Enter')
+      confirmed = true
+    }
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: the native choice never settled:\n${await frameOf(client)}`)
     }
@@ -274,6 +282,19 @@ async function scrollDetailTo(client: SplitProcessClient, needle: string, label:
     await sleep(80)
   }
   throw new Error(`${label}: the Detail never painted ${JSON.stringify(needle)}:\n${await frameOf(client)}`)
+}
+
+async function waitForDetailStatus(client: SplitProcessClient, status: string, label: string, timeoutMs = 60_000): Promise<string> {
+  const pattern = new RegExp(`This Client \\.\\/tui\\s+${status}`, 'u')
+  const started = Date.now()
+  for (;;) {
+    const frame = await frameOf(client)
+    if (pattern.test(frame)) return frame
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: the Detail never showed ${JSON.stringify(status)}:\n${frame}`)
+    }
+    await sleep(100)
+  }
 }
 
 /** The official Plugin Manager List refresh (never the Diagnostics read). */
@@ -624,8 +645,7 @@ test('installed extension packages apply and dispose through the official loader
     await refreshPluginList(clientA, 'A changed bytes refresh')
     await openPluginDetail(clientA, pkgA.name, 'A changed bytes')
     await scrollDetailTo(clientA, 'This Client ./tui', 'A changed bytes detail')
-    expect(await frameOf(clientA), 'the changed bytes were not reported as reload-required')
-      .toMatch(/This Client \.\/tui\s+Reload required/u)
+    await waitForDetailStatus(clientA, 'Reload required', 'A changed bytes')
     await leaveSettings(clientA, 'A after reload-required')
     expect((await frameOf(clientA)).includes('R8-A-LIVE'), 'the live old bytes were replaced in the same process').toBe(true)
     await waitForText(clientB, 'R8-B-LIVE', 'B peer footer while A reload-required')
@@ -635,8 +655,7 @@ test('installed extension packages apply and dispose through the official loader
     await refreshPluginList(clientA, 'A restored bytes refresh')
     await openPluginDetail(clientA, pkgA.name, 'A restored bytes')
     await scrollDetailTo(clientA, 'This Client ./tui', 'A restored bytes detail')
-    expect(await frameOf(clientA), 'the restored bytes were not ACTIVE again')
-      .toMatch(/This Client \.\/tui\s+Active/u)
+    await waitForDetailStatus(clientA, 'Active', 'A restored bytes')
     expect(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidA),
       'restoring disk bytes falsely re-imported the entry').toBe(appliesBeforeRestore)
     const changedAgain = await scene.setExtensionFixtureBytes('changed')
@@ -644,8 +663,7 @@ test('installed extension packages apply and dispose through the official loader
     await refreshPluginList(clientA, 'A second changed refresh')
     await openPluginDetail(clientA, pkgA.name, 'A second changed bytes')
     await scrollDetailTo(clientA, 'This Client ./tui', 'A second changed detail')
-    expect(await frameOf(clientA), 'the second changed bytes were not reload-required')
-      .toMatch(/This Client \.\/tui\s+Reload required/u)
+    await waitForDetailStatus(clientA, 'Reload required', 'A second changed bytes')
     const revisionBeforeChangedHmr = clientA.readRecords()
       .filter(record => record.op === 'startup-stage' && record.stage === 'surface-ready')
       .at(-1)?.revision
