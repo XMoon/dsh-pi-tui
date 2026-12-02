@@ -44,6 +44,13 @@ export interface SubmissionComposerPort {
    * keeps the pre-existing fire-and-forget write semantics.
    */
   readonly draftWriteAccepted?: () => boolean
+  /**
+   * Observe a real editor-document mutation (typing, deletion, paste, Undo,
+   * history recall or a programmatic restore). ABSENT means the composition
+   * cannot report draft changes; the archive posture then re-proves on its
+   * other triggers only.
+   */
+  onDraftChange?(listener: () => void): () => void
   /** One transient user-facing notice (`TuiApp.notify`). */
   notify(message: string, kind?: 'info' | 'error'): void
   /** Show/clear the local submit-ack row (`TuiApp.setSubmitPending`). */

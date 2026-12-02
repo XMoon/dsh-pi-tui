@@ -4608,6 +4608,9 @@ export class TuiApp {
    *  write, so an edit+Undo round trip that restores the same text/cursor
    *  can never pass an equality-only fence (ABA). */
   private editorEditEpoch = 0
+  /** App-level draft observers: the archived-current posture re-proves its
+   *  Remote detach when the LAST unresolved draft content is disposed. */
+  private readonly draftChangeListeners = new Set<() => void>()
   /** The latest window metadata, retained so remapped key hints stay live. */
   private transcriptWindow: (TranscriptWindowState & { firstTurn?: number; lastTurn?: number; hasOlder?: boolean; hasNewer?: boolean }) | undefined
   /** Styling of the current notify line: info (default) is dim with a ℹ,
@@ -5844,6 +5847,7 @@ export class TuiApp {
       // through onChange — the plugin subscription protocol must observe
       // host-driven draft/cursor changes).
       this.editorSeatHolder.notifyChanged()
+      this.notifyDraftChange()
     }
     // M9: the editor seat holder — the atomic handoff + current occupant.
     // The host default editor is the adapter source; a plugin editor
@@ -25811,6 +25815,16 @@ export class TuiApp {
    * body); a ONE-SHOT viewer keeps the main draft write (restored on
    * exit).
    */
+  /** Register one app-level draft observer; the returned disposer is idempotent. */
+  onDraftChange(listener: () => void): () => void {
+    this.draftChangeListeners.add(listener)
+    return () => { this.draftChangeListeners.delete(listener) }
+  }
+
+  private notifyDraftChange(): void {
+    for (const listener of [...this.draftChangeListeners]) listener()
+  }
+
   setDraft(text: string): void {
     this.clearExitConfirmation()
     // The ONE write admission (PR2/F1/F3): a held, disposed or stopped surface

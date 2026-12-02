@@ -4074,6 +4074,31 @@ export function applyRunnerWithRuntime(
       archiveNavigationHoldSessionId = undefined
       hold?.release()
     }
+    /** The ONE Remote detach attempt. It re-reads the CURRENT facts before the
+     *  gate/barrier commit; a still-unresolved draft, a withdrawn forwarded
+     *  form (hold), or an unsettled admitted write keeps the restricted owner
+     *  and the later content/settlement edge retries this same proof. */
+    const maybeDetachArchived = (currentId: string): boolean => {
+      if (remoteSources === undefined || workspaceArchive.archiveState(currentId) !== 'archived') return false
+      if (hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
+        || submissionRuntime.hasUnsettledClientWrite()) return false
+      archivePostureNotice = undefined
+      runDetached('session archive detach', async () => {
+        const outcome = await sessionRuntime.detachArchivedCurrent(() =>
+          hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
+            || submissionRuntime.hasUnsettledClientWrite())
+        if (outcome.kind === 'released-with-failures') {
+          for (const failure of outcome.failures) {
+            diag.warn('archived Session reference release failed', {
+              session: outcome.sessionId,
+              phase: failure.phase,
+              error: failure.error,
+            })
+          }
+        }
+      }, { diag, sessionId: () => ownership.currentSessionId() })
+      return true
+    }
     const disposeArchiveHoldScope = ownership.subscribeScopeInvalidation(() => {
       if (archiveNavigationHoldSessionId !== undefined
         && ownership.currentSessionId() !== archiveNavigationHoldSessionId) {
@@ -4127,25 +4152,7 @@ export function applyRunnerWithRuntime(
       // session runtime's gate/barrier. The exact Client reference is released
       // after the commit; the Host is never stopped. Direct keeps its
       // restricted owner (never auto-detaches).
-      if (remoteSources !== undefined && !unresolved && archiveNavigationHold === undefined
-        && !submissionRuntime.hasUnsettledClientWrite()) {
-        archivePostureNotice = undefined
-        runDetached('session archive detach', async () => {
-          const outcome = await sessionRuntime.detachArchivedCurrent(() =>
-            hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
-              || submissionRuntime.hasUnsettledClientWrite())
-          if (outcome.kind === 'released-with-failures') {
-            for (const failure of outcome.failures) {
-              diag.warn('archived Session reference release failed', {
-                session: outcome.sessionId,
-                phase: failure.phase,
-                error: failure.error,
-              })
-            }
-          }
-        }, { diag, sessionId: () => ownership.currentSessionId() })
-        return
-      }
+      if (maybeDetachArchived(currentId)) return
       const notice = archiveNavigationHold !== undefined
         ? 'Archived · unarchive to answer'
         : unresolved ? 'Archived · resolve draft' : 'Archived · resolve'
@@ -4153,6 +4160,10 @@ export function applyRunnerWithRuntime(
       archivePostureNotice = notice
       surface.display.notify(notice, 'info')
     })
+    const reDriveArchivedDetach = (): void => {
+      const currentId = ownership.currentSessionId()
+      if (currentId !== undefined) maybeDetachArchived(currentId)
+    }
 
     // PR3-A acquisition stage: the SDK renderer's tty lifetime STARTS when the
     // connector returns the mounted renderer and ENDS when the surface's ordered
@@ -6079,6 +6090,17 @@ export function applyRunnerWithRuntime(
       })
     }
     tasksBrowserAvailableOwner = () => command.tasksBrowserUiAvailable()
+    // SB-3 archived-current re-drive edges: the composer is mounted and the
+    // submission runtime is bound here, so draft disposal and real admitted
+    // write settlement can re-prove the Remote detach.
+    const disposeArchiveDraftEdge = surface.composer.onDraftChange?.(reDriveArchivedDetach)
+    const disposeArchiveWriteEdge = submissionRuntime.onClientWriteSettled?.(reDriveArchivedDetach)
+    if (disposeArchiveDraftEdge !== undefined || disposeArchiveWriteEdge !== undefined) {
+      lifecycleController.signal.addEventListener('abort', () => {
+        disposeArchiveDraftEdge?.()
+        disposeArchiveWriteEdge?.()
+      }, { once: true })
+    }
     // Split-Client only: the modal-safe Alt+W entry. It commits the root
     // presentation-only hold, withdraws the local modal seat, then opens the
     // EXISTING registered `/sessions` Browser through the SAME command action.

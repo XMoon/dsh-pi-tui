@@ -263,6 +263,12 @@ export interface SubmissionRuntime {
    * synchronously by the Client reload safety gate; never cached.
    */
   hasUnsettledClientWrite(): boolean
+  /**
+   * Observe the REAL terminal settlement of every accepted business write.
+   * The archived-current posture re-proves its Remote detach on this edge;
+   * ABSENT means the composition cannot report it.
+   */
+  onClientWriteSettled?(listener: () => void): () => void
 }
 
 const STALE_NOTICE =
@@ -280,6 +286,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
   // releases at its existing terminal settlement; the Client reload safety gate
   // reads the count (never a cached boolean, never the display ack row).
   let unsettledClientWrites = 0
+  const clientWriteSettledListeners = new Set<() => void>()
   const beginClientWrite = (): (() => void) => {
     unsettledClientWrites += 1
     let released = false
@@ -287,9 +294,14 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
       if (released) return
       released = true
       unsettledClientWrites -= 1
+      for (const listener of [...clientWriteSettledListeners]) listener()
     }
   }
   const hasUnsettledClientWrite = (): boolean => unsettledClientWrites > 0
+  const onClientWriteSettled = (listener: () => void): (() => void) => {
+    clientWriteSettledListeners.add(listener)
+    return () => { clientWriteSettledListeners.delete(listener) }
+  }
   // Alt+Up may finish a queue mutation while a transition is waiting on the
   // same writer barrier. Keep its confirmed local representation until the
   // transition outcome is known: commit drops it, failure restores it.
@@ -667,6 +679,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
     submitPrompt,
     beginClientWrite,
     hasUnsettledClientWrite,
+    onClientWriteSettled,
   }
 }
 
