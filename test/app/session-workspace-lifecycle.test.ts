@@ -1725,6 +1725,16 @@ test('a failed Activity observation is ONE nonfatal line and keeps the roster an
   const h = harness({ currentSessionId: CURRENT })
   await h.runSessions('')
   await h.vt.waitForRender()
+  // SB-3: Resume requires a PROVEN archive state. Publish the truthful
+  // official baseline for this roster; an unpushed observation stays `unknown`
+  // and must fail closed.
+  h.facts.handles[0]!.push(baseline({
+    workspaceId: 'ws-live',
+    path: '/ws',
+    title: 'Live',
+    sessionIds: [CURRENT, OTHER, THIRD],
+  }))
+  await h.vt.waitForRender()
   h.facts.observations[0]!.fail('activity read exploded')
   await waitUntil(() => h.view().includes('Activity unavailable: activity read exploded'),
     'the observation failure is visible as one nonfatal line')

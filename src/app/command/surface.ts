@@ -155,6 +155,8 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly workspaceArchive?: () => import('../session/workspace-archive-observation.ts').WorkspaceArchiveObservation | undefined
   /** SB-3: the Client-local Session Browser view preference, read live. */
   readonly sessionBrowserView?: () => import('./session-browser-view-owner.ts').SessionBrowserViewOwner | undefined
+  /** SB-3: the ONE archive/unarchive action owner, read live. */
+  readonly sessionArchiveAction?: () => import('./session-archive-action.ts').SessionArchiveActionOwner | undefined
   /** SB-3: the Client-root archive fact for the write bypasses that do not run
    *  through the session writer barrier (approval policy / permission preset). */
   readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
@@ -1583,6 +1585,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get sessionBrowserStatus() { return deps.sessionBrowserStatus?.() },
       get workspaceArchive() { return deps.workspaceArchive?.() },
       get sessionBrowserView() { return deps.sessionBrowserView?.() },
+      get sessionArchiveAction() { return deps.sessionArchiveAction?.() },
       diag: deps.diag,
       get currentSessionId() { return deps.ownership.currentSessionId() },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,

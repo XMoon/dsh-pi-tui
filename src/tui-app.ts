@@ -2225,6 +2225,16 @@ export interface SessionWorkspaceOpenOptions {
   /** Session Workspace PR3: the ONE optional read-only Host directory browse
    *  seam. Installed on the panel ONLY when this open really carries it. */
   readonly onListDirectory?: SessionWorkspacePanelHost['onListDirectory']
+  /** SB-3: the ONE archive action owner behind the same-lease Actions page. */
+  readonly onArchiveSession?: SessionWorkspacePanelHost['onArchiveSession']
+  /** SB-3: the explicitly confirmed Stop-and-Archive follow-up. */
+  readonly onConfirmArchiveStop?: SessionWorkspacePanelHost['onConfirmArchiveStop']
+  /** SB-3: restore one proven archived Session. */
+  readonly onUnarchiveSession?: SessionWorkspacePanelHost['onUnarchiveSession']
+  /** SB-3: copy the complete canonical Session id through the shared policy. */
+  readonly onCopySessionId?: SessionWorkspacePanelHost['onCopySessionId']
+  /** SB-3: apply the ONE Client-local archive filter (F4 View page). */
+  readonly onSetArchiveFilter?: SessionWorkspacePanelHost['onSetArchiveFilter']
   /** The physical lease's ONE close notification (user Esc, blocking-owner
    *  pre-emption or surface teardown). An owner-origin `close()` suppresses it. */
   readonly onClose: () => void
@@ -29478,6 +29488,42 @@ export class TuiApp {
             return Promise.reject(new Error('the Session Workspace lease was released'))
           }
           return options.onListDirectory!(path, signal)
+        },
+      }),
+      ...(options.onArchiveSession === undefined ? {} : {
+        onArchiveSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
+          }
+          return options.onArchiveSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onConfirmArchiveStop === undefined ? {} : {
+        onConfirmArchiveStop: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
+          }
+          return options.onConfirmArchiveStop!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onUnarchiveSession === undefined ? {} : {
+        onUnarchiveSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
+          }
+          return options.onUnarchiveSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onCopySessionId === undefined ? {} : {
+        onCopySessionId: (sessionId: string) => {
+          if (this.disposed || this.workspaceLease !== record) return Promise.resolve(false)
+          return options.onCopySessionId!(sessionId)
+        },
+      }),
+      ...(options.onSetArchiveFilter === undefined ? {} : {
+        onSetArchiveFilter: (filter) => {
+          if (this.disposed || this.workspaceLease !== record) return
+          options.onSetArchiveFilter!(filter)
         },
       }),
     }

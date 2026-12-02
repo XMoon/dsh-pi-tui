@@ -93,6 +93,11 @@ function harness(options: {
   readonly onNewSession?: (workspaceId: string, settle?: (outcome: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserNewSessionSettlement) => void) => void
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onInspectorSelection?: (selection: import('../../src/app/command/session-browser-presentation.ts').SessionInspectorSelection | undefined) => void
+  readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
+  readonly onSetArchiveFilter?: (filter: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserArchiveFilter) => void
   readonly isCurrent?: () => boolean
 } = {}): Harness {
   const columns = options.columns ?? 100
@@ -125,6 +130,11 @@ function harness(options: {
     ...(options.onNewSession === undefined ? {} : { onNewSession: options.onNewSession }),
     ...(options.onUseDirectory === undefined ? {} : { onUseDirectory: options.onUseDirectory }),
     ...(options.onInspectorSelection === undefined ? {} : { onInspectorSelection: options.onInspectorSelection }),
+    ...(options.onArchiveSession === undefined ? {} : { onArchiveSession: options.onArchiveSession }),
+    ...(options.onConfirmArchiveStop === undefined ? {} : { onConfirmArchiveStop: options.onConfirmArchiveStop }),
+    ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
+    ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
+    ...(options.onSetArchiveFilter === undefined ? {} : { onSetArchiveFilter: options.onSetArchiveFilter }),
     onClose: () => { state.closes += 1 },
     initialMode: options.initialMode ?? 'browse',
     initialBrowseScope: options.initialBrowseScope ?? 'all',
@@ -6931,5 +6941,225 @@ test('the Only archive filter paints the archived-only empty state', async () =>
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' })], archiveFilter: 'only' }))
   await h.paint()
   assert.match(h.raw(), /No archived sessions/u)
+  h.dispose()
+})
+
+test('F3 opens the same-lease Actions page and copies the complete canonical Session id', async () => {
+  const copies: string[] = []
+  const h = harness({
+    onCopySessionId: async (sessionId) => { copies.push(sessionId); return true },
+    onArchiveSession: async () => ({ kind: 'needs-confirmation', activity: [] }),
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 4, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.ok(/^> .*Other session/m.test(h.view()), `Other is selected:\n${h.view()}`)
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const page = h.view()
+  assert.ok(page.includes('Session Actions · other-se'), `F3 opens the same-lease Actions page:\n${page}`)
+  assert.ok(page.includes('Copy Session ID') && page.includes('Archive session'), `only the SB-3 actions are painted:\n${page}`)
+  assert.ok(!page.includes('Pin session') && !page.includes('Fork session'), 'no future action is advertised')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(copies, [OTHER], 'Copy sends the COMPLETE canonical id, never the short display id')
+  assert.ok(h.view().includes('Session ID copied'), 'the shared clipboard result is stated truthfully')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(/^> .*Other session/m.test(h.view()), 'Esc returns to the same list selection')
+  h.dispose()
+})
+
+test('a typed active refusal opens the danger confirmation; Cancel writes nothing and explicit Stop dispatches once', async () => {
+  const archives: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  const stops: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  const h = harness({
+    onArchiveSession: async (sessionId, revision) => {
+      archives.push({ sessionId, revision })
+      return { kind: 'needs-confirmation', activity: [{ kind: 'turn' }] }
+    },
+    onConfirmArchiveStop: async (sessionId, revision) => {
+      stops.push({ sessionId, revision })
+      return { kind: 'archived', stopRequested: true, notice: 'Archived · Stop requested' }
+    },
+  })
+  const workspace = {
+    revision: 7, state: 'ready' as const, facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace,
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.ok(/^> +Archive session/m.test(h.view()), `Archive is the explicit second action:\n${h.view()}`)
+  h.vt.sendInput('\r')
+  await h.paint()
+  let confirm = h.view()
+  assert.ok(confirm.includes('Stop and archive?'), `the typed refusal opens the danger page:\n${confirm}`)
+  assert.ok(confirm.includes('Host reports: Running turn'), 'the REAL Host activity family is painted')
+  assert.ok(confirm.includes('Queued input may be discarded.') && confirm.includes('Session history will be retained.'),
+    'both queue risk and retention are readable on the confirmation')
+  assert.deepEqual(archives, [{ sessionId: OTHER, revision: 7 }], 'one normal archive dispatch for the painted target')
+  // Cancel is the initial choice: Enter dispatches nothing and returns to the
+  // Actions page (the previous layer), never to a second write.
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(stops, [], 'Cancel dispatches no stop/archive')
+  assert.ok(h.view().includes('Session Actions'), 'Cancel returns to the previous same-lease layer')
+  // A deliberate new gesture reaches the explicit Stop step once.
+  h.vt.sendInput('\r')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(stops, [{ sessionId: OTHER, revision: 7 }], 'the explicit Stop and Archive dispatches exactly once')
+  assert.ok(h.view().includes('Archived · Stop requested'), 'the durable archive + stop request is stated, never "stopped"')
+  h.dispose()
+})
+
+test('an archived row Actions page offers Unarchive (never Archive) and dispatches the same typed target', async () => {
+  const unarchives: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  const h = harness({
+    onUnarchiveSession: async (sessionId, revision) => {
+      unarchives.push({ sessionId, revision })
+      return { kind: 'unarchived', notice: 'Session unarchived' }
+    },
+    onCopySessionId: async () => true,
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session' }),
+      row(OTHER, 2_000, { title: 'Other session', archive: 'archived' }),
+    ],
+    archiveFilter: 'show',
+    workspace: {
+      revision: 5, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set([OTHER]), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const page = h.view()
+  assert.ok(/^> +Unarchive/m.test(page), `Unarchive is the initial safe recovery action:\n${page}`)
+  assert.ok(page.includes('Copy Session ID'))
+  assert.ok(!page.includes('Archive session'), 'an archived row never offers Archive')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(unarchives, [{ sessionId: OTHER, revision: 5 }], 'the exact painted target + view revision dispatch once')
+  assert.ok(h.view().includes('Session unarchived'))
+  h.dispose()
+})
+
+test('F4 applies the Archived-sessions filter immediately and returns to the same Browse view', async () => {
+  const filters: string[] = []
+  const h = harness({ onSetArchiveFilter: (filter) => { filters.push(filter) } })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 2, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  const header = panelFrame(h)[0]!
+  assert.ok(header.includes('View [F4]'), `the header is the ONE View entry point:\n${h.view()}`)
+  h.vt.sendInput('\x1bOS')
+  await h.paint()
+  let page = h.view()
+  assert.ok(page.includes('View Options') && page.includes('Archived sessions'), `F4 opens the View page:\n${page}`)
+  assert.ok(page.includes('(*) Hide') && page.includes('( ) Show') && page.includes('( ) Only'),
+    'the current Client-local filter is visible')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(h.view().includes('Other session'), 'Esc returns without applying')
+  await clickCell(h, header.indexOf('View [F4]') + 2, 0)
+  assert.ok(h.view().includes('View Options'), `the painted header span opens the same View page:\n${h.view()}`)
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.ok(/^> +\( \) Show/m.test(h.view()), 'Down moves the View cursor')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(filters, ['show'], 'the filter is applied through the ONE view owner, with no Host write')
+  assert.ok(/^> .*Current session/m.test(h.view()), 'the View page returns to the same Browse selection')
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session', archive: 'archived' })],
+    archiveFilter: 'only',
+    workspace: {
+      revision: 2, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set([OTHER]), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  assert.ok(h.view().includes('Archived only'), 'a non-default filter is named in the header')
+  h.dispose()
+})
+
+test('a short confirmation frame keeps Cancel and the risks but withholds the Stop commit', async () => {
+  const stops: string[] = []
+  const h = harness({
+    columns: 100,
+    rows: 8,
+    onArchiveSession: async () => ({ kind: 'needs-confirmation', activity: [{ kind: 'turn' }] }),
+    onConfirmArchiveStop: async (sessionId) => {
+      stops.push(sessionId)
+      return { kind: 'archived', stopRequested: true, notice: 'Archived · Stop requested' }
+    },
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  const page = h.view()
+  assert.ok(page.includes('Queued input may be discarded.'), `the risk stays readable:\n${page}`)
+  assert.ok(!page.includes('Stop & Archive'), 'the commit row is withheld when the whole decision cannot be painted')
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(stops, [], 'an unpainted Stop row can never be committed')
   h.dispose()
 })

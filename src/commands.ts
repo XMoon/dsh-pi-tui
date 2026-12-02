@@ -334,6 +334,10 @@ export interface TuiCommandRunner {  ctx: Context
   readonly workspaceArchive?: import('./app/session/workspace-archive-observation.ts').WorkspaceArchiveObservation
   /** The Client-local Session Browser view preference (archive filter). */
   readonly sessionBrowserView?: import('./app/command/session-browser-view-owner.ts').SessionBrowserViewOwner
+  /** The ONE archive/unarchive action owner (SB-3). It captures the painted
+   *  target, applies the current-Session content pre-check and dispatches the
+   *  ONE official mutation; absent = this composition cannot mutate. */
+  readonly sessionArchiveAction?: import('./app/command/session-archive-action.ts').SessionArchiveActionOwner
   /** The runner's diagnostics channel (stderr + $DSH_HOME/logs). */
   diag: Diag
   /** The current session id. SYNC display/diagnostics ONLY — never an operation

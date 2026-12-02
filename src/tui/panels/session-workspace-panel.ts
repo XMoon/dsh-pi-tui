@@ -44,12 +44,15 @@ import {
 } from '@xmoon76/pi-tui'
 import type {
   SessionBrowserAnswerEligibility,
+  SessionBrowserArchiveFilter,
   SessionBrowserNewSessionSettlement,
   SessionBrowserReadSnapshot,
   SessionBrowserRow,
   SessionBrowserSearchResult,
   SessionInspectorSelection,
 } from '../../app/command/session-browser-presentation.ts'
+import type { SessionArchiveActionOutcome } from '../../app/command/session-archive-action.ts'
+import type { SessionArchiveActivity } from '../../runtime/session-archive-mutation-port.ts'
 import type {
   SessionActivityFact,
   SessionWorkspaceFact,
@@ -103,7 +106,19 @@ import {
  * global query editor; `search-results` is the Host+metadata result list;
  * `reader` is the full-width read-only committed-transcript Reader;
  * `inspector` is the full-width read-only Session Inspector page. */
-export type SessionWorkspaceFocus = 'search' | 'list' | 'search-results' | 'reader' | 'inspector' | 'directory'
+export type SessionWorkspaceFocus =
+  | 'search'
+  | 'list'
+  | 'search-results'
+  | 'reader'
+  | 'inspector'
+  | 'directory'
+  /** SB-3: the same-lease Actions page for ONE painted Session row. */
+  | 'actions'
+  /** SB-3: the same-lease Archived-sessions view filter. */
+  | 'view'
+  /** SB-3: the explicit Stop-and-Archive danger confirmation. */
+  | 'confirm'
 
 /** What the ONE PiTUI Session Workspace Presentation needs from `TuiApp`.
  *  Everything is read live; the panel never receives the app object. */
@@ -138,6 +153,19 @@ export interface SessionWorkspacePanelHost {
   readonly onInspectorSelection?: (selection: SessionInspectorSelection | undefined) => void
   /** The user's own close gesture (Esc at the root list). */
   readonly onClose: () => void
+  /** SB-3: the ONE archive action owner. Absent = this composition cannot
+   *  mutate, so the Actions page never paints that item. */
+  readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-3: the explicitly confirmed `stopActivity:true` follow-up. */
+  readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-3: restore one proven archived Session. */
+  readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-3: copy the complete canonical Session id through the ONE shared
+   *  client clipboard policy; `true` only when that policy delivered. */
+  readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
+  /** SB-3: the ONE Client-local archive-filter write. Absent = this
+   *  composition has no filter owner, so F4/the View page is not painted. */
+  readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
 }
 
 export interface SessionWorkspacePanelOptions {
@@ -254,6 +282,45 @@ interface SessionInspectorPage {
   readonly origin: 'browse' | 'search'
   readonly returnFocus: 'list' | 'search-results'
   anchor: InspectorReadingAnchor | undefined
+}
+
+/** One same-lease Actions page of the painted selected Session row. The
+ *  observation revision is captured with the row; a newer accepted view makes
+ *  the gesture stale before any dispatch. */
+interface SessionActionsPage {
+  readonly sessionId: string
+  readonly returnFocus: 'list' | 'search-results'
+  readonly viewRevision: number
+  readonly archived: boolean
+  index: number
+  busy: boolean
+}
+
+/** The SB-3-only View page: Archived sessions Hide/Show/Only. */
+interface SessionViewPage {
+  readonly returnFocus: 'list' | 'search-results'
+  index: number
+}
+
+/** The explicit Stop-and-Archive danger confirmation. It exists only after the
+ *  Host's typed active refusal; Cancel is the initial choice. */
+interface SessionConfirmPage {
+  readonly sessionId: string
+  readonly returnFocus: 'list' | 'search-results'
+  readonly viewRevision: number
+  readonly activity: readonly SessionArchiveActivity[]
+  index: number
+  busy: boolean
+}
+
+/** One actions-page item. The letters are the menu-local bare shortcuts. */
+type SessionActionItem = 'copy' | 'archive' | 'unarchive'
+
+const ARCHIVE_FILTER_OPTIONS: readonly SessionBrowserArchiveFilter[] = ['hide', 'show', 'only']
+const ARCHIVE_FILTER_LABELS: Readonly<Record<SessionBrowserArchiveFilter, string>> = {
+  hide: 'Hide',
+  show: 'Show',
+  only: 'Only',
 }
 
 /** Truncate one rendered line to the pane width and pad it with plain spaces. */
@@ -510,7 +577,21 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
 
 /** One clickable Action Bar verb of the LAST painted frame. Every id maps onto
  *  an EXISTING panel method; the bar never grows a second navigation state. */
-type SessionBarAction = 'close' | 'open' | 'peek' | 'inspect' | 'results' | 'verify' | 'cancel' | 'activate-row'
+type SessionBarAction =
+  | 'close'
+  | 'open'
+  | 'peek'
+  | 'inspect'
+  | 'results'
+  | 'verify'
+  | 'cancel'
+  | 'activate-row'
+  | 'actions'
+  | 'view'
+  | 'page-select'
+  | 'page-back'
+  | 'confirm-cancel'
+  | 'confirm-select'
 
 /** A wheel-only viewport row. It carries no id/action and is never a click
  *  target; the panel routes it to the EXISTING selection or scroll method of
@@ -520,7 +601,18 @@ type WheelZoneKind = 'wheel-browse' | 'wheel-results' | 'wheel-reader' | 'wheel-
 /** One painted mouse target of the LAST frame. `xEnd` is inclusive and every
  *  range is the REAL painted cell range: a truncated/omitted target has none. */
 interface HitRegion {
-  readonly kind: 'tree-row' | 'folder-toggle' | 'result' | 'search' | 'search-hint' | 'bar-action' | 'directory-input' | 'directory-suggestion' | WheelZoneKind
+  readonly kind:
+    | 'tree-row'
+    | 'folder-toggle'
+    | 'result'
+    | 'search'
+    | 'search-hint'
+    | 'view-hint'
+    | 'bar-action'
+    | 'page-row'
+    | 'directory-input'
+    | 'directory-suggestion'
+    | WheelZoneKind
   readonly id?: string
   readonly action?: SessionBarAction
   readonly xStart: number
@@ -603,6 +695,12 @@ export class SessionWorkspacePanel implements Component {
   private lastPaintedBrowseIds: string[] = []
   private lastPaintedTreeIds: string[] = []
   private lastPaintedResultIds: string[] = []
+  /** SB-3 page rows the LAST frame really painted: an Enter/click can never
+   *  commit a row the current height did not paint. */
+  private lastPaintedActionItems: readonly SessionActionItem[] = []
+  private lastPaintedFilterOptions: readonly SessionBrowserArchiveFilter[] = []
+  private lastPaintedConfirmCancel = false
+  private lastPaintedConfirmStop = false
   /** The visible-title collisions of THIS frame's real identity slots. Only a
    *  colliding row keeps its short Session id; there is no persistent map and no
    *  render-triggered IO. */
@@ -647,6 +745,12 @@ export class SessionWorkspacePanel implements Component {
   private reader: SessionTranscriptReader | undefined
   /** The ONE full-width read-only Inspector reading; `undefined` = list mode. */
   private inspectorPage: SessionInspectorPage | undefined
+  /** SB-3: the ONE same-lease Actions page of ONE painted Session row. */
+  private actionsPage: SessionActionsPage | undefined
+  /** SB-3: the ONE Archived-sessions view page. */
+  private viewPage: SessionViewPage | undefined
+  /** SB-3: the explicit Stop-and-Archive confirmation. */
+  private confirmPage: SessionConfirmPage | undefined
   /** Whether THIS frame really painted the Inspector page's own identity/body.
    *  A frame too short to paint it reports no target and advertises no scroll. */
   private inspectorPagePainted = false
@@ -1153,6 +1257,30 @@ export class SessionWorkspacePanel implements Component {
       this.handleEscape()
       return
     }
+    if (this.focus === 'actions') {
+      this.handleActionsInput(data)
+      return
+    }
+    if (this.focus === 'view') {
+      this.handleViewInput(data)
+      return
+    }
+    if (this.focus === 'confirm') {
+      this.handleConfirmInput(data)
+      return
+    }
+    // F3/F4 are root list/result chords: the search editor, Reader, Inspector
+    // and inline path editor keep their own keyboard and never cross seats.
+    if (this.focus === 'list' || this.focus === 'search-results') {
+      if (matchesKey(data, SESSION_WORKSPACE_CHORDS.actions.keys[0])) {
+        this.openActions()
+        return
+      }
+      if (matchesKey(data, SESSION_WORKSPACE_CHORDS.view.keys[0])) {
+        this.openView()
+        return
+      }
+    }
     if (this.focus === 'search') {
       this.handleSearchInput(data)
       return
@@ -1174,6 +1302,20 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private handleEscape(): void {
+    if (this.focus === 'confirm') {
+      // An already dispatched stop/archive cannot be cancelled by leaving the
+      // page; its ONE result still settles the notice.
+      if (this.confirmPage?.busy !== true) this.closeConfirm()
+      return
+    }
+    if (this.focus === 'actions') {
+      if (this.actionsPage?.busy !== true) this.closeActions()
+      return
+    }
+    if (this.focus === 'view') {
+      this.closeView()
+      return
+    }
     if (this.focus === 'inspector') {
       this.closeInspector()
       return
@@ -1369,6 +1511,355 @@ export class SessionWorkspacePanel implements Component {
       Math.max(0, this.lastInspectorPageLines.length - this.lastInspectorPageBodyRows),
     )
     page.anchor = this.inspectorAnchorAt(this.lastInspectorPageLines, next)
+    this.host.requestRender()
+  }
+
+  // ── SB-3: same-lease Actions / View / danger confirmation ───────────────
+
+  /** The painted selected Session row this gesture may manage. Only a row the
+   *  LAST frame really painted is admitted, exactly like Resume/Read/Inspect. */
+  private selectedSessionTarget(): {
+    readonly sessionId: string
+    readonly returnFocus: 'list' | 'search-results'
+    readonly viewRevision: number
+    readonly fact: SessionWorkspaceRowFact
+  } | undefined {
+    if (this.focus !== 'list' && this.focus !== 'search-results') return undefined
+    if (this.chooserMode() || this.directoryEntryActive) return undefined
+    if (this.snapshot.resumePending || this.newSessionPending !== undefined) return undefined
+    const returnFocus = this.focus
+    const sessionId = returnFocus === 'search-results' ? this.selectedSearchSessionId : this.selectedBrowseSessionId()
+    if (sessionId === undefined) return undefined
+    const painted = returnFocus === 'search-results' ? this.lastPaintedResultIds : this.lastPaintedBrowseIds
+    if (!painted.includes(sessionId)) return undefined
+    const fact = this.frameView().rowsById.get(sessionId)
+    if (fact === undefined) return undefined
+    return {
+      sessionId,
+      returnFocus,
+      viewRevision: this.snapshot.workspace?.revision ?? 0,
+      fact,
+    }
+  }
+
+  private sessionTitleOf(sessionId: string): string | undefined {
+    const title = this.snapshot.rows.find(row => row.id === sessionId)?.title
+    if (title === undefined || title === '') return undefined
+    return sanitizedPhysicalLine(title)
+  }
+
+  /** F3: open the same-lease Actions page of the painted selected Session row. */
+  private openActions(): void {
+    const target = this.selectedSessionTarget()
+    if (target === undefined) return
+    const archived = target.fact.archive === 'archived'
+    const hasCopy = this.host.onCopySessionId !== undefined
+    const hasMutation = archived
+      ? this.host.onUnarchiveSession !== undefined
+      : this.host.onArchiveSession !== undefined
+    if (!hasCopy && !hasMutation) return
+    this.actionsPage = {
+      sessionId: target.sessionId,
+      returnFocus: target.returnFocus,
+      viewRevision: target.viewRevision,
+      archived,
+      index: 0,
+      busy: false,
+    }
+    this.focus = 'actions'
+    this.host.requestRender()
+  }
+
+  private closeActions(): void {
+    const page = this.actionsPage
+    if (page === undefined) return
+    this.actionsPage = undefined
+    this.confirmPage = undefined
+    this.focus = page.returnFocus
+    this.host.requestRender()
+  }
+
+  /** Whether this composition has at least one real Session action owner. */
+  private canManageSessions(): boolean {
+    return this.host.onCopySessionId !== undefined
+      || this.host.onArchiveSession !== undefined
+      || this.host.onUnarchiveSession !== undefined
+  }
+
+  private actionItems(page: SessionActionsPage): readonly SessionActionItem[] {
+    if (page.archived) {
+      const items: SessionActionItem[] = []
+      if (this.host.onUnarchiveSession !== undefined) items.push('unarchive')
+      if (this.host.onCopySessionId !== undefined) items.push('copy')
+      return items
+    }
+    const items: SessionActionItem[] = []
+    if (this.host.onCopySessionId !== undefined) items.push('copy')
+    if (this.host.onArchiveSession !== undefined) items.push('archive')
+    return items
+  }
+
+  private actionItemLabel(item: SessionActionItem): string {
+    switch (item) {
+      case 'copy': return 'Copy Session ID'
+      case 'archive': return 'Archive session'
+      case 'unarchive': return 'Unarchive'
+    }
+  }
+
+  private handleActionsInput(data: string): void {
+    const page = this.actionsPage
+    if (page === undefined || page.busy) return
+    const items = this.actionItems(page)
+    if (items.length === 0) return
+    if (matchesKey(data, Key.up)) {
+      page.index = (page.index - 1 + items.length) % items.length
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.down)) {
+      page.index = (page.index + 1) % items.length
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.home)) {
+      page.index = 0
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.end)) {
+      page.index = items.length - 1
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      const item = items[Math.min(page.index, items.length - 1)]!
+      if (this.lastPaintedActionItems.includes(item)) this.runActionItem(item)
+      return
+    }
+    // The menu owns input while it is open: the bare letters are only the
+    // same semantic items, never a second action taxonomy.
+    const shortcut: SessionActionItem | undefined = data === 'c'
+      ? 'copy'
+      : data === 'a'
+        ? 'archive'
+        : data === 'u'
+          ? 'unarchive'
+          : undefined
+    if (shortcut === undefined) return
+    const index = items.indexOf(shortcut)
+    if (index < 0 || !this.lastPaintedActionItems.includes(shortcut)) return
+    page.index = index
+    this.runActionItem(shortcut)
+  }
+
+  private runActionItem(item: SessionActionItem): void {
+    const page = this.actionsPage
+    if (page === undefined || page.busy) return
+    if (!this.actionItems(page).includes(item)) return
+    // Only a row the LAST frame really painted may commit.
+    if (!this.lastPaintedActionItems.includes(item)) return
+    if (item === 'copy') {
+      const copy = this.host.onCopySessionId
+      if (copy === undefined) return
+      page.busy = true
+      this.host.requestRender()
+      let pending: Promise<boolean>
+      try {
+        pending = copy(page.sessionId)
+      } catch (error) {
+        page.busy = false
+        this.statusMessage = 'Copy failed'
+        this.host.requestRender()
+        return
+      }
+      pending.then((delivered) => {
+        if (this.disposed || this.actionsPage !== page) return
+        page.busy = false
+        // OSC 52 emission has no ACK; the shared policy's boolean is the one
+        // truthful "delivered" result it can report.
+        this.statusMessage = delivered ? 'Session ID copied' : 'Copy failed'
+        this.host.requestRender()
+      }, () => {
+        if (this.disposed || this.actionsPage !== page) return
+        page.busy = false
+        this.statusMessage = 'Copy failed'
+        this.host.requestRender()
+      })
+      return
+    }
+    const run = item === 'archive' ? this.host.onArchiveSession : this.host.onUnarchiveSession
+    if (run === undefined) return
+    page.busy = true
+    this.host.requestRender()
+    let pending: Promise<SessionArchiveActionOutcome>
+    try {
+      pending = run(page.sessionId, page.viewRevision)
+    } catch (error) {
+      this.failActionPage(page, error)
+      return
+    }
+    pending.then(
+      outcome => this.settleActionOutcome(page, outcome),
+      error => this.failActionPage(page, error),
+    )
+  }
+
+  private failActionPage(page: SessionActionsPage, error: unknown): void {
+    if (this.disposed || this.actionsPage !== page) return
+    page.busy = false
+    this.actionsPage = undefined
+    this.confirmPage = undefined
+    this.focus = page.returnFocus
+    this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+    this.host.requestRender()
+  }
+
+  private settleActionOutcome(page: SessionActionsPage, outcome: SessionArchiveActionOutcome): void {
+    if (this.disposed || this.actionsPage !== page) return
+    page.busy = false
+    if (outcome.kind === 'needs-confirmation') {
+      // The Host proved active work: only an explicit confirmation may dispatch
+      // the ONE `stopActivity:true` follow-up. Cancel dispatches nothing.
+      this.confirmPage = {
+        sessionId: page.sessionId,
+        returnFocus: page.returnFocus,
+        viewRevision: page.viewRevision,
+        activity: outcome.activity,
+        index: 0,
+        busy: false,
+      }
+      this.focus = 'confirm'
+      this.host.requestRender()
+      return
+    }
+    this.actionsPage = undefined
+    this.focus = page.returnFocus
+    this.statusMessage = outcome.kind === 'stale'
+      ? 'Archive unavailable — view changed'
+      : outcome.notice
+    this.host.requestRender()
+  }
+
+  /** F4: open the Archived-sessions Hide/Show/Only page. */
+  private openView(): void {
+    if (this.host.onSetArchiveFilter === undefined) return
+    if (this.chooserMode() || this.directoryEntryActive) return
+    if (this.snapshot.resumePending || this.newSessionPending !== undefined) return
+    const current = this.snapshot.archiveFilter ?? 'hide'
+    this.viewPage = {
+      returnFocus: this.focus === 'search-results' ? 'search-results' : 'list',
+      index: Math.max(0, ARCHIVE_FILTER_OPTIONS.indexOf(current)),
+    }
+    this.focus = 'view'
+    this.host.requestRender()
+  }
+
+  private closeView(): void {
+    const page = this.viewPage
+    if (page === undefined) return
+    this.viewPage = undefined
+    this.focus = page.returnFocus
+    this.host.requestRender()
+  }
+
+  private handleViewInput(data: string): void {
+    const page = this.viewPage
+    if (page === undefined) return
+    if (matchesKey(data, Key.up)) {
+      page.index = (page.index - 1 + ARCHIVE_FILTER_OPTIONS.length) % ARCHIVE_FILTER_OPTIONS.length
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.down)) {
+      page.index = (page.index + 1) % ARCHIVE_FILTER_OPTIONS.length
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.home)) {
+      page.index = 0
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.end)) {
+      page.index = ARCHIVE_FILTER_OPTIONS.length - 1
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      const filter = ARCHIVE_FILTER_OPTIONS[page.index]!
+      if (this.lastPaintedFilterOptions.includes(filter)) this.applyViewFilter(filter)
+    }
+  }
+
+  /** A View selection applies immediately to the SAME Browse view and returns
+   *  to it; there is no Save/Apply step and no Host write. */
+  private applyViewFilter(filter: SessionBrowserArchiveFilter): void {
+    const page = this.viewPage
+    if (page === undefined) return
+    this.viewPage = undefined
+    this.focus = page.returnFocus
+    this.host.onSetArchiveFilter?.(filter)
+    this.host.requestRender()
+  }
+
+  private closeConfirm(): void {
+    const page = this.confirmPage
+    if (page === undefined) return
+    this.confirmPage = undefined
+    this.focus = this.actionsPage === undefined ? page.returnFocus : 'actions'
+    this.host.requestRender()
+  }
+
+  private handleConfirmInput(data: string): void {
+    const page = this.confirmPage
+    if (page === undefined || page.busy) return
+    if (matchesKey(data, Key.up) || matchesKey(data, Key.down)
+      || matchesKey(data, Key.left) || matchesKey(data, Key.right)
+      || matchesKey(data, Key.tab)) {
+      // Stop & Archive is selectable only while the whole decision is readable.
+      page.index = page.index === 0 && this.lastPaintedConfirmStop ? 1 : 0
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      this.runConfirmSelection()
+    }
+  }
+
+  private runConfirmSelection(): void {
+    const page = this.confirmPage
+    if (page === undefined || page.busy) return
+    if (page.index === 0) {
+      this.closeConfirm()
+      return
+    }
+    const run = this.host.onConfirmArchiveStop
+    if (run === undefined) return
+    // A commit row the current frame did not paint is not a decision target.
+    if (!this.lastPaintedConfirmStop) return
+    page.busy = true
+    this.host.requestRender()
+    let pending: Promise<SessionArchiveActionOutcome>
+    try {
+      pending = run(page.sessionId, page.viewRevision)
+    } catch (error) {
+      this.failConfirmPage(page, error)
+      return
+    }
+    pending.then((outcome) => {
+      if (this.disposed || this.confirmPage !== page) return
+      page.busy = false
+      this.confirmPage = undefined
+      this.actionsPage = undefined
+      this.focus = page.returnFocus
+      this.statusMessage = outcome.kind === 'stale'
+        ? 'Archive unavailable — view changed'
+        : outcome.kind === 'needs-confirmation'
+          ? 'Not archived · Session is still active'
+          : outcome.notice
+      this.host.requestRender()
+    }, error => this.failConfirmPage(page, error))
+  }
+
+  private failConfirmPage(page: SessionConfirmPage, error: unknown): void {
+    if (this.disposed || this.confirmPage !== page) return
+    page.busy = false
+    this.confirmPage = undefined
+    this.actionsPage = undefined
+    this.focus = page.returnFocus
+    this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
     this.host.requestRender()
   }
 
@@ -2064,6 +2555,71 @@ export class SessionWorkspacePanel implements Component {
           case 'verify': return this.handleDirectorySubmit()
           case 'cancel': return this.closeDirectoryChooser()
           case 'activate-row': return this.activateSelectedBrowseRow()
+          case 'actions':
+            if (region.id === this.currentBarTargetId()) this.openActions()
+            return
+          case 'view': return this.openView()
+          case 'page-select': {
+            if (this.focus === 'actions') {
+              const page = this.actionsPage
+              if (page === undefined || page.busy) return
+              const items = this.actionItems(page)
+              const item = items[Math.min(page.index, items.length - 1)]
+              if (item !== undefined) this.runActionItem(item)
+              return
+            }
+            if (this.focus === 'view') {
+              const page = this.viewPage
+              if (page !== undefined) {
+                const filter = ARCHIVE_FILTER_OPTIONS[page.index]!
+                if (this.lastPaintedFilterOptions.includes(filter)) this.applyViewFilter(filter)
+              }
+              return
+            }
+            if (this.focus === 'confirm') this.runConfirmSelection()
+            return
+          }
+          case 'page-back':
+            if (this.focus === 'actions') this.closeActions()
+            else if (this.focus === 'view') this.closeView()
+            else if (this.focus === 'confirm') this.closeConfirm()
+            return
+          case 'confirm-cancel': return this.closeConfirm()
+          case 'confirm-select': return this.runConfirmSelection()
+        }
+        return
+      }
+      case 'page-row': {
+        if (region.id === undefined) return
+        if (this.focus === 'actions') {
+          const page = this.actionsPage
+          if (page === undefined || page.busy) return
+          const item = this.actionItems(page).find(candidate => candidate === region.id) as SessionActionItem | undefined
+          if (item === undefined || !this.lastPaintedActionItems.includes(item)) return
+          page.index = this.actionItems(page).indexOf(item)
+          this.runActionItem(item)
+          return
+        }
+        if (this.focus === 'view') {
+          const filter = ARCHIVE_FILTER_OPTIONS.find(candidate => candidate === region.id)
+          const page = this.viewPage
+          if (filter === undefined || page === undefined || !this.lastPaintedFilterOptions.includes(filter)) return
+          page.index = ARCHIVE_FILTER_OPTIONS.indexOf(filter)
+          this.applyViewFilter(filter)
+          return
+        }
+        if (this.focus === 'confirm') {
+          const page = this.confirmPage
+          if (page === undefined || page.busy) return
+          if (region.id === 'cancel') {
+            page.index = 0
+            this.closeConfirm()
+            return
+          }
+          if (region.id === 'stop' && this.lastPaintedConfirmStop) {
+            page.index = 1
+            this.runConfirmSelection()
+          }
         }
         return
       }
@@ -2117,6 +2673,11 @@ export class SessionWorkspacePanel implements Component {
         this.enterSearch('search')
         return
       }
+      case 'view-hint': {
+        if (this.directoryEntryActive) return
+        this.openView()
+        return
+      }
     }
     this.host.requestRender()
   }
@@ -2130,6 +2691,10 @@ export class SessionWorkspacePanel implements Component {
     this.lastPaintedBrowseIds = []
     this.lastPaintedTreeIds = []
     this.lastPaintedResultIds = []
+    this.lastPaintedActionItems = []
+    this.lastPaintedFilterOptions = []
+    this.lastPaintedConfirmCancel = false
+    this.lastPaintedConfirmStop = false
     this.browseIdentityIds = new Set()
     this.searchIdentityIds = new Set()
     this.lastPaintedInlineInspectorSessionId = undefined
@@ -2198,7 +2763,9 @@ export class SessionWorkspacePanel implements Component {
     // The global search keeps its context line; a plain Browse frame has ONE
     // header and never repeats the Current Session or an All-workspaces scope.
     if (this.focus === 'reader') lines.push(this.renderReaderContext(width))
-    else if (this.searchMode) lines.push(this.renderSearchContext(width))
+    else if (this.searchMode && this.focus !== 'actions' && this.focus !== 'view' && this.focus !== 'confirm') {
+      lines.push(this.renderSearchContext(width))
+    }
     lines.push(color.border('─'.repeat(Math.max(1, width))))
     // A 4/5-row terminal keeps ONE header line and ONE body row so the Esc row
     // never disappears; from 6 rows both rules fit.
@@ -2224,6 +2791,17 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private renderHeader(width: number): { readonly line: string; readonly regions: readonly HitRegion[] } {
+    if (this.focus === 'actions' || this.focus === 'confirm') {
+      const page = this.focus === 'actions' ? this.actionsPage : this.confirmPage
+      // An empty body already withholds the page's own commit rows; the header
+      // may still name the page identity, never a Session it did not paint.
+      const identity = page === undefined ? '' : ` · ${sanitizedPhysicalLine(shortSessionId(page.sessionId))}`
+      const title = this.focus === 'actions' ? 'Session Actions' : 'Stop and archive?'
+      return { line: fit(`${color.textStrong(title)}${color.textMuted(identity)}`, width), regions: [] }
+    }
+    if (this.focus === 'view') {
+      return { line: fit(`${color.textStrong('View Options')}${color.textMuted(' · Archived sessions')}`, width), regions: [] }
+    }
     if (this.focus === 'inspector') {
       // The full-width read-only Inspector names the SAME target it reads and
       // never advertises a second / Search entry behind that page.
@@ -2233,17 +2811,31 @@ export class SessionWorkspacePanel implements Component {
       return { line: fit(`${color.textStrong('Session Inspector')}${color.textMuted(shortId)}`, width), regions: [] }
     }
     const title = this.chooserMode() ? 'Choose workspace' : 'Sessions'
-    const left = `${color.textStrong(title)}${color.textMuted(` · ${this.visibleSessionCount()}`)}`
+    const filter = this.snapshot.archiveFilter
+    const filterLabel = filter === 'only' ? 'Archived only' : filter === 'show' ? 'Archived shown' : undefined
+    const count = ` · ${this.visibleSessionCount()}${filterLabel === undefined ? '' : ` · ${filterLabel}`}`
+    const left = `${color.textStrong(title)}${color.textMuted(count)}`
     if (this.directoryEntryActive || this.focus === 'reader') {
       // The inline path editor and the Reader each own the keyboard: no visible
       // or clickable / Search target may enter another presentation behind them.
       return { line: fit(left, width), regions: [] }
     }
-    const trailing = color.textMuted('/ Search')
+    // The header owns the View entry point and Search; both are real painted
+    // targets only while this frame's root list owns the input.
+    const showView = this.host.onSetArchiveFilter !== undefined
+      && (this.focus === 'list' || this.focus === 'search-results')
+    const viewText = `View [${SESSION_WORKSPACE_CHORDS.view.label}]`
+    const trailingText = showView ? `${viewText} · / Search` : '/ Search'
+    const trailing = color.textMuted(trailingText)
     const line = withTrailing(left, trailing, width)
     const regions: HitRegion[] = []
     if (width > visibleWidth(trailing)) {
-      regions.push({ kind: 'search-hint', xStart: width - visibleWidth(trailing), xEnd: width - 1, line: 0 })
+      const start = width - visibleWidth(trailing)
+      if (showView) {
+        regions.push({ kind: 'view-hint', xStart: start, xEnd: start + visibleWidth(viewText) - 1, line: 0 })
+      }
+      const searchStart = width - visibleWidth('/ Search')
+      regions.push({ kind: 'search-hint', xStart: searchStart, xEnd: width - 1, line: 0 })
     }
     return { line, regions }
   }
@@ -2303,6 +2895,11 @@ export class SessionWorkspacePanel implements Component {
     // width in every layout: no Browse column, right pane or local action row.
     if (this.focus === 'reader') return this.renderReaderPane(width, budget)
     if (this.focus === 'inspector') return this.renderInspectorPage(width, budget)
+    // SB-3: the Actions/View/confirmation pages are the same lease's body, not
+    // a second screen or overlay seat.
+    if (this.focus === 'actions') return this.renderActionsPage(width, budget)
+    if (this.focus === 'view') return this.renderViewPage(width, budget)
+    if (this.focus === 'confirm') return this.renderConfirmPage(width, budget)
     // The inline Host directory editor owns the keyboard and its status/error
     // lines: it keeps the FULL body width instead of being squeezed into the
     // list column. It is a transient editor, not the two-column Browse reading.
@@ -3255,6 +3852,137 @@ export class SessionWorkspacePanel implements Component {
   /** The Reader's ONE scrollable body. The global Action Bar is the only exit
    *  affordance; the body owns no local action row. Only a `ready` document
    *  registers a wheel target, and only for the physical rows it really paints. */
+  /** One same-lease page row: the shared `> ` + bold `textStrong` selection
+   *  device for the highlighted item and ordinary role-3 text otherwise. */
+  private pageRowLine(label: string, selected: boolean, width: number): string {
+    const prefix = selected ? `${color.primary('> ')}` : '  '
+    return fit(`${prefix}${selected ? color.textStrong(label) : color.text(label)}`, width)
+  }
+
+  private renderActionsPage(width: number, budget: number): PaneRender {
+    const page = this.actionsPage
+    if (page === undefined || budget <= 0) return { lines: [], regions: [] }
+    const lines: string[] = []
+    const regions: HitRegion[] = []
+    const items = this.actionItems(page)
+    const title = this.sessionTitleOf(page.sessionId)
+    const identity = title === undefined
+      ? shortSessionId(page.sessionId)
+      : `${title} · ${shortSessionId(page.sessionId)}`
+    if (budget >= 3) lines.push(fit(color.textDim(sanitizedPhysicalLine(identity)), width))
+    if (page.busy) {
+      lines.push(fit(color.textDim(page.archived ? 'Unarchiving…' : 'Archiving…'), width))
+      return { lines: lines.slice(0, budget), regions }
+    }
+    const painted: SessionActionItem[] = []
+    for (const [index, item] of items.entries()) {
+      if (lines.length >= budget) break
+      lines.push(this.pageRowLine(this.actionItemLabel(item), index === page.index, width))
+      regions.push({ kind: 'page-row', id: item, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length - 1 })
+      painted.push(item)
+    }
+    this.lastPaintedActionItems = painted
+    // The copy/refusal result of THIS page is the same ONE status fact the
+    // list paints; it never replaces an action row.
+    if (this.statusMessage !== undefined && lines.length < budget) {
+      lines.push(fit(color.textMuted(sanitizedPhysicalLine(this.statusMessage)), width))
+    }
+    // The one-line explanation is optional chrome: it never pushes an action
+    // out of the frame (the action rows were granted first).
+    if (items.length > 0 && lines.length < budget && !page.archived) {
+      lines.push(fit(color.textMuted('Session history is kept; the Session leaves ordinary Browse.'), width))
+    } else if (items.length > 0 && lines.length < budget && page.archived) {
+      lines.push(fit(color.textMuted('Unarchive makes the Session available to Open again.'), width))
+    }
+    return { lines: lines.slice(0, budget), regions }
+  }
+
+  private renderViewPage(width: number, budget: number): PaneRender {
+    const page = this.viewPage
+    if (page === undefined || budget <= 0) return { lines: [], regions: [] }
+    const lines: string[] = []
+    const regions: HitRegion[] = []
+    const current = this.snapshot.archiveFilter ?? 'hide'
+    if (budget >= 5) lines.push(fit(color.textDim('Archived sessions'), width))
+    const painted: SessionBrowserArchiveFilter[] = []
+    for (const [index, filter] of ARCHIVE_FILTER_OPTIONS.entries()) {
+      if (lines.length >= budget) break
+      const marker = current === filter ? '(*)' : '( )'
+      const label = `${marker} ${ARCHIVE_FILTER_LABELS[filter]}`
+      lines.push(this.pageRowLine(label, index === page.index, width))
+      regions.push({ kind: 'page-row', id: filter, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length - 1 })
+      painted.push(filter)
+    }
+    this.lastPaintedFilterOptions = painted
+    return { lines: lines.slice(0, budget), regions }
+  }
+
+  private renderConfirmPage(width: number, budget: number): PaneRender {
+    const page = this.confirmPage
+    if (page === undefined || budget <= 0) return { lines: [], regions: [] }
+    const lines: string[] = []
+    const regions: HitRegion[] = []
+    const title = this.sessionTitleOf(page.sessionId)
+    const identity = title === undefined
+      ? shortSessionId(page.sessionId)
+      : `${title} · ${shortSessionId(page.sessionId)}`
+    const riskOne = 'Work will be requested to stop. Queued input may be discarded.'
+    const riskTwo = 'Session history will be retained.'
+    const activity = this.archiveActivitySummary(page.activity)
+    if (page.busy) {
+      if (budget >= 2) lines.push(fit(color.textDim(sanitizedPhysicalLine(identity)), width))
+      lines.push(fit(color.textDim('Requesting stop and archive…'), width))
+      return { lines: lines.slice(0, budget), regions }
+    }
+    // The exact target and BOTH risks are the mandatory readable body. A short
+    // frame first keeps Cancel and the risks; Stop & Archive is painted (and
+    // therefore activatable) only when the whole decision is readable.
+    if (budget > 2) lines.push(fit(color.text(sanitizedPhysicalLine(identity)), width))
+    if (budget > 2) lines.push(fit(color.textDim(activity), width))
+    const riskStart = lines.length
+    const riskLines = [riskOne, riskTwo]
+    for (const risk of riskLines) {
+      if (lines.length >= budget - 1) break
+      lines.push(fit(color.textDim(risk), width))
+    }
+    const wholeRiskPainted = lines.length - riskStart === riskLines.length
+    const cancelIndex = lines.length
+    if (cancelIndex < budget) {
+      lines.push(this.pageRowLine('Cancel', page.index === 0, width))
+      regions.push({ kind: 'page-row', id: 'cancel', xStart: 0, xEnd: Math.max(0, width - 1), line: cancelIndex })
+      this.lastPaintedConfirmCancel = true
+    }
+    const stopIndex = lines.length
+    if (wholeRiskPainted && stopIndex < budget) {
+      lines.push(this.pageRowLine('Stop & Archive', page.index === 1, width))
+      regions.push({ kind: 'page-row', id: 'stop', xStart: 0, xEnd: Math.max(0, width - 1), line: stopIndex })
+      this.lastPaintedConfirmStop = true
+    }
+    return { lines: lines.slice(0, budget), regions }
+  }
+
+  private archiveActivitySummary(activity: readonly SessionArchiveActivity[]): string {
+    if (activity.length === 0) return 'Host reports active work.'
+    const families = activity.map((entry) => {
+      const count = entry.items?.length ?? 0
+      switch (entry.kind) {
+        case 'turn':
+          return 'Running turn'
+        case 'subagent':
+        case 'subagents':
+          return count <= 1 ? 'Active subagent' : `${count} active subagents`
+        case 'job':
+        case 'jobs':
+          return count <= 1 ? 'Running job' : `${count} running jobs`
+        default: {
+          const label = entry.kind.replaceAll('_', ' ')
+          return count === 0 ? `Active ${label}` : `${count} ${label}`
+        }
+      }
+    })
+    return `Host reports: ${families.join(' · ')}`
+  }
+
   private renderReaderPane(width: number, budget: number): PaneRender {
     if (budget <= 0) return { lines: [], regions: [] }
     const reader = this.reader
@@ -3708,6 +4436,34 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private actionBarSegments(): SessionBarSegment[] {
+    if (this.focus === 'actions' || this.focus === 'view') {
+      const page = this.focus === 'actions' ? this.actionsPage : this.viewPage
+      if (page === undefined) return []
+      const busy = this.focus === 'actions' && this.actionsPage?.busy === true
+      if (busy) return [{ text: this.actionsPage?.archived === true ? 'Unarchiving…' : 'Archiving…', priority: 9, short: 'Working' }]
+      const rowsPainted = this.focus === 'actions'
+        ? this.lastPaintedActionItems.length > 0
+        : this.lastPaintedFilterOptions.length > 0
+      const segments: SessionBarSegment[] = []
+      if (rowsPainted) {
+        segments.push({ text: 'Select [Enter]', priority: 7, short: 'Select', action: 'page-select', ink: 'primary' })
+      }
+      segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'page-back', ink: 'secondary' })
+      return segments
+    }
+    if (this.focus === 'confirm') {
+      const page = this.confirmPage
+      if (page === undefined) return []
+      if (page.busy) return [{ text: 'Requesting stop and archive…', priority: 9, short: 'Working' }]
+      const segments: SessionBarSegment[] = []
+      if (this.lastPaintedConfirmStop) {
+        segments.push({ text: 'Select [Enter]', priority: 7, short: 'Select', action: 'confirm-select', ink: 'primary' })
+      }
+      if (this.lastPaintedConfirmCancel) {
+        segments.push({ text: 'Cancel [Esc]', priority: 9, short: 'Cancel', action: 'confirm-cancel', ink: 'secondary' })
+      }
+      return segments
+    }
     if (this.directoryEntryActive) {
       if (this.directorySubmitting) return [{ text: 'Verifying directory…', priority: 9, short: 'Verifying' }]
       const candidatesPainted = this.paintedDirectorySuggestionPaths.length
@@ -3770,6 +4526,9 @@ export class SessionWorkspacePanel implements Component {
         if (!this.chooserMode()) {
           segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId: this.selectedSearchSessionId })
         }
+        if (this.canManageSessions()) {
+          segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 4, short: 'Actions', action: 'actions', ink: 'secondary', targetId: this.selectedSearchSessionId })
+        }
       }
       segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'close', ink: 'secondary' })
       return segments
@@ -3814,6 +4573,12 @@ export class SessionWorkspacePanel implements Component {
         if (!this.chooserMode()) {
           segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId })
         }
+        if (this.canManageSessions()) {
+          segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 4, short: 'Actions', action: 'actions', ink: 'secondary', targetId })
+        }
+        if (this.host.onSetArchiveFilter !== undefined) {
+          segments.push({ text: `View [${SESSION_WORKSPACE_CHORDS.view.label}]`, priority: 4, short: 'View', action: 'view', ink: 'secondary' })
+        }
       } else if (selected.kind === 'folder' || selected.kind === 'session') {
         const enter = this.enterAction(selected)
         const targetId = selected.kind === 'session' ? selected.sessionId : selected.id
@@ -3823,6 +4588,9 @@ export class SessionWorkspacePanel implements Component {
           segments.push({ text: 'Read [Space]', priority: 8, short: 'Read', action: 'peek', ink: 'secondary', targetId })
           if (!this.chooserMode()) {
             segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId })
+          }
+          if (this.canManageSessions()) {
+            segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 4, short: 'Actions', action: 'actions', ink: 'secondary', targetId })
           }
         }
       } else {

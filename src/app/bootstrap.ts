@@ -137,6 +137,7 @@ import { SupersededReadError } from '../runtime/read-error.ts'
 import { selectApplicationRuntime } from './bootstrap/runtime-selection.ts'
 import { WorkspaceArchiveObservation } from './session/workspace-archive-observation.ts'
 import { SessionBrowserViewOwner } from './command/session-browser-view-owner.ts'
+import { SessionArchiveActionOwner } from './command/session-archive-action.ts'
 import { createPresentationBridge } from './bootstrap/presentation-bridge.ts'
 import { createTaskSource } from './bootstrap/task-source.ts'
 import { installRuntimeEventWiring, installSessionEventWiring } from './bootstrap/event-wiring.ts'
@@ -3219,6 +3220,29 @@ export function applyRunnerWithRuntime(
       disposePolicyScopeInvalidation()
       sessionPolicyObservation.dispose()
     }, { once: true })
+    /** SB-3 §2.4: the ONE unresolved-content predicate of the current Session.
+     *  It is read synchronously at dispatch and includes the undo-retention
+     *  lease and uncommitted forwarded forms, so an archive gesture can never
+     *  strand content that the composer string alone does not show. */
+    const hasUnresolvedCurrentContent = (sessionId: string): boolean =>
+      ownership.currentSessionId() === sessionId
+      && (surface.composer.getDraft() !== ''
+        || draftImages.values().length > 0
+        || draftFiles.values().length > 0
+        || draftImages.undoRetainedCount() > 0
+        || submissionRuntime.hasPendingQueueRecall()
+        || surface.hasReloadBlockingInteraction())
+    // SB-3: the ONE archive/unarchive action owner. It is constructed before
+    // the command surface so the runner can expose it to the Session Browser,
+    // and its content predicate is late-bound to the runner's draft owners
+    // (they are initialized later in this same composition).
+    const sessionArchiveAction = new SessionArchiveActionOwner({
+      mutation: backend.sessionArchiveMutation,
+      observation: workspaceArchive,
+      hasUnresolvedContent: hasUnresolvedCurrentContent,
+      currentSessionId: () => ownership.currentSessionId(),
+      diag,
+    })
     const command: CommandSurface<ModelSelection, Agent> = createCommandSurface<ModelSelection, SessionId, Agent>({
       ctx,
       diag,
@@ -3235,6 +3259,7 @@ export function applyRunnerWithRuntime(
       sessionBrowserStatus: () => override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus,
       workspaceArchive: () => workspaceArchive,
       sessionBrowserView: () => sessionBrowserView,
+      sessionArchiveAction: () => sessionArchiveAction,
       archiveEligibility: (sessionId: string) => workspaceArchive.archiveState(sessionId),
       presetPresentation: () => surface.presetPresentation,
       // PR3-A: registration/refresh failures are background-reachable under a
@@ -4034,10 +4059,7 @@ export function applyRunnerWithRuntime(
       // Presentation-only withdrawal: the official request lifetimes stay with
       // their delivery owners and no Deny/answer is fabricated.
       surface.withdrawPresentationForNavigation()
-      const notice = surface.composer.getDraft() !== ''
-        || draftImages.values().length > 0
-        || draftFiles.values().length > 0
-        || submissionRuntime.hasPendingQueueRecall()
+      const notice = hasUnresolvedCurrentContent(currentId)
         ? 'Archived · resolve draft'
         : 'Archived · resolve'
       if (archivePostureNotice === notice) return

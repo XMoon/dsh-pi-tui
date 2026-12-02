@@ -56,6 +56,7 @@ type SessionCommandRunner = Pick<
   | 'awaitWorkspacePreflight'
   | 'captureSessionScope'
   | 'catalog'
+  | 'copyToClipboard'
   | 'currentSessionId'
   | 'cwd'
   | 'diag'
@@ -78,6 +79,7 @@ type SessionCommandRunner = Pick<
   | 'sessionBrowserView'
   | 'hostDirectoryBrowse'
   | 'sessionBrowserPresentation'
+  | 'sessionArchiveAction'
   | 'sessionWriter'
   | 'signal'
   | 'supersedeFirstActivation'
@@ -364,6 +366,21 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         // PR3: the optional Host browse read crosses only when this request
         // really carries it; a missing capability stays missing.
         ...(request.onListDirectory === undefined ? {} : { onListDirectory: request.onListDirectory }),
+        // SB-3: the ONE archive action owner and the Client-root view filter
+        // cross ONLY when this composition really installed them. The panel
+        // paints no action whose owner could not settle it.
+        ...(runner.sessionArchiveAction === undefined ? {} : {
+          onArchiveSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.archive({ sessionId, viewRevision }),
+          onConfirmArchiveStop: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
+          onUnarchiveSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.unarchive({ sessionId, viewRevision }),
+        }),
+        onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
+        ...(runner.sessionBrowserView === undefined ? {} : {
+          onSetArchiveFilter: (filter) => runner.sessionBrowserView!.setFilter(filter),
+        }),
         initialMode: intent?.searchRequested === true ? 'search' : 'browse',
         initialBrowseScope: intent?.scope === 'all' || subject.currentSessionId === undefined ? 'all' : 'current',
        initialDirectoryChooser: request.initialDirectoryChooser,
