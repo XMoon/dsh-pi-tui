@@ -3,6 +3,7 @@ import type { SessionSummary } from '../../runtime/session-reader-port.ts'
 import type { SessionActivityFact, SessionInspectorData, SessionWorkspaceFact } from '../../runtime/session-workspace-facts-port.ts'
 import type { SessionBrowserStatusRow, SessionBrowserStatusSnapshot } from '../../runtime/session-browser-status.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
+import type { SessionArchiveActionOutcome } from './session-archive-action.ts'
 
 export interface SessionBrowserWorkspaceMetadata {
   readonly workspaceId: string
@@ -310,6 +311,20 @@ export interface SessionBrowserPanelRequest {
    *  `undefined` clears. Optional solely for presenters/fixtures without the
    *  seam; both production renderers forward it. */
   readonly onInspectorSelection?: (selection: SessionInspectorSelection | undefined) => void
+  /** SB-3: the ONE archive action owner of this composition. Absent = the
+   *  presenter paints no archive/unarchive action and dispatches nothing. */
+  readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-3: the explicitly confirmed `stopActivity:true` follow-up for the
+   *  SAME painted target/view revision. */
+  readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-3: restore one proven archived Session. */
+  readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-3: copy the complete canonical Session id through the ONE shared
+   *  client clipboard policy; `true` only when that policy delivered. */
+  readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
+  /** SB-3: the ONE Client-local archive-filter write. Absent = this composition
+   *  has no filter owner, so F4/the View page is not painted. */
+  readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
   readonly onClose: () => void
 }
 

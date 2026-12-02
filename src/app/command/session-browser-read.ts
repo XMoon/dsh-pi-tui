@@ -231,6 +231,13 @@ export interface SessionBrowserReadOwnerOptions {
    *  forwarded VERBATIM to the presentation. The read owner never calls or
    *  caches a directory query itself — the inline editor owns that lifetime. */
   readonly onListDirectory?: import('../../runtime/host-directory-browse-port.ts').HostDirectoryBrowsePort['list']
+  /** SB-3: the ONE archive action owner. Forwarded to the presentation; the
+   *  read owner never dispatches, settles or retries a mutation. */
+  readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  /** SB-3: the ONE shared Client clipboard policy, forwarded verbatim. */
+  readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   /** PiTUI only: re-read the ONE roster on a single re-armed timer so the
    *  fullscreen Workspace does not paint a stale Session list. TSP leaves it
    *  undefined and keeps its historical single read. */
@@ -1503,6 +1510,15 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           // The Host browse capability keeps its optionality: the presentation
           // receives the SAME function only when this composition has one.
           ...(options.onListDirectory === undefined ? {} : { onListDirectory: options.onListDirectory }),
+          // SB-3: the ONE archive/clipboard/view owners cross ONLY when this
+          // composition really installed them; a missing owner paints no action.
+          ...(options.onArchiveSession === undefined ? {} : { onArchiveSession: options.onArchiveSession }),
+          ...(options.onConfirmArchiveStop === undefined ? {} : { onConfirmArchiveStop: options.onConfirmArchiveStop }),
+          ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
+          ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
+          ...(options.sessionBrowserView === undefined
+            ? {}
+            : { onSetArchiveFilter: (filter: SessionBrowserArchiveFilter) => options.sessionBrowserView!.setFilter(filter) }),
           onResumeIntent: (intent) => {
             if (intent.source === 'direct') return
             requestResume(panel, intent, [

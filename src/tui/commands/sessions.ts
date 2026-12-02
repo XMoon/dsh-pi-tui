@@ -475,6 +475,18 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       sessionWorkspaceFacts: runner.sessionWorkspaceFacts,
       ...(runner.workspaceArchive === undefined ? {} : { workspaceArchive: runner.workspaceArchive }),
       ...(runner.sessionBrowserView === undefined ? {} : { sessionBrowserView: runner.sessionBrowserView }),
+      // SB-3: the ONE archive action owner and the ONE shared clipboard policy
+      // cross ONLY when this composition really installed them. The TSP native
+      // presenter paints no action whose owner could not settle it.
+      ...(runner.sessionArchiveAction === undefined ? {} : {
+        onArchiveSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.archive({ sessionId, viewRevision }),
+        onConfirmArchiveStop: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
+        onUnarchiveSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.unarchive({ sessionId, viewRevision }),
+      }),
+      onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
       sessionBrowserStatus: runner.sessionBrowserStatus,
        forwardedAnswerEligibility: runner.forwardedAnswerEligibility,
        subscribeForwardedAnswerEligibility: runner.subscribeForwardedAnswerEligibility,
