@@ -16,7 +16,7 @@
  *   --mode upgrade-worker-kill --at old-host-ready|between-host-generations|new-host-spawned-before-ack|side-build-install|bootstrap-install|reload-child-active|reload-child-started-before-report|qualification-client-active|qualification-pre-spawn
  *
  * Process business Scene modes (this file is still the only external owner):
- *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready
+ *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready|herdr-host-carrier-gap-held
  *   --mode process-main-signal --signal SIGINT|SIGTERM
  *
  * Required env:
@@ -55,6 +55,7 @@ const PROCESS_ATS = [
   'account-browser-launch-pending',
   'account-browser-request-active',
   'mcp-http-helper-ready',
+  'herdr-host-carrier-gap-held',
 ]
 /**
  * The three installed-entry windows bind ONE exact business test so the probe
@@ -111,6 +112,10 @@ const PROCESS_AT_TARGETS = new Map([
     file: 'test/integration/split-process/browser/account-composition.vitest.ts',
     title: 'account authorization preserves host ownership across browser, reconnect and sign-out',
     project: 'split-process-browser',
+  }],
+  ['herdr-host-carrier-gap-held', {
+    file: 'test/integration/split-process/business/herdr-surface-status.vitest.ts',
+    title: 'reports the held Host Turn through carrier loss and isolates sibling Herdr panes',
   }],
 ])
 const PROCESS_MODES = ['process-worker-kill', 'process-main-signal']
@@ -1854,6 +1859,41 @@ try {
           if (receipt.candidate?.sha256 !== sha256(requireEnv('SPLIT_VITEST_CANDIDATE_TGZ'))) {
             fail('host-artifact-absent-started: the receipt candidate SHA256 changed under the mutation')
           }
+        } else if (at === 'herdr-host-carrier-gap-held') {
+          const hold = receipt.accountHostHold
+          if (hold === null || typeof hold !== 'object') {
+            fail('herdr-host-carrier-gap-held: the receipt carries no held Host slot')
+          }
+          if (typeof hold.hostId !== 'string' || !Number.isInteger(hold.pid) || typeof hold.birth !== 'string') {
+            fail('herdr-host-carrier-gap-held: the held slot has no real Host identity')
+          }
+          const host = (receipt.hosts ?? []).find(value => value.hostId === hold.hostId)
+          if (host === undefined || host.pid !== hold.pid || host.birth !== hold.birth) {
+            fail('herdr-host-carrier-gap-held: the held Host is not the registered Host generation')
+          }
+          if (host.herdr === null || host.herdr === undefined) {
+            fail('herdr-host-carrier-gap-held: the held Host carries no controlled Herdr fixture')
+          }
+          const heldObservation = kernel.read(hold.pid)
+          if (heldObservation.kind !== 'alive'
+            || kernel.serialize(heldObservation.identity) !== hold.birth) {
+            fail('herdr-host-carrier-gap-held: the held Host is not the live kernel birth')
+          }
+          if (heldObservation.identity.state !== 'T' && heldObservation.identity.state !== 't') {
+            fail(`herdr-host-carrier-gap-held: the Host kernel is not stopped (state ${String(heldObservation.identity.state)})`)
+          }
+          if (!Number.isInteger(host.pgid) || !groupAlive(host.pgid)) {
+            fail('herdr-host-carrier-gap-held: the held Host group is not alive')
+          }
+          const client = (receipt.processClients ?? []).find(value => value.readyAt !== undefined && value.exited !== true)
+          if (client === undefined) fail('herdr-host-carrier-gap-held: no registered live process Client')
+          if (client.readyHost?.hostPid !== hold.pid || client.readyHost?.scopeId !== host.scopeId) {
+            fail('herdr-host-carrier-gap-held: the live Client is not bound to the held Host')
+          }
+          if (!Number.isInteger(client.businessIdentities?.[0]?.pid)
+            || identityLiveness(kernel, client.businessIdentities[0].pid, client.businessIdentities[0].birth) !== 'live') {
+            fail('herdr-host-carrier-gap-held: the live Client business identity is not alive')
+          }
         }
       }
       if (at === 'bootstrap-install') {
@@ -2437,6 +2477,14 @@ try {
     }
     if (receipt.accountHostHold !== null && receipt.accountHostHold !== undefined) {
       fail(`${String(at)}: the held Host was not released`)
+    }
+  }
+  if (at === 'herdr-host-carrier-gap-held') {
+    if (receipt.accountHostHold !== null && receipt.accountHostHold !== undefined) {
+      fail('herdr-host-carrier-gap-held: the held Host slot was not released')
+    }
+    if (!(receipt.notes ?? []).some(note => note?.event === 'account-host-carrier-gap-released')) {
+      fail('herdr-host-carrier-gap-held: the existing cleanup owner recorded no release')
     }
   }
   // The exact kernel Host seat this Scene published must be free again.

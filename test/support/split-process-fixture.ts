@@ -104,6 +104,7 @@ export type ProcessHostScenario =
   | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
   | 'web-provider-settings' | 'web-workspace-changes'
   | 'mcp-server-lifecycle' | 'mcp-server-config'
+  | 'skills-catalog' | 'skills-recovery'
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read'
 
@@ -195,6 +196,8 @@ export interface StartProcessHostOptions {
   enableSessionSearch?: true
   /** Opt-in only: record the Client-extension fixture sentinel for this Host. */
   extensionFixtures?: true
+  /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Host. */
+  herdr?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -228,6 +231,8 @@ export interface SplitProcessHostHandle {
   readonly hostStarttime?: string | number | null
   /** The C1 fixture's official model-request evidence file. */
   readonly promptEvidencePath?: string | null
+  /** The controlled Herdr CLI fixture of this Host's own (deliberately Pane-less) environment. */
+  readonly herdr: PublicDaemonHerdrFacts | null
   exited: boolean
   exitResult?: { code: number | null; signal: NodeJS.Signals | null }
 }
@@ -322,6 +327,10 @@ export interface SplitProcessClient {
   readonly sessionId: string
   readonly recordFile: string
   readonly ready: SplitProcessClientReady
+  /** The controlled Herdr CLI fixture of this Client's own Pane (opt-in only). */
+  readonly herdr: PublicDaemonHerdrFacts | null
+  /** The Client-private diagnostics log of the standing catalog (opt-in only). */
+  readonly catalogLogPath: string | null
   /** Whether this Worker already observed the normal terminal close. */
   readonly closed: boolean
   readonly exit: { code: number | null; signal: string | null } | null
@@ -603,6 +612,8 @@ export interface StartProcessClientOptions {
   attachRecoveredHostId?: string
   /** One fixed Client-extension fixture journey derived by the Supervisor. */
   extensionFixture?: 'config-probe' | 'loader' | 'import-fault' | 'apply-fault'
+  /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Pane. */
+  herdr?: true
 }
 
 /** A bounded official record match; never a Worker-supplied predicate. */
@@ -943,6 +954,9 @@ export interface SplitProcessScene {
   /** One SIGSTOP of the exact live Host for a one-shot Client carrier gap. */
   holdAccountHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
   releaseAccountHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
+  /** The same hold slot for the Herdr carrier-gap journey (Herdr-enabled long-turn Host). */
+  holdHerdrHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
+  releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
   stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts>
   startClient(options: StartProcessClientOptions): Promise<SplitProcessClient>
   /** Stop one real Client inside the same pre-ready start transaction. */
@@ -1145,6 +1159,8 @@ class ProcessClient implements SplitProcessClient {
   readonly sessionId: string
   readonly recordFile: string
   readonly ready: SplitProcessClientReady
+  readonly herdr: PublicDaemonHerdrFacts | null
+  readonly catalogLogPath: string | null
   readonly holdBarrierPath: string | null
   readonly serializeBarrierPath: string | null
   readonly presetRosterFailMarkerPath: string | null
@@ -1160,6 +1176,10 @@ class ProcessClient implements SplitProcessClient {
     this.sessionId = String(payload.sessionId)
     this.recordFile = String(payload.recordFile)
     this.ready = payload.ready as SplitProcessClientReady
+    this.herdr = payload.herdr ?? null
+    this.catalogLogPath = payload.catalogLogPath === null || payload.catalogLogPath === undefined
+      ? null
+      : String(payload.catalogLogPath)
     this.holdBarrierPath = payload.holdBarrier === null || payload.holdBarrier === undefined
       ? null
       : String(payload.holdBarrier)
@@ -1706,6 +1726,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.webFault === undefined ? {} : { webFault: options.webFault }),
       ...(options.enableSessionSearch === undefined ? {} : { enableSessionSearch: options.enableSessionSearch }),
       ...(options.extensionFixtures === undefined ? {} : { extensionFixtures: options.extensionFixtures }),
+      ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -1736,6 +1757,7 @@ class ProcessScene implements SplitProcessScene {
       hostBirth: payload.hostBirth ?? null,
       hostStarttime: payload.hostStarttime ?? null,
       promptEvidencePath: payload.promptEvidencePath ?? null,
+      herdr: payload.herdr ?? null,
       exited: false,
     }
     return host
@@ -1897,6 +1919,7 @@ class ProcessScene implements SplitProcessScene {
       scopeId: String(payload.scopeId),
       pgid: payload.pgid === null || payload.pgid === undefined ? null : Number(payload.pgid),
       entryRealpath: String(payload.entryRealpath),
+      herdr: payload.herdr ?? null,
       exited: false,
     }
     return host
@@ -2015,6 +2038,15 @@ class ProcessScene implements SplitProcessScene {
     await this.request('RELEASE_ACCOUNT_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
   }
 
+  async holdHerdrHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('HOLD_HERDR_HOST_FOR_CARRIER_GAP', { hostId: host.hostId }, 90_000)
+  }
+
+  async releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void> {
+    await this.request('RELEASE_HERDR_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
+  }
+
   async stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts> {
     assert(!host.exited, `Host ${host.hostId} is not alive`)
     const payload = await this.request('STOP_HOST', { hostId: host.hostId }, 120_000)
@@ -2046,6 +2078,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.recoverFromHostId === undefined ? {} : { recoverFromHostId: options.recoverFromHostId }),
       ...(options.attachRecoveredHostId === undefined ? {} : { attachRecoveredHostId: options.attachRecoveredHostId }),
       ...(options.extensionFixture === undefined ? {} : { extensionFixture: options.extensionFixture }),
+      ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
     }
   }
 
