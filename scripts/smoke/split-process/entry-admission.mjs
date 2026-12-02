@@ -56,8 +56,8 @@ export async function runEntryAdmission(context) {
   const connectionMutationPatch = join(workDir, ENTRY_ADMISSION_MUTATIONS['connection-disabled'].file)
 
   // T18 package shape: the installed candidate must keep its internal entries
-  // and the one runtime dependency the Client reexec/transport actually uses.
-  assert(manifest.dependencies?.ws === '8.21.3', 'T18 ws runtime dependency missing')
+  // unexported. Its ws runtime dependency is verified by the shared installation
+  // fixture that ran before this case.
   assert(!Object.keys(manifest.exports ?? {}).includes('./local-host'), 'T18 public Host entry appeared')
   assert(!Object.keys(manifest.exports ?? {}).includes('./local-client'), 'T18 public Client entry appeared')
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Fixed a WebSocket transport dependency vulnerability that could cause denial of service through process memory exhaustion (CVE-2026-140009).
+
 ## [0.5.9] - 2026-12-01
 
 ### Added
