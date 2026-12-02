@@ -1,17 +1,17 @@
 /**
- * SB-3 archived-current posture on the REAL Remote runner: the ONE Client-root
- * archive observation, the real `TuiApp` composer and the real exact-reference
- * retirement port. A non-empty draft keeps the archived current owner; a real
- * draft disposal re-drives the SAME detach proof without a second registry
- * frame, releases the exact Client reference once and never stops the Host.
+ * SB-3 archive admission on the REAL Remote runner: the startup `--preset`
+ * write gated by the ONE root archive fact, and the archived-current posture
+ * over the real `TuiApp` composer and exact-reference retirement port.
  *
  * Evidence level: headless application integration over the official Host +
  * Client wire. It is not a physical terminal check.
- * @module @xmoon76/dsh-pi-tui/runner-remote-archive-posture.test
+ * @module @xmoon76/dsh-pi-tui/runner-remote-archive-admission.test
  */
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Config as TuiConfigSchema } from '../../src/index.ts'
 import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
@@ -65,6 +65,10 @@ async function mountRunner(
   resumeSessionId: string,
   apps: TuiApp[],
   retirements: RetirementCall[],
+  options: {
+    readonly launchPresetId?: string
+    readonly workspaceArchive?: unknown
+  } = {},
 ): Promise<void> {
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = host.workRoot
@@ -89,12 +93,17 @@ async function mountRunner(
   }
   host.ctx.provide('appExit', () => {})
   const { TUI_STARTUP_SERVICE } = await import('../../src/startup.ts')
-  host.ctx.provide(TUI_STARTUP_SERVICE, { sessionId: resumeSessionId, shippedPresetRoot: host.workRoot })
+  host.ctx.provide(TUI_STARTUP_SERVICE, {
+    sessionId: resumeSessionId,
+    shippedPresetRoot: host.workRoot,
+    ...options.launchPresetId === undefined ? {} : { presetId: options.launchPresetId },
+  })
   const override: RemoteApplicationOverride = {
     selected: aggregate.selected,
     presentation: aggregate.presentation,
     extensionService: aggregate.clientUi.extensionService,
     inputRecall: createInputMemoryRecall(),
+    ...options.workspaceArchive === undefined ? {} : { workspaceArchive: options.workspaceArchive as never },
   }
   const fiber = host.ctx.plugin(pluginCtx => {
     applyRunnerWithRuntime(
@@ -167,4 +176,99 @@ test('an idle archived Remote current owner publishes live->none through ONE exa
   assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined,
     'the Host Session is never stopped or destroyed by the Client detach')
   assert.equal(retirements.length, 1, 'no second release and no retry')
+})
+
+/** A controlled root archive fact: the startup admission reads it directly. */
+function archiveObservation(state: () => 'current' | 'archived' | 'unknown'): unknown {
+  return {
+    archiveState: () => state(),
+    whenReady: () => Promise.resolve(),
+    revision: () => 0,
+    subscribe: () => () => {},
+    snapshot: () => ({
+      items: [],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      revision: 0,
+      generation: undefined,
+      state: 'ready',
+    }),
+    currentGeneration: () => undefined,
+    start: () => {},
+    dispose: () => {},
+  }
+}
+
+function diagLogOf(host: HostFixture): string {
+  return readFileSync(join(host.workRoot, 'logs', `pi-tui-${process.pid}.log`), 'utf8')
+}
+
+test('an unknown root refuses the startup --preset with zero Host select while the bounded open still publishes', async (t) => {
+  const life = testLifecycle(t)
+  const vt = new VirtualTerminal(110, 32)
+  life.defer(installVirtualProcessTerminal(vt))
+  const { apps, retirements } = instrumentRunner(life)
+  const presetId = 'sb3-r3b-preset'
+  const host = await createRemoteApplicationHostFixture(life, presetId)
+  const sessionId = 'sb3-r3b-resume'
+  const presets = host.ctx.get('agentPresets') as unknown as {
+    register(entry: { id: string; name: string; plugins: never[] }): unknown
+    select(agent: unknown, id: string): Promise<unknown>
+  }
+  await presets.register({ id: 'alternate', name: 'Alternate', plugins: [] })
+  const selects: string[] = []
+  const originalSelect = presets.select.bind(presets)
+  presets.select = async (agent: unknown, id: string) => {
+    selects.push(id)
+    return originalSelect(agent, id)
+  }
+  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+
+  await mountRunner(life, host, presetId, sessionId, apps, retirements, {
+    launchPresetId: 'alternate',
+    workspaceArchive: archiveObservation(() => 'unknown'),
+  })
+  await waitFor('the resumed owner is published', () => vt.getViewport().join('').length > 0, 20_000)
+  assert.equal(apps.length, 1, 'the bounded open still publishes the exact resumed owner')
+  assert.deepEqual(selects, [], 'an unknown root admits ZERO preset select dispatches')
+  const log = diagLogOf(host)
+  assert.match(log, /preset refused on remote resume by archive admission/u,
+    'the real refusal warning names the startup admission')
+  assert.match(log, /session=sb3-r3b-resume.*state=unknown|state=unknown.*session=sb3-r3b-resume/isu,
+    'the warning keeps the REAL unknown state, never a fabricated archive')
+  assert.equal(retirements.length, 0, 'a refused preset write never retires the published owner')
+})
+
+test('a known-current root applies the startup --preset through the Host once', async (t) => {
+  const life = testLifecycle(t)
+  const vt = new VirtualTerminal(110, 32)
+  life.defer(installVirtualProcessTerminal(vt))
+  const { apps, retirements } = instrumentRunner(life)
+  const presetId = 'sb3-r3b-current-preset'
+  const host = await createRemoteApplicationHostFixture(life, presetId)
+  const sessionId = 'sb3-r3b-current-resume'
+  const presets = host.ctx.get('agentPresets') as unknown as {
+    register(entry: { id: string; name: string; plugins: never[] }): unknown
+    select(agent: unknown, id: string): Promise<unknown>
+  }
+  await presets.register({ id: 'alternate', name: 'Alternate', plugins: [] })
+  const selects: string[] = []
+  const originalSelect = presets.select.bind(presets)
+  presets.select = async (agent: unknown, id: string) => {
+    selects.push(id)
+    return originalSelect(agent, id)
+  }
+  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+
+  await mountRunner(life, host, presetId, sessionId, apps, retirements, {
+    launchPresetId: 'alternate',
+    workspaceArchive: archiveObservation(() => 'current'),
+  })
+  await waitFor('the startup preset select', () => selects.length === 1, 20_000)
+  assert.deepEqual(selects, ['alternate'], 'the known-current control dispatches the requested preset exactly once')
+  const log = diagLogOf(host)
+  assert.match(log, /preset applied on remote resume/u,
+    'the committed Host selection is the truthful positive result')
+  assert.doesNotMatch(log, /preset refused on remote resume by archive admission/u)
+  assert.equal(retirements.length, 0, 'a preset write never retires the owner')
 })
