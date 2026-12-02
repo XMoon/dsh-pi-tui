@@ -33,7 +33,7 @@ import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions/types'
 
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { MountedRemoteClientDomains, MountedRemoteClientDomainPrerequisites } from '../remote/client-runtime.ts'
-import type { InstalledLocalClientTransport, LocalClientTransport, LocalTransportStatus } from './local-transport.ts'
+import type { InstalledLocalClientTransport, LocalClientTransport } from './local-transport.ts'
 import type { LocalInstanceRecord } from './local-discovery.ts'
 import type { PiTuiSessionPolicyNamespace } from '../../runtime/remote/pi-tui-session-policy-contract.ts'
 import type { SessionPolicyRead } from '../../runtime/session-policy-port.ts'
@@ -82,9 +82,21 @@ import { readNativeWorkspaceBaseline } from './native-client-workspace.ts'
 import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
 import { nativePromptWriteFailure, nativeWriteFailure } from './native-client-write-result.ts'
 import {
+  NATIVE_PROJECTION_KEYS,
+  inboxOf,
+  localizedTextOf,
   nativeJsonValueOf,
+  nativeSessionSnapshotOf,
+  nullableStringOf,
+  optionalString,
+  planOf,
   projectNativeSessionWindow,
+  projectionsCurrent,
+  questionItemOf,
+  recordOf,
   sessionEventOf,
+  userQuestionsOf,
+  type NativeProjectionSample,
   type NativeSessionWindowProjection,
 } from './native-client-window.ts'
 import {
@@ -101,7 +113,6 @@ export const NATIVE_CLIENT_API_VERSION = 1 as const
 
 const NATIVE_DSH_VERSION = '0.2.2-rc.5'
 const NATIVE_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
-const NATIVE_PROJECTION_KEYS = ['title', 'plan', 'tokenUsage', 'contextPressure', 'userQuestions', 'inbox'] as const
 
 export type NativeJsonValue =
   | null
@@ -343,10 +354,8 @@ export interface NativeAttachOptions {
 export interface NativeClientStatus {
   readonly transport: 'connecting' | 'connected' | 'disconnected' | 'closed'
   readonly generationId?: number
-  readonly activeWrappers: number
-  readonly liveSockets: number
+  readonly sessionAccess: 'current' | 'expired' | 'closed'
   readonly pendingInteractions: number
-  readonly interactionIdentityGaps: number
   readonly identity: NativeHostIdentity
 }
 
@@ -413,8 +422,8 @@ export type NativeSessionEventEntry =
   | { readonly type: 'transient'; readonly event: NativeLiveChunkEvent }
 
 export type NativeSessionChange =
-  | { readonly kind: 'replace'; readonly entries: readonly NativeSessionEventEntry[] }
-  | { readonly kind: 'prepend'; readonly entries: readonly NativeSessionEventEntry[] }
+  | { readonly kind: 'baseline' }
+  | { readonly kind: 'state' }
   | { readonly kind: 'append'; readonly entries: readonly NativeSessionEventEntry[] }
   | {
     readonly kind: 'settle-assistant'
@@ -540,6 +549,23 @@ export interface NativeUserQuestionProjection {
   }[]
 }
 
+/** The official projection values only while their read is current. */
+export type NativeSessionProjections =
+  | {
+    readonly state: 'current'
+    readonly title?: string | null
+    readonly plan?: NativePlanProjection
+    readonly tokenUsage?: NativeTokenUsage
+    readonly contextPressure?: NativeContextPressure
+    readonly userQuestions?: NativeUserQuestionProjection
+    readonly inbox?: {
+      readonly 'next-turn': readonly NativeJsonValue[]
+      readonly 'next-step': readonly NativeJsonValue[]
+    }
+  }
+  | { readonly state: 'unavailable'; readonly reason: 'idle' | 'loading' | 'migration-required' }
+  | { readonly state: 'unavailable'; readonly reason: 'error'; readonly error: NativeFailure }
+
 export interface NativeSessionSnapshot {
   readonly sessionId: string
   readonly pendingSubmissions: readonly NativePendingSubmission[]
@@ -552,37 +578,17 @@ export interface NativeSessionSnapshot {
   readonly removed: boolean
   readonly openState: 'cold' | 'loading' | 'open' | 'error'
   readonly openError: NativeFailure | null
-  readonly hasMore: boolean
   readonly historyWasPartial: boolean
-  readonly loadingOlder: boolean
-  readonly historyLoadStatus: 'idle' | 'loading' | 'pendingConsumption' | 'error'
-  readonly promptError: {
-    readonly op: 'send' | 'stop'
-    readonly error: NativeFailure
-  } | null
   readonly blank: boolean
   readonly lastAgentError: string | null
-  readonly promptAttempted: boolean
   readonly awaitingFirstTurn: boolean
-  readonly projections: {
-    readonly state: 'idle' | 'loading' | 'ready' | 'error' | 'migration-required'
-    readonly title?: string | null
-    readonly plan?: NativePlanProjection
-    readonly tokenUsage?: NativeTokenUsage
-    readonly contextPressure?: NativeContextPressure
-    readonly userQuestions?: NativeUserQuestionProjection
-    readonly inbox?: {
-      readonly 'next-turn': readonly NativeJsonValue[]
-      readonly 'next-step': readonly NativeJsonValue[]
-    }
-  }
+  readonly projections: NativeSessionProjections
 }
 
 export interface NativeSessionView {
   readonly sessionId: string
   readonly snapshot: NativeSessionSnapshot
   readonly window: NativeSessionHistoryWindow
-  readonly reconcileRequired: boolean
 }
 
 export type NativePromptPart =
@@ -853,7 +859,6 @@ interface StartupGate {
 
 interface NativeInteractionReceivers {
   readonly pendingCount: number
-  readonly identityGaps: number
   dispose(): void
 }
 
@@ -877,8 +882,8 @@ interface NativeClientState {
   readonly operations: Set<Promise<unknown>>
   closed: boolean
   closePromise?: Promise<void>
-  closeFailed: boolean
-  terminalStatus?: LocalTransportStatus
+  /** Proven only by a fully successful Client-owned cleanup settlement. */
+  closeCompleted: boolean
   fatalError: unknown
   notifyStatus(): void
   notifyHandles(): void
@@ -989,18 +994,6 @@ function projectIdentity(identity: LocalInstanceRecord): NativeHostIdentity {
     return Object.freeze({ ...shared, kernel: Object.freeze({ ...identity.hostKernelIdentity, platform: 'darwin' as const }) })
   }
   throw nativeError('NATIVE_CLIENT_UNSUPPORTED_PLATFORM', 'the authenticated Host uses an unsupported kernel identity schema')
-}
-
-function recordOf(value: unknown, label: string): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError(`${label}: expected an object`)
-  }
-  return value as Record<string, unknown>
-}
-
-function optionalString(record: Record<string, unknown>, key: string): string | undefined {
-  const value = record[key]
-  return typeof value === 'string' ? value : undefined
 }
 
 function failureOf(error: unknown, fallbackCode: string, fallbackMessage: string, officialMessage: boolean): NativeFailure {
@@ -1289,24 +1282,6 @@ function nullableModelSelectionOf(value: unknown): NativeModelSelection | null {
   return value === null ? null : modelSelectionOf(value)
 }
 
-function nullableStringOf(value: unknown, label: string): string | null {
-  if (value === null) return null
-  if (typeof value !== 'string' || value === '') throw new TypeError(`${label}: invalid value`)
-  return value
-}
-
-function localizedTextOf(value: unknown): NativeLocalizedText {
-  if (typeof value === 'string') return value
-  const record = recordOf(value, 'localized text')
-  if (typeof record.en !== 'string') throw new TypeError('localized text: English entry is required')
-  const output: { en: string; [locale: string]: string } = { en: record.en }
-  for (const [locale, text] of Object.entries(record)) {
-    if (typeof text !== 'string') throw new TypeError('localized text: every entry must be a string')
-    if (locale !== 'en') output[locale] = text
-  }
-  return output
-}
-
 function modelCatalogOf(value: unknown): NativeModelCatalog {
   const record = recordOf(value, 'model catalog')
   if (!Array.isArray(record.routableProviders) || !Array.isArray(record.groups) || !Array.isArray(record.failures)) {
@@ -1412,79 +1387,29 @@ function permissionCatalogOf(value: unknown): NativePermissionCatalog {
   }
 }
 
-function questionIntentOf(value: unknown): NativeQuestionIntent {
-  const intent = recordOf(value, 'question intent')
-  if (intent.kind === 'plan-review') {
-    if (typeof intent.approve !== 'string') throw new TypeError('plan-review intent: approve is required')
-    const callId = optionalString(intent, 'callId')
-    return { kind: 'plan-review', approve: intent.approve, ...callId === undefined ? {} : { callId } }
-  }
-  if (intent.kind === 'approval') {
-    if (typeof intent.approve !== 'string' || typeof intent.reject !== 'string') {
-      throw new TypeError('approval intent: approve and reject are required')
-    }
-    const always = optionalString(intent, 'always')
-    const subject = intent.subject === undefined ? undefined : (() => {
-      const value = recordOf(intent.subject, 'approval subject')
-      if (typeof value.name !== 'string') throw new TypeError('approval subject: name is required')
-      const icon = optionalString(value, 'icon')
-      return { name: value.name, ...icon === undefined ? {} : { icon } }
-    })()
-    const display = intent.display === undefined ? undefined : (() => {
-      const value = recordOf(intent.display, 'approval display')
-      const question = localizedTextOf(value.question)
-      if (typeof question === 'string') throw new TypeError('approval display: question must be localized')
-      const detail = value.detail === undefined ? undefined : localizedTextOf(value.detail)
-      const approve = value.approve === undefined ? undefined : localizedTextOf(value.approve)
-      if ((detail !== undefined && typeof detail === 'string') || (approve !== undefined && typeof approve === 'string')) {
-        throw new TypeError('approval display: detail and approve must be localized')
-      }
-      return {
-        question,
-        ...detail === undefined ? {} : { detail },
-        ...approve === undefined ? {} : { approve },
-      }
-    })()
-    return {
-      kind: 'approval',
-      approve: intent.approve,
-      reject: intent.reject,
-      ...always === undefined ? {} : { always },
-      ...subject === undefined ? {} : { subject },
-      ...display === undefined ? {} : { display },
-    }
-  }
-  throw new TypeError('question intent: unknown kind')
-}
-
-function questionItemOf(value: unknown): NativeQuestionItem {
-  const item = recordOf(value, 'question item')
-  if (typeof item.id !== 'string' || typeof item.question !== 'string') throw new TypeError('question item: invalid identity')
-  const detail = optionalString(item, 'detail')
-  const header = optionalString(item, 'header')
-  const options = item.options === undefined ? undefined : (() => {
-    if (!Array.isArray(item.options)) throw new TypeError('question item: invalid options')
-    return item.options.map(optionValue => {
-      const option = recordOf(optionValue, 'question option')
-      if (typeof option.label !== 'string') throw new TypeError('question option: label is required')
-      const description = optionalString(option, 'description')
-      return { label: option.label, ...description === undefined ? {} : { description } }
-    })
-  })()
-  if (item.multiSelect !== undefined && typeof item.multiSelect !== 'boolean') throw new TypeError('question item: invalid multiSelect')
-  return {
-    id: item.id,
-    question: item.question,
-    ...detail === undefined ? {} : { detail },
-    ...header === undefined ? {} : { header },
-    ...options === undefined ? {} : { options },
-    ...item.multiSelect === undefined ? {} : { multiSelect: item.multiSelect },
-    ...item.intent === undefined ? {} : { intent: questionIntentOf(item.intent) },
-  }
-}
-
 function questionItemsOf(value: readonly AskUserQuestionItem[]): readonly NativeQuestionItem[] {
   return value.map(questionItemOf)
+}
+
+function officialQuestionAnswers(answer: NativeQuestionAnswer): { id: string; selected: string[]; custom?: string }[] {
+  if (!Array.isArray(answer.answers)) throw new TypeError('question answer: answers must be an array')
+  return answer.answers.map(item => {
+    if (typeof item.id !== 'string' || !Array.isArray(item.selected)
+      || !item.selected.every((selected: unknown) => typeof selected === 'string')
+      || (item.custom !== undefined && typeof item.custom !== 'string')) {
+      throw new TypeError('question answer: invalid answer item')
+    }
+    return { id: item.id, selected: [...item.selected], ...item.custom === undefined ? {} : { custom: item.custom } }
+  })
+}
+
+/** A queued official `user-question-reply` already answers this call. */
+function queuedQuestionReply(value: unknown, callId: string): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const source = (value as { readonly source?: unknown }).source
+  if (typeof source !== 'object' || source === null || Array.isArray(source)) return false
+  const record = source as { readonly kind?: unknown; readonly callId?: unknown }
+  return record.kind === 'user-question-reply' && record.callId === callId
 }
 
 function historyPageOf(page: SessionEventsPage): NativeHistoryPage {
@@ -1917,116 +1842,32 @@ function sessionSnapshotFacts(snapshot: SessionSnapshot): readonly unknown[] {
     snapshot.removed,
     snapshot.openState,
     snapshot.openError,
-    snapshot.hasMore,
     snapshot.historyWasPartial,
-    snapshot.loadingOlder,
-    snapshot.historyLoadStatus,
-    snapshot.promptError,
     snapshot.blank,
     snapshot.lastAgentError,
-    snapshot.promptAttempted,
     snapshot.awaitingFirstTurn,
   ]
 }
 
-function failureDtoOf(value: unknown): NativeFailure {
-  const failure = recordOf(value, 'remote failure')
-  if (typeof failure.code !== 'string' || typeof failure.message !== 'string') throw new TypeError('remote failure: invalid fields')
-  return { code: failure.code, message: failure.message }
+/**
+ * Compare the actual visible projection facts: the identity of the official
+ * immutable values only while they are current, and the real load reason/error
+ * otherwise. A cached value behind an unavailable read is not a publication.
+ */
+function projectionSampleChanged(
+  openState: SessionSnapshot['openState'],
+  previous: NativeProjectionSample | undefined,
+  next: NativeProjectionSample,
+): boolean {
+  if (previous === undefined) return true
+  const previousCurrent = projectionsCurrent(openState, previous.state)
+  const nextCurrent = projectionsCurrent(openState, next.state)
+  if (previousCurrent !== nextCurrent) return true
+  if (!nextCurrent) return previous.state !== next.state || !Object.is(previous.error, next.error)
+  return next.values.length !== previous.values.length
+    || next.values.some((value, index) => !Object.is(value, previous.values[index]))
 }
 
-function planOf(value: unknown): NativePlanProjection {
-  const plan = recordOf(value, 'plan projection')
-  if (typeof plan.active !== 'boolean' || typeof plan.pending !== 'boolean') throw new TypeError('plan projection: invalid fields')
-  return { active: plan.active, pending: plan.pending }
-}
-
-function tokenUsageOf(value: unknown): NativeTokenUsage {
-  const usage = recordOf(value, 'token usage')
-  const keys = ['uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const
-  for (const key of keys) {
-    if (typeof usage[key] !== 'number' || !Number.isSafeInteger(usage[key]) || (usage[key] as number) < 0) {
-      throw new TypeError('token usage: invalid counters')
-    }
-  }
-  return {
-    uncachedInputTokens: usage.uncachedInputTokens as number,
-    outputTokens: usage.outputTokens as number,
-    cacheReadTokens: usage.cacheReadTokens as number,
-    cacheWriteTokens: usage.cacheWriteTokens as number,
-  }
-}
-
-function contextPressureOf(value: unknown): NativeContextPressure {
-  const pressure = recordOf(value, 'context pressure')
-  const output: { pressureTokens?: number; projectedTokens?: number; contextWindow?: number } = {}
-  for (const key of ['pressureTokens', 'projectedTokens', 'contextWindow'] as const) {
-    const value = pressure[key]
-    if (value !== undefined) {
-      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new TypeError('context pressure: invalid value')
-      output[key] = value
-    }
-  }
-  return output
-}
-
-function questionAnswerOf(value: unknown): NativeUserQuestionProjection['settled'][number]['answers'][number] {
-  const answer = recordOf(value, 'question answer')
-  if (typeof answer.id !== 'string' || !Array.isArray(answer.selected) || !answer.selected.every(item => typeof item === 'string')) {
-    throw new TypeError('question answer: invalid fields')
-  }
-  const custom = optionalString(answer, 'custom')
-  return { id: answer.id, selected: answer.selected as string[], ...custom === undefined ? {} : { custom } }
-}
-
-function officialQuestionAnswers(answer: NativeQuestionAnswer): { id: string; selected: string[]; custom?: string }[] {
-  if (!Array.isArray(answer.answers)) throw new TypeError('question answer: answers must be an array')
-  return answer.answers.map(item => {
-    if (typeof item.id !== 'string' || !Array.isArray(item.selected)
-      || !item.selected.every((selected: unknown) => typeof selected === 'string')
-      || (item.custom !== undefined && typeof item.custom !== 'string')) {
-      throw new TypeError('question answer: invalid answer item')
-    }
-    return { id: item.id, selected: [...item.selected], ...item.custom === undefined ? {} : { custom: item.custom } }
-  })
-}
-
-function userQuestionsOf(value: unknown): NativeUserQuestionProjection {
-  const projection = recordOf(value, 'user questions projection')
-  if (!Array.isArray(projection.active) || !Array.isArray(projection.settled)) throw new TypeError('user questions projection: invalid arrays')
-  return {
-    active: projection.active.map(value => {
-      const active = recordOf(value, 'pending question')
-      if (typeof active.callId !== 'string' || !Array.isArray(active.questions)
-        || (active.state !== 'open' && active.state !== 'continued')) {
-        throw new TypeError('pending question: invalid fields')
-      }
-      return { callId: active.callId, questions: active.questions.map(questionItemOf), state: active.state }
-    }),
-    settled: projection.settled.map(value => {
-      const settled = recordOf(value, 'settled question')
-      if (typeof settled.callId !== 'string' || !Array.isArray(settled.answers)) throw new TypeError('settled question: invalid fields')
-      return { callId: settled.callId, answers: settled.answers.map(questionAnswerOf) }
-    }),
-  }
-}
-
-function queuedQuestionReply(value: unknown, callId: string): boolean {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-  const source = (value as { readonly source?: unknown }).source
-  if (typeof source !== 'object' || source === null || Array.isArray(source)) return false
-  const record = source as { readonly kind?: unknown; readonly callId?: unknown }
-  return record.kind === 'user-question-reply' && record.callId === callId
-}
-
-function inboxOf(value: unknown): NativeSessionSnapshot['projections']['inbox'] {
-  const inbox = recordOf(value, 'inbox projection')
-  if (!Array.isArray(inbox['next-turn']) || !Array.isArray(inbox['next-step'])) throw new TypeError('inbox projection: invalid arrays')
-  return {
-    'next-turn': inbox['next-turn'].map(value => nativeJsonValueOf(value, 'inbox message')),
-    'next-step': inbox['next-step'].map(value => nativeJsonValueOf(value, 'inbox message')),
-  }
-}
 
 function permissionSelectionOf(value: unknown): NativePermissionSelection {
   const selection = recordOf(value, 'permission selection')
@@ -2374,11 +2215,7 @@ class OwnedNativeSession implements NativeSession {
     return this.binding.session.projections.faceOf(key).getSnapshot()
   }
 
-  private projectionFacts(): {
-    readonly state: NativeSessionSnapshot['projections']['state']
-    readonly error: unknown
-    readonly values: readonly unknown[]
-  } {
+  private projectionFacts(): NativeProjectionSample {
     const projection = this.state.sessions.list.getSnapshot().projectionsBySession[this.sessionId as SessionId]
     return {
       state: projection?.state ?? 'idle',
@@ -2391,66 +2228,9 @@ class OwnedNativeSession implements NativeSession {
     const admission = this.admission()
     if ('kind' in admission) return admission
     try {
-      const snapshot: SessionSnapshot = this.binding.session.getSnapshot()
-      const projection = this.projectionFacts()
-      const includeValues = projection.state === 'ready'
-        || (snapshot.openState === 'open' && projection.state === 'idle')
-      const [title, plan, tokenUsage, contextPressure, userQuestions, inbox] = projection.values
-      const values = includeValues ? {
-        ...title === undefined ? {} : { title: nullableStringOf(title, 'title projection') },
-        ...plan === undefined ? {} : { plan: planOf(plan) },
-        ...tokenUsage === undefined ? {} : { tokenUsage: tokenUsageOf(tokenUsage) },
-        ...contextPressure === undefined ? {} : { contextPressure: contextPressureOf(contextPressure) },
-        ...userQuestions === undefined ? {} : { userQuestions: userQuestionsOf(userQuestions) },
-        ...inbox === undefined ? {} : { inbox: inboxOf(inbox) },
-      } : {}
       return {
         kind: 'ok',
-        value: {
-          sessionId: snapshot.sessionId,
-          pendingSubmissions: snapshot.pendingSubmissions.map(submission => ({
-            requestId: submission.requestId,
-            placement: submission.placement,
-            time: submission.time,
-            text: submission.text,
-            attachments: submission.attachments.map(attachment => attachment.type === 'file'
-              ? { type: 'file', value: {
-                attachmentId: attachment.value.attachmentId,
-                name: attachment.value.name,
-                bytes: attachment.value.bytes,
-              } }
-              : { type: 'image', value: {
-                ...typeof attachment.value.previewUrl === 'string' && attachment.value.previewUrl !== ''
-                  ? { previewUrl: attachment.value.previewUrl }
-                  : {},
-                ...attachment.value.name === undefined ? {} : { name: attachment.value.name },
-                ...attachment.value.width === undefined ? {} : { width: attachment.value.width },
-                ...attachment.value.height === undefined ? {} : { height: attachment.value.height },
-              } }),
-          })),
-          running: snapshot.running,
-          subagent: snapshot.subagent === null ? null : {
-            parentSessionId: snapshot.subagent.address.parentSessionId,
-            childSessionId: snapshot.subagent.address.childSessionId,
-            mode: snapshot.subagent.address.mode,
-          },
-          removed: snapshot.removed,
-          openState: snapshot.openState,
-          openError: snapshot.openError === null ? null : failureDtoOf(snapshot.openError),
-          hasMore: snapshot.hasMore,
-          historyWasPartial: snapshot.historyWasPartial,
-          loadingOlder: snapshot.loadingOlder,
-          historyLoadStatus: snapshot.historyLoadStatus,
-          promptError: snapshot.promptError === null ? null : {
-            op: snapshot.promptError.op,
-            error: failureDtoOf(snapshot.promptError.error),
-          },
-          blank: snapshot.blank,
-          lastAgentError: snapshot.lastAgentError,
-          promptAttempted: snapshot.promptAttempted,
-          awaitingFirstTurn: snapshot.awaitingFirstTurn,
-          projections: { state: projection.state, ...values },
-        },
+        value: nativeSessionSnapshotOf(this.binding.session.getSnapshot(), this.projectionFacts()),
       }
     } catch {
       return unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session snapshot is unusable.')
@@ -2468,26 +2248,17 @@ class OwnedNativeSession implements NativeSession {
   }
 
   subscribe(listener: (result: NativeReadResult<NativeSessionView>) => void): () => void {
-    if (this.closed || this.state.closed) {
-      listener(this.closed ? closedSessionResult() : closedResult())
-      return () => {}
-    }
     let released = false
     let initialized = false
     let projection: NativeSessionWindowProjection | undefined
     let deliveredSessionFacts: readonly unknown[] | undefined
-    let deliveredProjectionValues: readonly unknown[] | undefined
-    let deliveredProjectionState: string | undefined
-    let deliveredProjectionError: unknown
+    let deliveredProjections: NativeProjectionSample | undefined
     const offs: Array<() => void> = []
     const release = (): void => {
       if (released) return
       released = true
-      for (const off of offs) {
-        this.subscriptions.delete(off)
-        off()
-      }
-      offs.length = 0
+      this.subscriptions.delete(release)
+      for (const off of offs.splice(0)) off()
     }
     const terminal = (result: NativeReadFailure): void => {
       if (released) return
@@ -2495,6 +2266,13 @@ class OwnedNativeSession implements NativeSession {
       try { listener(result) } catch (error) {
         this.state.diag.error('native-client: Session listener failed', { error: safeErrorMessage(error) })
       }
+    }
+    // Closed admission keeps closed-over-stale priority but still uses the one
+    // terminal owner, so a throwing consumer callback stays observer-local and
+    // nothing is registered on a closed handle.
+    if (this.closed || this.state.closed) {
+      terminal(this.closed ? closedSessionResult() : closedResult())
+      return () => {}
     }
     if (!isInitialGenerationCurrent(this.state)) {
       terminal(staleResult())
@@ -2514,57 +2292,56 @@ class OwnedNativeSession implements NativeSession {
       let result: NativeReadResult<NativeSessionView>
       try {
         const source = this.binding.eventSource.getSnapshot()
-        const sessionFacts = sessionSnapshotFacts(this.binding.session.getSnapshot())
-        const facts = this.projectionFacts()
+        const snapshot = this.binding.session.getSnapshot()
+        const sessionFacts = sessionSnapshotFacts(snapshot)
+        const sample = this.projectionFacts()
         const sourceChanged = projection === undefined || !Object.is(source, projection.source)
-        const stateChanged = !initialized || sessionFacts.length !== deliveredSessionFacts?.length
+        const factsChanged = !initialized
+          || sessionFacts.length !== deliveredSessionFacts?.length
           || sessionFacts.some((value, index) => !Object.is(value, deliveredSessionFacts?.[index]))
-          || facts.state !== deliveredProjectionState
-          || !Object.is(facts.error, deliveredProjectionError)
-          || facts.values.length !== deliveredProjectionValues?.length
-          || facts.values.some((value, index) => !Object.is(value, deliveredProjectionValues?.[index]))
-        if (!sourceChanged && !stateChanged) return
-        const nextProjection = projectNativeSessionWindow(source, projection, true)
-        const snapshot = this.snapshot()
-        if (snapshot.kind !== 'ok') throw nativeError(snapshot.code, snapshot.message)
+          || projectionSampleChanged(snapshot.openState, deliveredProjections, sample)
+        if (!sourceChanged && !factsChanged) return
+        const nextProjection = projectNativeSessionWindow(source, projection)
+        // Commit the delivered cut and sample before any consumer callback.
+        projection = nextProjection
+        deliveredSessionFacts = sessionFacts
+        deliveredProjections = sample
+        initialized = true
         result = {
           kind: 'ok',
           value: {
             sessionId: this.sessionId,
-            snapshot: snapshot.value,
+            snapshot: nativeSessionSnapshotOf(snapshot, sample),
             window: nextProjection.window,
-            reconcileRequired: nextProjection.reconcileRequired,
           },
         }
-        projection = nextProjection
-        deliveredSessionFacts = sessionFacts
-        deliveredProjectionValues = facts.values
-        deliveredProjectionState = facts.state
-        deliveredProjectionError = facts.error
-        initialized = true
       } catch {
         result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session window is unusable.')
+      }
+      // Any terminal publication releases the whole observation before the
+      // consumer callback can reenter.
+      if (result.kind !== 'ok') {
+        if (released) return
+        release()
       }
       try { listener(result) } catch (error) {
         this.state.diag.error('native-client: Session listener failed', { error: safeErrorMessage(error) })
         release()
-        return
       }
-      if (result.kind !== 'ok') release()
     }
     try {
-      offs.push(this.binding.session.subscribe(() => { notify() }))
+      offs.push(this.binding.session.subscribe(notify))
       for (const key of NATIVE_PROJECTION_KEYS) {
-        offs.push(this.binding.session.projections.faceOf(key).subscribe(() => { notify() }))
+        offs.push(this.binding.session.projections.faceOf(key).subscribe(notify))
       }
-      offs.push(this.state.sessions.list.subscribe(() => { notify() }))
-      offs.push(this.binding.eventSource.subscribe(() => { notify() }))
-      offs.push(this.state.generation.subscribe(() => { notify() }))
-      for (const off of offs) this.subscriptions.add(off)
+      offs.push(this.state.sessions.list.subscribe(notify))
+      offs.push(this.binding.eventSource.subscribe(notify))
+      offs.push(this.state.generation.subscribe(notify))
     } catch (error) {
-      for (const off of offs.reverse()) off()
+      for (const off of offs.splice(0).reverse()) off()
       throw error
     }
+    this.subscriptions.add(release)
     notify()
     return release
   }
@@ -3376,7 +3153,6 @@ function createNativeInteractionReceivers(
 ): NativeInteractionReceivers {
   let disposed = false
   let pending = 0
-  let identityGaps = 0
   const owned: Array<() => void> = []
   const changed = (): void => { if (!disposed) state.notifyStatus() }
   const liveQuestionCalls = new Set<string>()
@@ -3514,17 +3290,11 @@ function createNativeInteractionReceivers(
     const planCallId = planIntent?.kind === 'plan-review' ? planIntent.callId : undefined
     const callId = request.wait?.callId ?? planCallId
     if (sessionId === undefined || typeof callId !== 'string' || options.onQuestion === undefined) {
-      if (sessionId === undefined || typeof callId !== 'string') identityGaps += 1
-      changed()
       return await next()
     }
     const captured = currentGeneration(state)
     const session = state.sessions.sessionOf(this)
-    if (session === undefined) {
-      identityGaps += 1
-      changed()
-      return await next()
-    }
+    if (session === undefined) return await next()
     liveQuestionCalls.add(callId)
     pending += 1
     changed()
@@ -3561,17 +3331,11 @@ function createNativeInteractionReceivers(
     const sessionId = state.sessions.scopeOf(this)
     const callId = request.callId
     if (sessionId === undefined || typeof callId !== 'string' || options.onApproval === undefined) {
-      if (sessionId === undefined || typeof callId !== 'string') identityGaps += 1
-      changed()
       return await next()
     }
     const captured = currentGeneration(state)
     const session = state.sessions.sessionOf(this)
-    if (session === undefined) {
-      identityGaps += 1
-      changed()
-      return await next()
-    }
+    if (session === undefined) return await next()
     pending += 1
     changed()
     try {
@@ -3607,7 +3371,6 @@ function createNativeInteractionReceivers(
 
   return {
     get pendingCount(): number { return pending },
-    get identityGaps(): number { return identityGaps },
     dispose(): void {
       if (disposed) return
       disposed = true
@@ -3648,22 +3411,29 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       const errors: unknown[] = []
       if (state !== undefined) {
         state.closed = true
+        // Close admission retires the status observation before any remaining
+        // teardown can publish: take the current listeners once, release both
+        // official sources, then report the single terminal failure.
+        const listeners = [...state.statusListeners]
+        state.statusListeners.clear()
+        for (const release of state.statusSubscriptions.splice(0)) {
+          try { release() } catch (error) { errors.push(error) }
+        }
+        const terminal = closedResult()
+        for (const listener of listeners) {
+          try { listener(terminal) } catch (error) {
+            state.diag.error('native-client: status listener failed', { error: safeErrorMessage(error) })
+          }
+        }
         state.lifetime.abort(new Error('native-client: closed'))
-        state.notifyStatus()
         state.notifyHandles()
         await Promise.allSettled([...state.operations])
         for (const handle of [...state.handles]) {
           try { await handle.close() } catch (error) { errors.push(error) }
         }
       }
-      for (const release of state?.statusSubscriptions ?? []) {
-        try { release() } catch (error) { errors.push(error) }
-      }
       try { interactions?.dispose() } catch (error) { errors.push(error) }
       try { await installedTransport?.dispose() } catch (error) { errors.push(error) }
-      if (installedTransport !== undefined && state !== undefined) {
-        try { state.terminalStatus = installedTransport.status() } catch (error) { errors.push(error) }
-      }
       try { await prerequisites?.dispose() } catch (error) { errors.push(error) }
       try { await mountedDomains?.dispose() } catch (error) { errors.push(error) }
       gate?.cancel(reason)
@@ -3671,7 +3441,6 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       try { await context?.fiber.dispose() } catch (error) { errors.push(error) }
       diag?.dispose()
       if (errors.length > 0) {
-        if (state !== undefined) state.closeFailed = true
         for (const error of errors) mergeCause(reason, error)
         ;(reason as Error & { cleanupFailed?: boolean }).cleanupFailed = true
         throw reason
@@ -3766,18 +3535,10 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     const notifyHandles = (): void => { for (const listener of [...handleListeners]) listener() }
     const status = (): NativeReadResult<NativeClientStatus> => {
       if (state?.closed === true) {
-        if (state.closeFailed || state.terminalStatus === undefined) return closedResult()
-        const current = state.terminalStatus
+        if (!state.closeCompleted) return closedResult()
         return {
           kind: 'ok',
-          value: {
-            transport: 'closed',
-            activeWrappers: current.activeWrappers,
-            liveSockets: current.liveSockets,
-            pendingInteractions: 0,
-            interactionIdentityGaps: interactions?.identityGaps ?? 0,
-            identity,
-          },
+          value: { transport: 'closed', sessionAccess: 'closed', pendingInteractions: 0, identity },
         }
       }
       if (state?.fatalError !== undefined) {
@@ -3789,17 +3550,18 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         value: {
           transport: current.transport,
           ...current.generationId === undefined ? {} : { generationId: current.generationId },
-          activeWrappers: current.activeWrappers,
-          liveSockets: current.liveSockets,
+          sessionAccess: state !== undefined && isInitialGenerationCurrent(state) ? 'current' : 'expired',
           pendingInteractions: interactions?.pendingCount ?? 0,
-          interactionIdentityGaps: interactions?.identityGaps ?? 0,
           identity,
         },
       }
     }
     const notifyStatus = (): void => {
-      const result = status()
       for (const listener of [...statusListeners]) {
+        // A callback may close the root or unsubscribe a later listener; neither
+        // may receive a captured pre-close status from this outer broadcast.
+        if (state?.closed === true || !statusListeners.has(listener)) continue
+        const result = status()
         try { listener(result) } catch (error) { nativeDiag.error('native-client: status listener failed', { error: safeErrorMessage(error) }) }
       }
     }
@@ -3821,7 +3583,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       lifetime: new AbortController(),
       operations: new Set(),
       closed: false,
-      closeFailed: false,
+      closeCompleted: false,
       fatalError: undefined,
       notifyStatus,
       notifyHandles,
@@ -4066,10 +3828,14 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           await cleanup(new Error('native-client: closed'))
         }, {
           diag: activeState.diag,
-          onResult: () => settle(),
+          onResult: () => {
+            // The realm owner has released the reservation only after the
+            // cleanup task settled; this is the first proven completion point.
+            activeState.closeCompleted = true
+            settle()
+          },
           onError: error => fail(error),
         })
-        activeState.notifyStatus()
         return activeState.closePromise
       },
     }
