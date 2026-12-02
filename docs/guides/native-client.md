@@ -247,7 +247,8 @@ Session or projection state can change without a new journal revision. The
 subscriber reports that change as `change.kind: 'state'` at the same revision,
 not as a durable event: `append` and `settle-assistant` are the only real
 journal deltas, and every other cut — the first window, a revision gap, a
-replace, a prepend or a different source object — is a complete `baseline`.
+replace, a prepend or a different cut at the same revision — is a complete
+`baseline`.
 `window.entries` is the immutable current contiguous cut and stays readable
 after a later publication; consumers do not need to know whether the
 implementation materialized it eagerly or lazily.

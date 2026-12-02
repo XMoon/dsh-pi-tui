@@ -79,7 +79,12 @@ function hasEstablishedSocket(port: number): boolean {
   if (result.status !== 0 && result.status !== 1) {
     throw new Error(`lsof probe exited ${String(result.status)}: ${result.stderr.trim()}`)
   }
-  return result.status === 0 && result.stdout.split('\n').some(line => line.includes(`:${String(port)}`))
+  const remotePort = new RegExp(`:${String(port)}$`, 'u')
+  return result.status === 0 && result.stdout.split('\n').some(line => {
+    if (!line.startsWith('n')) return false
+    const remote = line.slice(1).split('->')[1]
+    return remote !== undefined && remotePort.test(remote)
+  })
 }
 
 function textOf(content: unknown): string {
@@ -2082,6 +2087,23 @@ test('qualifies the installed Native Client business and interaction paths', { t
         offSibling()
         expect(session.snapshot().kind).toBe('ok')
 
+        // A closed-handle subscription is a terminal admission: a throwing
+        // immediate callback must stay observer-local and leave the live
+        // sibling unaffected.
+        let liveSiblingCalls = 0
+        const offLiveSibling = session.subscribe(() => { liveSiblingCalls += 1 })
+        const liveSiblingInitial = liveSiblingCalls
+        expect(liveSiblingInitial).toBeGreaterThan(0)
+        expect(() => {
+          const inert = sibling.subscribe(() => { throw new Error('immediate closed callback must stay observer-local') })
+          inert()
+        }).not.toThrow()
+        committed(await session.rename('native sibling after closed throw'), 'rename after throwing closed subscription')
+        await waitFor('live sibling observes the post-closed-throw rename', () => liveSiblingCalls,
+          value => value > liveSiblingInitial)
+        offLiveSibling()
+        expect(session.snapshot().kind).toBe('ok')
+
         const subagentViews: Array<NativeResultLike<NativeSubagentSnapshot>> = []
         const offSubagents = session.observeSubagents(result => { subagentViews.push(result) })
         const initialSubagents = defined(await waitFor('initial Native subagent observation', () => subagentViews.at(-1),
@@ -2132,7 +2154,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(failedList?.kind).not.toBe('accepted')
         const recoveredRoster = ok(await client.listSessions(), 'Session roster after injected read failure')
         expect(recoveredRoster).toEqual(beforeFailure)
-        expect(recoveredRoster.find(row => row.sessionId === sessionId)?.title).toBe('native sibling after off title')
+        expect(recoveredRoster.find(row => row.sessionId === sessionId)?.title).toBe('native sibling after closed throw')
 
         let responseArrived = false
         let responseReleased = false
@@ -2314,7 +2336,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // the old aggregate stays terminal while a root configuration read on
         // the replacement generation is independently current.
         expect(ok(await client!.readConfiguration(sessionId), 'replacement-generation root configuration').title)
-          .toBe('native sibling after off title')
+          .toBe('native sibling after closed throw')
         offSubagents()
         const hostAfterDrop = await scene.hostStatus(host)
         expect(hostAfterDrop.localHost.instanceId).toBe(host.ready.localHost.instanceId)
@@ -4857,8 +4879,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
         assert(reentrantClose !== undefined)
         await settleWithin(reentrantClose, 'observer close reentry settlement', 30_000)
         expect(reentrantViews.length, 'Subagent observer must stay silent after close admission').toBe(callbacksAtCloseAdmission)
-        const closedTerminals = statusB.filter(result => result.kind !== 'ok' || result.value.transport === 'closed')
+        const closedTerminals = statusB.filter(result => result.kind === 'closed' && result.code === 'NATIVE_CLIENT_CLOSED')
         expect(closedTerminals, 'the second subscriber must receive exactly one closed terminal').toHaveLength(1)
+        expect(statusB.filter(result => result.kind !== 'ok'), 'the closed terminal is the only non-ok status').toHaveLength(1)
         expect(statusB.at(-1), 'no captured active status may follow the closed terminal').toBe(closedTerminals[0])
         expect(statusB.filter(result => result.kind === 'ok' && result.value.transport === 'connected'),
           'the second subscriber observes exactly the real initial connected status').toHaveLength(1)

@@ -2248,10 +2248,6 @@ class OwnedNativeSession implements NativeSession {
   }
 
   subscribe(listener: (result: NativeReadResult<NativeSessionView>) => void): () => void {
-    if (this.closed || this.state.closed) {
-      listener(this.closed ? closedSessionResult() : closedResult())
-      return () => {}
-    }
     let released = false
     let initialized = false
     let projection: NativeSessionWindowProjection | undefined
@@ -2270,6 +2266,13 @@ class OwnedNativeSession implements NativeSession {
       try { listener(result) } catch (error) {
         this.state.diag.error('native-client: Session listener failed', { error: safeErrorMessage(error) })
       }
+    }
+    // Closed admission keeps closed-over-stale priority but still uses the one
+    // terminal owner, so a throwing consumer callback stays observer-local and
+    // nothing is registered on a closed handle.
+    if (this.closed || this.state.closed) {
+      terminal(this.closed ? closedSessionResult() : closedResult())
+      return () => {}
     }
     if (!isInitialGenerationCurrent(this.state)) {
       terminal(staleResult())
@@ -3442,7 +3445,6 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         ;(reason as Error & { cleanupFailed?: boolean }).cleanupFailed = true
         throw reason
       }
-      if (state !== undefined) state.closeCompleted = true
     })
     return cleanupPromise
   }
@@ -3826,7 +3828,12 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           await cleanup(new Error('native-client: closed'))
         }, {
           diag: activeState.diag,
-          onResult: () => settle(),
+          onResult: () => {
+            // The realm owner has released the reservation only after the
+            // cleanup task settled; this is the first proven completion point.
+            activeState.closeCompleted = true
+            settle()
+          },
           onError: error => fail(error),
         })
         return activeState.closePromise
