@@ -4171,6 +4171,21 @@ export function applyRunnerWithRuntime(
       const currentId = ownership.currentSessionId()
       if (currentId !== undefined) maybeDetachArchived(currentId)
     }
+    // The held official Question/Approval can end while the Session stays
+    // archived (timed out, aborted or stopped). Its delivery entry is the
+    // settlement edge: once the held Session has no live invocation, release
+    // the presentation hold and re-prove the detach from the CURRENT archive/
+    // content/write facts (never from the empty eligibility list alone).
+    const disposeArchiveEligibilityEdge = interactionDelivery?.subscribeEligibility(() => {
+      const held = archiveNavigationHoldSessionId
+      if (held === undefined) return
+      if (interactionDelivery.currentEligibleRequests().some(request => request.sessionId === held)) return
+      releaseArchiveNavigationHold()
+      reDriveArchivedDetach()
+    })
+    if (disposeArchiveEligibilityEdge !== undefined) {
+      lifecycleController.signal.addEventListener('abort', disposeArchiveEligibilityEdge, { once: true })
+    }
 
     // PR3-A acquisition stage: the SDK renderer's tty lifetime STARTS when the
     // connector returns the mounted renderer and ENDS when the surface's ordered

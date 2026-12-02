@@ -27,6 +27,7 @@ import { ui } from '@stencil-hq/tern'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import type { ActionEvent, ChangeEvent, Key, Node, Question, TspEvent } from '@stencil-hq/tern'
+import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from '../../app/command/session-archive-action.ts'
 import { runSyncDisposalSteps } from '../../runtime/process/disposal.ts'
 import { cancellationError } from '../../runtime/process/tasks.ts'
 import type {
@@ -979,7 +980,10 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
     // SB-3: a HUMAN answer passes the invocation's commit admission in this
     // same synchronous stack; a refusal leaves the slot unsettled and answers
     // nothing (the invocation ends through its own official lifetime).
-    if (slot.status?.commit !== undefined && !slot.status.commit()) return
+    if (slot.status?.commit !== undefined && !slot.status.commit()) {
+      options.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
+      return
+    }
     const answers: TuiQuestionAnswer[] = slot.questions.map((question, index) => {
       const draft = slot.drafts[index] as SlotDraft
       if (draft.skipped) return { id: question.id, selected: [] }
@@ -1119,12 +1123,16 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
     if (bare(key) && key.name === 'y') {
       if (slot.request.commit === undefined || slot.request.commit.commit()) {
         settle(slot, () => slot.resolve('allowed-once'))
+      } else {
+        options.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
       }
       return true
     }
     if (bare(key) && key.name === 'n') {
       if (slot.request.commit === undefined || slot.request.commit.commit()) {
         settle(slot, () => slot.resolve('rejected'))
+      } else {
+        options.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
       }
       return true
     }
@@ -1882,12 +1890,16 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
     if (event.act === TOOL_ALLOW) {
       if (slot.request.commit === undefined || slot.request.commit.commit()) {
         settle(slot, () => slot.resolve('allowed-once'))
+      } else {
+        options.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
       }
       return true
     }
     if (event.act === TOOL_DENY) {
       if (slot.request.commit === undefined || slot.request.commit.commit()) {
         settle(slot, () => slot.resolve('rejected'))
+      } else {
+        options.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
       }
       return true
     }
