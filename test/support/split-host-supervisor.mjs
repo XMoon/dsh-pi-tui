@@ -7264,6 +7264,72 @@ async function handleWebControlNegatives(message) {
   }
 }
 
+/**
+ * Real Owner-only ACP status/control routes. The Host is a P4-I-owned public
+ * daemon producer, so the authenticated scope files are the authority; no
+ * active Host handle or Worker-supplied path is accepted.
+ */
+async function handleAcpControlNegatives(message) {
+  const label = 'ACP_CONTROL_NEGATIVES'
+  if (scene?.kind !== 'process') throw new Error(`${label}: a process Scene is required`)
+  if (independentDaemonSceneMode === undefined) throw new Error(`${label}: the Scene was not bootstrapped with independentDaemon`)
+  if (message.hostId !== undefined) throw new Error(`${label}: this handler accepts no Worker-supplied hostId`)
+  const files = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
+  const origin = files.registry?.origin
+  const launch = files.launch
+  const instanceId = files.registry?.instanceId
+  if (typeof origin !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/u.test(origin) || launch === undefined
+    || typeof instanceId !== 'string' || instanceId === '') {
+    throw new Error(`${label}: the public Host has no authenticated scope/instance`)
+  }
+  const cookie = await exchangeCookie(origin, launch)
+  const forged = withInvalidSignature(cookie)
+  const statusRoute = `${origin}/api/pi-tui.acp-status`
+  const controlRoute = `${origin}/api/pi-tui.acp-control`
+  const bodyFor = op => JSON.stringify({ schema: 1, instanceId, op })
+  const parseState = body => {
+    try {
+      const parsed = JSON.parse(body)
+      const state = parsed?.schema === 1 && parsed?.instanceId === instanceId ? parsed?.status?.state : undefined
+      return typeof state === 'string' && ['enabled', 'disabled', 'changing', 'unavailable'].includes(state) ? state : null
+    } catch {
+      return null
+    }
+  }
+  const anonymousGet = await httpStatus(statusRoute)
+  const anonymousControl = await httpStatus(controlRoute, { 'content-type': 'application/json' }, 'POST', bodyFor('enable'))
+  const forgedGet = await httpStatus(statusRoute, { cookie: forged })
+  const forgedControl = await httpStatus(controlRoute, { 'content-type': 'application/json', cookie: forged }, 'POST', bodyFor('enable'))
+  const owner = await rawHttp(statusRoute, { cookie })
+  const ownerState = parseState(owner.body)
+  const wrongInstance = await httpStatus(controlRoute, { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId: '22222222-2222-4222-8222-222222222222', op: 'enable' }))
+  const unknownOp = await httpStatus(controlRoute, { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op: 'destroy' }))
+  const extraField = await httpStatus(controlRoute, { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op: 'enable', extra: true }))
+  const oversize = await httpStatus(controlRoute, { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op: 'enable', pad: 'x'.repeat(600) }))
+  const wrongMethod = await httpStatus(controlRoute, { cookie })
+  const after = await rawHttp(statusRoute, { cookie })
+  return {
+    anonymousGet,
+    anonymousControl,
+    forgedGet,
+    forgedControl,
+    ownerStatus: owner.status,
+    ownerState,
+    ownerInstanceId: instanceId,
+    ownerCacheControl: owner.cacheControl,
+    wrongInstance,
+    unknownOp,
+    extraField,
+    oversize,
+    wrongMethod,
+    stateAfter: parseState(after.body),
+  }
+}
+
 /** One bounded raw HTTP status with explicit headers (no Browser API). */
 function httpStatus(url, headers = {}, method = 'GET', body) {
   return new Promise(resolve => {
@@ -7287,6 +7353,7 @@ function rawHttp(url, headers = {}, method = 'GET', body) {
       response.on('end', () => resolve({
         status: response.statusCode ?? 0,
         body: Buffer.concat(chunks).toString('utf8'),
+        cacheControl: response.headers['cache-control'] ?? null,
       }))
       response.on('error', reject)
     })
@@ -8094,6 +8161,9 @@ const ACP_CLI_ARGS = new Map([
   ['bare', ['acp']],
   ['stdio-session', ['acp', 'stdio', '--session', 'probe']],
   ['root-help', ['--help']],
+  ['status', ['acp', 'status']],
+  ['enable', ['acp', 'enable']],
+  ['disable', ['acp', 'disable']],
 ])
 
 async function handleRunAcpCli(message) {
@@ -19032,6 +19102,11 @@ async function dispatch(message) {
       }
       case 'WEB_CONTROL_NEGATIVES': {
         const payload = await handleWebControlNegatives(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CONTROL_NEGATIVES': {
+        const payload = await handleAcpControlNegatives(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }

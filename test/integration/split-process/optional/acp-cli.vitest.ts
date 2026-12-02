@@ -1,0 +1,221 @@
+/**
+ * Optional ACP public management CLI integration.
+ *
+ * This file consumes the P4-I-owned public `daemon start/status/stop` fixture
+ * and the existing public ACP CLI/stdio carrier. It proves the primary
+ * same-home installed Profile only; the P4-I shared consumer currently exposes
+ * one canonical profile name, so the plan's S11 second named Profile remains a
+ * separate P4-I prerequisite rather than being invented here.
+ */
+
+import { existsSync } from 'node:fs'
+
+import { expect, test } from 'vitest'
+
+import {
+  createSplitProcessScene,
+  type AcpCarrier,
+  type AcpControlNegativesFacts,
+  type SplitProcessScene,
+} from '../../../support/split-process-fixture.ts'
+import { AcpRawPeer } from '../../../support/split-acp-client.ts'
+
+function statusFields(stdout: string): Record<string, string> {
+  const fields: Record<string, string> = {}
+  for (const line of stdout.split('\n')) {
+    const index = line.indexOf('=')
+    if (index > 0) fields[line.slice(0, index)] = line.slice(index + 1)
+  }
+  return fields
+}
+
+function expectNoSecretOutput(text: string): void {
+  expect(text).not.toMatch(/\/private\/|\/var\/|\/tmp\/|token|Cookie|connect/i)
+  expect(text).not.toContain('acp-socket=')
+}
+
+async function openInitialized(scene: SplitProcessScene): Promise<{ carrier: AcpCarrier; peer: AcpRawPeer }> {
+  const carrier = await scene.openAcpStdio()
+  const peer = new AcpRawPeer(carrier)
+  const initialized = await peer.initialize()
+  expect(initialized.result?.protocolVersion, 'the public SDK initializes ACP v1').toBe(1)
+  return { carrier, peer }
+}
+
+test('the real public daemon and ACP CLI expose strict status, control and stdio lifecycle', async () => {
+  const scene = await createSplitProcessScene({ independentDaemon: 'plain' })
+  let startedHostPid: number | undefined
+  let startedHostBirth: string | undefined
+  let startedInstanceId: string | undefined
+  let liveCarrier: AcpCarrier | undefined
+  let hostRunning = false
+  let primary: unknown
+  try {
+    // Absent Host: read-only status is stopped, no instance/Host/seat is created.
+    const stopped = await scene.runIndependentDaemon('status')
+    expect(stopped.exit).toEqual({ code: 0, signal: null })
+    expect(statusFields(stopped.stdout)).toMatchObject({ host: 'stopped' })
+    expect(stopped.scope.liveHosts).toEqual([])
+    expect(stopped.scope.registry).toBe('absent')
+    expect(stopped.scope.launch).toBe('absent')
+    expect(await scene.sessionIds()).toEqual([])
+
+    for (const verb of ['status', 'enable', 'disable'] as const) {
+      const refused = await scene.runAcpCli(verb)
+      expect(refused.exit, `${verb} without a Host must exit 3`).toEqual({ code: 3, signal: null })
+      expect(refused.stdout, `${verb} must write no Host/instance data`).toBe('')
+      expect(refused.stderr).toContain('HOST_NOT_RUNNING')
+      expect(refused.stderr).toMatch(/daemon start/u)
+      expectNoSecretOutput(refused.stdout)
+      expectNoSecretOutput(refused.stderr)
+    }
+
+    // Real P4-I public daemon start; the default ACP listener is Off.
+    const cold = await scene.runIndependentDaemon('start')
+    expect(cold.exit).toEqual({ code: 0, signal: null })
+    expect(cold.stderr).toBe('')
+    const host = cold.host
+    expect(host).not.toBeNull()
+    startedHostPid = host!.pid
+    startedHostBirth = host!.birth
+    startedInstanceId = host!.instanceId
+    hostRunning = true
+    expect(await scene.sessionIds(), 'daemon start creates no business Session').toEqual([])
+
+    const initialStatus = await scene.runIndependentDaemon('status')
+    expect(initialStatus.exit).toEqual({ code: 0, signal: null })
+    const initialFields = statusFields(initialStatus.stdout)
+    expect(initialFields).toMatchObject({
+      host: 'ready',
+      pid: String(host!.pid),
+      acp: 'disabled',
+    })
+    expect(initialFields['acp-socket']).toBeUndefined()
+    expect((await scene.acpEndpointFacts()).socket.present).toBe(false)
+
+    const acpOff = await scene.runAcpCli('status')
+    expect(acpOff.exit).toEqual({ code: 0, signal: null })
+    expect(acpOff.stdout).toBe('acp=disabled\n')
+    expect(acpOff.stderr).toBe('')
+    expectNoSecretOutput(acpOff.stdout)
+
+    // Signed Owner Cookie and the real ACP routes: read/control negatives must
+    // not leak a Cookie/path and must not change the Off listener.
+    const negatives: AcpControlNegativesFacts = await scene.acpControlNegatives()
+    expect(negatives.ownerStatus).toBe(200)
+    expect(negatives.ownerState).toBe('disabled')
+    expect(negatives.ownerInstanceId).toBe(startedInstanceId)
+    expect(negatives.ownerCacheControl).toBe('no-store')
+    expect(negatives.anonymousGet).toBe(401)
+    expect(negatives.anonymousControl).toBe(401)
+    expect(negatives.forgedGet).toBe(401)
+    expect(negatives.forgedControl).toBe(401)
+    expect(negatives.wrongInstance).toBe(409)
+    expect(negatives.unknownOp).toBe(400)
+    expect(negatives.extraField).toBe(400)
+    expect(negatives.oversize).toBe(400)
+    expect(negatives.wrongMethod).toBe(404)
+    expect(negatives.stateAfter).toBe('disabled')
+    expect((await scene.acpEndpointFacts()).socket.present).toBe(false)
+
+    // Public enable: exact single-line stdout, real socket, same Host.
+    const enabled = await scene.runAcpCli('enable')
+    expect(enabled.exit).toEqual({ code: 0, signal: null })
+    expect(enabled.stdout).toBe('acp=enabled\n')
+    expect(enabled.stderr).toBe('')
+    expectNoSecretOutput(enabled.stdout)
+    const enabledEndpoint = await scene.acpEndpointFacts()
+    expect(enabledEndpoint.socket.present).toBe(true)
+    expect(enabledEndpoint.socket.isSocket).toBe(true)
+    expect((enabledEndpoint.socket.mode ?? 0) & 0o777).toBe(0o600)
+    expect(enabledEndpoint.occupant).toBeNull()
+
+    const enabledDaemon = await scene.runIndependentDaemon('status')
+    const enabledFields = statusFields(enabledDaemon.stdout)
+    expect(enabledFields).toMatchObject({
+      host: 'ready',
+      pid: String(host!.pid),
+      acp: 'enabled',
+      'acp-socket': enabledEndpoint.endpoint,
+    })
+
+    // Real public stdio + official SDK while enabled.
+    const first = await openInitialized(scene)
+    liveCarrier = first.carrier
+    expect((await first.carrier.facts()).relayPid).toBeTypeOf('number')
+
+    // A real disable while the public peer stays connected must close the
+    // natural public parent as EXT_HOST_DISCONNECTED, not hang or leak.
+    const disabled = await scene.runAcpCli('disable')
+    expect(disabled.exit).toEqual({ code: 0, signal: null })
+    expect(disabled.stdout).toBe('acp=disabled\n')
+    expect(disabled.stderr).toBe('')
+    const terminal = await first.carrier.waitTerminal(60_000)
+    await first.peer.close()
+    expect(terminal.kind).toBe('exit')
+    expect(terminal.code).toBe(4)
+    expect(terminal.signal).toBeNull()
+    expect((await scene.acpEndpointFacts()).socket.present).toBe(false)
+    expect(existsSync(enabledEndpoint.endpoint)).toBe(false)
+
+    const afterDisable = await scene.runIndependentDaemon('status')
+    const afterFields = statusFields(afterDisable.stdout)
+    expect(afterFields).toMatchObject({ host: 'ready', pid: String(host!.pid), acp: 'disabled' })
+    expect(afterFields['acp-socket']).toBeUndefined()
+    const hostStill = afterDisable.host
+    expect(hostStill?.pid).toBe(startedHostPid)
+    expect(hostStill?.birth).toBe(startedHostBirth)
+    expect(hostStill?.instanceId).toBe(startedInstanceId)
+
+    const offRefusal = await scene.openAcpStdio()
+    const offTerminal = await offRefusal.waitTerminal(60_000)
+    expect(offTerminal.kind).toBe('exit')
+    expect(offTerminal.code).toBe(3)
+    expect(offTerminal.signal).toBeNull()
+    expect(offTerminal.facts?.stderr ?? '').toContain('ACP_STDIO_LISTENER_DISABLED')
+    expect(offTerminal.facts?.bytesOut ?? -1).toBe(0)
+    await offRefusal.close().catch(() => undefined)
+
+    // Re-enable and prove a fresh public peer can close naturally, not only by
+    // an abnormal carrier teardown.
+    const reenabled = await scene.runAcpCli('enable')
+    expect(reenabled.stdout).toBe('acp=enabled\n')
+    const fresh = await openInitialized(scene)
+    await fresh.carrier.endInput()
+    const freshTerminal = await fresh.carrier.waitTerminal(60_000)
+    expect(freshTerminal.kind).toBe('exit')
+    expect(freshTerminal.code).toBe(0)
+    expect(freshTerminal.signal).toBeNull()
+    await fresh.peer.close()
+
+    // Official stop: no Host, no endpoint, and the ACP CLI refuses again.
+    const stoppedHost = await scene.runIndependentDaemon('stop')
+    expect(stoppedHost.exit).toEqual({ code: 0, signal: null })
+    expect(stoppedHost.scope.liveHosts).toEqual([])
+    expect(stoppedHost.scope.registry).toBe('absent')
+    expect(stoppedHost.scope.launch).toBe('absent')
+    hostRunning = false
+    expect((await scene.acpEndpointFacts()).socket.present).toBe(false)
+    for (const verb of ['status', 'enable'] as const) {
+      const refused = await scene.runAcpCli(verb)
+      expect(refused.exit).toEqual({ code: 3, signal: null })
+      expect(refused.stdout).toBe('')
+      expect(refused.stderr).toContain('HOST_NOT_RUNNING')
+    }
+    expect(await scene.sessionIds()).toEqual([])
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    if (liveCarrier !== undefined) await liveCarrier.close().catch(() => undefined)
+    if (hostRunning) {
+      try { await scene.runIndependentDaemon('stop') } catch (error) {
+        if (primary === undefined) primary = error
+      }
+    }
+    try { await scene.dispose() } catch (error) {
+      if (primary === undefined) primary = error
+    }
+    if (primary !== undefined) throw primary
+  }
+})

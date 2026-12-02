@@ -769,7 +769,7 @@ export type DiscoveryRefusal =
   | 'wrong-token'
   | 'scope-directory'
 
-export type AcpCliKind = 'help' | 'bare' | 'stdio-session' | 'root-help'
+export type AcpCliKind = 'help' | 'bare' | 'stdio-session' | 'root-help' | 'status' | 'enable' | 'disable'
 
 export interface AcpCliFacts {
   readonly kind: AcpCliKind
@@ -778,6 +778,26 @@ export interface AcpCliFacts {
   readonly stderr: string
   readonly stdoutBytes: number
   readonly stderrBytes: number
+}
+
+export type AcpControlHttpStatus = number | 'timeout' | `refused:${string}`
+
+/** Sanitized observable results of the real Owner-only ACP HTTP negatives. */
+export interface AcpControlNegativesFacts {
+  readonly anonymousGet: AcpControlHttpStatus
+  readonly anonymousControl: AcpControlHttpStatus
+  readonly forgedGet: AcpControlHttpStatus
+  readonly forgedControl: AcpControlHttpStatus
+  readonly ownerStatus: AcpControlHttpStatus
+  readonly ownerState: 'enabled' | 'disabled' | 'changing' | 'unavailable' | null
+  readonly ownerInstanceId: string | null
+  readonly ownerCacheControl: string | null
+  readonly wrongInstance: AcpControlHttpStatus
+  readonly unknownOp: AcpControlHttpStatus
+  readonly extraField: AcpControlHttpStatus
+  readonly oversize: AcpControlHttpStatus
+  readonly wrongMethod: AcpControlHttpStatus
+  readonly stateAfter: 'enabled' | 'disabled' | 'changing' | 'unavailable' | null
 }
 
 export interface AcpCarrierFacts {
@@ -1135,6 +1155,8 @@ export interface SplitProcessScene {
   webCli(verb: WebCliVerb): Promise<WebCliFacts>
   /** One fixed public ACP help/usage invocation (no Host probe). */
   runAcpCli(kind: AcpCliKind): Promise<AcpCliFacts>
+  /** Real Owner-only ACP status/control HTTP negatives; no Cookie/path escapes. */
+  acpControlNegatives(): Promise<AcpControlNegativesFacts>
   /** Fixed anonymous/wrong-source/forged-cookie probes of the Web control route. */
   webControlNegatives(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** Fixed callback controls against the exact current Host loopback listener. */
@@ -2408,6 +2430,10 @@ class ProcessScene implements SplitProcessScene {
 
   async runAcpCli(kind: AcpCliKind): Promise<AcpCliFacts> {
     return await this.request('RUN_ACP_CLI', { kind }, 120_000) as AcpCliFacts
+  }
+
+  async acpControlNegatives(): Promise<AcpControlNegativesFacts> {
+    return await this.request('ACP_CONTROL_NEGATIVES', {}, 120_000) as AcpControlNegativesFacts
   }
 
   async openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier> {
