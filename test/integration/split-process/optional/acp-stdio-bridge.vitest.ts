@@ -9,10 +9,14 @@
  */
 
 import * as acp from '@agentclientprotocol/sdk'
+import { setTimeout as sleep } from 'node:timers/promises'
+
 import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  type AcpCarrier,
+  type AcpCarrierFacts,
   type QualificationClientHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
@@ -23,6 +27,27 @@ function exitOf(terminal: Record<string, any>): { code: number | null; signal: s
 
 function stderrOf(terminal: Record<string, any>): string {
   return String(terminal.facts?.stderr ?? '')
+}
+
+async function waitForRelay(bridge: AcpCarrier, label: string): Promise<AcpCarrierFacts> {
+  const started = Date.now()
+  for (;;) {
+    const facts = await bridge.facts()
+    if (facts.relayPid !== null && facts.relayBirth !== null) return facts
+    if (Date.now() - started >= 60_000) {
+      throw new Error(`${label}: the public stdio command never exposed its installed relay identity`)
+    }
+    await sleep(50)
+  }
+}
+
+function expectRealRelay(facts: AcpCarrierFacts, label: string): void {
+  expect(facts.parentPid, `${label}: the public parent PID is real`).toBeGreaterThan(0)
+  expect(facts.parentBirth, `${label}: the public parent kernel birth is real`).toBeTruthy()
+  expect(facts.relayPid, `${label}: the relay PID is real`).toBeGreaterThan(0)
+  expect(facts.relayBirth, `${label}: the relay kernel birth is real`).toBeTruthy()
+  expect(facts.relayEntry, `${label}: the relay is the installed acp-stdio entry`).toContain('dist/acp-stdio.mjs')
+  expect(facts.relayPid, `${label}: the relay is distinct from the public parent`).not.toBe(facts.parentPid)
 }
 
 test('the public stdio bridge refuses without a relay and exits naturally on client EOF', async () => {
@@ -37,6 +62,7 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
     expect(exitOf(noHostTerminal), 'missing Host exit code').toEqual({ code: 3, signal: null })
     expect(stderrOf(noHostTerminal), 'missing Host refusal code').toContain('ACP_STDIO_HOST_NOT_READY')
     expect(noHostTerminal.facts?.bytesIn, 'missing Host writes no protocol stdout').toBe(0)
+    expect(noHostTerminal.facts?.relayPid, 'the missing-Host refusal never starts a relay').toBeNull()
     await noHost.close()
 
     // ── Ready Host with the default-Off listener: no relay, fixed refusal. ──
@@ -46,6 +72,7 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
     expect(exitOf(offTerminal), 'disabled listener exit code').toEqual({ code: 3, signal: null })
     expect(stderrOf(offTerminal), 'disabled listener refusal code').toContain('ACP_STDIO_LISTENER_DISABLED')
     expect(offTerminal.facts?.bytesIn, 'disabled listener writes no protocol stdout').toBe(0)
+    expect(offTerminal.facts?.relayPid, 'the disabled-listener refusal never starts a relay').toBeNull()
     await off.close()
 
     // ── A real enabled listener + the official SDK over the public bytes. ──
@@ -61,6 +88,8 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
     expect(initialized.protocolVersion, 'the public bridge speaks ACP v1').toBe(1)
     expect(initialized.agentInfo.name, 'the public bridge reaches the same Host front door').toBe('dsh-pi-tui')
     expect(initialized.agentInfo.version, 'the handshake names the installed bundle version').toBe(scene.scope.bundleVersion)
+    const bridgeFacts = await waitForRelay(bridge, 'the first public bridge')
+    expectRealRelay(bridgeFacts, 'the first public bridge')
     const hostBefore = await scene.hostStatus(host)
     // Real client-first EOF: half-close stdin only, never SDK.close/endInput.
     await bridge.endInput()
@@ -68,6 +97,8 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
     expect(terminal.kind, 'the public command exits naturally').toBe('exit')
     expect(exitOf(terminal), 'orderly client EOF exits 0').toEqual({ code: 0, signal: null })
     expect(terminal.facts?.bytesIn, 'the successful bridge carried real stdout frames').toBeGreaterThan(0)
+    expect(terminal.facts?.relayPid, 'the same real relay owns the orderly terminal').toBe(bridgeFacts.relayPid)
+    expect(terminal.facts?.parentPid, 'the same public parent owns the orderly terminal').toBe(bridgeFacts.parentPid)
     const hostAfter = await scene.hostStatus(host)
     expect(hostAfter.localHost?.hostPid, 'the Host identity survives the bridge').toBe(hostBefore.localHost?.hostPid)
     expect(hostAfter.localHost?.instanceId).toBe(hostBefore.localHost?.instanceId)
@@ -84,6 +115,8 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
       clientCapabilities: {},
     })
     expect(heldInit.protocolVersion, 'the held bridge initialized before the disconnect').toBe(1)
+    const heldFacts = await waitForRelay(held, 'the held public bridge')
+    expectRealRelay(heldFacts, 'the held public bridge')
     expect(await scene.acpAccess(peer, false), 'the listener is disabled under a held bridge').toMatchObject({
       ok: true,
       status: 'disabled',
@@ -93,6 +126,8 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
     expect(stderrOf(heldTerminal), 'the disconnect carries the fixed host-disconnected class').toMatch(
       /ACP_STDIO_HOST_DISCONNECTED|ACP_STDIO_SOCKET_ERROR/u,
     )
+    expect(heldTerminal.facts?.relayPid, 'the same held relay owns the disconnect terminal').toBe(heldFacts.relayPid)
+    expect(heldTerminal.facts?.parentPid, 'the same held public parent owns the disconnect terminal').toBe(heldFacts.parentPid)
     await held.close()
     expect(await scene.acpAccess(peer, true), 'the same Host re-enables after the disconnect').toMatchObject({
       ok: true,
@@ -105,6 +140,9 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
       protocolVersion: acp.PROTOCOL_VERSION,
       clientCapabilities: {},
     })).protocolVersion).toBe(1)
+    const freshFacts = await waitForRelay(fresh, 'the fresh public bridge')
+    expectRealRelay(freshFacts, 'the fresh public bridge')
+    expect(freshFacts.relayPid, 'a fresh command is a fresh relay process').not.toBe(heldFacts.relayPid)
     await fresh.endInput()
     expect(exitOf(await fresh.waitTerminal(180_000)), 'the fresh bridge exits 0').toEqual({ code: 0, signal: null })
     await fresh.close()

@@ -16,6 +16,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  type AcpEndpointFacts,
   type HostAttemptHandle,
   type QualificationClientHandle,
   type SplitProcessHostHandle,
@@ -54,6 +55,14 @@ function expectPrivateSocket(endpoint: string, scopeDir: string): void {
   if (process.platform === 'linux') {
     expect(scopeInfo.mode & 0o777, `${scopeDir} must be 0700`).toBe(0o700)
   }
+}
+
+function expectPrivateRoot(facts: AcpEndpointFacts): void {
+  expect(facts.root.present, 'the ACP root exists').toBe(true)
+  expect(facts.root.isDirectory, 'the ACP root is a real directory').toBe(true)
+  expect(facts.root.isSymbolicLink, 'the ACP root is never a symlink').toBe(false)
+  expect(facts.root.uid, 'the ACP root is owned by this uid').toBe(process.getuid?.())
+  expect(facts.root.mode, 'the ACP root is 0700').toBe(0o700)
 }
 
 async function openBoundRawPeer(scene: SplitProcessScene, attempt: HostAttemptHandle): Promise<AcpRawPeer> {
@@ -199,5 +208,200 @@ test('the pre-Ready ACP listener admits real peers, enforces capacity and retire
       try { await scene.finishEntry(prepPeer) } catch { /* the Supervisor backstop owns the refuse path */ }
     }
     await disposeScene(scene, testError, 'ACP listener lifecycle')
+  }
+})
+
+test('a SIGKILL leaves the stale endpoint inode and the next cold Host reclaims it', async () => {
+  const scene = await createSplitProcessScene()
+  let peer: QualificationClientHandle | undefined
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ acpCrash: true, crashSignal: 'SIGKILL' })
+    peer = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
+    const initialFacts = await scene.acpEndpointFacts(host)
+    const endpoint = initialFacts.endpoint
+    expect(await scene.acpAutoStart(peer, true), 'the next-start preference is written On').toMatchObject({
+      ok: true,
+      autoStart: true,
+      readBack: true,
+    })
+    expect(await scene.acpAccess(peer, true), 'the live listener is enabled').toMatchObject({ ok: true, status: 'enabled' })
+    await waitForPresent(endpoint, 'the enabled endpoint')
+    const raw = new AcpRawPeer(await scene.openAcpRaw(host))
+    expect((await raw.initialize()).result?.protocolVersion, 'the live endpoint serves ACP v1').toBe(1)
+    await raw.close()
+    await scene.finishEntry(peer)
+    peer = undefined
+    const before = await scene.acpEndpointFacts(host)
+    expect(before.socket.isSocket, 'the enabled endpoint is a socket').toBe(true)
+
+    await scene.signalEntry(host, 'SIGKILL')
+    const crashed = await scene.finishEntry(host)
+    expect(crashed.exit, 'the exact declared Host crash is SIGKILL').toEqual({ code: null, signal: 'SIGKILL' })
+    expect(crashed.readyEmitted, 'the crashed Host had reached Ready').toBe(true)
+    const stale = await scene.acpEndpointFacts(host)
+    expect(stale.socket.dev, 'SIGKILL leaves the same socket device inode').toBe(before.socket.dev)
+    expect(stale.socket.ino, 'SIGKILL leaves the same stale socket inode').toBe(before.socket.ino)
+    const staleProbe = await scene.probeAcpConnect(host)
+    expect(staleProbe.connected, 'the stale endpoint really refuses a connection').toBe(false)
+    expect(staleProbe.code, 'the stale endpoint refuses with ECONNREFUSED').toBe('ECONNREFUSED')
+
+    // The next cold Host applies its On preference and reclaims the stale
+    // inode before Ready; a fresh raw peer proves the new listener serves.
+    const cold = await scene.startHost()
+    await waitForPresent(endpoint, 'the reclaimed endpoint')
+    const reclaimed = await scene.acpEndpointFacts(cold)
+    expect(reclaimed.endpoint, 'the cold Host reuses the exact profile endpoint').toBe(endpoint)
+    expect(reclaimed.socket.isSocket, 'the reclaimed endpoint is a socket').toBe(true)
+    expect(reclaimed.socket.ino, 'the cold Host bound a NEW inode, not the stale one').not.toBe(stale.socket.ino)
+    expect(cold.pid, 'the old Host PID never resurrects').not.toBe(crashed.hostPid)
+    const fresh = new AcpRawPeer(await scene.openAcpRaw(cold))
+    expect((await fresh.initialize()).result?.protocolVersion, 'the reclaimed endpoint serves ACP v1').toBe(1)
+    await fresh.close()
+    await scene.stopHost(cold)
+    await scene.assertEntrySeatsFree()
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    if (peer !== undefined) {
+      try { await scene.finishEntry(peer) } catch { /* the Scene backstop owns the refuse path */ }
+    }
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) {
+        throw new AggregateError([primary, cleanupError], 'ACP stale endpoint: test failure and Scene cleanup failure')
+      }
+      throw cleanupError
+    }
+  }
+})
+
+test('an unsafe file or live foreign listener refuses ACP enable without deletion and still recovers', async () => {
+  const scene = await createSplitProcessScene()
+  let peer: QualificationClientHandle | undefined
+  let primary: unknown
+  try {
+    const host = await scene.startHost()
+    peer = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
+    const hostBefore = await scene.hostStatus(host)
+    const initial = await scene.acpEndpointFacts(host)
+    expect(initial.socket.present, 'a default-Off Host has no endpoint').toBe(false)
+    if (process.platform === 'linux') {
+      expectPrivateRoot(initial)
+    } else {
+      expect(initial.root.present, 'a default-Off Darwin Host has no ACP root yet').toBe(false)
+    }
+    expect(await scene.acpAccess(peer), 'the listener starts disabled').toMatchObject({ ok: true, status: 'disabled' })
+
+    // ── A regular file at the exact endpoint must be refused without one byte
+    // or inode change, and the same Host must remain. ────────────────────────
+    const file = await scene.prepareAcpOccupant('regular-file', host)
+    expect(file.occupant?.kind, 'the owned fixture is a regular file').toBe('regular-file')
+    expect(file.socket.isFile, 'the occupant is a regular file').toBe(true)
+    expect(file.socket.isSymbolicLink, 'the occupant is not a symlink').toBe(false)
+    expect(file.socket.uid, 'the occupant is owned by this uid').toBe(process.getuid?.())
+    const fileDev = file.socket.dev
+    const fileIno = file.socket.ino
+    const fileSize = file.socket.size
+    const refusedFile = await scene.acpAccess(peer, true)
+    expect(refusedFile.ok, 'Enable refuses a regular-file occupant').toBe(false)
+    expect(refusedFile.errorCode, 'the refusal carries a fixed error code').toBeTruthy()
+    expect(await scene.acpAccess(peer), 'the listener stays disabled after the refusal').toMatchObject({
+      ok: true,
+      status: 'disabled',
+    })
+    const afterFile = await scene.acpEndpointFacts(host)
+    expect(afterFile.socket.dev, 'the refused regular file keeps the same device').toBe(fileDev)
+    expect(afterFile.socket.ino, 'the refused regular file keeps the same inode').toBe(fileIno)
+    expect(afterFile.socket.size, 'the refused regular file keeps its exact bytes').toBe(fileSize)
+    const hostDuringFile = await scene.hostStatus(host)
+    expect(hostDuringFile.localHost?.hostPid, 'the refusal keeps the same Host PID').toBe(hostBefore.localHost?.hostPid)
+    expect(hostDuringFile.localHost?.instanceId, 'the refusal keeps the same Host instance').toBe(hostBefore.localHost?.instanceId)
+    const releasedFile = await scene.releaseAcpOccupant('regular-file')
+    expect(releasedFile.released, 'the owned regular file is released').toBe(true)
+    expect(releasedFile.socket.present, 'the released regular file leaves no endpoint').toBe(false)
+
+    // ── A real foreign listener at the exact endpoint must be refused while
+    // its inode and reachability remain untouched. ───────────────────────────
+    const listener = await scene.prepareAcpOccupant('live-listener', host)
+    expect(listener.occupant?.kind, 'the owned fixture is a live listener').toBe('live-listener')
+    expect(listener.socket.isSocket, 'the foreign occupant is a real socket').toBe(true)
+    const listenerDev = listener.socket.dev
+    const listenerIno = listener.socket.ino
+    const firstProbe = await scene.probeAcpConnect(host)
+    expect(firstProbe.connected, 'the foreign listener really accepts a connection').toBe(true)
+    expect(firstProbe.marker, 'the foreign listener answers its fixed marker').toBe('dsh-pi-tui-acp-foreign-listener')
+    const acceptedBefore = (await scene.acpEndpointFacts(host)).occupant?.accepted ?? 0
+    const refusedListener = await scene.acpAccess(peer, true)
+    expect(refusedListener.ok, 'Enable refuses a live foreign listener').toBe(false)
+    expect(refusedListener.errorCode, 'the live refusal carries a fixed error code').toBeTruthy()
+    expect(await scene.acpAccess(peer), 'the listener stays disabled after the live refusal').toMatchObject({
+      ok: true,
+      status: 'disabled',
+    })
+    const afterListener = await scene.acpEndpointFacts(host)
+    expect(afterListener.socket.dev, 'the foreign listener keeps the same device').toBe(listenerDev)
+    expect(afterListener.socket.ino, 'the foreign listener keeps the same inode').toBe(listenerIno)
+    const secondProbe = await scene.probeAcpConnect(host)
+    expect(secondProbe.connected, 'the foreign listener still accepts after the refusal').toBe(true)
+    expect(secondProbe.marker).toBe('dsh-pi-tui-acp-foreign-listener')
+    const acceptedAfter = (await scene.acpEndpointFacts(host)).occupant?.accepted ?? 0
+    expect(acceptedAfter, 'the foreign listener served another real connection').toBeGreaterThan(acceptedBefore)
+    const hostDuringListener = await scene.hostStatus(host)
+    expect(hostDuringListener.localHost?.hostPid, 'the live refusal keeps the same Host PID').toBe(hostBefore.localHost?.hostPid)
+    expect(hostDuringListener.localHost?.instanceId, 'the live refusal keeps the same Host instance').toBe(hostBefore.localHost?.instanceId)
+    const releasedListener = await scene.releaseAcpOccupant('live-listener')
+    expect(releasedListener.released, 'the owned foreign listener is released').toBe(true)
+    expect(releasedListener.socket.present, 'the released foreign listener leaves no endpoint').toBe(false)
+
+    // ── The same Host now enables cleanly, serves a held peer, retires the
+    // socket on Disable, and re-binds a fresh inode on Enable. ───────────────
+    expect(await scene.acpAccess(peer, true), 'the cleaned endpoint enables').toMatchObject({ ok: true, status: 'enabled' })
+    const enabled = await scene.acpEndpointFacts(host)
+    expect(enabled.socket.isSocket, 'the clean endpoint is a socket').toBe(true)
+    expectPrivateRoot(enabled)
+    const held = new AcpRawPeer(await scene.openAcpRaw(host))
+    expect((await held.initialize()).result?.protocolVersion, 'the clean endpoint serves ACP v1').toBe(1)
+    expect(await scene.acpAccess(peer, false), 'Disable retires the clean endpoint').toMatchObject({ status: 'disabled' })
+    const heldTerminal = await held.waitTerminal(60_000)
+    expect(heldTerminal.kind, 'the held peer observes the real socket close').toBe('socket-close')
+    const disabled = await scene.acpEndpointFacts(host)
+    expect(disabled.socket.present, 'Disable retires the socket').toBe(false)
+    expectPrivateRoot(disabled)
+
+    expect(await scene.acpAccess(peer, true), 'Enable re-binds a fresh endpoint').toMatchObject({ ok: true, status: 'enabled' })
+    const reenabled = await scene.acpEndpointFacts(host)
+    expect(reenabled.socket.isSocket, 'the re-enabled endpoint is a socket').toBe(true)
+    expect(reenabled.socket.ino, 'the re-enabled endpoint uses a fresh inode').not.toBe(enabled.socket.ino)
+    const fresh = new AcpRawPeer(await scene.openAcpRaw(host))
+    expect((await fresh.initialize()).result?.protocolVersion, 'the re-enabled endpoint serves ACP v1').toBe(1)
+    await fresh.close()
+    expect(await scene.acpAccess(peer, false), 'the final Disable retires the fresh endpoint').toMatchObject({ status: 'disabled' })
+    expect((await scene.acpEndpointFacts(host)).socket.present, 'the final Disable leaves no endpoint').toBe(false)
+    const hostAfter = await scene.hostStatus(host)
+    expect(hostAfter.localHost?.hostPid, 'every refusal and recovery keeps the same Host PID').toBe(hostBefore.localHost?.hostPid)
+    expect(hostAfter.localHost?.instanceId, 'every refusal and recovery keeps the same Host instance').toBe(hostBefore.localHost?.instanceId)
+
+    await scene.finishEntry(peer)
+    peer = undefined
+    await scene.stopHost(host)
+    await scene.assertEntrySeatsFree()
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    if (peer !== undefined) {
+      try { await scene.finishEntry(peer) } catch { /* the Scene backstop owns the refuse path */ }
+    }
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) {
+        throw new AggregateError([primary, cleanupError], 'ACP foreign occupant: test failure and Scene cleanup failure')
+      }
+      throw cleanupError
+    }
   }
 })

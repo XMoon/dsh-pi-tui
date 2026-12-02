@@ -784,6 +784,12 @@ export interface AcpCarrierFacts {
   readonly eof: boolean
   readonly error: string | null
   readonly stderr: string
+  readonly relayPid: number | null
+  readonly relayBirth: string | null
+  readonly relayEntry: string | null
+  readonly relayExec: boolean
+  readonly parentPid: number | null
+  readonly parentBirth: string | null
 }
 
 export interface AcpCarrierTerminal {
@@ -806,6 +812,32 @@ export interface AcpCarrier {
   signalParent(signal: 'SIGTERM' | 'SIGINT'): Promise<void>
   facts(): Promise<AcpCarrierFacts>
 }
+
+export interface AcpPathFacts {
+  readonly present: boolean
+  readonly isSocket: boolean
+  readonly isDirectory: boolean
+  readonly isFile: boolean
+  readonly isSymbolicLink: boolean
+  readonly dev: number | null
+  readonly ino: number | null
+  readonly uid: number | null
+  readonly mode: number | null
+  readonly size: number | null
+}
+
+export interface AcpEndpointFacts {
+  readonly scopeId: string
+  readonly endpoint: string
+  readonly scopeDir: string
+  readonly root: AcpPathFacts
+  readonly socket: AcpPathFacts
+  readonly occupant: { readonly kind: AcpOccupantKind; readonly accepted: number } | null
+}
+
+export type AcpOccupantKind = 'regular-file' | 'live-listener' | 'unsafe-root-symlink'
+
+export type AcpOccupantFacts = AcpEndpointFacts
 
 export type EntrySignal = 'SIGTERM' | 'SIGINT' | 'SIGKILL'
 
@@ -1102,6 +1134,18 @@ export interface SplitProcessScene {
   openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier>
   /** One Supervisor-owned real public stdio bridge child. */
   openAcpStdio(): Promise<AcpCarrier>
+  /** Read-only facts of the exact current/profile ACP root and endpoint. */
+  acpEndpointFacts(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpEndpointFacts>
+  /** Place one owned foreign occupant at the exact endpoint (no caller path). */
+  prepareAcpOccupant(kind: AcpOccupantKind, host?: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpOccupantFacts>
+  /** Release only the occupant this Scene created after proving its identity. */
+  releaseAcpOccupant(kind?: AcpOccupantKind): Promise<AcpEndpointFacts & { released: true }>
+  /** One real kernel connect to the current endpoint with a bounded marker read. */
+  probeAcpConnect(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<{
+    connected: boolean
+    code?: string
+    marker?: string
+  }>
   /** Re-arm the released ACP mutation barrier before one real stop window. */
   rearmAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void>
   /** Release the ACP mutation barrier so the held controller mutation settles. */
@@ -2353,6 +2397,38 @@ class ProcessScene implements SplitProcessScene {
     const carrier = this.#acpCarrier(facts)
     this.#acpCarriers.push(carrier)
     return carrier
+  }
+
+  async acpEndpointFacts(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpEndpointFacts> {
+    return await this.request('ACP_ENDPOINT_FACTS', {
+      ...(host === undefined ? {} : { hostId: host.hostId }),
+    }, 60_000) as AcpEndpointFacts
+  }
+
+  async prepareAcpOccupant(
+    kind: AcpOccupantKind,
+    host?: HostAttemptHandle | SplitProcessHostHandle,
+  ): Promise<AcpOccupantFacts> {
+    return await this.request('PREPARE_ACP_OCCUPANT', {
+      kind,
+      ...(host === undefined ? {} : { hostId: host.hostId }),
+    }, 120_000) as AcpOccupantFacts
+  }
+
+  async releaseAcpOccupant(kind?: AcpOccupantKind): Promise<AcpEndpointFacts & { released: true }> {
+    return await this.request('RELEASE_ACP_OCCUPANT', {
+      ...(kind === undefined ? {} : { kind }),
+    }, 120_000) as AcpEndpointFacts & { released: true }
+  }
+
+  async probeAcpConnect(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<{
+    connected: boolean
+    code?: string
+    marker?: string
+  }> {
+    return await this.request('PROBE_ACP_CONNECT', {
+      ...(host === undefined ? {} : { hostId: host.hostId }),
+    }, 30_000) as { connected: boolean; code?: string; marker?: string }
   }
 
   #acpCarrier(facts: AcpCarrierFacts): AcpCarrier {

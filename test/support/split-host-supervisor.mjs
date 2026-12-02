@@ -25,10 +25,10 @@
 
 import { spawn, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { request as httpRequest } from 'node:http'
-import { connect as netConnect } from 'node:net'
+import { connect as netConnect, createServer as createNetServer } from 'node:net'
 import { userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -2965,6 +2965,12 @@ async function cleanup(reason, options = {}) {
     // are closed here so FINALIZE never removes a root with a live socket or
     // public stdio group. P4-I's independent-daemon flags above remain part of
     // the same cleanup owner.
+    try {
+      await releaseAcpOccupantInternal(reason)
+    } catch (error) {
+      clean = false
+      appendNote('acp-occupant-cleanup-failed', { reason, detail: boundedError(error) })
+    }
     try {
       await closeAcpCarriers(reason)
     } catch (error) {
@@ -7529,6 +7535,7 @@ function createAcpCarrier({ kind, label, hostId, endpoint, stream, child, helper
 }
 
 function carrierFacts(carrier) {
+  if (carrier.kind === 'stdio' && carrier.relay === undefined) tryCaptureAcpStdioRelay(carrier)
   return {
     carrierId: carrier.carrierId,
     kind: carrier.kind,
@@ -7545,7 +7552,78 @@ function carrierFacts(carrier) {
     eof: carrier.eof,
     error: carrier.error?.code ?? null,
     stderr: typeof carrier.stderr?.text === 'string' ? carrier.stderr.text.slice(0, 16_000) : '',
+    relayPid: carrier.relay?.pid ?? null,
+    relayBirth: carrier.relay?.birth ?? null,
+    relayEntry: carrier.relay?.entry ?? null,
+    relayExec: carrier.relay?.exec === true,
+    parentPid: carrier.child?.pid ?? null,
+    parentBirth: carrier.helper?.birth ?? null,
   }
+}
+
+/**
+ * Capture the ONE real installed relay edge behind the public `dsh acp stdio`
+ * command. The parent may legitimately exec the relay in place; that case is
+ * recorded explicitly instead of fabricating a second process.
+ */
+function tryCaptureAcpStdioRelay(carrier) {
+  if (carrier.kind !== 'stdio' || carrier.child === undefined) return carrier.relay
+  if (carrier.child.exitCode !== null || carrier.child.signalCode !== null) return carrier.relay
+  const observation = requirePublicObservation('ACP_CARRIER_FACTS')
+  const expectedEntry = realpathSync(join(scene.installation.profilePackage, 'dist', 'acp-stdio.mjs'))
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  const parentBirth = captureEntryBirth(carrier.child, 'ACP stdio relay')
+  if (parentBirth === undefined) return carrier.relay
+  const children = observation.children(carrier.child.pid)
+  if (children.kind === 'ok') {
+    const captured = []
+    for (const pid of children.pids) {
+      const result = observation.capture(pid, {
+        entry: expectedEntry,
+        home: scene.installation.dshHome,
+        uid,
+        requireEnv: true,
+        parentPid: carrier.child.pid,
+        parentBirth,
+      })
+      if (result.kind === 'captured') captured.push(result.process)
+      if (result.kind === 'unknown') return carrier.relay
+    }
+    if (captured.length > 1) throw new Error('ACP_CARRIER_FACTS: more than one installed relay child is live')
+    if (captured.length === 1) {
+      carrier.relay = captured[0]
+      appendNote('acp-carrier-relay-captured', {
+        carrierId: carrier.carrierId,
+        relayPid: captured[0].pid,
+        relayBirth: captured[0].birth,
+        relayEntry: captured[0].entry,
+        exec: false,
+      })
+      writeReceipt({})
+      return carrier.relay
+    }
+  }
+  // The real public launcher may exec the installed relay in place. Capture
+  // that exact identity; it is never claimed as a second live process.
+  const self = observation.capture(carrier.child.pid, {
+    entry: expectedEntry,
+    home: scene.installation.dshHome,
+    uid,
+    requireEnv: true,
+  })
+  if (self.kind === 'captured') {
+    carrier.relay = { ...self.process, exec: true }
+    appendNote('acp-carrier-relay-captured', {
+      carrierId: carrier.carrierId,
+      relayPid: self.process.pid,
+      relayBirth: self.process.birth,
+      relayEntry: self.process.entry,
+      exec: true,
+    })
+    writeReceipt({})
+    return carrier.relay
+  }
+  return carrier.relay
 }
 
 async function handleOpenAcpCarrierRaw(message) {
@@ -7628,6 +7706,342 @@ async function handleOpenAcpCarrierStdio(message) {
   const facts = carrierFacts(carrier)
   facts.argv = argv
   return facts
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ACP endpoint reservations and owned foreign occupants. The Worker receives
+// bounded path facts only; it never names, creates or removes a pathname.
+// ─────────────────────────────────────────────────────────────────────────────
+
+let acpOccupant
+const ACP_FOREIGN_FILE_BYTES = Buffer.from('dsh-pi-tui-acp-foreign-file\n', 'utf8')
+const ACP_FOREIGN_LISTENER_MARKER = 'dsh-pi-tui-acp-foreign-listener\n'
+
+function acpPathFacts(path) {
+  try {
+    const stats = lstatSync(path)
+    return {
+      present: true,
+      isSocket: stats.isSocket(),
+      isDirectory: stats.isDirectory(),
+      isFile: stats.isFile(),
+      isSymbolicLink: stats.isSymbolicLink(),
+      dev: stats.dev,
+      ino: stats.ino,
+      uid: stats.uid,
+      mode: stats.mode & 0o7777,
+      size: stats.size,
+    }
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return {
+        present: false,
+        isSocket: false,
+        isDirectory: false,
+        isFile: false,
+        isSymbolicLink: false,
+        dev: null,
+        ino: null,
+        uid: null,
+        mode: null,
+        size: null,
+      }
+    }
+    throw new Error(`ACP path facts: ${boundedError(error)}`)
+  }
+}
+
+function acpEndpointFactsOf(scopeId) {
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+  return {
+    scopeId,
+    endpoint,
+    scopeDir,
+    root: acpPathFacts(scopeDir),
+    socket: acpPathFacts(endpoint),
+  }
+}
+
+function resolveAcpScopeId(message, label) {
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  if (message.hostId === undefined) {
+    if (processScope === undefined) throw new Error(`${label}: the process scope is not recorded`)
+    return processScope.scopeId
+  }
+  if (typeof message.hostId !== 'string' || message.hostId === '') {
+    throw new Error(`${label}: hostId must be a non-empty string when supplied`)
+  }
+  const handle = hosts.find(candidate => candidate.hostId === message.hostId)
+  if (handle === undefined) throw new Error(`${label}: unknown hostId`)
+  const scopeId = handle.expectedScopeId ?? handle.ready?.localHost?.scopeId
+  if (typeof scopeId !== 'string' || !/^[0-9a-f]{64}$/u.test(scopeId)) {
+    throw new Error(`${label}: the Host has no canonical scope id`)
+  }
+  return scopeId
+}
+
+function requireAcpFixtureHost(message, label) {
+  if (message.hostId === undefined) return undefined
+  const handle = hosts.find(candidate => candidate.hostId === message.hostId)
+  if (handle === undefined) throw new Error(`${label}: unknown hostId`)
+  if (handle.exited) throw new Error(`${label}: the Host already exited`)
+  if (handle.kind === 'host-attempt' && handle.ready === undefined) {
+    throw new Error(`${label}: the Host attempt is not ready`)
+  }
+  return handle
+}
+
+/** Admit the ONE deterministic owner-only ACP root; create only when absent. */
+function admitAcpRoot(scopeId, label) {
+  if (process.platform === 'darwin') {
+    const parent = acpPathFacts('/private/tmp')
+    if (!parent.present || parent.isSymbolicLink || !parent.isDirectory || parent.uid !== 0 || (parent.mode & 0o1000) === 0) {
+      throw new Error(`${label}: the Darwin socket parent is not the OS-owned sticky directory`)
+    }
+  }
+  const scopeDir = acpScopeDirFor(scopeId)
+  const existing = acpPathFacts(scopeDir)
+  if (existing.present) {
+    if (existing.isSymbolicLink || !existing.isDirectory) {
+      throw new Error(`${label}: the ACP root is not a real directory`)
+    }
+    if (existing.uid !== process.getuid()) throw new Error(`${label}: the ACP root is not owned by this uid`)
+    if (existing.mode !== 0o700) throw new Error(`${label}: the ACP root is not 0700`)
+    return { scopeDir, created: false }
+  }
+  mkdirSync(scopeDir, { recursive: true, mode: 0o700 })
+  chmodSync(scopeDir, 0o700)
+  const created = acpPathFacts(scopeDir)
+  if (!created.isDirectory || created.uid !== process.getuid() || created.mode !== 0o700) {
+    throw new Error(`${label}: the created ACP root is not the expected owned 0700 directory`)
+  }
+  return { scopeDir, created: true }
+}
+
+function acpOccupantFactsOf(scopeId) {
+  return {
+    ...acpEndpointFactsOf(scopeId),
+    occupant: acpOccupant === undefined
+      ? null
+      : {
+          kind: acpOccupant.kind,
+          accepted: acpOccupant.accepted ?? 0,
+        },
+  }
+}
+
+async function handleAcpEndpointFacts(message) {
+  const scopeId = resolveAcpScopeId(message, 'ACP_ENDPOINT_FACTS')
+  return acpOccupantFactsOf(scopeId)
+}
+
+async function handlePrepareAcpOccupant(message) {
+  const label = 'PREPARE_ACP_OCCUPANT'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const kind = message.kind
+  if (kind !== 'regular-file' && kind !== 'live-listener' && kind !== 'unsafe-root-symlink') {
+    throw codedInputError('INPUT_ACP_OCCUPANT_KIND', `${label}: unsupported occupant kind ${JSON.stringify(kind)}`)
+  }
+  if (acpOccupant !== undefined) throw new Error(`${label}: one ACP occupant is already active`)
+  requireAcpFixtureHost(message, label)
+  const scopeId = resolveAcpScopeId(message, label)
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+
+  if (kind === 'unsafe-root-symlink') {
+    if (process.platform !== 'darwin') {
+      throw new Error(`${label}: the unsafe-root-symlink occupant is the Darwin failsoft fixture`)
+    }
+    const root = acpPathFacts(scopeDir)
+    if (root.present) throw new Error(`${label}: the Darwin root already exists; refusing to replace it`)
+    const target = join(scene.workDir, 'acp-unsafe-root-target')
+    if (existsSync(target)) throw new Error(`${label}: the fixture target already exists`)
+    mkdirSync(target, { mode: 0o700 })
+    chmodSync(target, 0o700)
+    symlinkSync(target, scopeDir)
+    const linked = acpPathFacts(scopeDir)
+    if (!linked.isSymbolicLink || readlinkSync(scopeDir) !== target) {
+      throw new Error(`${label}: the unsafe root symlink was not created exactly`)
+    }
+    if (readdirSync(target).length !== 0) throw new Error(`${label}: the fixture target must start empty`)
+    acpOccupant = { kind, scopeId, endpoint, scopeDir, target }
+    appendNote('acp-occupant-prepared', { kind, scopeId, root: 'symlink', endpoint: basename(endpoint) })
+    writeReceipt({})
+    return acpOccupantFactsOf(scopeId)
+  }
+
+  const rootAdmission = admitAcpRoot(scopeId, label)
+  const beforeEndpoint = acpPathFacts(endpoint)
+  if (beforeEndpoint.present) {
+    throw new Error(`${label}: the endpoint already exists; refusing to replace foreign material`)
+  }
+
+  if (kind === 'regular-file') {
+    writeFileSync(endpoint, ACP_FOREIGN_FILE_BYTES, { mode: 0o600, flag: 'wx' })
+    const created = acpPathFacts(endpoint)
+    if (!created.isFile || created.isSymbolicLink || created.uid !== process.getuid()) {
+      throw new Error(`${label}: the regular-file occupant is not the expected owned file`)
+    }
+    acpOccupant = { kind, scopeId, endpoint, scopeDir, dev: created.dev, ino: created.ino, size: created.size, rootAdmission }
+    appendNote('acp-occupant-prepared', { kind, scopeId, dev: created.dev, ino: created.ino })
+    writeReceipt({})
+    return acpOccupantFactsOf(scopeId)
+  }
+
+  // A real foreign listener at the exact endpoint. The server answers every
+  // accepted connection with one allowlisted marker so reachability is a real
+  // kernel connect, never `server.listening` alone.
+  const server = createNetServer(socket => {
+    if (acpOccupant !== undefined && acpOccupant.server === server) acpOccupant.accepted += 1
+    socket.on('error', () => { /* the probe owns its own socket */ })
+    socket.end(ACP_FOREIGN_LISTENER_MARKER)
+  })
+  let bindTarget = endpoint
+  let dirFd
+  if (process.platform === 'linux' && Buffer.byteLength(endpoint, 'utf8') + 1 > ACP_SUN_PATH_BYTES) {
+    dirFd = openSync(scopeDir, 'r')
+    bindTarget = `/proc/self/fd/${String(dirFd)}/${basename(endpoint)}`
+  }
+  try {
+    await new Promise((resolve, reject) => {
+      const failed = error => {
+        server.off('listening', listening)
+        reject(new Error(`${label}: the foreign listener could not bind: ${boundedError(error)}`))
+      }
+      const listening = () => {
+        server.off('error', failed)
+        resolve()
+      }
+      server.once('error', failed)
+      server.once('listening', listening)
+      server.listen(bindTarget)
+    })
+  } catch (error) {
+    if (dirFd !== undefined) {
+      try { closeSync(dirFd) } catch { /* the bind already failed */ }
+    }
+    throw error
+  }
+  const created = acpPathFacts(endpoint)
+  if (!created.isSocket || created.uid !== process.getuid()) {
+    try { server.close() } catch { /* the bind failed */ }
+    if (dirFd !== undefined) {
+      try { closeSync(dirFd) } catch { /* the bind failed */ }
+    }
+    throw new Error(`${label}: the live-listener occupant is not a real owned socket`)
+  }
+  acpOccupant = { kind, scopeId, endpoint, scopeDir, server, dirFd, dev: created.dev, ino: created.ino, accepted: 0, rootAdmission }
+  appendNote('acp-occupant-prepared', { kind, scopeId, dev: created.dev, ino: created.ino })
+  writeReceipt({})
+  return acpOccupantFactsOf(scopeId)
+}
+
+async function releaseAcpOccupantInternal(reason) {
+  if (acpOccupant === undefined) return undefined
+  const occupant = acpOccupant
+  if (occupant.kind === 'regular-file') {
+    const current = acpPathFacts(occupant.endpoint)
+    if (current.present) {
+      if (!current.isFile || current.isSymbolicLink || current.dev !== occupant.dev || current.ino !== occupant.ino) {
+        throw new Error(`${reason}: the regular-file occupant identity changed; refusing to remove it`)
+      }
+      if (!readFileSync(occupant.endpoint).equals(ACP_FOREIGN_FILE_BYTES)) {
+        throw new Error(`${reason}: the regular-file occupant bytes changed; refusing to remove it`)
+      }
+      unlinkSync(occupant.endpoint)
+    }
+    if (acpPathFacts(occupant.endpoint).present) {
+      throw new Error(`${reason}: the regular-file occupant is still present after removal`)
+    }
+  } else if (occupant.kind === 'live-listener') {
+    if (occupant.server !== undefined) {
+      const server = occupant.server
+      await new Promise(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections?.()
+      })
+    }
+    if (occupant.dirFd !== undefined) {
+      try { closeSync(occupant.dirFd) } catch { /* the fd is already closed */ }
+    }
+    const current = acpPathFacts(occupant.endpoint)
+    if (current.present) {
+      if (!current.isSocket || current.dev !== occupant.dev || current.ino !== occupant.ino) {
+        throw new Error(`${reason}: the endpoint inode is no longer the owned foreign listener`)
+      }
+      unlinkSync(occupant.endpoint)
+    }
+    if (acpPathFacts(occupant.endpoint).present) {
+      throw new Error(`${reason}: the foreign listener endpoint is still present after removal`)
+    }
+  } else if (occupant.kind === 'unsafe-root-symlink') {
+    const current = acpPathFacts(occupant.scopeDir)
+    if (!current.isSymbolicLink || readlinkSync(occupant.scopeDir) !== occupant.target) {
+      throw new Error(`${reason}: the unsafe root symlink identity changed; refusing to remove it`)
+    }
+    const target = acpPathFacts(occupant.target)
+    if (!target.isDirectory || target.uid !== process.getuid() || target.mode !== 0o700) {
+      throw new Error(`${reason}: the unsafe root target is not the owned 0700 directory`)
+    }
+    if (readdirSync(occupant.target).length !== 0) {
+      throw new Error(`${reason}: the unsafe root target is not empty`)
+    }
+    unlinkSync(occupant.scopeDir)
+    rmdirSync(occupant.target)
+  } else {
+    throw new Error(`${reason}: unknown ACP occupant kind ${String(occupant.kind)}`)
+  }
+  acpOccupant = undefined
+  appendNote('acp-occupant-released', { kind: occupant.kind, reason })
+  writeReceipt({})
+  return { released: true, ...acpEndpointFactsOf(occupant.scopeId) }
+}
+
+async function handleReleaseAcpOccupant(message) {
+  requireProcessScene('RELEASE_ACP_OCCUPANT')
+  assertLifecycleOpen('RELEASE_ACP_OCCUPANT')
+  if (acpOccupant === undefined) throw new Error('RELEASE_ACP_OCCUPANT: no ACP occupant is active')
+  if (message.kind !== undefined && message.kind !== acpOccupant.kind) {
+    throw new Error(`RELEASE_ACP_OCCUPANT: active occupant is ${String(acpOccupant.kind)}, not ${String(message.kind)}`)
+  }
+  return await releaseAcpOccupantInternal('RELEASE_ACP_OCCUPANT')
+}
+
+async function handleProbeAcpConnect(message) {
+  const label = 'PROBE_ACP_CONNECT'
+  const scopeId = resolveAcpScopeId(message, label)
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+  const { target, release } = acpRawConnectTarget(endpoint, scopeDir)
+  try {
+    return await new Promise(resolve => {
+      const socket = netConnect(target)
+      let connected = false
+      let marker = ''
+      let settled = false
+      const finish = result => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        socket.destroy()
+        resolve(result)
+      }
+      const timer = setTimeout(() => {
+        finish(connected ? { connected: true, marker } : { connected: false, code: 'PROBE_TIMEOUT' })
+      }, 5_000)
+      socket.once('connect', () => { connected = true })
+      socket.on('data', chunk => {
+        marker += chunk.toString('utf8')
+        if (marker.includes('\n')) finish({ connected: true, marker: marker.slice(0, marker.indexOf('\n')) })
+      })
+      socket.once('error', error => finish({ connected: false, code: error?.code ?? 'UNKNOWN' }))
+    })
+  } finally {
+    release()
+  }
 }
 
 function handleAcpCarrierFacts(message) {
@@ -14813,6 +15227,14 @@ async function handleFinalize(message) {
         preconditions.push(`the ACP carrier ${carrier.label} is not terminal`)
       }
     }
+    if (acpOccupant !== undefined) {
+      preconditions.push(`the ACP occupant ${String(acpOccupant.kind)} is still active`)
+      try {
+        await releaseAcpOccupantInternal('FINALIZE')
+      } catch (error) {
+        preconditions.push(boundedErrorText(error))
+      }
+    }
     for (const handle of hosts) {
       if (handle.mode !== undefined && handle.finished !== true && handle.acceptedHost !== true) {
         preconditions.push(`the Host attempt ${String(handle.label)} is not finished`)
@@ -18263,6 +18685,26 @@ async function dispatch(message) {
       }
       case 'OPEN_ACP_STDIO': {
         const payload = await handleOpenAcpCarrierStdio(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_ENDPOINT_FACTS': {
+        const payload = await handleAcpEndpointFacts(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PREPARE_ACP_OCCUPANT': {
+        const payload = await handlePrepareAcpOccupant(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RELEASE_ACP_OCCUPANT': {
+        const payload = await handleReleaseAcpOccupant(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PROBE_ACP_CONNECT': {
+        const payload = await handleProbeAcpConnect(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }
