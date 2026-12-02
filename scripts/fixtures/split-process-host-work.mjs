@@ -27,6 +27,7 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { setTimeout as abortableDelay } from 'node:timers/promises'
 import { symbols } from '@deepseek-ai/cordis'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
@@ -98,6 +99,7 @@ const SCENARIOS = new Set([
   // M6-1 F6: the Skills cases only need the real Host profile; the scripted
   // model stays inert and the fault provider is gated by C1_SKILLS_FAULT_DIR.
   'skills-standing',
+  'skills-catalog',
   'skills-recovery',
   'native-skill',
   'command-cancel',
@@ -3695,24 +3697,73 @@ export async function apply(ctx) {
   // provider keeps contributing its candidates, so the catalog can prove
   // "incomplete must not replace the same-target last-good, then a complete
   // observation recovers".
+  //
+  // The migrated `skills-catalog` selector scopes the control files to the ONE
+  // canonical primary Host project derived from this Host's own HOME: a held or
+  // incomplete read for another cwd (the peer/Client-local projects, the live
+  // Session root) must stay a normal complete observation, so a peer/project
+  // read can never be mistaken for the primary provider's fault. The legacy
+  // `skills-standing`/`skills-recovery` selectors keep the original GLOBAL
+  // marker semantics byte-for-byte.
   const skillsFaultDir = process.env.C1_SKILLS_FAULT_DIR
   if (skillsFaultDir !== undefined && skillsFaultDir !== '') {
-    ctx.skills.registerProvider(() => ({
+    const canonicalPathOf = (value) => {
+      if (typeof value !== 'string' || value === '') return undefined
+      try {
+        return realpathSync(value)
+      } catch {
+        return value
+      }
+    }
+    const scopedSkillsTarget = scenario === 'skills-catalog'
+      ? canonicalPathOf(join(process.env.HOME ?? '', 'skills-workspace-primary'))
+      : undefined
+    let skillsReadSequence = 0
+    ctx.skills.registerProvider((control) => ({
       name: 'c1-skills-fault',
-      list: async () => {
+      list: async (options) => {
+        const lookupCwd = typeof options?.cwd === 'string' ? options.cwd : undefined
+        const applies = scopedSkillsTarget === undefined
+          || (lookupCwd !== undefined && canonicalPathOf(lookupCwd) === scopedSkillsTarget)
+        const sequence = scopedSkillsTarget === undefined ? undefined : ++skillsReadSequence
+        const incomplete = applies && existsSync(join(skillsFaultDir, 'incomplete'))
+        const held = applies && existsSync(join(skillsFaultDir, 'slow'))
         const readsPath = join(skillsFaultDir, 'fault-reads.jsonl')
-        const record = (phase, incomplete) => appendFileSync(readsPath,
-          `${JSON.stringify({ phase, incomplete, time: Date.now() })}\n`, { mode: 0o600 })
-        const incomplete = existsSync(join(skillsFaultDir, 'incomplete'))
-        record('start', incomplete)
-        // A qualification-only HELD read: the smoke observes the painted
-        // target-change state while this discovery is provably in flight,
-        // then releases it explicitly. Production timing is untouched.
-        if (existsSync(join(skillsFaultDir, 'slow'))) {
-          const release = join(skillsFaultDir, 'release-slow')
-          while (!existsSync(release)) await new Promise(resolve => setTimeout(resolve, 20))
+        const record = (phase, extra = {}) => appendFileSync(readsPath,
+          `${JSON.stringify({
+            phase,
+            incomplete,
+            ...(lookupCwd === undefined ? {} : { cwd: lookupCwd }),
+            ...(sequence === undefined ? {} : { seq: sequence }),
+            ...extra,
+            time: Date.now(),
+          })}\n`, { mode: 0o600 })
+        record('start', { held })
+        if (held) {
+          if (sequence === undefined) {
+            // Legacy selectors keep their original unbounded hold; the old
+            // smoke releases it with `release-slow` and owns the lifecycle.
+            const release = join(skillsFaultDir, 'release-slow')
+            while (!existsSync(release)) await new Promise(resolve => setTimeout(resolve, 20))
+          } else {
+            // Migrated selector: the acquisition settles when the real release
+            // file appears OR the official lookup/registration lifetime aborts,
+            // so a Client exit or provider disposal can never leave the read
+            // pending. Node's abortable timer is the wait; no fake completion is
+            // written by the finally path.
+            const release = join(skillsFaultDir, 'release-slow')
+            const signals = [options?.signal, control.signal].filter(value => value !== undefined)
+            const abortSignal = signals.length === 0 ? control.signal : AbortSignal.any(signals)
+            try {
+              while (!existsSync(release)) await abortableDelay(20, undefined, { signal: abortSignal })
+            } catch (error) {
+              if (abortSignal.aborted !== true) throw error
+              record('end', { aborted: true })
+              return { candidates: [], complete: false }
+            }
+          }
         }
-        record('end', incomplete)
+        record('end', { held })
         return incomplete ? { candidates: [], complete: false } : { candidates: [], complete: true }
       },
       get: async () => undefined,

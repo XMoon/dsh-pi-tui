@@ -104,6 +104,7 @@ export type ProcessHostScenario =
   | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
   | 'web-provider-settings' | 'web-workspace-changes'
   | 'mcp-server-lifecycle' | 'mcp-server-config'
+  | 'skills-catalog' | 'skills-recovery'
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read'
 
@@ -195,6 +196,8 @@ export interface StartProcessHostOptions {
   enableSessionSearch?: true
   /** Opt-in only: record the Client-extension fixture sentinel for this Host. */
   extensionFixtures?: true
+  /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Host. */
+  herdr?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -228,6 +231,8 @@ export interface SplitProcessHostHandle {
   readonly hostStarttime?: string | number | null
   /** The C1 fixture's official model-request evidence file. */
   readonly promptEvidencePath?: string | null
+  /** The controlled Herdr CLI fixture of this Host's own (deliberately Pane-less) environment. */
+  readonly herdr: PublicDaemonHerdrFacts | null
   exited: boolean
   exitResult?: { code: number | null; signal: NodeJS.Signals | null }
 }
@@ -322,6 +327,10 @@ export interface SplitProcessClient {
   readonly sessionId: string
   readonly recordFile: string
   readonly ready: SplitProcessClientReady
+  /** The controlled Herdr CLI fixture of this Client's own Pane (opt-in only). */
+  readonly herdr: PublicDaemonHerdrFacts | null
+  /** The Client-private diagnostics log of the standing catalog (opt-in only). */
+  readonly catalogLogPath: string | null
   /** Whether this Worker already observed the normal terminal close. */
   readonly closed: boolean
   readonly exit: { code: number | null; signal: string | null } | null
@@ -346,6 +355,8 @@ export interface SplitProcessClient {
   close(): Promise<SplitProcessClientExitFacts>
   /** Use the existing current-frame safe /exit path, then close. */
   exitGracefully(): Promise<void>
+  /** The ONE ordinary composer clear operation shared by Skills and exit. */
+  clearComposerDraft(): Promise<{ ok: true } | { ok: false; reason: string }>
   /** Send one declared product signal to the real business Client PID. */
   signal(signal: 'SIGUSR1' | 'SIGUSR2' | 'SIGINT' | 'SIGTERM'): Promise<void>
   /** The ONE declared terminal-owner loss; returns the tagged verified fact. */
@@ -603,6 +614,8 @@ export interface StartProcessClientOptions {
   attachRecoveredHostId?: string
   /** One fixed Client-extension fixture journey derived by the Supervisor. */
   extensionFixture?: 'config-probe' | 'loader' | 'import-fault' | 'apply-fault'
+  /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Pane. */
+  herdr?: true
 }
 
 /** A bounded official record match; never a Worker-supplied predicate. */
@@ -943,6 +956,9 @@ export interface SplitProcessScene {
   /** One SIGSTOP of the exact live Host for a one-shot Client carrier gap. */
   holdAccountHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
   releaseAccountHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
+  /** The same hold slot for the Herdr carrier-gap journey (Herdr-enabled long-turn Host). */
+  holdHerdrHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
+  releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
   stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts>
   startClient(options: StartProcessClientOptions): Promise<SplitProcessClient>
   /** Stop one real Client inside the same pre-ready start transaction. */
@@ -1139,12 +1155,54 @@ interface SupervisorReceipt {
   notes?: Array<{ event?: string; detail?: Record<string, any>; at?: string }>
 }
 
+/** The one ordinary composer observation shared by the exit and Skills helpers. */
+export type ComposerObservation =
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'draft'; readonly text: string }
+  | { readonly kind: 'ambiguous' }
+
+/**
+ * Observe the exact composer seat between the painted rules.
+ *
+ * A live `[connection] connection lost, retry #N` notice can share the captured
+ * physical row as chrome and is removed before the draft is compared. No
+ * transcript prompt, completion row or notice may be mistaken for the seat; an
+ * unreadable/ambiguous seat is reported as such and must never receive input.
+ */
+export function observeComposer(frame: string): ComposerObservation {
+  const lines = frame.split('\n')
+  const marker = lines.findLastIndex(line => line.includes('❯'))
+  if (marker < 0) return { kind: 'ambiguous' }
+  const rules: number[] = []
+  lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
+  const top = rules.filter(index => index < marker).at(-1)
+  const bottom = rules.find(index => index > marker)
+  if (top === undefined || bottom === undefined) return { kind: 'ambiguous' }
+  const composer = lines.slice(top + 1, bottom)
+  const seat = composer.findIndex(line => line.includes('❯'))
+  if (seat < 0 || composer.some((line, index) => index !== seat && line.trim() !== '')) {
+    return { kind: 'ambiguous' }
+  }
+  const row = composer[seat]!
+  const promptAt = row.indexOf('❯')
+  const afterPrompt = row.slice(promptAt + '❯'.length)
+  if (afterPrompt === '') return { kind: 'empty' }
+  if (!afterPrompt.startsWith(' ')) return { kind: 'ambiguous' }
+  let draft = afterPrompt.slice(1)
+  const noticeAt = draft.search(/\[connection\] connection lost, retry #\d+/u)
+  if (noticeAt >= 0) draft = draft.slice(0, noticeAt)
+  draft = draft.trimEnd()
+  return draft === '' ? { kind: 'empty' } : { kind: 'draft', text: draft }
+}
+
 class ProcessClient implements SplitProcessClient {
   readonly clientId: string
   readonly label: string
   readonly sessionId: string
   readonly recordFile: string
   readonly ready: SplitProcessClientReady
+  readonly herdr: PublicDaemonHerdrFacts | null
+  readonly catalogLogPath: string | null
   readonly holdBarrierPath: string | null
   readonly serializeBarrierPath: string | null
   readonly presetRosterFailMarkerPath: string | null
@@ -1160,6 +1218,10 @@ class ProcessClient implements SplitProcessClient {
     this.sessionId = String(payload.sessionId)
     this.recordFile = String(payload.recordFile)
     this.ready = payload.ready as SplitProcessClientReady
+    this.herdr = payload.herdr ?? null
+    this.catalogLogPath = payload.catalogLogPath === null || payload.catalogLogPath === undefined
+      ? null
+      : String(payload.catalogLogPath)
     this.holdBarrierPath = payload.holdBarrier === null || payload.holdBarrier === undefined
       ? null
       : String(payload.holdBarrier)
@@ -1360,6 +1422,32 @@ class ProcessClient implements SplitProcessClient {
    * ONLY when the CURRENT painted frame proves the default non-destructive row
    * is selected, then close. It never guesses a hidden modal state.
    */
+  /**
+   * Teardown preflight: delete only the currently painted draft, by its exact
+   * observed length, then REQUIRE the resulting composer to be empty. No key is
+   * invented and no Esc is sent. An unreadable/ambiguous seat, a failed read or
+   * a non-clearing draft is refused so `/exit` can never be appended to a query.
+   */
+  async clearComposerDraft(): Promise<{ ok: true } | { ok: false; reason: string }> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const observation = observeComposer(await this.text().catch(() => ''))
+      if (observation.kind === 'empty') return { ok: true }
+      if (observation.kind === 'ambiguous') {
+        return { ok: false, reason: 'the composer seat is ambiguous' }
+      }
+      await this.press(...Array.from({ length: Array.from(observation.text).length }, () => 'Backspace'))
+    }
+    const final = observeComposer(await this.text().catch(() => ''))
+    return final.kind === 'empty'
+      ? { ok: true }
+      : {
+          ok: false,
+          reason: final.kind === 'draft'
+            ? `the composer still holds ${JSON.stringify(final.text)}`
+            : 'the composer seat is ambiguous',
+        }
+  }
+
   async exitGracefully(): Promise<void> {
     if (this.#closed) return
     const current = await this.state().catch(() => undefined)
@@ -1367,7 +1455,23 @@ class ProcessClient implements SplitProcessClient {
       await this.close()
       return
     }
-    await this.submit('/exit')
+    const seat = await this.clearComposerDraft()
+    if (!seat.ok) {
+      throw new Error(`${this.label}: refusing to submit /exit into an unproven composer (${seat.reason})`)
+    }
+    await this.type('/exit')
+    const commandDeadline = Date.now() + 5_000
+    let command = observeComposer(await this.text().catch(() => ''))
+    while (command.kind !== 'draft' || command.text !== '/exit') {
+      if (Date.now() >= commandDeadline) {
+        throw new Error(
+          `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,
+        )
+      }
+      await sleep(25)
+      command = observeComposer(await this.text().catch(() => ''))
+    }
+    await this.press('Enter')
     const deadline = Date.now() + 60_000
     let choiceTaken = false
     for (;;) {
@@ -1706,6 +1810,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.webFault === undefined ? {} : { webFault: options.webFault }),
       ...(options.enableSessionSearch === undefined ? {} : { enableSessionSearch: options.enableSessionSearch }),
       ...(options.extensionFixtures === undefined ? {} : { extensionFixtures: options.extensionFixtures }),
+      ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -1736,6 +1841,7 @@ class ProcessScene implements SplitProcessScene {
       hostBirth: payload.hostBirth ?? null,
       hostStarttime: payload.hostStarttime ?? null,
       promptEvidencePath: payload.promptEvidencePath ?? null,
+      herdr: payload.herdr ?? null,
       exited: false,
     }
     return host
@@ -1897,6 +2003,7 @@ class ProcessScene implements SplitProcessScene {
       scopeId: String(payload.scopeId),
       pgid: payload.pgid === null || payload.pgid === undefined ? null : Number(payload.pgid),
       entryRealpath: String(payload.entryRealpath),
+      herdr: payload.herdr ?? null,
       exited: false,
     }
     return host
@@ -2015,6 +2122,15 @@ class ProcessScene implements SplitProcessScene {
     await this.request('RELEASE_ACCOUNT_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
   }
 
+  async holdHerdrHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('HOLD_HERDR_HOST_FOR_CARRIER_GAP', { hostId: host.hostId }, 90_000)
+  }
+
+  async releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void> {
+    await this.request('RELEASE_HERDR_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
+  }
+
   async stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts> {
     assert(!host.exited, `Host ${host.hostId} is not alive`)
     const payload = await this.request('STOP_HOST', { hostId: host.hostId }, 120_000)
@@ -2046,6 +2162,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.recoverFromHostId === undefined ? {} : { recoverFromHostId: options.recoverFromHostId }),
       ...(options.attachRecoveredHostId === undefined ? {} : { attachRecoveredHostId: options.attachRecoveredHostId }),
       ...(options.extensionFixture === undefined ? {} : { extensionFixture: options.extensionFixture }),
+      ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
     }
   }
 

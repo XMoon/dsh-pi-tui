@@ -240,6 +240,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'f7a-authorization', 'f7b-credential-records', 'account-composition',
   'web-provider-settings', 'web-workspace-changes',
   'mcp-server-lifecycle', 'mcp-server-config',
+  'skills-catalog', 'skills-recovery',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
@@ -622,7 +623,30 @@ function killProcessHost(handle, signal, reason) {
   }
 }
 
-async function releaseAccountHostHold(reason) {
+/**
+ * The ONE Host carrier-gap hold slot shared by the Account and Herdr journeys:
+ * an exact active Host kernel identity is SIGSTOPped and mirrored in the
+ * existing `accountHostHold` receipt field. The Account-specific admission
+ * fields/notes stay theirs; a Herdr hold only adds the business-semantics note.
+ * A second hold is refused; the existing release/cleanup owner keeps owning the
+ * SIGCONT compensation for every consumer.
+ */
+function holdHostForCarrierGap(handle, reason, noteEvent) {
+  if (accountHostHold !== undefined) throw new Error(`${reason}: a Host is already held`)
+  assertProcessHostSignalOwnership(handle, reason)
+  process.kill(handle.child.pid, 'SIGSTOP')
+  accountHostHold = {
+    hostId: handle.hostId,
+    pid: handle.child.pid,
+    birth: handle.birth,
+  }
+  const facts = { ...accountHostHold, held: true }
+  appendNote(noteEvent, facts)
+  writeReceipt({ accountHostHold: facts })
+  return facts
+}
+
+async function releaseHostCarrierGap(reason, noteEvent) {
   if (accountHostHold === undefined) return
   const held = accountHostHold
   const observation = readKernelProcess(held.pid)
@@ -635,7 +659,7 @@ async function releaseAccountHostHold(reason) {
     throw new Error(`${reason}: the held Host kernel state is unknown`)
   }
   accountHostHold = undefined
-  appendNote('account-host-carrier-gap-released', { reason, pid: held.pid })
+  appendNote(noteEvent, { reason, pid: held.pid })
 }
 
 function accountBrowserProcessTerminal(pid, birth) {
@@ -667,7 +691,7 @@ function settleAccountResources(reason, { hostOperations = Promise.resolve(), ab
     let web
     let platform
     try {
-      await releaseAccountHostHold(`account-settle:${reason}`)
+      await releaseHostCarrierGap(`account-settle:${reason}`, 'account-host-carrier-gap-released')
       writeReceipt({ accountHostHold: null })
       if (accountBrowser !== undefined) {
         account = accountBrowser
@@ -894,6 +918,12 @@ function publicHostFacts(handle) {
     cancelAgentBarrierPath: handle.cancelAgentBarrierPath ?? null,
     imageProbePath: handle.imageProbePath ?? null,
     commandCancelReleasePath: handle.commandCancelReleasePath ?? null,
+    herdr: handle.herdr == null ? null : {
+      paneId: handle.herdr.paneId,
+      binPath: handle.herdr.binPath,
+      socketPath: handle.herdr.socketPath,
+      logPath: handle.herdr.logPath,
+    },
     startedAt: handle.startedAt,
     starttime: handle.starttime,
     closedAt: handle.closedAt,
@@ -2004,6 +2034,13 @@ function publicProcessClientFacts(handle) {
     serializeBarrierPath: handle.serializeBarrierPath ?? null,
     invalidWorkspacePath: handle.invalidWorkspacePath === true,
     workspaceIntentPath: handle.workspaceIntentPath ?? null,
+    herdr: handle.herdr == null ? null : {
+      paneId: handle.herdr.paneId,
+      binPath: handle.herdr.binPath,
+      socketPath: handle.herdr.socketPath,
+      logPath: handle.herdr.logPath,
+    },
+    catalogLogPath: handle.catalogLogPath ?? null,
     businessKillSent: handle.businessKillSent === true,
     businessHangupSent: handle.businessHangupSent === true,
     replacementRefusalFacts: handle.replacementRefusalFacts ?? null,
@@ -5588,6 +5625,9 @@ async function handleStartHost(message) {
   if (scene.kind !== 'process' && message.shellCompletionLocality !== undefined) {
     throw new Error('START_HOST: only a process Scene accepts shellCompletionLocality')
   }
+  if (scene.kind !== 'process' && message.herdr !== undefined) {
+    throw new Error('START_HOST: only a process Scene accepts the Herdr fixture')
+  }
 
   let source = 'profile'
   let entry
@@ -5613,12 +5653,19 @@ async function handleStartHost(message) {
   let imageProbePath
   let commandCancelReleasePath
   let webChangesNonce
+  let herdr
   const webFault = message.webFault
   if (scene.kind === 'process') {
     scenario = message.scenario
     crashSignal = message.crashSignal
     if (scenario !== undefined && !PROCESS_HOST_SCENARIOS.has(scenario)) {
       throw new Error(`START_HOST: unknown process workload scenario ${JSON.stringify(scenario)}`)
+    }
+    if (message.herdr !== undefined && message.herdr !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST herdr may only be true when set')
+    }
+    if (message.herdr === true && (scenario !== 'long-turn' && scenario !== 'question')) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST herdr requires the long-turn or question workload')
     }
     if (crashSignal !== undefined && !PROCESS_HOST_CRASH_SIGNALS.has(crashSignal)) {
       throw new Error(`START_HOST: unknown process crash signal ${JSON.stringify(crashSignal)}`)
@@ -5859,6 +5906,22 @@ async function handleStartHost(message) {
         ? join(scene.installation.profileDir, `c1-job-${workloadLabel}`)
         : join(scene.workDir, `c1-workload-${workloadLabel}`)
       mkdirSync(workloadRoot, { recursive: true, mode: 0o700 })
+      if (scenario === 'skills-catalog') {
+        // The migrated Skills catalogue's private fault controls live under
+        // this Supervisor-owned workload root; the Worker never supplies the
+        // path or a marker itself.
+        const skillObservationDir = join(workloadRoot, 'skill-observation')
+        mkdirSync(skillObservationDir, { recursive: true, mode: 0o700 })
+        env.C1_SKILLS_FAULT_DIR = skillObservationDir
+      }
+      if (message.herdr === true) {
+        // The Host's own complete environment proves the negative control:
+        // the Split Host never creates a reporter, so its fake log stays empty.
+        const herdrDir = join(workloadRoot, 'herdr')
+        mkdirSync(herdrDir, { recursive: true, mode: 0o700 })
+        herdr = prepareHerdrCliFixture(herdrDir, `host-${generationLabel}`)
+        Object.assign(env, herdr.env)
+      }
       if (scenario === 'job') jobWorkRoot = workloadRoot
       if (scenario === 'account-composition') env.C1_WORK_ROOT = workloadRoot
       const c1Selector = scenario === 'shell-execution' || scenario === 'shell-sandbox' || scenario === 'shell-lifecycle'
@@ -6184,6 +6247,7 @@ async function handleStartHost(message) {
     webUi: webUiMode ?? null,
     webFault: webFault ?? null,
     webChangesNonce,
+    herdr,
     child,
     records,
     workRoot,
@@ -6340,6 +6404,14 @@ async function handleStartHost(message) {
     promptEvidencePath: typeof env?.SPLIT_PROCESS_PROMPT_EVIDENCE === 'string'
       ? env.SPLIT_PROCESS_PROMPT_EVIDENCE
       : null,
+    herdr: handle.herdr === undefined || handle.herdr === null
+      ? null
+      : {
+          paneId: handle.herdr.paneId,
+          binPath: handle.herdr.binPath,
+          socketPath: handle.herdr.socketPath,
+          logPath: handle.herdr.logPath,
+        },
     buildId: handle.buildId,
     scopeId: expectedScopeId,
     pgid: hostPgid(handle),
@@ -7058,18 +7130,8 @@ async function handleAccountCallback(message) {
 
 async function handleHoldAccountHost(message) {
   const handle = requireAccountSceneHost(message, 'HOLD_ACCOUNT_HOST_FOR_CARRIER_GAP')
-  if (accountHostHold !== undefined) throw new Error('HOLD_ACCOUNT_HOST_FOR_CARRIER_GAP: a Host is already held')
-  assertProcessHostSignalOwnership(handle, 'HOLD_ACCOUNT_HOST_FOR_CARRIER_GAP')
-  process.kill(handle.child.pid, 'SIGSTOP')
-  accountHostHold = {
-    hostId: handle.hostId,
-    pid: handle.child.pid,
-    birth: handle.birth,
-  }
-  const facts = { ...accountHostHold, held: true }
-  appendNote('account-host-carrier-gap-held', facts)
-  writeReceipt({ accountHostHold: facts })
-  return facts
+  return holdHostForCarrierGap(handle,
+    'HOLD_ACCOUNT_HOST_FOR_CARRIER_GAP', 'account-host-carrier-gap-held')
 }
 
 async function handleReleaseAccountHost(message) {
@@ -7077,7 +7139,47 @@ async function handleReleaseAccountHost(message) {
   if (accountHostHold === undefined || accountHostHold.hostId !== handle.hostId) {
     throw new Error('RELEASE_ACCOUNT_HOST_CARRIER_GAP: this Host is not held')
   }
-  await releaseAccountHostHold('RELEASE_ACCOUNT_HOST_CARRIER_GAP')
+  await releaseHostCarrierGap('RELEASE_ACCOUNT_HOST_CARRIER_GAP', 'account-host-carrier-gap-released')
+  writeReceipt({ accountHostHold: null })
+}
+
+/** The Herdr carrier-gap hold is the SAME slot/owner with a narrower admission. */
+function requireHerdrSceneHost(message, label) {
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const handle = activeHost
+  if (handle === undefined || handle.hostId !== message.hostId) throw new Error(`${label}: unknown hostId`)
+  if (handle.exited) throw new Error(`${label}: Host already exited`)
+  if (handle.ready === undefined) throw new Error(`${label}: the Host is not ready`)
+  if (handle.herdr === undefined) throw new Error(`${label}: this Host is not Herdr-enabled`)
+  if (handle.scenario !== 'long-turn') throw new Error(`${label}: a Herdr carrier gap requires the long-turn Host`)
+  return handle
+}
+
+async function handleHoldHerdrHost(message) {
+  const handle = requireHerdrSceneHost(message, 'HOLD_HERDR_HOST_FOR_CARRIER_GAP')
+  const facts = holdHostForCarrierGap(handle,
+    'HOLD_HERDR_HOST_FOR_CARRIER_GAP', 'herdr-host-carrier-gap-held')
+  // The ONE new lifecycle checkpoint: the exact held Host is registered NOW,
+  // so an external Worker death must be compensated by the existing owner.
+  await processProbeHold('herdr-host-carrier-gap-held', {
+    hostId: handle.hostId,
+    hostPid: handle.child.pid,
+    hostBirth: handle.birth,
+    scopeId: processScope?.scopeId,
+    held: true,
+    workerPid: receipt.worker?.pid,
+    workerPpid: receipt.worker?.ppid,
+  })
+  return facts
+}
+
+async function handleReleaseHerdrHost(message) {
+  const handle = requireHerdrSceneHost(message, 'RELEASE_HERDR_HOST_CARRIER_GAP')
+  if (accountHostHold === undefined || accountHostHold.hostId !== handle.hostId) {
+    throw new Error('RELEASE_HERDR_HOST_CARRIER_GAP: this Host is not held')
+  }
+  await releaseHostCarrierGap('RELEASE_HERDR_HOST_CARRIER_GAP', 'herdr-host-carrier-gap-released')
   writeReceipt({ accountHostHold: null })
 }
 
@@ -8353,6 +8455,28 @@ async function handleStartProcessClient(message) {
   if (settingsFault !== undefined && (fallbackProbe || recovery || attach)) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT settingsFault requires an active Scene Host')
   }
+  if (message.herdr !== undefined && message.herdr !== true) {
+    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT herdr may only be true when set')
+  }
+  if (message.herdr === true) {
+    if (fallbackProbe || recovery || attach) {
+      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT herdr requires an active Scene Host')
+    }
+    if (hmr !== undefined || dropPromptAck || settingsFault !== undefined || startupStop !== undefined
+      || expectedFailure !== undefined || privateRpcProof || readAuthorityProof || holdSerialize
+      || invalidWorkspacePath) {
+      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT herdr requires the ordinary ready terminal path')
+    }
+    if (terminalMode !== 'normal' && terminalMode !== 'business-kill' && terminalMode !== 'host-replacement-refusal') {
+      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT herdr does not support this terminal mode')
+    }
+    if (host === undefined || host.herdr === undefined) {
+      throw new Error('START_PROCESS_CLIENT: the Herdr fixture requires a Herdr-enabled ready Host')
+    }
+    if (host.scenario !== 'long-turn' && host.scenario !== 'question') {
+      throw new Error('INPUT_UNQUALIFIED: the Herdr fixture requires the long-turn or question Host')
+    }
+  }
   const domainAbsence = expectedFailure === 'client-domain-module-absent'
   if (domainAbsence && processInstallationMutation?.fault !== expectedFailure) {
     throw codedInputError('INPUT_INSTALLATION_FAULT',
@@ -8379,6 +8503,15 @@ async function handleStartProcessClient(message) {
   const serializeBarrierPath = holdSerialize ? join(clientDir, 'serialize-hold.barrier') : undefined
   const workspaceIntentPath = invalidWorkspacePath ? join(clientDir, 'invalid-workspace') : undefined
   const readAuthorityRequestPath = readAuthorityProof ? join(clientDir, 'read-authority-request.json') : undefined
+  let herdr
+  if (message.herdr === true) {
+    const herdrDir = join(clientDir, 'herdr')
+    mkdirSync(herdrDir, { recursive: true, mode: 0o700 })
+    herdr = prepareHerdrCliFixture(herdrDir, `client-${label}-${String(sequence)}`)
+  }
+  // A migrated `skills-catalog` Host's ordinary Clients get their OWN private
+  // diagnostics sink: the `catalog applied` line is a same-Client sync fact.
+  const catalogLogPath = host?.scenario === 'skills-catalog' ? join(clientDir, 'catalog.log') : undefined
   const presetRosterFaultDir = settingsFault === 'preset-roster-read' ? join(scratch, 'preset-roster-fault') : undefined
   if (presetRosterFaultDir !== undefined) {
     mkdirSync(presetRosterFaultDir, { recursive: true, mode: 0o700 })
@@ -8455,6 +8588,8 @@ async function handleStartProcessClient(message) {
     businessHangupSent: false,
     replacementRefusalFacts: undefined,
     holdBarrier,
+    herdr,
+    catalogLogPath,
     recoverFromHostId,
     attachRecoveredHostId,
     recoveryHost,
@@ -8597,6 +8732,8 @@ async function handleStartProcessClient(message) {
           PATH: `${clientCompletionBin}:${scene.installation.base.env.PATH ?? process.env.PATH ?? '/usr/bin:/bin'}`,
           WORKSPACE_COMPLETION_CLIENT: 'client-fixture',
         }),
+    ...(herdr === undefined ? {} : herdr.env),
+    ...(catalogLogPath === undefined ? {} : { DSH_PI_TUI_LOG: catalogLogPath, DSH_PI_TUI_LOG_LEVEL: 'info' }),
   }
   if (clientCompletionBin !== undefined) delete env.WORKSPACE_COMPLETION_HOST
   if (settingsFault !== 'model-default-ack-loss') delete env.SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK
@@ -8904,6 +9041,13 @@ async function handleStartProcessClient(message) {
     invalidWorkspacePath: handle.invalidWorkspacePath === true,
     workspaceIntentPath: handle.workspaceIntentPath ?? null,
     holdBarrier: handle.holdBarrier ?? null,
+    herdr: handle.herdr == null ? null : {
+      paneId: handle.herdr.paneId,
+      binPath: handle.herdr.binPath,
+      socketPath: handle.herdr.socketPath,
+      logPath: handle.herdr.logPath,
+    },
+    catalogLogPath: handle.catalogLogPath ?? null,
     ownerPid: handle.owner?.pid ?? null,
     ownerBirth: handle.owner?.birth ?? null,
     ptyOwnerFacts: handle.ptyOwnerFacts ?? null,
@@ -10471,10 +10615,14 @@ function applyPublicProfileLlmPatch() {
   publicProfileLlmPatch = { path: patchPath, previous, appended: true }
 }
 
-/** Create the controlled Herdr executable + its real-argv log for one launch. */
-function preparePublicHerdr(clientDir, label) {
-  const binPath = join(clientDir, 'herdr-fake')
-  const logPath = join(clientDir, 'herdr.log')
+/**
+ * Create the ONE controlled Herdr executable + its real-argv log for one Pane
+ * owner. The script bytes and the log format are the public-launch fixture's
+ * existing contract: public callers keep their exact pane ids, paths and env.
+ */
+function prepareHerdrCliFixture(dir, paneId) {
+  const binPath = join(dir, 'herdr-fake')
+  const logPath = join(dir, 'herdr.log')
   writeFileSync(binPath, `#!/bin/sh
 {
   printf '%s' "$PPID"
@@ -10484,18 +10632,23 @@ function preparePublicHerdr(clientDir, label) {
 `, { mode: 0o700 })
   writeFileSync(logPath, '', { mode: 0o600, flag: 'wx' })
   return {
-    paneId: `public-${label}-${String(publicLaunchSequence)}`,
+    paneId,
     binPath,
-    socketPath: join(clientDir, 'herdr.sock'),
+    socketPath: join(dir, 'herdr.sock'),
     logPath,
     env: {
       HERDR_ENV: '1',
-      HERDR_PANE_ID: `public-${label}-${String(publicLaunchSequence)}`,
+      HERDR_PANE_ID: paneId,
       HERDR_BIN_PATH: binPath,
-      HERDR_SOCKET_PATH: join(clientDir, 'herdr.sock'),
+      HERDR_SOCKET_PATH: join(dir, 'herdr.sock'),
       HERDR_FAKE_LOG: logPath,
     },
   }
+}
+
+/** Create the controlled Herdr executable + its real-argv log for one launch. */
+function preparePublicHerdr(clientDir, label) {
+  return prepareHerdrCliFixture(clientDir, `public-${label}-${String(publicLaunchSequence)}`)
 }
 
 function publicCliArgs(message, profileName) {
@@ -16268,6 +16421,16 @@ async function dispatch(message) {
       }
       case 'RELEASE_ACCOUNT_HOST_CARRIER_GAP': {
         await handleReleaseAccountHost(message)
+        if (requestId !== undefined) reply(requestId, { released: true })
+        break
+      }
+      case 'HOLD_HERDR_HOST_FOR_CARRIER_GAP': {
+        const payload = await handleHoldHerdrHost(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RELEASE_HERDR_HOST_CARRIER_GAP': {
+        await handleReleaseHerdrHost(message)
         if (requestId !== undefined) reply(requestId, { released: true })
         break
       }
