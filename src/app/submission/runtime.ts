@@ -212,6 +212,9 @@ export interface SubmissionRuntimeDeps {
 export interface SubmissionRuntime {
   /** Park one confirmed queue pull-back until its transition settles. */
   deferQueueRecall(recall: PendingQueueRecall): void
+  /** SB-3: whether a confirmed queue pull-back is still parked (unsettled
+   *  content the current archive posture must not silently discard). */
+  hasPendingQueueRecall(): boolean
   /** Settle every parked recall: commit keeps the removal, abort restores it. */
   settleQueueRecalls(committed: boolean): void
   /**
@@ -658,6 +661,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
 
   return {
     deferQueueRecall: (recall) => { pendingQueueRecalls.push(recall) },
+    hasPendingQueueRecall: () => pendingQueueRecalls.length > 0,
     settleQueueRecalls,
     withWriter,
     submitPrompt,

@@ -381,7 +381,7 @@ export function createRemoteM3ASemantics(
       remote.session,
       options.archiveEligibility,
     ),
-    subagent: new RemoteSubagentPort(remote.subagents),
+    subagent: new RemoteSubagentPort(remote.subagents, options.archiveEligibility),
     catalog: {
       models: modelCatalog,
       presets: presetCatalog,

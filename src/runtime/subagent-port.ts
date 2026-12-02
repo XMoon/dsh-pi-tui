@@ -53,6 +53,9 @@ export type SubagentPromptReject =
   | { readonly kind: 'stale-child' }
   /** The parent authority / ownership was rejected by the runtime. */
   | { readonly kind: 'unauthorized' }
+  /** SB-3: the addressed child or its real ancestor is archived (or the
+   *  archive state is unprovable): nothing reached the child inbox. */
+  | { readonly kind: 'archived' }
   /** The continuation runtime is absent or the child's inbox cannot admit
    * the message right now (draining / activation disposal). */
   | { readonly kind: 'unavailable' }

@@ -189,7 +189,7 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
   // as the split Host; POSIX Direct keeps its existing fork path provider.
   const hostPathCompletion = createHostShellPathCompletionBridge()
   return createDirectBackend(
-    new DirectSubagentPort(deps.ctx),
+    new DirectSubagentPort(deps.ctx, deps.archiveEligibility),
     sessionReader,
     new DirectPendingInputReader(deps.queueAgentFor),
     new DirectSessionWriter(deps.ctx, deps.agentFor, deps.queueAgentFor),

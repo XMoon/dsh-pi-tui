@@ -33,7 +33,7 @@ interface Harness {
   setPromptThrows(error: unknown): void
 }
 
-function harness(): Harness {
+function harness(archiveEligibility?: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility): Harness {
   const promptCalls: PromptCall[] = []
   const interruptCalls: { child: string }[] = []
   let promptResult: { ok: true; value: { messageId: unknown } } | { ok: false; error: unknown } = {
@@ -57,7 +57,7 @@ function harness(): Harness {
     },
   }
   return {
-    port: new RemoteSubagentPort(source),
+    port: new RemoteSubagentPort(source, archiveEligibility),
     promptCalls,
     interruptCalls,
     setPromptResult: value => { promptResult = value },
@@ -101,6 +101,32 @@ test('a continuation prompt carries only the rc.2 request vocabulary, never a pa
   assert.equal('parentSessionId' in request, false,
     'the viewer parent relation is Client currentness, not an official request field')
   assert.equal('mode' in request, false, 'the rc.1 continuable discriminator no longer exists on the wire')
+})
+
+test('an archived child or its real ancestor is rejected before the official prompt dispatch', async () => {
+  for (const archived of ['parent-1', 'child-1']) {
+    const h = harness(id => (id === archived ? 'archived' : 'current'))
+    const outcome = await h.port.prompt(
+      { parentSessionId: 'parent-1', childSessionId: 'child-1', delivery: 'queue', content: [{ type: 'text', text: 'hello' }] },
+      context(),
+    )
+    assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'archived' } }, `${archived} archived`)
+    assert.deepEqual(h.promptCalls, [], 'nothing reaches the official child inbox')
+  }
+  const unknown = harness(() => 'unknown')
+  assert.deepEqual(
+    await unknown.port.prompt(
+      { parentSessionId: 'parent-1', childSessionId: 'child-1', delivery: 'queue', content: [{ type: 'text', text: 'hello' }] },
+      context(),
+    ),
+    { kind: 'rejected', reason: { kind: 'archived' } },
+    'an unprovable archive state fails closed too',
+  )
+  const current = harness(() => 'current')
+  assert.equal((await current.port.prompt(
+    { parentSessionId: 'parent-1', childSessionId: 'child-1', delivery: 'queue', content: [{ type: 'text', text: 'hello' }] },
+    context(),
+  )).kind, 'ok')
 })
 
 test('each human submit mints a fresh pre-call request identity', async () => {

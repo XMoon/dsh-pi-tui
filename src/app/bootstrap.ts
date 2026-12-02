@@ -4010,6 +4010,41 @@ export function applyRunnerWithRuntime(
       },
     })
 
+    /**
+     * SB-3 current-archive posture. When the CURRENT owner's Session becomes
+     * archived the exact owner/handle/generation/reference stays published:
+     * nothing is flushed, disposed, cancelled or re-published as `none`, and
+     * the Direct branch never auto-detaches (Owner amendment). Only NEW
+     * admission (the writer/open gates read the same live observation) and
+     * actionable presentations are restricted; Unarchive lifts the restriction
+     * for the SAME owner.
+     */
+    let archivePostureNotice: string | undefined
+    workspaceArchive.subscribe(() => {
+      if (cleanedUp || lifecycleController.signal.aborted) return
+      const currentId = ownership.currentSessionId()
+      if (currentId === undefined) {
+        archivePostureNotice = undefined
+        return
+      }
+      if (workspaceArchive.archiveState(currentId) === 'current') {
+        archivePostureNotice = undefined
+        return
+      }
+      // Presentation-only withdrawal: the official request lifetimes stay with
+      // their delivery owners and no Deny/answer is fabricated.
+      surface.withdrawPresentationForNavigation()
+      const notice = surface.composer.getDraft() !== ''
+        || draftImages.values().length > 0
+        || draftFiles.values().length > 0
+        || submissionRuntime.hasPendingQueueRecall()
+        ? 'Archived · resolve draft'
+        : 'Archived · resolve'
+      if (archivePostureNotice === notice) return
+      archivePostureNotice = notice
+      surface.display.notify(notice, 'info')
+    })
+
     // PR3-A acquisition stage: the SDK renderer's tty lifetime STARTS when the
     // connector returns the mounted renderer and ENDS when the surface's ordered
     // teardown releases it. Between those two points the tty is OWNED but not

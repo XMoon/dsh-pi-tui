@@ -853,6 +853,7 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
       case 'parent-unavailable': return 'Cannot send: parent session is no longer active'
       case 'stale-child': return 'Cannot continue this subagent'
       case 'unauthorized': return 'Cannot send: subagent ownership changed'
+      case 'archived': return 'Session archived — resolve or unarchive'
       case 'unavailable': return 'Subagent continuation is temporarily unavailable'
       case 'error': return `could not send to ${label}: ${reason.message}`
       case 'cancelled': return 'send cancelled — draft restored'
