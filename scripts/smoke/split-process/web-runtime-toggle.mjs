@@ -87,7 +87,7 @@ export async function runWebRuntimeToggle(context) {
   const PROTECTED_OWNER_KEYS = [
     'connection', 'apiRemotes', 'typertGateway', 'workspaceRegistry', 'workspaceController',
     'directoryPicker',
-    'sessionController', 'fileUpload', 'settingsController', 'deepseekAccount', 'jobController', 'piTuiHostRuntime',
+    'sessionController', 'fileUpload', 'settingsController', 'deepseekAccount', 'jobController', 'piTuiHostRuntimeConfig',
     'cordisInspectProviders',
   ]
   /** `id -> live Loader fiber UID` for EVERY row the Host status reports. */
@@ -406,9 +406,11 @@ export async function runWebRuntimeToggle(context) {
     const enabledUids = rowUids(enabledStatus)
     for (const id of ['agent', 'session', 'job-controller', 'typert-gateway', 'split-host-connection',
       'split-host-api-remotes', 'split-host-session-controller', 'deepseek-account',
-      'split-host-cordis-inspect-providers', 'split-host-pi-tui-runtime', 'directory-picker']) {
+      'split-host-cordis-inspect-providers', 'directory-picker']) {
       assert(enabledUids[id] === protectedUids[id], `PB-05 the "${id}" Host owner was re-mounted by the Web enable`)
     }
+    assert(enabledStatus.rootRuntimeOwner?.fiberUid === ready.rootRuntimeOwner?.fiberUid,
+      'PB-05 the root-owned Host Runtime fiber was re-mounted by the Web enable')
     const serving = await assertWebServing(origin, launch, 'PB-03')
     assertProtectedOwners(await hostStatus(host), 'PB-03')
     trace('t73-web-enabled', {
@@ -452,9 +454,11 @@ export async function runWebRuntimeToggle(context) {
     const disabledUids = rowUids(disabledStatus)
     for (const id of ['agent', 'session', 'job-controller', 'typert-gateway', 'split-host-connection',
       'split-host-api-remotes', 'split-host-session-controller', 'deepseek-account',
-      'split-host-cordis-inspect-providers', 'split-host-pi-tui-runtime', 'directory-picker']) {
+      'split-host-cordis-inspect-providers', 'directory-picker']) {
       assert(disabledUids[id] === protectedUids[id], `PB-05 the "${id}" Host owner changed identity across the disable`)
     }
+    assert(disabledStatus.rootRuntimeOwner?.fiberUid === ready.rootRuntimeOwner?.fiberUid,
+      'PB-05 the root-owned Host Runtime fiber changed identity across the disable')
     const offAfterDisable = await assertWebOffHttp(origin, 'PB-04')
     const tuiStillOn = await waitForSurfaceStatus(tui,
       record => record.sessionOpen === true && record.openSessionId === sessionT && record.transport === 'connected',
@@ -530,9 +534,11 @@ export async function runWebRuntimeToggle(context) {
     const reenabledUids = rowUids(reenabledStatus)
     for (const id of ['agent', 'session', 'job-controller', 'typert-gateway', 'split-host-connection',
       'split-host-api-remotes', 'split-host-session-controller', 'deepseek-account',
-      'split-host-cordis-inspect-providers', 'split-host-pi-tui-runtime', 'directory-picker']) {
+      'split-host-cordis-inspect-providers', 'directory-picker']) {
       assert(reenabledUids[id] === protectedUids[id], `PB-07 the "${id}" Host owner changed identity across the re-enable`)
     }
+    assert(reenabledStatus.rootRuntimeOwner?.fiberUid === ready.rootRuntimeOwner?.fiberUid,
+      'PB-07 the root-owned Host Runtime fiber changed identity across the re-enable')
     const servingAgain = await assertWebServing(origin, launch, 'PB-07')
     // The real Chromium run: a NEW Browser Session on the SAME Host process.
     if (playwrightRoot === undefined || playwrightRoot === '') {

@@ -1183,3 +1183,83 @@ test('aborting a Workspace completion rejects and drops the settled helper answe
     await ctx.fiber.dispose()
   }
 })
+
+test('unavailable effective Host shell policy refuses with policy-unavailable and zero spawn', async () => {
+  const subprocess = fakeSubprocess(() => fakeHandle())
+  const { deps } = hostDeps({
+    shellPolicy: () => undefined,
+    subprocess: () => subprocess.subprocess,
+  })
+  const { service, ctx } = await mount(deps, ownerInvocation())
+  try {
+    for (const requested of ['bypass', 'sandbox'] as const) {
+      const outcome = await run(service, { policy: requested })
+      assert.equal(outcome.kind, 'refused', `requested=${requested}`)
+      if (outcome.kind !== 'refused') throw new Error('expected typed refusal')
+      assert.equal(outcome.reason, 'policy-unavailable')
+      assert.match(outcome.message, /unavailable/u)
+    }
+    assert.equal(subprocess.spawns.length, 0)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('Host shell policy becoming unavailable during prepare vetoes before spawn with zero spawn', async () => {
+  let currentPolicy: 'bypass' | 'sandbox' | undefined = 'sandbox'
+  const subprocess = fakeSubprocess(() => fakeHandle())
+  const { deps } = hostDeps({
+    shellPolicy: () => currentPolicy,
+    sandboxPolicy: () => ({
+      resolve: async () => {
+        currentPolicy = undefined
+        return { mode: 'workspace-write', workspaceRoot: process.cwd() }
+      },
+    }),
+    sandbox: () => ({
+      confine: async () => fullConfined(['/bin/sh', '-c', 'echo hi']),
+    }),
+    subprocess: () => subprocess.subprocess,
+  })
+  const { service, ctx } = await mount(deps, ownerInvocation())
+  try {
+    const outcome = await run(service, { policy: 'sandbox' })
+    assert.equal(outcome.kind, 'refused')
+    if (outcome.kind !== 'refused') throw new Error('expected beforeSpawn refusal')
+    assert.equal(outcome.reason, 'policy-unavailable')
+    assert.match(outcome.message, /unavailable during preparation/u)
+    assert.equal(subprocess.spawns.length, 0)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('switching live Host shell policy refuses the old Client policy and admits the new one once', async () => {
+  let currentPolicy: 'bypass' | 'sandbox' | undefined = 'bypass'
+  const subprocess = fakeSubprocess(() => fakeHandle())
+  const { deps } = hostDeps({
+    shellPolicy: () => currentPolicy,
+    sandboxPolicy: () => ({
+      resolve: async () => ({ mode: 'workspace-write', workspaceRoot: process.cwd() }),
+    }),
+    sandbox: () => ({
+      confine: async () => fullConfined(['/bin/sh', '-c', 'echo ok']),
+    }),
+    subprocess: () => subprocess.subprocess,
+  })
+  const { service, ctx } = await mount(deps, ownerInvocation())
+  try {
+    currentPolicy = 'sandbox'
+    const staleOutcome = await run(service, { policy: 'bypass' })
+    assert.equal(staleOutcome.kind, 'refused')
+    if (staleOutcome.kind !== 'refused') throw new Error('expected stale policy refusal')
+    assert.equal(staleOutcome.reason, 'policy-unavailable')
+    assert.equal(subprocess.spawns.length, 0)
+
+    const freshOutcome = await run(service, { policy: 'sandbox' })
+    assert.equal(freshOutcome.kind, 'settled')
+    assert.equal(subprocess.spawns.length, 1)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})

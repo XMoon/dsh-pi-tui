@@ -330,11 +330,18 @@ dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@<version>
 ~~~
 
 This section covers a PiTui package update within the SAME DSH runtime and
-Profile. The running Host keeps its actual build; a normal install does not
-replace it. A compatible newer Client can attach to the still-running older
-Host under the same required Host/Client wire protocol (`dsh-pi-tui/local/2`)
-and exact DSH runtime. To adopt the currently installed build as the Profile
-Host, restart it explicitly:
+Profile. For a **first adoption** from an older running Host that predates the
+root-owned Host Runtime, finish in-flight work, explicitly stop the old Host
+(`dsh --profile pi-tui daemon stop`), run the official plugin install, and start
+it again — an already-running pre-migration Host does not gain retroactive
+live-upgrade protection. Once running a Host with the root-owned runtime, a
+normal same-DSH package install does not require stopping the Host first: the
+running Host keeps its actual build, and a compatible newer Client can attach to
+it under the same required Host/Client wire protocol (`dsh-pi-tui/local/2`) and
+exact DSH runtime. This does not promise lossless hot-upgrade across arbitrary
+third-party plugins, cross-DSH runtime changes, or arbitrary package-mapping
+moves. To adopt the currently installed build as the Profile Host, restart it
+explicitly:
 
 ~~~sh
 dsh --profile pi-tui daemon restart

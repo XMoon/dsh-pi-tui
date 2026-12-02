@@ -102,7 +102,7 @@ import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import * as toolTodo from '@deepseek-ai/dsh-tool-todo'
 import { RemoteAccessService } from '@deepseek-ai/dsh-api-remote-access'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
-import * as piTuiHostRuntime from '../../src/app/host/pi-tui-host-runtime.ts'
+import * as piTuiHostRuntimeOwner from '../../src/app/host/pi-tui-host-runtime-owner.ts'
 import { PreferencesConfig as CanonicalPreferencesConfig } from '../../src/app/config/schema.ts'
 import * as performanceHost from '../../src/app/host/performance-host.ts'
 import { createExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
@@ -494,7 +494,7 @@ async function createHostFixture(
     if (options.configPlane !== true) {
       ctx.provide('piTuiPreferences', CanonicalPreferencesConfig({} as never))
     }
-    await ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    await ctx.plugin(piTuiHostRuntimeOwner)
     await ctx.plugin(performanceHost)
     await ctx.plugin(Storage)
     await ctx.plugin(StorageJson, { root: join(workRoot, 'storages') })

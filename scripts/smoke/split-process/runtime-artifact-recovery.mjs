@@ -14,7 +14,6 @@
  */
 
 import { existsSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 
 import {
@@ -63,7 +62,7 @@ export async function runRuntimeArtifactRecovery(context) {
   // every enclosing package scope above the isolated DSH home, so the
   // package-scope self-reference escape cannot reappear through another
   // layout.
-  const hostRuntimeArtifact = join(profilePackage, 'dist', 'host-runtime.mjs')
+  const hostRuntimeArtifact = join(profilePackage, 'dist', 'host-runtime-owner.mjs')
   const hostRuntimeAbsentPath = `${hostRuntimeArtifact}.artifact-absent`
   const packageScopeBarrier = join(dshHome, 'package.json')
   const barrierBody = '{"name":"dsh-split-process-t26-artifact-barrier","private":true}\n'
@@ -71,9 +70,8 @@ export async function runRuntimeArtifactRecovery(context) {
   assert(!existsSync(profilesManifest)
     || readJson(profilesManifest).name !== '@xmoon76/dsh-pi-tui',
     `T26a artifact-absent: an enclosing profiles package manifest carries the candidate package name: ${profilesManifest}`)
-  const profileRequire = createRequire(join(profileDir, 'package.json'))
-  assert(profileRequire.resolve('@xmoon76/dsh-pi-tui/host-runtime') === realpathSync(hostRuntimeArtifact),
-    'T26a artifact-absent: the profile copy must be the normal resolvable Host Runtime artifact')
+  assert(existsSync(hostRuntimeArtifact) && realpathSync(hostRuntimeArtifact).startsWith(realpathSync(profilePackage)),
+    'T26a artifact-absent: the profile copy must contain the real root-owned Host Runtime artifact')
   const reachableAncestorCopies = []
   for (let directory = dirname(profileDir); ; directory = dirname(directory)) {
     const candidate = join(directory, 'node_modules', '@xmoon76', 'dsh-pi-tui')
@@ -95,18 +93,8 @@ export async function runRuntimeArtifactRecovery(context) {
     // installed artifact is RENAMED AWAY, so the shared failure path must still
     // put the original bytes back before the work root is removed.
     failpoint('bootstrap.runtime-artifact-recovery.after-rename')
-    // Auxiliary normal-resolution check (the profile-anchored CJS resolver).
-    // It cannot exercise the ESM package-scope retry by itself; the barrier
-    // plus the Host's own fail-closed verdict below are the real proof.
-    let resolutionError
-    try {
-      profileRequire.resolve('@xmoon76/dsh-pi-tui/host-runtime')
-    } catch (error) {
-      resolutionError = error
-    }
-    assert(resolutionError !== undefined
-      && /ERR_MODULE_NOT_FOUND|Cannot find module/u.test(`${resolutionError?.code ?? ''} ${resolutionError?.message ?? resolutionError}`),
-      'T26a artifact-absent: the renamed artifact must be genuinely unresolvable from the profile anchor')
+    assert(!existsSync(hostRuntimeArtifact),
+      'T26a artifact-absent: the renamed root-owned Host Runtime artifact must be absent on disk')
     const artifactAbsent = new EntryProcess('host', entries.host, base)
     artifactAbsentFailure = await artifactAbsent.waitFor(record => record.m4a0 === 'failure', 'T26 Host Runtime artifact absent', 120_000)
     artifactAbsentExit = await artifactAbsent.waitForExit(60_000)
@@ -115,11 +103,11 @@ export async function runRuntimeArtifactRecovery(context) {
     assert(!artifactAbsent.records.some(record => record.m4a0 === 'ready'), 'T26 Host Runtime artifact absent emitted ready')
     assert(!artifactAbsent.records.some(record => record.services?.piTuiHostReady === true),
       'T26 Host Runtime artifact absent published piTuiHostReady')
-    assert(/expected exactly one active piTuiHostRuntime owner row, found 0/u.test(String(artifactAbsentFailure.error)),
-      `T26 Host Runtime artifact absent: the strict owner audit did not reject the missing row: ${String(artifactAbsentFailure.error)}`)
-    assert(/split-host-pi-tui-runtime \(@xmoon76\/dsh-pi-tui\/host-runtime\): failed to import/u.test(artifactAbsentStderr)
-      && /ERR_MODULE_NOT_FOUND/u.test(artifactAbsentStderr),
-      `T26 Host Runtime artifact absent: the Loader did not report the real import failure; stderr=${artifactAbsentStderr.slice(-800)}`)
+    assert(
+      /host-runtime-owner\.mjs/u.test(String(artifactAbsentFailure.error))
+        && /ERR_MODULE_NOT_FOUND|Cannot find module|ENOENT/u.test(String(artifactAbsentFailure.error)),
+      `T26 Host Runtime artifact absent: the Host did not fail on the missing root owner artifact: ${String(artifactAbsentFailure.error)}`,
+    )
     assert(!hasPublishedIdentity(), 'T26 Host Runtime artifact absent published a Host identity')
   } finally {
     if (existsSync(hostRuntimeAbsentPath)) renameSync(hostRuntimeAbsentPath, hostRuntimeArtifact)
@@ -131,7 +119,7 @@ export async function runRuntimeArtifactRecovery(context) {
     readyEmitted: false,
     identityPublished: false,
     error: String(artifactAbsentFailure?.error ?? '').slice(0, 160),
-    loaderImportFailed: true,
+    ownerImportFailed: true,
     packageScopeBarrier: true,
   })
 
@@ -151,8 +139,12 @@ export async function runRuntimeArtifactRecovery(context) {
     && restoredReady.services?.piTuiTerminalProgress === true
   assert(restoredPrivateBindings,
     `T26 Host Runtime restored: the private Host services are not live: ${JSON.stringify(restoredReady.services)}`)
-  assert(restoredReady.ownerEntries?.piTuiHostRuntime?.length === 1,
-    `T26 Host Runtime restored: expected exactly ONE active Host Runtime owner row, got ${JSON.stringify(restoredReady.ownerEntries?.piTuiHostRuntime)}`)
+  assert(restoredReady.ownerEntries?.piTuiHostRuntimeConfig?.length === 1,
+    `T26 Host Runtime restored: expected exactly ONE active Host Runtime carrier row, got ${JSON.stringify(restoredReady.ownerEntries?.piTuiHostRuntimeConfig)}`)
+  assert(restoredReady.rootRuntimeOwner?.state === 'active'
+    && typeof restoredReady.rootRuntimeOwner?.fiberUid === 'number'
+    && restoredReady.rootRuntimeOwner?.parentFiberUid === restoredReady.rootFiberUid,
+  `T26 Host Runtime restored: expected active rootRuntimeOwner, got ${JSON.stringify(restoredReady.rootRuntimeOwner)}`)
   // Authenticated identity proof against THIS Host's own published material:
   // the /connect Cookie exchange, a 200 identity read and the registry match
   // are the same chain the transport case audits for its main Host.

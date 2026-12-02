@@ -70,7 +70,7 @@ import {
   sourceProofBasis,
   type HistoryRevisionAuthority,
 } from '../../src/app/host/features/history-search-revision-authority.ts'
-import * as piTuiHostRuntime from '../../src/app/host/pi-tui-host-runtime.ts'
+import * as piTuiHostRuntimeOwner from '../../src/app/host/pi-tui-host-runtime-owner.ts'
 import {
   HISTORY_SEARCH_MAX_PENDING_EVENTS,
   HISTORY_SEARCH_READ_BATCH,
@@ -5739,7 +5739,7 @@ test('a real accepted event during retained-index startup reaches the point repl
   let releaseList: () => void = () => {}
   let releasePoint: () => void = () => {}
   try {
-    runtime1 = await host.ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    runtime1 = await host.ctx.plugin(piTuiHostRuntimeOwner)
     m3 = await createRemoteHostRuntime(host.ctx)
     const peer = host.ctx.connection.browserPeer
     const sessionId = 'history-r12-retained'
@@ -5785,7 +5785,7 @@ test('a real accepted event during retained-index startup reaches the point repl
       }
       return realObserve.call(query, id, options)
     }
-    runtime2 = await host.ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    runtime2 = await host.ctx.plugin(piTuiHostRuntimeOwner)
     await listReached
 
     // A real accepted event arrives through the official SessionController while
@@ -5975,7 +5975,7 @@ test('a real retained-index startup replay owns a pre-reset ordinary backlog wit
   let restoreService2: (() => void) | undefined
   let restoreService3: (() => void) | undefined
   try {
-    runtime1 = await host.ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    runtime1 = await host.ctx.plugin(piTuiHostRuntimeOwner)
     m3 = await createRemoteHostRuntime(host.ctx)
     const peer = host.ctx.connection.browserPeer
     const sessionId = 'history-r13-backlog'
@@ -6030,7 +6030,7 @@ test('a real retained-index startup replay owns a pre-reset ordinary backlog wit
       }
       return observation
     }
-    runtime2 = await host.ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    runtime2 = await host.ctx.plugin(piTuiHostRuntimeOwner)
     await listReached
 
     // A finite contiguous accepted burst > one 256-event writer batch, all
@@ -6229,7 +6229,7 @@ test('a real retained-index startup replay owns a pre-reset ordinary backlog wit
       lateObservations += 1
       return realObserve.call(query, id, options)
     }
-    runtime3 = await host.ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    runtime3 = await host.ctx.plugin(piTuiHostRuntimeOwner)
     await lateListReached
     const service3Proxy = host.ctx.reflect.get(PI_TUI_HISTORY_SEARCH_NAMESPACE) as unknown as {
       index: { checkpointOf(id: string): { nextSeq: number } | undefined }
@@ -6683,7 +6683,7 @@ test('a materialized empty cold Session and a real empty live Session settle a c
       observe: observeIds.filter(id => ids.includes(id)).length,
     })
 
-    runtime = await host.ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    runtime = await host.ctx.plugin(piTuiHostRuntimeOwner)
     m3 = await createRemoteHostRuntime(host.ctx)
     const peer = host.ctx.connection.browserPeer
     const waitGateway = async (request: HistorySearchRequest): Promise<HistorySearchResponse> => {

@@ -115,7 +115,12 @@ test('admits the installed Host composition and refuses missing required owners'
     expect(ownerRows(ready, 'sessionController')).toEqual(['split-host-session-controller'])
     expect(ownerRows(ready, 'settingsController')).toEqual(['split-host-settings-controller'])
     expect(ownerRows(ready, 'sessionLogExport')).toEqual(['split-host-session-log-download'])
-    expect(ownerRows(ready, 'piTuiHostRuntime')).toEqual(['split-host-pi-tui-runtime'])
+    expect(ownerRows(ready, 'piTuiHostRuntimeConfig')).toEqual(['split-host-pi-tui-runtime'])
+    expect(ready.rootRuntimeOwner).toEqual({
+      fiberUid: expect.any(Number),
+      parentFiberUid: ready.rootFiberUid,
+      state: 'active',
+    })
     expect(ownerRows(ready, 'workspaceRegistry')).toEqual(['workspace'])
     expect(ownerRows(ready, 'workspaceController')).toEqual(['workspace-controller'])
     expect(ownerRows(ready, 'deepseekAccount')).toEqual(['deepseek-account'])
@@ -242,7 +247,7 @@ test('refuses a missing installed Host Runtime artifact and authenticates after 
   try {
     const fault = await scene.setInstallationFault('host-runtime-absent')
     expect(fault.fault).toBe('host-runtime-absent')
-    expect(fault.target.endsWith('host-runtime.mjs')).toBe(true)
+    expect(fault.target.endsWith('host-runtime-owner.mjs')).toBe(true)
     expect(existsSync(fault.target)).toBe(false)
     expect(fault.barrierPath).toBeDefined()
     // The immutable candidate bytes are untouched by the scoped mutation.
@@ -256,8 +261,7 @@ test('refuses a missing installed Host Runtime artifact and authenticates after 
     const terminal = await scene.finishEntry(attempt)
     expect(terminal.exit).toEqual({ code: 1, signal: null })
     expect(terminal.outcome).toBe('startup-refusal')
-    expect(terminal.stderrMarkers.loaderImportFailed).toBe(true)
-    expect(terminal.stderrMarkers.moduleNotFound).toBe(true)
+    expect(terminal.cleanupCompleted).toBe(1)
     const attemptRecords = await scene.entryRecords(attempt)
     expect(attemptRecords.some(record => record.m4a0 === 'ready')).toBe(false)
     expect(attemptRecords.some(record => record.m4a0 === 'failure' && record.phase === 'after-boot')).toBe(true)
@@ -273,7 +277,12 @@ test('refuses a missing installed Host Runtime artifact and authenticates after 
     expect(host.ready.services.piTuiHostReady).toBe(true)
     expect(host.ready.services.piTuiFileReferences).toBe(true)
     expect(host.ready.services.piTuiTerminalProgress).toBe(true)
-    expect(host.ready.ownerEntries.piTuiHostRuntime).toEqual(['split-host-pi-tui-runtime'])
+    expect(host.ready.ownerEntries.piTuiHostRuntimeConfig).toEqual(['split-host-pi-tui-runtime'])
+    expect(host.ready.rootRuntimeOwner).toEqual({
+      fiberUid: expect.any(Number),
+      parentFiberUid: host.ready.rootFiberUid,
+      state: 'active',
+    })
     await assertAuthenticatedCurrentHost(scene, host)
     // Leave the active Host to dispose/FINALIZE: this is the direct positive
     // for the normal officialStopHost(activeHost) path and its seat/root proof.
@@ -393,7 +402,7 @@ test('honors stop signals across Host publication and shutdown', async () => {
 
       // A live, not-yet-accepted Host attempt is still a real consumer: the
       // installed-copy mutation admission must refuse it.
-      const artifact = join(scene.installation.entries.host, '..', 'host-runtime.mjs')
+      const artifact = join(scene.installation.entries.host, '..', 'host-runtime-owner.mjs')
       const artifactBefore = readFileSync(artifact)
       await expect(scene.setInstallationFault('host-runtime-absent'))
         .rejects.toThrow(/Host attempt must be terminal|Host attempt to be terminal|Host attempt/u)

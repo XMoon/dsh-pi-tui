@@ -54,6 +54,7 @@ import { createWin32StopWaiter, type Win32StopWaiter } from '../../runtime/nativ
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { ProfileConfigEditorLike } from '../config/profile-preferences-migration.ts'
 import type { SettingsFormsLike } from '../../runtime/config-port.ts'
+import type { RootRuntimeOwnerFacts } from './host-bootstrap.ts'
 import {
   PI_TUI_WEB_ACCESS_NAMESPACE,
   type PiTuiWebAccessStatus,
@@ -294,18 +295,13 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
       name: '@deepseek-ai/dsh-tool-cordis/host'
       inject: [cordisInspect, tools]
 
-    # The package's ONE built-in Host Runtime row: the private contribution plus
-    # the private business services. Business features are NOT separate Loader
-    # rows or package subpaths. The sandbox policy/provider are resolved PER
-    # CALL by the features that need them (M6-1 F8), so a Host without the
-    # sandbox provider still becomes Ready and reports that side truthfully.
-    #
-    # The row itself is DECLARED by the bundle patch (disabled by default), so
-    # its config stays USER-profile owned. This overlay only ENABLES it: the
-    # official ConfigEditor refuses to persist an entry whose config a home
-    # patch or command-line overlay overrides. Its legacy TUI preference fields
-    # are a migration source only; runtime behavior reads the canonical
-    # 'piTuiPreferences' service.
+    # Legacy Split Host config compatibility carrier: DECLARED by the bundle
+    # patch (disabled by default) so existing user profile config remains
+    # readable as a migration source, and enabled here for cold-start
+    # admission and hiding its retired Settings page. The actual private Host
+    # Runtime (Typert contribution, private services, prompt owner) is mounted
+    # directly on the official Host root Context after Loader settlement and
+    # canonical 'piTuiPreferences' migration.
 
 # ── Official Web composition (M5-W PR-A/PR-B/PR-C, PR-A profile-writable) ──
 # The complete Browser Web roster is declared in the BUNDLE
@@ -2338,10 +2334,13 @@ export async function runLocalHostEntry(options: LocalHostEntryOptions): Promise
 async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwner: HostScratchOwner): Promise<void> {
   const dsh = await loadOfficialDsh(options.dshAnchor)
   const dshHome = dsh.resolveDshHome()
+  const installedPackageRoot = installedPackageRootFromEntry(
+    process.argv[1] === undefined ? import.meta.url : pathToFileURL(process.argv[1]).href,
+  )
   const scope = scopeFromInstalledProfile({
     dshHome,
     profileDir: dsh.resolveProfileDir(options.profile, dshHome),
-    packageRoot: installedPackageRootFromEntry(process.argv[1] === undefined ? import.meta.url : pathToFileURL(process.argv[1]).href),
+    packageRoot: installedPackageRoot,
     dshVersion: readInstalledDshVersion(options.dshAnchor),
   })
   scratchOwner.scopeDir = scope.dir
@@ -2412,13 +2411,20 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       writeEntryRecord({
         m4a0: 'profile-booted', processRole: 'host', pid: process.pid, phase: 'profile-booted',
       })
-      const { settleHostEntries, collectHostEntryStatus } = await import('./host-bootstrap.ts')
+      const {
+        assertHostRuntimeColdAdmission,
+        collectHostEntryStatus,
+        settleHostEntries,
+        verifyRootRuntimeOwner,
+      } = await import('./host-bootstrap.ts')
       await settleHostEntries(handle.ctx)
+      assertHostRuntimeColdAdmission(handle.ctx)
       // M6 PR-A: the HOST-OWNED canonical TUI preference migration. It runs
       // after the profile settled (the canonical row and ConfigEditor exist)
-      // and BEFORE the Web/ACP startup preferences or Ready publication, so no
-      // Host business can read an unmigrated preference and a failed migration
-      // never publishes Ready. A Split Client never runs this barrier.
+      // and BEFORE the root-owned Host Runtime, Web/ACP startup preferences or
+      // Ready publication, so no Host business can read an unmigrated
+      // preference and a failed migration never publishes Ready. A Split Client
+      // never runs this barrier.
       const settled = handle
       if (settled === undefined) throw new Error('local host entry: the profile handle disappeared before migration')
       const profileContext = settled.ctx.get('profileContext') as {
@@ -2450,10 +2456,47 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
         },
         diag: createEntryDiag('host'),
       })
+      if (handle.ctx.reflect.get('piTuiPreferences') === undefined) {
+        throw new Error('local host entry: the canonical "pi-tui-preferences" provider is not live after migration')
+      }
+      const loader = handle.ctx.reflect.get('loader') as {
+        import(specifier: string): Promise<unknown>
+        unwrapExports(exports: unknown): unknown
+      } | undefined
+      if (loader === undefined || typeof loader.import !== 'function' || typeof loader.unwrapExports !== 'function') {
+        throw new Error('local host entry: the official Loader service is unavailable for root runtime mount')
+      }
+      const ownerModuleUrl = pathToFileURL(join(installedPackageRoot, 'dist', 'host-runtime-owner.mjs')).href
+      const ownerNamespace = await loader.import(ownerModuleUrl)
+      const ownerPlugin = loader.unwrapExports(ownerNamespace) as {
+        readonly name?: unknown
+        readonly apply?: unknown
+      } | undefined
+      if (
+        ownerPlugin === undefined
+        || ownerPlugin === null
+        || typeof ownerPlugin !== 'object'
+        || ownerPlugin.name !== 'pi-tui-host-runtime-owner'
+        || typeof ownerPlugin.apply !== 'function'
+      ) {
+        throw new Error('local host entry: invalid root-owned pi-tui-host-runtime-owner plugin module')
+      }
+      const ownerFiber = await (handle.ctx as unknown as {
+        readonly root: {
+          plugin(plugin: unknown): PromiseLike<RootRuntimeOwnerFacts['fiber']> & RootRuntimeOwnerFacts['fiber']
+        }
+      }).root.plugin(ownerPlugin)
+      const rootRuntimeOwner: RootRuntimeOwnerFacts = { fiber: ownerFiber, plugin: ownerPlugin }
+      verifyRootRuntimeOwner(handle.ctx, rootRuntimeOwner)
       // M5-W PR-C: the profile-owned Web startup preference is consumed HERE —
-      // after the profile settled, before the readiness audit and Ready.
+      // after the profile settled and root runtime mounted, before the
+      // readiness audit and Ready.
       await applyWebStartupPreference(handle.ctx)
-      const status = collectHostEntryStatus(handle.ctx, { profile: options.profile, processStartIdentity })
+      const status = collectHostEntryStatus(
+        handle.ctx,
+        { profile: options.profile, processStartIdentity },
+        rootRuntimeOwner,
+      )
       // R1: signal admission is process-lifetime and precedes the discoverable
       // registry. A signal inside the publication gap becomes ONE pending stop
       // intent; it cannot default-terminate the process and cannot create a
@@ -2699,7 +2742,11 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
           writeEntryRecord({
             m4a0: 'status',
             ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
-            ...collectHostEntryStatus(handle!.ctx, { profile: options.profile, processStartIdentity }),
+            ...collectHostEntryStatus(
+              handle!.ctx,
+              { profile: options.profile, processStartIdentity },
+              rootRuntimeOwner,
+            ),
             localHost: publishedHost.identity,
           })
           return false

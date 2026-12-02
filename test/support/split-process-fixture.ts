@@ -2359,23 +2359,36 @@ export async function keepAndDisconnect(client: SplitProcessClient, label: strin
 export const PROTECTED_OWNER_KEYS = [
   'connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController',
   'sessionController', 'fileUpload', 'settingsController', 'typertGateway',
-  'jobController', 'piTuiHostRuntime', 'cordisInspectProviders',
+  'jobController', 'cordisInspectProviders',
 ] as const
 
 export function protectedOwnerFingerprint(status: Record<string, any>): string {
   const owners = status.ownerEntries ?? {}
   const entries = status.entries ?? []
-  return JSON.stringify(PROTECTED_OWNER_KEYS.map(key => {
-    const ownerIds = owners[key]
-    if (!Array.isArray(ownerIds) || ownerIds.length === 0) {
-      throw new Error(`the Host exposes no protected owner ${key}`)
-    }
-    const live = ownerIds.map((id: unknown) => entries.find((entry: Record<string, any>) => entry.id === id))
-    if (live.some(entry => entry === undefined) || live.some(entry => !Number.isInteger(entry.fiberUid))) {
-      throw new Error(`the protected owner ${key} has no live entry with a fiber UID`)
-    }
-    return [key, ownerIds, live.map(entry => entry.fiberUid)]
-  }))
+  const rootRuntimeOwner = status.rootRuntimeOwner
+  if (
+    rootRuntimeOwner === null
+    || typeof rootRuntimeOwner !== 'object'
+    || rootRuntimeOwner.state !== 'active'
+    || !Number.isInteger(rootRuntimeOwner.fiberUid)
+    || !Number.isInteger(rootRuntimeOwner.parentFiberUid)
+  ) {
+    throw new Error(`the Host exposes no active rootRuntimeOwner (${JSON.stringify(rootRuntimeOwner)})`)
+  }
+  return JSON.stringify([
+    ...PROTECTED_OWNER_KEYS.map(key => {
+      const ownerIds = owners[key]
+      if (!Array.isArray(ownerIds) || ownerIds.length === 0) {
+        throw new Error(`the Host exposes no protected owner ${key}`)
+      }
+      const live = ownerIds.map((id: unknown) => entries.find((entry: Record<string, any>) => entry.id === id))
+      if (live.some(entry => entry === undefined) || live.some(entry => !Number.isInteger(entry.fiberUid))) {
+        throw new Error(`the protected owner ${key} has no live entry with a fiber UID`)
+      }
+      return [key, ownerIds, live.map(entry => entry.fiberUid)]
+    }),
+    ['rootRuntimeOwner', rootRuntimeOwner.fiberUid, rootRuntimeOwner.parentFiberUid],
+  ])
 }
 
 export type { SessionEvent }

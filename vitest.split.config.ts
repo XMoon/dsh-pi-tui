@@ -65,6 +65,7 @@ export default defineConfig({
           include: [
             'test/integration/split-upgrade/client-reload.vitest.ts',
             'test/integration/split-upgrade/cross-build-compatibility.vitest.ts',
+            'test/integration/split-upgrade/active-profile-host-upgrade.vitest.ts',
           ],
           environment: 'node',
           pool: 'forks',
