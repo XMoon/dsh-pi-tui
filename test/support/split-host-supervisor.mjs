@@ -120,6 +120,21 @@ let publicLaunchSequence = 0
  * second Host authority.
  */
 const publicHosts = []
+/**
+ * Headless independent-daemon CLI producers. Each row is registered before the
+ * real CLI spawn, observed for its direct detached Host child while the parent
+ * is alive, and settled through this same owner (never a second discovery
+ * fallback). A producer is not a PTY launch: there is no shell/Client row.
+ */
+const independentDaemonProducers = []
+let independentDaemonProducerSequence = 0
+let independentDaemonSceneMode
+let independentDaemonFixtureFacts
+/** The ONE real profile-scoped admin seat held for the BUSY negative control. */
+let independentAdminSeat
+const INDEPENDENT_ADMIN_SEAT_PREFIX = '\0dsh-pi-tui-admin-'
+const INDEPENDENT_DAEMON_VERBS = new Set(['status', 'start', 'stop', 'restart', 'logs', 'uninstall'])
+const INDEPENDENT_DAEMON_BACKENDS = new Set(['omitted', 'direct', 'daemon', 'wire-local'])
 /** The one in-flight two-cold batch, or undefined outside it. */
 let publicActivePair
 /**
@@ -191,6 +206,9 @@ let isPublicObservationPlatformSupported
 let publicObservation
 let inspectInstalledProfileScope
 let materializeBuild
+let bindProcessSeat
+let bindDarwinKernelSeat
+let darwinHostProfileSeatDir
 let createSplitTerminal
 let readOfficialClientRecords
 let waitForTerminalExit
@@ -287,7 +305,11 @@ process.on('message', message => {
     // A late message racing the close is an expected drop, not a quiescence
     // failure; never overwrite the terminal receipt with NOT_QUIESCED for it.
     if (lifecycleClosed) return
-    writeReceipt({ phase: 'NOT_QUIESCED', errorName: boundedError(error) })
+    writeReceipt({
+      phase: 'NOT_QUIESCED',
+      errorName: boundedError(error),
+      errorDetail: redactText(boundedErrorText(error)).slice(0, 600),
+    })
   })
 })
 
@@ -329,7 +351,11 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 }
 
 process.on('uncaughtException', error => {
-  writeReceipt({ phase: 'NOT_QUIESCED', errorName: boundedError(error) })
+  writeReceipt({
+    phase: 'NOT_QUIESCED',
+    errorName: boundedError(error),
+    errorDetail: redactText(boundedErrorText(error)).slice(0, 600),
+  })
   lifecycleClosed = true
   const settle = cleanupPromise !== undefined
     ? cleanupPromise
@@ -384,6 +410,9 @@ const modulesReady = Promise.all([
   isPublicObservationPlatformSupported = publicObservation.isPublicObservationPlatformSupported
   inspectInstalledProfileScope = localScope.inspectInstalledProfileScope
   materializeBuild = localScope.materializeBuild
+  bindProcessSeat = localScope.bindProcessSeat
+  bindDarwinKernelSeat = localScope.bindDarwinKernelSeat
+  darwinHostProfileSeatDir = localScope.darwinHostProfileSeatDir
   createSplitTerminal = processClient.createSplitTerminal
   readOfficialClientRecords = processClient.readOfficialClientRecords
   waitForTerminalExit = processClient.waitForTerminalExit
@@ -2955,6 +2984,19 @@ async function cleanup(reason, options = {}) {
       await processProbeHold('finalize-compensation-started', { liveClients, liveHelpers }, { continueAfterKill: true })
     }
     try {
+      // The test-only admin seat is a real kernel claim; release it through its
+      // disposable production handle before any seat/root terminal proof.
+      if (independentAdminSeat !== undefined) {
+        const held = independentAdminSeat
+        try {
+          await held.seat.close()
+          if (independentAdminSeat === held) independentAdminSeat = undefined
+        } catch (error) {
+          clean = false
+          appendNote('independent-admin-seat-release-failed', { reason: boundedErrorText(error) })
+        }
+        syncIndependentDaemonReceipt()
+      }
       // The one-shot qualification Client is a Supervisor-owned process group:
       // reclaim it BEFORE the Host generations and before the scene root.
       await terminateQualificationClient(reason)
@@ -2964,6 +3006,20 @@ async function cleanup(reason, options = {}) {
           // A failed G1 join is a NOT_QUIESCED result. Do not run generic
           // destructive cleanup against the same unjoined owner.
           throw new Error(`the G1 cleanup settlement is not clean: ${JSON.stringify(authorityCleanup.blocking)}`)
+        }
+        // A headless daemon producer registered a real spawn and, while its
+        // CLI parent is alive, may still be observing the direct Host child.
+        // Join that same settlement owner BEFORE the generic helper
+        // termination; a captured Host row remains reclaimable afterwards.
+        if (independentDaemonProducers.length > 0) {
+          try {
+            await settleIndependentDaemonHandlers(`cleanup:${reason}`)
+          } catch (error) {
+            clean = false
+            appendNote('independent-daemon-producer-join-failed', {
+              reason: boundedErrorText(error),
+            })
+          }
         }
         // Generic reclaim for every process Scene, including Scenes with no
         // G1 producer. The per-handle termination promise makes this
@@ -4108,6 +4164,15 @@ async function handleBootstrapProcess(message) {
     throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS requires the expected candidate SHA256')
   }
   const tmpBase = validateTmpBase(message.tmpBase)
+  if (message.independentDaemon !== undefined
+    && message.independentDaemon !== 'plain'
+    && message.independentDaemon !== 'held-work') {
+    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS independentDaemon must be plain or held-work')
+  }
+  if (message.independentDaemon !== undefined && message.browser === true) {
+    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS independentDaemon and browser are mutually exclusive')
+  }
+  independentDaemonSceneMode = message.independentDaemon
   if (message.browser !== undefined && message.browser !== true) {
     throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS browser intent must be omitted or true')
   }
@@ -4209,6 +4274,9 @@ async function handleBootstrapProcess(message) {
     }
     processScope = scope
     scene = { kind: 'process', workDir: root, installation, installFacts, scope }
+    if (independentDaemonSceneMode === 'held-work') {
+      independentDaemonFixtureFacts = prepareIndependentDaemonHeldWork(root, installation)
+    }
     installInProgress = false
     writeReceipt({
       phase: 'INSTALL_COMPLETE',
@@ -4270,6 +4338,12 @@ async function handleBootstrapProcess(message) {
       hostSeat: hostSeatDescriptor(scope.scopeId),
       qualificationSeat: qualificationSeatDescriptor(scope.scopeId, installation.dshHome),
     },
+    ...(independentDaemonSceneMode === undefined ? {} : {
+      independentDaemon: {
+        mode: independentDaemonSceneMode,
+        ...(independentDaemonFixtureFacts ?? {}),
+      },
+    }),
   }
 }
 
@@ -5598,6 +5672,7 @@ async function handleSetExtensionFixtureBytes(message) {
 }
 
 async function handleStartHost(message) {
+  assertNoIndependentDaemonMode('START_HOST')
   if (scene === undefined) throw new Error('START_HOST: no scene')
   if (nativeRuntime?.reservation !== undefined) {
     throw new Error('START_HOST: a native managed service owns this Scene; use runProfileDaemon')
@@ -8219,6 +8294,7 @@ async function handleWorkspaceCreate(message) {
 }
 
 async function handleStartProcessClient(message) {
+  assertNoIndependentDaemonMode('START_PROCESS_CLIENT')
   requireProcessScene('START_PROCESS_CLIENT')
   assertLifecycleOpen('START_PROCESS_CLIENT')
   assertNoBootstrapCliPatch('START_PROCESS_CLIENT')
@@ -9980,6 +10056,12 @@ function publicLaunchById(launchId, label) {
   return handle
 }
 
+/** The ONE producer that owns a captured public Host row (PTY or headless). */
+function publicAttemptOwner(host) {
+  return publicLaunches.find(candidate => candidate.launchId === host.attemptByLaunchId)
+    ?? independentDaemonProducers.find(candidate => candidate.producerId === host.attemptByLaunchId)
+}
+
 function publicDaemonHostFacts(host) {
   return {
     pid: host.pid,
@@ -10000,6 +10082,7 @@ function publicDaemonHostFacts(host) {
     officialAnchor: host.officialAnchor ?? null,
     reservedProfile: host.reservedProfile,
     registeredAt: host.registeredAt,
+    authenticatedAt: host.authenticatedAt ?? null,
     attemptByLaunchId: host.attemptByLaunchId ?? null,
     published: host.published === true,
     winner: host.winner === true,
@@ -10568,7 +10651,13 @@ async function waitForPublicHostRegistry(handle, timeoutMs = 180_000) {
  * receipt. A transient route failure while the Host is still booting is retried
  * within the one bounded window; a dead/mismatched Host fails closed.
  */
-async function waitForPublicHostAuthentication(handle, registry, launch, timeoutMs = 120_000, options = {}) {
+/**
+ * The PTY-free core authentication poll: real `/connect` Cookie exchange and
+ * Owner identity route, with the caller's real producer terminal source. A
+ * headless producer passes no `producerState` because its CLI may legitimately
+ * finish while the already-captured detached Host authenticates.
+ */
+async function authenticatePublicHost(handle, registry, launch, timeoutMs = 120_000, options = {}) {
   const started = Date.now()
   let lastError
   for (;;) {
@@ -10581,10 +10670,11 @@ async function waitForPublicHostAuthentication(handle, registry, launch, timeout
       return { identity: response.identity, authenticatedAt: now() }
     } catch (error) {
       lastError = error
-      const state = await withProcessNativeOperation('public-daemon-auth-state', handle.launchId,
-        () => handle.terminal.state()).catch(() => undefined)
-      if (state !== undefined && state.exited !== null) {
-        throw new Error(`the public CLI exited during Host authentication (exit=${JSON.stringify({ code: state.exited, signal: state.exit_signal ?? null })})`)
+      if (options.producerState !== undefined) {
+        const state = await options.producerState()
+        if (state !== undefined && state.exited !== null && state.exited !== undefined) {
+          throw new Error(`${handle.label}: the public CLI exited during Host authentication (exit=${JSON.stringify(state.exited)})`)
+        }
       }
       if (Date.now() - started >= timeoutMs) {
         throw new Error(`public Host authentication did not settle within ${String(timeoutMs)}ms: ${boundedError(lastError)}`)
@@ -10592,6 +10682,19 @@ async function waitForPublicHostAuthentication(handle, registry, launch, timeout
       await sleep(100)
     }
   }
+}
+
+async function waitForPublicHostAuthentication(handle, registry, launch, timeoutMs = 120_000, options = {}) {
+  return await authenticatePublicHost(handle, registry, launch, timeoutMs, {
+    ...options,
+    producerState: async () => {
+      if (handle.terminal === undefined) return { exited: null }
+      const state = await withProcessNativeOperation('public-daemon-auth-state', handle.launchId,
+        () => handle.terminal.state()).catch(() => undefined)
+      if (state === undefined || state.exited === null) return { exited: null }
+      return { exited: { code: state.exited, signal: state.exit_signal ?? null } }
+    },
+  })
 }
 
 /** Apply the existing offline-LLM stub to the disposable profile's own patch layer. */
@@ -11036,6 +11139,7 @@ async function settlePublicPairLosers(pair) {
 }
 
 async function handleStartPublicDaemonColdPair(message) {
+  assertNoIndependentDaemonMode('START_PUBLIC_DAEMON_COLD_PAIR')
   requireProcessScene('START_PUBLIC_DAEMON_COLD_PAIR')
   assertLifecycleOpen('START_PUBLIC_DAEMON_COLD_PAIR')
   requirePublicObservation('START_PUBLIC_DAEMON_COLD_PAIR')
@@ -11112,6 +11216,7 @@ async function handleStartPublicDaemonColdPair(message) {
 }
 
 async function startPublicLaunch(message, pair) {
+  assertNoIndependentDaemonMode('START_PUBLIC_DAEMON')
   requireProcessScene('START_PUBLIC_DAEMON')
   assertLifecycleOpen('START_PUBLIC_DAEMON')
   requirePublicObservation('START_PUBLIC_DAEMON')
@@ -11957,6 +12062,705 @@ async function handlePublicDaemonStatus(message) {
   }
 }
 
+/**
+ * The fixed held-work profile row is the REAL legacy daemon workload fixture,
+ * copied into this Scene's private profile. Its proof/marker paths are
+ * Scene-private and its model route keeps the delivered default
+ * `c1-qualification/c1`; no production hook or extra Agent scheduler exists.
+ */
+function prepareIndependentDaemonHeldWork(root, installation) {
+  // The public management CLI also boots the profile. The legacy workload row
+  // must therefore run only in the real Host entry, never in the short-lived
+  // CLI supervisor: the wrapper is a fixture activation guard, not a product
+  // hook, and the legacy fixture bytes stay untouched.
+  const legacyPath = join(installation.profileDir, 'independent-daemon-inflight-work.legacy.mjs')
+  copySceneFixture('scripts/fixtures/daemon-control-inflight-work.mjs', legacyPath)
+  const fixturePath = join(installation.profileDir, 'independent-daemon-inflight-work.mjs')
+  writeFileSync(fixturePath, `import { basename } from 'node:path'
+import { apply as applyLegacy } from './independent-daemon-inflight-work.legacy.mjs'
+
+export const name = 'independent-daemon-inflight-work'
+export const inject = ['llm', 'agents', 'tools']
+
+/** Only the real Host entry activates this fixture, never the management CLI. */
+export function apply(ctx, config) {
+  if (basename(process.argv[1] ?? '') !== 'local-host.mjs') return
+  return applyLegacy(ctx, config)
+}
+`, { mode: 0o600, flag: 'wx' })
+  const proofPath = join(root, 'independent-daemon-inflight.proof.jsonl')
+  writeFileSync(proofPath, '', { mode: 0o600, flag: 'wx' })
+  const markerPath = join(root, 'independent-daemon-inflight.marker')
+  const sessionId = `independent-daemon-inflight-${String(process.pid)}-${String(Date.now())}`
+  const patchPath = join(installation.profileDir, 'cordis.patch.yml')
+  const patch = [
+    '- insert:',
+    '    - id: independent-daemon-inflight-work',
+    `      name: '${pathToFileURL(fixturePath).href}'`,
+    '      inject: [llm, agents, tools]',
+    '      config:',
+    `        proofPath: '${proofPath}'`,
+    `        sessionId: '${sessionId}'`,
+    `        markerPath: '${markerPath}'`,
+    `        cwd: '${installation.profileDir}'`,
+    '- id: agent-default-model',
+    '  config:',
+    '    provider: c1-qualification',
+    '    model: c1',
+    '',
+  ].join('\n')
+  atomicReplaceFile(patchPath, Buffer.from(patch), 0o600, 'independent daemon held-work profile patch')
+  return { fixturePath, proofPath, markerPath, sessionId }
+}
+
+/** The receipt projection of the headless producers and their admin hold. */
+function syncIndependentDaemonReceipt(update = {}) {
+  writeReceipt({
+    publicHosts: publicHosts.map(publicDaemonHostFacts),
+    independentDaemon: {
+      mode: independentDaemonSceneMode ?? null,
+      fixtures: independentDaemonFixtureFacts ?? null,
+      adminSeatHeld: independentAdminSeat !== undefined,
+      producers: independentDaemonProducers.map(producer => ({
+        producerId: producer.producerId,
+        label: producer.label,
+        verb: producer.verb,
+        registeredAt: producer.registeredAt,
+        spawnedAt: producer.spawnedAt ?? null,
+        settled: producer.settled === true,
+        helper: producer.helper === undefined ? null : publicEntryFacts(producer.helper),
+        host: producer.hostCandidate === undefined ? null : publicDaemonHostFacts(producer.hostCandidate),
+        previousHost: producer.previousHost === undefined ? null : publicDaemonHostFacts(producer.previousHost),
+        command: producer.command === undefined ? null : {
+          exit: producer.command.exit,
+          stdoutBytes: producer.command.stdoutBytes,
+          stderrBytes: producer.command.stderrBytes,
+          truncated: producer.command.truncated,
+        },
+      })),
+    },
+    ...update,
+  })
+}
+
+function assertIndependentDaemonScene(label) {
+  if (scene?.kind !== 'process') {
+    throw new Error(`${label}: the independent daemon operation requires a process Scene`)
+  }
+  if (independentDaemonSceneMode === undefined) {
+    throw new Error(`${label}: the Scene was not bootstrapped with independentDaemon`)
+  }
+}
+
+function assertNoIndependentDaemonMode(label) {
+  if (independentDaemonSceneMode !== undefined) {
+    throw new Error(`${label}: a Scene bootstrapped for independent daemon operations cannot start another producer path`)
+  }
+}
+
+/** The current scope's real read-only service/seat/material facts. */
+function independentDaemonScopeFacts() {
+  const service = inspectPublicProfileService('pi-tui', processScope.scopeId)
+  return {
+    scopeId: processScope.scopeId,
+    registry: publicPathPresence(join(processScope.dir, 'instance.json'), 'independent daemon registry'),
+    launch: publicPathPresence(join(processScope.dir, 'launch.json'), 'independent daemon launch'),
+    service: service.kind,
+    manager: service.manager,
+    unit: service.unitName ?? service.label ?? null,
+    liveHosts: livePublicHostPids().map(host => ({ pid: host.pid, birth: host.birth })),
+    adminSeatHeld: independentAdminSeat !== undefined,
+  }
+}
+
+function validateIndependentDaemonInput(message) {
+  const verb = message.verb
+  if (!INDEPENDENT_DAEMON_VERBS.has(verb)) {
+    throw new Error(`INPUT_UNQUALIFIED: INDEPENDENT_DAEMON verb must be one of ${[...INDEPENDENT_DAEMON_VERBS].join(', ')}`)
+  }
+  const label = message.label ?? verb
+  if (typeof label !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u.test(label)) {
+    throw new Error('INPUT_UNQUALIFIED: INDEPENDENT_DAEMON label must be a path-safe lowercase component')
+  }
+  if (message.backend !== undefined && !INDEPENDENT_DAEMON_BACKENDS.has(message.backend)) {
+    throw new Error('INPUT_UNQUALIFIED: INDEPENDENT_DAEMON backend must be omitted, direct, daemon or wire-local')
+  }
+  if (message.backend !== undefined && verb !== 'status') {
+    throw new Error('INPUT_UNQUALIFIED: only daemon status accepts a backend override')
+  }
+  if (message.lines !== undefined) {
+    if (verb !== 'logs') throw new Error('INPUT_UNQUALIFIED: only daemon logs accepts a lines bound')
+    if (!Number.isInteger(message.lines) || message.lines < 1 || message.lines > 1000) {
+      throw new Error('INPUT_UNQUALIFIED: daemon logs lines must be an integer in 1..1000')
+    }
+  }
+  return {
+    verb,
+    label,
+    backend: verb === 'status' ? (message.backend ?? 'omitted') : undefined,
+    lines: verb === 'logs' ? message.lines : undefined,
+  }
+}
+
+function beginIndependentDaemonProducer(label, verb) {
+  const producer = {
+    producerId: `independent-daemon-${String(++independentDaemonProducerSequence)}-${String(Date.now().toString(36))}`,
+    launchId: undefined,
+    profile: 'pi-tui',
+    pair: undefined,
+    label,
+    verb,
+    registeredAt: now(),
+    spawnedAt: undefined,
+    helper: undefined,
+    hostCandidate: undefined,
+    previousHost: undefined,
+    command: undefined,
+    settled: false,
+    settlement: Promise.withResolvers(),
+  }
+  producer.launchId = producer.producerId
+  independentDaemonProducers.push(producer)
+  syncIndependentDaemonReceipt()
+  return producer
+}
+
+function independentDaemonArgv(verb, lines) {
+  const argv = ['--profile', 'pi-tui', 'daemon', verb]
+  if (verb === 'logs' && lines !== undefined) argv.push('--lines', String(lines))
+  return argv
+}
+
+function spawnIndependentDaemonProducer(producer, backend) {
+  assertLifecycleOpen(`${producer.label} independent daemon producer`)
+  const env = { ...scene.installation.env }
+  if (backend !== undefined && backend !== 'omitted') env.DSH_PI_TUI_BACKEND = backend
+  const sponsored = spawnTrackedOnce(
+    scene.installation.dshInvocation,
+    independentDaemonArgv(producer.verb, producer.lines),
+    scene.installation.profileDir,
+    env,
+    `${producer.label} independent daemon ${producer.verb}`,
+    180_000,
+    { kind: 'independent-daemon-cli', captureStreams: true },
+  )
+  producer.helper = sponsored.handle
+  producer.spawnedAt = now()
+  syncIndependentDaemonReceipt()
+  return sponsored
+}
+
+/**
+ * Observe the direct detached Host child while its real CLI parent is still
+ * alive. The parent edge is the authority; a reparented/timed-out spawn is
+ * `undefined`, never a guessed Host.
+ */
+async function waitForIndependentDaemonHost(producer, timeoutMs = 120_000) {
+  const started = Date.now()
+  let lastUnknown = []
+  for (;;) {
+    const scan = scanPublicProcessTree(producer.helper.child.pid, 'local-host.mjs', `${producer.label} Host`, {
+      expectedEntry: publicInstalledEntry('local-host.mjs'),
+      receiptEntry: 'local-host.mjs',
+      profile: producer.profile,
+      parentPid: producer.helper.child.pid,
+      parentBirth: producer.helper.birth,
+      tty: { kind: 'detached' },
+      groupLeader: true,
+      forbidEnv: ['DSH_PI_TUI_BACKEND'],
+    })
+    if (scan.kind === 'found') return scan.process
+    if (scan.kind === 'none') lastUnknown = scan.unknown
+    else lastUnknown = [{ code: scan.code ?? 'unknown', detail: scan.detail ?? null }]
+    if (producer.helper.exited) return undefined
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${producer.label}: no direct local-host.mjs child appeared within ${String(timeoutMs)}ms${lastUnknown.length === 0 ? '' : `; unresolved reads: ${JSON.stringify(lastUnknown)}`}`)
+    }
+    await sleep(20)
+  }
+}
+
+/** Wait for the captured Host's exact published registry/launch material. */
+async function waitForIndependentDaemonHostMaterial(producer, timeoutMs = 180_000) {
+  const host = producer.hostCandidate
+  const registryPath = join(processScope.dir, 'instance.json')
+  const launchPath = join(processScope.dir, 'launch.json')
+  const started = Date.now()
+  let lastError
+  for (;;) {
+    if (publicPathPresence(registryPath, `${producer.label} registry`) === 'present'
+      && publicPathPresence(launchPath, `${producer.label} launch`) === 'present') {
+      try {
+        const files = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
+        if (files.registryMode !== 0o600 || files.launchMode !== 0o600) {
+          throw new Error(`the Host material is not 0600 (${String(files.registryMode)}/${String(files.launchMode)})`)
+        }
+        assertPublicHostRecord(host, files.registry, files.launch)
+        assertPublishedHostMatchesKernel(files.registry, `${producer.label} published Host`)
+        return files
+      } catch (error) {
+        lastError = error
+      }
+    }
+    if (producer.helper.exited && producer.helper.exitResult?.code !== 0) {
+      throw new Error(`${producer.label}: the CLI exited ${JSON.stringify(producer.helper.exitResult)} before publishing the Host material${lastError === undefined ? '' : `: ${boundedError(lastError)}`}`)
+    }
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${producer.label}: the Host published no usable registry/launch material within ${String(timeoutMs)}ms${lastError === undefined ? '' : `: ${boundedError(lastError)}`}`)
+    }
+    await sleep(50)
+  }
+}
+
+function commitIndependentDaemonHost(producer, files) {
+  const host = producer.hostCandidate
+  const registry = files.registry
+  host.instanceId = registry.instanceId
+  host.origin = registry.origin
+  host.protocol = registry.protocol
+  host.buildId = registry.buildId
+  host.bundleVersion = registry.bundleVersion
+  host.dshVersion = registry.dshVersion
+  host.schema = registry.schema
+  host.registryPath = files.registryPath
+  host.launchPath = files.launchPath
+  host.published = true
+  host.winner = true
+  syncIndependentDaemonReceipt()
+  return host
+}
+
+/** The one authenticated current Host of this Scene, or a real refusal. */
+function requireIndependentDaemonHost(reason) {
+  const candidates = publicHosts.filter(host => host.reclaimed !== true
+    && host.winner === true
+    && host.instanceId !== undefined
+    && host.authenticatedAt !== undefined)
+  if (candidates.length !== 1) {
+    throw new Error(`${reason}: expected exactly one authenticated independent Host, found ${String(candidates.length)}`)
+  }
+  const host = candidates[0]
+  if (publicIdentityState({ pid: host.pid, birth: host.birth, entry: 'local-host.mjs' }) !== 'alive') {
+    throw new Error(`${reason}: the recorded independent Host is not the live kernel process`)
+  }
+  return host
+}
+
+/** A read-only owned registration assertion used before start/restart/stop. */
+async function assertIndependentDaemonHostCurrent(host, reason) {
+  if (publicIdentityState({ pid: host.pid, birth: host.birth, entry: 'local-host.mjs' }) !== 'alive') {
+    throw new Error(`${reason}: the independent Host is not the live kernel process`)
+  }
+  const files = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
+  if (files.registryMode !== 0o600 || files.launchMode !== 0o600) {
+    throw new Error(`${reason}: the independent Host material is not 0600`)
+  }
+  assertPublicHostRecord(host, files.registry, files.launch)
+  assertPublishedHostMatchesKernel(files.registry, reason)
+  const authentication = await waitForPublicHostAuthentication(
+    { label: reason, terminal: undefined },
+    files.registry,
+    files.launch,
+    30_000,
+    { allowClosed: true },
+  )
+  if (authentication.identity === undefined || host.instanceId !== files.registry.instanceId) {
+    throw new Error(`${reason}: the current official authentication does not bind the recorded Host`)
+  }
+  assertPublicHostOwnership(host, `${reason}: post-auth`, host.birth)
+  return files
+}
+
+/**
+ * The shared destructive pre-proof: exact current material, official
+ * authentication, then the exact kernel birth and detached group. It performs
+ * no signal itself.
+ */
+async function assertPublicHostStoppable(host, reason) {
+  await bindLatePublicHostRegistry(host, reason)
+  assertPublicHostOwnership(host, `${reason}:before`)
+  const files = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
+  const owner = publicAttemptOwner(host)
+  if (owner === undefined) throw new Error(`${reason}: the public Host has no owning producer`)
+  const authentication = await waitForPublicHostAuthentication(owner, files.registry, files.launch, 30_000, { allowClosed: true })
+  if (authentication.identity === undefined || host.instanceId !== files.registry.instanceId) {
+    throw new Error(`${reason}: the current official authentication does not bind the captured Host`)
+  }
+  assertPublicHostOwnership(host, `${reason}:post-auth`, host.birth)
+  if (Number.isInteger(host.pgid)) {
+    const members = kernelGroupLiveMemberPids(processKernelReaders(), host.pgid, `${reason}: group`)
+      .filter(pid => pid !== host.pid)
+    if (members.length > 0) throw new Error(`${reason}: the Host group has live members before the signal: ${JSON.stringify(members)}`)
+  }
+}
+
+/** The ONE post-stop terminal proof shared by PTY and headless control. */
+async function assertStoppedPublicHostTerminal(host, reason) {
+  await waitForPublicHostTerminal(host, reason, 60_000)
+  if (Number.isInteger(host.pgid)) {
+    const remaining = kernelGroupLiveMemberPids(processKernelReaders(), host.pgid, `${reason} group after stop`)
+    if (remaining.length > 0) throw new Error(`${reason}: the Host group still has live members after stop: ${JSON.stringify(remaining)}`)
+  }
+  const registryPath = join(processScope.dir, 'instance.json')
+  const launchPath = join(processScope.dir, 'launch.json')
+  const registryPresence = publicPathPresence(registryPath, `${reason} registry`)
+  const launchPresence = publicPathPresence(launchPath, `${reason} launch`)
+  if (registryPresence !== 'absent' || launchPresence !== 'absent') {
+    throw new Error(`${reason}: scope material remains after product stop: registry=${registryPresence} launch=${launchPresence}`)
+  }
+  await assertSceneHostSeatFree(reason)
+  await assertClientSeatFree(scene.installation, processScope.scopeId, reason)
+}
+
+function markIndependentDaemonHostStopped(host, outcome) {
+  host.reclaimed = true
+  host.normalStop = true
+  host.stoppedAt = now()
+  host.terminalOutcome = outcome
+  syncIndependentDaemonReceipt()
+}
+
+function independentDaemonResult(producer, host, previousHost, extras = {}) {
+  return {
+    producerId: producer.producerId,
+    label: producer.label,
+    verb: producer.verb,
+    exit: producer.command.exit,
+    stdout: producer.command.stdout,
+    stderr: producer.command.stderr,
+    stdoutBytes: producer.command.stdoutBytes,
+    stderrBytes: producer.command.stderrBytes,
+    truncated: producer.command.truncated,
+    helperEntryId: producer.helper.entryId,
+    helperPid: producer.helper.child.pid ?? null,
+    helperBirth: producer.helper.birth ?? null,
+    helperFinished: producer.helper.finished === true,
+    host: host === undefined || host === null ? null : publicDaemonHostFacts(host),
+    previousHost: previousHost === undefined || previousHost === null ? null : publicDaemonHostFacts(previousHost),
+    hosts: publicHosts.map(publicDaemonHostFacts),
+    scope: independentDaemonScopeFacts(),
+    ...extras,
+  }
+}
+
+/**
+ * Run one real public management invocation through the existing tracked-helper
+ * lifecycle. start/restart additionally capture the direct detached Host child
+ * while the CLI is alive and prove its authenticated identity. The command's
+ * real exit/stdout/stderr are returned, never converted into fixture throws.
+ */
+async function runIndependentDaemonProducer(producer, backend, options = {}) {
+  const sponsored = spawnIndependentDaemonProducer(producer, backend)
+  const captureRequired = producer.verb === 'start' || producer.verb === 'restart'
+  const capturePromise = captureRequired
+    ? waitForIndependentDaemonHost(producer)
+    : Promise.resolve(undefined)
+  // Register the exact direct child while its CLI parent is still alive, before
+  // the helper terminal/finish path can fail and lose the captured row.
+  const captured = await capturePromise
+  if (captured !== undefined) {
+    producer.hostCandidate = registerPublicHostCandidate(captured, producer, 'cli-direct-child-before-registry')
+    syncIndependentDaemonReceipt()
+  }
+  const exit = await sponsored.exit
+  producer.command = {
+    exit: { code: exit.code, signal: exit.signal },
+    stdout: sponsored.output.stdout,
+    stderr: sponsored.output.stderr,
+    stdoutBytes: sponsored.output.stdout.length,
+    stderrBytes: sponsored.output.stderr.length,
+    truncated: sponsored.output.truncated,
+  }
+  await finishTrackedOnce(sponsored.handle, sponsored.output, exit, `${producer.label} independent daemon ${producer.verb}`, {
+    captureStreams: true,
+    projectStdout: () => ({ stdout: '<captured>', stderrSummary: '' }),
+  })
+  if (captureRequired && producer.hostCandidate !== undefined) {
+    const host = producer.hostCandidate
+    await processProbeHold('independent-daemon-host-captured', {
+      workerPid: receipt.worker?.pid,
+      workerPpid: receipt.worker?.ppid,
+      workerBirth: receipt.worker?.birth,
+      producerId: producer.producerId,
+      label: producer.label,
+      verb: producer.verb,
+      cliPid: producer.helper.child.pid,
+      cliBirth: producer.helper.birth,
+      hostPid: host.pid,
+      hostBirth: host.birth,
+      hostPpid: host.ppidAtCapture,
+      hostParentBirth: host.parentBirthAtCapture,
+      scopeId: processScope.scopeId,
+      registry: publicPathPresence(join(processScope.dir, 'instance.json'), 'independent daemon checkpoint registry'),
+      helperFinished: producer.helper.finished === true,
+      ackOutstanding: true,
+    })
+    const files = await waitForIndependentDaemonHostMaterial(producer)
+    const authentication = await waitForPublicHostAuthentication(producer, files.registry, files.launch, 120_000)
+    host.authenticatedAt = authentication.authenticatedAt
+    host.identity = authentication.identity
+    commitIndependentDaemonHost(producer, files)
+  }
+  if (producer.verb === 'start') {
+    if (captured !== undefined) {
+      return independentDaemonResult(producer, producer.hostCandidate)
+    }
+    if (options.race !== true) {
+      const warmHost = options.warmHost
+      if (warmHost !== undefined && exit.code === 0) {
+        await assertIndependentDaemonHostCurrent(warmHost, `${producer.label} warm reuse`)
+        return independentDaemonResult(producer, warmHost)
+      }
+      if (exit.code === 0) {
+        throw new Error(`${producer.label}: a successful cold start captured no direct Host child`)
+      }
+    }
+    return independentDaemonResult(producer, undefined)
+  }
+  if (producer.verb === 'restart') {
+    const previousHost = options.previousHost
+    if (captured === undefined) {
+      if (exit.code === 0) throw new Error(`${producer.label}: a successful restart captured no new direct Host child`)
+      return independentDaemonResult(producer, undefined, previousHost)
+    }
+    if (exit.code === 0) {
+      if (previousHost === undefined) throw new Error(`${producer.label}: restart had no previous Host to prove terminal`)
+      await waitForPublicHostTerminal(previousHost, `${producer.label} previous Host`, 60_000)
+      if (Number.isInteger(previousHost.pgid)) {
+        const remaining = kernelGroupLiveMemberPids(processKernelReaders(), previousHost.pgid, `${producer.label} previous Host group`)
+        if (remaining.length > 0) {
+          throw new Error(`${producer.label}: the replaced Host group still has live members: ${JSON.stringify(remaining)}`)
+        }
+      }
+      markIndependentDaemonHostStopped(previousHost, 'restart-stopped')
+    }
+    return independentDaemonResult(producer, producer.hostCandidate, previousHost)
+  }
+  if (producer.verb === 'stop') {
+    const host = options.host
+    if (exit.code === 0) {
+      const fields = parseDaemonStatusFields(producer.command.stdout)
+      if (fields.host !== 'stopped') {
+        throw new Error(`${producer.label}: a successful stop did not report host=stopped: ${JSON.stringify(fields)}`)
+      }
+      if (host !== undefined) {
+        await assertStoppedPublicHostTerminal(host, `${producer.label} stop`)
+        markIndependentDaemonHostStopped(host, 'public-stop')
+      }
+    }
+    return independentDaemonResult(producer, host)
+  }
+  const host = publicHosts.find(candidate => candidate.reclaimed !== true && candidate.winner === true) ?? null
+  return independentDaemonResult(producer, host)
+}
+
+async function handleIndependentDaemon(message) {
+  await modulesReady
+  assertIndependentDaemonScene('INDEPENDENT_DAEMON')
+  assertLifecycleOpen('INDEPENDENT_DAEMON')
+  const { verb, label, backend, lines } = validateIndependentDaemonInput(message)
+  if (independentDaemonProducers.some(producer => producer.settled !== true)) {
+    throw new Error('INDEPENDENT_DAEMON: another independent daemon producer is still in flight')
+  }
+  const active = publicHosts.filter(host => host.reclaimed !== true)
+  const cold = active.length === 0
+  let warmHost
+  if (verb === 'start') {
+    if (cold) {
+      await assertPublicColdStartOwnership(`${label} independent daemon start`, 'pi-tui')
+    } else {
+      warmHost = requireIndependentDaemonHost(`${label} independent daemon warm start`)
+      await assertIndependentDaemonHostCurrent(warmHost, `${label} independent daemon warm start`)
+    }
+  }
+  let previousHost
+  if (verb === 'restart') {
+    previousHost = requireIndependentDaemonHost(`${label} independent daemon restart`)
+    await assertIndependentDaemonHostCurrent(previousHost, `${label} independent daemon restart`)
+  }
+  let stopHost
+  if (verb === 'stop') {
+    const live = publicHosts.filter(host => host.reclaimed !== true
+      && host.winner === true
+      && host.authenticatedAt !== undefined)
+    if (live.length > 1) throw new Error(`${label}: more than one authenticated Host exists for stop`)
+    if (live.length === 1) {
+      stopHost = live[0]
+      await assertPublicHostStoppable(stopHost, `${label} independent daemon stop`)
+    }
+  }
+  if (verb === 'uninstall') {
+    if (!cold) warmHost = requireIndependentDaemonHost(`${label} independent daemon uninstall`)
+  }
+  const producer = beginIndependentDaemonProducer(label, verb)
+  producer.lines = lines
+  try {
+    return await runIndependentDaemonProducer(producer, backend, { cold, warmHost, previousHost, host: stopHost })
+  } catch (error) {
+    producer.failure = boundedErrorText(error)
+    throw error
+  } finally {
+    producer.settled = true
+    producer.settlement.resolve()
+    syncIndependentDaemonReceipt()
+  }
+}
+
+/**
+ * Two real CLI starts in ONE Supervisor request. They must not be serialized by
+ * a second Worker request: both children are spawned before either is awaited.
+ */
+async function handleIndependentDaemonRaceStart() {
+  await modulesReady
+  assertIndependentDaemonScene('INDEPENDENT_DAEMON_RACE_START')
+  assertLifecycleOpen('INDEPENDENT_DAEMON_RACE_START')
+  if (independentDaemonProducers.some(producer => producer.settled !== true)) {
+    throw new Error('INDEPENDENT_DAEMON_RACE_START: another producer is still in flight')
+  }
+  if (publicHosts.some(host => host.reclaimed !== true)) {
+    throw new Error('INDEPENDENT_DAEMON_RACE_START: the two-start race requires a cold Scene')
+  }
+  await assertPublicColdStartOwnership('independent daemon two-start race', 'pi-tui')
+  const left = beginIndependentDaemonProducer('race-left', 'start')
+  const right = beginIndependentDaemonProducer('race-right', 'start')
+  try {
+    const settled = await Promise.allSettled([
+      runIndependentDaemonProducer(left, undefined, { race: true }),
+      runIndependentDaemonProducer(right, undefined, { race: true }),
+    ])
+    for (const [index, outcome] of settled.entries()) {
+      if (outcome.status === 'rejected') {
+        const producer = index === 0 ? left : right
+        producer.failure = boundedErrorText(outcome.reason)
+      }
+    }
+    const failures = settled.filter(outcome => outcome.status === 'rejected')
+    if (failures.length > 0) {
+      throw new AggregateError(
+        failures.map(outcome => outcome.reason),
+        `INDEPENDENT_DAEMON_RACE_START: ${String(failures.length)} producer(s) failed`,
+      )
+    }
+    const winners = publicHosts.filter(host => host.reclaimed !== true && host.winner === true)
+    if (winners.length !== 1) {
+      throw new Error(`INDEPENDENT_DAEMON_RACE_START: expected exactly one authenticated Host, found ${String(winners.length)}`)
+    }
+    const host = winners[0]
+    if (host.authenticatedAt === undefined) {
+      throw new Error('INDEPENDENT_DAEMON_RACE_START: the race winner is not authenticated')
+    }
+    return {
+      producers: settled.map(outcome => outcome.value),
+      host: publicDaemonHostFacts(host),
+      hosts: publicHosts.map(publicDaemonHostFacts),
+      scope: independentDaemonScopeFacts(),
+    }
+  } finally {
+    for (const producer of [left, right]) {
+      producer.settled = true
+      producer.settlement.resolve()
+    }
+    syncIndependentDaemonReceipt()
+  }
+}
+
+async function handleHoldIndependentAdminSeat() {
+  await modulesReady
+  assertIndependentDaemonScene('INDEPENDENT_ADMIN_SEAT_HOLD')
+  assertLifecycleOpen('INDEPENDENT_ADMIN_SEAT_HOLD')
+  if (independentAdminSeat !== undefined) throw new Error('INDEPENDENT_ADMIN_SEAT_HOLD: the admin seat is already held')
+  if (independentDaemonProducers.some(producer => producer.settled !== true)) {
+    throw new Error('INDEPENDENT_ADMIN_SEAT_HOLD: a mutating producer is still in flight')
+  }
+  const scopeId = processScope.scopeId
+  let seat
+  if (process.platform === 'linux') {
+    seat = await bindProcessSeat(`${INDEPENDENT_ADMIN_SEAT_PREFIX}${scopeId.slice(0, 40)}`, 'DAEMON_CONTROL_BUSY')
+  } else if (process.platform === 'darwin') {
+    seat = await bindDarwinKernelSeat(darwinHostProfileSeatDir(scopeId), scopeId, 'admin', 'DAEMON_CONTROL_BUSY')
+  } else {
+    throw new Error('INDEPENDENT_ADMIN_SEAT_HOLD: the real admin seat is implemented on Linux and macOS only')
+  }
+  independentAdminSeat = { seat, scopeId, platform: process.platform }
+  syncIndependentDaemonReceipt()
+  return {
+    held: true,
+    platform: process.platform,
+    scopeId,
+    kind: process.platform === 'darwin' ? 'darwin-file' : 'linux-abstract',
+  }
+}
+
+async function handleReleaseIndependentAdminSeat() {
+  await modulesReady
+  assertIndependentDaemonScene('INDEPENDENT_ADMIN_SEAT_RELEASE')
+  if (independentAdminSeat === undefined) throw new Error('INDEPENDENT_ADMIN_SEAT_RELEASE: no admin seat is held')
+  const held = independentAdminSeat
+  await held.seat.close()
+  if (independentAdminSeat === held) independentAdminSeat = undefined
+  syncIndependentDaemonReceipt()
+  return { released: true, platform: held.platform, scopeId: held.scopeId }
+}
+
+/**
+ * Join every in-flight headless producer before the generic helper termination
+ * can drop a real parent edge. A captured Host is durable: its CLI may be
+ * terminated and joined. A producer with no captured Host keeps observing the
+ * registered spawn until the bounded window ends, then is terminated by the
+ * existing owned-entry primitive and joined.
+ */
+async function settleIndependentDaemonHandlers(reason) {
+  const problems = []
+  for (const producer of independentDaemonProducers) {
+    if (producer.settled === true) continue
+    const hasCandidate = producer.hostCandidate !== undefined
+    const joined = await Promise.race([
+      producer.settlement.promise.then(() => true),
+      sleep(hasCandidate ? 15_000 : 30_000).then(() => false),
+    ])
+    if (joined) continue
+    if (producer.helper !== undefined && producer.helper.exited !== true) {
+      try {
+        await terminateOwnedEntry(producer.helper, `${reason}: ${producer.label} CLI`)
+      } catch (error) {
+        problems.push(`${producer.label}: the CLI could not be terminated (${boundedErrorText(error)})`)
+      }
+    }
+    const joinedAfter = await Promise.race([
+      producer.settlement.promise.then(() => true),
+      sleep(TERM_GRACE_MS + KILL_GRACE_MS).then(() => false),
+    ])
+    if (!joinedAfter) problems.push(`${producer.label}: the producer settlement did not join`)
+  }
+  const known = new Set(publicHosts.map(host => `${String(host.pid)}:${host.birth}`))
+  const uncaptured = livePublicHostPids().filter(host => !known.has(`${String(host.pid)}:${host.birth}`))
+  if (uncaptured.length > 0) {
+    problems.push(`live public Host(s) exist without a captured producer edge: ${JSON.stringify(uncaptured)}`)
+  }
+  if (problems.length > 0) {
+    throw new Error(`${reason}: independent daemon producers are not joined: ${problems.join('; ')}`)
+  }
+}
+
+function auditIndependentDaemonLedger(reason) {
+  const problems = []
+  for (const producer of independentDaemonProducers) {
+    if (producer.settled !== true) problems.push(`${producer.label}: the producer is not settled`)
+    if (producer.command === undefined) problems.push(`${producer.label}: no real CLI terminal was recorded`)
+    if (producer.helper !== undefined) {
+      if (producer.helper.finished !== true) problems.push(`${producer.label}: the CLI helper is not finished`)
+      const state = publicIdentityState({
+        pid: producer.helper.child.pid,
+        birth: producer.helper.birth,
+        entry: 'installed-cli',
+      })
+      if (state === 'alive' || state === 'unknown') problems.push(`${producer.label}: the CLI helper is ${state}`)
+    }
+  }
+  if (independentAdminSeat !== undefined) problems.push('the independent admin seat is still held')
+  if (problems.length > 0) throw new Error(`${reason}: independent daemon ledger audit failed: ${problems.join('; ')}`)
+}
+
 async function handlePublicDaemonHeadless(message) {
   requireProcessScene('PUBLIC_DAEMON_HEADLESS')
   assertLifecycleOpen('PUBLIC_DAEMON_HEADLESS')
@@ -12073,6 +12877,7 @@ function registerAuthorityHelper({ entryId, kind, label, child, dir }) {
 
 /** One fixed, fully controlled native authority-control run. */
 async function handlePublicAuthorityControl(message) {
+  assertNoIndependentDaemonMode('PUBLIC_AUTHORITY_CONTROL')
   requireProcessScene('PUBLIC_AUTHORITY_CONTROL')
   assertLifecycleOpen('PUBLIC_AUTHORITY_CONTROL')
   const obs = requirePublicObservation('PUBLIC_AUTHORITY_CONTROL')
@@ -12502,19 +13307,7 @@ async function handlePublicDaemonStop(message) {
   if (!publicHostStillLive(host)) {
     throw new Error('PUBLIC_DAEMON_STOP: the captured public Host is already dead before daemon stop')
   }
-  await bindLatePublicHostRegistry(host, 'PUBLIC_DAEMON_STOP')
-  assertPublicHostOwnership(host, 'PUBLIC_DAEMON_STOP:before')
-  const stopFiles = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
-  const stopAuth = await waitForPublicHostAuthentication(handle, stopFiles.registry, stopFiles.launch, 30_000)
-  if (stopAuth.identity === undefined || host.instanceId !== stopFiles.registry.instanceId) {
-    throw new Error('PUBLIC_DAEMON_STOP: the current official authentication does not bind the captured Host')
-  }
-  assertPublicHostOwnership(host, 'PUBLIC_DAEMON_STOP:post-auth', host.birth)
-  if (Number.isInteger(host.pgid)) {
-    const members = kernelGroupLiveMemberPids(processKernelReaders(), host.pgid, 'PUBLIC_DAEMON_STOP group')
-      .filter(pid => pid !== host.pid)
-    if (members.length > 0) throw new Error(`PUBLIC_DAEMON_STOP: the Host group has live members before stop: ${JSON.stringify(members)}`)
-  }
+  await assertPublicHostStoppable(host, 'PUBLIC_DAEMON_STOP')
   assertPublicAdmissionOpen('PUBLIC_DAEMON_STOP before native stop')
   const helper = await runTrackedOnce(scene.installation.dshInvocation,
     ['--profile', handle.profile, 'daemon', 'stop'],
@@ -12529,22 +13322,7 @@ async function handlePublicDaemonStop(message) {
   if (stoppedFields.host !== 'stopped') {
     throw new Error(`PUBLIC_DAEMON_STOP: the public daemon stop did not report host=stopped: ${JSON.stringify(stoppedFields)}`)
   }
-  await waitForPublicHostTerminal(host, 'PUBLIC_DAEMON_STOP', 60_000)
-  if (Number.isInteger(host.pgid)) {
-    const remaining = kernelGroupLiveMemberPids(processKernelReaders(), host.pgid, 'PUBLIC_DAEMON_STOP group after stop')
-    if (remaining.length > 0) throw new Error(`PUBLIC_DAEMON_STOP: the Host group still has live members after stop: ${JSON.stringify(remaining)}`)
-  }
-  const registryPath = join(processScope.dir, 'instance.json')
-  const launchPath = join(processScope.dir, 'launch.json')
-  const registryPresence = publicPathPresence(registryPath, 'PUBLIC_DAEMON_STOP registry')
-  const launchPresence = publicPathPresence(launchPath, 'PUBLIC_DAEMON_STOP launch')
-  if (registryPresence !== 'absent' || launchPresence !== 'absent') {
-    // A normal product stop must leave the scope material absent. Foreign,
-    // unreadable or leftover material is not deleted to manufacture a pass.
-    throw new Error(`PUBLIC_DAEMON_STOP: scope material remains after product stop: registry=${registryPresence} launch=${launchPresence}`)
-  }
-  await assertSceneHostSeatFree('PUBLIC_DAEMON_STOP')
-  await assertClientSeatFree(scene.installation, processScope.scopeId, 'PUBLIC_DAEMON_STOP')
+  await assertStoppedPublicHostTerminal(host, 'PUBLIC_DAEMON_STOP')
   host.reclaimed = true
   host.normalStop = true
   host.stoppedAt = now()
@@ -12673,8 +13451,8 @@ async function bindLatePublicHostRegistry(host, reason, timeoutMs = 15_000) {
   }
   assertPublicHostRecord(host, registry, launch)
   assertPublishedHostMatchesKernel(registry, `${reason}: late published Host`)
-  const handle = publicLaunches.find(candidate => candidate.launchId === host.attemptByLaunchId)
-  if (handle === undefined) throw new Error(`${reason}: the late public Host has no owning launch`)
+  const handle = publicAttemptOwner(host)
+  if (handle === undefined) throw new Error(`${reason}: the late public Host has no owning producer`)
   const authentication = await waitForPublicHostAuthentication(handle, registry, launch, 120_000, { allowClosed: true })
   host.instanceId = registry.instanceId
   host.origin = registry.origin
@@ -12842,8 +13620,8 @@ async function reclaimPublicHostWithAdmission(host, reason, options = {}) {
   const foregroundLive = publicLaunches.some(handle => handle.host === host && !handle.closed)
   if (foregroundLive) throw new Error(`reclaimPublicHost:${reason}: a public foreground session is still live`)
   const freshFiles = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
-  const authHandle = publicLaunches.find(handle => handle.launchId === host.attemptByLaunchId)
-  if (authHandle === undefined) throw new Error(`reclaimPublicHost:${reason}: the published Host has no owning launch`)
+  const authHandle = publicAttemptOwner(host)
+  if (authHandle === undefined) throw new Error(`reclaimPublicHost:${reason}: the published Host has no owning producer`)
   const freshAuth = await waitForPublicHostAuthentication(authHandle, freshFiles.registry, freshFiles.launch, 30_000, { allowClosed: true })
   if (freshAuth.identity === undefined || host.instanceId !== freshFiles.registry.instanceId) {
     throw new Error(`reclaimPublicHost:${reason}: the fresh official authentication did not bind the published instance`)
@@ -12858,8 +13636,8 @@ async function reclaimPublicHostWithAdmission(host, reason, options = {}) {
     await waitForPublicHostTerminal(host, `reclaimPublicHost:${reason}`, 30_000)
   } catch (error) {
     const escalationFiles = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
-    const escalationHandle = publicLaunches.find(candidate => candidate.launchId === host.attemptByLaunchId)
-    if (escalationHandle === undefined) throw new Error(`reclaimPublicHost:${reason}: the published Host has no owning launch`)
+    const escalationHandle = publicAttemptOwner(host)
+    if (escalationHandle === undefined) throw new Error(`reclaimPublicHost:${reason}: the published Host has no owning producer`)
     const escalationAuth = await waitForPublicHostAuthentication(escalationHandle, escalationFiles.registry, escalationFiles.launch, 30_000, { allowClosed: true })
     if (escalationAuth.identity === undefined || host.instanceId !== escalationFiles.registry.instanceId) {
       throw new Error(`reclaimPublicHost:${reason}: the escalation lost current official authentication`)
@@ -13137,6 +13915,24 @@ async function handleFinalize(message) {
         preconditions.push(boundedError(error))
       }
     }
+    if (independentDaemonProducers.length > 0) {
+      try {
+        await settleIndependentDaemonHandlers('FINALIZE')
+      } catch (error) {
+        preconditions.push(boundedError(error))
+      }
+      for (const producer of independentDaemonProducers) {
+        if (producer.settled !== true) {
+          preconditions.push(`the independent daemon producer ${producer.label} is not settled`)
+        }
+        if (producer.helper !== undefined && producer.helper.finished !== true) {
+          preconditions.push(`the independent daemon producer ${producer.label} helper is not finished`)
+        }
+      }
+    }
+    if (independentAdminSeat !== undefined) {
+      preconditions.push('the independent admin seat is still held')
+    }
     for (const handle of qualificationClients) {
       if (handle.kind !== 'qualification-client') continue
       if (!handle.exited) preconditions.push(`the qualification Client ${String(handle.label)} is still live`)
@@ -13318,6 +14114,11 @@ async function handleFinalize(message) {
   }
   try {
     await auditPublicLaunchLedger('FINALIZE')
+  } catch (error) {
+    hostStopError = hostStopError ?? error
+  }
+  try {
+    auditIndependentDaemonLedger('FINALIZE')
   } catch (error) {
     hostStopError = hostStopError ?? error
   }
@@ -13853,6 +14654,7 @@ function requirePristineInstalledFacts(label) {
 }
 
 async function handleStartHostAttempts(message) {
+  assertNoIndependentDaemonMode('START_HOST_ATTEMPTS')
   requireProcessScene('START_HOST_ATTEMPTS')
   assertLifecycleOpen('START_HOST_ATTEMPTS')
   assertNoBootstrapCliPatch('START_HOST_ATTEMPTS')
@@ -14221,6 +15023,7 @@ function attachQualificationClientChild(handle, child, settleClose, stderr) {
 }
 
 async function handleStartQualificationClients(message) {
+  assertNoIndependentDaemonMode('START_QUALIFICATION_CLIENTS')
   requireProcessScene('START_QUALIFICATION_CLIENTS')
   assertLifecycleOpen('START_QUALIFICATION_CLIENTS')
   assertNoBootstrapCliPatch('START_QUALIFICATION_CLIENTS')
@@ -15160,7 +15963,7 @@ async function handleWaitEntryRecord(message) {
   return record
 }
 
-const BOOTSTRAP_CLI_MODES = new Set(['inherited-host-role', 'direct-help'])
+const BOOTSTRAP_CLI_MODES = new Set(['inherited-host-role', 'direct-help', 'daemon-launcher-missing'])
 const IDENTITY_WITNESS_KINDS = new Set(['live-non-host', 'linux-zombie'])
 
 /** Mutation admission: no live Client/helper/fallback may consume the target. */
@@ -15266,7 +16069,12 @@ function registerHelperHandle({ entryId, kind, label, child, dir, extra = {}, pr
   return handle
 }
 
-async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs, options = {}) {
+/**
+ * Spawn one installed CLI as the shared tracked-helper process. The caller can
+ * observe the helper's real child while it is alive and only then await its
+ * close: `exit` is the helper's own real settlement, never a guessed state.
+ */
+function spawnTrackedOnce(invocation, args, cwd, env, label, timeoutMs, options = {}) {
   const child = spawn(invocation[0], [...invocation.slice(1), ...args], {
     cwd,
     env,
@@ -15274,8 +16082,15 @@ async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs, opti
     detached: true,
   })
   const entryId = `installed-cli-${String(++qualificationHelperSequence)}-${String(child.pid)}-${String(Date.now())}`
-  const projected = options.projectStdout !== undefined
-  const handle = registerHelperHandle({ entryId, kind: 'bootstrap-cli', label, child, dir: cwd, projected })
+  const projected = options.projectStdout !== undefined || options.captureStreams === true
+  const handle = registerHelperHandle({
+    entryId,
+    kind: options.kind ?? 'bootstrap-cli',
+    label,
+    child,
+    dir: cwd,
+    projected,
+  })
   const output = { stdout: '', stderr: '', truncated: false }
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', chunk => {
@@ -15295,7 +16110,12 @@ async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs, opti
     }
     if (output.stderr.length < 64_000) output.stderr += chunk
   })
-  const exit = await waitForEntryClose(handle, label, timeoutMs)
+  return { handle, output, exit: waitForEntryClose(handle, label, timeoutMs) }
+}
+
+/** Finish one spawned tracked helper exactly like the historical one-shot path. */
+async function finishTrackedOnce(handle, output, exit, label, options = {}) {
+  const projected = options.projectStdout !== undefined || options.captureStreams === true
   // A credential-bearing caller projects both streams BEFORE the merged
   // rawOutput/outputText exists; unrelated callers keep the raw behavior.
   let safeStdout = output.stdout
@@ -15333,9 +16153,58 @@ async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs, opti
   return handle
 }
 
+async function runTrackedOnce(invocation, args, cwd, env, label, timeoutMs, options = {}) {
+  const sponsored = spawnTrackedOnce(invocation, args, cwd, env, label, timeoutMs, options)
+  const exit = await sponsored.exit
+  return await finishTrackedOnce(sponsored.handle, sponsored.output, exit, label, options)
+}
+
 function assertNoBootstrapCliPatch(label) {
   if (processBootstrapCliPatch !== undefined) {
     throw codedInputError('INPUT_INSTALLATION_MUTATED', `${label}: an inherited profile patch is still unresolved`)
+  }
+}
+
+/**
+ * The ONE private profile-patch transaction used by the bootstrap-CLI
+ * negative controls. Restore happens only after the spawned helper's real
+ * close + group audit; otherwise the obligation stays for joined compensation.
+ */
+async function withBootstrapCliPatch(patchBytes, label, body) {
+  const installation = scene.installation
+  const profilePatchPath = join(installation.profileDir, 'cordis.patch.yml')
+  const helpersBefore = qualificationHelpers.length
+  let primaryError
+  const previous = existsSync(profilePatchPath)
+    ? { bytes: readFileSync(profilePatchPath), mode: statSync(profilePatchPath).mode & 0o777 }
+    : undefined
+  processBootstrapCliPatch = { path: profilePatchPath, previous }
+  try {
+    atomicReplaceFile(profilePatchPath, patchBytes, 0o600, label)
+    return await body()
+  } catch (error) {
+    primaryError = error
+    throw error
+  } finally {
+    const spawned = qualificationHelpers.slice(helpersBefore)
+      .filter(handle => handle.kind === 'bootstrap-cli' || handle.kind === 'independent-daemon-cli')
+    const helper = spawned.at(-1)
+    const mayRestore = helper === undefined || helper.finished === true
+    if (mayRestore && processBootstrapCliPatch !== undefined) {
+      const patch = processBootstrapCliPatch
+      try {
+        if (patch.previous === undefined) rmSync(patch.path, { force: true })
+        else atomicReplaceFile(patch.path, patch.previous.bytes, patch.previous.mode, 'bootstrap CLI patch restore')
+        processBootstrapCliPatch = undefined
+      } catch (error) {
+        if (primaryError !== undefined) {
+          throw new AggregateError([primaryError, error], 'the bootstrap CLI failed and its private patch restore also failed')
+        }
+        throw error
+      }
+    } else if (!mayRestore) {
+      appendNote('bootstrap-cli-patch-restore-deferred', { path: profilePatchPath })
+    }
   }
 }
 
@@ -15354,15 +16223,11 @@ async function handleRunBootstrapCli(message) {
   const profilePatchPath = join(installation.profileDir, 'cordis.patch.yml')
   let response
   if (mode === 'inherited-host-role') {
+    if (independentDaemonSceneMode !== undefined) {
+      throw codedInputError('INPUT_BOOTSTRAP_CLI_MODE', 'RUN_BOOTSTRAP_CLI inherited-host-role is not available in an independent daemon Scene')
+    }
     await assertNoLiveMutationConsumers({ allowStableHost: false, label: 'RUN_BOOTSTRAP_CLI inherited-host-role' })
-    const helpersBefore = qualificationHelpers.length
-    let primaryError
-    const previous = existsSync(profilePatchPath)
-      ? { bytes: readFileSync(profilePatchPath), mode: statSync(profilePatchPath).mode & 0o777 }
-      : undefined
-    processBootstrapCliPatch = { path: profilePatchPath, previous }
-    try {
-      atomicReplaceFile(profilePatchPath, Buffer.from('- id: tui-app\n  disabled: true\n'), 0o600, 'bootstrap CLI patch write')
+    response = await withBootstrapCliPatch(Buffer.from('- id: tui-app\n  disabled: true\n'), 'bootstrap CLI patch write', async () => {
       const env = { ...installation.env, DSH_PI_TUI_ROLE: 'host' }
       delete env.DSH_PI_TUI_HOST_ENTRY
       const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui'],
@@ -15374,36 +16239,39 @@ async function handleRunBootstrapCli(message) {
       if (!markers.requiredTuiSurfaceMissing) {
         throw new Error('RUN_BOOTSTRAP_CLI: the real CLI never reported the missing required TUI surface')
       }
-      response = { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers }
-    } catch (error) {
-      primaryError = error
-      throw error
-    } finally {
-      const spawned = qualificationHelpers.slice(helpersBefore)
-        .filter(handle => handle.kind === 'bootstrap-cli')
-      const helper = spawned.at(-1)
-      // No helper was spawned: the private patch is the only effect. Once a
-      // helper exists, only its validated finished state (real close + exact
-      // group audit) permits restoration; otherwise keep the obligation for
-      // the joined compensation.
-      const mayRestore = helper === undefined || helper.finished === true
-      if (mayRestore && processBootstrapCliPatch !== undefined) {
-        const patch = processBootstrapCliPatch
-        try {
-          if (patch.previous === undefined) rmSync(patch.path, { force: true })
-          else atomicReplaceFile(patch.path, patch.previous.bytes, patch.previous.mode, 'bootstrap CLI patch restore')
-          processBootstrapCliPatch = undefined
-        } catch (error) {
-          if (primaryError !== undefined) {
-            throw new AggregateError([primaryError, error], 'the inherited CLI failed and its private patch restore also failed')
-          }
-          throw error
-        }
-      } else if (!mayRestore) {
-        appendNote('bootstrap-cli-patch-restore-deferred', { path: profilePatchPath })
-      }
+      return { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers }
+    })
+  } else if (mode === 'daemon-launcher-missing') {
+    if (independentDaemonSceneMode === undefined) {
+      throw codedInputError('INPUT_BOOTSTRAP_CLI_MODE', 'RUN_BOOTSTRAP_CLI daemon-launcher-missing requires an independentDaemon Scene')
     }
+    await assertNoLiveMutationConsumers({ allowStableHost: false, label: 'RUN_BOOTSTRAP_CLI daemon-launcher-missing' })
+    const stock = (existsSync(profilePatchPath) ? readFileSync(profilePatchPath, 'utf8') : '[]')
+      .split('\n')
+      .filter(line => line.trim() !== '[]')
+      .join('\n')
+    const patch = Buffer.from(`${stock.replace(/\s*$/u, '')}\n- id: pi-tui-daemon-launcher\n  disabled: true\n`)
+    response = await withBootstrapCliPatch(patch, 'daemon launcher missing patch write', async () => {
+      const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui', 'daemon', 'status'],
+        installation.profileDir, installation.env, 'installed daemon status without the launcher row', 120_000)
+      const markers = entryStderrMarkers(handle)
+      const text = handle.rawOutput ?? ''
+      if (handle.terminal.exit.code === 0 || handle.terminal.exit.signal !== null) {
+        throw new Error(`RUN_BOOTSTRAP_CLI: a profile without the daemon launcher row must fail status nonzero, saw ${JSON.stringify(handle.terminal.exit)}`)
+      }
+      if (!/daemon launcher row did not mount/u.test(text)) {
+        throw new Error('RUN_BOOTSTRAP_CLI: the launcher-missing failure was not the stable control-not-mounted reason')
+      }
+      const hosts = livePublicHostPids()
+      if (hosts.length > 0) {
+        throw new Error(`RUN_BOOTSTRAP_CLI: a launcher-missing management entry started a Host: ${JSON.stringify(hosts)}`)
+      }
+      return { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers: { ...markers, launcherRowMissing: true } }
+    })
   } else {
+    if (independentDaemonSceneMode !== undefined) {
+      throw codedInputError('INPUT_BOOTSTRAP_CLI_MODE', `RUN_BOOTSTRAP_CLI ${mode} is not available in an independent daemon Scene`)
+    }
     const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui', '--help'],
       installation.profileDir, installation.env, 'installed Direct help', 180_000)
     if (handle.terminal.exit.code !== 0 || handle.terminal.exit.signal !== null) {
@@ -16366,6 +17234,26 @@ async function dispatch(message) {
       }
       case 'PUBLIC_DAEMON_STOP': {
         const payload = await handlePublicDaemonStop(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'INDEPENDENT_DAEMON': {
+        const payload = await handleIndependentDaemon(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'INDEPENDENT_DAEMON_RACE_START': {
+        const payload = await handleIndependentDaemonRaceStart()
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'INDEPENDENT_ADMIN_SEAT_HOLD': {
+        const payload = await handleHoldIndependentAdminSeat()
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'INDEPENDENT_ADMIN_SEAT_RELEASE': {
+        const payload = await handleReleaseIndependentAdminSeat()
         if (requestId !== undefined) reply(requestId, payload)
         break
       }

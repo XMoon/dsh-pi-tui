@@ -16,7 +16,7 @@
  *   --mode upgrade-worker-kill --at old-host-ready|between-host-generations|new-host-spawned-before-ack|side-build-install|bootstrap-install|reload-child-active|reload-child-started-before-report|qualification-client-active|qualification-pre-spawn
  *
  * Process business Scene modes (this file is still the only external owner):
- *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready|herdr-host-carrier-gap-held
+ *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready|independent-daemon-host-captured|herdr-host-carrier-gap-held
  *   --mode process-main-signal --signal SIGINT|SIGTERM
  *
  * Required env:
@@ -52,6 +52,7 @@ const PROCESS_ATS = [
   'public-daemon-before-registry',
   'public-daemon-before-ready-ack',
   'public-daemon-ownership-refused',
+  'independent-daemon-host-captured',
   'account-browser-launch-pending',
   'account-browser-request-active',
   'mcp-http-helper-ready',
@@ -102,6 +103,11 @@ const PROCESS_AT_TARGETS = new Map([
   ['public-daemon-ownership-refused', {
     file: 'test/integration/split-process/business/public-daemon-entry.vitest.ts',
     title: 'refuses an unproven public Host ownership signal and compensates truthfully',
+  }],
+  ['independent-daemon-host-captured', {
+    file: 'test/integration/split-process/optional/independent-daemon-control.vitest.ts',
+    title: 'controls an independent Host through the installed daemon CLI without a service definition',
+    project: 'split-process-optional',
   }],
   ['account-browser-launch-pending', {
     file: 'test/integration/split-process/browser/account-composition.vitest.ts',
@@ -1622,6 +1628,49 @@ try {
           }
           return current
         }, `${String(at)} live Browser producer`, 900_000, 10)
+      } else if (at === 'independent-daemon-host-captured') {
+        receipt = await waitUntil(() => {
+          const current = latestProcessReceipt(tmpBase, runId)
+          if (current?.phase === 'NOT_QUIESCED') {
+            fail(`independent-daemon-host-captured: the Supervisor failed before the checkpoint (${String(current.errorName ?? 'unknown')})`)
+          }
+          const note = processNote(current, 'process-probe-hold', 'independent-daemon-host-captured')
+          if (note === undefined) return undefined
+          const producer = (current.independentDaemon?.producers ?? [])
+            .find(value => value.producerId === note.detail?.producerId)
+          if (producer === undefined || producer.helper === null || producer.helper === undefined
+            || producer.host === null || producer.host === undefined) return undefined
+          if (producer.settled === true) {
+            fail('independent-daemon-host-captured: the producer settled before the Worker SIGKILL')
+          }
+          const helperState = identityLiveness(kernel, producer.helper.pid, producer.helper.birth)
+          if (helperState !== 'live' && helperState !== 'gone' && helperState !== 'foreign') {
+            fail(`independent-daemon-host-captured: the CLI helper identity is ${helperState}`)
+          }
+          if (identityLiveness(kernel, producer.host.pid, producer.host.birth) !== 'live') {
+            fail('independent-daemon-host-captured: the captured Host is not the live kernel process')
+          }
+          if (helperState === 'live') {
+            const observation = kernel.read(producer.host.pid)
+            if (observation.kind !== 'alive' || observation.identity.ppid !== producer.helper.pid) {
+              fail('independent-daemon-host-captured: the captured Host is not the live CLI direct child')
+            }
+          }
+          if (producer.host.ppidAtCapture !== producer.helper.pid
+            || producer.host.parentBirthAtCapture !== producer.helper.birth) {
+            fail('independent-daemon-host-captured: the registered parent edge is not the recorded CLI identity')
+          }
+          if (producer.host.scopeId !== current.scope?.scopeId || producer.host.buildId !== current.scope?.buildId) {
+            fail('independent-daemon-host-captured: the captured Host belongs to another scope/build')
+          }
+          if (!Number.isInteger(producer.host.pgid) || !groupAlive(producer.host.pgid)) {
+            fail('independent-daemon-host-captured: the captured Host group is not alive')
+          }
+          if (note.detail?.scopeId !== current.scope?.scopeId || note.detail?.ackOutstanding !== true) {
+            fail('independent-daemon-host-captured: the checkpoint note does not carry the live pre-settlement facts')
+          }
+          return current
+        }, 'independent daemon captured Host checkpoint', 900_000)
       } else {
         receipt = await waitUntil(() => {
           const current = latestProcessReceipt(tmpBase, runId)
