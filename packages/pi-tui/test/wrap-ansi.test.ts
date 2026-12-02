@@ -460,6 +460,9 @@ describe("wrapTextWithAnsiWithSelection", () => {
 		const layout = wrapTextWithAnsiWithSelection("", 5, [{ kind: "layout", spans: [], joinBefore: undefined, owner: {}, row: 0 }]);
 		assert.equal(layout.selection[0]!.kind, "layout");
 		assert.equal(layout.selection[0]!.joinBefore, undefined);
+		const consumed = wrapTextWithAnsiWithSelection("", 5, undefined, "\n", "  ");
+		assert.equal(consumed.selection[0]!.joinBefore, "  \n");
+		assert.equal(consumed.carryJoin, "", "the consumed carry must not be returned again");
 	});
 
 	it("keeps a long-token gap between intermediate fragments", async () => {
@@ -472,6 +475,15 @@ describe("wrapTextWithAnsiWithSelection", () => {
 			wrapped.selection.map((row, index) => `${index === 0 ? "" : row.joinBefore}${wrapped.lines[index]}`).join(""),
 			"abcd\u00a0efghijkl",
 		);
+	});
+
+	it("decides the final fragment join after the X021 reset", async () => {
+		const { wrapTextWithAnsi, wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const source = "\x1b[4mabcde\u00a0";
+		const plain = wrapTextWithAnsi(source, 5);
+		const captured = wrapTextWithAnsiWithSelection(source, 5);
+		assert.deepEqual(captured.lines, plain, "capture must not change the ANSI/paint rows");
+		assert.equal(captured.selection[1]!.joinBefore, "");
 	});
 
 	it("keeps a whitespace-only logical row as copyable cells, not a blank", async () => {

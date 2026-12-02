@@ -831,7 +831,7 @@ test('fullscreen Relay selection carries narrow whitespace across a line', async
   app.start()
   started.add(app)
   app.setTranscript([{
-    kind: 'system', turn: 0, text: 'abcdefghijk  \nxyz', label: 'agent-message',
+    kind: 'system', turn: 0, text: 'abcdefghijk  \n\n\nxyz', label: 'agent-message',
     icon: 'context-generic', context: true,
     contextPresentation: { form: 'relay', sourceKind: 'agent-message', senderSessionId: 'child-2', role: 'inject' },
   } as never])
@@ -840,7 +840,8 @@ test('fullscreen Relay selection carries narrow whitespace across a line', async
   assert.ok(vt.getViewport().some(line => line.includes('abcdefghijk')), vt.getViewport().join('\n'))
   await dragTranscript(vt)
   assert.equal(copied.length, 1, vt.getViewport().join('\n'))
-  assert.ok((copied[0] ?? '').includes('abcdefghijk  \nxyz'), copied[0])
+  assert.ok((copied[0] ?? '').includes('abcdefghijk  \n\n\nxyz'), JSON.stringify(copied[0]))
+  assert.ok(!(copied[0] ?? '').includes('abcdefghijk  \n  \n'), copied[0])
 })
 
 test('fullscreen selection copies a labeled folded Context summary', async () => {

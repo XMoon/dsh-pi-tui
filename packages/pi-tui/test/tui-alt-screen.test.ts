@@ -5177,6 +5177,15 @@ describe("TuiAltScreen logical transcript selection (X081)", () => {
 		assert.deepEqual(copied, ["alpha\n\nbeta"]);
 	});
 
+	it("handles wide graphemes at partial and padding-only endpoints", async () => {
+		const forward = await logicalCopy("中abc", 2, [1, 1, 6, 1], 16);
+		const reverse = await logicalCopy("中abc", 2, [6, 1, 1, 1], 16);
+		const paddingOnly = await logicalCopy("中abc", 2, [1, 1, 2, 1], 16);
+		assert.deepEqual(forward, ["中ab"]);
+		assert.deepEqual(reverse, ["中ab"]);
+		assert.deepEqual(paddingOnly, []);
+	});
+
 	it("rejects a stale logical range after its displayed occurrences are replaced", async () => {
 		const terminal = new VirtualTerminal(16, 8);
 		const copied: string[] = [];
@@ -5358,6 +5367,41 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 			terminal.sendInput("\x1b[<0;10;3m");
 			await terminal.waitForRender();
 			assert.deepEqual(copied, ["alpha\nbeta"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("does not annex new rows when scroll and content change during a held gesture", async () => {
+		const terminal = new VirtualTerminal(16, 6);
+		const copied: string[] = [];
+		const text = new Text("line1\nline2\nline3\nline4\nline5\nline6\nline7", 0, 0);
+		const view = new ScrollView(text, { primary: true, selectionCopy: "logical" });
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copyOnSelect: false,
+			copySelection: async value => {
+				copied.push(value);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(view);
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;6;2M");
+			view.scrollBy(3);
+			text.setText("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8");
+			terminal.sendInput("\x1b[<0;6;2m");
+			await tui.copyActiveSelectionToClipboard();
+			await terminal.waitForRender();
+			const afterGesture = [...copied];
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;6;2M");
+			terminal.sendInput("\x1b[<0;6;2m");
+			await tui.copyActiveSelectionToClipboard();
+			assert.deepEqual(afterGesture, ["line1\nline2"], "the held gesture keeps its original committed range");
+			assert.deepEqual(copied, ["line1\nline2", "line2\nline3"], "a fresh gesture reads the new committed rows");
 		} finally {
 			tui.stop();
 		}

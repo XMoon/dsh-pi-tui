@@ -1157,7 +1157,9 @@ function wrapTextWithAnsiInternal(
 			selection: captureSelection
 				? [{ kind: sourceRow?.kind ?? "blank", spans: [], joinBefore, sourceLine: 0 }]
 				: [],
-			carryJoin: initialCarry,
+			// The incoming carry is published on this empty row's boundary; it
+			// must not be handed to the next caller a second time.
+			carryJoin: "",
 		};
 	}
 
@@ -1318,18 +1320,21 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 			if (currentLine) {
 				// Trim before adding the reset, which would otherwise block the final trimEnd()
 				const trimmedLine = currentLine.trimEnd();
-				const joinBefore = currentCopyable() && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
 				const removedWidth = visibleWidth(currentLine.slice(trimmedLine.length));
-				if (capture !== undefined && currentSrcEnd >= 0) {
-					pendingJoin += copyableText(capture, currentLine.slice(trimmedLine.length), currentSrcEnd - removedWidth);
-				}
-				if (currentSrcEnd >= 0) currentSrcEnd -= removedWidth;
+				const removedText = currentLine.slice(trimmedLine.length);
 				currentLine = trimmedLine;
 				// Add specific reset for underline only (preserves background)
 				const lineEndReset = tracker.getLineEndReset();
 				if (lineEndReset) {
 					currentLine += lineEndReset;
 				}
+				// Incoming gap is decided on the final fragment, BEFORE this row's
+				// removed trailing characters become the outgoing gap.
+				const joinBefore = currentCopyable(currentLine) && visibleWidth(currentLine) > 0 ? takeJoin() : undefined;
+				if (capture !== undefined && currentSrcEnd >= 0) {
+					pendingJoin += copyableText(capture, removedText, currentSrcEnd - removedWidth);
+				}
+				if (currentSrcEnd >= 0) currentSrcEnd -= removedWidth;
 				emit(currentLine, joinBefore);
 				currentLine = "";
 				currentVisibleLength = 0;
@@ -1359,26 +1364,29 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 		if (totalNeeded > width && currentVisibleLength > 0) {
 			// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
 			const trimmedLine = currentLine.trimEnd();
-			const joinBefore = currentCopyable() && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
 			const removedWidth = visibleWidth(currentLine.slice(trimmedLine.length));
-			if (capture !== undefined && currentSrcEnd >= 0) {
-				pendingJoin += copyableText(capture, currentLine.slice(trimmedLine.length), currentSrcEnd - removedWidth);
-			}
-			if (currentSrcEnd >= 0) currentSrcEnd -= removedWidth;
+			const removedText = currentLine.slice(trimmedLine.length);
 			let lineToWrap = trimmedLine;
 			if (isWhitespace) {
 				// The dropped space may carry codes (e.g. closing a styled word). Keep them on the wrapped line so
 				// the style ends there and is not re-opened on the next line.
 				lineToWrap += extractAnsiCodes(token);
 				updateTrackerFromText(token, tracker);
-				if (capture !== undefined) pendingJoin += copyableText(capture, token, tokenColumn);
 			}
 			const lineEndReset = tracker.getLineEndReset();
 			if (lineEndReset) {
 				lineToWrap += lineEndReset;
 			}
+			// Decide the incoming gap on the final row shape before adding this
+			// row's own removed trailing characters / dropped token to pending.
+			const joinBefore = currentCopyable(lineToWrap) && visibleWidth(lineToWrap) > 0 ? takeJoin() : undefined;
+			if (capture !== undefined && currentSrcEnd >= 0) {
+				pendingJoin += copyableText(capture, removedText, currentSrcEnd - removedWidth);
+			}
+			if (currentSrcEnd >= 0) currentSrcEnd -= removedWidth;
 			emit(lineToWrap, joinBefore);
 			if (isWhitespace) {
+				if (capture !== undefined) pendingJoin += copyableText(capture, token, tokenColumn);
 				// Don't start new line with whitespace
 				currentLine = tracker.getActiveCodes();
 				currentVisibleLength = 0;
@@ -1410,11 +1418,11 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 		// every emitted physical line is self-contained: content appended after
 		// the wrap (cell padding, table borders) cannot inherit the color.
 		// (dsh-pi-tui divergence X021.)
-		const joinBefore = currentCopyable(currentLine) && visibleWidth(currentLine) > 0 ? takeJoin() : undefined;
 		const lineEndReset = tracker.getLineEndReset();
 		if (lineEndReset) {
 			currentLine += lineEndReset;
 		}
+		const joinBefore = currentCopyable(currentLine) && visibleWidth(currentLine) > 0 ? takeJoin() : undefined;
 		emit(currentLine, joinBefore);
 	}
 
