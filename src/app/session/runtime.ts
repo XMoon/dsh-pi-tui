@@ -1319,11 +1319,16 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     let oldOwnerQuiesced = false
     try {
       if (deps.lifecycleSignal.aborted) return { kind: 'cancelled' }
-      // SB-3: an archived (or unprovable) target is refused BEFORE the
-      // navigation stops the old owner. Nothing is dispatched, so the current
-      // Session, its draft and its Turn are untouched.
+      // SB-3: an archived target is refused before any open. An UNPROVABLE
+      // target is refused here on a `stop-and-quiesce` backend (no bounded
+      // async proof exists before the old owner would be stopped). On a
+      // `detach-client` backend the navigation owns no Host stop, so the ONE
+      // lifecycle open performs its bounded authoritative baseline read and
+      // refuses archived/unknown before acquisition — that is the same proof
+      // the open path already uses.
       const archive = deps.archiveEligibility(sessionId)
-      if (archive !== 'current') {
+      if (archive === 'archived'
+        || (archive === 'unknown' && deps.retirement.navigationKind !== 'detach-client')) {
         return {
           kind: 'failed',
           message: archive === 'archived'

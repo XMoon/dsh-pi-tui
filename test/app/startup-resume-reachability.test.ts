@@ -52,6 +52,7 @@ import {
 import { installProbe } from '../support/runner-session-fixtures.ts'
 import { createRemoteApplicationHostFixture, waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { provideFakeHostWorkspaceRegistry } from '../support/workspace-registry.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
 /** Bounded wait on a real state, never a blind sleep. */
@@ -156,6 +157,10 @@ test('a REAL Direct resume of an interrupted-turn session mounts without waiting
   context.provide('loader', { await: async () => {} } as never)
   await mountAgentLoopTestHarness(context)
 
+  // SB-3: the real Host exposes the official Workspace registry; this
+  // minimal real topology provides the same stand-in the runner harness uses
+  // so the Client-root archive observation can prove its baseline.
+  provideFakeHostWorkspaceRegistry(context)
   const tuiConfig = TuiConfigSchema({ fullscreen: 'off', sessionId: String(sessionId) } as never)
   context.provide('piTuiPreferences', tuiConfig)
   const fiber = await context.plugin(pluginCtx => applyRunner(pluginCtx, tuiConfig))

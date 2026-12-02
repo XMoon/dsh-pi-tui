@@ -4513,7 +4513,8 @@ export class SessionWorkspacePanel implements Component {
       const painted = new Set(this.lastPaintedResultIds)
       const selectedPainted = this.selectedSearchSessionId !== undefined && painted.has(this.selectedSearchSessionId)
       const segments: SessionBarSegment[] = []
-      if (painted.size >= 2) segments.push({ text: 'Up/Down move', priority: 6, short: 'Move' })
+      const sessionManagement = selectedPainted && this.canManageSessions()
+      if (painted.size >= 2 && !sessionManagement) segments.push({ text: 'Up/Down move', priority: 6, short: 'Move' })
       if (selectedPainted && !this.snapshot.resumePending) {
         // The second Enter on a result is the one explicit resume; on the
         // Session this Browser was opened from it returns instead.
@@ -4555,11 +4556,12 @@ export class SessionWorkspacePanel implements Component {
     const selectedPainted = selected !== undefined && painted.has(selected.id)
     const paintedFolders = paintedRows.filter(row => row.kind === 'folder').length
     const folderCount = this.treeRowsCache.filter(row => row.kind === 'folder').length
+    const sessionManagement = selected?.kind === 'session' && selectedPainted && this.canManageSessions()
     const segments: SessionBarSegment[] = []
     if (paintedFolders > 0 && folderCount >= 2) {
       segments.push({ text: `${SESSION_WORKSPACE_CHORDS.folderCycle.label} Workspace`, priority: 3, short: 'Tab' })
     }
-    if (paintedRows.length >= 2) segments.push({ text: 'Up/Down move', priority: 6, short: 'Move' })
+    if (paintedRows.length >= 2 && !sessionManagement) segments.push({ text: 'Up/Down move', priority: 6, short: 'Move' })
     if (selected !== undefined && selectedPainted
       && !(selected.kind === 'session' && this.snapshot.resumePending)) {
       if (selected.kind === 'session' && selected.sessionId === this.options.currentSessionId) {
@@ -4602,7 +4604,7 @@ export class SessionWorkspacePanel implements Component {
         segments.push({ text: enter.hint, priority: 7, short: enter.short })
       }
     }
-    segments.push({ text: '/ search', priority: 5, short: '/' })
+    if (!sessionManagement) segments.push({ text: '/ search', priority: 5, short: '/' })
     segments.push({ text: 'Close [Esc]', priority: 9, short: 'Close', action: 'close', ink: 'secondary' })
     return segments
   }

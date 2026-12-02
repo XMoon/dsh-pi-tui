@@ -732,8 +732,13 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   })
 
   /** The row's archive posture under the SAME accepted Workspace view: an
-   *  unproven view can never claim a row unarchived. */
+   *  unproven view can never claim a row unarchived. A composition that did not
+   *  install the Client-root archive observation has no archive capability at
+   *  all (the SAME convention as the lifecycle adapter's omitted eligibility
+   *  seam); that absence is distinct from an installed observation that can no
+   *  longer prove its view. */
   const archiveFactOf = (panel: ActiveRead, sessionId: string): SessionBrowserArchiveFact => {
+    if (options.workspaceArchive === undefined) return 'current'
     if (!panel.workspaceBaselineProven) return 'unknown'
     return panel.workspaceArchivedSessionIds.has(sessionId) ? 'archived' : 'current'
   }

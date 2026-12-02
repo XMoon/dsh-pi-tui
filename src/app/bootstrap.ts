@@ -4052,10 +4052,15 @@ export function applyRunnerWithRuntime(
         archivePostureNotice = undefined
         return
       }
-      if (workspaceArchive.archiveState(currentId) === 'current') {
+      const archiveState = workspaceArchive.archiveState(currentId)
+      if (archiveState === 'current') {
         archivePostureNotice = undefined
         return
       }
+      // A transient unprovable view is NOT an archived fact: it refuses new
+      // admission through the live gates, but must not withdraw an already
+      // presented official Question/Approval or state a false archive posture.
+      if (archiveState === 'unknown') return
       // Presentation-only withdrawal: the official request lifetimes stay with
       // their delivery owners and no Deny/answer is fabricated.
       surface.withdrawPresentationForNavigation()

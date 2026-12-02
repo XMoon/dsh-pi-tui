@@ -1376,6 +1376,11 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
     if (Object.is(current, this.capturedGeneration)) return
     this.capturedGeneration = current
     this.noteInvalidation('replaced')
+    // A replaced Connection can leave the previous physical attempt waiting on
+    // a dead carrier: no item arrives to trigger the item-loop restart. The
+    // recovering follow therefore retires it EAGERLY through the official
+    // supervisor; the next attempt must prove a fresh baseline.
+    this.logical?.restart()
   }
 
   async *[Symbol.asyncIterator](): AsyncGenerator<WorkspaceFactsFrame> {

@@ -48,6 +48,7 @@ import {
 } from '../support/runner-harness.ts'
 import { installProbe } from '../support/runner-session-fixtures.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { createFakeHostWorkspaceRegistry, provideFakeHostWorkspaceRegistry } from '../support/workspace-registry.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
 /** Bounded wait on a REAL state (the precedent in
@@ -219,6 +220,15 @@ for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Works
   // needs); the testkit mounts it after its prerequisites are in place.
   await mountAgentLoopTestHarness(context)
   context.provide('agentDefaultModel', peripherals.defaultModel as never)
+  // SB-3: the real Host exposes the official Workspace registry; this
+  // minimal real topology provides the same stand-in the runner harness uses
+  // so the Client-root archive observation can prove its baseline. Both listed
+  // Sessions are official members of one expanded Workspace; the newer log is
+  // not a member (and the official listing refuses it anyway).
+  const workspaceFixture = createFakeHostWorkspaceRegistry()
+  const workspace = await workspaceFixture.registry.create('/work')
+  workspace.sessionIds.push(String(READABLE), String(REFUSED))
+  provideFakeHostWorkspaceRegistry(context, workspaceFixture.registry)
   const tuiConfig = TuiConfigSchema({ sessionId: String(READABLE) } as never)
   context.provide('piTuiPreferences', tuiConfig)
   const fiber = await context.plugin(pluginCtx => applyRunner(pluginCtx, tuiConfig))

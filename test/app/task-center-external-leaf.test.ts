@@ -49,6 +49,7 @@ import {
 } from '../support/runner-harness.ts'
 import { installProbe } from '../support/runner-session-fixtures.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { provideFakeHostWorkspaceRegistry } from '../support/workspace-registry.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
 const SESSION = SessionId('session-external-parent')
@@ -113,6 +114,10 @@ for (const [columns, rows] of SIZES) test(`the REAL Task Center external leaf fr
   context.provide('loader', { await: async () => {} } as never)
   await mountAgentLoopTestHarness(context)
   context.provide('agentDefaultModel', peripherals.defaultModel as never)
+  // SB-3: the real Host exposes the official Workspace registry; this
+  // minimal real topology provides the same stand-in the runner harness uses
+  // so the Client-root archive observation can prove its baseline.
+  provideFakeHostWorkspaceRegistry(context)
   const tuiConfig = TuiConfigSchema({ sessionId: String(SESSION) } as never)
   context.provide('piTuiPreferences', tuiConfig)
   const fiber = await context.plugin(pluginCtx => applyRunner(pluginCtx, tuiConfig))

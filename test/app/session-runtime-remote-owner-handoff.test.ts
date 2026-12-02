@@ -2306,12 +2306,20 @@ test('a switch to an archived target is refused before the navigation stops the 
   assert.equal(h.core.currentSessionId(), 'session-a', 'the current Session stays untouched')
 })
 
-test('a switch with an unprovable archive state fails closed before any open', async () => {
-  const h = harness({ archive: id => (id === 'session-b' ? 'unknown' : 'current') })
+test('a stop-and-quiesce switch refuses an unprovable archive state before any open', async () => {
+  // Direct owns the old owner's Host lifecycle, so it cannot dispatch an async
+  // archive proof before the stop: unknown fails closed here. A detach-client
+  // backend instead lets its ONE lifecycle open perform the bounded proof.
+  const h = harness({
+    archive: id => (id === 'session-b' ? 'unknown' : 'current'),
+    retirement: { navigationKind: 'stop-and-quiesce' },
+  })
   h.publishRetained('session-a')
+  const opensBefore = h.calls.opens.length
   const outcome = await h.runtime.switchSessionOutcome('session-b')
   assert.equal(outcome.kind, 'failed')
   assert.match(outcome.kind === 'failed' ? outcome.message : '', /archive state is unknown/u)
+  assert.equal(h.calls.opens.length, opensBefore, 'the unprovable target is never opened')
   assert.equal(h.core.currentSessionId(), 'session-a')
 })
 
