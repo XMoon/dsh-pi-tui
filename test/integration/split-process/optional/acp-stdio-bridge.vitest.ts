@@ -263,8 +263,13 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const signalledTerminal = await signalled.waitTerminal(180_000)
     const signalledExit = exitOf(signalledTerminal)
     expect(signalledTerminal.kind, 'the parent-only SIGTERM produces a real exit terminal').toBe('exit')
-    expect(signalledExit.signal === 'SIGTERM' || signalledExit.code === 143 || signalledExit.code === 0,
-      `the parent-only SIGTERM preserves the production terminal: ${JSON.stringify(signalledExit)}`).toBe(true)
+    // The public PARENT is the installed `dsh` CLI, not the adapter relay.
+    // The official DSH SIGTERM shutdown disposes the adapter and exits 0; the
+    // adapter's own SIGTERM code 143 is internal to that child and is reaped by
+    // this parent. The carrier's terminal is therefore the public parent's
+    // exact production contract, and the relay group terminal is proven by
+    // waitTerminal() after this assertion.
+    expect(signalledExit, 'the public parent SIGTERM terminal').toEqual({ code: 0, signal: null })
     await signalled.close()
     expect((await scene.hostStatus(host)).localHost?.hostPid, 'the parent signal never touches the Host').toBe(hostBefore.localHost?.hostPid)
     await waitForFrame(client, frame => frame.includes('❯'), 'the TUI composer after the signal')
