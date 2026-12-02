@@ -157,9 +157,10 @@ export async function clearComposer(
   for (let attempt = 0; attempt < 6; attempt += 1) {
     const draft = composerDraft(await client.text())
     if (draft !== undefined && (draft === '' || /^…{1,2}$/u.test(draft))) return
-    // A non-busy Esc closes an open completion list BEFORE the edits; a busy
-    // Esc would abort the running Turn, so busy clearing only edits.
-    if (options.busy !== true) await client.press('Escape')
+    // Never press Esc here: when the completion list is already closed, Esc is
+    // the surface's ladder key (it opens another seat) and the draft would be
+    // left behind. Exact Backspaces work with an open or closed list and never
+    // send the draft or abort a Turn.
     const current = composerDraft(await client.text()) ?? ''
     if (current !== '') {
       await client.press(...Array.from({ length: Array.from(current).length }, () => 'Backspace'))

@@ -29,6 +29,7 @@ import {
   herdrSessionReports,
   herdrSessionReportsAfter,
   observeHerdrPane,
+  readHerdrInvocations,
   waitForClientRecordAfter,
 } from '../../../support/split-process-herdr.ts'
 import {
@@ -235,6 +236,8 @@ test.skipIf(process.platform !== 'linux')('reports the held Host Turn through ca
     expect(hostAfter.localHost?.hostPid, 'the Host PID changed').toBe(hostPid)
     expect(hostAfter.localHost?.instanceId, 'the Host instance changed').toBe(hostInstanceId)
     await scene.stopHost(host)
+    expect(readHerdrInvocations(host.herdr!.logPath),
+      'the stopped Host reported a Pane').toHaveLength(0)
   } catch (error) {
     primaryError = error
     throw error
@@ -316,6 +319,8 @@ test.skipIf(process.platform !== 'linux')('reports a real Host Question as block
     pane.assertOwnership({ paneId: client.herdr!.paneId, ppid: client.ready.businessPid })
     hostObserver.assertEmpty('the Split Host during the Question')
     await scene.stopHost(host)
+    expect(readHerdrInvocations(host.herdr!.logPath),
+      'the stopped Host reported a Pane').toHaveLength(0)
   } catch (error) {
     primaryError = error
     throw error

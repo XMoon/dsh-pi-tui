@@ -22,6 +22,7 @@ import {
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 import {
+  assertHerdrPaneOwnership,
   clientRecordCount,
   herdrCommandKinds,
   herdrLastReleaseSeq,
@@ -153,6 +154,8 @@ test.skipIf(process.platform !== 'linux')('keeps a sibling Herdr pane and held T
       `Pane A was not SIGKILLed: ${JSON.stringify(exitA)}`).toBe(true)
     await clientA.close()
     expect(clientA.closed, 'Pane A was not settled by its declared close').toBe(true)
+    assertHerdrPaneOwnership(paneA.invocations(),
+      { paneId: clientA.herdr!.paneId, ppid: clientA.ready.businessPid })
 
     // The killed process can never dispatch its own release; an already
     // dispatched child may still finish, but no withdrawal may be added.
