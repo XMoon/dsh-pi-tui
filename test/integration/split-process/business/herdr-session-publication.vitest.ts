@@ -24,6 +24,7 @@ import {
   clientRecordCount,
   herdrCommandKinds,
   herdrDaemonResumeArgv,
+  herdrFirstWorkingSeqAfter,
   herdrLastReleaseSeq,
   herdrPaneStates,
   herdrPaneStatesAfter,
@@ -190,7 +191,7 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
     'herdr publication live status')
     const recordCut = clientRecordCount(client)
     const releasesBeforeLoss = releaseCount(pane.invocations())
-    const sessionsBeforeLoss = herdrSessionReports(pane.invocations()).length
+    let lossReleaseSeq: number | undefined
 
     // Real carrier loss with the Host paused: an ordered withdrawal lands while
     // the generation is invalid, and no Session may be published in that gap.
@@ -209,6 +210,7 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
       const lossInvocations = pane.invocations()
       const releaseSeq = herdrLastReleaseSeq(lossInvocations)
       expect(releaseSeq, 'the ordered release is absent').toBeTypeOf('number')
+      lossReleaseSeq = releaseSeq
       expect(herdrPaneStatesAfter(lossInvocations, releaseSeq!),
         'the loss window fabricated an idle state after the release').not.toContain('idle')
       expect(herdrSessionReportsAfter(lossInvocations, releaseSeq!),
@@ -229,30 +231,37 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
     expect(rolled.host?.hostPid, 'the rollover changed the Host PID').toBe(beforeLoss.host?.hostPid)
     expect(rolled.host?.instanceId, 'the rollover changed the Host instance').toBe(beforeLoss.host?.instanceId)
 
-    await pane.waitFor(invocations => {
-      const states = herdrPaneStates(invocations)
-      const release = states.lastIndexOf('release')
-      return release >= 0 && states.indexOf('working', release + 1) > release
+    const freshWorkingInvocations = await pane.waitFor(invocations => {
+      const states = herdrPaneStatesAfter(invocations, lossReleaseSeq!)
+      const workingAt = states.indexOf('working')
+      return workingAt >= 0 && !states.slice(0, workingAt).includes('idle')
     }, 'herdr publication requalified working', 120_000)
-    await pane.waitFor(invocations => {
-      const reports = herdrSessionReports(invocations)
-      return reports.length > sessionsBeforeLoss && reports.at(-1)?.sessionId === sessionB
-    }, 'herdr publication re-registered current Session B', 120_000)
+    const freshWorkingSeq = herdrFirstWorkingSeqAfter(freshWorkingInvocations, lossReleaseSeq!)
+    expect(freshWorkingSeq, 'the requalification did not register a working state').toBeTypeOf('number')
     {
-      const reports = herdrSessionReports(pane.invocations())
-      const fresh = reports.slice(sessionsBeforeLoss)
+      const states = herdrPaneStatesAfter(freshWorkingInvocations, lossReleaseSeq!)
+      expect(states.slice(0, states.indexOf('working')),
+        'the requalification fabricated an idle before working').not.toContain('idle')
+      expect(herdrSessionReportsAfter(freshWorkingInvocations, lossReleaseSeq!)
+        .filter(report => report.seq < freshWorkingSeq!),
+      'the requalification published a Session before the working state').toHaveLength(0)
+    }
+    await pane.waitFor(invocations => herdrSessionReports(invocations)
+      .some(report => report.sessionId === sessionB && report.seq > freshWorkingSeq!),
+    'herdr publication re-registered current Session B', 120_000)
+    {
+      const fresh = herdrSessionReportsAfter(pane.invocations(), lossReleaseSeq!)
       expect(fresh.every(report => report.sessionId === sessionB),
         `a late Session followed the requalification: ${JSON.stringify(fresh.map(report => report.sessionId))}`).toBe(true)
       for (const report of fresh) assertDaemonResume(report, sessionB)
-      const kinds = herdrCommandKinds(pane.invocations())
-      const releaseAt = kinds.lastIndexOf('release')
-      const workingAt = kinds.indexOf('state', releaseAt + 1)
-      expect(workingAt, 'the requalification did not register a working state').toBeGreaterThan(releaseAt)
     }
     expect(existsSync(holdPath(host)), 'the requalification released the held Turns').toBe(false)
 
     // Release the one barrier: BOTH real Turns complete; the current Session B
     // reports idle; no prompt is replayed and no Turn is cancelled.
+    await pane.waitFor(invocations => herdrPaneStates(invocations).at(-1) === 'working',
+      'herdr publication current working before the release', 120_000)
+    const idleCut = pane.invocations().length
     writeFileSync(holdPath(host), 'release\n', { mode: 0o600, flag: 'wx' })
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'long-turn-released' && event.sessionId === a.sessionId,
@@ -266,8 +275,12 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
     await scene.waitForSessionEvent(sessionB, 0,
       event => event.type === 'turn/end' && event.data?.turn === b.turn && event.data?.reason?.kind === 'completed',
       'herdr publication Turn B completed')
-    await pane.waitFor(invocations => herdrPaneStates(invocations).at(-1) === 'idle',
+    await pane.waitFor(invocations => herdrPaneStates(invocations.slice(idleCut)).includes('idle'),
       'herdr publication idle after the completed Turn', 120_000)
+    {
+      const suffix = herdrPaneStates(pane.invocations().slice(idleCut)).filter(state => state !== 'release')
+      expect(suffix[0], 'the idle did not follow the release cut').toBe('idle')
+    }
     const eventsA = scene.sessionEvents(a.sessionId) ?? []
     const eventsB = scene.sessionEvents(sessionB) ?? []
     expect(eventsA.filter(event => event.type === 'user/message'

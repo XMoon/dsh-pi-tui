@@ -176,6 +176,19 @@ export function herdrPaneStatesAfter(
   return states
 }
 
+/** The first working-state seq after one sequence, or undefined. */
+export function herdrFirstWorkingSeqAfter(
+  invocations: readonly HerdrInvocation[],
+  afterSeq: number,
+): number | undefined {
+  for (const { argv } of invocations) {
+    if (herdrCommandKind(argv) !== 'state' || herdrStateOf(argv) !== 'working') continue
+    const seq = herdrSeqOf(argv)
+    if (seq > afterSeq) return seq
+  }
+  return undefined
+}
+
 /** Every Session report dispatched AFTER one sequence. */
 export function herdrSessionReportsAfter(
   invocations: readonly HerdrInvocation[],

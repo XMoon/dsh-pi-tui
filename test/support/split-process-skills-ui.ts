@@ -15,7 +15,11 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { readOfficialClientRecords } from './split-process-client.ts'
-import type { SplitProcessClient, SplitProcessHostHandle } from './split-process-fixture.ts'
+import {
+  observeComposer,
+  type SplitProcessClient,
+  type SplitProcessHostHandle,
+} from './split-process-fixture.ts'
 
 /** A body marker that must never reach catalog metadata or the painted frame. */
 export const SKILL_BODY_SENTINEL = 'SKILL_BODY_NOT_CATALOG_METADATA'
@@ -75,37 +79,56 @@ export function makeProjectRoot(root: string): string {
   return root
 }
 
-/** The composer block between the two horizontal rules (the proven seat shape). */
-export function composerBlock(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.includes('❯'))
-  if (marker < 0) return undefined
-  const rules: number[] = []
-  lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
-  const top = rules.filter(index => index < marker).at(-1)
-  const bottom = rules.find(index => index > marker)
-  if (top === undefined || bottom === undefined) return undefined
-  return lines.slice(top + 1, bottom).join('\n')
-}
-
 /** The exact composer draft, or undefined when the composer seat is not usable. */
 export function composerDraft(frame: string): string | undefined {
-  const composer = composerBlock(frame)
-  if (composer === undefined) return undefined
-  const lines = composer.split('\n')
-  const marker = lines.findIndex(line => line.includes('❯'))
-  if (marker < 0 || lines.some((line, index) => index !== marker && line.trim() !== '')) return undefined
-  const row = lines[marker]!
-  const promptAt = row.indexOf('❯')
-  const afterPrompt = row.slice(promptAt + '❯'.length)
-  if (afterPrompt === '') return ''
-  if (!afterPrompt.startsWith(' ')) return undefined
-  let draft = afterPrompt.slice(1)
-  // A live transport notice can share the captured physical row. It is chrome,
-  // not draft text; any other suffix remains part of the exact draft.
-  const noticeAt = draft.search(/\[connection\] connection lost, retry #\d+/u)
-  if (noticeAt >= 0) draft = draft.slice(0, noticeAt)
-  return draft.trimEnd()
+  const observation = observeComposer(frame)
+  if (observation.kind === 'ambiguous') return undefined
+  return observation.kind === 'empty' ? '' : observation.text
+}
+
+/** One active completion candidate as the list painted it. */
+export interface CompletionCandidate {
+  readonly label: string
+  readonly description: string
+}
+
+/**
+ * The active completion rows below the proven composer seat.
+ *
+ * The SelectList paints its rows after the editor's bottom rule; a transcript
+ * prompt, the connection chrome and an inactive historical list are never part
+ * of this region. Rows are parsed as exact `label` + `description` identities.
+ */
+export function completionCandidates(frame: string): CompletionCandidate[] {
+  const lines = frame.split('\n')
+  const marker = lines.findLastIndex(line => line.includes('❯'))
+  if (marker < 0) return []
+  const rules: number[] = []
+  lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
+  const bottom = rules.find(index => index > marker)
+  if (bottom === undefined) return []
+  const candidates: CompletionCandidate[] = []
+  for (const raw of lines.slice(bottom + 1)) {
+    if (/^─+$/u.test(raw.trim())) break
+    const text = raw
+      .replace(/^[│|]\s?/u, '')
+      .replace(/\s*[│|]\s*$/u, '')
+      .trimEnd()
+    if (text.trim() === '') continue
+    if (!/^( {2}|→ )/u.test(text)) break
+    const match = /^\s*(?:→\s+)?(\S+)\s{2,}(.+)$/u.exec(text)
+    if (match === null) continue
+    const label = match[1]!
+    const rendered = match[2]!.trim()
+    // The row's skill description is prefixed with the command-shape chrome;
+    // a normal skill carries `[skill]`, a revalidating transition carries its
+    // own `[skill: revalidating]` tag. Strip only the chrome, never the tag.
+    const withoutArgs = /^<args> — (.*)$/u.exec(rendered)?.[1] ?? rendered
+    const skill = /^\[skill\] (.*)$/u.exec(withoutArgs)
+    const description = skill === null ? withoutArgs : skill[1]!
+    if (label !== '' && description !== '') candidates.push({ label, description })
+  }
+  return candidates
 }
 
 /** Wait for the composer to hold exactly the expected draft (empty accepts the placeholder). */
@@ -118,11 +141,7 @@ export async function waitForComposerDraft(
   const started = Date.now()
   for (;;) {
     const draft = composerDraft(await client.text())
-    if (expected === '') {
-      if (typeof draft === 'string' && (draft === '' || /^…{1,2}$/u.test(draft))) return
-    } else if (draft === expected) {
-      return
-    }
+    if (draft === expected) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: composer did not hold ${JSON.stringify(expected)} (saw ${JSON.stringify(draft)})`)
     }
@@ -177,17 +196,19 @@ export async function clearComposer(
   client: SplitProcessClient,
   options: { busy?: boolean; label: string },
 ): Promise<void> {
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    const draft = composerDraft(await client.text())
-    if (draft !== undefined && (draft === '' || /^…{1,2}$/u.test(draft))) return
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const observation = observeComposer(await client.text().catch(() => ''))
+    if (observation.kind === 'empty') return
+    if (observation.kind === 'ambiguous') {
+      await sleep(50)
+      continue
+    }
     // Never press Esc here: when the completion list is already closed, Esc is
     // the surface's ladder key (it opens another seat) and the draft would be
     // left behind. Exact Backspaces work with an open or closed list and never
     // send the draft or abort a Turn.
-    const current = composerDraft(await client.text()) ?? ''
-    if (current !== '') {
-      await client.press(...Array.from({ length: Array.from(current).length }, () => 'Backspace'))
-    }
+    await client.press(...Array.from({ length: Array.from(observation.text).length }, () => 'Backspace'))
+    if (observeComposer(await client.text().catch(() => '')).kind === 'empty') return
   }
   const frame = await client.text().catch(() => '')
   throw new Error(`${options.label}: the composer never cleared; frame=${JSON.stringify(frame.slice(-2000))}`)
@@ -264,14 +285,20 @@ export async function waitForPaintedSkills(
   for (;;) {
     frame = await client.text()
     const draft = composerDraft(frame)
+    const candidates = completionCandidates(frame)
+    const has = (needle: string): boolean =>
+      candidates.some(candidate => candidate.label === needle || candidate.description === needle)
     const matched = draft === query
-      && spec.visible.every(needle => frame.includes(needle))
-      && absent.every(needle => !frame.includes(needle))
+      && spec.visible.every(has)
+      && absent.every(needle => !has(needle))
+      && !frame.includes(SKILL_BODY_SENTINEL)
     if (matched) return frame
     if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: the completion never reached the expected state (visible=${JSON.stringify(spec.visible)}, absent=${JSON.stringify(absent)}, draft=${JSON.stringify(draft)})\n${frame.slice(-4000)}`)
+      throw new Error(`${label}: the completion never reached the expected state (visible=${JSON.stringify(spec.visible)}, absent=${JSON.stringify(absent)}, draft=${JSON.stringify(draft)}, rows=${JSON.stringify(candidates)})\n${frame.slice(-4000)}`)
     }
-    if (Date.now() - typedAt >= 1_500) {
+    // Only a proven empty/known-draft ordinary seat is edited. An ambiguous
+    // seat is never guessed at; the bounded poll lets a repaint settle.
+    if (Date.now() - typedAt >= 1_500 && draft !== undefined) {
       await clearComposer(client, { busy: options.busy === true, label })
       await client.type(query)
       typedAt = Date.now()
@@ -302,16 +329,22 @@ export interface SkillFaultRead {
 export function readSkillFaultReads(faultDir: string): SkillFaultRead[] {
   const path = join(faultDir, 'fault-reads.jsonl')
   if (!existsSync(path)) return []
-  const lines = readFileSync(path, 'utf8').split('\n')
+  const raw = readFileSync(path, 'utf8')
+  if (raw === '') return []
+  const lines = raw.split('\n')
+  // A line without its terminating newline is a torn append while polling; it
+  // is not a complete observation. A malformed COMPLETE line is never skipped:
+  // it is exactly the proof these tests consume.
+  if (lines.at(-1) !== '') lines.pop()
   if (lines.at(-1) === '') lines.pop()
-  return lines.filter(line => line !== '').flatMap(line => {
+  return lines.filter(line => line !== '').map(line => {
     let parsed: Record<string, any>
     try {
       parsed = JSON.parse(line) as Record<string, any>
     } catch {
-      return []
+      throw new Error(`the skill provider observation log carried a malformed complete line: ${JSON.stringify(line)}`)
     }
-    return [{
+    return {
       phase: parsed.phase === 'end' ? 'end' : 'start',
       incomplete: parsed.incomplete === true,
       held: parsed.held === true,
@@ -319,7 +352,7 @@ export function readSkillFaultReads(faultDir: string): SkillFaultRead[] {
       seq: Number.isInteger(parsed.seq) ? Number(parsed.seq) : undefined,
       time: Number(parsed.time),
       ...(parsed.aborted === true ? { aborted: true } : {}),
-    }]
+    }
   })
 }
 

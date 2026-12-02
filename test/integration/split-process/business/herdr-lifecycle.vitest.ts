@@ -226,6 +226,8 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
     const prompt = 'herdr lifecycle host crash prompt'
     const { sessionId, turn } = await startHeldTurn(scene, host, clientC, prompt)
     await paneC.waitForStates(['working'], 'herdr lifecycle C working')
+    await paneC.waitFor(invocations => herdrSessionReports(invocations)
+      .some(report => report.sessionId === sessionId), 'herdr lifecycle C Session publication', 60_000)
     const sessionReport = herdrSessionReports(paneC.invocations()).find(report => report.sessionId === sessionId)
     expect(sessionReport, 'the stale Client never reported its Session').toBeDefined()
     const beforeCrash = await clientC.waitForSurfaceStatus(LIVE_ON(sessionId), 'herdr lifecycle C live owner')
@@ -233,6 +235,7 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
     // A real Host SIGKILL: no fake stop, no released barrier.
     const recordCut = clientRecordCount(clientC)
     const releaseCut = releaseCount(paneC.invocations())
+    let lossReleaseSeq: number | undefined
     await scene.signalEntry(host, 'SIGKILL')
     const oldHostTerminal = await scene.finishEntry(host)
     expect(oldHostTerminal.exit, 'the old Host did not end as a real SIGKILL')
@@ -257,6 +260,7 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
       const lossInvocations = paneC.invocations()
       const releaseSeq = herdrLastReleaseSeq(lossInvocations)
       expect(releaseSeq, 'the ordered withdrawal is absent').toBeTypeOf('number')
+      lossReleaseSeq = releaseSeq
       expect(herdrPaneStatesAfter(lossInvocations, releaseSeq!),
         'the dead generation fabricated an idle state after the withdrawal').not.toContain('idle')
       expect(herdrSessionReportsAfter(lossInvocations, releaseSeq!),
@@ -286,12 +290,12 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
     'the stale Client adopted the successor generation').toBe(false)
     {
       const finalInvocations = readHerdrInvocations(clientC.herdr!.logPath)
-      const finalReleaseSeq = herdrLastReleaseSeq(finalInvocations)
-      expect(finalReleaseSeq, 'no ordered terminal release was recorded').toBeTypeOf('number')
-      expect(herdrSessionReportsAfter(finalInvocations, finalReleaseSeq!),
-        'a stale Session was reported after the terminal release').toHaveLength(0)
-      expect(herdrPaneStatesAfter(finalInvocations, finalReleaseSeq!),
-        'a stale Pane state was reported after the terminal release').toHaveLength(0)
+      expect(lossReleaseSeq, 'no post-loss withdrawal cut was recorded').toBeTypeOf('number')
+      expect(herdrSessionReportsAfter(finalInvocations, lossReleaseSeq!),
+        'a stale Session was reported after the post-loss withdrawal').toHaveLength(0)
+      expect(herdrPaneStatesAfter(finalInvocations, lossReleaseSeq!)
+        .filter(state => state !== 'release'),
+      'a stale Pane state was reported after the post-loss withdrawal').toHaveLength(0)
     }
     paneC.assertOwnership({ paneId: clientC.herdr!.paneId, ppid: clientC.ready.businessPid })
     expect(readHerdrInvocations(oldHostLogPath), 'the dead Host reported a Pane').toHaveLength(0)

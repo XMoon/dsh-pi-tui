@@ -23,6 +23,7 @@ import {
 } from '../../../support/split-process-fixture.ts'
 import {
   clientRecordCount,
+  herdrFirstWorkingSeqAfter,
   herdrLastReleaseSeq,
   herdrPaneStates,
   herdrPaneStatesAfter,
@@ -129,6 +130,7 @@ test.skipIf(process.platform !== 'linux')('reports the held Host Turn through ca
     'herdr A live status')
     const recordCut = clientRecordCount(clientA)
     const releaseBefore = herdrPaneStates(paneA.invocations()).filter(state => state === 'release').length
+    let lossReleaseSeq: number | undefined
     try {
       await scene.holdHerdrHostForCarrierGap(host)
       await clientA.signal('SIGUSR1')
@@ -143,11 +145,11 @@ test.skipIf(process.platform !== 'linux')('reports the held Host Turn through ca
         herdrPaneStates(invocations).filter(state => state === 'release').length > releaseBefore,
       'herdr A ordered release inside the hold window', 60_000)
       const lossInvocations = paneA.invocations()
-      const releaseSeq = herdrLastReleaseSeq(lossInvocations)
-      expect(releaseSeq, 'the ordered release is absent').toBeTypeOf('number')
-      expect(herdrPaneStatesAfter(lossInvocations, releaseSeq!),
+      lossReleaseSeq = herdrLastReleaseSeq(lossInvocations)
+      expect(lossReleaseSeq, 'the ordered release is absent').toBeTypeOf('number')
+      expect(herdrPaneStatesAfter(lossInvocations, lossReleaseSeq!),
         'the loss window fabricated an idle state after the release').not.toContain('idle')
-      expect(herdrSessionReportsAfter(lossInvocations, releaseSeq!),
+      expect(herdrSessionReportsAfter(lossInvocations, lossReleaseSeq!),
         'the loss window fabricated a Session report after the release').toHaveLength(0)
       expect(existsSync(holdPath(host)), 'the carrier hold released the held Turn').toBe(false)
       expect((scene.sessionEvents(sessionId) ?? []).some(event => event.type === 'turn/end'),
@@ -168,11 +170,15 @@ test.skipIf(process.platform !== 'linux')('reports the held Host Turn through ca
     expect(rolled.host?.instanceId, 'the rollover changed the Host instance').toBe(aBefore.host?.instanceId)
     await paneA.waitForStates(['working', 'release', 'working'], 'herdr A requalified working after the release')
     {
-      const states = herdrPaneStates(paneA.invocations())
-      const releaseAt = states.lastIndexOf('release')
-      const requalifiedAt = states.indexOf('working', releaseAt + 1)
-      expect(requalifiedAt, 'the new generation did not re-register the still-current working state').toBeGreaterThan(releaseAt)
-      expect(states.slice(releaseAt + 1, requalifiedAt), 'the requalification fabricated an idle before working').not.toContain('idle')
+      const requalifiedWorkingSeq = herdrFirstWorkingSeqAfter(paneA.invocations(), lossReleaseSeq!)
+      expect(requalifiedWorkingSeq, 'the new generation did not re-register the still-current working state').toBeTypeOf('number')
+      const states = herdrPaneStatesAfter(paneA.invocations(), lossReleaseSeq!)
+      const workingAt = states.indexOf('working')
+      expect(workingAt, 'the requalified working state is absent').toBeGreaterThanOrEqual(0)
+      expect(states.slice(0, workingAt), 'the requalification fabricated an idle before working').not.toContain('idle')
+      expect(herdrSessionReportsAfter(paneA.invocations(), lossReleaseSeq!)
+        .filter(report => report.seq < requalifiedWorkingSeq!),
+      'the requalification reported a Session before the working state').toHaveLength(0)
     }
     expect(existsSync(holdPath(host)), 'the requalification released the held Turn').toBe(false)
 
@@ -211,6 +217,9 @@ test.skipIf(process.platform !== 'linux')('reports the held Host Turn through ca
 
     // Release the one held Turn: the surviving Pane observes the real idle
     // only AFTER its requalified working and the exact Turn completion.
+    expect(herdrPaneStates(paneA.invocations()).at(-1), 'the Pane is not current working before the release')
+      .toBe('working')
+    const idleCut = paneA.invocations().length
     writeFileSync(holdPath(host), 'release\n', { mode: 0o600, flag: 'wx' })
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'long-turn-released' && event.sessionId === sessionId,
@@ -218,11 +227,11 @@ test.skipIf(process.platform !== 'linux')('reports the held Host Turn through ca
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'turn/end' && event.data?.turn === turn && event.data?.reason?.kind === 'completed',
       'herdr surface Turn completed')
-    await paneA.waitForStates(['working', 'idle'], 'herdr A idle after the completed Turn')
+    await paneA.waitFor(invocations => herdrPaneStates(invocations.slice(idleCut)).includes('idle'),
+      'herdr A idle after the completed Turn', 120_000)
     {
-      const states = herdrPaneStates(paneA.invocations())
-      const workingAt = states.lastIndexOf('working')
-      expect(states.lastIndexOf('idle'), 'the idle did not follow the last working').toBeGreaterThan(workingAt)
+      const suffix = herdrPaneStates(paneA.invocations().slice(idleCut)).filter(state => state !== 'release')
+      expect(suffix[0], 'the idle did not follow the release cut').toBe('idle')
     }
 
     await clearComposer(clientA, { label: 'herdr surface A before exit' })

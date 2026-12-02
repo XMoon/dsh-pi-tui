@@ -121,6 +121,8 @@ test('reestablishes standing skill observation after carrier loss and Client dea
         && record.transport !== 'connected' && record.generationId === undefined,
       'recovery first lost generation')
     expect(lost.pid, 'the carrier loss changed the business PID').toBe(beforeDrop.pid)
+    await waitForHostWatch(scene, host, watches => watches === 0,
+      'recovery Host watches after the carrier loss')
     const reconnected = await waitForClientRecordAfter(first, dropBoundary,
       record => record.m4b2s === 'surface-status'
         && record.transport === 'connected' && typeof record.generationId === 'number'
@@ -131,6 +133,12 @@ test('reestablishes standing skill observation after carrier loss and Client dea
     expect(reconnected.surfaceRevision, 'the replacement generation changed the surface revision').toBe(beforeDrop.surfaceRevision)
     expect(reconnected.host?.hostPid, 'the replacement generation changed the Host PID').toBe(beforeDrop.host?.hostPid)
     expect(reconnected.host?.instanceId, 'the replacement generation changed the Host instance').toBe(beforeDrop.host?.instanceId)
+    await waitForHostWatch(scene, host, watches => watches > 0,
+      'recovery re-armed Host watch after the carrier loss')
+    await waitForPaintedSkills(first, '/catalog-recovery', {
+      visible: ['RECOVERY BASELINE DESCRIPTION'],
+      absent: ['RECOVERY AFTER CARRIER DESCRIPTION', SKILL_BODY_SENTINEL],
+    }, 'recovery re-armed baseline after the carrier loss')
 
     writeSkill(project, 'catalog-recovery', 'RECOVERY AFTER CARRIER DESCRIPTION')
     await waitForPaintedSkills(first, '/catalog-recovery', {
@@ -183,11 +191,11 @@ test('reestablishes standing skill observation after carrier loss and Client dea
     const replacement = await scene.startClient({ label: 'recovery-replacement', cwd: project, home: replacementHome })
     expect(replacement.ready.sessionOpen).toBe(false)
     expect(replacement.ready.businessPid, 'the replacement reused the dead Client PID').not.toBe(crash.ready.businessPid)
+    await waitForHostWatch(scene, host, watches => watches > 0, 'recovery replacement Host watch')
     await waitForPaintedSkills(replacement, '/catalog-recovery', {
       visible: ['RECOVERY AFTER CARRIER DESCRIPTION'],
       absent: ['RECOVERY BASELINE DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'recovery replacement standing read')
-    await waitForHostWatch(scene, host, watches => watches > 0, 'recovery replacement Host watch')
+    }, 'recovery replacement re-armed baseline')
 
     writeSkill(project, 'catalog-recovery', 'RECOVERY AFTER REPLACEMENT DESCRIPTION')
     await waitForPaintedSkills(replacement, '/catalog-recovery', {

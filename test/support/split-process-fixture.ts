@@ -1153,33 +1153,44 @@ interface SupervisorReceipt {
   notes?: Array<{ event?: string; detail?: Record<string, any>; at?: string }>
 }
 
+/** The one ordinary composer observation shared by the exit and Skills helpers. */
+export type ComposerObservation =
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'draft'; readonly text: string }
+  | { readonly kind: 'ambiguous' }
+
 /**
- * The exact composer draft between the painted rules, or undefined while no
- * usable composer seat exists. A live `[connection] connection lost, retry #N`
- * notice can share the captured physical row as chrome and is removed before
- * the draft is compared.
+ * Observe the exact composer seat between the painted rules.
+ *
+ * A live `[connection] connection lost, retry #N` notice can share the captured
+ * physical row as chrome and is removed before the draft is compared. No
+ * transcript prompt, completion row or notice may be mistaken for the seat; an
+ * unreadable/ambiguous seat is reported as such and must never receive input.
  */
-function paintedComposerDraft(frame: string): string | undefined {
+export function observeComposer(frame: string): ComposerObservation {
   const lines = frame.split('\n')
   const marker = lines.findLastIndex(line => line.includes('❯'))
-  if (marker < 0) return undefined
+  if (marker < 0) return { kind: 'ambiguous' }
   const rules: number[] = []
   lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
   const top = rules.filter(index => index < marker).at(-1)
   const bottom = rules.find(index => index > marker)
-  if (top === undefined || bottom === undefined) return undefined
+  if (top === undefined || bottom === undefined) return { kind: 'ambiguous' }
   const composer = lines.slice(top + 1, bottom)
   const seat = composer.findIndex(line => line.includes('❯'))
-  if (seat < 0 || composer.some((line, index) => index !== seat && line.trim() !== '')) return undefined
+  if (seat < 0 || composer.some((line, index) => index !== seat && line.trim() !== '')) {
+    return { kind: 'ambiguous' }
+  }
   const row = composer[seat]!
   const promptAt = row.indexOf('❯')
   const afterPrompt = row.slice(promptAt + '❯'.length)
-  if (afterPrompt === '') return ''
-  if (!afterPrompt.startsWith(' ')) return undefined
+  if (afterPrompt === '') return { kind: 'empty' }
+  if (!afterPrompt.startsWith(' ')) return { kind: 'ambiguous' }
   let draft = afterPrompt.slice(1)
   const noticeAt = draft.search(/\[connection\] connection lost, retry #\d+/u)
   if (noticeAt >= 0) draft = draft.slice(0, noticeAt)
-  return draft.trimEnd()
+  draft = draft.trimEnd()
+  return draft === '' ? { kind: 'empty' } : { kind: 'draft', text: draft }
 }
 
 class ProcessClient implements SplitProcessClient {
@@ -1411,17 +1422,28 @@ class ProcessClient implements SplitProcessClient {
    */
   /**
    * Teardown preflight: delete only the currently painted draft, by its exact
-   * observed length, so a later `/exit` can never append to a query and create
-   * a real Session from a failed test's leftover text. No key is invented and
-   * no Esc is sent (when the completion list is closed, Esc is the surface's
-   * ladder key and would leave the draft behind).
+   * observed length, then REQUIRE the resulting composer to be empty. No key is
+   * invented and no Esc is sent. An unreadable/ambiguous seat, a failed read or
+   * a non-clearing draft is refused so `/exit` can never be appended to a query.
    */
-  async clearPaintedDraft(): Promise<void> {
+  async clearPaintedDraft(): Promise<{ ok: true } | { ok: false; reason: string }> {
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      const draft = paintedComposerDraft(await this.text().catch(() => ''))
-      if (draft === undefined || draft === '' || /^…{1,2}$/u.test(draft)) return
-      await this.press(...Array.from({ length: Array.from(draft).length }, () => 'Backspace'))
+      const observation = observeComposer(await this.text().catch(() => ''))
+      if (observation.kind === 'empty') return { ok: true }
+      if (observation.kind === 'ambiguous') {
+        return { ok: false, reason: 'the composer seat is ambiguous' }
+      }
+      await this.press(...Array.from({ length: Array.from(observation.text).length }, () => 'Backspace'))
     }
+    const final = observeComposer(await this.text().catch(() => ''))
+    return final.kind === 'empty'
+      ? { ok: true }
+      : {
+          ok: false,
+          reason: final.kind === 'draft'
+            ? `the composer still holds ${JSON.stringify(final.text)}`
+            : 'the composer seat is ambiguous',
+        }
   }
 
   async exitGracefully(): Promise<void> {
@@ -1431,7 +1453,10 @@ class ProcessClient implements SplitProcessClient {
       await this.close()
       return
     }
-    await this.clearPaintedDraft()
+    const seat = await this.clearPaintedDraft()
+    if (!seat.ok) {
+      throw new Error(`${this.label}: refusing to submit /exit into an unproven composer (${seat.reason})`)
+    }
     await this.submit('/exit')
     const deadline = Date.now() + 60_000
     let choiceTaken = false

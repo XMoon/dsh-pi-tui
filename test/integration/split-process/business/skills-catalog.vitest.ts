@@ -195,8 +195,20 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
     await waitForConfirmedDirectory(clientB, peerProject, 'standing B Welcome confirmed peer')
     await waitForPaintedSkills(clientB, '/catalog-', {
       visible: ['PEER DESCRIPTION', 'PEER ANCHOR'],
-      absent: ['PRIMARY RECOVERED DESCRIPTION', 'CLIENT LOCAL DECOY', 'CLIENT HOME DECOY', SKILL_BODY_SENTINEL],
+      absent: ['catalog-primary', 'PRIMARY RECOVERED DESCRIPTION', 'CLIENT LOCAL DECOY', 'CLIENT HOME DECOY', SKILL_BODY_SENTINEL],
     }, 'standing B peer catalog')
+    // B's own peer CRUD is the fresh current-catalog commit for its target.
+    // The primary CRUD below targets A's workspace; B must not gain primary
+    // rows, and its unchanged peer frame is a post-commit observation rather
+    // than a pre-action cache hit.
+    const peerCommitOffset = catalogLogOffset(clientB)
+    writeSkill(peerProject, 'catalog-peer-added', 'PEER ADDED DESCRIPTION')
+    await waitForCatalogApply(clientB, peerCommitOffset,
+      applied => applied.source === 'invalidation', 'standing B fresh peer catalog commit')
+    await waitForPaintedSkills(clientB, '/catalog-', {
+      visible: ['PEER ADDED DESCRIPTION', 'PEER DESCRIPTION', 'PEER ANCHOR'],
+      absent: ['catalog-primary', 'PRIMARY RECOVERED DESCRIPTION', SKILL_BODY_SENTINEL],
+    }, 'standing B fresh peer CRUD')
     await waitForHostWatch(scene, host, watches => watches >= 2, 'standing two Client watches')
     expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
@@ -211,7 +223,7 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
     }, 'standing A hot addition')
     await waitForPaintedSkills(clientB, '/catalog-', {
       visible: ['PEER DESCRIPTION', 'PEER ANCHOR'],
-      absent: ['PRIMARY ADDED DESCRIPTION', 'PRIMARY RECOVERED DESCRIPTION', SKILL_BODY_SENTINEL],
+      absent: ['catalog-primary', 'catalog-primary-added', 'PRIMARY ADDED DESCRIPTION', 'PRIMARY RECOVERED DESCRIPTION', SKILL_BODY_SENTINEL],
     }, 'standing B unaffected by the primary addition')
 
     writeSkill(primaryProject, 'catalog-primary', 'PRIMARY EDITED DESCRIPTION')
@@ -221,17 +233,17 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
     }, 'standing A hot edit')
     await waitForPaintedSkills(clientB, '/catalog-', {
       visible: ['PEER DESCRIPTION'],
-      absent: ['PRIMARY EDITED DESCRIPTION', SKILL_BODY_SENTINEL],
+      absent: ['catalog-primary', 'PRIMARY EDITED DESCRIPTION', SKILL_BODY_SENTINEL],
     }, 'standing B unaffected by the primary edit')
 
     deleteSkill(primaryProject, 'catalog-primary')
     await waitForPaintedSkills(clientA, '/catalog-', {
       visible: ['PRIMARY ANCHOR', 'PRIMARY ADDED DESCRIPTION'],
-      absent: ['PRIMARY EDITED DESCRIPTION', SKILL_BODY_SENTINEL],
+      absent: ['catalog-primary', 'PRIMARY EDITED DESCRIPTION', SKILL_BODY_SENTINEL],
     }, 'standing A hot deletion')
     await waitForPaintedSkills(clientB, '/catalog-', {
       visible: ['PEER DESCRIPTION', 'PEER ANCHOR'],
-      absent: ['PRIMARY EDITED DESCRIPTION', 'PRIMARY ADDED DESCRIPTION', SKILL_BODY_SENTINEL],
+      absent: ['catalog-primary', 'catalog-primary-added', 'PRIMARY EDITED DESCRIPTION', 'PRIMARY ADDED DESCRIPTION', SKILL_BODY_SENTINEL],
     }, 'standing B unaffected by the primary deletion')
 
     // Same-preset Workspace switch: B changes target to primary while the
@@ -247,23 +259,36 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
       .some(read => read.phase === 'end' && read.seq === heldA.seq),
     'the held primary discovery already completed').toBe(false)
 
+    const actionCut = skillFaultReadCount(faultDir)
     await openWorkspaceTree(clientB, 'standing B switch Workspace')
     await addHostDirectory(clientB, basename(primaryProject), 'standing B switch Add directory')
     await closeWorkspaceTree(clientB, 'standing B switch Add directory')
     await waitForConfirmedDirectory(clientB, primaryProject, 'standing B Welcome confirmed primary')
-    const heldB = await waitForSkillFaultRead(faultDir, heldCut,
-      read => read.phase === 'start' && read.held && read.cwd === primaryProject && read.seq !== heldA.seq,
+    const heldAfterSwitch = await waitForSkillFaultRead(faultDir, actionCut,
+      read => read.phase === 'start' && read.held && read.cwd === primaryProject,
       'standing B target-change held discovery')
+    // The global `/` list is paginated; prove the two global commands and the
+    // revalidating wrapper with their own active candidate rows instead of a
+    // whole-frame substring that can match a hidden page or transcript.
+    await waitForPaintedSkills(clientB, '/attach', {
+      visible: ['attach'],
+      absent: [SKILL_BODY_SENTINEL],
+    }, 'standing B transition attach command')
+    await waitForPaintedSkills(clientB, '/copy', {
+      visible: ['copy'],
+      absent: [SKILL_BODY_SENTINEL],
+    }, 'standing B transition copy command')
     await waitForPaintedSkills(clientB, '/', {
-      visible: ['attach', 'copy', '[skill: revalidating] catalog-peer'],
+      visible: ['[skill: revalidating] catalog-peer'],
       absent: ['PEER DESCRIPTION', 'PEER ANCHOR', 'PRIMARY SWITCH ANCHOR', SKILL_BODY_SENTINEL],
-    }, 'standing B transition global completions')
+    }, 'standing B transition revalidating wrappers')
     expect(existsSync(join(faultDir, 'release-slow')), 'the held discovery was released early').toBe(false)
 
     const releaseOffset = catalogLogOffset(clientB)
     writeFileSync(join(faultDir, 'release-slow'), 'release\n', { mode: 0o600 })
-    await waitForSkillFaultRead(faultDir, heldCut,
-      read => read.phase === 'end' && read.seq === heldB.seq && !read.incomplete,
+    await waitForSkillFaultRead(faultDir, actionCut,
+      read => read.phase === 'end' && read.seq === heldAfterSwitch.seq
+        && !read.incomplete && read.aborted !== true,
       'standing B released primary observation')
     await waitForCatalogApply(clientB, releaseOffset,
       applied => applied.source === 'invalidation' && applied.issues === 0,
@@ -272,8 +297,6 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
       visible: ['PRIMARY SWITCH ANCHOR', 'PRIMARY ANCHOR'],
       absent: ['PEER DESCRIPTION', 'PEER ANCHOR', SKILL_BODY_SENTINEL],
     }, 'standing B primary catalog after the switch')
-    rmSync(join(faultDir, 'release-slow'), { force: true })
-    rmSync(join(faultDir, 'slow'), { force: true })
 
     expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
@@ -408,9 +431,9 @@ test('updates the exact live Session catalog on two Clients during held work', a
 
     deleteSkill(liveRoot, 'catalog-live')
     for (const [client, label] of [[clientA, 'live A'], [clientB, 'live B']] as const) {
-      await waitForPaintedSkills(client, '/catalog-live-', {
+      await waitForPaintedSkills(client, '/catalog-live', {
         visible: ['LIVE ANCHOR'],
-        absent: ['LIVE EDITED DESCRIPTION', SKILL_BODY_SENTINEL],
+        absent: ['catalog-live', 'LIVE EDITED DESCRIPTION', SKILL_BODY_SENTINEL],
       }, `${label} hot deletion`)
     }
 
