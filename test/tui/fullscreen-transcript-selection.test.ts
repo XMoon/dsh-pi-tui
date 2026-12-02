@@ -87,26 +87,42 @@ function assistantEvent(seq: number, turn: number, step: number, text: string): 
   } as SessionEvent
 }
 
-test('fullscreen selection copies the logical Markdown answer without bullet padding or soft wraps', async () => {
-  const vt = new VirtualTerminal(56, 30)
+test('fullscreen selection copies a composed Markdown answer without padding or soft wraps', async () => {
+  const vt = new VirtualTerminal(72, 44)
   const copied: string[] = []
   await startFullscreen(vt, [
     assistantEvent(0, 0, 0, [
       'Intro with a long sentence that must wrap across display rows and keep exactly one space.',
+      'See https://example.com/a/very/long/path?query=value&x=1 for the reference.',
+      'CJK 这是一段很长的中文内容，用来验证折行后不会插入或丢失空格。',
       '',
       '- item one that is long enough to wrap as well',
+      '  > quoted paragraph that wraps inside the nested item',
+      '  - nested child',
       '',
-      '```js',
-      'const x = 1',
+      '```yaml',
+      'key: value',
+      'list:',
+      '  - one',
       '```',
+      '',
+      '| col | 值 |',
+      '| --- | --- |',
+      '| a | 1 |',
     ].join('\n')),
   ], copied)
   await dragTranscript(vt)
   assert.equal(copied.length, 1, vt.getViewport().join('\n'))
-  assert.equal(
-    copied[0],
-    'Intro with a long sentence that must wrap across display rows and keep exactly one space.\n\n• item one that is long enough to wrap as well\n\nconst x = 1',
-  )
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('Intro with a long sentence that must wrap across display rows and keep exactly one space.'), text)
+  assert.ok(text.includes('https://example.com/a/very/long/path?query=value&x=1'), text)
+  assert.ok(text.includes('CJK 这是一段很长的中文内容'), text)
+  assert.ok(!text.includes('```'), text)
+  assert.ok(text.includes('key: value\nlist:\n  - one'), text)
+  assert.match(text, /^ {4}[-•] nested child$/mu)
+  assert.ok(text.includes('quoted paragraph that wraps inside the nested item'), text)
+  assert.ok(!text.includes('│ quoted'), text)
+  assert.match(text, /│ a +│ 1 +│/u)
 })
 
 test('fullscreen selection copies user text with the role marker and bubble padding removed', async () => {
@@ -319,4 +335,180 @@ test('fullscreen selection keeps a folded multi-line command blank line', async 
   assert.equal(copied.length, 1, text)
   const payload = copied[0] ?? ''
   assert.ok(payload.includes('echo a\n\necho b'), payload)
+})
+
+test('fullscreen selection copies an expanded diff body without signs or gutters', async () => {
+  const vt = new VirtualTerminal(64, 30)
+  const copied: string[] = []
+  const events: SessionEvent[] = [
+    userEvent(0, 'edit it'),
+    {
+      type: 'tool/call', seq: SessionSeq(1), time: 1_700_000_000_001,
+      data: {
+        turn: 1, step: 0, callId: ToolCallId('c5'), name: 'edit',
+        arguments: JSON.stringify({ file_path: 'x.ts', old_string: 'a\nb', new_string: 'a\nB' }),
+      },
+    },
+    {
+      type: 'tool/result', seq: SessionSeq(2), time: 1_700_000_000_100,
+      data: {
+        turn: 1, step: 0,
+        message: {
+          id: MessageId('r5'), role: 'tool', toolCallId: ToolCallId('c5'),
+          content: [{ type: 'text', text: 'ok' }],
+          source: { kind: 'tool', callId: ToolCallId('c5') },
+        },
+      },
+    },
+    assistantEvent(3, 1, 1, 'done'),
+  ] as SessionEvent[]
+  await startFullscreen(vt, events, copied)
+  const headerRow = vt.getViewport().findIndex(line => line.includes('Edit'))
+  assert.ok(headerRow >= 0, vt.getViewport().join('\n'))
+  vt.sendInput(`\x1b[<0;2;${headerRow + 1}M`)
+  vt.sendInput(`\x1b[<0;2;${headerRow + 1}m`)
+  await vt.waitForRender()
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('a\nb\nB'), text)
+  assert.ok(!text.includes('- b') && !text.includes('+ B'), text)
+})
+
+test('fullscreen selection copies a Context notice body without the card indent', async () => {
+  const vt = new VirtualTerminal(64, 28)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([{
+    kind: 'system',
+    turn: 0,
+    text: 'notice body line one\nnotice body line two',
+    label: 'agent-message',
+    icon: 'context-generic',
+    context: true,
+    contextPresentation: { form: 'relay', sourceKind: 'agent-message', senderSessionId: 'child-2', role: 'inject' },
+  } as Extract<import('../../src/transcript.ts').TranscriptMessage, { kind: 'system' }>])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const viewport = vt.getViewport().join('\n')
+  assert.ok(viewport.includes('notice body line one') && viewport.includes('notice body line two'), viewport)
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, viewport)
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('notice body line one\nnotice body line two'), text)
+  assert.ok(!text.includes('  notice body line one'), text)
+})
+
+test('fullscreen selection copies Workflow member text without the disclosure chrome', async () => {
+  const vt = new VirtualTerminal(72, 30)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([{
+    kind: 'workflow',
+    turn: 0,
+    runId: 'run-1' as never,
+    name: 'audit',
+    status: 'running',
+    members: [{
+      seq: 0,
+      label: 'worker one',
+      phase: 'Build',
+      childId: 'child-1' as never,
+      status: 'running',
+    }],
+  } as Extract<import('../../src/transcript.ts').TranscriptMessage, { kind: 'workflow' }>])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const viewport = vt.getViewport().join('\n')
+  assert.ok(viewport.includes('worker one'), viewport)
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, viewport)
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('worker one'), text)
+  assert.ok(!text.includes('  worker one'), text)
+})
+
+test('a plain transcript click never writes the clipboard', async () => {
+  const vt = new VirtualTerminal(56, 24)
+  const copied: string[] = []
+  await startFullscreen(vt, [userEvent(0, 'hello there'), assistantEvent(1, 0, 0, 'the answer')], copied)
+  const row = vt.getViewport().findIndex(line => line.includes('the answer'))
+  assert.ok(row >= 0, vt.getViewport().join('\n'))
+  vt.sendInput(`\x1b[<0;1;${row + 1}M`)
+  vt.sendInput(`\x1b[<0;1;${row + 1}m`)
+  await vt.waitForRender()
+  assert.deepEqual(copied, [])
+})
+
+test('fullscreen selection copies a PTC sub-call body through its nested card', async () => {
+  const vt = new VirtualTerminal(72, 34)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([{
+    kind: 'tool',
+    turn: 0,
+    name: 'run_code',
+    args: '{}',
+    result: 'ok',
+    status: 'ok',
+    subCalls: [{
+      kind: 'tool',
+      turn: 0,
+      name: 'bash',
+      args: JSON.stringify({ command: 'echo hello' }),
+      result: 'hello',
+      status: 'ok',
+      subCallId: 's1',
+      parentCallId: 'root-1',
+      rootCallId: 'root-1',
+    }],
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const headerRow = vt.getViewport().findIndex(line => line.includes('Run code'))
+  if (headerRow >= 0) {
+    vt.sendInput(`\x1b[<0;2;${headerRow + 1}M`)
+    vt.sendInput(`\x1b[<0;2;${headerRow + 1}m`)
+    await vt.waitForRender()
+  }
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('hello'), text)
+  assert.ok(!text.includes('  hello'), text)
+})
+
+test('a fresh fullscreen session starts a fresh logical selection', async () => {
+  const vt = new VirtualTerminal(56, 24)
+  const copied: string[] = []
+  const app = await startFullscreen(vt, [assistantEvent(0, 0, 0, 'alpha beta')], copied)
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1)
+  app.setFullscreen(false)
+  await vt.waitForRender()
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  await dragTranscript(vt)
+  assert.deepEqual(copied, ['alpha beta', 'alpha beta'])
 })
