@@ -23215,7 +23215,9 @@ export class TuiApp {
           return { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
         }
         const width = visibleWidth(row)
-        return width === 0
+        // A folded diff/command source blank paints only its gutter/prefix.
+        // It is still a real source line and must contribute a hard newline.
+        return width <= meta.prefix
           ? { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: index }
           : { kind: 'content', spans: [{ startCol: meta.prefix, endCol: width }], joinBefore: undefined, owner: this, row: index }
       })
@@ -23794,7 +23796,7 @@ export class TuiApp {
         return { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
       }
       const width = visibleWidth(row)
-      return width === 0
+      return width <= rowPrefixes[index]!
         ? { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: index }
         : { kind: 'content', spans: [{ startCol: rowPrefixes[index]!, endCol: width }], joinBefore: undefined, owner: this, row: index }
     })

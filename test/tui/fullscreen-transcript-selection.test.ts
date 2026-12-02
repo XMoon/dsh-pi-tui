@@ -282,3 +282,41 @@ test('fullscreen selection copies a read card body without its line-number gutte
   assert.ok(text.includes('alpha\n\nbeta'), text)
   assert.ok(!text.includes('│ alpha'), text)
 })
+
+
+test('fullscreen selection keeps a folded multi-line command blank line', async () => {
+  const vt = new VirtualTerminal(64, 30)
+  const copied: string[] = []
+  const events: SessionEvent[] = [
+    userEvent(0, 'run it'),
+    {
+      type: 'tool/call', seq: SessionSeq(1), time: 1_700_000_000_001,
+      data: {
+        turn: 1, step: 0, callId: ToolCallId('c4'), name: 'bash',
+        arguments: JSON.stringify({ command: 'echo a\n\necho b' }),
+      },
+    },
+    {
+      type: 'tool/result', seq: SessionSeq(2), time: 1_700_000_000_100,
+      data: {
+        turn: 1, step: 0,
+        message: {
+          id: MessageId('r4'), role: 'tool', toolCallId: ToolCallId('c4'),
+          content: [{ type: 'text', text: 'a\n\nb' }],
+          source: { kind: 'tool', callId: ToolCallId('c4') },
+        },
+      },
+    },
+    assistantEvent(3, 1, 1, 'done'),
+  ] as SessionEvent[]
+  await startFullscreen(vt, events, copied)
+  // The card starts folded (the Full transcript previews the command); the
+  // blank command line is a real source row painted only with the prompt
+  // indent, so it must survive as one hard newline.
+  const text = vt.getViewport().join('\n')
+  assert.ok(text.includes('echo a') && text.includes('echo b'), text)
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, text)
+  const payload = copied[0] ?? ''
+  assert.ok(payload.includes('echo a\n\necho b'), payload)
+})
