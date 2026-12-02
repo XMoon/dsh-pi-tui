@@ -449,17 +449,9 @@ export class UserBubbleComponent implements Component {
       const metadata: RowSelectionMeta[] = window.rows.map((line, index) => {
         const sourceIndex = window.source[index]!
         if (sourceIndex < 0) {
-          // The compact overflow marker is a real visible row, but it is not
-          // the hidden body: it is an independent hard row.
-          return line === ''
-            ? { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: index }
-            : {
-                kind: 'content',
-                spans: [{ startCol: this.markerWidth, endCol: this.markerWidth + visibleWidth(line) }],
-                joinBefore: undefined,
-                owner: this,
-                row: index,
-              }
+          // The compact overflow marker is a disclosure control, not the
+          // hidden body: it never becomes copyable text.
+          return { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
         }
         const source = childMetadata[sourceIndex]
         if (source === undefined) {

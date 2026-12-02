@@ -1246,6 +1246,37 @@ test('fullscreen: selecting the complete expanded message copies its real text',
   app.stop()
 })
 
+test('fullscreen: a copy across the folded long message keeps only the visible head and tail', async () => {
+  const vt = new VirtualTerminal(100, 40)
+  const copied: string[] = []
+  const app = new TuiApp(
+    vt,
+    { onSubmit: () => {}, onExit: () => {} },
+    { copySelection: async (text) => { copied.push(text); return true } },
+  )
+  app.start()
+  startedApps.add(app)
+  app.setTranscript([user(lines(21)), { kind: 'assistant', turn: 0, text: 'TAILANSWER' }])
+  app.setFullscreen(true)
+  const rows = await viewRows(vt)
+  assert.equal(compactMarkerCount(rows), 1, `the long message must start folded:\n${rows.join('\n')}`)
+  const headY = rows.findIndex(row => row.includes('line1'))
+  const tailY = rows.findIndex(row => row.includes('line21'))
+  assert.ok(headY >= 0 && tailY > headY, `the visible head and tail must be painted:\n${rows.join('\n')}`)
+  vt.sendInput(`\x1b[<0;1;${headY + 1}M`)
+  vt.sendInput(`\x1b[<32;60;${tailY + 1}M`)
+  vt.sendInput(`\x1b[<0;60;${tailY + 1}m`)
+  await vt.waitForRender()
+  assert.equal(copied.length, 1, `the folded drag must reach the copy policy:\n${rows.join('\n')}`)
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('line1\nline2\nline3\nline4'), text)
+  assert.ok(text.includes('line19\nline20\nline21'), text)
+  assert.ok(!text.includes('line5'), `hidden content was reconstructed:\n${text}`)
+  assert.ok(!text.includes('line10'), `hidden content was reconstructed:\n${text}`)
+  assert.ok(!text.includes('rows compacted'), `the fold marker leaked into the payload:\n${text}`)
+  app.stop()
+})
+
 // ── Durable steer + pending→durable handoff ──────────────────────────────
 
 test('durable same-turn steer uses the ordinary long-user fold (no steer-specific renderer)', async () => {
