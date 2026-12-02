@@ -21,6 +21,7 @@ import type {
   NativeAttachOptions,
   NativeClient,
   NativeClientStatus,
+  NativeCommandAttachment,
   NativeHostIdentity,
   NativeImageAttachmentRef,
   NativeJob,
@@ -4002,6 +4003,21 @@ test('qualifies the installed Native Client business and interaction paths', { t
     {
       const host = await scene.startHost({ scenario: 'command-cancel', commandCancel: true })
       let client: NativeClient | undefined
+      let barrierReleased = false
+      // The fixture handlers wait for this file, not for the caller signal.
+      // Every exit path must release started work before closing/stopping.
+      const releaseBarrier = (): void => {
+        if (barrierReleased) return
+        const path = host.commandCancelReleasePath
+        if (typeof path !== 'string' || path === '') return
+        try {
+          writeFileSync(path, 'release\n', { mode: 0o600, flag: 'wx' })
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        }
+        barrierReleased = true
+      }
+      let primary: unknown
       try {
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'command-cancel')
@@ -4031,7 +4047,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const renamed = await reopened.rename('native command cancel survivor')
         expect(renamed.kind, resultSummary(renamed)).toBe('committed')
 
-        writeFileSync(host.commandCancelReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
+        releaseBarrier()
         const [releasedFirst, releasedSecond] = await Promise.all([
           fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
             event => event.kind === 'command-cancel-released' && event.commandId === started.commandId,
@@ -4049,9 +4065,20 @@ test('qualifies the installed Native Client business and interaction paths', { t
           second: { commandId: secondStarted.commandId, result: secondResult.kind, handleSurvived: true },
           released: [releasedFirst.commandId, releasedSecond.commandId],
         })
+      } catch (error) {
+        primary = error
+        throw error
       } finally {
-        await client?.close()
-        await scene.stopHost(host)
+        const cleanupErrors: unknown[] = []
+        try { releaseBarrier() } catch (error) { cleanupErrors.push(error) }
+        try { await client?.close() } catch (error) { cleanupErrors.push(error) }
+        try { await scene.stopHost(host) } catch (error) { cleanupErrors.push(error) }
+        if (cleanupErrors.length > 0) {
+          if (primary !== undefined) {
+            throw new AggregateError([primary, ...cleanupErrors], 'command-cancel qualification and cleanup both failed')
+          }
+          throw cleanupErrors[0]
+        }
       }
     }
 
@@ -5850,6 +5877,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
 
   type ObservedCall = {
     readonly order: number
+    readonly dispatch?: number
     readonly kind: 'commands/execute' | 'commands/list' | 'session/prompt' | 'upload'
     readonly line?: string
     readonly target?: string
@@ -5863,6 +5891,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
   }
   const observedCalls: ObservedCall[] = []
   let callOrder = 0
+  let uploadDispatches = 0
   let triggerOnUploadResponse: ((payload: Record<string, any>) => void) | undefined
   let interceptCommandResponse: ((line: string, response: Response) => Promise<Response> | Response) | undefined
   const originalFetch = globalThis.fetch
@@ -5899,12 +5928,17 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       return response
     }
     if (url.pathname === '/api/session/uploadFileBinary') {
+      // Count the request at entry so a zero-dispatch negative control cannot
+      // be satisfied by an aborted/failed response that never reached parsing.
+      const order = callOrder++
+      const dispatch = uploadDispatches++
       const response = await originalFetch(input, init)
       // Clone the REAL binary response and read the actual receipt envelope;
       // the wire request itself is never modified.
       const payload = await response.clone().json() as Record<string, any>
       observedCalls.push({
-        order: callOrder++,
+        order,
+        dispatch,
         kind: 'upload',
         receipt: {
           ...typeof payload?.value?.receiptId === 'string' ? { receiptId: payload.value.receiptId } : {},
@@ -5962,16 +5996,35 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     const fileBBacking = Buffer.from(`view:${fileBPayload.toString('utf8')}:tail`, 'utf8')
     const fileBBytes = new Uint8Array(fileBBacking.buffer, fileBBacking.byteOffset + 'view:'.length, fileBPayload.byteLength)
     expect(Buffer.from(fileBBytes).equals(fileBPayload), 'the second file input is a real typed-array view').toBe(true)
-    const uploadsBeforeMixed = uploads().length
-    const mixed = await session.command({
+    const mixedInput: NativeCommandAttachment[] = [
+      imageInput,
+      { type: 'file', name: 'native-command-a.txt', bytes: fileABytes },
+      imageInput,
+      { type: 'file', name: 'native-command-b.txt', bytes: fileBBytes },
+    ]
+    const laterFileDescriptor = mixedInput[3] as { type: 'file'; name: string; bytes: Uint8Array }
+    const mutatedFileBytes = Buffer.from('mutated descriptor bytes\n', 'utf8')
+    let mixedUploadResponses = 0
+    triggerOnUploadResponse = () => {
+      mixedUploadResponses += 1
+      if (mixedUploadResponses === 1) {
+        // The input was captured synchronously when command() was called; a
+        // descriptor mutated while the FIRST upload is in flight must not
+        // change the later file's name or bytes reference.
+        laterFileDescriptor.name = 'mutated-descriptor-name.txt'
+        laterFileDescriptor.bytes = mutatedFileBytes
+      }
+    }
+    const uploadsBeforeMixed = uploadDispatches
+    const pendingMixed = session.command({
       line: `/files inspect ${mixedMarker}`,
-      attachments: [
-        imageInput,
-        { type: 'file', name: 'native-command-a.txt', bytes: fileABytes },
-        imageInput,
-        { type: 'file', name: 'native-command-b.txt', bytes: fileBBytes },
-      ],
+      attachments: mixedInput,
     })
+    // Replacing a later input slot after the call returns must not change the
+    // already-captured ordered descriptors either.
+    mixedInput[3] = { type: 'file', name: 'mutated-slot-name.txt', bytes: mutatedFileBytes }
+    const mixed = await pendingMixed
+    triggerOnUploadResponse = undefined
     expect(mixed.kind, resultSummary(mixed)).toBe('completed')
     assert(mixed.kind === 'completed')
     expect(mixed.result).toMatchObject({ kind: 'success', text: 'file verified' })
@@ -5979,6 +6032,9 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       event => event.kind === 'cfr-command-invocation'
         && typeof event.args === 'string' && event.args.includes(mixedMarker),
       'ordered mixed command Host invocation')
+    expect(uploadDispatches - uploadsBeforeMixed, 'each input file dispatches exactly one real upload').toBe(2)
+    expect(mixedUploadResponses, 'both real uploads completed before the command dispatch').toBe(2)
+    expect(laterFileDescriptor.name, 'the control really mutated the caller descriptor').toBe('mutated-descriptor-name.txt')
     expect(mixedInvocation.sessionId).toBe(sessionId)
     expect(mixedInvocation.commandId).toBe(mixed.commandId)
     expect(String(mixedInvocation.args)).toContain('inspect')
@@ -5997,7 +6053,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     expect(mixedAttachments[1]!.refBytes).toBe(fileABytes.byteLength)
     expect(mixedAttachments[1]!.bytes).toBe(fileABytes.byteLength)
     expect(mixedAttachments[1]!.sha256).toBe(digest(fileABytes))
-    expect(mixedAttachments[3]!.name).toBe('native-command-b.txt')
+    expect(mixedAttachments[3]!.name, 'the captured later descriptor name wins over mutation').toBe('native-command-b.txt')
     expect(mixedAttachments[3]!.refBytes).toBe(fileBPayload.byteLength)
     expect(mixedAttachments[3]!.bytes).toBe(fileBPayload.byteLength)
     expect(mixedAttachments[3]!.sha256).toBe(digest(fileBPayload))
@@ -6011,11 +6067,13 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     expect(wireAttachments[0]!.mediaType).toBe('image/png')
     expect(wireAttachments[0]!.data).toBe(PNG_1X1_BYTES.toString('base64'))
     expect(wireAttachments[2]!.data).toBe(PNG_1X1_BYTES.toString('base64'))
-    const mixedUploads = uploads().slice(uploadsBeforeMixed)
+    const mixedUploads = uploads().filter(call => (call.dispatch ?? -1) >= uploadsBeforeMixed)
     expect(mixedUploads).toHaveLength(2)
     expect(mixedUploads[0]!.receipt?.name).toBe('native-command-a.txt')
     expect(mixedUploads[0]!.receipt?.bytes).toBe(fileABytes.byteLength)
-    expect(mixedUploads[1]!.receipt?.name).toBe('native-command-b.txt')
+    expect(mixedUploads[1]!.receipt?.name, 'the captured later descriptor bytes/name were uploaded').toBe('native-command-b.txt')
+    expect(observedCalls.some(call => call.kind === 'upload'
+      && (call.receipt?.name === 'mutated-descriptor-name.txt' || call.receipt?.name === 'mutated-slot-name.txt'))).toBe(false)
     expect(mixedUploads[1]!.receipt?.bytes).toBe(fileBPayload.byteLength)
     expect(typeof mixedUploads[0]!.receipt?.receiptId).toBe('string')
     expect(mixedUploads[0]!.receipt?.receiptId).not.toBe(mixedUploads[1]!.receipt?.receiptId)
@@ -6055,8 +6113,14 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       },
       wire: {
         dispatches: mixedWire.length,
+        uploadDispatches: uploadDispatches - uploadsBeforeMixed,
         receipts: [wireAttachments[1]!.receiptId, wireAttachments[3]!.receiptId],
         uploads: mixedUploads.map(call => call.receipt),
+      },
+      capturedInput: {
+        slotReplaced: true,
+        descriptorMutated: true,
+        mutatedName: laterFileDescriptor.name,
       },
       lifecycle: { runSeq: seqOf(mixedRun), doneSeq: seqOf(mixedDone), doneKind: mixedDone.data?.kind },
     })
@@ -6064,7 +6128,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     // B. A real command that does not declare attachments completes with an
     // official error after the file was staged, and never enters the handler.
     const noFilesMarker = `native-command-no-files-${Date.now()}-${process.pid}`
-    const uploadsBeforeNoFiles = uploads().length
+    const uploadsBeforeNoFiles = uploadDispatches
     const noFiles = await session.command({
       line: `/no-files ${noFilesMarker}`,
       attachments: [{ type: 'file', name: 'native-command-refused.txt', bytes: fileABytes }],
@@ -6074,7 +6138,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     expect(noFiles.result.kind).toBe('error')
     assert(noFiles.result.kind === 'error')
     expect(noFiles.result.text).toContain('does not accept attachments')
-    expect(uploads().length - uploadsBeforeNoFiles,
+    expect(uploadDispatches - uploadsBeforeNoFiles,
       'the ordered file was really staged before the official executor refused it').toBe(1)
     expect(commandExecutions(noFilesMarker)).toHaveLength(1)
     const noFilesRun = await scene.waitForSessionEvent(sessionId, 0,
@@ -6100,7 +6164,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     // C. A pre-aborted caller and an invalid tail both finish before staging.
     const preAbort = new AbortController()
     preAbort.abort(new Error('qualification: pre-aborted command'))
-    const uploadsBeforePreAbort = uploads().length
+    const uploadsBeforePreAbort = uploadDispatches
     const executionsBeforePreAbort = commandExecutions('pre-aborted-').length
     const preAborted = await session.command({
       line: `/files inspect pre-aborted-${mixedMarker}`,
@@ -6108,10 +6172,10 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       signal: preAbort.signal,
     })
     expect(preAborted, resultSummary(preAborted)).toMatchObject({ kind: 'not-dispatched', code: 'NATIVE_OPERATION_CANCELLED' })
-    expect(uploads().length, 'a pre-aborted command stages nothing').toBe(uploadsBeforePreAbort)
+    expect(uploadDispatches, 'a pre-aborted command dispatches no upload').toBe(uploadsBeforePreAbort)
     expect(commandExecutions('pre-aborted-').length).toBe(executionsBeforePreAbort)
 
-    const uploadsBeforeInvalid = uploads().length
+    const uploadsBeforeInvalid = uploadDispatches
     const executionsBeforeInvalid = observedCalls.filter(call => call.kind === 'commands/execute').length
     await expect(session.command({
       line: `/files inspect invalid-${mixedMarker}`,
@@ -6120,7 +6184,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
         { type: 'text', text: 'not a command attachment' } as never,
       ],
     })).rejects.toMatchObject({ code: 'NATIVE_CLIENT_INVALID_INPUT' })
-    expect(uploads().length, 'the complete array is validated before any staging').toBe(uploadsBeforeInvalid)
+    expect(uploadDispatches, 'the complete array is validated before any staging').toBe(uploadsBeforeInvalid)
     expect(observedCalls.filter(call => call.kind === 'commands/execute').length).toBe(executionsBeforeInvalid)
     pass('command-staging-admission', {
       preAborted,
@@ -6140,7 +6204,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       stagingAbortReceipt = typeof payload?.value?.receiptId === 'string' ? payload.value.receiptId : undefined
       stagingAbort.abort(new Error('qualification: abort after the actual staged receipt'))
     }
-    const uploadsBeforeStagingAbort = uploads().length
+    const uploadsBeforeStagingAbort = uploadDispatches
     const executionsBeforeStagingAbort = observedCalls.filter(call => call.kind === 'commands/execute').length
     const stagingAbortMarker = `native-command-staging-abort-${Date.now()}-${process.pid}`
     const stagedAbort = await session.command({
@@ -6152,8 +6216,9 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     expect(stagedAbort, resultSummary(stagedAbort)).toMatchObject({ kind: 'not-dispatched', code: 'NATIVE_OPERATION_CANCELLED' })
     expect(stagingAbortTriggered).toBe(true)
     expect(typeof stagingAbortReceipt).toBe('string')
-    expect(uploads().length - uploadsBeforeStagingAbort, 'exactly one real upload happened before the abort').toBe(1)
-    expect(uploads()[uploadsBeforeStagingAbort]!.receipt?.receiptId).toBe(stagingAbortReceipt)
+    expect(uploadDispatches - uploadsBeforeStagingAbort, 'exactly one real upload dispatch happened before the abort').toBe(1)
+    const stagedAbortUpload = defined(uploads().find(call => call.dispatch === uploadsBeforeStagingAbort), 'staged abort upload receipt')
+    expect(stagedAbortUpload.receipt?.receiptId).toBe(stagingAbortReceipt)
     expect(observedCalls.filter(call => call.kind === 'commands/execute').length,
       'a staged abort dispatches no business command').toBe(executionsBeforeStagingAbort)
     pass('command-staging-abort', {

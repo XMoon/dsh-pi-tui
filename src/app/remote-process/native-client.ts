@@ -928,33 +928,64 @@ function requireNonEmpty(value: string, label: string): string {
   return value
 }
 
-/** Validate the complete ordered attachment array before any Host IO starts. */
-function validateCommandAttachments(attachments: readonly NativeCommandAttachment[] | undefined): void {
-  if (attachments === undefined) return
+/** A fixed command attachment descriptor captured before the first await. */
+type CapturedCommandAttachment =
+  | {
+    readonly type: 'image'
+    readonly mediaType: NativeImageAttachmentRef['mediaType']
+    readonly name?: string
+    readonly bytes: Uint8Array
+  }
+  | {
+    readonly type: 'file'
+    readonly name: string
+    readonly bytes: Uint8Array
+  }
+
+/**
+ * Validate the complete ordered attachment array and capture plain descriptors
+ * synchronously, before any Host IO or await. Later staging reads only these
+ * captured descriptors: replacing an input array slot or mutating a caller's
+ * descriptor afterwards cannot change what was validated and submitted. The
+ * bytes REFERENCE is retained without copying (callers must keep the referenced
+ * bytes unmodified until the operation settles, as with prompt content).
+ */
+function captureCommandAttachments(
+  attachments: readonly NativeCommandAttachment[] | undefined,
+): readonly CapturedCommandAttachment[] {
+  if (attachments === undefined) return []
   if (!Array.isArray(attachments)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command attachments must be an array')
+  const captured: CapturedCommandAttachment[] = []
   for (const part of attachments) {
     if (typeof part !== 'object' || part === null) {
       throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command attachments must be objects')
     }
     switch (part.type) {
-      case 'image':
-        if (!(part.bytes instanceof Uint8Array)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'attachment bytes must be Uint8Array')
-        if (part.mediaType !== 'image/png' && part.mediaType !== 'image/jpeg'
-          && part.mediaType !== 'image/webp' && part.mediaType !== 'image/gif') {
+      case 'image': {
+        const { bytes, mediaType, name } = part
+        if (!(bytes instanceof Uint8Array)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'attachment bytes must be Uint8Array')
+        if (mediaType !== 'image/png' && mediaType !== 'image/jpeg'
+          && mediaType !== 'image/webp' && mediaType !== 'image/gif') {
           throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'image media type is invalid')
         }
-        if (part.name !== undefined && typeof part.name !== 'string') {
+        if (name !== undefined && typeof name !== 'string') {
           throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'image name must be a string')
         }
+        captured.push({ type: 'image', mediaType, bytes, ...name === undefined ? {} : { name } })
         break
-      case 'file':
-        if (!(part.bytes instanceof Uint8Array)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'attachment bytes must be Uint8Array')
-        requireNonEmpty(part.name, 'file name')
+      }
+      case 'file': {
+        const { bytes, name } = part
+        if (!(bytes instanceof Uint8Array)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'attachment bytes must be Uint8Array')
+        requireNonEmpty(name, 'file name')
+        captured.push({ type: 'file', name, bytes })
         break
+      }
       default:
         throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command attachments may contain only image or file parts')
     }
   }
+  return captured
 }
 
 function validateProfileName(profile: string): void {
@@ -2739,8 +2770,7 @@ class OwnedNativeSession implements NativeSession {
     const line = input.line
     requireNonEmpty(line, 'line')
     if (!line.startsWith('/')) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command line must start with a slash')
-    const attachments = input.attachments
-    validateCommandAttachments(attachments)
+    const attachments = captureCommandAttachments(input.attachments)
     const admission = this.admission(input.signal)
     if ('kind' in admission) return admission
     const signal = admission.signal
@@ -2751,7 +2781,7 @@ class OwnedNativeSession implements NativeSession {
       const interruptedAtStart = this.recheck(admission.generation)
       if (interruptedAtStart !== undefined) return interruptedAtStart
       if (signal.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.')
-      const inputAttachments = attachments ?? []
+      const inputAttachments = attachments
       // A known native child has no official command-file delivery route.
       // Refuse the whole ordered input before any staging or business dispatch.
       if (this.isKnownNativeChild() && inputAttachments.some(part => part.type === 'file')) {

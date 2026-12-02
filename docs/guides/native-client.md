@@ -103,8 +103,15 @@ const command = await session.command({
   ],
   signal,
 })
-if (command.kind === 'completed' && command.result.kind === 'error') throw new Error(command.result.text)
-if (command.kind === 'not-matched') throw new Error('the Host did not match the command')
+switch (command.kind) {
+  case 'completed':
+    if (command.result.kind === 'error') throw new Error(command.result.text)
+    break
+  case 'not-matched':
+    throw new Error('the Host did not match the command')
+  default:
+    throw new Error(`${command.kind}: ${command.code}`)
+}
 await session.close()
 await client.close()
 ```
@@ -159,10 +166,15 @@ current Host Session's native content.
 `command({ line, attachments?, signal? })` dispatches one explicit Host command
 on the owned Session. `line` is the complete slash command line; the Client
 neither trims nor rewrites it. `attachments` is an ordered array of only the
-existing image/file part shapes (never text). Images are sent inline as encoded
-bytes; files are staged through the official uploader in submitted order inside
-the same authorized request, and a known native child refuses a file-bearing
-input before staging (`NATIVE_COMMAND_SUBAGENT_FILE_UNSUPPORTED`). `completed`
+existing image/file part shapes (never text). The ordered descriptors — type,
+media type, name and the `Uint8Array` reference — are captured synchronously
+before the first `await`, so replacing an input array slot or mutating a
+descriptor afterwards cannot change the validated submission; the bytes are not
+copied or frozen, and the caller must keep the referenced bytes unmodified until
+the operation settles. Images are sent inline as encoded bytes; files are staged
+through the official uploader in submitted order inside the same authorized
+request, and a known native child refuses a file-bearing input before staging
+(`NATIVE_COMMAND_SUBAGENT_FILE_UNSUPPORTED`). `completed`
 carries the official returned `commandId` and `result` (`success` or `error`);
 `not-matched` proves the official owner resolved no command and carries no id.
 A real upload or receipt failure before dispatch is `not-dispatched` with a
