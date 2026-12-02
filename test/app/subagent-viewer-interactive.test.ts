@@ -106,17 +106,26 @@ test('the child draft never mixes with the main draft: enter/exit round-trips bo
   const { vt, app } = await startApp()
   app.setDraft('main draft abc')
   await vt.waitForRender()
+  assert.equal(app.mainDraft(), 'main draft abc', 'the main owner draft is readable before the viewer')
   // Enter the continuable viewer: the editor shows the (empty) child draft.
   app.setViewerMode(continuable())
   await vt.waitForRender()
   assert.equal(app.getDraft(), '', 'the main draft must NOT appear in the child editor')
+  // SB-3: the archive posture reads the MAIN owner draft, never the visible
+  // child draft. A nonempty main draft parked under an empty viewer must stay
+  // visible to that read (otherwise an external archive could detach A and
+  // lose it).
+  assert.equal(app.mainDraft(), 'main draft abc',
+    'the parked MAIN draft stays readable while the viewer owns the editor')
   vt.sendInput('child draft xyz')
   await vt.waitForRender()
   assert.equal(app.getDraft(), 'child draft xyz')
+  assert.equal(app.mainDraft(), 'main draft abc', 'typing in the child never mutates the main draft read')
   // Exit: the main draft returns; the child draft is parked.
   app.setViewerMode(undefined)
   await vt.waitForRender()
   assert.equal(app.getDraft(), 'main draft abc', 'the main draft must be restored exactly')
+  assert.equal(app.mainDraft(), 'main draft abc', 'the main read follows the restored owner draft')
   // Re-enter the SAME child: the unsent child draft is back.
   app.setViewerMode(continuable())
   await vt.waitForRender()
