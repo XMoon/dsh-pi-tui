@@ -28,8 +28,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { request as httpRequest } from 'node:http'
+import { connect as netConnect } from 'node:net'
 import { userInfo } from 'node:os'
-import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -283,7 +284,7 @@ const PROCESS_CLIENT_TERMINAL_MODES = new Set([
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
 const PROCESS_STARTUP_STOP_STAGES = new Set(['domain', 'surface', 'loader-gate', 'before-start'])
 const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss', 'preset-roster-read'])
-const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences'])
+const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences', 'peer-acp'])
 let EXPECTED_PACKAGE_NAME
 let hostStatusSequence = 0
 let processReadAuthoritySequence = 0
@@ -296,7 +297,24 @@ let nativeCleanupPromise
 // heavy profile and fixture modules. A fork can deliver `disconnect` while the
 // module graph is still evaluating; an event registered after that point is not
 // replayed. The implementation modules are loaded immediately below this block.
+// Carrier IO is deliberately NOT part of the lifecycle mutation queue: one
+// pending READ must never block the matching WRITE or a stop/signal message.
+// The carrier owner is an independent resource; lifecycle mutations stay
+// serialized through `queue`.
+const ACP_CARRIER_CONCURRENT_TYPES = new Set([
+  'ACP_CARRIER_READ', 'ACP_CARRIER_WRITE', 'ACP_CARRIER_END',
+  'ACP_CARRIER_WAIT', 'ACP_CARRIER_FACTS', 'ACP_CARRIER_CLOSE',
+  'ACP_CARRIER_OUTPUT_BREAK', 'ACP_CARRIER_SIGNAL_PARENT',
+])
+
 process.on('message', message => {
+  if (ACP_CARRIER_CONCURRENT_TYPES.has(message?.type)) {
+    dispatch(message).catch(error => {
+      if (lifecycleClosed) return
+      writeReceipt({ phase: 'NOT_QUIESCED', errorName: boundedError(error) })
+    })
+    return
+  }
   queue = queue.then(() => {
     // After the lifecycle closed, pending messages are dropped, never run:
     // a queued request must not recreate a directory or a process while
@@ -947,6 +965,7 @@ function publicHostFacts(handle) {
     timedDuplicateBarrierPath: handle.timedDuplicateBarrierPath ?? null,
     timedExpiredBarrierPath: handle.timedExpiredBarrierPath ?? null,
     cancelAgentBarrierPath: handle.cancelAgentBarrierPath ?? null,
+    acpMutationBarrierPath: handle.acpMutationBarrierPath ?? null,
     imageProbePath: handle.imageProbePath ?? null,
     commandCancelReleasePath: handle.commandCancelReleasePath ?? null,
     herdr: handle.herdr == null ? null : {
@@ -2942,6 +2961,16 @@ async function cleanup(reason, options = {}) {
     let clean = true
     let independentDaemonJoinBlocked = false
     let independentTerminalScopeProven = true
+    // The ACP carriers are owned by this Supervisor. On abnormal teardown they
+    // are closed here so FINALIZE never removes a root with a live socket or
+    // public stdio group. P4-I's independent-daemon flags above remain part of
+    // the same cleanup owner.
+    try {
+      await closeAcpCarriers(reason)
+    } catch (error) {
+      clean = false
+      appendNote('acp-carrier-cleanup-failed', { reason: boundedError(error) })
+    }
     let accountSettlementNoted = false
     let releaseAccountHostOperations
     let accountSettlement
@@ -5757,10 +5786,28 @@ async function handleStartHost(message) {
   let commandCancelReleasePath
   let webChangesNonce
   let herdr
+  let acpMutationBarrierPath
   const webFault = message.webFault
   if (scene.kind === 'process') {
     scenario = message.scenario
     crashSignal = message.crashSignal
+    if (message.acpMutationBarrier !== undefined && message.acpMutationBarrier !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST acpMutationBarrier may only be true when set')
+    }
+    if (message.acpCrash !== undefined && message.acpCrash !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST acpCrash may only be true when set')
+    }
+    const acpMutationBarrier = message.acpMutationBarrier === true
+    const acpCrash = message.acpCrash === true
+    if (acpMutationBarrier && acpCrash) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST ACP mutation and crash controls are mutually exclusive')
+    }
+    if (acpMutationBarrier && (scenario !== undefined || crashSignal !== undefined)) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST acpMutationBarrier requires an ordinary ready Host')
+    }
+    if (acpCrash && (crashSignal !== 'SIGKILL' || scenario !== undefined)) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST acpCrash requires crashSignal SIGKILL and no workload scenario')
+    }
     if (scenario !== undefined && !PROCESS_HOST_SCENARIOS.has(scenario)) {
       throw new Error(`START_HOST: unknown process workload scenario ${JSON.stringify(scenario)}`)
     }
@@ -5773,7 +5820,7 @@ async function handleStartHost(message) {
     if (crashSignal !== undefined && !PROCESS_HOST_CRASH_SIGNALS.has(crashSignal)) {
       throw new Error(`START_HOST: unknown process crash signal ${JSON.stringify(crashSignal)}`)
     }
-    if (crashSignal !== undefined && scenario !== 'long-turn') {
+    if (crashSignal !== undefined && scenario !== 'long-turn' && !acpCrash) {
       throw new Error('START_HOST: a declared crash signal requires the long-turn workload')
     }
     if (message.extraEnv !== undefined) {
@@ -5895,6 +5942,14 @@ async function handleStartHost(message) {
       SPLIT_PROCESS_DSH_ANCHOR: scene.installation.anchor,
       SPLIT_PROCESS_PROFILE: 'pi-tui',
       SPLIT_PROCESS_SCRATCH: hostScratch,
+    }
+    if (message.acpMutationBarrier === true) {
+      // The controller waits for this file to exist; writing it now means the
+      // barrier starts released. Re-arming removes it through the fixed
+      // handler below; the Worker never receives the path.
+      acpMutationBarrierPath = join(workRoot, 'acp-mutation.barrier')
+      writeFileSync(acpMutationBarrierPath, 'release\n', { mode: 0o600, flag: 'wx' })
+      env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER = acpMutationBarrierPath
     }
     if (shellCompletionLocality) {
       const completionBin = join(workRoot, 'completion-bin')
@@ -6347,6 +6402,7 @@ async function handleStartHost(message) {
     cancelAgentBarrierPath,
     imageProbePath,
     commandCancelReleasePath,
+    acpMutationBarrierPath,
     webUi: webUiMode ?? null,
     webFault: webFault ?? null,
     webChangesNonce,
@@ -7244,6 +7300,452 @@ async function handleReleaseAccountHost(message) {
   }
   await releaseHostCarrierGap('RELEASE_ACCOUNT_HOST_CARRIER_GAP', 'account-host-carrier-gap-released')
   writeReceipt({ accountHostHold: null })
+}
+
+function requireAcpMutationBarrierHost(message, label) {
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const handle = activeHost
+  if (handle === undefined || handle.hostId !== message.hostId) throw new Error(`${label}: unknown hostId`)
+  if (handle.exited) throw new Error(`${label}: Host already exited`)
+  if (handle.ready === undefined) throw new Error(`${label}: the Host is not ready`)
+  const path = handle.acpMutationBarrierPath
+  if (typeof path !== 'string' || path === '') {
+    throw new Error(`${label}: this Host was not started with the ACP mutation barrier`)
+  }
+  return { handle, path }
+}
+
+async function handleRearmAcpMutationBarrier(message) {
+  const { path } = requireAcpMutationBarrierHost(message, 'REARM_ACP_MUTATION_BARRIER')
+  try {
+    unlinkSync(path)
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new Error('REARM_ACP_MUTATION_BARRIER: the barrier is already armed')
+    throw new Error(`REARM_ACP_MUTATION_BARRIER: the released barrier could not be removed: ${boundedError(error)}`)
+  }
+  appendNote('acp-mutation-barrier-armed', { path: basename(path) })
+  writeReceipt({})
+  return { armed: true }
+}
+
+async function handleReleaseAcpMutationBarrier(message) {
+  const { path } = requireAcpMutationBarrierHost(message, 'RELEASE_ACP_MUTATION_BARRIER')
+  try {
+    writeFileSync(path, 'release\n', { mode: 0o600, flag: 'wx' })
+  } catch (error) {
+    if (error?.code === 'EEXIST') throw new Error('RELEASE_ACP_MUTATION_BARRIER: the barrier is already released')
+    throw new Error(`RELEASE_ACP_MUTATION_BARRIER: the barrier could not be released: ${boundedError(error)}`)
+  }
+  appendNote('acp-mutation-barrier-released', { path: basename(path) })
+  writeReceipt({})
+  return { released: true }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ACP carrier: the ONE Supervisor-owned transport IO for the raw UDS and the
+// public stdio bridge. The Worker never receives a path, PID or child handle;
+// it pulls bytes through the fixed IPC ops below. Nothing here parses ACP:
+// the Worker's official SDK / raw driver owns the protocol.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const acpCarriers = new Map()
+let acpCarrierSequence = 0
+const ACP_CARRIER_CHUNK_BYTES = 64 * 1024
+const ACP_CARRIER_QUEUE_LIMIT = 4 * 1024 * 1024
+const ACP_SUN_PATH_BYTES = 104
+
+function acpCarrierById(carrierId, label) {
+  const carrier = acpCarriers.get(carrierId)
+  if (carrier === undefined) throw new Error(`${label}: unknown ACP carrier ${JSON.stringify(carrierId)}`)
+  return carrier
+}
+
+function acpScopeDirFor(scopeId) {
+  if (typeof scopeId !== 'string' || !/^[0-9a-f]{64}$/u.test(scopeId)) {
+    throw new Error('ACP_CARRIER: the Host has no canonical scope id')
+  }
+  return process.platform === 'darwin'
+    ? join('/private/tmp', `dpt-${String(process.getuid())}-${scopeId.slice(0, 40)}`)
+    : processScope.dir
+}
+
+function acpEndpointFor(scopeId) {
+  return join(acpScopeDirFor(scopeId), 'acp.sock')
+}
+
+function acpRawConnectTarget(endpoint, scopeDir) {
+  if (process.platform === 'linux' && Buffer.byteLength(endpoint, 'utf8') + 1 > ACP_SUN_PATH_BYTES) {
+    const dirFd = openSync(scopeDir, 'r')
+    return {
+      target: `/proc/self/fd/${String(dirFd)}/acp.sock`,
+      release: () => { try { closeSync(dirFd) } catch { /* the connect no longer needs it */ } },
+    }
+  }
+  return { target: endpoint, release: () => {} }
+}
+
+function resolveAcpCarrierHost(hostId, label) {
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const handle = hosts.find(candidate => candidate.hostId === hostId)
+  if (handle === undefined) throw new Error(`${label}: unknown hostId`)
+  if (handle.exited) throw new Error(`${label}: the Host/attempt already exited`)
+  const scopeId = handle.expectedScopeId ?? handle.ready?.localHost?.scopeId
+  if (typeof scopeId !== 'string' || scopeId === '') throw new Error(`${label}: the Host has no recorded scope id`)
+  return { handle, scopeId }
+}
+
+function takeAcpCarrierChunk(carrier) {
+  if (carrier.queue.length === 0) return undefined
+  let remaining = ACP_CARRIER_CHUNK_BYTES
+  const parts = []
+  while (remaining > 0 && carrier.queue.length > 0) {
+    const head = carrier.queue[0]
+    if (head.length <= remaining) {
+      parts.push(head)
+      carrier.queue.shift()
+      remaining -= head.length
+    } else {
+      parts.push(head.subarray(0, remaining))
+      carrier.queue[0] = head.subarray(remaining)
+      remaining = 0
+    }
+  }
+  const chunk = Buffer.concat(parts)
+  carrier.queueBytes -= chunk.length
+  carrier.bytesIn += chunk.length
+  return chunk
+}
+
+function respondToAcpCarrierRead(carrier) {
+  const chunk = takeAcpCarrierChunk(carrier)
+  if (chunk !== undefined) return { data: chunk.toString('base64'), eof: false, bytes: chunk.length }
+  if (carrier.error !== undefined) {
+    throw new Error(`${carrier.label}: ${carrier.error.code}: ${carrier.error.message}`)
+  }
+  if (carrier.eof) return { data: '', eof: true, bytes: 0 }
+  return undefined
+}
+
+function wakeAcpCarrier(carrier) {
+  const waiter = carrier.readWaiter
+  if (waiter === undefined) return
+  let response
+  try {
+    response = respondToAcpCarrierRead(carrier)
+  } catch (error) {
+    response = { error }
+  }
+  if (response === undefined) return
+  carrier.readWaiter = undefined
+  clearTimeout(waiter.timer)
+  if (response.error !== undefined) waiter.reject(response.error)
+  else waiter.resolve(response)
+}
+
+function finishAcpCarrier(carrier, terminal, error) {
+  if (carrier.terminalSettled) return
+  carrier.terminalSettled = true
+  if (error !== undefined) carrier.error = error
+  carrier.eof = true
+  carrier.terminal.resolve(terminal)
+  wakeAcpCarrier(carrier)
+}
+
+function createAcpCarrier({ kind, label, hostId, endpoint, stream, child, helper, hostPid, hostBirth, scopeId }) {
+  const carrier = {
+    carrierId: `acp-carrier-${String(++acpCarrierSequence)}-${String(Date.now())}`,
+    kind,
+    label,
+    hostId,
+    endpoint,
+    stream,
+    child,
+    helper,
+    hostPid,
+    hostBirth,
+    scopeId,
+    queue: [],
+    queueBytes: 0,
+    bytesIn: 0,
+    bytesOut: 0,
+    eof: false,
+    error: undefined,
+    terminal: Promise.withResolvers(),
+    terminalSettled: false,
+    readWaiter: undefined,
+    outputBroken: false,
+    inputEnded: false,
+    closed: false,
+  }
+  acpCarriers.set(carrier.carrierId, carrier)
+  stream.on('data', chunk => {
+    if (carrier.eof || carrier.error !== undefined) return
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    carrier.queue.push(buffer)
+    carrier.queueBytes += buffer.length
+    if (carrier.queueBytes > ACP_CARRIER_QUEUE_LIMIT) {
+      carrier.error = { code: 'ACP_CARRIER_OUTPUT_OVERFLOW', message: 'the Worker did not consume ACP output' }
+      stream.destroy()
+      finishAcpCarrier(carrier, { kind: 'transport-error', code: 'ACP_CARRIER_OUTPUT_OVERFLOW' }, carrier.error)
+      return
+    }
+    wakeAcpCarrier(carrier)
+  })
+  stream.on('end', () => { carrier.eof = true; wakeAcpCarrier(carrier) })
+  stream.on('close', () => {
+    if (carrier.kind === 'raw') {
+      carrier.eof = true
+      finishAcpCarrier(carrier, { kind: 'socket-close', broken: carrier.outputBroken === true })
+    } else if (!carrier.eof && carrier.error === undefined) {
+      carrier.eof = true
+      carrier.error = { code: 'ACP_CARRIER_OUTPUT_CLOSED', message: 'the stdio output closed before EOF' }
+    }
+    wakeAcpCarrier(carrier)
+  })
+  stream.on('error', error => {
+    carrier.error = { code: 'ACP_CARRIER_IO_ERROR', message: boundedError(error) }
+    carrier.eof = true
+    finishAcpCarrier(carrier, { kind: 'transport-error', code: carrier.error.code }, carrier.error)
+  })
+  if (child !== undefined) {
+    child.once('close', (code, signal) => {
+      finishAcpCarrier(carrier, { kind: 'exit', code, signal })
+      appendNote('acp-carrier-closed', {
+        carrierId: carrier.carrierId,
+        code,
+        signal,
+        stderrBytes: typeof carrier.stderrText === 'string' ? carrier.stderrText.length : 0,
+      })
+      syncQualificationHelpersReceipt()
+    })
+    child.once('error', error => {
+      carrier.error = { code: 'ACP_CARRIER_SPAWN_ERROR', message: boundedError(error) }
+      finishAcpCarrier(carrier, { kind: 'transport-error', code: carrier.error.code }, carrier.error)
+    })
+  }
+  return carrier
+}
+
+function carrierFacts(carrier) {
+  return {
+    carrierId: carrier.carrierId,
+    kind: carrier.kind,
+    label: carrier.label,
+    hostId: carrier.hostId,
+    pid: carrier.child?.pid ?? null,
+    birth: carrier.helper?.birth ?? null,
+    hostPid: carrier.hostPid,
+    hostBirth: carrier.hostBirth,
+    scopeId: carrier.scopeId,
+    endpoint: carrier.endpoint,
+    bytesIn: carrier.bytesIn,
+    bytesOut: carrier.bytesOut,
+    eof: carrier.eof,
+    error: carrier.error?.code ?? null,
+    stderr: typeof carrier.stderr?.text === 'string' ? carrier.stderr.text.slice(0, 16_000) : '',
+  }
+}
+
+async function handleOpenAcpCarrierRaw(message) {
+  const label = 'OPEN_ACP_RAW'
+  const { handle, scopeId } = resolveAcpCarrierHost(message.hostId, label)
+  if (typeof message.label !== 'string' || message.label === '') throw new Error(`${label}: label is required`)
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+  const { target, release } = acpRawConnectTarget(endpoint, scopeDir)
+  let socket
+  try {
+    socket = await new Promise((resolve, reject) => {
+      const candidate = netConnect(target)
+      const failed = error => { release(); reject(new Error(`${label}: ${boundedError(error)}`)) }
+      candidate.once('connect', () => { candidate.off('error', failed); resolve(candidate) })
+      candidate.once('error', failed)
+    })
+  } finally {
+    release()
+  }
+  const carrier = createAcpCarrier({
+    kind: 'raw',
+    label: message.label,
+    hostId: handle.hostId,
+    endpoint,
+    stream: socket,
+    hostPid: handle.child.pid,
+    hostBirth: handle.birth,
+    scopeId,
+  })
+  appendNote('acp-carrier-opened', { carrierId: carrier.carrierId, kind: 'raw', hostId: handle.hostId })
+  writeReceipt({})
+  return carrierFacts(carrier)
+}
+
+async function handleOpenAcpCarrierStdio(message) {
+  const label = 'OPEN_ACP_STDIO'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  if (typeof message.label !== 'string' || message.label === '') throw new Error(`${label}: label is required`)
+  const program = scene.installation.dshInvocation[0]
+  const argv = [...scene.installation.dshInvocation.slice(1), '--profile', 'pi-tui', 'acp', 'stdio']
+  const env = { ...scene.installation.env }
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('SPLIT_PROCESS_')) throw new Error(`${label}: the public stdio environment carries internal ${key}`)
+  }
+  const child = spawn(program, argv, {
+    cwd: scene.installation.profileDir,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: true,
+  })
+  const entryId = `acp-stdio-${String(++acpCarrierSequence)}-${String(child.pid)}-${String(Date.now())}`
+  const helper = registerHelperHandle({
+    entryId,
+    kind: 'bootstrap-cli',
+    label: message.label,
+    child,
+    dir: scene.installation.profileDir,
+    projected: true,
+  })
+  const stderr = { text: '' }
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', chunk => { if (stderr.text.length < 16_000) stderr.text += chunk })
+  const carrier = createAcpCarrier({
+    kind: 'stdio',
+    label: message.label,
+    hostId: typeof message.hostId === 'string' ? message.hostId : null,
+    endpoint: null,
+    stream: child.stdout,
+    child,
+    helper,
+    hostPid: null,
+    hostBirth: null,
+    scopeId: processScope?.scopeId ?? null,
+  })
+  carrier.stderr = stderr
+  appendNote('acp-carrier-opened', { carrierId: carrier.carrierId, kind: 'stdio', parentPid: child.pid })
+  writeReceipt({})
+  const facts = carrierFacts(carrier)
+  facts.argv = argv
+  return facts
+}
+
+function handleAcpCarrierFacts(message) {
+  return carrierFacts(acpCarrierById(message.carrierId, 'ACP_CARRIER_FACTS'))
+}
+
+async function handleAcpCarrierRead(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_READ')
+  const timeoutMs = Number.isInteger(message.timeoutMs) && message.timeoutMs > 0 ? message.timeoutMs : 120_000
+  if (carrier.readWaiter !== undefined) throw new Error('ACP_CARRIER_READ: one outstanding read per carrier')
+  const immediate = respondToAcpCarrierRead(carrier)
+  if (immediate !== undefined) return immediate
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      carrier.readWaiter = undefined
+      reject(new Error(`${carrier.label}: no ACP output within ${String(timeoutMs)}ms`))
+    }, timeoutMs)
+    carrier.readWaiter = { resolve, reject, timer }
+  })
+}
+
+async function handleAcpCarrierWrite(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_WRITE')
+  const data = Buffer.from(String(message.data ?? ''), 'base64')
+  if (data.length === 0) throw new Error('ACP_CARRIER_WRITE: an empty write is never a frame')
+  if (data.length > ACP_CARRIER_CHUNK_BYTES) throw new Error('ACP_CARRIER_WRITE: one IPC write exceeds 64 KiB')
+  const target = carrier.kind === 'raw' ? carrier.stream : carrier.child?.stdin
+  if (target === undefined) throw new Error('ACP_CARRIER_WRITE: the carrier has no write side')
+  await new Promise((resolve, reject) => {
+    target.write(data, error => {
+      if (error !== undefined && error !== null) reject(new Error(`ACP_CARRIER_WRITE: ${boundedError(error)}`))
+      else resolve()
+    })
+  })
+  carrier.bytesOut += data.length
+  return { written: data.length, bytesOut: carrier.bytesOut }
+}
+
+async function handleAcpCarrierEnd(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_END')
+  if (carrier.kind === 'raw') carrier.stream.end()
+  else carrier.child?.stdin.end()
+  carrier.inputEnded = true
+  return { ended: true }
+}
+
+async function handleAcpCarrierWait(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_WAIT')
+  const terminal = await carrier.terminal.promise
+  if (carrier.kind === 'stdio') {
+    try {
+      await assertHostGroupGone(carrier.helper, 'ACP_CARRIER_WAIT')
+    } catch (error) {
+      throw new Error(`ACP_CARRIER_WAIT: ${boundedError(error)}`)
+    }
+    // The public child is now the same terminal fact the existing CLI helpers
+    // publish: its group is gone and FINALIZE may admit the Scene.
+    carrier.helper.finished = true
+    carrier.helper.terminal = {
+      outcome: 'cli',
+      exit: { code: terminal.code ?? null, signal: terminal.signal ?? null },
+    }
+    syncQualificationHelpersReceipt()
+  }
+  return { ...terminal, facts: carrierFacts(carrier) }
+}
+
+async function handleAcpCarrierOutputBreak(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_OUTPUT_BREAK')
+  if (carrier.kind !== 'stdio') throw new Error('ACP_CARRIER_OUTPUT_BREAK: raw has no child stdout to break')
+  carrier.outputBroken = true
+  carrier.eof = true
+  carrier.child.stdout.destroy()
+  return { broken: true }
+}
+
+async function handleAcpCarrierSignalParent(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_SIGNAL_PARENT')
+  if (carrier.kind !== 'stdio') throw new Error('ACP_CARRIER_SIGNAL_PARENT: raw has no public parent')
+  if (!ENTRY_SIGNALS.has(message.signal) || message.signal === 'SIGKILL') {
+    throw new Error(`ACP_CARRIER_SIGNAL_PARENT: unsupported signal ${JSON.stringify(message.signal)}`)
+  }
+  if (carrier.child.exitCode !== null || carrier.child.signalCode !== null) {
+    throw new Error('ACP_CARRIER_SIGNAL_PARENT: the parent already exited')
+  }
+  process.kill(carrier.child.pid, message.signal)
+  appendNote('acp-carrier-parent-signalled', { carrierId: carrier.carrierId, signal: message.signal })
+  return { signalled: message.signal }
+}
+
+async function handleAcpCarrierClose(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_CLOSE')
+  carrier.closed = true
+  if (carrier.kind === 'raw') {
+    carrier.stream.destroy()
+    return { closed: true, terminal: await carrier.terminal.promise }
+  }
+  try { carrier.child.stdin.end() } catch { /* already closed */ }
+  // The public CLI owns its own exit; FINALIZE owns abnormal compensation.
+  const terminal = await carrier.terminal.promise
+  return { closed: true, terminal }
+}
+
+async function closeAcpCarriers(reason) {
+  const live = [...acpCarriers.values()].filter(carrier => !carrier.closed && !carrier.terminalSettled)
+  for (const carrier of live) {
+    if (carrier.kind === 'raw') {
+      carrier.stream.destroy()
+    } else {
+      try { carrier.child.stdin.end() } catch { /* already closed */ }
+      try { carrier.child.kill('SIGKILL') } catch { /* already gone */ }
+    }
+  }
+  for (const carrier of live) {
+    if (carrier.terminalSettled) continue
+    await Promise.race([carrier.terminal.promise, sleep(10_000)]).catch(() => undefined)
+  }
+  if (reason !== undefined) appendNote('acp-carriers-closed', { reason, count: live.length })
 }
 
 /** The Herdr carrier-gap hold is the SAME slot/owner with a narrower admission. */
@@ -14306,6 +14808,11 @@ async function handleFinalize(message) {
     }
     if (processBootstrapCliPatch !== undefined) preconditions.push('the inherited profile patch is not restored')
     if (message.clientsClosed !== true) preconditions.push('the Worker did not confirm its Clients closed')
+    for (const carrier of acpCarriers.values()) {
+      if (!carrier.closed && !carrier.terminalSettled) {
+        preconditions.push(`the ACP carrier ${carrier.label} is not terminal`)
+      }
+    }
     for (const handle of hosts) {
       if (handle.mode !== undefined && handle.finished !== true && handle.acceptedHost !== true) {
         preconditions.push(`the Host attempt ${String(handle.label)} is not finished`)
@@ -14600,6 +15107,7 @@ const HOST_ATTEMPT_MODES = new Set([
   'early-exit',
   'stop-during-publication',
   'deepseek-account-disabled',
+  'acp-bound',
 ])
 
 const QUALIFICATION_CLIENT_MODES = new Set([
@@ -14618,6 +15126,7 @@ const QUALIFICATION_CLIENT_MODES = new Set([
   'peer-stale-question',
   'peer-stale-approval',
   'peer-preferences',
+  'peer-acp',
 ])
 
 /**
@@ -14724,6 +15233,7 @@ function publicEntryFacts(handle) {
   const pid = typeof child === 'object' ? child?.pid ?? null : child
   return {
     entryId: handle.entryId,
+    hostId: handle.hostId ?? handle.entryId,
     kind: handle.kind,
     label: handle.label ?? null,
     mode: handle.mode ?? null,
@@ -14995,6 +15505,10 @@ async function handleStartHostAttempts(message) {
     if (!ENTRY_SIGNALS.has(signal) || signal === 'SIGKILL') {
       throw codedInputError('INPUT_HOST_ATTEMPT_SIGNAL', `START_HOST_ATTEMPTS: ${mode} requires SIGTERM or SIGINT`)
     }
+  } else if (mode === 'acp-bound') {
+    if (signal !== undefined && signal !== 'SIGTERM') {
+      throw codedInputError('INPUT_HOST_ATTEMPT_SIGNAL', `START_HOST_ATTEMPTS: ${mode} accepts only an optional SIGTERM`)
+    }
   } else if (signal !== undefined) {
     throw codedInputError('INPUT_HOST_ATTEMPT_SIGNAL', `START_HOST_ATTEMPTS: ${mode} does not accept a signal`)
   }
@@ -15045,6 +15559,13 @@ async function handleStartHostAttempts(message) {
       barriers.stop = join(attemptDir, 'shutdown.barrier')
       env.SPLIT_PROCESS_HOST_PUBLISH_BARRIER = barriers.publish
       env.SPLIT_PROCESS_HOST_STOP_BARRIER = barriers.stop
+    }
+    if (mode === 'acp-bound') {
+      // The fixed capacity value is the test's own bounded control, never a
+      // Worker-supplied environment override.
+      env.DSH_PI_TUI_ACP_MAX_CONNECTIONS = '4'
+      barriers.bound = join(attemptDir, 'acp-bound.barrier')
+      env.SPLIT_PROCESS_HOST_ACP_BOUND_BARRIER = barriers.bound
     }
     if (scratchTarget !== undefined) env.SPLIT_PROCESS_SCRATCH = scratchTarget
     assertLifecycleOpen('START_HOST_ATTEMPTS before spawn')
@@ -15387,6 +15908,15 @@ async function handleStartQualificationClients(message) {
     throw codedInputError('INPUT_FOUNDATION_BARRIER',
       'START_QUALIFICATION_CLIENTS: peer-preferences does not accept foundationBarrier')
   }
+  if (mode === 'peer-acp') {
+    // The ACP control Peer must be bound to the stable accepted Host, never a
+    // fallback/discovered candidate, and it has no foundation hold.
+    if (message.foundationBarrier !== undefined) {
+      throw codedInputError('INPUT_FOUNDATION_BARRIER',
+        'START_QUALIFICATION_CLIENTS: peer-acp does not accept foundationBarrier')
+    }
+    requireReadyHost('START_QUALIFICATION_CLIENTS peer-acp')
+  }
   const crossHome = mode === CROSS_HOME_MODE
   let fixedPrimary
   if (crossHome) {
@@ -15606,7 +16136,9 @@ async function handleQualificationClientControl(message) {
   const op = control.op
   if (op !== 'qualification-host-foundation'
     && op !== 'qualification-drop-websocket'
-    && op !== 'qualification-tui-preferences') {
+    && op !== 'qualification-tui-preferences'
+    && op !== 'qualification-acp-access'
+    && op !== 'qualification-acp-autostart') {
     throw codedInputError('INPUT_QUALIFICATION_CONTROL', `QUALIFICATION_CLIENT_CONTROL: unsupported op ${JSON.stringify(op)}`)
   }
   const requestId = control.requestId
@@ -15653,6 +16185,47 @@ async function handleQualificationClientControl(message) {
       body.tuiPreferencesRevision = revision
     }
     handle.child.stdin.write(`${JSON.stringify(body)}\n`)
+    return { sent: true, op, requestId }
+  }
+  if (op === 'qualification-acp-access' || op === 'qualification-acp-autostart') {
+    if (handle.mode !== 'peer-acp') {
+      throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+        `QUALIFICATION_CLIENT_CONTROL: ${String(op)} requires a peer-acp Peer`)
+    }
+    const ready = handle.readyRecord ?? (handle.records ?? []).find(record => record?.m4a0 === 'ready')
+    if (ready?.phase !== 'peer-ready' || ready.mode !== 'peer') {
+      throw new Error(`QUALIFICATION_CLIENT_CONTROL: the ACP Peer has no real peer-ready record for ${String(op)}`)
+    }
+    const host = requireReadyHost('QUALIFICATION_CLIENT_CONTROL')
+    if (handle.expectedHostId !== host.hostId
+      || ready.hostPid !== host.child.pid
+      || ready.hostInstanceId !== host.ready?.localHost?.instanceId) {
+      throw new Error('QUALIFICATION_CLIENT_CONTROL: the ACP Peer is not bound to the same stable ready Host')
+    }
+    const body = { op, requestId }
+    if (op === 'qualification-acp-access') {
+      if (control.acpAutoStart !== undefined) {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: acp-access accepts no acpAutoStart field')
+      }
+      if (control.acpEnabled !== undefined && typeof control.acpEnabled !== 'boolean') {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: acp-access acpEnabled must be a boolean when supplied')
+      }
+      if (control.acpEnabled !== undefined) body.acpEnabled = control.acpEnabled
+    } else {
+      if (control.acpEnabled !== undefined) {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: acp-autostart accepts no acpEnabled field')
+      }
+      if (control.acpAutoStart !== undefined && typeof control.acpAutoStart !== 'boolean') {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: acp-autostart acpAutoStart must be a boolean when supplied')
+      }
+      if (control.acpAutoStart !== undefined) body.acpAutoStart = control.acpAutoStart
+    }
+    handle.child.stdin.write(`${JSON.stringify(body)}\n`)
+    appendNote('qualification-control-sent', { entryId: handle.entryId, requestId, op })
     return { sent: true, op, requestId }
   }
   if (handle.mode === 'peer-preferences') {
@@ -15935,6 +16508,21 @@ async function validateHostAttemptTerminal(handle, exit) {
     expect(failure === undefined, 'the synchronous forced exit must not be rewritten as a reported failure')
     return { outcome: 'early-exit', readyEmitted: false }
   }
+  if (mode === 'acp-bound') {
+    // A pre-Ready SIGTERM stop must prove no publication and one real cleanup;
+    // the only accepted bound→ready attempt is normally stopped by STOP_HOST.
+    if (handle.acceptedHost === true) {
+      expect(exit.code === 0 && exit.signal === null, 'the accepted acp-bound Host did not stop normally')
+      return { outcome: 'normal-exit', readyEmitted: ready !== undefined }
+    }
+    expect(exit.code === 0 && exit.signal === null, 'the pre-Ready acp-bound stop must exit 0 with no signal')
+    expect(ready === undefined, 'a pre-Ready acp-bound stop must never emit Ready')
+    expect(failure === undefined, 'a pre-Ready acp-bound stop reported a failure record')
+    expect(stopRequests.length === 1, 'exactly one stop-requested record is required')
+    expect(cleanupCompleted.length === 1, 'exactly one completed cleanup record is required')
+    expect(cleanupFailures.length === 0, 'the pre-Ready acp-bound stop reported a cleanup failure')
+    return { outcome: 'signal-stop', signal: 'SIGTERM', readyEmitted: false }
+  }
   // Every remaining attempt mode is a declared startup refusal.
   expect(exit.code === 1 && exit.signal === null, 'a refused Host startup must exit 1 with no signal')
   expect(ready === undefined, 'a refused Host startup emitted Ready')
@@ -15989,6 +16577,7 @@ const QUALIFICATION_SUCCESS_MODES = new Set([
   'peer-stale-question',
   'peer-stale-approval',
   'peer-preferences',
+  'peer-acp',
 ])
 
 async function validateQualificationClientTerminal(handle, exit) {
@@ -16207,7 +16796,9 @@ async function handleAcceptHostWinner(message) {
   requireProcessScene('ACCEPT_HOST_WINNER')
   assertLifecycleOpen('ACCEPT_HOST_WINNER')
   const handle = findHostAttemptById(message.entryId, 'ACCEPT_HOST_WINNER')
-  if (handle.mode !== 'seat-race') throw new Error('ACCEPT_HOST_WINNER: only a seat-race contender can be accepted')
+  if (handle.mode !== 'seat-race' && handle.mode !== 'acp-bound') {
+    throw new Error('ACCEPT_HOST_WINNER: only a seat-race or acp-bound contender can be accepted')
+  }
   if (activeHost !== undefined) throw new Error('ACCEPT_HOST_WINNER: a Host is already active')
   handle.readyRecord = handle.readyRecord ?? (handle.records ?? []).find(record => record?.m4a0 === 'ready')
   if (handle.readyRecord === undefined) throw new Error('ACCEPT_HOST_WINNER: the contender has no ready record')
@@ -16224,21 +16815,38 @@ async function handleAcceptHostWinner(message) {
   if (!pidAlive(handle.child.pid) || !processGroupAlive(hostPgid(handle))) {
     throw new Error('ACCEPT_HOST_WINNER: the ready contender is not alive')
   }
-  const winners = hosts.filter(candidate => candidate.readyRecord !== undefined)
-  if (winners.length !== 1 || winners[0] !== handle) {
-    throw new Error(`ACCEPT_HOST_WINNER: ${String(winners.length)} contenders reached Ready; exactly one is required`)
-  }
   const liveOthers = hosts.filter(candidate => candidate !== handle && !candidate.exited)
   if (liveOthers.length > 0) {
     throw new Error('ACCEPT_HOST_WINNER: a non-winner contender is still live')
   }
-  for (const candidate of hosts) {
-    if (candidate === handle) continue
-    if (candidate.finished !== true) {
-      throw new Error(`ACCEPT_HOST_WINNER: contender ${String(candidate.entryId)} has not finished its declared conflict terminal`)
+  if (handle.mode === 'seat-race') {
+    const winners = hosts.filter(candidate => candidate.readyRecord !== undefined)
+    if (winners.length !== 1 || winners[0] !== handle) {
+      throw new Error(`ACCEPT_HOST_WINNER: ${String(winners.length)} contenders reached Ready; exactly one is required`)
     }
-    if (candidate.terminal?.outcome !== 'seat-conflict') {
-      throw new Error(`ACCEPT_HOST_WINNER: contender ${String(candidate.entryId)} did not report a seat conflict`)
+    for (const candidate of hosts) {
+      if (candidate === handle) continue
+      if (candidate.finished !== true) {
+        throw new Error(`ACCEPT_HOST_WINNER: contender ${String(candidate.entryId)} has not finished its declared conflict terminal`)
+      }
+      if (candidate.terminal?.outcome !== 'seat-conflict') {
+        throw new Error(`ACCEPT_HOST_WINNER: contender ${String(candidate.entryId)} did not report a seat conflict`)
+      }
+    }
+  } else {
+    // The bound attempt is the ONLY live attempt of this generation; earlier
+    // generations must already have reached their real terminal. A normal Host
+    // generation is stopped through STOP_HOST (not FINISH_ENTRY), so its proof
+    // is the clean real exit, while a mode-bearing attempt must be finished.
+    for (const candidate of hosts) {
+      if (candidate === handle) continue
+      if (candidate.mode !== undefined) {
+        if (candidate.finished !== true && candidate.acceptedHost !== true) {
+          throw new Error(`ACCEPT_HOST_WINNER: previous Host attempt ${String(candidate.entryId)} has not finished`)
+        }
+      } else if (!candidate.exited || candidate.exitResult?.code !== 0 || candidate.exitResult?.signal !== null) {
+        throw new Error(`ACCEPT_HOST_WINNER: previous Host generation ${String(candidate.hostId)} did not stop cleanly`)
+      }
     }
   }
   handle.ready = handle.readyRecord
@@ -17636,6 +18244,66 @@ async function dispatch(message) {
       case 'RELEASE_ACCOUNT_HOST_CARRIER_GAP': {
         await handleReleaseAccountHost(message)
         if (requestId !== undefined) reply(requestId, { released: true })
+        break
+      }
+      case 'REARM_ACP_MUTATION_BARRIER': {
+        const payload = await handleRearmAcpMutationBarrier(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RELEASE_ACP_MUTATION_BARRIER': {
+        const payload = await handleReleaseAcpMutationBarrier(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'OPEN_ACP_RAW': {
+        const payload = await handleOpenAcpCarrierRaw(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'OPEN_ACP_STDIO': {
+        const payload = await handleOpenAcpCarrierStdio(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_FACTS': {
+        const payload = handleAcpCarrierFacts(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_READ': {
+        const payload = await handleAcpCarrierRead(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_WRITE': {
+        const payload = await handleAcpCarrierWrite(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_END': {
+        const payload = await handleAcpCarrierEnd(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_WAIT': {
+        const payload = await handleAcpCarrierWait(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_OUTPUT_BREAK': {
+        const payload = await handleAcpCarrierOutputBreak(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_SIGNAL_PARENT': {
+        const payload = await handleAcpCarrierSignalParent(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_CLOSE': {
+        const payload = await handleAcpCarrierClose(message)
+        if (requestId !== undefined) reply(requestId, payload)
         break
       }
       case 'HOLD_HERDR_HOST_FOR_CARRIER_GAP': {

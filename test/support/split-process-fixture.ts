@@ -108,6 +108,18 @@ export type ProcessHostScenario =
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read'
 
+export type QualificationAcpControl =
+  | {
+      op: 'qualification-acp-access'
+      requestId: string
+      acpEnabled?: boolean
+    }
+  | {
+      op: 'qualification-acp-autostart'
+      requestId: string
+      acpAutoStart?: boolean
+    }
+
 export type QualificationTuiPreferencesControl =
   | {
       op: 'qualification-tui-preferences'
@@ -198,6 +210,10 @@ export interface StartProcessHostOptions {
   extensionFixtures?: true
   /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Host. */
   herdr?: true
+  /** Opt-in only: Supervisor-owned released ACP mutation barrier for one real stop window. */
+  acpMutationBarrier?: true
+  /** Opt-in only: allow one ACP stale-endpoint SIGKILL without the LLM long-turn workload. */
+  acpCrash?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -223,6 +239,8 @@ export interface SplitProcessHostHandle {
   readonly cancelAgentBarrierPath?: string | null
   readonly imageProbePath?: string | null
   readonly commandCancelReleasePath?: string | null
+  /** Present only for a Host started with the ACP mutation barrier. */
+  readonly acpMutationBarrierPath?: string | null
   readonly webUi?: 'acknowledged' | 'fresh' | null
   readonly webFault?: 'duplicate-modules' | null
   readonly webChangesNonce?: string | null
@@ -718,6 +736,7 @@ export type HostAttemptMode =
   | 'early-exit'
   | 'stop-during-publication'
   | 'deepseek-account-disabled'
+  | 'acp-bound'
 
 export type QualificationClientMode =
   | 'attach'
@@ -735,6 +754,7 @@ export type QualificationClientMode =
   | 'peer-stale-question'
   | 'peer-stale-approval'
   | 'peer-preferences'
+  | 'peer-acp'
 
 export type DiscoveryRefusal =
   | 'registry-symlink'
@@ -747,6 +767,45 @@ export type DiscoveryRefusal =
   | 'protocol'
   | 'wrong-token'
   | 'scope-directory'
+
+export interface AcpCarrierFacts {
+  readonly carrierId: string
+  readonly kind: 'raw' | 'stdio'
+  readonly label: string
+  readonly hostId: string | null
+  readonly pid: number | null
+  readonly birth: string | null
+  readonly hostPid: number | null
+  readonly hostBirth: string | null
+  readonly scopeId: string | null
+  readonly endpoint: string | null
+  readonly bytesIn: number
+  readonly bytesOut: number
+  readonly eof: boolean
+  readonly error: string | null
+  readonly stderr: string
+}
+
+export interface AcpCarrierTerminal {
+  readonly kind: 'socket-close' | 'exit' | 'transport-error'
+  readonly code?: number | null
+  readonly signal?: string | null
+  readonly broken?: boolean
+  readonly facts?: AcpCarrierFacts
+}
+
+export interface AcpCarrier {
+  readonly carrierId: string
+  readonly kind: 'raw' | 'stdio'
+  readonly readable: ReadableStream<Uint8Array>
+  readonly writable: WritableStream<Uint8Array>
+  waitTerminal(timeoutMs?: number): Promise<AcpCarrierTerminal>
+  endInput(): Promise<void>
+  close(): Promise<void>
+  breakOutput(): Promise<void>
+  signalParent(signal: 'SIGTERM' | 'SIGINT'): Promise<void>
+  facts(): Promise<AcpCarrierFacts>
+}
 
 export type EntrySignal = 'SIGTERM' | 'SIGINT' | 'SIGKILL'
 
@@ -766,6 +825,8 @@ export interface EntryQualificationHandle {
 export interface HostAttemptHandle extends EntryQualificationHandle {
   readonly kind: 'host-attempt'
   readonly mode: HostAttemptMode
+  /** The Supervisor's Host identity for this attempt (equal to entryId today). */
+  readonly hostId: string
 }
 
 export interface QualificationClientHandle extends EntryQualificationHandle {
@@ -1037,6 +1098,25 @@ export interface SplitProcessScene {
   holdHerdrHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
   releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
   stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts>
+  /** One Supervisor-owned raw UDS carrier to the exact current Host/attempt. */
+  openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier>
+  /** One Supervisor-owned real public stdio bridge child. */
+  openAcpStdio(): Promise<AcpCarrier>
+  /** Re-arm the released ACP mutation barrier before one real stop window. */
+  rearmAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void>
+  /** Release the ACP mutation barrier so the held controller mutation settles. */
+  releaseAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void>
+  /** One real authenticated Peer read/write of the live listener state. */
+  acpAccess(handle: QualificationClientHandle, enabled?: boolean): Promise<{ ok: boolean; status?: string; errorCode?: string }>
+  /** One real authenticated Peer read/write of the persisted next-start preference. */
+  acpAutoStart(handle: QualificationClientHandle, value?: boolean): Promise<{
+    ok: boolean
+    autoStart?: boolean
+    revision?: number
+    userOverridden?: boolean
+    readBack?: boolean
+    errorCode?: string
+  }>
   startClient(options: StartProcessClientOptions): Promise<SplitProcessClient>
   /** Stop one real Client inside the same pre-ready start transaction. */
   startClientStop(options: StartProcessClientOptions & { startupStop: ProcessStartupStopStage }): Promise<SplitProcessClientStopFacts>
@@ -1091,7 +1171,8 @@ export interface SplitProcessScene {
           workspaceResume?: true
           schedule?: true
         }
-      | QualificationTuiPreferencesControl,
+      | QualificationTuiPreferencesControl
+      | QualificationAcpControl,
   ): Promise<void>
   signalEntry(handle: EntryQualificationHandle | SplitProcessHostHandle, signal: EntrySignal | 'SIGHUP'): Promise<void>
   finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryTerminalFacts>
@@ -1859,7 +1940,9 @@ class ProcessScene implements SplitProcessScene {
   readonly #tmpBase: string
   readonly #clients: ProcessClient[] = []
   readonly #publicLaunches: PublicDaemon[] = []
+  readonly #acpCarriers: AcpCarrier[] = []
   #mcpPrepared = false
+  #acpControlSequence = 0
 
   constructor(
     facts: Record<string, any>,
@@ -1927,6 +2010,8 @@ class ProcessScene implements SplitProcessScene {
       ...(options.enableSessionSearch === undefined ? {} : { enableSessionSearch: options.enableSessionSearch }),
       ...(options.extensionFixtures === undefined ? {} : { extensionFixtures: options.extensionFixtures }),
       ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
+      ...(options.acpMutationBarrier === undefined ? {} : { acpMutationBarrier: options.acpMutationBarrier }),
+      ...(options.acpCrash === undefined ? {} : { acpCrash: options.acpCrash }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -1951,6 +2036,7 @@ class ProcessScene implements SplitProcessScene {
       cancelAgentBarrierPath: payload.cancelAgentBarrierPath ?? null,
       imageProbePath: payload.imageProbePath ?? null,
       commandCancelReleasePath: payload.commandCancelReleasePath ?? null,
+      acpMutationBarrierPath: payload.acpMutationBarrierPath ?? null,
       webUi: payload.webUi ?? null,
       webFault: payload.webFault ?? null,
       webChangesNonce: payload.webChangesNonce ?? null,
@@ -2012,7 +2098,11 @@ class ProcessScene implements SplitProcessScene {
     }, 240_000)
     const attempts = (payload.attempts as Record<string, any>[]).map(facts => {
       const handle = this.#entryHandle(facts) as HostAttemptHandle
-      return Object.assign(handle, { kind: 'host-attempt' as const, mode: facts.mode as HostAttemptMode })
+      return Object.assign(handle, {
+        kind: 'host-attempt' as const,
+        mode: facts.mode as HostAttemptMode,
+        hostId: String(facts.hostId ?? facts.entryId),
+      })
     })
     return attempts
   }
@@ -2087,7 +2177,8 @@ class ProcessScene implements SplitProcessScene {
           workspaceResume?: true
           schedule?: true
         }
-      | QualificationTuiPreferencesControl,
+      | QualificationTuiPreferencesControl
+      | QualificationAcpControl,
   ): Promise<void> {
     await this.request('QUALIFICATION_CLIENT_CONTROL', {
       entryId: handle.entryId,
@@ -2245,6 +2336,139 @@ class ProcessScene implements SplitProcessScene {
 
   async releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void> {
     await this.request('RELEASE_HERDR_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
+  }
+
+  async openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    const facts = await this.request('OPEN_ACP_RAW', { hostId: host.hostId, label: host.hostId }, 120_000) as AcpCarrierFacts
+    const carrier = this.#acpCarrier(facts)
+    this.#acpCarriers.push(carrier)
+    return carrier
+  }
+
+  async openAcpStdio(): Promise<AcpCarrier> {
+    const facts = await this.request('OPEN_ACP_STDIO', {
+      label: `acp-stdio-${String(++this.#acpControlSequence)}`,
+    }, 120_000) as AcpCarrierFacts
+    const carrier = this.#acpCarrier(facts)
+    this.#acpCarriers.push(carrier)
+    return carrier
+  }
+
+  #acpCarrier(facts: AcpCarrierFacts): AcpCarrier {
+    const carrierId = facts.carrierId
+    const scene = this
+    let terminal: Promise<AcpCarrierTerminal> | undefined
+    let closed = false
+    const readable = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const chunk = await scene.request('ACP_CARRIER_READ', { carrierId }, 240_000) as { data: string; eof: boolean }
+          if (chunk.eof) {
+            controller.close()
+            return
+          }
+          controller.enqueue(Buffer.from(chunk.data, 'base64'))
+        } catch (error) {
+          controller.error(error)
+        }
+      },
+    })
+    const writable = new WritableStream<Uint8Array>({
+      async write(chunk) {
+        const bytes = Buffer.from(chunk)
+        for (let offset = 0; offset < bytes.length; offset += 64 * 1024) {
+          await scene.request('ACP_CARRIER_WRITE', {
+            carrierId,
+            data: bytes.subarray(offset, offset + 64 * 1024).toString('base64'),
+          }, 120_000)
+        }
+      },
+    })
+    return {
+      carrierId,
+      kind: facts.kind,
+      readable,
+      writable,
+      async waitTerminal(timeoutMs = 240_000) {
+        terminal ??= scene.request('ACP_CARRIER_WAIT', { carrierId }, timeoutMs) as Promise<AcpCarrierTerminal>
+        return await terminal
+      },
+      async endInput() {
+        await scene.request('ACP_CARRIER_END', { carrierId }, 60_000)
+      },
+      async close() {
+        if (closed) return
+        closed = true
+        await scene.request('ACP_CARRIER_CLOSE', { carrierId }, 240_000)
+      },
+      async breakOutput() {
+        await scene.request('ACP_CARRIER_OUTPUT_BREAK', { carrierId }, 60_000)
+      },
+      async signalParent(signal) {
+        await scene.request('ACP_CARRIER_SIGNAL_PARENT', { carrierId, signal }, 60_000)
+      },
+      async facts() {
+        return await scene.request('ACP_CARRIER_FACTS', { carrierId }, 60_000) as AcpCarrierFacts
+      },
+    }
+  }
+
+  async rearmAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    await this.request('REARM_ACP_MUTATION_BARRIER', { hostId: host.hostId }, 60_000)
+  }
+
+  async releaseAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    await this.request('RELEASE_ACP_MUTATION_BARRIER', { hostId: host.hostId }, 60_000)
+  }
+
+  async acpAccess(handle: QualificationClientHandle, enabled?: boolean): Promise<{ ok: boolean; status?: string; errorCode?: string }> {
+    await this.waitEntryRecord(handle, { m4a0: 'ready', phase: 'peer-ready' }, 180_000)
+    const requestId = `acp-access-${String(++this.#acpControlSequence)}-${String(Date.now())}`
+    await this.qualificationControl(handle, {
+      op: 'qualification-acp-access',
+      requestId,
+      ...(enabled === undefined ? {} : { acpEnabled: enabled }),
+    })
+    const record = await this.waitEntryRecord(handle, { m4a0: 'qualification', op: 'acp-access', requestId }, 120_000)
+    const status = typeof record.status === 'string'
+      ? record.status
+      : (typeof record.status === 'object' && record.status !== null && typeof record.status.state === 'string'
+          ? record.status.state
+          : undefined)
+    return {
+      ok: record.ok === true,
+      ...(status === undefined ? {} : { status }),
+      ...(typeof record.errorCode === 'string' ? { errorCode: record.errorCode } : {}),
+    }
+  }
+
+  async acpAutoStart(handle: QualificationClientHandle, value?: boolean): Promise<{
+    ok: boolean
+    autoStart?: boolean
+    revision?: number
+    userOverridden?: boolean
+    readBack?: boolean
+    errorCode?: string
+  }> {
+    await this.waitEntryRecord(handle, { m4a0: 'ready', phase: 'peer-ready' }, 180_000)
+    const requestId = `acp-autostart-${String(++this.#acpControlSequence)}-${String(Date.now())}`
+    await this.qualificationControl(handle, {
+      op: 'qualification-acp-autostart',
+      requestId,
+      ...(value === undefined ? {} : { acpAutoStart: value }),
+    })
+    const record = await this.waitEntryRecord(handle, { m4a0: 'qualification', op: 'acp-autostart', requestId }, 120_000)
+    return {
+      ok: record.ok === true,
+      ...(typeof record.autoStart === 'boolean' ? { autoStart: record.autoStart } : {}),
+      ...(typeof record.revision === 'number' ? { revision: record.revision } : {}),
+      ...(typeof record.userOverridden === 'boolean' ? { userOverridden: record.userOverridden } : {}),
+      ...(typeof record.readBack === 'boolean' ? { readBack: record.readBack } : {}),
+      ...(typeof record.errorCode === 'string' ? { errorCode: record.errorCode } : {}),
+    }
   }
 
   async stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts> {
@@ -2457,6 +2681,13 @@ class ProcessScene implements SplitProcessScene {
    */
   async dispose(): Promise<void> {
     const errors: Error[] = []
+    for (const carrier of [...this.#acpCarriers].reverse()) {
+      try {
+        await carrier.close()
+      } catch (error) {
+        errors.push(asError(error))
+      }
+    }
     for (const client of [...this.#clients].reverse()) {
       if (client.closed) continue
       if (client.terminalKind === 'business-hangup' || client.terminalKind === 'host-replacement-refusal') {

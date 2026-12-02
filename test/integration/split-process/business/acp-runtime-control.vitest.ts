@@ -1,0 +1,196 @@
+/**
+ * Split-process business anchor: ACP runtime control through the real surface.
+ *
+ * The real `/acp` Settings page drives the same Host-entry controller the
+ * private authenticated Peer reaches through the official Remote contract. The
+ * page's risk confirmation owns the destructive transition, Cancel keeps the
+ * live socket/peer, and neither path replaces the Host or creates a Session.
+ */
+
+import { existsSync, mkdirSync, lstatSync } from 'node:fs'
+import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+import { expect, test } from 'vitest'
+
+import {
+  createSplitProcessScene,
+  type QualificationClientHandle,
+  type SplitProcessClient,
+  type SplitProcessScene,
+} from '../../../support/split-process-fixture.ts'
+import { makeProjectRoot } from '../../../support/split-process-skills-ui.ts'
+import { AcpRawPeer } from '../../../support/split-acp-client.ts'
+
+function endpointPath(scene: SplitProcessScene): string {
+  return process.platform === 'darwin'
+    ? join('/private/tmp', `dpt-${String(process.getuid?.())}-${scene.scope.scopeId.slice(0, 40)}`, 'acp.sock')
+    : join(scene.scopeDir, 'acp.sock')
+}
+
+async function waitForGone(path: string, label: string, timeoutMs = 60_000): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    if (!existsSync(path)) return
+    if (Date.now() - started >= timeoutMs) throw new Error(`${label}: path is still present: ${path}`)
+    await sleep(50)
+  }
+}
+
+async function waitForPresent(path: string, label: string, timeoutMs = 60_000): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    if (existsSync(path)) return
+    if (Date.now() - started >= timeoutMs) throw new Error(`${label}: path never appeared: ${path}`)
+    await sleep(50)
+  }
+}
+
+async function waitForFrame(
+  client: SplitProcessClient,
+  predicate: (frame: string) => boolean,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<string> {
+  const started = Date.now()
+  for (;;) {
+    const frame = await client.text().catch(() => '')
+    if (predicate(frame)) return frame
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: the current frame never matched; frame=${JSON.stringify(frame.slice(-2500))}`)
+    }
+    await sleep(50)
+  }
+}
+
+async function selectRow(client: SplitProcessClient, text: string): Promise<string> {
+  for (let step = 0; step < 10; step += 1) {
+    const frame = await client.text()
+    const focused = frame.split('\n').find(line => line.includes(text) && /(?:^|\s)>/u.test(line))
+    if (focused !== undefined) return frame
+    const before = frame
+    await client.press('Down')
+    await waitForFrame(client, next => next !== before, `${text} focus step ${String(step + 1)}`)
+  }
+  throw new Error(`the page never focused the ${JSON.stringify(text)} row`)
+}
+
+test('the real /acp page controls the live listener while the Peer keeps its own route', async () => {
+  const scene = await createSplitProcessScene()
+  let client: SplitProcessClient | undefined
+  let peer: QualificationClientHandle | undefined
+  let primary: unknown
+  try {
+    const host = await scene.startHost()
+    const root = join(scene.workDir, 'runtime-control')
+    const home = join(root, 'home')
+    mkdirSync(home, { recursive: true, mode: 0o700 })
+    const cwd = makeProjectRoot(join(root, 'cwd'))
+    client = await scene.startClient({ label: 'acp-runtime-tui', cwd, home, cols: 120, rows: 40 })
+    peer = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
+    const endpoint = endpointPath(scene)
+    const hostBefore = await scene.hostStatus(host)
+    const sessionsBefore = new Set(await scene.sessionIds())
+    expect(existsSync(endpoint), 'a default-Off Host has no endpoint').toBe(false)
+    expect(await scene.acpAutoStart(peer), 'the default preference is Off').toMatchObject({
+      ok: true,
+      autoStart: false,
+      userOverridden: false,
+    })
+
+    // ── Opening /acp is a typed Settings deep link: it paints the page but
+    // binds no socket and writes no preference. ─────────────────────────────
+    await client.submit('/acp')
+    await waitForFrame(client, frame => frame.includes('Settings · Host · ACP access'), 'the /acp page mounts')
+    await waitForFrame(client, frame => /Listener\s+Disabled/u.test(frame), 'the listener reads disabled')
+    expect(existsSync(endpoint), 'opening /acp binds no socket').toBe(false)
+    expect(await scene.acpAutoStart(peer), 'opening /acp writes no preference').toMatchObject({ autoStart: false })
+
+    // ── The painted Enable action reaches the same controller the Peer reads. ─
+    await selectRow(client, 'Enable ACP')
+    await client.press('Enter')
+    await waitForFrame(client, frame => /Listener\s+Enabled/u.test(frame), 'the page paints the enabled listener')
+    await waitForPresent(endpoint, 'the page-enabled endpoint')
+    expect(await scene.acpAccess(peer), 'the Peer reads the page-enabled state').toMatchObject({ ok: true, status: 'enabled' })
+    const enabledInfo = lstatSync(endpoint)
+    expect(enabledInfo.isSocket(), 'the enabled endpoint is a socket').toBe(true)
+    expect(enabledInfo.mode & 0o777, 'the enabled endpoint is 0600').toBe(0o600)
+    const held = new AcpRawPeer(await scene.openAcpRaw(host))
+    expect((await held.initialize()).result?.protocolVersion, 'the page-enabled endpoint serves ACP v1').toBe(1)
+
+    // ── Stage Disable → the risk copy → Escape Cancel keeps the held peer and
+    // the SAME live socket inode; no write is dispatched. ───────────────────
+    await selectRow(client, 'Disable ACP')
+    await client.press('Enter')
+    await waitForFrame(client, frame => /Confirm \[Enter\]/u.test(frame) && /disconnect/iu.test(frame),
+      'the disable risk copy and Confirm affordance are painted')
+    await client.press('Escape')
+    await waitForFrame(client, frame => /Listener\s+Enabled/u.test(frame), 'Cancel returns to the enabled ready page')
+    const cancelledInfo = lstatSync(endpoint)
+    expect(cancelledInfo.dev, 'Cancel keeps the same socket device').toBe(enabledInfo.dev)
+    expect(cancelledInfo.ino, 'Cancel keeps the same live socket inode').toBe(enabledInfo.ino)
+    expect((await held.initialize()).error, 'the held peer still answers after Cancel').toBeDefined()
+    expect(await scene.acpAccess(peer), 'the Peer still reads enabled after Cancel').toMatchObject({ status: 'enabled' })
+
+    // ── Stage again and confirm: the real socket retires, the held peer closes,
+    // and the same Host/TUI remain. ─────────────────────────────────────────
+    await selectRow(client, 'Disable ACP')
+    await client.press('Enter')
+    await waitForFrame(client, frame => /Confirm \[Enter\]/u.test(frame),
+      'the disable confirmation is painted')
+    await client.press('Enter')
+    await waitForGone(endpoint, 'the confirmed page disable retires the endpoint')
+    const heldTerminal = await held.waitTerminal(60_000)
+    expect(heldTerminal.kind, 'the held peer observes the real socket close').toBe('socket-close')
+    await waitForFrame(client, frame => /Listener\s+Disabled/u.test(frame), 'the page paints the disabled listener')
+    expect(await scene.acpAccess(peer), 'the Peer reads the confirmed disabled state').toMatchObject({ status: 'disabled' })
+    const hostAfter = await scene.hostStatus(host)
+    expect(hostAfter.localHost?.hostPid, 'the confirmed toggle keeps the same Host PID').toBe(hostBefore.localHost?.hostPid)
+    expect(hostAfter.localHost?.instanceId, 'the confirmed toggle keeps the same Host instance').toBe(hostBefore.localHost?.instanceId)
+    const sessionsAfter = new Set(await scene.sessionIds())
+    expect([...sessionsAfter].filter(id => !sessionsBefore.has(id)), 'opening/toggling the page creates no Session').toEqual([])
+
+    // ── The private Peer independently controls the SAME controller. ────────
+    expect(await scene.acpAccess(peer, true), 'the Peer enables the listener').toMatchObject({ ok: true, status: 'enabled' })
+    await waitForPresent(endpoint, 'the Peer-enabled endpoint')
+    const peerRaw = new AcpRawPeer(await scene.openAcpRaw(host))
+    expect((await peerRaw.initialize()).result?.protocolVersion, 'the Peer-enabled endpoint serves ACP v1').toBe(1)
+    await peerRaw.close()
+    expect(await scene.acpAccess(peer, false), 'the Peer disables the listener').toMatchObject({ status: 'disabled' })
+    await waitForGone(endpoint, 'the Peer-disabled endpoint')
+
+    // ── Leave the Settings workspace through the real Esc ladder, then exit
+    // the ordinary TUI normally. ───────────────────────────────────────────
+    for (let step = 0; step < 5; step += 1) {
+      const frame = await client.text()
+      if (!frame.includes('Settings ·')) break
+      const before = frame
+      await client.press('Escape')
+      await waitForFrame(client, next => next !== before, `Settings Esc step ${String(step + 1)}`)
+    }
+    expect((await client.text()).includes('Settings ·'), 'the Settings workspace closes with the Esc ladder').toBe(false)
+    await client.exitGracefully()
+    client = undefined
+    await scene.finishEntry(peer)
+    peer = undefined
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    if (peer !== undefined) {
+      try { await scene.finishEntry(peer) } catch { /* the Scene backstop owns the refuse path */ }
+    }
+    if (client !== undefined) {
+      try { await client.exitGracefully() } catch { /* the Scene backstop owns the refuse path */ }
+    }
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) {
+        throw new AggregateError([primary, cleanupError], 'ACP runtime control: test failure and Scene cleanup failure')
+      }
+      throw cleanupError
+    }
+  }
+})
