@@ -5625,6 +5625,9 @@ async function handleStartHost(message) {
   if (scene.kind !== 'process' && message.shellCompletionLocality !== undefined) {
     throw new Error('START_HOST: only a process Scene accepts shellCompletionLocality')
   }
+  if (scene.kind !== 'process' && message.herdr !== undefined) {
+    throw new Error('START_HOST: only a process Scene accepts the Herdr fixture')
+  }
 
   let source = 'profile'
   let entry
@@ -5660,9 +5663,6 @@ async function handleStartHost(message) {
     }
     if (message.herdr !== undefined && message.herdr !== true) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST herdr may only be true when set')
-    }
-    if (message.herdr === true && scene.kind !== 'process') {
-      throw new Error('START_HOST: only a process Scene accepts the Herdr fixture')
     }
     if (message.herdr === true && (scenario !== 'long-turn' && scenario !== 'question')) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST herdr requires the long-turn or question workload')
@@ -5917,7 +5917,9 @@ async function handleStartHost(message) {
       if (message.herdr === true) {
         // The Host's own complete environment proves the negative control:
         // the Split Host never creates a reporter, so its fake log stays empty.
-        herdr = prepareHerdrCliFixture(join(workloadRoot, 'herdr'), `host-${generationLabel}`)
+        const herdrDir = join(workloadRoot, 'herdr')
+        mkdirSync(herdrDir, { recursive: true, mode: 0o700 })
+        herdr = prepareHerdrCliFixture(herdrDir, `host-${generationLabel}`)
         Object.assign(env, herdr.env)
       }
       if (scenario === 'job') jobWorkRoot = workloadRoot
