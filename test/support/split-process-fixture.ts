@@ -590,7 +590,11 @@ export interface IndependentDaemonScopeFacts {
   manager: 'systemd' | 'launchd'
   unit: string | null
   liveHosts: Array<{ pid: number; birth: string }>
+  hostSeatHeld: boolean
+  clientSeatHeld: boolean
+  accountScopeDir: 'present' | 'absent' | null
   adminSeatHeld: boolean
+  adminSeatAcquisitionPending: boolean
 }
 
 export type IndependentDaemonHostFacts = PublicDaemonHostFacts
@@ -810,6 +814,8 @@ export interface BootstrapCliFacts {
   exit: { code: number | null; signal: string | null }
   markers: EntryStderrMarkers
   profilePatchRestored: boolean
+  /** Present for the independent-daemon launcher-missing read-only negative. */
+  scope?: IndependentDaemonScopeFacts
 }
 
 export interface InstallFaultFacts {
@@ -1186,7 +1192,35 @@ interface SupervisorReceipt {
   qualificationHelpers?: Array<Record<string, any>>
   installationMutation?: Record<string, any>
   compensation?: { attempted?: boolean; completed?: boolean; failure?: string }
-  cleanup?: { sceneRootRemoved?: boolean; hostsExited?: boolean; hostSeatFree?: boolean; qualificationSeatFree?: boolean }
+  cleanup?: {
+    sceneRootRemoved?: boolean
+    hostsExited?: boolean
+    hostSeatFree?: boolean
+    qualificationSeatFree?: boolean
+    publicHandlersJoined?: boolean
+    independentDaemonProducersJoined?: boolean
+  }
+  independentDaemon?: {
+    mode?: 'plain' | 'held-work' | null
+    adminSeatHeld?: boolean
+    producers?: Array<{
+      producerId?: string
+      label?: string
+      verb?: string
+      settled?: boolean
+      spawnedAt?: string | null
+      helper?: {
+        pid?: number | null
+        birth?: string | null
+        startedAt?: string | null
+        closedAt?: string | null
+        finished?: boolean
+        exited?: boolean
+      } | null
+      host?: PublicDaemonHostFacts | null
+      previousHost?: PublicDaemonHostFacts | null
+    }>
+  }
   processClients?: Array<{
     clientId?: string
     label?: string

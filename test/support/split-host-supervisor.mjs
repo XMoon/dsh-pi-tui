@@ -132,6 +132,8 @@ let independentDaemonSceneMode
 let independentDaemonFixtureFacts
 /** The ONE real profile-scoped admin seat held for the BUSY negative control. */
 let independentAdminSeat
+/** A real admin-seat bind that cleanup must join even before it is assigned. */
+let independentAdminSeatAcquisition
 const INDEPENDENT_ADMIN_SEAT_PREFIX = '\0dsh-pi-tui-admin-'
 const INDEPENDENT_DAEMON_VERBS = new Set(['status', 'start', 'stop', 'restart', 'logs', 'uninstall'])
 const INDEPENDENT_DAEMON_BACKENDS = new Set(['omitted', 'direct', 'daemon', 'wire-local'])
@@ -2938,6 +2940,7 @@ async function cleanup(reason, options = {}) {
   if (cleanupPromise !== undefined) return await cleanupPromise
   cleanupPromise = (async () => {
     let clean = true
+    let independentDaemonJoinBlocked = false
     let accountSettlementNoted = false
     let releaseAccountHostOperations
     let accountSettlement
@@ -2984,18 +2987,13 @@ async function cleanup(reason, options = {}) {
       await processProbeHold('finalize-compensation-started', { liveClients, liveHelpers }, { continueAfterKill: true })
     }
     try {
-      // The test-only admin seat is a real kernel claim; release it through its
-      // disposable production handle before any seat/root terminal proof.
-      if (independentAdminSeat !== undefined) {
-        const held = independentAdminSeat
-        try {
-          await held.seat.close()
-          if (independentAdminSeat === held) independentAdminSeat = undefined
-        } catch (error) {
-          clean = false
-          appendNote('independent-admin-seat-release-failed', { reason: boundedErrorText(error) })
-        }
-        syncIndependentDaemonReceipt()
+      // The test-only admin seat is a real kernel claim; release the assigned
+      // handle and join a bind that may still be in flight. An unresolved bind
+      // blocks destructive independent cleanup instead of guessing its owner.
+      const adminSeatRelease = await releaseIndependentAdminSeat(reason)
+      if (adminSeatRelease.unresolved) {
+        clean = false
+        independentDaemonJoinBlocked = true
       }
       // The one-shot qualification Client is a Supervisor-owned process group:
       // reclaim it BEFORE the Host generations and before the scene root.
@@ -3016,18 +3014,26 @@ async function cleanup(reason, options = {}) {
             await settleIndependentDaemonHandlers(`cleanup:${reason}`)
           } catch (error) {
             clean = false
+            independentDaemonJoinBlocked = true
             appendNote('independent-daemon-producer-join-failed', {
               reason: boundedErrorText(error),
             })
           }
         }
-        // Generic reclaim for every process Scene, including Scenes with no
-        // G1 producer. The per-handle termination promise makes this
-        // idempotent with the G1 handler settlement.
-        const problems = await terminateAllProcessEntries(reason)
-        if (problems.length > 0) {
-          clean = false
-          for (const problem of problems) appendNote('process-entry-termination-failed', problem)
+        if (!independentDaemonJoinBlocked) {
+          // Generic reclaim for every process Scene, including Scenes with no
+          // G1 producer. The per-handle termination promise makes this
+          // idempotent with the G1 handler settlement.
+          const problems = await terminateAllProcessEntries(reason)
+          if (problems.length > 0) {
+            clean = false
+            for (const problem of problems) appendNote('process-entry-termination-failed', problem)
+          }
+        } else {
+          // The producer/Host ownership is unresolved: do not run generic
+          // destructive compensation against the same owner. The root and the
+          // truthful NOT_QUIESCED result stay for diagnosis.
+          appendNote('independent-daemon-destructive-cleanup-skipped', { reason })
         }
         // The fixed second-home obligation is consumed BEFORE the primary Host
         // is released. An unproven alias terminal retains the primary seat and
@@ -3059,6 +3065,7 @@ async function cleanup(reason, options = {}) {
           cleanup: {
             ...(receipt?.cleanup ?? {}),
             publicHandlersJoined,
+            independentDaemonProducersJoined: !independentDaemonJoinBlocked,
           },
         })
         if (publicHandlersJoined) {
@@ -3078,7 +3085,7 @@ async function cleanup(reason, options = {}) {
         } else {
           clean = false
         }
-        if (publicHandlersJoined) {
+        if (publicHandlersJoined && !independentDaemonJoinBlocked) {
           for (const host of [...publicHosts].reverse()) {
             if (host.reclaimed === true) continue
             try {
@@ -3108,6 +3115,9 @@ async function cleanup(reason, options = {}) {
             clean = false
             appendNote('public-daemon-ledger-audit-failed', { reason: boundedErrorText(error) })
           }
+        } else if (publicHandlersJoined && independentDaemonJoinBlocked) {
+          clean = false
+          appendNote('independent-daemon-public-host-reclaim-skipped', { reason })
         }
       }
       // A process Scene's native Clients are owned by THIS process. Let the ONE
@@ -12158,9 +12168,35 @@ function assertNoIndependentDaemonMode(label) {
   }
 }
 
+/**
+ * The real qualification-Client seat of this scope, observed without creating
+ * a new seat or directory. Linux uses the abstract socket; Darwin uses the
+ * same private O_EXLOCK file path the qualification Client bind uses.
+ */
+async function independentDaemonClientSeatHeld(scopeId) {
+  const seat = qualificationSeatDescriptor(scopeId, scene.installation.dshHome)
+  if (seat.kind === 'linux-abstract') return !(await seatIsFree(seat.name))
+  if (seat.kind === 'darwin-file') {
+    const flags = 2 | 32 | 4 | 256 | 16777216
+    try {
+      closeSync(openSync(seat.path, flags, 0o600))
+      return false
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false
+      if (error?.code === 'EAGAIN' || error?.code === 'EWOULDBLOCK') return true
+      throw new Error(`independent daemon Client seat probe failed (${String(error?.code ?? 'unknown')})`)
+    }
+  }
+  throw new Error('independent daemon Client seat probe is implemented on Linux and macOS only')
+}
+
 /** The current scope's real read-only service/seat/material facts. */
-function independentDaemonScopeFacts() {
+async function independentDaemonScopeFacts() {
   const service = inspectPublicProfileService('pi-tui', processScope.scopeId)
+  const hostSeat = hostSeatDescriptor(processScope.scopeId)
+  const accountScopeDir = hostSeat.kind === 'darwin-file'
+    ? publicPathPresence(dirname(hostSeat.path), 'independent daemon account scope directory')
+    : null
   return {
     scopeId: processScope.scopeId,
     registry: publicPathPresence(join(processScope.dir, 'instance.json'), 'independent daemon registry'),
@@ -12169,7 +12205,11 @@ function independentDaemonScopeFacts() {
     manager: service.manager,
     unit: service.unitName ?? service.label ?? null,
     liveHosts: livePublicHostPids().map(host => ({ pid: host.pid, birth: host.birth })),
+    hostSeatHeld: await hostSeatHeld(hostSeat, 'independent daemon host seat facts'),
+    clientSeatHeld: await independentDaemonClientSeatHeld(processScope.scopeId),
+    accountScopeDir,
     adminSeatHeld: independentAdminSeat !== undefined,
+    adminSeatAcquisitionPending: independentAdminSeatAcquisition !== undefined,
   }
 }
 
@@ -12212,10 +12252,16 @@ function beginIndependentDaemonProducer(label, verb) {
     verb,
     registeredAt: now(),
     spawnedAt: undefined,
+    sponsored: undefined,
     helper: undefined,
     hostCandidate: undefined,
     previousHost: undefined,
     command: undefined,
+    exit: undefined,
+    helperSettlementPromise: undefined,
+    helperSettled: false,
+    handlerComplete: false,
+    settlementError: undefined,
     settled: false,
     settlement: Promise.withResolvers(),
   }
@@ -12248,6 +12294,57 @@ function spawnIndependentDaemonProducer(producer, backend) {
   producer.spawnedAt = now()
   syncIndependentDaemonReceipt()
   return sponsored
+}
+
+/**
+ * Consume the producer's real CLI close and terminal/group settlement exactly
+ * once. Capture, registration or handler failure must still reach this owner;
+ * a helper is only settled after `finishTrackedOnce` proved its close and group
+ * terminal, and a rejected close waiter is recorded rather than inferred away.
+ */
+async function settleIndependentDaemonProducer(producer) {
+  if (producer.helperSettlementPromise !== undefined) return await producer.helperSettlementPromise
+  producer.helperSettlementPromise = (async () => {
+    const sponsored = producer.sponsored
+    if (sponsored === undefined) {
+      producer.settlementError = 'the producer has no spawned CLI'
+      return false
+    }
+    let exit
+    try {
+      exit = await sponsored.exit
+    } catch (error) {
+      producer.settlementError = `the CLI close waiter failed: ${boundedErrorText(error)}`
+      return false
+    }
+    producer.exit = exit
+    producer.command ??= {
+      exit: { code: exit.code, signal: exit.signal },
+      stdout: sponsored.output.stdout,
+      stderr: sponsored.output.stderr,
+      stdoutBytes: sponsored.output.stdout.length,
+      stderrBytes: sponsored.output.stderr.length,
+      truncated: sponsored.output.truncated,
+    }
+    try {
+      await finishTrackedOnce(sponsored.handle, sponsored.output, exit, `${producer.label} independent daemon ${producer.verb}`, {
+        captureStreams: true,
+        projectStdout: () => ({ stdout: '<captured>', stderrSummary: '' }),
+      })
+      producer.helperSettled = true
+    } catch (error) {
+      producer.settlementError = `the CLI terminal/group settlement failed: ${boundedErrorText(error)}`
+      // finishTrackedOnce sets `finished` only after the real close and group
+      // audit; a projection-only failure still proves the helper terminal.
+      if (sponsored.handle.finished === true && sponsored.handle.exited === true) {
+        producer.helperSettled = true
+      }
+    } finally {
+      syncIndependentDaemonReceipt()
+    }
+    return producer.helperSettled === true
+  })()
+  return await producer.helperSettlementPromise
 }
 
 /**
@@ -12420,7 +12517,26 @@ function markIndependentDaemonHostStopped(host, outcome) {
   syncIndependentDaemonReceipt()
 }
 
-function independentDaemonResult(producer, host, previousHost, extras = {}) {
+/**
+ * The restart ordering cut: at the new direct-child capture, the previous Host
+ * must already be the exact gone/reused kernel identity and its process group
+ * terminal. No waiting is allowed here; a product that starts the successor
+ * before the predecessor is terminal must fail this oracle.
+ */
+function assertIndependentPreviousHostTerminalAtCapture(host, label) {
+  const state = publicIdentityState({ pid: host.pid, birth: host.birth, entry: 'local-host.mjs' })
+  if (state !== 'gone' && state !== 'reused') {
+    throw new Error(`${label}: the previous Host kernel is ${state} at the new-child capture cut`)
+  }
+  if (Number.isInteger(host.pgid)) {
+    const members = kernelGroupLiveMemberPids(processKernelReaders(), host.pgid, `${label}: previous group`)
+    if (members.length > 0) {
+      throw new Error(`${label}: the previous Host group still has live members at the new-child capture cut: ${JSON.stringify(members)}`)
+    }
+  }
+}
+
+async function independentDaemonResult(producer, host, previousHost, extras = {}) {
   return {
     producerId: producer.producerId,
     label: producer.label,
@@ -12438,7 +12554,7 @@ function independentDaemonResult(producer, host, previousHost, extras = {}) {
     host: host === undefined || host === null ? null : publicDaemonHostFacts(host),
     previousHost: previousHost === undefined || previousHost === null ? null : publicDaemonHostFacts(previousHost),
     hosts: publicHosts.map(publicDaemonHostFacts),
-    scope: independentDaemonScopeFacts(),
+    scope: await independentDaemonScopeFacts(),
     ...extras,
   }
 }
@@ -12451,113 +12567,120 @@ function independentDaemonResult(producer, host, previousHost, extras = {}) {
  */
 async function runIndependentDaemonProducer(producer, backend, options = {}) {
   const sponsored = spawnIndependentDaemonProducer(producer, backend)
+  producer.sponsored = sponsored
   const captureRequired = producer.verb === 'start' || producer.verb === 'restart'
   const capturePromise = captureRequired
     ? waitForIndependentDaemonHost(producer)
     : Promise.resolve(undefined)
-  // Register the exact direct child while its CLI parent is still alive, before
-  // the helper terminal/finish path can fail and lose the captured row.
-  const captured = await capturePromise
-  if (captured !== undefined) {
-    producer.hostCandidate = registerPublicHostCandidate(captured, producer, 'cli-direct-child-before-registry')
-    syncIndependentDaemonReceipt()
-  }
-  const exit = await sponsored.exit
-  producer.command = {
-    exit: { code: exit.code, signal: exit.signal },
-    stdout: sponsored.output.stdout,
-    stderr: sponsored.output.stderr,
-    stdoutBytes: sponsored.output.stdout.length,
-    stderrBytes: sponsored.output.stderr.length,
-    truncated: sponsored.output.truncated,
-  }
-  await finishTrackedOnce(sponsored.handle, sponsored.output, exit, `${producer.label} independent daemon ${producer.verb}`, {
-    captureStreams: true,
-    projectStdout: () => ({ stdout: '<captured>', stderrSummary: '' }),
-  })
-  if (captureRequired && producer.hostCandidate !== undefined) {
-    const host = producer.hostCandidate
-    await processProbeHold('independent-daemon-host-captured', {
-      workerPid: receipt.worker?.pid,
-      workerPpid: receipt.worker?.ppid,
-      workerBirth: receipt.worker?.birth,
-      producerId: producer.producerId,
-      label: producer.label,
-      verb: producer.verb,
-      cliPid: producer.helper.child.pid,
-      cliBirth: producer.helper.birth,
-      hostPid: host.pid,
-      hostBirth: host.birth,
-      hostPpid: host.ppidAtCapture,
-      hostParentBirth: host.parentBirthAtCapture,
-      scopeId: processScope.scopeId,
-      registry: publicPathPresence(join(processScope.dir, 'instance.json'), 'independent daemon checkpoint registry'),
-      helperFinished: producer.helper.finished === true,
-      ackOutstanding: true,
-    })
-    const files = await waitForIndependentDaemonHostMaterial(producer)
-    const authentication = await waitForPublicHostAuthentication(producer, files.registry, files.launch, 120_000)
-    host.authenticatedAt = authentication.authenticatedAt
-    host.identity = authentication.identity
-    commitIndependentDaemonHost(producer, files)
-  }
-  if (producer.verb === 'start') {
+  try {
+    // Register the exact direct child while its CLI parent is still alive,
+    // before any later failure can lose the ownership row.
+    const captured = await capturePromise
     if (captured !== undefined) {
-      return independentDaemonResult(producer, producer.hostCandidate)
-    }
-    if (options.race !== true) {
-      const warmHost = options.warmHost
-      if (warmHost !== undefined && exit.code === 0) {
-        await assertIndependentDaemonHostCurrent(warmHost, `${producer.label} warm reuse`)
-        return independentDaemonResult(producer, warmHost)
-      }
-      if (exit.code === 0) {
-        throw new Error(`${producer.label}: a successful cold start captured no direct Host child`)
+      producer.hostCandidate = registerPublicHostCandidate(captured, producer, 'cli-direct-child-before-registry')
+      syncIndependentDaemonReceipt()
+      if (producer.verb === 'restart') {
+        const previousHost = options.previousHost
+        if (previousHost === undefined) {
+          throw new Error(`${producer.label}: restart had no previous Host to prove terminal`)
+        }
+        assertIndependentPreviousHostTerminalAtCapture(previousHost, `${producer.label} restart`)
       }
     }
-    return independentDaemonResult(producer, undefined)
-  }
-  if (producer.verb === 'restart') {
-    const previousHost = options.previousHost
-    if (captured === undefined) {
-      if (exit.code === 0) throw new Error(`${producer.label}: a successful restart captured no new direct Host child`)
-      return independentDaemonResult(producer, undefined, previousHost)
+    // Consume the real close/terminal obligation before any post-command
+    // decision. A capture/registration failure still reaches the same join in
+    // the finally block, so this producer is never marked settled first.
+    await settleIndependentDaemonProducer(producer)
+    if (producer.settlementError !== undefined) {
+      throw new Error(`${producer.label}: ${producer.settlementError}`)
     }
-    if (exit.code === 0) {
-      if (previousHost === undefined) throw new Error(`${producer.label}: restart had no previous Host to prove terminal`)
-      await waitForPublicHostTerminal(previousHost, `${producer.label} previous Host`, 60_000)
-      if (Number.isInteger(previousHost.pgid)) {
-        const remaining = kernelGroupLiveMemberPids(processKernelReaders(), previousHost.pgid, `${producer.label} previous Host group`)
-        if (remaining.length > 0) {
-          throw new Error(`${producer.label}: the replaced Host group still has live members: ${JSON.stringify(remaining)}`)
+    if (producer.exit === undefined) {
+      throw new Error(`${producer.label}: the real CLI terminal is unproven`)
+    }
+    const exit = producer.exit
+    if (captureRequired && producer.hostCandidate !== undefined) {
+      const host = producer.hostCandidate
+      await processProbeHold('independent-daemon-host-captured', {
+        workerPid: receipt.worker?.pid,
+        workerPpid: receipt.worker?.ppid,
+        workerBirth: receipt.worker?.birth,
+        producerId: producer.producerId,
+        label: producer.label,
+        verb: producer.verb,
+        cliPid: producer.helper.child.pid,
+        cliBirth: producer.helper.birth,
+        hostPid: host.pid,
+        hostBirth: host.birth,
+        hostPpid: host.ppidAtCapture,
+        hostParentBirth: host.parentBirthAtCapture,
+        scopeId: processScope.scopeId,
+        registry: publicPathPresence(join(processScope.dir, 'instance.json'), 'independent daemon checkpoint registry'),
+        helperFinished: producer.helper.finished === true,
+        ackOutstanding: true,
+      })
+      const files = await waitForIndependentDaemonHostMaterial(producer)
+      const authentication = await waitForPublicHostAuthentication(producer, files.registry, files.launch, 120_000)
+      host.authenticatedAt = authentication.authenticatedAt
+      host.identity = authentication.identity
+      commitIndependentDaemonHost(producer, files)
+    }
+    if (producer.verb === 'start') {
+      if (producer.hostCandidate !== undefined) {
+        return await independentDaemonResult(producer, producer.hostCandidate)
+      }
+      if (options.race !== true) {
+        const warmHost = options.warmHost
+        if (warmHost !== undefined && exit.code === 0) {
+          await assertIndependentDaemonHostCurrent(warmHost, `${producer.label} warm reuse`)
+          return await independentDaemonResult(producer, warmHost)
+        }
+        if (exit.code === 0) {
+          throw new Error(`${producer.label}: a successful cold start captured no direct Host child`)
         }
       }
-      markIndependentDaemonHostStopped(previousHost, 'restart-stopped')
+      return await independentDaemonResult(producer, undefined)
     }
-    return independentDaemonResult(producer, producer.hostCandidate, previousHost)
-  }
-  if (producer.verb === 'stop') {
-    const host = options.host
-    if (exit.code === 0) {
-      const fields = parseDaemonStatusFields(producer.command.stdout)
-      if (fields.host !== 'stopped') {
-        throw new Error(`${producer.label}: a successful stop did not report host=stopped: ${JSON.stringify(fields)}`)
+    if (producer.verb === 'restart') {
+      const previousHost = options.previousHost
+      if (producer.hostCandidate === undefined) {
+        if (exit.code === 0) throw new Error(`${producer.label}: a successful restart captured no new direct Host child`)
+        return await independentDaemonResult(producer, undefined, previousHost)
       }
-      if (host !== undefined) {
-        await assertStoppedPublicHostTerminal(host, `${producer.label} stop`)
-        markIndependentDaemonHostStopped(host, 'public-stop')
+      if (exit.code === 0) {
+        if (previousHost === undefined) throw new Error(`${producer.label}: restart had no previous Host to prove terminal`)
+        // The ordering fact was asserted at the new-child capture. Re-prove it
+        // after the successor authenticates, without waiting to manufacture it.
+        assertIndependentPreviousHostTerminalAtCapture(previousHost, `${producer.label} restart post-auth`)
+        markIndependentDaemonHostStopped(previousHost, 'restart-stopped')
       }
+      return await independentDaemonResult(producer, producer.hostCandidate, previousHost)
     }
-    return independentDaemonResult(producer, host)
+    if (producer.verb === 'stop') {
+      const host = options.host
+      if (exit.code === 0) {
+        const fields = parseDaemonStatusFields(producer.command.stdout)
+        if (fields.host !== 'stopped') {
+          throw new Error(`${producer.label}: a successful stop did not report host=stopped: ${JSON.stringify(fields)}`)
+        }
+        if (host !== undefined) {
+          await assertStoppedPublicHostTerminal(host, `${producer.label} stop`)
+          markIndependentDaemonHostStopped(host, 'public-stop')
+        }
+      }
+      return await independentDaemonResult(producer, host)
+    }
+    const host = publicHosts.find(candidate => candidate.reclaimed !== true && candidate.winner === true) ?? null
+    return await independentDaemonResult(producer, host)
+  } finally {
+    await settleIndependentDaemonProducer(producer)
   }
-  const host = publicHosts.find(candidate => candidate.reclaimed !== true && candidate.winner === true) ?? null
-  return independentDaemonResult(producer, host)
 }
 
 async function handleIndependentDaemon(message) {
   await modulesReady
   assertIndependentDaemonScene('INDEPENDENT_DAEMON')
   assertLifecycleOpen('INDEPENDENT_DAEMON')
+  assertNoBootstrapCliPatch('INDEPENDENT_DAEMON')
   const { verb, label, backend, lines } = validateIndependentDaemonInput(message)
   if (independentDaemonProducers.some(producer => producer.settled !== true)) {
     throw new Error('INDEPENDENT_DAEMON: another independent daemon producer is still in flight')
@@ -12600,7 +12723,9 @@ async function handleIndependentDaemon(message) {
     producer.failure = boundedErrorText(error)
     throw error
   } finally {
-    producer.settled = true
+    producer.handlerComplete = true
+    await settleIndependentDaemonProducer(producer)
+    producer.settled = producer.helperSettled === true
     producer.settlement.resolve()
     syncIndependentDaemonReceipt()
   }
@@ -12614,6 +12739,7 @@ async function handleIndependentDaemonRaceStart() {
   await modulesReady
   assertIndependentDaemonScene('INDEPENDENT_DAEMON_RACE_START')
   assertLifecycleOpen('INDEPENDENT_DAEMON_RACE_START')
+  assertNoBootstrapCliPatch('INDEPENDENT_DAEMON_RACE_START')
   if (independentDaemonProducers.some(producer => producer.settled !== true)) {
     throw new Error('INDEPENDENT_DAEMON_RACE_START: another producer is still in flight')
   }
@@ -12653,53 +12779,116 @@ async function handleIndependentDaemonRaceStart() {
       producers: settled.map(outcome => outcome.value),
       host: publicDaemonHostFacts(host),
       hosts: publicHosts.map(publicDaemonHostFacts),
-      scope: independentDaemonScopeFacts(),
+      scope: await independentDaemonScopeFacts(),
     }
   } finally {
     for (const producer of [left, right]) {
-      producer.settled = true
+      producer.handlerComplete = true
+      await settleIndependentDaemonProducer(producer)
+      producer.settled = producer.helperSettled === true
       producer.settlement.resolve()
     }
     syncIndependentDaemonReceipt()
   }
 }
 
+/**
+ * Release the ONE assigned admin seat and join a bind that may still be in
+ * flight. A bind canceled by cleanup is closed by whichever continuation gets
+ * the real handle; an unresolved bind is reported as an ownership failure.
+ */
+async function releaseIndependentAdminSeat(reason) {
+  let unresolved = false
+  const acquisition = independentAdminSeatAcquisition
+  if (acquisition !== undefined) {
+    acquisition.cancelled = true
+    const seat = await Promise.race([
+      acquisition.promise.then(value => value, () => undefined),
+      sleep(15_000).then(() => undefined),
+    ]).catch(() => undefined)
+    if (seat !== undefined && acquisition.seat === undefined) acquisition.seat = seat
+    if (acquisition.seat !== undefined) {
+      try {
+        await acquisition.seat.close()
+        acquisition.seat = undefined
+      } catch (error) {
+        unresolved = true
+        appendNote('independent-admin-seat-acquisition-release-failed', { reason, error: boundedErrorText(error) })
+      }
+    } else if (acquisition.promise !== undefined) {
+      // The bind never resolved: do not claim the seat was released.
+      unresolved = true
+      appendNote('independent-admin-seat-acquisition-unresolved', { reason })
+    }
+    if (independentAdminSeatAcquisition === acquisition) independentAdminSeatAcquisition = undefined
+  }
+  if (independentAdminSeat !== undefined) {
+    const held = independentAdminSeat
+    try {
+      await held.seat.close()
+      if (independentAdminSeat === held) independentAdminSeat = undefined
+    } catch (error) {
+      unresolved = true
+      appendNote('independent-admin-seat-release-failed', { reason, error: boundedErrorText(error) })
+    }
+  }
+  syncIndependentDaemonReceipt()
+  return { unresolved }
+}
+
 async function handleHoldIndependentAdminSeat() {
   await modulesReady
   assertIndependentDaemonScene('INDEPENDENT_ADMIN_SEAT_HOLD')
   assertLifecycleOpen('INDEPENDENT_ADMIN_SEAT_HOLD')
-  if (independentAdminSeat !== undefined) throw new Error('INDEPENDENT_ADMIN_SEAT_HOLD: the admin seat is already held')
+  assertNoBootstrapCliPatch('INDEPENDENT_ADMIN_SEAT_HOLD')
+  if (independentAdminSeat !== undefined || independentAdminSeatAcquisition !== undefined) {
+    throw new Error('INDEPENDENT_ADMIN_SEAT_HOLD: an admin seat is already acquired or pending')
+  }
   if (independentDaemonProducers.some(producer => producer.settled !== true)) {
     throw new Error('INDEPENDENT_ADMIN_SEAT_HOLD: a mutating producer is still in flight')
   }
   const scopeId = processScope.scopeId
-  let seat
-  if (process.platform === 'linux') {
-    seat = await bindProcessSeat(`${INDEPENDENT_ADMIN_SEAT_PREFIX}${scopeId.slice(0, 40)}`, 'DAEMON_CONTROL_BUSY')
-  } else if (process.platform === 'darwin') {
-    seat = await bindDarwinKernelSeat(darwinHostProfileSeatDir(scopeId), scopeId, 'admin', 'DAEMON_CONTROL_BUSY')
-  } else {
-    throw new Error('INDEPENDENT_ADMIN_SEAT_HOLD: the real admin seat is implemented on Linux and macOS only')
-  }
-  independentAdminSeat = { seat, scopeId, platform: process.platform }
-  syncIndependentDaemonReceipt()
-  return {
-    held: true,
-    platform: process.platform,
-    scopeId,
-    kind: process.platform === 'darwin' ? 'darwin-file' : 'linux-abstract',
+  const acquisition = { cancelled: false, promise: undefined, seat: undefined }
+  independentAdminSeatAcquisition = acquisition
+  try {
+    if (process.platform === 'linux') {
+      acquisition.promise = bindProcessSeat(`${INDEPENDENT_ADMIN_SEAT_PREFIX}${scopeId.slice(0, 40)}`, 'DAEMON_CONTROL_BUSY')
+    } else if (process.platform === 'darwin') {
+      acquisition.promise = bindDarwinKernelSeat(darwinHostProfileSeatDir(scopeId), scopeId, 'admin', 'DAEMON_CONTROL_BUSY')
+    } else {
+      throw new Error('INDEPENDENT_ADMIN_SEAT_HOLD: the real admin seat is implemented on Linux and macOS only')
+    }
+    const seat = await acquisition.promise
+    acquisition.seat = seat
+    if (acquisition.cancelled || lifecycleClosed) {
+      await seat.close()
+      acquisition.seat = undefined
+      throw new Error('INDEPENDENT_ADMIN_SEAT_HOLD: the lifecycle closed during the real admin-seat bind')
+    }
+    independentAdminSeat = { seat, scopeId, platform: process.platform }
+    syncIndependentDaemonReceipt()
+    return {
+      held: true,
+      platform: process.platform,
+      scopeId,
+      kind: process.platform === 'darwin' ? 'darwin-file' : 'linux-abstract',
+    }
+  } finally {
+    if (independentAdminSeatAcquisition === acquisition) independentAdminSeatAcquisition = undefined
+    syncIndependentDaemonReceipt()
   }
 }
 
 async function handleReleaseIndependentAdminSeat() {
   await modulesReady
   assertIndependentDaemonScene('INDEPENDENT_ADMIN_SEAT_RELEASE')
-  if (independentAdminSeat === undefined) throw new Error('INDEPENDENT_ADMIN_SEAT_RELEASE: no admin seat is held')
-  const held = independentAdminSeat
-  await held.seat.close()
-  if (independentAdminSeat === held) independentAdminSeat = undefined
-  syncIndependentDaemonReceipt()
-  return { released: true, platform: held.platform, scopeId: held.scopeId }
+  assertNoBootstrapCliPatch('INDEPENDENT_ADMIN_SEAT_RELEASE')
+  if (independentAdminSeat === undefined && independentAdminSeatAcquisition === undefined) {
+    throw new Error('INDEPENDENT_ADMIN_SEAT_RELEASE: no admin seat is held')
+  }
+  const result = await releaseIndependentAdminSeat('INDEPENDENT_ADMIN_SEAT_RELEASE')
+  if (result.unresolved) throw new Error('INDEPENDENT_ADMIN_SEAT_RELEASE: the real seat release is unproven')
+  return { released: true, platform: process.platform, scopeId: processScope.scopeId }
 }
 
 /**
@@ -12712,25 +12901,26 @@ async function handleReleaseIndependentAdminSeat() {
 async function settleIndependentDaemonHandlers(reason) {
   const problems = []
   for (const producer of independentDaemonProducers) {
-    if (producer.settled === true) continue
-    const hasCandidate = producer.hostCandidate !== undefined
-    const joined = await Promise.race([
-      producer.settlement.promise.then(() => true),
-      sleep(hasCandidate ? 15_000 : 30_000).then(() => false),
-    ])
-    if (joined) continue
-    if (producer.helper !== undefined && producer.helper.exited !== true) {
-      try {
-        await terminateOwnedEntry(producer.helper, `${reason}: ${producer.label} CLI`)
-      } catch (error) {
-        problems.push(`${producer.label}: the CLI could not be terminated (${boundedErrorText(error)})`)
+    if (producer.helperSettled === true) continue
+    if (producer.handlerComplete !== true) {
+      const joined = await Promise.race([
+        producer.settlement.promise.then(() => true),
+        sleep(30_000).then(() => false),
+      ])
+      if (!joined) {
+        problems.push(`${producer.label}: the handler did not complete`)
+        continue
       }
     }
-    const joinedAfter = await Promise.race([
-      producer.settlement.promise.then(() => true),
-      sleep(TERM_GRACE_MS + KILL_GRACE_MS).then(() => false),
+    // Consume the real close/terminal/group obligation. This owner never
+    // infers "no child" from a timeout and never signals an unresolved parent.
+    await Promise.race([
+      settleIndependentDaemonProducer(producer).then(() => true),
+      sleep(30_000).then(() => false),
     ])
-    if (!joinedAfter) problems.push(`${producer.label}: the producer settlement did not join`)
+    if (producer.helperSettled !== true) {
+      problems.push(`${producer.label}: the real CLI/group settlement is unproven (${producer.settlementError ?? 'unresolved'})`)
+    }
   }
   const known = new Set(publicHosts.map(host => `${String(host.pid)}:${host.birth}`))
   const uncaptured = livePublicHostPids().filter(host => !known.has(`${String(host.pid)}:${host.birth}`))
@@ -12745,9 +12935,11 @@ async function settleIndependentDaemonHandlers(reason) {
 function auditIndependentDaemonLedger(reason) {
   const problems = []
   for (const producer of independentDaemonProducers) {
+    if (producer.handlerComplete !== true) problems.push(`${producer.label}: the handler is not complete`)
+    if (producer.helperSettled !== true) problems.push(`${producer.label}: the CLI/group settlement is not proven`)
     if (producer.settled !== true) problems.push(`${producer.label}: the producer is not settled`)
     if (producer.command === undefined) problems.push(`${producer.label}: no real CLI terminal was recorded`)
-    if (producer.helper !== undefined) {
+    if (producer.helper !== undefined && producer.helperSettled === true) {
       if (producer.helper.finished !== true) problems.push(`${producer.label}: the CLI helper is not finished`)
       const state = publicIdentityState({
         pid: producer.helper.child.pid,
@@ -12758,12 +12950,14 @@ function auditIndependentDaemonLedger(reason) {
     }
   }
   if (independentAdminSeat !== undefined) problems.push('the independent admin seat is still held')
+  if (independentAdminSeatAcquisition !== undefined) problems.push('an independent admin-seat bind is still pending')
   if (problems.length > 0) throw new Error(`${reason}: independent daemon ledger audit failed: ${problems.join('; ')}`)
 }
 
 async function handlePublicDaemonHeadless(message) {
   requireProcessScene('PUBLIC_DAEMON_HEADLESS')
   assertLifecycleOpen('PUBLIC_DAEMON_HEADLESS')
+  assertNoIndependentDaemonMode('PUBLIC_DAEMON_HEADLESS')
   const label = message.label
   if (typeof label !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u.test(label)) {
     throw new Error('INPUT_UNQUALIFIED: PUBLIC_DAEMON_HEADLESS label must be a path-safe lowercase component')
@@ -13922,6 +14116,12 @@ async function handleFinalize(message) {
         preconditions.push(boundedError(error))
       }
       for (const producer of independentDaemonProducers) {
+        if (producer.handlerComplete !== true) {
+          preconditions.push(`the independent daemon producer ${producer.label} handler is not complete`)
+        }
+        if (producer.helperSettled !== true) {
+          preconditions.push(`the independent daemon producer ${producer.label} CLI/group settlement is not proven`)
+        }
         if (producer.settled !== true) {
           preconditions.push(`the independent daemon producer ${producer.label} is not settled`)
         }
@@ -13932,6 +14132,9 @@ async function handleFinalize(message) {
     }
     if (independentAdminSeat !== undefined) {
       preconditions.push('the independent admin seat is still held')
+    }
+    if (independentAdminSeatAcquisition !== undefined) {
+      preconditions.push('an independent admin-seat bind is still pending')
     }
     for (const handle of qualificationClients) {
       if (handle.kind !== 'qualification-client') continue
@@ -14415,6 +14618,8 @@ function publicEntryFacts(handle) {
     birth: handle.birth ?? null,
     pgid: handle.pgid ?? pid ?? null,
     starttime: handle.starttime ?? null,
+    startedAt: handle.startedAt ?? null,
+    closedAt: handle.closedAt ?? null,
     workRoot: handle.workRoot ?? null,
     scratch: handle.scratch ?? null,
     barriers: handle.barriers ?? {},
@@ -16266,7 +16471,13 @@ async function handleRunBootstrapCli(message) {
       if (hosts.length > 0) {
         throw new Error(`RUN_BOOTSTRAP_CLI: a launcher-missing management entry started a Host: ${JSON.stringify(hosts)}`)
       }
-      return { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers: { ...markers, launcherRowMissing: true } }
+      return {
+        mode,
+        entryId: handle.entryId,
+        exit: handle.terminal.exit,
+        markers: { ...markers, launcherRowMissing: true },
+        scope: await independentDaemonScopeFacts(),
+      }
     })
   } else {
     if (independentDaemonSceneMode !== undefined) {
