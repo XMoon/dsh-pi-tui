@@ -199,10 +199,11 @@ function harness() {
       }
     },
   }
+  let archiveState: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility = () => 'current'
   const lifecycle = new RemoteSessionLifecycle(sessions, {
     getSnapshot: () => generation,
     subscribe: () => () => {},
-  }, workspace, sessionList)
+  }, workspace, sessionList, sessionId => archiveState(sessionId))
   return {
     lifecycle,
     calls,
@@ -235,6 +236,7 @@ function harness() {
     setWorkspaceCreateFailure: (error: unknown) => { workspaceCreateFailure = error },
     setWorkspaceCreateHook: (hook: () => void) => { workspaceCreateHook = hook },
     setFollowFrames: (frames: typeof followFrames) => { followFrames = frames },
+    setArchiveState: (next: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility) => { archiveState = next },
     setFollowFailure: (error: unknown) => { followFailure = error },
     setFollowHook: (hook: () => void) => { followHook = hook },
     setSessionListRows: (rows: RemoteSessionListRowLike[]) => { sessionListRows = rows },
@@ -768,6 +770,54 @@ test('open fails closed when the official open state is absent', async () => {
   }
   assert.equal(h.calls.releases.length, 1)
   assert.equal(h.bindingOf('session-a'), undefined)
+})
+
+test('open refuses a proven archived target before any acquisition', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'archived')
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
+  assert.deepEqual(h.calls.retains, [], 'an archived target is never retained')
+  assert.equal(h.calls.follows, 0, 'a READY archive view needs no bounded proof')
+})
+
+test('open proves an unknown archive view with ONE bounded baseline and refuses an archived target', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: ['session-a'] } }])
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
+  assert.equal(h.calls.follows, 1, 'exactly ONE bounded baseline read')
+  assert.deepEqual(h.calls.retains, [], 'zero retain for a proven archived target')
+})
+
+test('open admits an unknown archive view once the bounded baseline proves the target current', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  let calls = 0
+  h.setArchiveState(() => (calls++ === 0 ? 'unknown' : 'current'))
+  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: [] } }])
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'opened')
+  assert.equal(h.calls.follows, 1, 'one bounded proof before retain')
+  assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
+})
+
+test('open re-proves the archive state after acquisition and releases an archived target once', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  let state: 'current' | 'archived' = 'current'
+  h.setArchiveState(() => state)
+  h.setRetainHook(() => { state = 'archived' })
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /became archived/u)
+  assert.equal(h.calls.releases.length, 1, 'the exact reference is released exactly once')
+  assert.equal(h.bindingOf('session-a'), undefined, 'the refused target is never published')
 })
 
 test('open reports a rejected readiness as unavailable and releases exactly once', async () => {

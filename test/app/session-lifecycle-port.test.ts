@@ -684,3 +684,52 @@ test('Direct create captures the Host default at ADMISSION (a later /model write
   assert.deepEqual(captured[0], { provider: 'p1', model: 'm1', reasoningEffort: 'high' },
     'the create must freeze the COMPLETE Host default captured at admission, not a later write')
 })
+
+test('open refuses an archived or unprovable target before claiming a parked owner or resuming', async () => {
+  const claims: string[] = []
+  const resumes: unknown[] = []
+  const parked = { agent: { session: { id: 'session-old' } }, dispose: async () => {} }
+  const ownerPool = {
+    claim: (sessionId: string) => { claims.push(sessionId); return parked },
+    park: () => {},
+  } as unknown as import('../../src/runtime/direct/session-lifecycle-direct.ts').DirectOwnerPoolLike
+  const agents = {
+    create: async () => { throw new Error('open never creates') },
+    resume: async (options: unknown) => {
+      resumes.push(options)
+      return { agent: { session: { id: 'session-old' } }, dispose: async () => {} }
+    },
+  }
+  for (const [state, pattern] of [['archived', /archived/u], ['unknown', /archive state is unknown/u]] as const) {
+    claims.length = 0
+    resumes.length = 0
+    const lifecycle = new DirectSessionLifecycle(host(agents), compose(), ownerPool, () => state)
+    const result = await lifecycle.open(openRequest)
+    assert.equal(result.outcome.kind, 'unavailable', `${state} is refused`)
+    assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', pattern)
+    assert.deepEqual(claims, [], `${state}: a parked owner is never claimed`)
+    assert.deepEqual(resumes, [], `${state}: agents.resume never runs`)
+  }
+})
+
+test('open with a current archive state keeps claiming the parked owner first', async () => {
+  const claims: string[] = []
+  const resumes: unknown[] = []
+  const parked = { agent: { session: { id: 'session-old' } }, dispose: async () => {} }
+  const ownerPool = {
+    claim: (sessionId: string) => { claims.push(sessionId); return parked },
+    park: () => {},
+  } as unknown as import('../../src/runtime/direct/session-lifecycle-direct.ts').DirectOwnerPoolLike
+  const agents = {
+    create: async () => { throw new Error('open never creates') },
+    resume: async (options: unknown) => {
+      resumes.push(options)
+      return { agent: { session: { id: 'session-old' } }, dispose: async () => {} }
+    },
+  }
+  const lifecycle = new DirectSessionLifecycle(host(agents), compose(), ownerPool, () => 'current')
+  const result = await lifecycle.open(openRequest)
+  assert.equal(result.outcome.kind, 'opened')
+  assert.deepEqual(claims, ['session-old'], 'the parked owner is claimed first')
+  assert.deepEqual(resumes, [], 'a parked owner never falls through to a second resume')
+})

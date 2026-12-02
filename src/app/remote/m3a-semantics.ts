@@ -157,6 +157,9 @@ export interface RemoteM3ASemanticsOptions {
   readonly surfaceRevision?: number
   /** SB-2: the root-lifetime status view, borrowed by this adapter. */
   readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
+  /** SB-3: the Client-root archive fact for the open admission (late-bound by
+   *  the Client composition; absent only in fixtures without an archive view). */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
 }
@@ -376,6 +379,7 @@ export function createRemoteM3ASemantics(
       generation,
       remote.workspace,
       remote.session,
+      options.archiveEligibility,
     ),
     subagent: new RemoteSubagentPort(remote.subagents),
     catalog: {

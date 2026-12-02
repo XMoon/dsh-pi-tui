@@ -149,7 +149,7 @@ import {
 } from './bootstrap/remote-refold-request.ts'
 import { createFatalLifecycle, createSurfaceLifecycle } from './bootstrap/lifecycle.ts'
 import { createSessionStartupHelpers, quiesceResumedOwner } from './bootstrap/session-startup.ts'
-import { canonicalFullSessionId, chooseContinueSession } from './bootstrap/session-launch-intent.ts'
+import { allContinueCandidatesArchived, canonicalFullSessionId, chooseContinueSession } from './bootstrap/session-launch-intent.ts'
 import type { SessionSummary } from '../runtime/session-reader-port.ts'
 import type { SessionWorkspaceFact, WorkspaceFactsHandle } from '../runtime/session-workspace-facts-port.ts'
 import { createSessionOwnershipCore } from '../app/session/ownership-core.ts'
@@ -1134,6 +1134,13 @@ export function applyRunnerWithRuntime(
      */
     const directRuntime: () => DirectApplicationRuntime | undefined =
       override === undefined ? createDirectRuntime : (): undefined => undefined
+    /**
+     * SB-3: the Client-root archive observation, declared BEFORE the Direct
+     * runtime construction so the lifecycle open admission can read it
+     * late-bound. It is assigned immediately after the selected runtime exists
+     * and before any guarded open.
+     */
+    let workspaceArchiveRef: WorkspaceArchiveObservation | undefined
     const createDirectApplication = (): DirectApplicationRuntime => {
       constructedDirectRuntime = createDirectApplicationRuntime({
         ctx,
@@ -1145,6 +1152,12 @@ export function applyRunnerWithRuntime(
         waitForRelease: ownership.waitForOwnerRelease,
         currentOwner: () => ownership.owner(),
         isLifecycleAborted: () => lifecycleController.signal.aborted,
+      // SB-3: late-bound because the Client-root observation is constructed
+      // from this runtime's backend after the runtime exists. No open runs
+      // before that assignment.
+      archiveEligibility: (sessionId: string) => workspaceArchiveRef !== undefined && workspaceArchiveRef !== null
+        ? workspaceArchiveRef.archiveState(sessionId)
+        : 'unknown',
         // Behavior preserved: the same `composeDirectAgent` wiring, now with the
         // runtime's Agent-scoped model-selection install.
         compose: (installSelection, presetId) =>
@@ -1216,6 +1229,7 @@ export function applyRunnerWithRuntime(
         signal: lifecycleController.signal,
         diag,
       })
+    workspaceArchiveRef = workspaceArchive
     if (override?.workspaceArchive === undefined) {
       workspaceArchive.start()
       lifecycleController.signal.addEventListener('abort', () => {
@@ -1678,6 +1692,7 @@ export function applyRunnerWithRuntime(
       // ends/fails before its baseline, or a baseline without the confirmed
       // WorkspaceId, is NOT an empty membership.
       let baseline: readonly SessionWorkspaceFact[] | undefined
+      let archivedSessionIds: readonly string[] = []
       let facts: WorkspaceFactsHandle | undefined
       try {
         // The handle stays OPEN across the roster read. Its generation token is
@@ -1695,7 +1710,10 @@ export function applyRunnerWithRuntime(
         // recovering one.
         facts = backend.sessionWorkspaceFacts.followWorkspaces(lifecycleController.signal, 'single-generation')
           const first = await facts[Symbol.asyncIterator]().next()
-          if (first.done !== true && first.value.type === 'baseline') baseline = first.value.items
+          if (first.done !== true && first.value.type === 'baseline') {
+            baseline = first.value.items
+            archivedSessionIds = first.value.archivedSessionIds
+          }
         } catch (error) {
           if (lifecycleController.signal.aborted) return 'aborted'
           diag.warn('startup continue membership read failed', { error: safeErrorMessage(error) })
@@ -1760,11 +1778,16 @@ export function applyRunnerWithRuntime(
           return { kind: 'superseded' }
         }
         if (!proofCurrent) return launchProofNotice()
-        const continuedSessionId = chooseContinueSession(rows, membership.sessionIds)
+        const continuedSessionId = chooseContinueSession(rows, membership.sessionIds, archivedSessionIds)
         if (continuedSessionId === undefined) {
           return {
             kind: 'stop',
-            notice: { text: 'No readable sessions in this Host workspace', kind: 'info' },
+            notice: {
+              text: allContinueCandidatesArchived(rows, membership.sessionIds, archivedSessionIds)
+                ? 'All sessions in this Host workspace are archived — open the Session Browser to unarchive'
+                : 'No readable sessions in this Host workspace',
+              kind: 'info',
+            },
           }
         }
         return { kind: 'resume', sessionId: continuedSessionId }
@@ -1922,6 +1945,16 @@ export function applyRunnerWithRuntime(
     // longer owns the returned handle (DSH contract).
     let resumeResolved = false
     if (startupResumeSessionId !== undefined) {
+      // SB-3: never race the first guarded open against the archive proof.
+      // A Direct baseline is already synchronously queued in the root
+      // observation; this yields until it is applied. An unknown view is still
+      // returned immediately (the adapter then fails closed or proves it).
+      await workspaceArchive.whenReady()
+      if (lifecycleController.signal.aborted) {
+        diag.dispose()
+        settleSurfaceCancelled('archive admission')
+        return
+      }
       // The explicit-resume path is the ONLY pre-mount wait worth
       // explaining: deferred / sessionless starts have nothing to resume.
       startupStatus.show('Resuming session…')

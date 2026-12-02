@@ -19,6 +19,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import type { SessionArchiveEligibility } from '../session-workspace-facts-port.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
@@ -164,15 +165,21 @@ export class DirectSessionLifecycle implements SessionLifecycle {
   private readonly ctx: HostContextLike
   private readonly compose: (presetId?: string) => Promise<CompositionLike>
   private readonly ownerPool: DirectOwnerPoolLike | undefined
+  private readonly archiveEligibility: (sessionId: string) => SessionArchiveEligibility
 
   constructor(
     ctx: HostContextLike,
     compose: (presetId?: string) => Promise<CompositionLike>,
     ownerPool?: DirectOwnerPoolLike,
+    /** SB-3: the Client-root archive fact. The Direct composition always
+     *  supplies it; an omitted capability admits (no archive feature exists
+     *  without the root observation). */
+    archiveEligibility?: (sessionId: string) => SessionArchiveEligibility,
   ) {
     this.ctx = ctx
     this.compose = compose
     this.ownerPool = ownerPool
+    this.archiveEligibility = archiveEligibility ?? (() => 'current')
   }
 
   /** The in-process activation fallback: the COMPLETE Host global default,
@@ -422,6 +429,21 @@ export class DirectSessionLifecycle implements SessionLifecycle {
 
   async open(request: OpenSessionRequest): Promise<OpenResult> {
     if (Boolean(request.signal?.aborted)) return { ownership: 'current', outcome: { kind: 'cancelled' } }
+    // SB-3: an archived (or unprovable) target is refused BEFORE a parked owner
+    // is claimed or `agents.resume` runs. Nothing is acquired, so there is
+    // nothing to release and no retry to schedule.
+    const archive = this.archiveEligibility(request.sessionId)
+    if (archive !== 'current') {
+      return {
+        ownership: 'current',
+        outcome: {
+          kind: 'unavailable',
+          message: archive === 'archived'
+            ? `session "${request.sessionId}" is archived; unarchive it before opening`
+            : `session "${request.sessionId}" cannot be opened: the archive state is unknown`,
+        },
+      }
+    }
     // A successful Direct fork whose navigation was superseded already owns a
     // live Agent and SessionWriteLease. Claim it before any cold observation or
     // `agents.resume()` so opening the parked child never creates a second

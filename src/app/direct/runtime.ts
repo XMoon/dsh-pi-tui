@@ -103,6 +103,8 @@ export interface DirectApplicationRuntimeDeps {
   readonly currentOwner: () => SessionOwnerRef | undefined
   /** Whether the runner lifecycle was aborted (shutdown cancel semantics). */
   readonly isLifecycleAborted: () => boolean
+  /** SB-3: the Client-root archive fact for the open admission. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /**
    * Build one preset composition, installing the runtime's Agent-scoped model
    * selection during setup. The runner supplies its `composeAgent` closure; the
@@ -295,6 +297,7 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
     queueAgentFor,
     shellCandidates: requestShellCandidates,
     liveResolvers,
+    ...(deps.archiveEligibility === undefined ? {} : { archiveEligibility: deps.archiveEligibility }),
   })
 
   const modelSelectionFacade: DirectModelSelectionFacade = {

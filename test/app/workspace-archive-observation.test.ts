@@ -362,3 +362,36 @@ test('dispose is exactly once: the handle is released, no later frame notifies',
   assert.equal(notifications(), before, 'a disposed observation publishes nothing')
   assert.equal(observation.archiveState('s1'), 'unknown')
 })
+
+test('whenReady resolves on the first proof, on a terminal failure and after disposal', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  let settled = false
+  const ready = observation.whenReady().then(() => { settled = true })
+  assert.equal(settled, false, 'an unproven view parks the startup admission')
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  await ready
+  assert.equal(settled, true)
+
+  // Already ready: an immediate resolution.
+  await observation.whenReady()
+
+  // A terminal failure also resolves (the consumer then fails closed).
+  const other = scriptedFacts()
+  const second = startObservation(other)
+  const terminal = second.observation.whenReady()
+  const changedSecond = second.nextChange()
+  other.handles[0]!.finish()
+  await changedSecond
+  await terminal
+  assert.equal(second.observation.snapshot().state, 'unknown')
+
+  // Disposal never hangs a waiter.
+  const third = scriptedFacts()
+  const last = startObservation(third)
+  const disposed = last.observation.whenReady()
+  last.observation.dispose()
+  await disposed
+})

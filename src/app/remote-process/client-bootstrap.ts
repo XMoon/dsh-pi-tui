@@ -943,6 +943,10 @@ async function startSurfaceLocalClient(
       delivery,
       surfaceRevision: revision.id,
       sessionBrowserStatus,
+      // SB-3: late-bound because the root observation is constructed from this
+      // revision's assembled backend right after this call. No open runs
+      // before that assignment.
+      archiveEligibility: (sessionId: string) => workspaceArchive?.archiveState(sessionId) ?? 'unknown',
       ...(composition.onQualification === undefined ? {} : { onQualification: composition.onQualification }),
       ...(signal === undefined ? {} : { signal }),
       ...(promptSerializer === undefined ? {} : { promptSerializer }),

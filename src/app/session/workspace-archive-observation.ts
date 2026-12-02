@@ -23,6 +23,7 @@ import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { runOwned } from '../../runtime/process/tasks.ts'
 import type {
+  SessionArchiveEligibility,
   SessionWorkspaceFact,
   SessionWorkspaceFactsPort,
   WorkspaceFactsFrame,
@@ -30,7 +31,7 @@ import type {
 } from '../../runtime/session-workspace-facts-port.ts'
 
 /** The archive posture of one Session id under the current proven view. */
-export type WorkspaceArchiveState = 'current' | 'archived' | 'unknown'
+export type WorkspaceArchiveState = SessionArchiveEligibility
 
 /** One complete accepted view. `revision` advances on every accepted change;
  *  `generation` advances only when a new baseline opens a new generation. */
@@ -74,6 +75,8 @@ export class WorkspaceArchiveObservation {
   private readonly diag: Diag
   private readonly sessionId: (() => string | undefined) | undefined
   private readonly listeners = new Set<() => void>()
+  /** Consumers that must not admit an open before the first proof settled. */
+  private readyWaiters: Array<() => void> = []
   private view: WorkspaceArchiveView = EMPTY_VIEW
   private itemsById = new Map<string, SessionWorkspaceFact>()
   private order: string[] = []
@@ -111,6 +114,18 @@ export class WorkspaceArchiveObservation {
       })
     }
     this.open()
+  }
+
+  /**
+   * Resolve after the first proof settles: a READY baseline, an invalidated
+   * view, a terminal failure or disposal. A startup admission awaits this so a
+   * synchronous Direct baseline is never raced by the first guarded open; an
+   * unknown result is still actionable (the Remote adapter then takes its ONE
+   * bounded baseline proof).
+   */
+  whenReady(): Promise<void> {
+    if (this.view.state === 'ready' || this.terminal || this.disposed) return Promise.resolve()
+    return new Promise<void>(resolve => { this.readyWaiters.push(resolve) })
   }
 
   /** The current accepted view. Callers must treat `state:'unknown'` as
@@ -152,6 +167,7 @@ export class WorkspaceArchiveObservation {
     this.generationOff?.()
     this.generationOff = undefined
     this.listeners.clear()
+    this.resolveReadyWaiters()
     this.disposeHandle()
   }
 
@@ -280,7 +296,15 @@ export class WorkspaceArchiveObservation {
         return
       }
     }
+    if (this.view.state === 'ready') this.resolveReadyWaiters()
     this.emit()
+  }
+
+  private resolveReadyWaiters(): void {
+    if (this.readyWaiters.length === 0) return
+    const waiters = this.readyWaiters
+    this.readyWaiters = []
+    for (const resolve of waiters) resolve()
   }
 
   private itemsOf(): readonly SessionWorkspaceFact[] {
@@ -296,6 +320,9 @@ export class WorkspaceArchiveObservation {
       revision: this.view.revision + 1,
       generation: this.view.generation,
     }
+    // An unknown view is actionable truth (fail closed), never a reason to
+    // leave a startup admission parked.
+    this.resolveReadyWaiters()
     this.emit()
   }
 

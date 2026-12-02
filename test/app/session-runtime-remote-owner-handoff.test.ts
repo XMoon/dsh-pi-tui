@@ -94,7 +94,11 @@ interface OpenArm {
   fail?: boolean
 }
 
-function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {}) {
+function harness(options: {
+  retirement?: Partial<SessionOwnerRetirement>
+  /** SB-3: the Client-root archive fact for the open admission. */
+  archive?: (sessionId: string) => import('../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+} = {}) {
   const events: string[] = []
   const diagnostics: Array<{ readonly message: string; readonly fields?: Record<string, unknown> }> = []
   const diag: Diag = {
@@ -321,7 +325,7 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
     lifecycleSignal: controller.signal,
     surface,
     isScopeCurrent: (scope) => scopeAuthority?.isCurrent(scope) ?? currentScope,
-    archiveEligibility: () => 'current',
+    archiveEligibility: options.archive ?? (() => 'current'),
     captureScope: () => scopeAuthority?.capture() ?? ({ sessionId: core.currentSessionId() } as SessionScope),
     diag,
   })
@@ -2289,6 +2293,26 @@ test('a stale captured switch scope never opens the target or stops the new owne
   assert.equal(h.calls.opens.length, opensBefore,
     'the stale intent must not open the target against the new owner')
   assert.equal(h.core.currentSessionId(), 'session-c', 'the new owner stays current')
+})
+
+test('a switch to an archived target is refused before the navigation stops the old owner', async () => {
+  const h = harness({ archive: id => (id === 'session-b' ? 'archived' : 'current') })
+  h.publishRetained('session-a')
+  const opensBefore = h.calls.opens.length
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archived/u)
+  assert.equal(h.calls.opens.length, opensBefore, 'the archived target is never opened')
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the current Session stays untouched')
+})
+
+test('a switch with an unprovable archive state fails closed before any open', async () => {
+  const h = harness({ archive: id => (id === 'session-b' ? 'unknown' : 'current') })
+  h.publishRetained('session-a')
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archive state is unknown/u)
+  assert.equal(h.core.currentSessionId(), 'session-a')
 })
 
 test('the tracked switch outcome distinguishes committed, already-current, failed, and superseded', async () => {

@@ -35,6 +35,11 @@ import type { SessionInspectorData } from './session-inspector-projection.ts'
 
 export type { SessionInspectorData } from './session-inspector-projection.ts'
 
+/** SB-3: the archive eligibility of one Session for a NEW open/write intent.
+ *  `archived` and `unknown` both fail closed; the difference is only the
+ *  truthful user-facing wording. */
+export type SessionArchiveEligibility = 'current' | 'archived' | 'unknown'
+
 /** The official Host pending-forwarded-event kind (`SessionPendingInput`). */
 export type SessionPendingKind = 'question' | 'approval' | 'other'
 

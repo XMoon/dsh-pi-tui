@@ -74,6 +74,9 @@ export type DirectLiveAgentLike = LiveAgentLike & DirectPendingAgentLike
 export interface DirectBackendDeps {
   readonly ctx: DirectBackendContextLike
   readonly diag: Diag
+  /** SB-3: the Client-root archive fact for the open admission. The Direct
+   *  composition always supplies it; an omitted capability admits. */
+  readonly archiveEligibility?: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility
   /** The persisted TUI-settings facade (absent without the Settings service). */
   readonly tuiSettings: TuiSettingsConfig | undefined
   /**
@@ -190,7 +193,7 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
     sessionReader,
     new DirectPendingInputReader(deps.queueAgentFor),
     new DirectSessionWriter(deps.ctx, deps.agentFor, deps.queueAgentFor),
-    new DirectSessionLifecycle(deps.ctx, deps.compose, deps.ownerPool),
+    new DirectSessionLifecycle(deps.ctx, deps.compose, deps.ownerPool, deps.archiveEligibility),
     new DirectInteractionPort(deps.ctx, deps.agentFor),
     new DirectCatalogPort(deps.ctx, deps.agentFor, deps.modelSelections, deps.diag),
     new DirectConfigPort(deps.ctx, deps.tuiSettings, deps.agentFor, () => mcpServers.currentGeneration()),

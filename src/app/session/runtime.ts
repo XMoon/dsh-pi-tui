@@ -1298,6 +1298,18 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     let oldOwnerQuiesced = false
     try {
       if (deps.lifecycleSignal.aborted) return { kind: 'cancelled' }
+      // SB-3: an archived (or unprovable) target is refused BEFORE the
+      // navigation stops the old owner. Nothing is dispatched, so the current
+      // Session, its draft and its Turn are untouched.
+      const archive = deps.archiveEligibility(sessionId)
+      if (archive !== 'current') {
+        return {
+          kind: 'failed',
+          message: archive === 'archived'
+            ? `session "${sessionId}" is archived; unarchive it before opening`
+            : `session "${sessionId}" cannot be opened: the archive state is unknown`,
+        }
+      }
       const result = await transitionTo({
         target: { id: sessionId },
         // The quiesce callback is the ONLY proof that the old Turn reached
