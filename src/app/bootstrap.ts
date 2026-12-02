@@ -2562,7 +2562,8 @@ export function applyRunnerWithRuntime(
             retryMs = Math.min(retryMs * 2, 10_000)
           }
         } catch (error) {
-          if (signal.aborted || error instanceof RemoteHistorySearchSupersededError) return
+          if (signal.aborted || error instanceof RemoteHistorySearchSupersededError
+            || (borrowController?.signal.aborted && error === borrowController.signal.reason)) return
           diag.warn('remote session recall read failed', { session: sessionId, error: safeErrorMessage(error) })
         } finally {
           const reproofNeeded = recallReseedAfterFlight && recallSeedAbort === controller
