@@ -272,3 +272,43 @@ test('a known-current root applies the startup --preset through the Host once', 
   assert.doesNotMatch(log, /preset refused on remote resume by archive admission/u)
   assert.equal(retirements.length, 0, 'a preset write never retires the owner')
 })
+
+test('an archived fact accepted after the open cut is reconciled once the posture owner is ready (no second frame)', async (t) => {
+  const life = testLifecycle(t)
+  const vt = new VirtualTerminal(110, 32)
+  life.defer(installVirtualProcessTerminal(vt))
+  const { apps, notices, retirements } = instrumentRunner(life)
+  const presetId = 'sb3-window-preset'
+  const host = await createRemoteApplicationHostFixture(life, presetId)
+  const sessionId = 'sb3-window-resume'
+  const presets = host.ctx.get('agentPresets') as unknown as {
+    register(entry: { id: string; name: string; plugins: never[] }): unknown
+    select(agent: unknown, id: string): Promise<unknown>
+  }
+  await presets.register({ id: 'alternate', name: 'Alternate', plugins: [] })
+  const selects: string[] = []
+  const originalSelect = presets.select.bind(presets)
+  // The archive fact is accepted AFTER the open cut and after the startup
+  // preset admission read current: it flips exactly when the admitted preset
+  // write reaches the Host. No archive frame is ever published to the fake
+  // root observation, so only the post-ready reconciliation can react.
+  let state: 'current' | 'archived' | 'unknown' = 'current'
+  presets.select = async (agent: unknown, id: string) => {
+    selects.push(id)
+    state = 'archived'
+    return originalSelect(agent, id)
+  }
+  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+
+  await mountRunner(life, host, presetId, sessionId, apps, retirements, {
+    launchPresetId: 'alternate',
+    workspaceArchive: archiveObservation(() => state),
+  })
+  assert.deepEqual(selects, ['alternate'], 'the startup write was admitted on the pre-window current fact')
+  await waitFor('the post-ready reconciliation detaches the archived owner', () => retirements.length === 1, 20_000)
+  assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
+    'the exact owner is released once by the initial reconciliation')
+  assert.equal(notices.length, 0, 'the archived empty owner detaches instead of painting a stale posture')
+  assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined, 'the Host Session survives')
+  assert.equal(apps.length, 1, 'the same mounted surface owns the publication and the detach')
+})
