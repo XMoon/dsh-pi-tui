@@ -1140,17 +1140,24 @@ function wrapTextWithAnsiInternal(
 	initialJoin?: string,
 	initialCarry = "",
 ): { lines: string[]; selection: readonly WrapRowSelection[]; carryJoin: string } {
+	const composeFirstJoin = (
+		sourceRow: RowSelectionMeta | undefined,
+		hardJoin: string | undefined,
+		carry: string,
+	): string | undefined => sourceRow?.joinBefore !== undefined
+		? `${carry}${sourceRow.joinBefore}`
+		: hardJoin !== undefined || carry !== ""
+			? `${carry}${hardJoin ?? "\n"}`
+			: sourceRow?.joinBefore;
 	if (!text) {
 		const sourceRow = sourceRows?.[0];
+		const joinBefore = composeFirstJoin(sourceRow, initialJoin, initialCarry);
 		return {
 			lines: [""],
-			selection:
-				captureSelection && sourceRow !== undefined
-					? [{ kind: "blank", spans: [], joinBefore: sourceRow.joinBefore, sourceLine: 0 }]
-					: captureSelection
-						? [{ kind: "blank", spans: [], joinBefore: undefined, sourceLine: 0 }]
-						: [],
-			carryJoin: "",
+			selection: captureSelection
+				? [{ kind: sourceRow?.kind ?? "blank", spans: [], joinBefore, sourceLine: 0 }]
+				: [],
+			carryJoin: initialCarry,
 		};
 	}
 
@@ -1173,11 +1180,7 @@ function wrapTextWithAnsiInternal(
 			? {
 					sourceRow,
 					firstRowJoin: lineIndex === 0
-						? sourceRow?.joinBefore !== undefined
-							? `${initialCarry}${sourceRow.joinBefore}`
-							: initialJoin !== undefined || initialCarry !== ""
-								? `${initialCarry}${initialJoin ?? "\n"}`
-								: undefined
+						? composeFirstJoin(sourceRow, initialJoin, initialCarry)
 						: sourceRow !== undefined
 							? (carryJoin + (sourceRow.joinBefore ?? "\n"))
 							: (carryJoin + "\n"),
@@ -1280,23 +1283,24 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 		return emittedCopyable ? "" : capture?.firstRowJoin;
 	};
 	const emit = (text: string, joinBefore: string | undefined): void => {
-		const trimmedText = text.trimEnd();
-		const trimWidth = visibleWidth(text) - visibleWidth(trimmedText);
-		const sourceEnd = Math.max(currentSrcStart, currentSrcEnd - trimWidth);
-		const copyable = capture !== undefined
-			&& currentSrcStart >= 0
-			&& copyableCells(capture, currentSrcStart, sourceEnd) > 0;
-		capture?.traces.push({
-			raw: text,
-			srcStart: currentSrcStart,
-			srcEnd: currentSrcEnd,
-			joinBefore: copyable ? joinBefore : undefined,
-		});
-		if (copyable) emittedCopyable = true;
-		if (capture !== undefined && trimWidth > 0 && copyableCells(capture, sourceEnd, currentSrcEnd) > 0) {
-			// A per-fragment final trim happens after all emits; account for its
-			// copyable characters now, so the NEXT row/call receives the exact join.
-			pendingJoin += copyableText(capture, text.slice(trimmedText.length), sourceEnd);
+		let copyable = false;
+		if (capture !== undefined) {
+			const trimmedText = text.trimEnd();
+			const trimWidth = visibleWidth(text) - visibleWidth(trimmedText);
+			const sourceEnd = Math.max(currentSrcStart, currentSrcEnd - trimWidth);
+			copyable = currentSrcStart >= 0 && copyableCells(capture, currentSrcStart, sourceEnd) > 0;
+			capture.traces.push({
+				raw: text,
+				srcStart: currentSrcStart,
+				srcEnd: currentSrcEnd,
+				joinBefore: copyable ? joinBefore : undefined,
+			});
+			if (copyable) emittedCopyable = true;
+			if (trimWidth > 0 && copyableCells(capture, sourceEnd, currentSrcEnd) > 0) {
+				// A per-fragment final trim happens after all emits; account for its
+				// copyable characters now, so the NEXT row/call receives the exact join.
+				pendingJoin += copyableText(capture, text.slice(trimmedText.length), sourceEnd);
+			}
 		}
 		wrapped.push(text);
 		currentSrcStart = -1;

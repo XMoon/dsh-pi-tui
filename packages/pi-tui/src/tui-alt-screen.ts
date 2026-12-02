@@ -2435,7 +2435,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				continue;
 			}
 			if (meta.kind === "blank") {
-				if (emitted) text += "\n";
+				if (emitted) text += meta.joinBefore ?? "\n";
 				else leadingBlanks += 1;
 				lastRow = row;
 				lastWasContent = false;

@@ -716,7 +716,7 @@ test('fullscreen selection copies search path results without the list indent', 
   assert.deepEqual(copied, ['src/a.ts\nsrc/b.ts'])
 })
 
-test('fullscreen selection keeps a PTC generic paragraph blank line', async () => {
+test('fullscreen selection omits a pure empty PTC fragment like the base projection', async () => {
   const vt = new VirtualTerminal(72, 30)
   const copied: string[] = []
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
@@ -744,10 +744,15 @@ test('fullscreen selection keeps a PTC generic paragraph blank line', async () =
   app.setFullscreen(true)
   await vt.waitForRender()
   assert.ok(vt.getViewport().some(line => line.includes('para one')), vt.getViewport().join('\n'))
+  const viewport = vt.getViewport()
+  const first = viewport.findIndex(line => line.includes('para one'))
+  const second = viewport.findIndex(line => line.includes('para two'))
+  assert.ok(first >= 0 && second === first + 1, viewport.join('\n'))
   await dragTranscript(vt)
-  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  assert.equal(copied.length, 1, viewport.join('\n'))
   const text = copied[0] ?? ''
-  assert.ok(text.includes('para one\n\npara two'), text)
+  assert.ok(text.includes('para one\npara two'), text)
+  assert.ok(!text.includes('para one\n\npara two'), text)
   assert.ok(!text.includes('  para one'), text)
 })
 
@@ -814,7 +819,7 @@ test('an opaque VisualAssistant child keeps its visible text as a legacy row', a
   }
 })
 
-test('fullscreen selection carries context whitespace and Unicode across a line', async () => {
+test('fullscreen Relay selection carries narrow whitespace across a line', async () => {
   const vt = new VirtualTerminal(16, 24)
   const copied: string[] = []
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
@@ -825,8 +830,11 @@ test('fullscreen selection carries context whitespace and Unicode across a line'
   })
   app.start()
   started.add(app)
-  app.setTranscriptDetailExpanded(true)
-  app.setTranscript([{ kind: 'system', turn: 0, text: 'abcdefghijk  \nxyz', context: true }])
+  app.setTranscript([{
+    kind: 'system', turn: 0, text: 'abcdefghijk  \nxyz', label: 'agent-message',
+    icon: 'context-generic', context: true,
+    contextPresentation: { form: 'relay', sourceKind: 'agent-message', senderSessionId: 'child-2', role: 'inject' },
+  } as never])
   app.setFullscreen(true)
   await vt.waitForRender()
   assert.ok(vt.getViewport().some(line => line.includes('abcdefghijk')), vt.getViewport().join('\n'))
@@ -982,7 +990,7 @@ test('Relay keeps a real painted whitespace-only body line selectable', async ()
   assert.ok((copied[0] ?? '').includes('alpha\n   \nbeta'), copied[0])
 })
 
-test('Focus TuiApp copies across two messages without Spacer padding rows', async () => {
+test('Focus TuiApp keeps exactly one visible Spacer boundary between two messages', async () => {
   const vt = new VirtualTerminal(64, 24)
   const copied: string[] = []
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
@@ -1002,9 +1010,7 @@ test('Focus TuiApp copies across two messages without Spacer padding rows', asyn
   await vt.waitForRender()
   await dragTranscript(vt)
   assert.equal(copied.length, 1, vt.getViewport().join('\n'))
-  const text = copied[0] ?? ''
-  assert.ok(text.includes('first message') && text.includes('second message'), text)
-  assert.ok(!text.includes('\n\n\n'), text)
+  assert.deepEqual(copied, ['first message\n\nsecond message'])
 })
 
 test('PTC generic prewrapped long text keeps its exact soft-wrap payload', async () => {

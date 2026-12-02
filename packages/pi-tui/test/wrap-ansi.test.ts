@@ -452,6 +452,16 @@ describe("wrapTextWithAnsiWithSelection", () => {
 		assert.equal(hard.selection[0]!.joinBefore, "  \n");
 	});
 
+	it("preserves a real empty row's kind and boundary", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const blank = wrapTextWithAnsiWithSelection("", 5, [{ kind: "blank", spans: [], joinBefore: "  \n", owner: {}, row: 0 }]);
+		assert.equal(blank.selection[0]!.kind, "blank");
+		assert.equal(blank.selection[0]!.joinBefore, "  \n");
+		const layout = wrapTextWithAnsiWithSelection("", 5, [{ kind: "layout", spans: [], joinBefore: undefined, owner: {}, row: 0 }]);
+		assert.equal(layout.selection[0]!.kind, "layout");
+		assert.equal(layout.selection[0]!.joinBefore, undefined);
+	});
+
 	it("keeps a long-token gap between intermediate fragments", async () => {
 		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
 		const wrapped = wrapTextWithAnsiWithSelection("abcd\u00a0efghijkl", 5);

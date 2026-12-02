@@ -5235,8 +5235,31 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 		}
 	});
 
+	it("keeps the proven carry before a real blank row", async () => {
+		const terminal = new VirtualTerminal(12, 6);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text("abcdefghijk  \n\nxyz", 0, 0), { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;3;3M");
+			terminal.sendInput("\x1b[<0;3;3m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["abcdefghijk  \n\nxyz"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("copies a three-fragment long token without moving its Unicode gap", async () => {
-		const terminal = new VirtualTerminal(8, 6);
+		const terminal = new VirtualTerminal(5, 6);
 		const copied: string[] = [];
 		const tui = new TuiAltScreen(terminal, false, undefined, {
 			copySelection: async text => {
@@ -5249,8 +5272,8 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 			tui.start();
 			await terminal.waitForRender();
 			terminal.sendInput("\x1b[<0;1;1M");
-			terminal.sendInput("\x1b[<32;6;3M");
-			terminal.sendInput("\x1b[<0;6;3m");
+			terminal.sendInput("\x1b[<32;5;3M");
+			terminal.sendInput("\x1b[<0;5;3m");
 			await terminal.waitForRender();
 			assert.deepEqual(copied, ["abcd\u00a0efghijkl"]);
 		} finally {

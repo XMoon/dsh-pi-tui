@@ -23350,18 +23350,24 @@ export class TuiApp {
           const logicalLines = sanitizeDisplayText(body).split('\n')
           for (let lineIndex = 0; lineIndex < logicalLines.length; lineIndex++) {
             const line = logicalLines[lineIndex]!
+            // The base presentation created one Text per prewrapped fragment;
+            // a pure empty fragment painted no row. Keep that omission at this
+            // production seam while retaining the per-block Text and its carry.
+            if (line === '') continue
             const initialJoin = lineIndex === 0 ? undefined : '\n'
             const wrapped = wrapTextWithAnsiWithSelection(line, contentWidth, undefined, initialJoin, carryJoin)
             carryJoin = wrapped.carryJoin
             for (let wrappedIndex = 0; wrappedIndex < wrapped.lines.length; wrappedIndex++) {
               const trace = wrapped.selection[wrappedIndex]!
-              const bodyRow = `${bodyPrefix}${color.textDim(wrapped.lines[wrappedIndex]!)}`
+              const styled = color.textDim(wrapped.lines[wrappedIndex]!)
+              if (styled === '') continue
+              const bodyRow = `${bodyPrefix}${styled}`
               bodyLines.push(bodyRow)
               const bodyWidth = visibleWidth(bodyRow)
               const prefixWidth = visibleWidth(bodyPrefix)
               const kind = trace.kind === 'layout'
                 ? 'layout'
-                : trace.kind === 'blank' || bodyWidth <= prefixWidth
+                : bodyWidth <= prefixWidth
                   ? 'blank'
                   : 'content'
               bodyMetadata.push({
