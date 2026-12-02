@@ -314,9 +314,13 @@ async function leaveSearchToBrowse(client: SplitProcessClient, label: string): P
     frame => frame.includes('Search all workspaces') && frame.includes('Results [Enter]'),
     `${label}: search editor regained focus`, 30_000)
   await client.press('Shift+Tab')
+  // SB-3: the Session-row bar is the compact Close + Actions + primary shape;
+  // the old Move// search hints are not painted beside the management entry.
+  // The Browse root is identified by its Folder/New tree and Close verb (the
+  // result list keeps Back instead).
   await waitFramePredicate(client,
-    frame => frame.includes('Up/Down move') && frame.includes('/ search')
-      && frame.includes('Close [Esc]'),
+    frame => (frame.includes('▾') || frame.includes('▸'))
+      && frame.includes('Close [Esc]') && frame.includes('Sessions ·'),
     `${label}: Shift+Tab restored the browse list`, 30_000)
 }
 
