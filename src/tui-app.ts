@@ -24538,22 +24538,19 @@ export class TuiApp {
             imageIndex += 1
           }
         }
-        const errorContext = message.status === 'error' ? { name: 'error', code: 'tool' } : undefined
         const project = TERMINAL_RESULT_TOOLS.has(message.name) ? sanitizeDisplayLog : sanitizeDisplayText
         if (blocks.length > 0) {
           // Keep actual block records independent: a text block is the one
           // contiguous run; process/file/image/unknown records render as their
-          // original single Text entries.
+          // original single Text entries. Every block projects to at least one
+          // record, so no zero-record fallback exists on this branch.
           for (const block of blocks) {
-            const records = resultTextLines([block], errorContext)
+            const records = resultTextLines([block])
             if (block.type === 'text') {
               this.addContiguousTextRows(card, records.map(line => color.textDim(project(line))))
             } else {
               for (const line of records) card.addChild(new Text(color.textDim(project(line)), 0, 0))
             }
-          }
-          if (resultTextLines(blocks, undefined).length === 0 && errorContext !== undefined) {
-            card.addChild(new Text(color.textDim(project(`${errorContext.name}: ${errorContext.code}`)), 0, 0))
           }
         } else {
           card.addChild(new Text(color.textDim(project(message.result)), 0, 0))

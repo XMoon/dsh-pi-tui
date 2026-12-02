@@ -8,6 +8,7 @@ import {
 	applyBackgroundToLine,
 	flattenLines,
 	visibleWidth,
+	type WrapRowSelection,
 	wrapTextWithAnsiWithSelection,
 } from "../utils.ts";
 
@@ -107,9 +108,11 @@ export class Text implements Component {
 		// Wrap text (this preserves ANSI codes but does NOT pad). A host
 		// contiguous run supplies immutable independently rendered records:
 		// each record gets a fresh ANSI tracker and only copy carry crosses.
-		const wrappedLines: string[] = [];
-		const wrappedSelection: NonNullable<ReturnType<typeof wrapTextWithAnsiWithSelection>>['selection'][number][] = [];
+		let wrappedLines: readonly string[];
+		let wrappedSelection: readonly WrapRowSelection[];
 		if (this.renderedRecords !== undefined) {
+			const lines: string[] = [];
+			const selection: WrapRowSelection[] = [];
 			let carry = "";
 			for (let index = 0; index < this.renderedRecords.length; index++) {
 				const record = this.renderedRecords[index]!.replace(/\t/g, "   ");
@@ -123,14 +126,19 @@ export class Text implements Component {
 				);
 				carry = result.carryJoin;
 				for (let lineIndex = 0; lineIndex < result.lines.length; lineIndex++) {
-					wrappedLines.push(result.lines[lineIndex]!);
-					wrappedSelection.push(result.selection[lineIndex]!);
+					lines.push(result.lines[lineIndex]!);
+					selection.push(result.selection[lineIndex]!);
 				}
 			}
+			wrappedLines = lines;
+			wrappedSelection = selection;
 		} else {
+			// The ordinary path consumes the wrapper's own arrays directly:
+			// copying them would add an unbounded O(rows) allocation and a
+			// variadic argument expansion for no independent responsibility.
 			const wrap = wrapTextWithAnsiWithSelection(normalizedText, contentWidth, this.selectionSourceRows);
-			wrappedLines.push(...wrap.lines);
-			wrappedSelection.push(...wrap.selection);
+			wrappedLines = wrap.lines;
+			wrappedSelection = wrap.selection;
 		}
 
 		// Add margins and background to each line
