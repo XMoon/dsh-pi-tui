@@ -199,15 +199,9 @@ export { dispatchMouseEvent, retargetMouseEvent } from "./tui.ts";
 // root extension or public API contract.
 export {
 	bindSelectionRowMetadata,
-	blankSelectionRow,
-	type CellSpan,
-	contentSelectionRow,
 	copySelectionRowMetadata,
 	getSelectionRowMetadata,
-	layoutSelectionRow,
-	legacySelectionRow,
 	type RowSelectionMeta,
-	shiftSelectionRow,
 } from "./selection-row-metadata.ts";
 export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
 export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";

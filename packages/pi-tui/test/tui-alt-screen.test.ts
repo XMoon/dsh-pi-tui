@@ -5352,6 +5352,34 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 		}
 	});
 
+	it("does not copy a blockquote border that is nested inside a list item", async () => {
+		const terminal = new VirtualTerminal(30, 6);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			const { defaultMarkdownTheme } = await import("./test-themes.ts");
+			const { Markdown } = await import("../src/components/markdown.ts");
+			tui.setLayoutRoot(new ScrollView(new Markdown("- > quoted text here", 0, 0, defaultMarkdownTheme), {
+				primary: true,
+				selectionCopy: "logical",
+			}));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;24;1M");
+			terminal.sendInput("\x1b[<0;24;1m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["- quoted text here"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("keeps an opt-in known row logical and an unmarked component row legacy without joining them", async () => {
 		class RawRows implements Component {
 			invalidate(): void {}

@@ -261,7 +261,7 @@ test('fullscreen selection copies a read card body without its line-number gutte
         turn: 1, step: 0,
         message: {
           id: MessageId('r2'), role: 'tool', toolCallId: ToolCallId('c2'),
-          content: [{ type: 'text', text: '<path>src/x.ts</path><type>text</type><content>1: alpha\n2: beta</content>' }],
+          content: [{ type: 'text', text: '<path>src/x.ts</path><type>text</type><content>1: alpha\n2: \n3: beta</content>' }],
           source: { kind: 'tool', callId: ToolCallId('c2') },
         },
       },
@@ -279,6 +279,6 @@ test('fullscreen selection copies a read card body without its line-number gutte
   await dragTranscript(vt)
   assert.equal(copied.length, 1, vt.getViewport().join('\n'))
   const text = copied[0] ?? ''
-  assert.ok(text.includes('alpha\nbeta'), text)
+  assert.ok(text.includes('alpha\n\nbeta'), text)
   assert.ok(!text.includes('│ alpha'), text)
 })

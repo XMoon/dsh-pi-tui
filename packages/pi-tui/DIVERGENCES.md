@@ -2110,7 +2110,7 @@ Declined editor replacement and seat handoffs need to install normalized text an
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
+- Last audited: `2026-12-02`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -2181,7 +2181,7 @@ Fullscreen transcript lines reserve leading columns for a bullet/emoji. The hist
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Reconfirmed the planned high-risk contradiction: a host text callback alone cannot replace X024.
+- Notes: Re-audited with X081: X024 is ACTIVE only as the non-opt-in/unmarked-legacy fallback; the transcript fullscreen ScrollView bypasses it. The X024 line-head strip tests still guard the default view, and the X081 tests guard the opt-in bypass.
 
 ### X025 — Explicit tsdown build config and package rename
 

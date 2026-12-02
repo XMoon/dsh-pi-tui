@@ -63,26 +63,6 @@ export function copySelectionRowMetadata(
 	return target;
 }
 
-export function contentSelectionRow(
-	owner: object,
-	row: number,
-	spans: readonly CellSpan[],
-	joinBefore: string | undefined,
-	part?: number,
-): RowSelectionMeta {
-	return part === undefined
-		? { kind: "content", spans, joinBefore, owner, row }
-		: { kind: "content", spans, joinBefore, owner, row, part };
-}
-
-export function layoutSelectionRow(owner: object, row: number): RowSelectionMeta {
-	return { kind: "layout", spans: [], joinBefore: undefined, owner, row };
-}
-
-export function blankSelectionRow(owner: object, row: number, joinBefore: string | undefined): RowSelectionMeta {
-	return { kind: "blank", spans: [], joinBefore, owner, row };
-}
-
 export function legacySelectionRow(owner: object, row: number): RowSelectionMeta {
 	return { kind: "legacy", spans: [], joinBefore: undefined, owner, row };
 }
@@ -94,26 +74,4 @@ export function shiftSelectionRow(meta: RowSelectionMeta, shift: number): RowSel
 		...meta,
 		spans: meta.spans.map((span) => ({ startCol: span.startCol + shift, endCol: span.endCol + shift })),
 	};
-}
-
-/** Intersect a row's spans with `[startCol, endCol)` and return the remaining ranges. */
-export function clampSelectionSpans(
-	spans: readonly CellSpan[],
-	startCol: number,
-	endCol: number,
-): readonly CellSpan[] {
-	const clamped: CellSpan[] = [];
-	for (const span of spans) {
-		const start = Math.max(span.startCol, startCol);
-		const end = Math.min(span.endCol, endCol);
-		if (end > start) clamped.push({ startCol: start, endCol: end });
-	}
-	return clamped;
-}
-
-/** The copyable columns of one rendered row. */
-export function selectionRowSpans(meta: RowSelectionMeta | undefined, line: string): readonly CellSpan[] | undefined {
-	if (meta === undefined) return undefined;
-	if (meta.kind !== "content") return [];
-	return meta.spans;
 }

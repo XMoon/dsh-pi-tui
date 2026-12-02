@@ -2037,15 +2037,20 @@ export class Markdown implements Component {
 						const firstRow = !renderedAnyLine;
 						const linePrefix = firstRow ? firstPrefix : continuationPrefix;
 						const prefixWidth = visibleWidth(linePrefix);
-						const contentWidth = visibleWidth(wrap.lines[wrappedIndex]!);
 						lines.push(linePrefix + wrap.lines[wrappedIndex]!);
 						if (trace.kind === "content") {
+							// The first row keeps the list marker (semantic structure) but must
+							// not re-include a prefix the child already excluded (a quote border
+							// inside the item). Continuation rows only take the child's spans.
+							const shiftedSpans = trace.spans.map((span) => ({
+								startCol: span.startCol + prefixWidth,
+								endCol: span.endCol + prefixWidth,
+							}));
 							const spans = firstRow
-								? [{ startCol: 0, endCol: prefixWidth + contentWidth }]
-								: trace.spans.map((span) => ({
-										startCol: span.startCol + prefixWidth,
-										endCol: span.endCol + prefixWidth,
-									}));
+								? prefixWidth > 0
+									? [{ startCol: 0, endCol: prefixWidth }, ...shiftedSpans]
+									: shiftedSpans
+								: shiftedSpans;
 							metadata.push({
 								kind: "content",
 								spans,

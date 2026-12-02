@@ -408,8 +408,13 @@ describe("wrapTextWithAnsiWithSelection", () => {
 
 	it("tracks an inherited copyable range without treating the prefix as content", async () => {
 		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
-		const { contentSelectionRow } = await import("../src/selection-row-metadata.ts");
-		const inherited = contentSelectionRow({}, 0, [{ startCol: 2, endCol: 8 }], undefined);
+		const inherited: import("../src/selection-row-metadata.ts").RowSelectionMeta = {
+			kind: "content",
+			spans: [{ startCol: 2, endCol: 8 }],
+			joinBefore: undefined,
+			owner: {},
+			row: 0,
+		};
 		const wrapped = wrapTextWithAnsiWithSelection(">  body text", 6, [inherited]);
 		assert.ok(wrapped.lines.length >= 2);
 		assert.deepEqual(wrapped.selection[0]!.spans, []);

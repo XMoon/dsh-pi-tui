@@ -22607,7 +22607,8 @@ export class TuiApp {
       if (message.interrupted) {
         const interrupted = new Container()
         interrupted.addChild(body)
-        interrupted.addChild(new Text(color.textDimItalic('  (interrupted)'), 0, 0))
+        const interruptedRow = color.textDimItalic('  (interrupted)')
+        interrupted.addChild(new Text(interruptedRow, 0, 0, undefined, layoutSelectionRowsForText(interruptedRow)))
         bodyWithStatus = interrupted
       }
       const withFiles = this.withDeliveredFiles(bodyWithStatus, message, expanded)
@@ -23861,7 +23862,8 @@ export class TuiApp {
       // reason; an error/block already carries the policy/tool reason and must
       // not be relabelled as a drawing failure.
       if (message.status === 'ok') {
-        card.addChild(new Text(color.textMuted(sanitizeDisplayText(`  Drawing unavailable — ${authorization.reason}`)), 0, 0))
+        const unavailable = color.textMuted(sanitizeDisplayText(`  Drawing unavailable — ${authorization.reason}`))
+        card.addChild(new Text(unavailable, 0, 0, undefined, prefixedSelectionRows([unavailable], [2])))
       }
       return
     }
@@ -23879,7 +23881,8 @@ export class TuiApp {
       ))
     }
     if (explicitlyExpanded) {
-      card.addChild(new Text(color.textMuted('  SVG source'), 0, 0))
+      const sourceHead = color.textMuted('  SVG source')
+      card.addChild(new Text(sourceHead, 0, 0, undefined, layoutSelectionRowsForText(sourceHead)))
       card.addChild(new CompactTextPreview(sanitizeDisplayText(authorization.source), 4000, '  ', true))
     }
   }
@@ -24137,7 +24140,8 @@ export class TuiApp {
         if (answerLines !== undefined) {
           for (const line of answerLines) {
             const answerLine = sanitizeDisplayText(line.text)
-            card.addChild(new Text(`  ${line.skipped ? color.textMuted(answerLine) : color.textDim(answerLine)}`, 0, 0))
+            const row = `  ${line.skipped ? color.textMuted(answerLine) : color.textDim(answerLine)}`
+            card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
           }
         }
         return
@@ -24410,8 +24414,10 @@ export class TuiApp {
       // below the summary (the envelope summary + the actual pixels).
       const envelope = parseImageEnvelope(message.result)
       if (envelope !== undefined) {
-        card.addChild(new Text(color.textDim(`  ${sanitizeDisplayText(envelope.summary)}`), 0, 0))
-        card.addChild(new Text(color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`), 0, 0))
+        const summaryRow = color.textDim(`  ${sanitizeDisplayText(envelope.summary)}`)
+        const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`)
+        card.addChild(new Text(summaryRow, 0, 0, undefined, prefixedSelectionRows([summaryRow], [2])))
+        card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
         this.renderResultImageBlocks(card, message.resultBlocks, message)
         return
       }
@@ -24425,9 +24431,10 @@ export class TuiApp {
       // renders its verb + path, never the raw XML (read-card rule).
       const envelope = parseWriteEnvelope(message.result)
       if (envelope !== undefined) {
-        card.addChild(new Text(color.textDim(
+        const writeRow = color.textDim(
           `  ${sanitizeDisplayText(envelope.verb)} ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`,
-        ), 0, 0))
+        )
+        card.addChild(new Text(writeRow, 0, 0, undefined, prefixedSelectionRows([writeRow], [2])))
         return
       }
       if (message.status === 'ok') return

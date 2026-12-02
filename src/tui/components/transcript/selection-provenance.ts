@@ -41,10 +41,18 @@ export function prefixedSelectionRows(
   return rows.map((row, index) => {
     const width = visibleWidth(row)
     const prefix = Math.max(0, prefixWidths[index] ?? 0)
-    if (width === 0) {
+    // A source blank row can paint only the producer's UI prefix (a read
+    // gutter, a diff sign column). Its row still exists and must contribute a
+    // hard line, never vanish as a zero-span content row.
+    if (width <= prefix) {
       return { kind: 'blank' as const, spans: [], joinBefore: joinBefore[index], owner: INPUT_OWNER, row: index }
     }
-    const spans = prefix >= width ? [] : [{ startCol: prefix, endCol: width }]
-    return { kind: 'content' as const, spans, joinBefore: joinBefore[index], owner: INPUT_OWNER, row: index }
+    return {
+      kind: 'content' as const,
+      spans: [{ startCol: prefix, endCol: width }],
+      joinBefore: joinBefore[index],
+      owner: INPUT_OWNER,
+      row: index,
+    }
   })
 }

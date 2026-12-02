@@ -2640,7 +2640,7 @@
     "evidence": []
    },
    "audit": {
-    "lastAuditedAt": "2026-11-07",
+    "lastAuditedAt": "2026-12-02",
     "scope": [
      "vendor-internal",
      "inheritance-structural",
@@ -2649,7 +2649,7 @@
      "behavioral",
      "tests"
     ],
-    "notes": "Reconfirmed the planned high-risk contradiction: a host text callback alone cannot replace X024."
+    "notes": "Re-audited with X081: X024 is ACTIVE only as the non-opt-in/unmarked-legacy fallback; the transcript fullscreen ScrollView bypasses it. The X024 line-head strip tests still guard the default view, and the X081 tests guard the opt-in bypass."
    }
   },
   "X025": {
