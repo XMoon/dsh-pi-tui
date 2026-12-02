@@ -1008,14 +1008,6 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     }
   }
 
-  /**
-   * SB-3: release the EXACT retained reference of an open the application's
-   * final archive cut refused. The Host keeps the Session; this Client only
-   * drops its own reference, once.
-   */
-  async releaseUnpublished(handle: SessionHandle): Promise<void> {
-    clientOwnerOf(handle)?.release()
-  }
 
   async fork(request: ForkSessionRequest): Promise<ForkResult> {
     // The semantic port accepts only canonical event sequences; the official

@@ -35,11 +35,9 @@ import type {
   OpenResult,
   OpenSessionRequest,
   ResolvedWorkspaceSelection,
-  SessionHandle,
   SessionLifecycle,
   WorkspaceSelectionIntent,
 } from '../session-lifecycle-port.ts'
-import { clientOwnerOf } from '../session-lifecycle-port.ts'
 import { WorkspaceSelectionError } from '../session-lifecycle-port.ts'
 
 /** The minimal Host context surface the adapter needs (structural — never
@@ -557,23 +555,6 @@ export class DirectSessionLifecycle implements SessionLifecycle {
    * OFFICIAL `buildForkSeed()` called here, immediately next to
    * `agents.create`; commands and the semantic port see only the source id and
    * optional exact event cut. */
-  /**
-   * SB-3: return ONE owner acquired by an open that the application's final
-   * archive cut refused. Direct's owner policy parks the handle for a later
-   * claim (never a cancel/dispose of an owner that never became current); a
-   * composition without an owner pool disposes it exactly once.
-   */
-  async releaseUnpublished(handle: SessionHandle): Promise<void> {
-    const ownerHandle = handle.direct?.ownerHandle as AgentHandle | undefined
-    if (ownerHandle === undefined) {
-      clientOwnerOf(handle)?.release()
-      return
-    }
-    const cleanup = await this.releasePublishedOwner(ownerHandle)
-    if (cleanup !== undefined) {
-      throw new Error(`the unpublished Direct owner could not be returned to its policy: ${cleanup}`)
-    }
-  }
 
   async fork(request: { readonly sourceSessionId: string; readonly atSeq?: number }): Promise<ForkResult> {
     // The semantic port supplies a canonical event sequence; reject forged

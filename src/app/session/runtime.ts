@@ -835,11 +835,11 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
             && acquiredArchiveCurrent !== undefined
             && !acquiredArchiveCurrent()) {
             if (nextOwner !== oldOwner) {
-              // The backend-owned unpublished cleanup: Direct parks the
-              // claimed/resumed handle in its owner pool, Remote releases the
-              // exact retained reference once. Never the ordinary transition
-              // retirement (which would Stop/dispose a not-yet-current owner).
-              preCommitRelease = releaseUnpublishedOwner(nextHandle).then(
+              // The backend's existing ownership policy on the EXACT resolved
+              // owner: Direct parks it for a later claim, Remote retires its
+              // registry entry exactly once. Never ordinary retirement on
+              // Direct.
+              preCommitRelease = releaseUnpublishedResolvedOwner(nextOwner).then(
                 () => {},
                 (error) => {
                   deps.diag.error('archived target pre-commit release failed', {
@@ -1626,7 +1626,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           // SB-3: the adoption open's own final archive cut. The published
           // child identity stays; this Client never acquires/publishes it.
           if (commitHandle.archiveCurrent !== undefined && !commitHandle.archiveCurrent()) {
-            await releaseUnpublishedOwner(commitHandle)
+            await releaseUnpublishedResolvedOwner(nextOwner)
             return
           }
           // Re-check the fence AFTER the await: the navigation (or the runner
@@ -1967,26 +1967,29 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * runner's `preMountQuiesce` hook is consulted only once an owner exists —
    * a sessionless (deferred) startup therefore gains no microtask yield here.
    */
-  const releaseUnpublishedOwner = async (handle: SessionHandle): Promise<void> => {
-    // The backend owns its acquisition policy: Direct parks the handle in its
-    // owner pool (never a Stop/dispose of a not-yet-current owner), Remote
-    // releases its exact retained reference once. The ordinary transition
-    // retirement is NOT an unpublished-cleanup substitute.
-    const release = deps.lifecycle.releaseUnpublished
-    if (release !== undefined) {
-      await release.call(deps.lifecycle, handle)
+  /**
+   * SB-3: dispose of ONE resolved owner acquired by an open that will never be
+   * published, through the backend's EXISTING ownership policy: Direct parks
+   * the owner for a later claim (never a cancel/dispose of a not-yet-current
+   * owner), Remote runs its registry retirement (clear + release exactly once).
+   */
+  const releaseUnpublishedResolvedOwner = async (owner: SessionOwnerRef): Promise<void> => {
+    if (deps.retirement.navigationKind !== 'detach-client') {
+      deps.retirement.park(owner)
       return
     }
-    const owner = deps.owners.fromHandle(handle)
-    if (owner === undefined) return
     const report = await deps.retirement.retire(owner, 'transition')
     for (const failure of report.failures) {
-      deps.diag.error('unpublished owner release failed', {
-        session: handle.session.id,
+      deps.diag.error('unpublished owner registry retirement failed', {
         phase: failure.phase,
         error: failure.error,
       })
     }
+  }
+  const releaseUnpublishedOwner = async (handle: SessionHandle): Promise<void> => {
+    const owner = deps.owners.fromHandle(handle)
+    if (owner === undefined) return
+    await releaseUnpublishedResolvedOwner(owner)
   }
 
   const publishResumedOwner = (

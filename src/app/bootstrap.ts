@@ -2033,10 +2033,23 @@ export function applyRunnerWithRuntime(
           publishedPreset = recorded ?? 'default'
           // A launch-time preset may still apply while the session is blank;
           // the Host owns the blank check and refuses a started Session with
-          // `agent-preset/locked`. An archive-refused preset dispatches nothing.
-          if (launchPreset !== undefined && launchPreset !== recorded && presetArchiveAdmitted) {
+          // `agent-preset/locked`. An archive-refused preset dispatches nothing
+          // and states the real refusal on the same `--preset` channel.
+          if (launchPreset !== undefined && launchPreset !== recorded && !presetArchiveAdmitted) {
+            const reason = startupArchiveState === 'archived'
+              ? 'the Session is archived'
+              : 'the Session archive state is unknown'
+            const message = `--preset ${launchPreset} not applied on resume: ${reason}`
+            ctx.logger.warn(`tui-runner: ${message}`)
+            diag.warn('preset refused on resume by archive admission', {
+              session: startupResumeSessionId,
+              preset: launchPreset,
+              state: startupArchiveState,
+            })
+          } else if (launchPreset !== undefined && launchPreset !== recorded) {
             try {
               await selectBlankSessionPreset(ctx, resumedDirectAgent, launchPreset)
+              publishedPreset = launchPreset
             } catch (error) {
               startupStatus.clear()
               if (presetErrorCode(error) === 'agent-preset/locked') {
@@ -2060,7 +2073,18 @@ export function applyRunnerWithRuntime(
           const sessionIdText = String(startupResumeSessionId)
           const recorded = backend.sessionReader.sessionStatus(sessionIdText)?.preset
           publishedPreset = recorded ?? 'default'
-          if (launchPreset !== undefined && launchPreset !== recorded && presetArchiveAdmitted) {
+          if (launchPreset !== undefined && launchPreset !== recorded && !presetArchiveAdmitted) {
+            const reason = startupArchiveState === 'archived'
+              ? 'the Session is archived'
+              : 'the Session archive state is unknown'
+            const message = `--preset ${launchPreset} not applied on resume: ${reason}`
+            ctx.logger.warn(`tui-runner: ${message}`)
+            diag.warn('preset refused on remote resume by archive admission', {
+              session: sessionIdText,
+              preset: launchPreset,
+              state: startupArchiveState,
+            })
+          } else if (launchPreset !== undefined && launchPreset !== recorded) {
             const outcome = await backend.catalog.presets.selectSessionPreset(
               sessionIdText,
               launchPreset,
@@ -2072,6 +2096,7 @@ export function applyRunnerWithRuntime(
               if (outcome.ownership === 'current') {
                 // The authoritative projection becomes the display truth (the
                 // projection channel repaints the footer/welcome).
+                publishedPreset = launchPreset
                 diag.info('preset applied on remote resume', { session: sessionIdText, preset: launchPreset })
               } else {
                 // committed + superseded: the write landed Host-side but this
@@ -2102,10 +2127,6 @@ export function applyRunnerWithRuntime(
               diag.warn('preset write unsupported on remote resume', { session: sessionIdText, preset: launchPreset, reason: settled.reason })
             }
           }
-          diag.info('resume ok', {
-            session: startupResumeSessionId,
-            preset: backend.sessionReader.sessionStatus(sessionIdText)?.preset ?? recorded ?? 'default',
-          })
         }
       } catch (error) {
         if (lifecycleController.signal.aborted && !resumeResolved) {
@@ -2188,9 +2209,10 @@ export function applyRunnerWithRuntime(
     })
     if (resumeQuiesce !== undefined) await resumeQuiesce
     if (!resumePublicationRefused && handle !== undefined) {
+      const effectivePreset = backend.sessionReader.sessionStatus(String(startupResumeSessionId))?.preset
       diag.info('resume ok', {
         session: startupResumeSessionId,
-        preset: publishedPreset ?? 'default',
+        preset: effectivePreset ?? publishedPreset ?? 'default',
       })
     }
     // Surface catalog resolution BEFORE the TUI mounts (the ready barrier):
