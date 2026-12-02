@@ -2941,6 +2941,7 @@ async function cleanup(reason, options = {}) {
   cleanupPromise = (async () => {
     let clean = true
     let independentDaemonJoinBlocked = false
+    let independentTerminalScopeProven = true
     let accountSettlementNoted = false
     let releaseAccountHostOperations
     let accountSettlement
@@ -3261,6 +3262,15 @@ async function cleanup(reason, options = {}) {
           }
         }
         await settleAccounts()
+        if (independentDaemonSceneMode !== undefined) {
+          try {
+            await assertIndependentSceneTerminalScope(`cleanup:${reason}`)
+          } catch (error) {
+            clean = false
+            independentTerminalScopeProven = false
+            appendNote('independent-terminal-scope-failed', { reason: boundedErrorText(error) })
+          }
+        }
         const crossHomeFacts = scene.kind === 'process'
           ? qualificationClients.filter(handle => handle.crossHome !== undefined)
             .map(handle => ({ entryId: handle.entryId, ...publicCrossHomeFacts(handle) }))
@@ -3270,7 +3280,7 @@ async function cleanup(reason, options = {}) {
         // An unresolved independent producer can leave a live captured Host
         // whose ownership is not proven. The final receipt must not claim the
         // Host/qualification seats free in that state.
-        const seatsUnproven = aliasUnproven || independentDaemonJoinBlocked
+        const seatsUnproven = aliasUnproven || independentDaemonJoinBlocked || !independentTerminalScopeProven
         const compensation = options.failure === undefined ? undefined : {
           attempted: true,
           completed: clean,
@@ -10923,15 +10933,24 @@ function livePublicClientPids() {
     }
     const argv = obs.argvEntry(pid)
     if (argv.kind === 'gone') continue
-    if (argv.kind !== 'ok') {
-      // The expected Client entry is a concrete readable `.mjs`. A process
-      // with NO canonical argv[1] (for example the dsh CLI's `--profile`) is a
-      // positive non-target for this exact-entry census, not an unknown Client.
-      // Every other unreadable-argv outcome still fails closed.
-      if (argv.code === 'ENTRY_UNREADABLE') continue
+    if (argv.kind === 'ok') {
+      // No/nonabsolute/different argv[1] is positively unrelated to the exact
+      // reserved installed Client entry.
+      if (argv.entry !== entry) continue
+    } else if (argv.kind === 'unknown' && argv.code === 'ENTRY_UNREADABLE') {
+      // ENTRY_UNREADABLE means an absolute argv[1] whose canonicalization
+      // failed and carries the raw argv. Only the exact reserved absolute
+      // entry is a plausible target; any other invalid absolute entry is
+      // positively unrelated. The plausible target still goes through the
+      // full capture/admission and remains unknown on failure.
+      const raw = argv.argv
+      if (!Array.isArray(raw)) {
+        throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} ENTRY_UNREADABLE carries no argv`)
+      }
+      if (raw[1] !== entry) continue
+    } else {
       throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${String(argv.code)})`)
     }
-    if (argv.entry !== entry) continue
     const captured = obs.capture(pid, { entry, home, uid, requireEnv: true })
     if (captured.kind === 'captured') {
       pids.push({ pid, birth: captured.process.birth, entry: 'local-client.mjs' })
@@ -10954,6 +10973,29 @@ function adminSeatDescriptor(scopeId) {
     return { kind: 'darwin-file', path: join(dirname(hostSeat.path), `seat-admin-${scopeId}.lock`) }
   }
   throw new Error(`no admin seat descriptor is implemented for ${process.platform}`)
+}
+
+/**
+ * The already-computed scope fact must contain no live surface Client outside
+ * the management owner. This is the single result-boundary consumption.
+ */
+function assertNoLiveSurfaceClients(scope, reason) {
+  if (scope.liveClients.length > 0) {
+    throw new Error(`${reason}: live surface Client(s) exist outside the management owner: ${JSON.stringify(scope.liveClients)}`)
+  }
+}
+
+/**
+ * The independent Scene's terminal scope: no live surface Client and the real
+ * admin kernel seat free. Used at the normal pre-root FINALIZE cut and the
+ * abnormal pre-root cleanup cut; it never signals or reclaims a Client.
+ */
+async function assertIndependentSceneTerminalScope(reason) {
+  assertNoLiveSurfaceClients({ liveClients: livePublicClientPids() }, reason)
+  const adminSeat = adminSeatDescriptor(processScope.scopeId)
+  if (await hostSeatHeld(adminSeat, `${reason} independent admin seat`)) {
+    throw new Error(`${reason}: the independent admin seat is still held by the kernel`)
+  }
 }
 
 /**
@@ -12608,6 +12650,8 @@ async function independentDaemonResult(producer, host, previousHost, extras = {}
   if (producer.command.truncated === true) {
     throw new Error(`${producer.label}: the bounded independent CLI output was truncated`)
   }
+  const scope = await independentDaemonScopeFacts()
+  assertNoLiveSurfaceClients(scope, producer.label)
   return {
     producerId: producer.producerId,
     label: producer.label,
@@ -12625,7 +12669,7 @@ async function independentDaemonResult(producer, host, previousHost, extras = {}
     host: host === undefined || host === null ? null : publicDaemonHostFacts(host),
     previousHost: previousHost === undefined || previousHost === null ? null : publicDaemonHostFacts(previousHost),
     hosts: publicHosts.map(publicDaemonHostFacts),
-    scope: await independentDaemonScopeFacts(),
+    scope,
     ...extras,
   }
 }
@@ -12847,11 +12891,13 @@ async function handleIndependentDaemonRaceStart() {
     if (host.authenticatedAt === undefined) {
       throw new Error('INDEPENDENT_DAEMON_RACE_START: the race winner is not authenticated')
     }
+    const scope = await independentDaemonScopeFacts()
+    assertNoLiveSurfaceClients(scope, 'INDEPENDENT_DAEMON_RACE_START')
     return {
       producers: settled.map(outcome => outcome.value),
       host: publicDaemonHostFacts(host),
       hosts: publicHosts.map(publicDaemonHostFacts),
-      scope: await independentDaemonScopeFacts(),
+      scope,
     }
   } finally {
     for (const producer of [left, right]) await finishIndependentDaemonProducer(producer)
@@ -14400,6 +14446,13 @@ async function handleFinalize(message) {
   if (scene?.kind === 'process') {
     try {
       await assertClientSeatFree(scene.installation, processScope.scopeId, 'FINALIZE')
+    } catch (error) {
+      hostStopError = hostStopError ?? error
+    }
+  }
+  if (scene?.kind === 'process' && independentDaemonSceneMode !== undefined) {
+    try {
+      await assertIndependentSceneTerminalScope('FINALIZE')
     } catch (error) {
       hostStopError = hostStopError ?? error
     }
