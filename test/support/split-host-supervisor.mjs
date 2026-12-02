@@ -5009,6 +5009,8 @@ function offlineInstallEnv() {
     ...scene.installation.env,
     npm_config_auto_install_peers: 'false',
     PNPM_CONFIG_AUTO_INSTALL_PEERS: 'false',
+    npm_config_offline: 'true',
+    PNPM_CONFIG_OFFLINE: 'true',
   }
 }
 
