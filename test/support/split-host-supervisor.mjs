@@ -4485,37 +4485,65 @@ async function handleUpgradeInstallNewProfileWhileActive(message) {
   }
   assertSplitUpgradePairStillQualified(scene.pair)
   assertLifecycleOpen('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE')
-  // Require an observed held Turn that has not been released before installing.
-  const eventsPath = join(handle.workRoot, 'events.jsonl')
-  if (!existsSync(eventsPath)) {
-    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: no C1 event log exists for the active Host')
+  const oldRealpath = realpathSync(scene.installation.profilePackage)
+  const oldPayloadHash = installedPayloadHash(oldRealpath)
+  if (oldPayloadHash !== scene.profileInstall.payloadHash) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: installed profile payload does not match recorded pair.old payloadHash')
   }
-  const c1Events = readFileSync(eventsPath, 'utf8')
-    .split('\n')
-    .filter(line => line.trim() !== '')
-    .map(line => JSON.parse(line))
-  const heldEvent = c1Events.find(event => event.kind === 'long-turn-held')
-  if (heldEvent === undefined) {
-    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: no held Turn observed before live install')
+  const oldEntryRealpath = realpathSync(join(oldRealpath, 'dist', 'local-host.mjs'))
+  if (oldEntryRealpath !== handle.entryRealpath) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: active Host entry does not match installed profile package')
   }
-  const releasedAlready = c1Events.some(
-    event => event.kind === 'long-turn-released' && event.sessionId === heldEvent.sessionId,
-  )
-  if (releasedAlready) {
-    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: held Turn already released before live install')
+  const assertHeldTurnStillPending = () => {
+    const eventsPath = join(handle.workRoot, 'events.jsonl')
+    if (!existsSync(eventsPath)) {
+      throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: no C1 event log exists for the active Host')
+    }
+    const c1Events = readFileSync(eventsPath, 'utf8')
+      .split('\n')
+      .filter(line => line.trim() !== '')
+      .map(line => JSON.parse(line))
+    const heldEvent = c1Events.find(event => event.kind === 'long-turn-held')
+    if (heldEvent === undefined) {
+      throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: no held Turn observed before live install')
+    }
+    const releasedAlready = c1Events.some(
+      event => event.kind === 'long-turn-released' && event.sessionId === heldEvent.sessionId,
+    )
+    if (releasedAlready) {
+      throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: held Turn already released before live install')
+    }
+    return heldEvent
   }
+  const heldEventBefore = assertHeldTurnStillPending()
   const hostPidBefore = handle.child.pid
   const pgidBefore = hostPgid(handle)
-  if (!pidAlive(hostPidBefore) || !processGroupAlive(pgidBefore)) {
-    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: active Host is not alive before live install')
+  const birthBefore = readHostStarttime(hostPidBefore)
+  if (!pidAlive(hostPidBefore) || !processGroupAlive(pgidBefore) || birthBefore === undefined) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: active Host is not alive or has no readable kernel birth before live install')
   }
   const statusBefore = await queryHostStatus(handle)
+  // Re-check lifecycle, active Host identity/birth, payload, pair and held Turn
+  // immediately before the synchronous official installer after the last await.
+  assertLifecycleOpen('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE')
+  if (activeHost !== handle || handle.exited || handle.child.exitCode !== null || handle.child.signalCode !== null
+    || !pidAlive(hostPidBefore) || !processGroupAlive(pgidBefore) || readHostStarttime(hostPidBefore) !== birthBefore) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: active Host changed or exited before live install admission')
+  }
+  assertSplitUpgradePairStillQualified(scene.pair)
+  if (realpathSync(scene.installation.profilePackage) !== oldRealpath
+    || installedPayloadHash(oldRealpath) !== scene.profileInstall.payloadHash) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: profile package changed before live install admission')
+  }
+  const heldEventAtSink = assertHeldTurnStillPending()
+  if (heldEventAtSink.sessionId !== heldEventBefore.sessionId || heldEventAtSink.attempt !== heldEventBefore.attempt) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: held Turn identity changed before live install admission')
+  }
   const identityBefore = safeIdentity(statusBefore.localHost)
   const rootOwnerBefore = statusBefore.rootRuntimeOwner
   if (rootOwnerBefore?.state !== 'active' || typeof rootOwnerBefore?.fiberUid !== 'number') {
     throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: active Host has no verified rootRuntimeOwner before live install')
   }
-  const oldRealpath = realpathSync(scene.installation.profilePackage)
   const oldOwnerSha = sha256File(join(oldRealpath, 'dist', 'host-runtime-owner.mjs'))
   const oldPrefsSha = sha256File(join(oldRealpath, 'dist', 'preferences.mjs'))
   const facts = await installProfilePackage(scene.pair.new.path)
@@ -6095,7 +6123,7 @@ async function handleStartHost(message) {
         : {}),
       ...(scene.kind === 'upgrade' && message.scenario === 'active-profile-upgrade'
         ? {
-          C1_HOLD_JOB: join(workRoot, 'job.release'),
+          C1_HOLD_JOB: join(scene.installation.base.cwd, '.upg-job.release'),
           C1_HOLD_CHILD: join(workRoot, 'child.release'),
           C1_HMR_CONTROL_LOG: join(workRoot, 'hmr-control.jsonl'),
         }
@@ -14653,7 +14681,10 @@ async function validateHostAttemptTerminal(handle, exit) {
     expect(failure.services?.deepseekAccount !== true, 'the refused Host reported a live deepseekAccount service')
   } else if (mode === 'host-runtime-absent') {
     expect(failure.phase === 'after-boot', `expected an after-boot failure, got ${String(failure.phase)}`)
-    expect(/ERR_MODULE_NOT_FOUND|Cannot find module|host-runtime-owner\.mjs/u.test(errorText), 'the real product failure did not match its declared startup class')
+    expect(
+      /host-runtime-owner\.mjs/u.test(errorText) && /ERR_MODULE_NOT_FOUND|Cannot find module|ENOENT/u.test(errorText),
+      `the real product failure did not match missing host-runtime-owner.mjs: ${errorText}`,
+    )
     expect(cleanupCompleted.length === 1, 'the missing root runtime owner artifact did not produce one completed cleanup')
     expect(cleanupFailures.length === 0, 'the missing root runtime owner artifact reported an unexpected cleanup failure')
   } else if (mode === 'host-bootstrap-absent') {

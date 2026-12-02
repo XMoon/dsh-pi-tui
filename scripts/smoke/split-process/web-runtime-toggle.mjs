@@ -406,7 +406,7 @@ export async function runWebRuntimeToggle(context) {
     const enabledUids = rowUids(enabledStatus)
     for (const id of ['agent', 'session', 'job-controller', 'typert-gateway', 'split-host-connection',
       'split-host-api-remotes', 'split-host-session-controller', 'deepseek-account',
-      'split-host-cordis-inspect-providers', 'split-host-pi-tui-runtime', 'directory-picker']) {
+      'split-host-cordis-inspect-providers', 'directory-picker']) {
       assert(enabledUids[id] === protectedUids[id], `PB-05 the "${id}" Host owner was re-mounted by the Web enable`)
     }
     assert(enabledStatus.rootRuntimeOwner?.fiberUid === ready.rootRuntimeOwner?.fiberUid,
@@ -454,7 +454,7 @@ export async function runWebRuntimeToggle(context) {
     const disabledUids = rowUids(disabledStatus)
     for (const id of ['agent', 'session', 'job-controller', 'typert-gateway', 'split-host-connection',
       'split-host-api-remotes', 'split-host-session-controller', 'deepseek-account',
-      'split-host-cordis-inspect-providers', 'split-host-pi-tui-runtime', 'directory-picker']) {
+      'split-host-cordis-inspect-providers', 'directory-picker']) {
       assert(disabledUids[id] === protectedUids[id], `PB-05 the "${id}" Host owner changed identity across the disable`)
     }
     assert(disabledStatus.rootRuntimeOwner?.fiberUid === ready.rootRuntimeOwner?.fiberUid,
@@ -534,7 +534,7 @@ export async function runWebRuntimeToggle(context) {
     const reenabledUids = rowUids(reenabledStatus)
     for (const id of ['agent', 'session', 'job-controller', 'typert-gateway', 'split-host-connection',
       'split-host-api-remotes', 'split-host-session-controller', 'deepseek-account',
-      'split-host-cordis-inspect-providers', 'split-host-pi-tui-runtime', 'directory-picker']) {
+      'split-host-cordis-inspect-providers', 'directory-picker']) {
       assert(reenabledUids[id] === protectedUids[id], `PB-07 the "${id}" Host owner changed identity across the re-enable`)
     }
     assert(reenabledStatus.rootRuntimeOwner?.fiberUid === ready.rootRuntimeOwner?.fiberUid,

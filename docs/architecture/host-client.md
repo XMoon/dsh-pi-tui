@@ -1039,14 +1039,21 @@ Context and verifies the built-in runtime's readiness gates, but it never mounts
 the private contribution/services or the Performance projection, is not the
 production Host graph, and cannot be reached from `src/**`. Nothing here promises
 that an arbitrary Host business plugin reload is transparent to running work:
-the Host rows and plugin resources follow the official DSH Loader and Plugin
-Manager lifecycle, while a Client-only surface revision never touches a Host
-fiber.
+Loader-managed Host rows and user plugins follow the official DSH Loader and
+Plugin Manager lifecycle, while the root-owned PiTui Host Runtime stays mounted
+on the official Host root Context across normal same-runtime package updates
+(and a Client-only surface revision never touches a Host fiber). Because the
+installed package, a newer attached Client, and live canonical `piTuiPreferences`
+can advance ahead of the running Host process, adopting new static Host code
+requires an explicit Host restart, and no guarantee covers arbitrary dependency
+provider teardown or arbitrary package-mapping moves.
 
 The Host-only readiness audit requires every official Session-serving row and
-the built-in row to be ACTIVE and checks the official Typert
-`serviceKey`/`namespace` bindings. The built-in Host Runtime verifies its private
-bindings before publishing `piTuiHostReady`; the Host entry requires that marker,
+the legacy `split-host-pi-tui-runtime` config carrier (for cold-start
+admission) to be ACTIVE, verifies the official Typert `serviceKey`/`namespace`
+bindings, and verifies the root-owned `pi-tui-host-runtime-owner` direct root
+child singleton. The root-owned Host Runtime verifies its private bindings
+before publishing `piTuiHostReady`; the Host entry requires that marker,
 `piTuiPerformanceReady`, and the actual live required services. A missing row,
 artifact, binding or readiness gate fails Host startup before any authenticated
 B1 identity is published.

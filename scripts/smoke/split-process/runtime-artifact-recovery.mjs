@@ -103,8 +103,11 @@ export async function runRuntimeArtifactRecovery(context) {
     assert(!artifactAbsent.records.some(record => record.m4a0 === 'ready'), 'T26 Host Runtime artifact absent emitted ready')
     assert(!artifactAbsent.records.some(record => record.services?.piTuiHostReady === true),
       'T26 Host Runtime artifact absent published piTuiHostReady')
-    assert(/ERR_MODULE_NOT_FOUND|Cannot find module|host-runtime-owner\.mjs/u.test(String(artifactAbsentFailure.error)),
-      `T26 Host Runtime artifact absent: the Host did not fail on the missing root owner artifact: ${String(artifactAbsentFailure.error)}`)
+    assert(
+      /host-runtime-owner\.mjs/u.test(String(artifactAbsentFailure.error))
+        && /ERR_MODULE_NOT_FOUND|Cannot find module|ENOENT/u.test(String(artifactAbsentFailure.error)),
+      `T26 Host Runtime artifact absent: the Host did not fail on the missing root owner artifact: ${String(artifactAbsentFailure.error)}`,
+    )
     assert(!hasPublishedIdentity(), 'T26 Host Runtime artifact absent published a Host identity')
   } finally {
     if (existsSync(hostRuntimeAbsentPath)) renameSync(hostRuntimeAbsentPath, hostRuntimeArtifact)

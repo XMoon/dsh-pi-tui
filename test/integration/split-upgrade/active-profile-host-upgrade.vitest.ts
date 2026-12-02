@@ -31,6 +31,20 @@ import {
 const REPO_ROOT = dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url)))))
 const CONTROL_FIXTURE_SOURCE = join(REPO_ROOT, 'scripts', 'fixtures', 'active-profile-hmr-control.mjs')
 const ZERO_OWNERS = { typert: 0, connection: 0, remote: 0, fileUpload: 0, sessions: 0, jobs: 0 }
+const REQUIRED_PRIVATE_SERVICES = [
+  'piTuiFileReferences',
+  'piTuiTerminalProgress',
+  'piTuiWebAccess',
+  'piTuiAcpAccess',
+  'piTuiHostUserShell',
+  'piTuiSkills',
+  'piTuiAuthorization',
+  'piTuiCredentialRecords',
+  'piTuiSessionPolicy',
+  'piTuiDefaultModel',
+  'piTuiPromptPresence',
+  'piTuiHistorySearch',
+] as const
 
 async function waitForCondition<T>(
   check: () => T | undefined | false,
@@ -54,6 +68,25 @@ function readJsonl(filePath: string): Array<Record<string, any>> {
     .split('\n')
     .filter(line => line.trim() !== '')
     .map(line => JSON.parse(line) as Record<string, any>)
+}
+
+function readCanonicalResponseStyleFromPatchYaml(raw: string | null): string | null {
+  if (raw === null || raw.trim() === '') return null
+  const parsed = parseYaml(raw)
+  if (!Array.isArray(parsed)) return null
+  for (const entry of parsed) {
+    if (entry?.id === 'pi-tui-preferences' && typeof entry?.config?.responseStyle === 'string') {
+      return entry.config.responseStyle
+    }
+    if (Array.isArray(entry?.insert)) {
+      for (const row of entry.insert) {
+        if (row?.id === 'pi-tui-preferences' && typeof row?.config?.responseStyle === 'string') {
+          return row.config.responseStyle
+        }
+      }
+    }
+  }
+  return null
 }
 
 async function runHostCmd(workRoot: string, op: string, params: Record<string, unknown> = {}): Promise<any> {
@@ -108,6 +141,22 @@ function upsertControlPluginInUserPatch(profileDir: string, controlPath: string,
   writeFileSync(patchPath, yamlStringify(doc), { mode: 0o600 })
 }
 
+function assertAllPrivateServicesIntact(actual: Record<string, any>, baseline: Record<string, any>, label: string): void {
+  for (const key of REQUIRED_PRIVATE_SERVICES) {
+    assert.ok(typeof baseline.services[key] === 'string', `${label}: baseline service ${key} missing`)
+    assert.equal(actual.services[key], baseline.services[key], `${label}: service ${key} identity changed`)
+  }
+  assert.equal(actual.ownerFiberState, 2, `${label}: root owner fiber is not ACTIVE`)
+  assert.equal(actual.ownerFiberCount, 1, `${label}: root owner fiber is not singleton`)
+  assert.equal(actual.ownerFiberUid, baseline.ownerFiberUid, `${label}: root owner fiberUid changed`)
+  assert.equal(actual.ownerFiberId, baseline.ownerFiberId, `${label}: root owner fiber object changed`)
+  assert.equal(actual.ownerCallbackId, baseline.ownerCallbackId, `${label}: root owner callback changed`)
+  assert.equal(actual.childFiberCount, baseline.childFiberCount, `${label}: root owner child fiber count changed`)
+  assert.deepEqual(actual.childFiberUids, baseline.childFiberUids, `${label}: root owner child fiber UIDs changed`)
+  assert.equal(actual.ownerStatusTransitions, 0, `${label}: root owner left ACTIVE`)
+  assert.equal(actual.childStatusTransitions, 0, `${label}: root owner child fiber left ACTIVE`)
+}
+
 async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<void> {
   let scene: UpgradeScene | undefined
   let primary: unknown
@@ -143,10 +192,22 @@ test('root-owned Host runtime survives active profile live install while indepen
     const artifactsBefore = await hostArtifacts(current, host)
     const hostIdentity = artifactsBefore.identity
     const controlLogPath = join(host.workRoot, 'hmr-control.jsonl')
+    const eventsPath = join(host.workRoot, 'events.jsonl')
 
+    // Positive observer control: verify v1 starts and explicit v1 -> v2 replace is observed before live install.
     await waitForCondition(
       () => readJsonl(controlLogPath).find(e => e.kind === 'control-start' && e.version === 'v1' && e.marker === 'initial'),
       'independent control plugin v1 start',
+    )
+    writeFileSync(controlPath, controlSourceV1.replace("version = 'v1'", "version = 'v2'"), { mode: 0o600 })
+    upsertControlPluginInUserPatch(profileDir, controlPath, 'pre-upgrade')
+    await waitForCondition(
+      () => readJsonl(controlLogPath).find(e => e.kind === 'control-dispose' && e.version === 'v1'),
+      'positive observer control disposed v1',
+    )
+    await waitForCondition(
+      () => readJsonl(controlLogPath).find(e => e.kind === 'control-start' && e.version === 'v2' && e.marker === 'pre-upgrade'),
+      'positive observer control started v2',
     )
 
     // Attach Client A and Client B to one Session and run a warm Turn.
@@ -163,96 +224,239 @@ test('root-owned Host runtime survives active profile live install while indepen
     assert.ok(peerBoundary !== undefined, 'Client B published no surface-status boundary')
     const peerIndex = recordIndex(clientB)
 
-    // Snapshot baseline root owner, private service identities, and held Session/Agent.
+    // Snapshot baseline root owner (resolved via exact loader.import + registry key) & all 12 private services.
     const baselineFacts = await runHostCmd(host.workRoot, 'snapshot', { sessionId })
     assert.equal(baselineFacts.ownerFiberState, 2, 'root owner fiber is not ACTIVE')
     assert.equal(baselineFacts.ownerFiberCount, 1, 'root owner is not singleton')
-    assert.equal(baselineFacts.ownerStatusTransitions, 0, 'root owner had unexpected status transitions before upgrade')
+    assert.ok(baselineFacts.childFiberCount >= 12, `expected >= 12 root owner child fibers, got ${String(baselineFacts.childFiberCount)}`)
+    assert.equal(baselineFacts.ownerStatusTransitions, 0)
+    assert.equal(baselineFacts.childStatusTransitions, 0)
+    for (const key of REQUIRED_PRIVATE_SERVICES) {
+      assert.ok(typeof baselineFacts.services[key] === 'string', `baseline missing required private service ${key}`)
+    }
     assert.ok(baselineFacts.agentId !== null && baselineFacts.sessionObjId !== null, 'held Agent/Session missing')
+
+    // Positive controls for transparent private Remote observer: warm @ reads from old Client A and Client B.
+    // Also create the post-reload probe file before the first workspace index scan so it is present in the Host file index cache.
+    const warmFileA = `upg-warm-a-${randomUUID().slice(0, 8)}.txt`
+    const warmFileB = `upg-warm-b-${randomUUID().slice(0, 8)}.txt`
+    const uniqueFileName = `active-profile-upgrade-${randomUUID().slice(0, 8)}.txt`
+    const uniquePrefix = uniqueFileName.slice(0, 26)
+    const warmPathA = join(current.installation.base.cwd, warmFileA)
+    const warmPathB = join(current.installation.base.cwd, warmFileB)
+    const workspaceFile = join(current.installation.base.cwd, uniqueFileName)
+    writeFileSync(warmPathA, 'warm-a\n', { mode: 0o600 })
+    writeFileSync(warmPathB, 'warm-b\n', { mode: 0o600 })
+    writeFileSync(workspaceFile, 'active-profile-upgrade-probe\n', { mode: 0o600 })
+    let warmPeerA: string
+    let warmPeerB: string
+    try {
+      const warmBoundaryA = Date.now()
+      await clientA.type(`@${warmFileA.slice(0, 18)}`)
+      const warmReadA = await waitForCondition(
+        () => readJsonl(eventsPath).find(
+          e => e.kind === 'private-file-ref-list'
+            && e.time >= warmBoundaryA
+            && e.sessionId === sessionId
+            && e.principalKind === 'owner'
+            && typeof e.peerId === 'string' && e.peerId !== ''
+            && e.resultKind === 'ok'
+            && Array.isArray(e.paths) && e.paths.some((p: string) => p.includes(warmFileA)),
+        ),
+        'warm-A positive control private piTuiFileReferences.list',
+      )
+      warmPeerA = warmReadA.peerId
+      await clientA.press('Escape')
+      await clientA.terminal.write('\x7f'.repeat(80))
+      await waitForClearedComposer(clientA, '@upg-warm-a-', 'Client A cleared warm-A query')
+
+      const warmBoundaryB = Date.now()
+      await clientB.type(`@${warmFileB.slice(0, 18)}`)
+      const warmReadB = await waitForCondition(
+        () => readJsonl(eventsPath).find(
+          e => e.kind === 'private-file-ref-list'
+            && e.time >= warmBoundaryB
+            && e.sessionId === sessionId
+            && e.principalKind === 'owner'
+            && typeof e.peerId === 'string' && e.peerId !== ''
+            && e.resultKind === 'ok'
+            && Array.isArray(e.paths) && e.paths.some((p: string) => p.includes(warmFileB)),
+        ),
+        'warm-B positive control private piTuiFileReferences.list',
+      )
+      warmPeerB = warmReadB.peerId
+      assert.notEqual(warmPeerA, warmPeerB, 'Client A and Client B must hold distinct Owner peer IDs')
+      await clientB.press('Escape')
+      await clientB.terminal.write('\x7f'.repeat(80))
+      await waitForClearedComposer(clientB, '@upg-warm-b-', 'Client B cleared warm-B query')
+    } finally {
+      rmSync(warmPathA, { force: true })
+      rmSync(warmPathB, { force: true })
+    }
 
     // Start one real piTuiTerminalProgress.watch iterator before holding the Turn.
     await runHostCmd(host.workRoot, 'start-watch', { sessionId })
     await waitForCondition(
-      () => readJsonl(join(host.workRoot, 'events.jsonl')).find(e => e.kind === 'watch-frame' && e.sessionId === sessionId),
+      () => readJsonl(eventsPath).find(e => e.kind === 'watch-frame' && e.frameKind === 'snapshot' && e.sessionId === sessionId),
       'initial terminal progress watch snapshot',
     )
 
-    // Submit held Turn from Client A and wait for real long-turn-held + running frame.
-    const turnCountBefore = turnEndCount(current, sessionId)
+    // 1) Held Turn on Client A/B Session.
+    const turnEndsBefore = turnEndCount(current, sessionId)
     await clientA.submit('upg:long-turn')
-    await waitForC1Event(
+    const heldTurnEvent = await waitForC1Event(
       host.workRoot,
       event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
       'held Turn reached long-turn-held',
     )
+    const heldTurnStart = await waitForCondition(
+      () => [...(hostSessionEvents(current, sessionId) ?? [])].reverse().find(e => e.type === 'turn/start'),
+      'durable turn/start for held Turn',
+    )
+    assert.equal(userPromptCount(current, sessionId, 'upg:long-turn'), 1, 'held Turn prompt count before upgrade must be 1')
     const runningFrame = await waitForCondition(
-      () => readJsonl(join(host.workRoot, 'events.jsonl')).find(
+      () => readJsonl(eventsPath).find(
         e => e.kind === 'watch-frame' && e.sessionId === sessionId && e.running === true,
       ),
       'terminal progress watch running=true frame',
     )
 
-    // Start an independent background Job on a separate Session held across the upgrade.
+    // 2) Held background Job on an independent Session — require genuine official jobId admission.
     const clientJob = await current.startClient({ source: 'profile', label: 'upg-job' })
     await clientJob.submit('upg:job')
+    const startedJob = await waitForCondition(
+      () => readJsonl(eventsPath).find(
+        e => e.kind === 'job-event' && e.event === 'registered' && typeof e.jobId === 'string' && e.jobId !== '',
+      ),
+      'official background Job registered event',
+    )
+    const originalJobId = startedJob.jobId as string
     await waitForPaintedText(clientJob, 'upg-job-accepted', 'background Job accepted before upgrade')
 
-    // Live in-place official install of pair.new while the Profile Host is active!
+    // 3) Held Subagent Child on an independent Session — require real subagent-start + child-stream-held.
+    const clientChild = await current.startClient({ source: 'profile', label: 'upg-child' })
+    await clientChild.submit('upg:child')
+    const heldChild = await waitForCondition(
+      () => readJsonl(eventsPath).find(e => e.kind === 'child-stream-held' && typeof e.sessionId === 'string'),
+      'real subagent child held before upgrade',
+    )
+    const originalChildSessionId = heldChild.sessionId as string
+
+    // 4) Pending Question on an independent Session — require official question-request + durable tool/call + painted modal.
+    const clientQuestion = await current.startClient({ source: 'profile', label: 'upg-question' })
+    await clientQuestion.submit('upg:question')
+    const pendingQuestion = await waitForCondition(
+      () => readJsonl(eventsPath).find(e => e.kind === 'question-request' && typeof e.sessionId === 'string'),
+      'official pending Question request before upgrade',
+    )
+    const questionSessionId = pendingQuestion.sessionId as string
+    const questionToolCall = await waitForCondition(
+      () => (hostSessionEvents(current, questionSessionId) ?? []).find(
+        e => e.type === 'tool/call' && e.data?.name === 'ask_user_question',
+      ),
+      'durable ask_user_question tool/call before upgrade',
+    )
+    const originalQuestionCallId = String(questionToolCall.data?.callId)
+    assert.ok(originalQuestionCallId.length > 0, 'durable Question callId missing')
+    await waitForPaintedText(clientQuestion, '[1] Proceed', 'pending Question modal painted before upgrade')
+
+    // 5) Pending Approval on an independent Session — require official approval-request + durable approval/asked + painted sheet.
+    const clientApproval = await current.startClient({ source: 'profile', label: 'upg-approval' })
+    await clientApproval.submit('upg:approval')
+    const pendingApproval = await waitForCondition(
+      () => readJsonl(eventsPath).find(e => e.kind === 'approval-request' && typeof e.sessionId === 'string'),
+      'official pending Approval request before upgrade',
+    )
+    const approvalSessionId = pendingApproval.sessionId as string
+    const approvalAsked = await waitForCondition(
+      () => (hostSessionEvents(current, approvalSessionId) ?? []).find(e => e.type === 'approval/asked'),
+      'durable approval/asked event before upgrade',
+    )
+    const originalApprovalCallId = String(approvalAsked.data?.id ?? pendingApproval.callId ?? '')
+    assert.ok(originalApprovalCallId.length > 0, 'durable Approval request id missing')
+    await waitForPaintedText(clientApproval, '[y] Allow once', 'pending Approval sheet painted before upgrade')
+
+    // Live in-place official install of pair.new while the Profile Host is active.
     const liveInstall = await current.installNewProfileWhileHostActive(host)
     assert.equal(liveInstall.version, current.pair.new.version, 'live install version mismatch')
     assert.equal(liveInstall.ownerBytesChanged, true, 'installed host-runtime-owner.mjs bytes did not change')
     assert.equal(liveInstall.preferencesBytesChanged, true, 'installed preferences.mjs bytes did not change')
-    assert.equal(turnEndCount(current, sessionId), turnCountBefore, 'held Turn settled prematurely during live install')
+    const mappingMode = liveInstall.oldRealpath === liveInstall.newRealpath ? 'same-url' : 'changed-mapping'
+    assert.equal(mappingMode, 'same-url', `expected same-url live install mapping, got ${liveInstall.oldRealpath} -> ${liveInstall.newRealpath}`)
+    assert.equal(turnEndCount(current, sessionId), turnEndsBefore, 'held Turn settled prematurely during live install')
 
-    // Natural watcher window: update independent control plugin bytes (v1 -> v2) and user patch marker.
-    writeFileSync(controlPath, controlSourceV1.replace("version = 'v1'", "version = 'v2'"), { mode: 0o600 })
+    // Natural watcher window: update independent control plugin bytes (v2 -> v3) and user patch marker.
+    writeFileSync(controlPath, controlSourceV1.replace("version = 'v1'", "version = 'v3'"), { mode: 0o600 })
     upsertControlPluginInUserPatch(profileDir, controlPath, 'after-upgrade')
     await waitForCondition(
-      () => readJsonl(controlLogPath).find(e => e.kind === 'control-dispose' && e.version === 'v1'),
-      'natural watcher disposed independent control plugin v1',
+      () => readJsonl(controlLogPath).find(e => e.kind === 'control-dispose' && e.version === 'v2'),
+      'natural watcher disposed independent control plugin v2',
     )
     await waitForCondition(
-      () => readJsonl(controlLogPath).find(e => e.kind === 'control-start' && e.version === 'v2' && e.marker === 'after-upgrade'),
-      'natural watcher started independent control plugin v2 with after-upgrade marker',
+      () => readJsonl(controlLogPath).find(e => e.kind === 'control-start' && e.version === 'v3' && e.marker === 'after-upgrade'),
+      'natural watcher started independent control plugin v3 with after-upgrade marker',
     )
 
-    // Explicit official reconciliation: prove changed root-owned module is classified unmanaged-plugin.
+    // Natural-window snapshot BEFORE explicit reconcile (lock-only barrier, no reconcileProfile()).
+    const naturalFacts = await runHostCmd(host.workRoot, 'natural-snapshot', { sessionId })
+    assertAllPrivateServicesIntact(naturalFacts, baselineFacts, 'natural HMR window before reconcile')
+    assert.equal(naturalFacts.agentId, baselineFacts.agentId, 'held Agent changed during natural HMR')
+    assert.equal(naturalFacts.sessionObjId, baselineFacts.sessionObjId, 'held Session changed during natural HMR')
+    assert.notEqual(
+      naturalFacts.preferencesProviderId,
+      baselineFacts.preferencesProviderId,
+      'canonical piTuiPreferences provider did not rotate naturally before explicit reconcile',
+    )
+    // Confirm all in-flight work is still pending after natural HMR.
+    const eventsAfterNatural = readJsonl(eventsPath)
+    assert.equal(eventsAfterNatural.some(e => e.kind === 'job-event' && e.jobId === originalJobId && e.event === 'settled'), false, 'Job settled prematurely')
+    assert.equal(eventsAfterNatural.some(e => e.kind === 'child-stream-released' && e.sessionId === originalChildSessionId), false, 'Child released prematurely')
+    assert.equal(eventsAfterNatural.some(e => e.kind === 'question-settled' && e.callId === originalQuestionCallId), false, 'Question settled prematurely')
+    assert.equal(eventsAfterNatural.some(e => e.kind === 'approval-settled' && e.callId === originalApprovalCallId), false, 'Approval settled prematurely')
+    assert.equal(eventsAfterNatural.some(e => e.kind === 'watch-ended' && e.sessionId === sessionId), false, 'Watch ended prematurely')
+
+    // Explicit official reconciliation: prove exact loaded owner URL is classified unmanaged-plugin.
     const reconciled = await runHostCmd(host.workRoot, 'reconcile', { sessionId })
     assert.equal(reconciled.restartReason, null, `unexpected restartReason: ${String(reconciled.restartReason)}`)
-    const sameMapping = liveInstall.oldRealpath === liveInstall.newRealpath
-    if (sameMapping) {
-      const ownerPending = (reconciled.pending as Array<{ url?: string; reason?: string }>).find(
-        item => typeof item.url === 'string' && item.url.includes('host-runtime-owner.mjs') && item.reason === 'unmanaged-plugin',
-      )
-      assert.ok(ownerPending !== undefined, `expected unmanaged-plugin pending entry for host-runtime-owner.mjs, got ${JSON.stringify(reconciled.pending)}`)
-    }
-    const afterFacts = reconciled.facts
-    assert.equal(afterFacts.ownerFiberState, 2, 'root owner fiber is no longer ACTIVE')
-    assert.equal(afterFacts.ownerFiberUid, baselineFacts.ownerFiberUid, 'root owner fiberUid changed')
-    assert.equal(afterFacts.ownerFiberId, baselineFacts.ownerFiberId, 'root owner fiber object changed')
-    assert.equal(afterFacts.ownerCallbackId, baselineFacts.ownerCallbackId, 'root owner callback changed')
-    assert.equal(afterFacts.ownerStatusTransitions, 0, 'root owner left ACTIVE during active profile upgrade')
-    assert.deepEqual(afterFacts.services, baselineFacts.services, 'private Host service object identities changed')
-    assert.equal(afterFacts.agentId, baselineFacts.agentId, 'held Agent object identity changed')
-    assert.equal(afterFacts.sessionObjId, baselineFacts.sessionObjId, 'held Session object identity changed')
-    assert.notEqual(
-      afterFacts.preferencesProviderId,
-      baselineFacts.preferencesProviderId,
-      'canonical piTuiPreferences provider did not rotate to a new generation',
+    const expectedOwnerUrl = pathToFileURL(join(liveInstall.oldRealpath, 'dist', 'host-runtime-owner.mjs')).href
+    const ownerPending = (reconciled.pending as Array<{ url?: string; reason?: string }>).find(
+      item => item.url === expectedOwnerUrl && item.reason === 'unmanaged-plugin',
     )
+    assert.ok(
+      ownerPending !== undefined,
+      `expected exact unmanaged-plugin pending entry for ${expectedOwnerUrl}, got ${JSON.stringify(reconciled.pending)}`,
+    )
+    assertAllPrivateServicesIntact(reconciled.facts, baselineFacts, 'after explicit reconcile')
 
-    // Official Settings roundtrip A -> B -> A through ConfigEditor, live provider, disk, and real Agent prompt assembly.
+    // Official Settings roundtrip A ('default') -> B ('explanatory') -> C ('concise') -> A ('default')
+    // through ConfigEditor, live provider, parsed canonical disk row, and Agent-scoped prompt assembly.
     const settingsRoundtrip = await runHostCmd(host.workRoot, 'settings-roundtrip', { sessionId })
+    assert.equal(settingsRoundtrip.initialA.live, 'default', 'initial A live responseStyle must be default')
     assert.equal(settingsRoundtrip.stepB.readback, 'explanatory')
     assert.equal(settingsRoundtrip.stepB.live, 'explanatory')
+    assert.equal(
+      readCanonicalResponseStyleFromPatchYaml(settingsRoundtrip.stepB.diskPatchRaw),
+      'explanatory',
+      'canonical pi-tui-preferences row on disk did not persist explanatory for step B',
+    )
     assert.match(String(settingsRoundtrip.stepB.assembledStyle ?? ''), /explanatory/iu)
-    assert.equal(settingsRoundtrip.stepA.readback, 'concise')
-    assert.equal(settingsRoundtrip.stepA.live, 'concise')
-    assert.match(String(settingsRoundtrip.stepA.assembledStyle ?? ''), /concise/iu)
-    const patchOnDisk = readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8')
-    assert.match(patchOnDisk, /responseStyle:\s*concise/u, 'persisted user patch did not record restored concise style')
+    assert.equal(settingsRoundtrip.stepC.readback, 'concise')
+    assert.equal(settingsRoundtrip.stepC.live, 'concise')
+    assert.equal(
+      readCanonicalResponseStyleFromPatchYaml(settingsRoundtrip.stepC.diskPatchRaw),
+      'concise',
+      'canonical pi-tui-preferences row on disk did not persist concise for step C',
+    )
+    assert.match(String(settingsRoundtrip.stepC.assembledStyle ?? ''), /concise/iu)
+    assert.equal(settingsRoundtrip.stepRestoreA.readback, 'default')
+    assert.equal(settingsRoundtrip.stepRestoreA.live, 'default')
+    assert.equal(
+      readCanonicalResponseStyleFromPatchYaml(settingsRoundtrip.stepRestoreA.diskPatchRaw),
+      'default',
+      'canonical pi-tui-preferences row on disk did not persist default for stepRestoreA',
+    )
 
-    // Real user /reload-client on Client A while held Turn and Client B remain live.
+    // Real user /reload-client on Client A while held work and Client B remain live.
     const reloadBoundary = recordIndex(clientA)
     await clientA.submit('/reload-client')
     const requested = await waitForAcceptedHandoff(clientA, aPid, 'Client A live-upgrade reload', reloadBoundary)
@@ -272,15 +476,51 @@ test('root-owned Host runtime survives active profile live install while indepen
     assertPeerSurfaceKept(clientB, peerIndex, peerBoundary, hostIdentity, 'Client B kept across live upgrade and reload')
     await assertHostArtifactsKept(current, host, artifactsBefore, 'Host kept across live upgrade and reload')
 
-    // Release held Turn and held Job; verify exact single settlement and watch continuity.
+    // Correlated private Remote read from new Client A: fresh unique query + distinct new Owner peerId.
+    let newClientPeerId: string
+    try {
+      const readBoundary = Date.now()
+      await clientA.type(`@${uniquePrefix}`)
+      const observedRead = await waitForCondition(
+        () => readJsonl(eventsPath).find(
+          e => e.kind === 'private-file-ref-list'
+            && e.time >= readBoundary
+            && e.sessionId === sessionId
+            && typeof e.query === 'string' && e.query.startsWith(uniquePrefix.slice(0, 12))
+            && typeof e.peerId === 'string' && e.peerId !== ''
+            && e.peerId !== warmPeerA
+            && e.peerId !== warmPeerB
+            && e.principalKind === 'owner'
+            && e.resultKind === 'ok'
+            && Array.isArray(e.paths)
+            && e.paths.some((p: string) => p.includes(uniqueFileName)),
+        ),
+        'correlated private piTuiFileReferences.list invocation from new Client A',
+      )
+      newClientPeerId = observedRead.peerId
+      await waitForPaintedText(clientA, uniqueFileName, 'new Client A painted private Remote file candidate')
+      await clientA.press('Escape')
+      await clientA.terminal.write('\x7f'.repeat(120))
+      await waitForClearedComposer(clientA, '@active-profile-upgrade-', 'new Client A cleared @ query')
+    } finally {
+      rmSync(workspaceFile, { force: true })
+    }
+
+    // Settle all original in-flight work exactly once:
+    // 1) Release held Turn & verify matched durable turn/end completed + original watch done.
     await current.releaseHeldTurn(host)
-    writeFileSync(join(host.workRoot, 'job.release'), 'release\n', { mode: 0o600 })
-    await waitForCondition(
-      () => turnEndCount(current, sessionId) === turnCountBefore + 1,
-      'held Turn settled exactly once after release',
+    const matchedTurnEnd = await waitForCondition(
+      () => (hostSessionEvents(current, sessionId) ?? []).find(
+        e => e.type === 'turn/end' && e.data?.turn === heldTurnStart.data?.turn,
+      ),
+      'matched durable turn/end for original held Turn',
     )
+    assert.equal(matchedTurnEnd.data?.reason?.kind, 'completed', `held Turn end reason was ${JSON.stringify(matchedTurnEnd.data)}`)
+    assert.equal(turnEndCount(current, sessionId), turnEndsBefore + 1, 'held Turn did not settle exactly once')
+    assert.equal(userPromptCount(current, sessionId, 'upg:long-turn'), 1, 'held Turn prompt replayed')
+
     const doneFrame = await waitForCondition(
-      () => readJsonl(join(host.workRoot, 'events.jsonl')).find(
+      () => readJsonl(eventsPath).find(
         e => e.kind === 'watch-frame'
           && e.sessionId === sessionId
           && e.running === false
@@ -293,11 +533,82 @@ test('root-owned Host runtime survives active profile live install while indepen
       'same terminal progress watch iterator received done frame',
     )
     assert.equal(doneFrame.hostEpoch, runningFrame.hostEpoch)
+    assert.equal(readJsonl(eventsPath).some(e => e.kind === 'watch-ended' && e.sessionId === sessionId), false, 'watch ended prematurely before stop-watch')
     await runHostCmd(host.workRoot, 'stop-watch', { sessionId })
+    await waitForCondition(
+      () => readJsonl(eventsPath).find(e => e.kind === 'watch-ended' && e.sessionId === sessionId && e.aborted === true),
+      'original terminal progress watch ended cleanly on stop-watch',
+    )
+
+    // 2) Release held Job & verify exact original jobId completed with expected output.
+    const jobReleasePath = join(current.installation.base.cwd, '.upg-job.release')
+    writeFileSync(jobReleasePath, 'release\n', { mode: 0o600 })
+    let settledJob: any
+    try {
+      settledJob = await waitForCondition(
+        () => readJsonl(eventsPath).find(
+          e => e.kind === 'job-event' && e.event === 'settled' && e.jobId === originalJobId,
+        ),
+        'original background Job settled',
+      )
+    } finally {
+      rmSync(jobReleasePath, { force: true })
+    }
+    assert.equal(settledJob.status, 'completed', `original Job status was ${String(settledJob.status)}`)
+    assert.match(String(settledJob.output ?? ''), /upg-job-done/u, 'original Job output missing upg-job-done')
+
+    // 3) Release held Child & verify exact original childSessionId released + parent settled.
+    writeFileSync(join(host.workRoot, 'child.release'), 'release\n', { mode: 0o600 })
+    await waitForCondition(
+      () => readJsonl(eventsPath).find(e => e.kind === 'child-stream-released' && e.sessionId === originalChildSessionId),
+      'original subagent child released',
+    )
+    await waitForPaintedText(clientChild, 'upg-child-delegated', 'parent Session settled after subagent child completed')
+
+    // 4) Answer Pending Question on original sessionId/callId.
+    await clientQuestion.type('1')
+    await waitForPaintedText(clientQuestion, 'Review your answer before submit', 'Question review prompt')
+    await clientQuestion.press('Enter')
+    await waitForCondition(
+      () => readJsonl(eventsPath).find(e => e.kind === 'question-settled' && e.sessionId === questionSessionId),
+      'original pending Question settled',
+    )
+    const questionToolResult = await waitForCondition(
+      () => (hostSessionEvents(current, questionSessionId) ?? []).find(
+        e => e.type === 'tool/result' && String(e.data?.message?.toolCallId) === originalQuestionCallId,
+      ),
+      'durable Question tool/result for original callId',
+    )
+    assert.notEqual(questionToolResult.data?.message?.isError, true, 'Question tool/result errored')
+    await waitForPaintedText(clientQuestion, 'upg-question-settled', 'Question Session settled')
+
+    // 5) Approve Pending Approval on original sessionId/requestId & verify harmless marker file.
+    await clientApproval.type('y')
+    const settledApproval = await waitForCondition(
+      () => readJsonl(eventsPath).find(
+        e => e.kind === 'approval-settled'
+          && e.outcome === 'allowed-once'
+          && (typeof pendingApproval.callId !== 'string' || e.callId === pendingApproval.callId),
+      ),
+      'original pending Approval settled',
+    )
+    assert.equal(settledApproval.outcome, 'allowed-once', `unexpected approval outcome: ${String(settledApproval.outcome)}`)
+    const approvalDecided = await waitForCondition(
+      () => (hostSessionEvents(current, approvalSessionId) ?? []).find(
+        e => e.type === 'approval/decided' && String(e.data?.id) === originalApprovalCallId,
+      ),
+      'durable approval/decided for original request id',
+    )
+    assert.equal(approvalDecided.data?.outcome, 'allowed-once', 'durable approval/decided outcome mismatch')
+    const approvalMarkerPath = join(host.workRoot, 'upg-approval.marker')
+    await waitForCondition(
+      () => existsSync(approvalMarkerPath) && readFileSync(approvalMarkerPath, 'utf8') === 'upg-approval-ok',
+      'approved command wrote upg-approval.marker',
+    )
+    await waitForPaintedText(clientApproval, 'upg-approval-settled', 'Approval Session settled')
 
     // New Client A submits a post-reload Turn (no replay of earlier prompts).
     const eventsBeforePostReload = (hostSessionEvents(current, sessionId) ?? []).length
-    const longTurnPromptCountBefore = userPromptCount(current, sessionId, 'upg:long-turn')
     await clientA.submit('upg:post-reload')
     await waitForHostSessionEventAfter(
       current,
@@ -307,35 +618,16 @@ test('root-owned Host runtime survives active profile live install while indepen
       'post-reload Turn settled on new Client A',
     )
     await waitForPaintedText(clientA, 'upg-post-reload-answer', 'new Client A painted post-reload answer')
-    assert.equal(userPromptCount(current, sessionId, 'upg:long-turn'), longTurnPromptCountBefore, 'held prompt replayed')
+    assert.equal(userPromptCount(current, sessionId, 'upg:long-turn'), 1, 'held prompt replayed after post-reload Turn')
 
-    // Correlated private Remote read: new Client A triggers @ completion -> observed on real Host service sink.
-    const uniqueFileName = `active-profile-upgrade-${randomUUID().slice(0, 8)}.txt`
-    const workspaceFile = join(current.installation.base.cwd, uniqueFileName)
-    writeFileSync(workspaceFile, 'active-profile-upgrade-probe\n', { mode: 0o600 })
-    try {
-      await clientA.type(`@${uniqueFileName.slice(0, 26)}`)
-      const observedRead = await waitForCondition(
-        () => readJsonl(join(host.workRoot, 'events.jsonl')).find(
-          e => e.kind === 'private-file-ref-list'
-            && e.sessionId === sessionId
-            && typeof e.peerId === 'string'
-            && e.peerId !== ''
-            && Array.isArray(e.paths)
-            && e.paths.some((p: string) => p.includes(uniqueFileName)),
-        ),
-        'correlated private piTuiFileReferences.list invocation from new Client A',
-      )
-      assert.equal(observedRead.principalKind, 'owner', 'private Remote read was not authenticated as Owner peer')
-      await waitForPaintedText(clientA, uniqueFileName, 'new Client A painted private Remote file candidate')
-      await clientA.press('Escape')
-      await clientA.terminal.write('\x7f'.repeat(120))
-      await waitForClearedComposer(clientA, '@active-profile-upgrade-', 'new Client A cleared @ query')
-    } finally {
-      rmSync(workspaceFile, { force: true })
-    }
+    // Final post-settlement continuity check on root owner + all 12 private services + child subtree.
+    const postSettlementFacts = await runHostCmd(host.workRoot, 'snapshot', { sessionId })
+    assertAllPrivateServicesIntact(postSettlementFacts, baselineFacts, 'post-settlement continuity check')
 
-    // Close Clients, explicitly stop OLD Host, then start NEW Host (no reinstall) and verify adoption.
+    // Close Clients, explicitly stop OLD Host, then start NEW Host (no reinstall) and verify adoption + fresh work.
+    await clientApproval.close()
+    await clientQuestion.close()
+    await clientChild.close()
     await clientJob.close()
     await clientB.close()
     await clientA.close()
@@ -350,6 +642,46 @@ test('root-owned Host runtime survives active profile live install while indepen
 
     const adoptClient = await current.startClient({ source: 'profile', label: 'upg-adopt', sessionId })
     await waitForPaintedText(adoptClient, 'upg-post-reload-answer', 'NEW Host served durable Session readback')
+    const eventsBeforeAdoptedFresh = (hostSessionEvents(current, sessionId) ?? []).length
+    await adoptClient.submit('upg:adopted-fresh')
+    await waitForHostSessionEventAfter(
+      current,
+      sessionId,
+      eventsBeforeAdoptedFresh,
+      event => event.type === 'turn/end',
+      'fresh Turn settled on explicitly adopted NEW Host',
+    )
+    await waitForPaintedText(adoptClient, 'upg-adopted-fresh-answer', 'NEW Host completed fresh Turn after adoption')
+
+    console.log('ACTIVE_PROFILE_UPGRADE_EVIDENCE', JSON.stringify({
+      sceneId: current.sceneId,
+      oldVersion: current.pair.old.version,
+      oldSha256: current.pair.old.sha256,
+      newVersion: current.pair.new.version,
+      newSha256: current.pair.new.sha256,
+      targetDshVersion: current.pair.targetDshVersion,
+      oldHostBuildId: host.buildId,
+      newHostBuildId: newHost.buildId,
+      oldHostInstanceId: hostIdentity.instanceId,
+      newHostInstanceId: newStatus.localHost.instanceId,
+      mappingMode,
+      oldRealpath: liveInstall.oldRealpath,
+      newRealpath: liveInstall.newRealpath,
+      ownerFiberUid: baselineFacts.ownerFiberUid,
+      childFiberCount: baselineFacts.childFiberCount,
+      ownerStatusTransitions: postSettlementFacts.ownerStatusTransitions,
+      childStatusTransitions: postSettlementFacts.childStatusTransitions,
+      preferencesProviderRotated: `${String(baselineFacts.preferencesProviderId)} -> ${String(naturalFacts.preferencesProviderId)}`,
+      reconcilePendingCount: reconciled.pending.length,
+      heldTurn: { sessionId, attempt: heldTurnEvent.attempt, turn: heldTurnStart.data?.turn, endReason: matchedTurnEnd.data?.reason?.kind },
+      originalJobId,
+      originalChildSessionId,
+      originalQuestionCallId,
+      originalApprovalCallId,
+      peers: { warmPeerA, warmPeerB, newClientPeerId },
+      reexecPids: { oldPid: aPid, newPid: replacement.pid },
+    }))
+
     await adoptClient.close()
     await current.stopHost(newHost)
     await current.finish()

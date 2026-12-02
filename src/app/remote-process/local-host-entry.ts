@@ -295,18 +295,13 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
       name: '@deepseek-ai/dsh-tool-cordis/host'
       inject: [cordisInspect, tools]
 
-    # The package's ONE built-in Host Runtime row: the private contribution plus
-    # the private business services. Business features are NOT separate Loader
-    # rows or package subpaths. The sandbox policy/provider are resolved PER
-    # CALL by the features that need them (M6-1 F8), so a Host without the
-    # sandbox provider still becomes Ready and reports that side truthfully.
-    #
-    # The row itself is DECLARED by the bundle patch (disabled by default), so
-    # its config stays USER-profile owned. This overlay only ENABLES it: the
-    # official ConfigEditor refuses to persist an entry whose config a home
-    # patch or command-line overlay overrides. Its legacy TUI preference fields
-    # are a migration source only; runtime behavior reads the canonical
-    # 'piTuiPreferences' service.
+    # Legacy Split Host config compatibility carrier: DECLARED by the bundle
+    # patch (disabled by default) so existing user profile config remains
+    # readable as a migration source, and enabled here for cold-start
+    # admission and hiding its retired Settings page. The actual private Host
+    # Runtime (Typert contribution, private services, prompt owner) is mounted
+    # directly on the official Host root Context after Loader settlement and
+    # canonical 'piTuiPreferences' migration.
 
 # ── Official Web composition (M5-W PR-A/PR-B/PR-C, PR-A profile-writable) ──
 # The complete Browser Web roster is declared in the BUNDLE

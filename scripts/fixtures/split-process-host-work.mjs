@@ -25,7 +25,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { symbols } from '@deepseek-ai/cordis'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
@@ -2187,13 +2187,9 @@ class C1Model extends LlmAdapter {
               name: 'ask_user_question',
               arguments: JSON.stringify({
                 questions: [{
-                  question: 'Confirm active-profile upgrade question',
-                  header: 'Upgrade',
-                  options: [
-                    { label: 'Proceed', description: 'Continue after live upgrade' },
-                    { label: 'Cancel', description: 'Cancel' },
-                  ],
-                  multiSelect: false,
+                  id: 'upg-question',
+                  question: 'Confirm active-profile upgrade question?',
+                  options: [{ label: 'Proceed' }, { label: 'Cancel' }],
                 }],
               }),
             },
@@ -2237,9 +2233,11 @@ class C1Model extends LlmAdapter {
         yield { type: 'finish', reason: { kind: 'stop' } }
         return
       }
-      const replyText = authoredText.includes('upg:post-reload')
-        ? `upg-post-reload-answer ${token}`
-        : `upg-warm-answer ${token}`
+      const replyText = authoredText.includes('upg:adopted-fresh')
+        ? `upg-adopted-fresh-answer ${token}`
+        : authoredText.includes('upg:post-reload')
+          ? `upg-post-reload-answer ${token}`
+          : `upg-warm-answer ${token}`
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: replyText }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: replyText } }
@@ -4943,53 +4941,68 @@ export async function apply(ctx) {
     const SERVICE_KEYS = [
       'piTuiFileReferences',
       'piTuiTerminalProgress',
-      'piTuiHostUserShell',
       'piTuiWebAccess',
       'piTuiAcpAccess',
+      'piTuiHostUserShell',
       'piTuiSkills',
       'piTuiAuthorization',
+      'piTuiCredentialRecords',
+      'piTuiSessionPolicy',
+      'piTuiDefaultModel',
       'piTuiPromptPresence',
       'piTuiHistorySearch',
     ]
-    const findRootOwner = () => {
-      for (const [callback, runtime] of ctx.root.registry.entries()) {
-        if (runtime?.name === 'pi-tui-host-runtime-owner') {
-          const fibers = [...(runtime.fibers ?? [])]
-          return { callback, runtime, fiber: fibers[0], fiberCount: fibers.length }
+    const hostEntryPath = process.env.DSH_PI_TUI_HOST_ENTRY
+    const ownerModuleUrl = typeof hostEntryPath === 'string' && hostEntryPath !== ''
+      ? pathToFileURL(join(dirname(hostEntryPath), 'host-runtime-owner.mjs')).href
+      : null
+    let resolvedOwnerPlugin
+    const resolveExactOwnerPlugin = async () => {
+      if (resolvedOwnerPlugin !== undefined) return resolvedOwnerPlugin
+      if (ownerModuleUrl === null) throw new Error('active-profile-upgrade: DSH_PI_TUI_HOST_ENTRY is unavailable')
+      const loader = ctx.reflect.get('loader')
+      if (loader === undefined || typeof loader.import !== 'function' || typeof loader.unwrapExports !== 'function') {
+        throw new Error('active-profile-upgrade: official Loader service unavailable')
+      }
+      const ns = await loader.import(ownerModuleUrl)
+      const plugin = loader.unwrapExports(ns)
+      if (plugin === null || typeof plugin !== 'object' || typeof plugin.apply !== 'function') {
+        throw new Error('active-profile-upgrade: failed to unwrap exact host-runtime-owner plugin')
+      }
+      resolvedOwnerPlugin = plugin
+      return plugin
+    }
+    const findRootOwner = async () => {
+      const plugin = await resolveExactOwnerPlugin()
+      const runtime = ctx.root.registry.get(plugin)
+      if (runtime === undefined || runtime.callback !== plugin.apply) return undefined
+      const fibers = [...(runtime.fibers ?? [])]
+      return { callback: runtime.callback, runtime, fiber: fibers[0], fiberCount: fibers.length }
+    }
+    const childFibersOf = (parentFiber) => {
+      if (parentFiber === undefined) return []
+      const children = []
+      for (const runtime of ctx.root.registry.values()) {
+        for (const fiber of runtime.fibers ?? []) {
+          if (fiber?.parent?.fiber === parentFiber) children.push(fiber)
         }
       }
-      return undefined
-    }
-    const snapshotHostFacts = (sessionId) => {
-      const owner = findRootOwner()
-      const services = {}
-      for (const key of SERVICE_KEYS) services[key] = objId(ctx.reflect.get(key))
-      const prefs = ctx.reflect.get('piTuiPreferences')
-      const agent = typeof sessionId === 'string' && sessionId !== '' ? ctx.agents.get(sessionId) : undefined
-      return {
-        ownerFiberUid: owner?.fiber?.uid ?? null,
-        ownerFiberState: owner?.fiber?.state ?? null,
-        ownerFiberCount: owner?.fiberCount ?? 0,
-        ownerCallbackId: objId(owner?.callback),
-        ownerFiberId: objId(owner?.fiber),
-        services,
-        preferencesProviderId: objId(prefs),
-        responseStyle: prefs?.responseStyle?.get?.() ?? null,
-        agentId: objId(agent),
-        sessionObjId: objId(agent?.session),
-      }
+      return children
     }
 
     let ownerStatusTransitions = 0
+    let childStatusTransitions = 0
     let trackedOwnerFiber
+    let trackedChildFibers
     let listWrapped = false
     let origFileRefList
     let wrappedFileRefTarget
-    const ensureObservers = () => {
+    const ensureObservers = async () => {
       if (trackedOwnerFiber === undefined) {
-        const owner = findRootOwner()
+        const owner = await findRootOwner()
         if (owner?.fiber !== undefined) {
           trackedOwnerFiber = owner.fiber
+          trackedChildFibers = new Set(childFibersOf(trackedOwnerFiber))
           ctx.effect(() => ctx.on('internal/status', fiber => {
             if (fiber === trackedOwnerFiber) {
               ownerStatusTransitions += 1
@@ -4997,6 +5010,13 @@ export async function apply(ctx) {
                 fiberUid: fiber.uid ?? null,
                 state: fiber.state,
                 transitions: ownerStatusTransitions,
+              })
+            } else if (trackedChildFibers?.has(fiber)) {
+              childStatusTransitions += 1
+              record('owner-child-status', {
+                fiberUid: fiber.uid ?? null,
+                state: fiber.state,
+                transitions: childStatusTransitions,
               })
             }
           }), 'active-profile-upgrade-owner-status')
@@ -5037,6 +5057,31 @@ export async function apply(ctx) {
         }
       }
     }
+    const snapshotHostFacts = async (sessionId) => {
+      const owner = await findRootOwner()
+      const services = {}
+      for (const key of SERVICE_KEYS) services[key] = objId(ctx.reflect.get(key))
+      const prefs = ctx.reflect.get('piTuiPreferences')
+      const agent = typeof sessionId === 'string' && sessionId !== '' ? ctx.agents.get(sessionId) : undefined
+      const liveChildren = childFibersOf(owner?.fiber)
+      return {
+        ownerModuleUrl,
+        ownerFiberUid: owner?.fiber?.uid ?? null,
+        ownerFiberState: owner?.fiber?.state ?? null,
+        ownerFiberCount: owner?.fiberCount ?? 0,
+        ownerCallbackId: objId(owner?.callback),
+        ownerFiberId: objId(owner?.fiber),
+        childFiberCount: liveChildren.length,
+        childFiberUids: liveChildren.map(f => f.uid ?? null).sort((a, b) => Number(a) - Number(b)),
+        ownerStatusTransitions,
+        childStatusTransitions,
+        services,
+        preferencesProviderId: objId(prefs),
+        responseStyle: prefs?.responseStyle?.get?.() ?? null,
+        agentId: objId(agent),
+        sessionObjId: objId(agent?.session),
+      }
+    }
 
     let watchAbort
     let watchDone
@@ -5046,12 +5091,18 @@ export async function apply(ctx) {
       if (processing || !existsSync(cmdPath)) return
       processing = true
       try {
-        ensureObservers()
+        await ensureObservers()
         const cmd = JSON.parse(readFileSync(cmdPath, 'utf8'))
         rmSync(cmdPath, { force: true })
         let result = {}
         if (cmd.op === 'snapshot') {
-          result = { ...snapshotHostFacts(cmd.sessionId), ownerStatusTransitions }
+          result = await snapshotHostFacts(cmd.sessionId)
+        } else if (cmd.op === 'natural-snapshot') {
+          const hmr = ctx.reflect.get('hmr')
+          if (hmr !== undefined && typeof hmr.runExclusive === 'function') {
+            await hmr.runExclusive(() => {})
+          }
+          result = await snapshotHostFacts(cmd.sessionId)
         } else if (cmd.op === 'start-watch') {
           const progressSvc = ctx.reflect.get('piTuiTerminalProgress')
           const progress = progressSvc?.[symbols.original] ?? progressSvc
@@ -5082,12 +5133,15 @@ export async function apply(ctx) {
         } else if (cmd.op === 'stop-watch') {
           watchAbort?.abort()
           await watchDone
+          watchAbort = undefined
+          watchDone = undefined
           result = { stopped: true }
         } else if (cmd.op === 'reconcile') {
           const hmr = ctx.reflect.get('hmr')
           if (hmr === undefined) throw new Error('hmr service unavailable')
           const outcome = await hmr.runExclusive(() => hmr.reconcileProfile())
           result = {
+            ownerModuleUrl,
             restartReason: outcome?.restartReason ?? null,
             pending: Array.isArray(outcome?.pending)
               ? outcome.pending.map(item => ({
@@ -5097,11 +5151,13 @@ export async function apply(ctx) {
               }))
               : [],
             warnings: Array.isArray(outcome?.warnings) ? outcome.warnings : [],
-            facts: { ...snapshotHostFacts(cmd.sessionId), ownerStatusTransitions },
+            facts: await snapshotHostFacts(cmd.sessionId),
           }
         } else if (cmd.op === 'settings-roundtrip') {
           const configEditor = ctx.reflect.get('configEditor')
           if (configEditor === undefined) throw new Error('configEditor unavailable')
+          const profileContext = ctx.reflect.get('profileContext')
+          const patchPath = typeof profileContext?.patchPath === 'string' ? profileContext.patchPath : null
           const agent = ctx.agents.get(cmd.sessionId)
           if (agent === undefined) throw new Error(`held agent ${String(cmd.sessionId)} not found`)
           const readPromptStyle = async () => {
@@ -5115,6 +5171,20 @@ export async function apply(ctx) {
             const match = /# Response style:\s*([^\n"]+)/u.exec(text)
             return match ? match[1].trim() : null
           }
+          const readState = async () => {
+            const entries = configEditor.entries()
+            const readback = entries.find(e => e.options?.id === 'pi-tui-preferences')?.options?.config?.responseStyle ?? null
+            const live = ctx.reflect.get('piTuiPreferences')?.responseStyle?.get?.() ?? null
+            const assembledStyle = await readPromptStyle()
+            const diskPatchRaw = patchPath !== null && existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : null
+            return {
+              readback,
+              live,
+              assembledStyle,
+              diskPatchRaw,
+              providerId: objId(ctx.reflect.get('piTuiPreferences')),
+            }
+          }
           const applyStyle = async (targetStyle) => {
             const entries = configEditor.entries()
             const prefEntry = entries.find(e => e.options?.id === 'pi-tui-preferences')
@@ -5123,21 +5193,13 @@ export async function apply(ctx) {
               ...(current && typeof current === 'object' ? current : {}),
               responseStyle: targetStyle,
             }))
-            const afterEntries = configEditor.entries()
-            const readback = afterEntries.find(e => e.options?.id === 'pi-tui-preferences')?.options?.config?.responseStyle ?? null
-            const live = ctx.reflect.get('piTuiPreferences')?.responseStyle?.get?.() ?? null
-            const assembledStyle = await readPromptStyle()
-            return {
-              targetStyle,
-              readback,
-              live,
-              assembledStyle,
-              providerId: objId(ctx.reflect.get('piTuiPreferences')),
-            }
+            return { targetStyle, ...(await readState()) }
           }
+          const initialA = await readState()
           const stepB = await applyStyle('explanatory')
-          const stepA = await applyStyle('concise')
-          result = { stepB, stepA }
+          const stepC = await applyStyle('concise')
+          const stepRestoreA = await applyStyle('default')
+          result = { initialA, stepB, stepC, stepRestoreA }
         }
         writeFileSync(
           join(root, `hmr-cmd-result-${String(cmd.id)}.json`),
@@ -5155,6 +5217,12 @@ export async function apply(ctx) {
       }
     }, 50)
     timer.unref?.()
-    ctx.effect(() => () => clearInterval(timer), 'active-profile-upgrade-cmd-poller')
+    ctx.effect(() => async () => {
+      clearInterval(timer)
+      if (watchAbort !== undefined) {
+        watchAbort.abort()
+        await watchDone
+      }
+    }, 'active-profile-upgrade-cmd-poller')
   }
 }

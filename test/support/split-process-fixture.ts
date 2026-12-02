@@ -2359,7 +2359,7 @@ export async function keepAndDisconnect(client: SplitProcessClient, label: strin
 export const PROTECTED_OWNER_KEYS = [
   'connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController',
   'sessionController', 'fileUpload', 'settingsController', 'typertGateway',
-  'jobController', 'piTuiHostRuntimeConfig', 'cordisInspectProviders',
+  'jobController', 'cordisInspectProviders',
 ] as const
 
 export function protectedOwnerFingerprint(status: Record<string, any>): string {
