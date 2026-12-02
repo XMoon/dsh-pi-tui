@@ -1153,6 +1153,20 @@ interface SupervisorReceipt {
   notes?: Array<{ event?: string; detail?: Record<string, any>; at?: string }>
 }
 
+/**
+ * The current composer draft of one painted frame, or undefined when the
+ * composer row is absent. This mirrors the renderer's single composer seat
+ * contract; teardown uses it only to delete the exact visible characters.
+ */
+function paintedComposerDraft(frame: string): string | undefined {
+  const lines = frame.split('\n')
+  const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯')
+    && !line.includes('[connection]'))
+  if (marker < 0) return undefined
+  const at = lines[marker]!.indexOf('❯')
+  return lines[marker]!.slice(at + '❯'.length).trim()
+}
+
 class ProcessClient implements SplitProcessClient {
   readonly clientId: string
   readonly label: string
@@ -1380,6 +1394,21 @@ class ProcessClient implements SplitProcessClient {
    * ONLY when the CURRENT painted frame proves the default non-destructive row
    * is selected, then close. It never guesses a hidden modal state.
    */
+  /**
+   * Teardown preflight: delete only the currently painted draft, by its exact
+   * observed length, so a later `/exit` can never append to a query and create
+   * a real Session from a failed test's leftover text. No key is invented and
+   * no Esc is sent (when the completion list is closed, Esc is the surface's
+   * ladder key and would leave the draft behind).
+   */
+  async clearPaintedDraft(): Promise<void> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const draft = paintedComposerDraft(await this.text().catch(() => ''))
+      if (draft === undefined || draft === '' || /^…{1,2}$/u.test(draft)) return
+      await this.press(...Array.from({ length: Array.from(draft).length }, () => 'Backspace'))
+    }
+  }
+
   async exitGracefully(): Promise<void> {
     if (this.#closed) return
     const current = await this.state().catch(() => undefined)
@@ -1387,6 +1416,7 @@ class ProcessClient implements SplitProcessClient {
       await this.close()
       return
     }
+    await this.clearPaintedDraft()
     await this.submit('/exit')
     const deadline = Date.now() + 60_000
     let choiceTaken = false
