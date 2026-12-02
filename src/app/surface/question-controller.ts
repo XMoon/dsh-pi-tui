@@ -647,7 +647,10 @@ export class QuestionSurfaceController {
     // The official request's OWN Session identity travels as presentation-only
     // state: a plan-review inspection can then prove it belongs to the subject
     // this surface is showing (it never reaches the flow logic or the answer).
-    const status: TuiQuestionStatus = { reviewSessionId: request.sessionId }
+    const status: TuiQuestionStatus = {
+      reviewSessionId: request.sessionId,
+      ...(request.commit === undefined ? {} : { commit: () => request.commit!.commit() }),
+    }
     const local = new AbortController()
     const signal = request.signal === undefined ? local.signal : AbortSignal.any([local.signal, request.signal])
     let timedOut = false

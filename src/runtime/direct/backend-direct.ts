@@ -194,7 +194,7 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
     new DirectPendingInputReader(deps.queueAgentFor),
     new DirectSessionWriter(deps.ctx, deps.agentFor, deps.queueAgentFor),
     new DirectSessionLifecycle(deps.ctx, deps.compose, deps.ownerPool, deps.archiveEligibility),
-    new DirectInteractionPort(deps.ctx, deps.agentFor),
+    new DirectInteractionPort(deps.ctx, deps.agentFor, deps.archiveEligibility),
     new DirectCatalogPort(deps.ctx, deps.agentFor, deps.modelSelections, deps.diag),
     new DirectConfigPort(deps.ctx, deps.tuiSettings, deps.agentFor, () => mcpServers.currentGeneration()),
     new DirectHostFilePort(deps.agentFor, deps.ctx),

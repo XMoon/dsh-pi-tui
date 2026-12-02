@@ -40,6 +40,9 @@ export interface ApprovalPromptRequest {
   arguments?: string
   /** A destructive command matched a danger pattern; render a warning. */
   danger?: boolean
+  /** SB-3: the human allow/deny commit admission of the exact forwarded
+   *  invocation. Absent on a Client-local prompt. */
+  commit?: import('../../runtime/interaction-port.ts').ForwardedCommitAdmission
 }
 
 /** Closed approval outcomes the user can produce at the prompt. */

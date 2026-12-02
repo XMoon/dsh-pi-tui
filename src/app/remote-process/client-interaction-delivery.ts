@@ -40,6 +40,7 @@ import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions/type
 import type {
   ApprovalRequestLike,
   ApprovalRequestListener,
+  ForwardedCommitAdmission,
   QuestionRequestView,
   UserQuestionProvider,
 } from '../../runtime/interaction-port.ts'
@@ -59,6 +60,9 @@ export type { ForwardedAnswerEligibility, NavigationHoldRelease } from '../../ru
 export interface SplitClientInteractionDeliveryOwner extends SplitClientInteractionDelivery {
   /** Remove both official listeners and drop the local surface references. */
   dispose(): void
+  /** SB-3: bind the ONE Client-root archive fact after its observation starts
+   *  (the delivery owner is created before the first surface revision). */
+  bindArchiveEligibility(eligibility: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility): void
 }
 
 /** One forwarded question request as the official gateway materializes it. */
@@ -101,6 +105,10 @@ export interface SplitClientInteractionDeliveryOptions {
   readonly remote: SplitClientInteractionEventsSource
   readonly sessions: SplitClientInteractionSessionsSource
   readonly generation: RemoteConnectionGenerationSource
+  /** SB-3: the Client-root archive fact. Late-bound by the Client composition
+   *  (the root observation starts after this owner); absent = no archive
+   *  feature, so the admission admits. */
+  archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
 }
 
 interface SurfaceAttachment extends SplitClientSurfaceInteraction {
@@ -167,6 +175,7 @@ export function createSplitClientInteractionDelivery(
 ): SplitClientInteractionDeliveryOwner {
   let current: SurfaceAttachment | undefined
   let disposed = false
+  let archiveEligibility = options.archiveEligibility
   /**
    * Marks every PRESENTATION attempt made before a navigation hold / committed
    * subject change as stale. This is a presentation fence only: it never
@@ -196,6 +205,9 @@ export function createSplitClientInteractionDelivery(
     readonly generation: unknown
     readonly signal: AbortSignal | undefined
     offAbort: (() => void) | undefined
+    /** SB-3: the ONE human decision this exact invocation already committed.
+     *  An attempt-bound disposition, never a UI/global epoch fact. */
+    committed: boolean
   }
   const eligibleRequests = new Map<ForwardedAnswerEligibility, EligibleEntry>()
   const eligibilityListeners = new Set<() => void>()
@@ -232,7 +244,7 @@ export function createSplitClientInteractionDelivery(
     kind: 'question' | 'approval',
     subtype: 'plan-review' | undefined,
     signal: AbortSignal | undefined,
-  ): ForwardedAnswerEligibility => {
+  ): EligibleEntry => {
     const token: ForwardedAnswerEligibility = {
       sessionId,
       kind,
@@ -240,13 +252,14 @@ export function createSplitClientInteractionDelivery(
       live: true,
     }
     const generation = options.generation.getSnapshot()
-    if (generation === undefined || signal?.aborted === true) return token
     const entry: EligibleEntry = {
       token,
       generation,
       signal,
       offAbort: undefined,
+      committed: false,
     }
+    if (generation === undefined || signal?.aborted === true) return entry
     eligibleRequests.set(token, entry)
     if (signal !== undefined && !signal.aborted) {
       const onAbort = (): void => { removeEligible(token) }
@@ -254,7 +267,7 @@ export function createSplitClientInteractionDelivery(
       entry.offAbort = () => { signal.removeEventListener('abort', onAbort) }
     }
     notifyEligibility()
-    return token
+    return entry
   }
 
   /** The getter and notification view always use the LIVE official generation
@@ -327,11 +340,35 @@ export function createSplitClientInteractionDelivery(
    * the next admissible presentation. The official `next` is never called here.
    */
   const presentWhenAdmissible = async <T>(
-    sessionId: string,
+    entry: EligibleEntry,
     requestSignal: AbortSignal | undefined,
-    invoke: (attachment: SurfaceAttachment) => Promise<T> | T,
+    invoke: (attachment: SurfaceAttachment, commit: ForwardedCommitAdmission) => Promise<T> | T,
   ): Promise<T> => {
+    const sessionId = entry.token.sessionId
     const lifetime = lifetimeOf(requestSignal)
+    /**
+     * SB-3: ONE attempt-bound human-commit admission. It is the ONLY latch
+     * that turns a local decision into the invocation's committed disposition;
+     * the UI calls it in the SAME synchronous stack as its own settled latch,
+     * before any reentrant draft/focus/seat/activity callback.
+     */
+    const makeCommit = (
+      attachment: SurfaceAttachment,
+      hold: NavigationHoldRelease | undefined,
+      epoch: number,
+    ): ForwardedCommitAdmission => ({
+      commit: (): boolean => {
+        if (entry.committed) return false
+        if (disposed) return false
+        if (entry.signal?.aborted === true) return false
+        if (!Object.is(entry.generation, options.generation.getSnapshot())) return false
+        if (current !== attachment || navigationHold !== hold || presentationEpoch !== epoch) return false
+        if (!isCommittedSubject(sessionId)) return false
+        if ((archiveEligibility?.(sessionId) ?? 'current') !== 'current') return false
+        entry.committed = true
+        return true
+      },
+    })
     /**
      * The ROOT is gone while the official invocation is still pending: the
      * request lifetime (or another delegate of the same invocation) still owns
@@ -373,7 +410,7 @@ export function createSplitClientInteractionDelivery(
         // Call the CURRENT provider synchronously after the admission check:
         // no extra microtask may let a session commit land between the proof
         // and the provider's own admission.
-        presentation = Promise.resolve(invoke(attachment))
+        presentation = Promise.resolve(invoke(attachment, makeCommit(attachment, hold, epoch)))
       } catch (error) {
         presentation = Promise.reject(error)
       }
@@ -384,6 +421,11 @@ export function createSplitClientInteractionDelivery(
         // forwarded: the invocation is dead and the Gateway classifies it by
         // its own abort, not by a stale local answer.
         if (lifetime.aborted) throw abortReason(lifetime)
+        // SB-3: the committed disposition keeps the ACTUAL human result even
+        // when a hold/epoch/subject change raced the local latch; the official
+        // lifetime above already proved the invocation is still real. An
+        // UNCOMMITTED attempt keeps every original currentness guard.
+        if (entry.committed) return result
         if (current === attachment
           && navigationHold === hold
           && presentationEpoch === epoch
@@ -393,6 +435,9 @@ export function createSplitClientInteractionDelivery(
       } catch (error) {
         if (disposed) return await withholdForDisposedRoot()
         if (lifetime.aborted) throw abortReason(lifetime)
+        // A committed invocation forwards the REAL failure too: a business
+        // error is never rewritten into a successful answer.
+        if (entry.committed) throw error
         if (current === attachment
           && navigationHold === hold
           && presentationEpoch === epoch
@@ -413,13 +458,6 @@ export function createSplitClientInteractionDelivery(
     const sessionId = options.sessions.scopeOf(this)
     if (sessionId === undefined) return next()
     const callId = request.wait?.callId
-    const view: QuestionRequestView = {
-      sessionId,
-      callId: typeof callId === 'string' ? callId : undefined,
-      timed: request.wait?.timed === true,
-      questions: request.questions,
-      ...(request.signal === undefined ? {} : { signal: request.signal }),
-    }
     const nextOnce = onceNext(next)
     const eligible = addEligible(
       sessionId,
@@ -427,10 +465,18 @@ export function createSplitClientInteractionDelivery(
       questionIntentSubtype(request.questions) === 'plan-review' ? 'plan-review' : undefined,
       request.signal,
     )
+    const view: QuestionRequestView = {
+      sessionId,
+      callId: typeof callId === 'string' ? callId : undefined,
+      timed: request.wait?.timed === true,
+      questions: request.questions,
+      ...(request.signal === undefined ? {} : { signal: request.signal }),
+    }
     try {
-      return await presentWhenAdmissible(sessionId, request.signal, attachment => attachment.onQuestion(view, nextOnce))
+      return await presentWhenAdmissible(eligible, request.signal, (attachment, commit) =>
+        attachment.onQuestion({ ...view, commit }, nextOnce))
     } finally {
-      removeEligible(eligible)
+      removeEligible(eligible.token)
     }
   }
 
@@ -441,6 +487,8 @@ export function createSplitClientInteractionDelivery(
   ): Promise<unknown> {
     const sessionId = options.sessions.scopeOf(this)
     if (sessionId === undefined) return (next as () => unknown)()
+    const nextOnce = onceNext(next as () => unknown)
+    const eligible = addEligible(sessionId, 'approval', undefined, request.signal)
     const view: ApprovalRequestLike = {
       toolName: request.toolName,
       ...(request.reason === undefined ? {} : { reason: request.reason }),
@@ -448,12 +496,11 @@ export function createSplitClientInteractionDelivery(
       ...(request.signal === undefined ? {} : { signal: request.signal }),
       sessionId,
     }
-    const nextOnce = onceNext(next as () => unknown)
-    const eligible = addEligible(sessionId, 'approval', undefined, request.signal)
     try {
-      return await presentWhenAdmissible(sessionId, request.signal, attachment => attachment.onApproval(view, nextOnce))
+      return await presentWhenAdmissible(eligible, request.signal, (attachment, commit) =>
+        attachment.onApproval({ ...view, commit }, nextOnce))
     } finally {
-      removeEligible(eligible)
+      removeEligible(eligible.token)
     }
   }
 
@@ -463,6 +510,9 @@ export function createSplitClientInteractionDelivery(
   owned.push(options.remote.$on('approval/request', deliverApproval))
 
   return {
+    bindArchiveEligibility(eligibility): void {
+      archiveEligibility = eligibility
+    },
     attachSurface(revision, input): () => void {
       if (disposed) throw new Error('client interaction delivery: disposed')
       const attachment: SurfaceAttachment = { revision, ...input }

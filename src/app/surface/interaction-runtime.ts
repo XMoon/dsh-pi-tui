@@ -506,6 +506,7 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
           signal: lifetime,
           ...args === undefined ? {} : { arguments: args },
           ...args !== undefined && req.toolName === 'bash' && deps.dangerCommand(args) ? { danger: true } : {},
+          ...(req.commit === undefined ? {} : { commit: req.commit }),
         }, true)
         // The synchronous admission already ran (TSP: enqueue→activate→render);
         // publish the post-admission truth. A presenter that defers its mount

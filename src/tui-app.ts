@@ -1651,6 +1651,14 @@ export interface TuiQuestionStatus {
   /** Local progress to seed the flow with (reopening the SAME parked call). */
   initialDraft?: QuestionFlowDraft
   /**
+   * SB-3: the LIVE invocation's human-commit admission. Called in the SAME
+   * synchronous stack as this flow's `settled` latch, BEFORE any reentrant
+   * presentation callback. `false` refuses the human decision: the flow stays
+   * unsettled and the invocation ends through its own official lifetime —
+   * never a fabricated answer, never a Deny/answer on its behalf.
+   */
+  commit?: () => boolean
+  /**
    * The OFFICIAL Question's owning Session identity (presentation-only). A
    * plan-review inspection compares it with the CURRENT display subject before
    * locating a tool card, so a question of another Session can never navigate
@@ -31619,6 +31627,10 @@ export class TuiApp {
   /** Resolve the question flow with its answers, or reject on cancel/abort. */
   private settleQuestions(state: QuestionState, answers: TuiQuestionAnswer[] | undefined): void {
     if (this.activeQuestions !== state || state.settled === true) return
+    // SB-3: a HUMAN answer must pass the invocation's commit admission in this
+    // exact synchronous stack. A refusal is not a user settlement: nothing is
+    // latched, nothing is answered, and the flow is left to its own lifetime.
+    if (answers !== undefined && state.status?.commit !== undefined && !state.status.commit()) return
     state.settled = true
     // The successor the LIVE queue yielded, recorded BEFORE the handover runs.
     let handover: QuestionState | undefined

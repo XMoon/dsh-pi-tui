@@ -712,3 +712,62 @@ test('only a non-empty wholly plan-review invocation carries the narrow subtype'
   await result
   delivery.dispose()
 })
+
+test('a committed human answer survives a hold that races the latch (C2a)', async () => {
+  const { seat, delivery } = createDelivery()
+  delivery.bindArchiveEligibility(() => 'current')
+  delivery.attachSurface(1, {
+    onQuestion: async (request) => {
+      const commit = request.commit
+      assert.ok(commit !== undefined, 'the live Remote request carries the commit admission')
+      assert.equal(commit.commit(), true)
+      assert.equal(commit.commit(), false, 'the invocation-local disposition latches once')
+      // A synchronous reentrant hold AFTER the latch: the old presentation
+      // epoch would drop the already-committed human result.
+      const hold = delivery.beginNavigationHold()
+      hold.release()
+      return PROCEED
+    },
+    onApproval: () => 'rejected',
+  })
+  const result = await seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-1' } }, async () => CANCEL)
+  assert.deepEqual(result, PROCEED, 'the committed result is forwarded even though the epoch moved')
+  delivery.dispose()
+})
+
+test('an uncommitted attempt racing a hold is re-presented and never forwarded (C2r)', async () => {
+  const { seat, delivery } = createDelivery()
+  let attempts = 0
+  delivery.attachSurface(1, {
+    onQuestion: async (request) => {
+      attempts += 1
+      if (attempts === 1) {
+        const hold = delivery.beginNavigationHold()
+        hold.release()
+        return CANCEL
+      }
+      assert.equal(request.commit?.commit(), true, 'the replacement attempt commits')
+      return PROCEED
+    },
+    onApproval: () => 'rejected',
+  })
+  const result = await seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-2' } }, async () => CANCEL)
+  assert.deepEqual(result, PROCEED)
+  assert.equal(attempts, 2, 'the stale uncommitted attempt is dropped and re-presented')
+  delivery.dispose()
+})
+
+test('the commit admission reads the LIVE archive fact and refuses an archived Session', async () => {
+  const { seat, delivery } = createDelivery()
+  delivery.bindArchiveEligibility(() => 'archived')
+  delivery.attachSurface(1, {
+    onQuestion: async (request) => {
+      assert.equal(request.commit?.commit(), false, 'an archived Session never latches a human answer')
+      return CANCEL
+    },
+    onApproval: () => 'rejected',
+  })
+  const result = await seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-3' } }, async () => PROCEED)
+  assert.deepEqual(result, CANCEL)
+  delivery.dispose()
+})

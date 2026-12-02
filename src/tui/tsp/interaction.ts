@@ -976,6 +976,10 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
    *  selection; otherwise the real option labels in original order (with an
    *  optional nonblank custom for multi-select). */
   const submitBatch = (slot: QuestionSlot): void => {
+    // SB-3: a HUMAN answer passes the invocation's commit admission in this
+    // same synchronous stack; a refusal leaves the slot unsettled and answers
+    // nothing (the invocation ends through its own official lifetime).
+    if (slot.status?.commit !== undefined && !slot.status.commit()) return
     const answers: TuiQuestionAnswer[] = slot.questions.map((question, index) => {
       const draft = slot.drafts[index] as SlotDraft
       if (draft.skipped) return { id: question.id, selected: [] }
@@ -1113,11 +1117,15 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
       return true
     }
     if (bare(key) && key.name === 'y') {
-      settle(slot, () => slot.resolve('allowed-once'))
+      if (slot.request.commit === undefined || slot.request.commit.commit()) {
+        settle(slot, () => slot.resolve('allowed-once'))
+      }
       return true
     }
     if (bare(key) && key.name === 'n') {
-      settle(slot, () => slot.resolve('rejected'))
+      if (slot.request.commit === undefined || slot.request.commit.commit()) {
+        settle(slot, () => slot.resolve('rejected'))
+      }
       return true
     }
     // Every other key (Ctrl+D, Enter, Alt/Ctrl-modified y/n, a pasted `y`, an
@@ -1872,11 +1880,15 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
     if (event.value !== undefined) return false
     if (slot.signal?.aborted === true) return false
     if (event.act === TOOL_ALLOW) {
-      settle(slot, () => slot.resolve('allowed-once'))
+      if (slot.request.commit === undefined || slot.request.commit.commit()) {
+        settle(slot, () => slot.resolve('allowed-once'))
+      }
       return true
     }
     if (event.act === TOOL_DENY) {
-      settle(slot, () => slot.resolve('rejected'))
+      if (slot.request.commit === undefined || slot.request.commit.commit()) {
+        settle(slot, () => slot.resolve('rejected'))
+      }
       return true
     }
     return false
