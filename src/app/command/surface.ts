@@ -153,6 +153,8 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
    *  the ONE local archive fact the Session Browser borrows and every guarded
    *  admission reads; the surface never writes or disposes it. */
   readonly workspaceArchive?: () => import('../session/workspace-archive-observation.ts').WorkspaceArchiveObservation | undefined
+  /** SB-3: the Client-local Session Browser view preference, read live. */
+  readonly sessionBrowserView?: () => import('./session-browser-view-owner.ts').SessionBrowserViewOwner | undefined
   /** PR3-A: the renderer-neutral notice sink (registration/refresh failures
    *  are background-reachable under a read-only TSP renderer). */
   readonly notify: (text: string, kind?: 'error' | 'info') => void
@@ -1577,6 +1579,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get sessionBrowserPresentation() { return deps.sessionBrowserPresentation?.() },
       get sessionBrowserStatus() { return deps.sessionBrowserStatus?.() },
       get workspaceArchive() { return deps.workspaceArchive?.() },
+      get sessionBrowserView() { return deps.sessionBrowserView?.() },
       diag: deps.diag,
       get currentSessionId() { return deps.ownership.currentSessionId() },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,

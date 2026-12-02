@@ -389,6 +389,12 @@ export interface RemoteApplicationOverride {
    * lifetime and disposal, and it starts before the first guarded open.
    */
   readonly workspaceArchive?: import('./session/workspace-archive-observation.ts').WorkspaceArchiveObservation
+  /**
+   * Split-Client only (SB-3): the ONE Client-local Session Browser view
+   * preference (archive filter). Every surface revision borrows it; it holds
+   * no Host fact and is never persisted.
+   */
+  readonly sessionBrowserView?: import('./command/session-browser-view-owner.ts').SessionBrowserViewOwner
   /** Split-Client only: the Client-root interaction delivery owner. */
   readonly interactionDelivery?: SplitClientInteractionDeliveryControl
   /**

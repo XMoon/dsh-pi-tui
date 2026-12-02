@@ -136,6 +136,7 @@ import type { ModelSelectionDto } from '../runtime/catalog-port.ts'
 import { SupersededReadError } from '../runtime/read-error.ts'
 import { selectApplicationRuntime } from './bootstrap/runtime-selection.ts'
 import { WorkspaceArchiveObservation } from './session/workspace-archive-observation.ts'
+import { SessionBrowserViewOwner } from './command/session-browser-view-owner.ts'
 import { createPresentationBridge } from './bootstrap/presentation-bridge.ts'
 import { createTaskSource } from './bootstrap/task-source.ts'
 import { installRuntimeEventWiring, installSessionEventWiring } from './bootstrap/event-wiring.ts'
@@ -1205,6 +1206,10 @@ export function applyRunnerWithRuntime(
     // owns the observation in this process. It opens ONE official recovering
     // Workspace follow and is the ONLY local archive fact every new
     // write/answer intent and every archived-target admission reads.
+    // SB-3: the ONE Client-local Session Browser view preference (archive
+    // filter). Root ownership mirrors the archive observation: Direct keeps it
+    // in this process, a Split Client hands its instance through the override.
+    const sessionBrowserView = override?.sessionBrowserView ?? new SessionBrowserViewOwner()
     const workspaceArchive = override?.workspaceArchive
       ?? new WorkspaceArchiveObservation({
         facts: selectedRuntime.backend.sessionWorkspaceFacts,
@@ -3193,6 +3198,7 @@ export function applyRunnerWithRuntime(
               sessionBrowserPresentation: () => surface.sessionBrowserPresentation,
       sessionBrowserStatus: () => override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus,
       workspaceArchive: () => workspaceArchive,
+      sessionBrowserView: () => sessionBrowserView,
       presetPresentation: () => surface.presetPresentation,
       // PR3-A: registration/refresh failures are background-reachable under a
       // read-only TSP renderer; the notice goes through the display seam.

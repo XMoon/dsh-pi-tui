@@ -143,6 +143,7 @@ function workspaceModel(panel: SessionBrowserPanel) {
   if (snapshot === undefined) return undefined
   return buildSessionWorkspaceView({
     rows: panel.snapshot.rows,
+    archiveFilter: panel.snapshot.archiveFilter,
     activity: snapshot.activity,
     answerEligibility: snapshot.answerEligibility,
     status: panel.snapshot.status?.rows,

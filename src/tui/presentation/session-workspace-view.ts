@@ -29,6 +29,7 @@ import {
   type SessionBrowserRow,
 } from '../../app/command/session-browser-presentation.ts'
 import type { SessionBrowserStatusRow } from '../../runtime/session-browser-status.ts'
+import type { SessionBrowserArchiveFact, SessionBrowserArchiveFilter } from '../../app/command/session-browser-presentation.ts'
 import { sanitizedPhysicalLine } from './lines.ts'
 import type {
   FactState,
@@ -81,6 +82,10 @@ export interface SessionWorkspaceRowFact {
   /** Why the pending fact is (or is not) `known`; independent of `running`. */
   readonly source: FactState
   readonly membership: SessionWorkspaceMembership
+  /** SB-3: the row's archive posture and its action availability. */
+  readonly archive: SessionBrowserArchiveFact
+  readonly openable: boolean
+  readonly unarchivable: boolean
 }
 
 /** The ONE verbose pending wording shared by Peek/Details. */
@@ -208,6 +213,8 @@ export interface SessionWorkspaceView {
 export interface SessionWorkspaceViewInput {
   /** The read owner's main roster: the ONLY membership/order authority. */
   readonly rows: readonly SessionBrowserRow[]
+  /** The active Client-local archive filter (Hide default). */
+  readonly archiveFilter?: SessionBrowserArchiveFilter
   /** The LAST accepted Activity sample; `undefined` = none yet. */
   readonly activity: readonly SessionActivityFact[] | undefined
   /** The Client-root official forwarded-answer eligibility; `undefined` means
@@ -383,7 +390,7 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
   for (const row of roster) {
     const activity = activityById.get(row.id)
     const classification = classifySessionBrowserRow(
-      row, activity, input.answerEligibility, statusById?.get(row.id),
+      row, activity, input.answerEligibility, statusById?.get(row.id), input.archiveFilter,
     )
     if (!classification.browseEligible) {
       if (row.id === input.currentSessionId && row.blank === true && input.workspaceBaselineProven) {
@@ -404,6 +411,9 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
       answerable: classification.answerable,
       source: classification.source,
       membership: workspaceMembershipOf(input.workspaces, row.id, input.workspaceBaselineProven),
+      archive: classification.archive,
+      openable: classification.openable,
+      unarchivable: classification.unarchivable,
     }
     rowsById.set(row.id, fact)
     classified.push(fact)

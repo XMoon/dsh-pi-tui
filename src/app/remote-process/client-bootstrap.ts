@@ -54,6 +54,7 @@ import { RemotePromptSerializerProduction } from '../../runtime/remote/prompt-se
 import { createRemoteSessionBrowserStatus } from '../../runtime/remote/session-workspace-facts-remote.ts'
 import { createDiag } from '../../runtime/process/diagnostics.ts'
 import { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
+import { SessionBrowserViewOwner } from '../command/session-browser-view-owner.ts'
 import type { RemoteSessionAddedSummary } from '../../runtime/remote/session-workspace-facts-remote.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
@@ -779,6 +780,7 @@ async function startSurfaceLocalClient(
    * whole-Client teardown. Its facts port is the official Domain graph's
    * stateless read adapter; the observation owns its own follow handle.
    */
+  const sessionBrowserView = new SessionBrowserViewOwner()
   const workspaceArchiveLifetime = new AbortController()
   const archiveDiag = composition.diag ?? createDiag({ stderrLevel: 'off' })
   let workspaceArchive: WorkspaceArchiveObservation | undefined
@@ -1017,8 +1019,10 @@ async function startSurfaceLocalClient(
       inputRecall,
       // SB-2: the SAME process-lifetime root status view across revisions.
       sessionBrowserStatus,
-      // SB-3: the SAME process-lifetime archive/membership observation.
+      // SB-3: the SAME process-lifetime archive/membership observation and
+      // Client-local view preference.
       ...(workspaceArchive === undefined ? {} : { workspaceArchive }),
+      sessionBrowserView,
       // Client-local only: the Plugin Manager controller's committed inventory
       // callback lands on THIS revision's live mount owner. A superseded or
       // disposed revision is ignored instead of publishing stale state.

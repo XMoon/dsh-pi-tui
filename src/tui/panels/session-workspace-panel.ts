@@ -933,6 +933,7 @@ export class SessionWorkspacePanel implements Component {
   private view(priorIdOrder?: readonly string[]): SessionWorkspaceView {
     return buildSessionWorkspaceView({
       rows: this.snapshot.rows,
+      archiveFilter: this.snapshot.archiveFilter,
       activity: this.activity,
       status: this.status,
       answerEligibility: this.answerEligibility,

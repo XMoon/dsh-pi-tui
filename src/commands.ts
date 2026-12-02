@@ -331,6 +331,8 @@ export interface TuiCommandRunner {  ctx: Context
    *  its snapshot; the writer/answer admission reads it as the ONE local
    *  archive fact. Never a second registry or a Host write. */
   readonly workspaceArchive?: import('./app/session/workspace-archive-observation.ts').WorkspaceArchiveObservation
+  /** The Client-local Session Browser view preference (archive filter). */
+  readonly sessionBrowserView?: import('./app/command/session-browser-view-owner.ts').SessionBrowserViewOwner
   /** The runner's diagnostics channel (stderr + $DSH_HOME/logs). */
   diag: Diag
   /** The current session id. SYNC display/diagnostics ONLY — never an operation

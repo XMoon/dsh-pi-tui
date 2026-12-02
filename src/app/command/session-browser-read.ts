@@ -14,6 +14,8 @@ import { sanitizeSessionSearchInput, sessionRowMatchesQuery } from '../../domain
 import {
   classifySessionBrowserRow,
   type SessionBrowserAnswerEligibility,
+  type SessionBrowserArchiveFact,
+  type SessionBrowserArchiveFilter,
   type SessionBrowserListState,
   type SessionBrowserPanelHandle,
   type SessionBrowserReadSnapshot,
@@ -40,6 +42,7 @@ import { SupersededReadError } from '../../runtime/read-error.ts'
 import type { SessionBrowserStatusSnapshot, SessionBrowserStatusView } from '../../runtime/session-browser-status.ts'
 import type { SessionScope } from '../session/scope.ts'
 import type { WorkspaceArchiveObservation, WorkspaceArchiveView } from '../session/workspace-archive-observation.ts'
+import type { SessionBrowserViewOwner } from './session-browser-view-owner.ts'
 
 const FIRST_PROJECTION_BATCH = 20
 const PROJECTION_BATCH_SIZE = 50
@@ -129,6 +132,9 @@ interface ActiveRead {
   /** The ONE subscription to the Client-root archive/membership observation.
    *  Per-open abort only unsubscribes; the observation outlives the Browser. */
   workspaceArchiveUnsubscribe: (() => void) | undefined
+  /** The active archive filter of this open (borrowed from the root view). */
+  archiveFilter: SessionBrowserArchiveFilter
+  archiveFilterUnsubscribe: (() => void) | undefined
   /** The accepted roster's painted semantics: the ONE input of the roster
    *  delta, so an unchanged official list never bumps the revision or restarts
    *  projections/search. */
@@ -206,6 +212,9 @@ export interface SessionBrowserReadOwnerOptions {
    *  open. It outlives the Browser (and every surface revision) and is never
    *  written or disposed by the read owner. */
   readonly workspaceArchive?: WorkspaceArchiveObservation
+  /** The ONE Client-root view preference (archive filter), borrowed for this
+   *  open. It outlives the Browser and is never written by the read owner. */
+  readonly sessionBrowserView?: SessionBrowserViewOwner
   /** The ONE Client-root status view, borrowed for this open. It outlives the
    *  Browser and is never written or disposed by the read owner. */
   readonly sessionBrowserStatus?: SessionBrowserStatusView
@@ -268,10 +277,12 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
 
   const browseEligibleRows = (panel: ActiveRead): SessionBrowserRow[] => {
     const activityById = new Map((activityProvenanceOf(panel).activity ?? []).map(fact => [fact.sessionId, fact]))
-    return panel.rosterRows.filter(row =>
+    // `panel.rows` is the SAME roster order enriched with the workspace/archive
+    // facts; the raw roster rows cannot prove a row's archive posture.
+    return panel.rows.filter(row =>
       classifySessionBrowserRow(
         row, activityById.get(row.id), panel.answerEligibility,
-        panel.statusSnapshot?.rows.get(row.id),
+        panel.statusSnapshot?.rows.get(row.id), panel.archiveFilter,
       ).browseEligible)
   }
 
@@ -305,6 +316,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     ...(panel.statusSnapshot === undefined ? {} : { status: panel.statusSnapshot }),
     ...(panel.inspectorSnapshot === undefined ? {} : { inspector: panel.inspectorSnapshot }),
     ...(workspaceSnapshotOf(panel) === undefined ? {} : { workspace: workspaceSnapshotOf(panel)! }),
+    archiveFilter: panel.archiveFilter,
     ...(panel.listError === undefined ? {} : { listError: panel.listError }),
     ...(panel.projectionError === undefined ? {} : { projectionError: panel.projectionError }),
     ...(panel.searchError === undefined ? {} : { searchError: panel.searchError }),
@@ -667,6 +679,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const workspaceArchiveUnsubscribe = panel.workspaceArchiveUnsubscribe
     panel.workspaceArchiveUnsubscribe = undefined
     workspaceArchiveUnsubscribe?.()
+    const archiveFilterUnsubscribe = panel.archiveFilterUnsubscribe
+    panel.archiveFilterUnsubscribe = undefined
+    archiveFilterUnsubscribe?.()
     const unsubscribeEligibility = panel.eligibilitySubscription
     panel.eligibilitySubscription = undefined
     unsubscribeEligibility?.()
@@ -701,14 +716,29 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     rows: readonly SessionBrowserRow[],
   ): SessionBrowserRow[] => rows.map((row) => {
     const workspace = workspaceMetadataOf(panel, row.id)
-    return workspace === undefined ? row : { ...row, workspace }
+    const archive = archiveFactOf(panel, row.id)
+    return {
+      ...row,
+      archive,
+      ...(workspace === undefined ? {} : { workspace }),
+    }
   })
 
-  const searchEligibleRows = (rows: readonly SessionBrowserRow[]): SessionBrowserRow[] =>
-    rows.filter(row => classifySessionBrowserRow(row, undefined, undefined).searchEligible)
+  /** The row's archive posture under the SAME accepted Workspace view: an
+   *  unproven view can never claim a row unarchived. */
+  const archiveFactOf = (panel: ActiveRead, sessionId: string): SessionBrowserArchiveFact => {
+    if (!panel.workspaceBaselineProven) return 'unknown'
+    return panel.workspaceArchivedSessionIds.has(sessionId) ? 'archived' : 'current'
+  }
+
+  const searchEligibleRows = (
+    rows: readonly SessionBrowserRow[],
+    filter: SessionBrowserArchiveFilter,
+  ): SessionBrowserRow[] =>
+    rows.filter(row => classifySessionBrowserRow(row, undefined, undefined, undefined, filter).searchEligible)
 
   const localResults = (panel: ActiveRead): SessionBrowserSearchResult[] =>
-    searchEligibleRows(panel.rows)
+    searchEligibleRows(panel.rows, panel.archiveFilter)
       .filter((row) => sessionRowMatchesQuery(row, panel.query))
       .map((row) => ({ row, source: 'Metadata' }))
 
@@ -716,8 +746,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     rows: readonly SessionBrowserRow[],
     query: string,
     page: SessionContentSearchPage,
+    filter: SessionBrowserArchiveFilter,
   ): SessionBrowserSearchResult[] => {
-    const eligible = searchEligibleRows(rows)
+    const eligible = searchEligibleRows(rows, filter)
     const metadataRows = eligible.filter((row) => sessionRowMatchesQuery(row, query))
     const metadataIds = new Set(metadataRows.map((row) => row.id))
     const rowById = new Map(eligible.map((row) => [row.id, row]))
@@ -745,7 +776,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     panel.query === ''
       ? []
       : panel.searchState === 'ready' && panel.searchPage !== undefined
-        ? mergeSearchPage(panel.rows, panel.query, panel.searchPage)
+        ? mergeSearchPage(panel.rows, panel.query, panel.searchPage, panel.archiveFilter)
         : localResults(panel)
 
   const applyWorkspaceView = (panel: ActiveRead, view: WorkspaceArchiveView): void => {
@@ -810,7 +841,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
         if (panel.query !== '') {
           acceptSearchResults(panel, panel.searchState === 'ready' && panel.searchPage !== undefined
-            ? mergeSearchPage(panel.rows, panel.query, panel.searchPage)
+            ? mergeSearchPage(panel.rows, panel.query, panel.searchPage, panel.archiveFilter)
             : localResults(panel))
         }
         publish(panel)
@@ -851,7 +882,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           panel.hasMore = false
         } else {
           panel.searchState = 'ready'
-          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, page))
+          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, page, panel.archiveFilter))
           panel.hasMore = page.hasMore
         }
         publish(panel)
@@ -1132,6 +1163,24 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   /** Borrow the ONE Client-root archive/membership observation: the accepted
    *  snapshot paints the projection and every later accepted change repaints
    *  it. The observation outlives this open; abort only unsubscribes. */
+  /** ONE archive-filter change: re-project the accepted roster, retire a
+   *  target or accepted search result the filter no longer admits, and
+   *  republish. Nothing is dispatched and no Host read starts. */
+  const applyArchiveFilter = (panel: ActiveRead): void => {
+    if (!isActive(panel)) return
+    panel.archiveFilter = options.sessionBrowserView?.filter() ?? panel.archiveFilter
+    panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
+    if (panel.query !== '') acceptSearchResults(panel, currentSearchResults(panel))
+    const inspectorId = panel.inspectorId
+    if (inspectorId !== undefined) {
+      const admitted = panel.inspectorOrigin === 'search'
+        ? panel.searchResults.some(result => result.row.id === inspectorId)
+        : browseEligibleRows(panel).some(row => row.id === inspectorId)
+      if (!admitted) clearInspector(panel, false)
+    }
+    publish(panel)
+  }
+
   const startWorkspaceObservation = (panel: ActiveRead): void => {
     const archive = options.workspaceArchive
     if (archive === undefined || panel.workspaceArchiveUnsubscribe !== undefined) return
@@ -1382,6 +1431,8 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         workspaceRevision: 0,
         workspaceError: undefined,
         workspaceArchiveUnsubscribe: undefined,
+        archiveFilter: options.sessionBrowserView?.filter() ?? 'hide',
+        archiveFilterUnsubscribe: undefined,
         rosterSemantics: '',
         activityHandle: undefined,
         activityUnsubscribe: undefined,
@@ -1504,6 +1555,11 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         publish(panel, openOptions.initialQuery)
       }
       startWorkspaceObservation(panel)
+      if (options.sessionBrowserView !== undefined) {
+        panel.archiveFilterUnsubscribe = options.sessionBrowserView.subscribe(() => {
+          applyArchiveFilter(panel)
+        })
+      }
       // Subscribe before the first read so an eligibility change cannot land in
       // the gap between a cached view and its subscription.
       const subscribeEligibility = options.subscribeForwardedAnswerEligibility
