@@ -135,9 +135,10 @@ function harness(options: {
     return wrapOwner(sessionId, existing.binding)
   }
 
+  const lastWrapperBySession = new Map<string, ClientSessionOwner>()
   const wrapOwner = (sessionId: string, binding: FakeBinding): ClientSessionOwner => {
     let released = false
-    return {
+    const wrapper: ClientSessionOwner = {
       bindingIdentity: binding,
       release: (): void => {
         if (released) return
@@ -152,6 +153,8 @@ function harness(options: {
         if (entry.refs <= 0) live.delete(sessionId)
       },
     }
+    lastWrapperBySession.set(sessionId, wrapper)
+    return wrapper
   }
 
   let generationState: { id: number } | undefined = { id: 1 }
@@ -410,6 +413,7 @@ function harness(options: {
     publishRetained,
     retain,
     bindingOf: (id: string): FakeBinding | undefined => live.get(id)?.binding,
+    lastWrapper: (id: string): ClientSessionOwner | undefined => lastWrapperBySession.get(id),
     isLive: (id: string): boolean => live.has(id),
     countRefs: (id: string): number => live.get(id)?.refs ?? 0,
     disposeSurface: (): void => { disposed = true },
@@ -3045,18 +3049,60 @@ test('a post-publication cleanup throw still releases the exact retired referenc
   assert.ok(h.events.includes('release:session-a@current=(none)'))
 })
 
-test('a target archived while its open was in flight is released before publication', async () => {
+test('a target archived while its open was in flight releases ONLY the acquired reference', async () => {
   let archive: 'current' | 'archived' = 'current'
   const h = harness({ archive: () => archive })
   h.publishRetained('session-a')
   const before = h.core.generation()
+  // An independent live reference on the SAME binding: the refusal must release
+  // only the wrapper this open acquired, never the peer's reference.
+  const peer = h.retain('session-b')
+  assert.equal(h.countRefs('session-b'), 1)
   h.arms.set('session-b', { duringOpen: async () => { archive = 'archived' } })
   const outcome = await h.runtime.switchSessionOutcome('session-b')
   assert.equal(outcome.kind, 'failed')
   assert.match(outcome.kind === 'failed' ? outcome.message : '', /archived/u)
   assert.equal(h.core.currentSessionId(), 'session-a', 'the old owner stays current after the pre-commit refusal')
   assert.equal(h.core.generation(), before, 'a never-published target does not bump the surface generation')
-  assert.equal(h.countRefs('session-b'), 0, 'the acquired target is released exactly once')
+  assert.equal(h.countRefs('session-b'), 1,
+    'only the reference acquired by this open is released; the independent peer survives')
+  assert.ok(h.bindingOf('session-b') !== undefined, 'the B binding is still live through its peer')
+  const acquired = h.lastWrapper('session-b')!
+  assert.notEqual(acquired, peer, 'the refusal released the acquired wrapper, not the peer')
+  assert.equal(h.services.owners.fromHandle({ session: { id: 'session-b' }, client: acquired }),
+    undefined, 'the registry refuses the already-released wrapper as a dead ownership claim')
+  // A later NEW retain mints a fresh wrapper for the same live binding and is
+  // accepted normally.
+  const fresh = h.retain('session-b')
+  assert.ok(h.services.owners.fromHandle({ session: { id: 'session-b' }, client: fresh }) !== undefined,
+    'a fresh retain still maps to a live owner')
+  assert.equal(h.countRefs('session-b'), 2)
+})
+
+test('a Direct stop-and-quiesce final cut parks the EXACT acquired owner without stopping it', async () => {
+  let archive: 'current' | 'archived' = 'current'
+  const parks: SessionOwnerRef[] = []
+  const cancelled: string[] = []
+  const h = harness({
+    archive: () => archive,
+    retirement: {
+      navigationKind: 'stop-and-quiesce',
+      park: (owner) => { parks.push(owner) },
+      cancelForNavigation: async (owner) => {
+        cancelled.push(h.services.owners.sessionId(owner))
+        return { kind: 'committed' as const }
+      },
+    },
+  })
+  h.publishRetained('session-a')
+  h.arms.set('session-b', { duringOpen: async () => { archive = 'archived' } })
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archived/u)
+  assert.equal(h.core.currentSessionId(), 'session-a')
+  assert.equal(parks.length, 1, 'the backend policy parks exactly the acquired owner')
+  assert.equal(h.services.owners.sessionId(parks[0]!), 'session-b', 'the parked owner is the exact target')
+  assert.ok(!cancelled.includes('session-b'), 'the never-published target is never stopped')
 })
 
 test('an archived Direct target is refused BEFORE the navigation stop', async () => {
