@@ -3480,7 +3480,7 @@ export async function apply(ctx) {
       "createInterface({ input: process.stdin }).on('line', line => {",
       "  let m; try { m = JSON.parse(line) } catch { return }",
       "  if (m.id === undefined) return",
-      "  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fr3-plugin', version: '1.0.0' } } })",
+      "  if (m.method === 'initialize') { recordPlugin('plugin-initialize'); send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fr3-plugin', version: '1.0.0' } } }) }",
       "  else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [] } })",
       "  else if (m.method === 'ping') send({ jsonrpc: '2.0', id: m.id, result: {} })",
       "  else send({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'method not found' } })",

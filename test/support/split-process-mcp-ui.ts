@@ -15,7 +15,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { parse as parseYaml } from 'yaml'
 
 import type { SplitProcessClient } from './split-process-fixture.ts'
-import { leaveToComposer, waitForFrame } from './split-process-web-ui.ts'
+import { leaveToComposer } from './split-process-web-ui.ts'
 
 export const MCP_PAGE = 'Settings · Tools · MCP servers'
 export const MCP_STDIO = 'fixture-stdio'
@@ -126,7 +126,7 @@ export async function openMcpPage(client: SplitProcessClient, label: string): Pr
   await client.press('Enter')
   await waitForScreenText(client, 'Settings · Categories', `${label} Settings categories`, 120_000)
   const railFocused = async (): Promise<boolean> => {
-    const categories = ['About', 'Models', 'Account', 'Agent', 'Appearance', 'Conversation', 'Input & Terminal', 'Tools', 'Plugins']
+    const categories = ['About', 'Host', 'Models', 'Account', 'Agent', 'Appearance', 'Conversation', 'Input & Terminal', 'Tools', 'Plugins']
     const frame = await frameOf(client)
     return frame.split('\n').some(line => new RegExp(`^\\s*(?:│\\s*)?> (?:${categories.join('|')})\\b`, 'u').test(line))
   }
@@ -184,7 +184,16 @@ export async function backToMcpList(client: SplitProcessClient, label: string): 
   for (let attempt = 0; attempt < 8; attempt += 1) {
     await discardIfDirty(client)
     const frame = await frameOf(client)
-    if (regionOf(frame) === 'list') return
+    if (regionOf(frame) === 'list') {
+      // A previous name filter narrows the painted roster count; clear it so
+      // callers can assert the real manager roster, not a search result.
+      if (frame.includes('search: /')) {
+        await client.press('Ctrl+U')
+        await client.press('Enter')
+        await sleep(250)
+      }
+      return
+    }
     if (regionOf(frame) === 'other' && !frame.includes('Settings ·')) {
       throw new Error(`${label}: the MCP page lost the Settings lease`)
     }
@@ -237,17 +246,6 @@ export async function focusFormRow(client: SplitProcessClient, label: string, wh
   throw new Error(`${where}: the form row ${JSON.stringify(label)} was never focused:\n${await frameOf(client)}`)
 }
 
-/** Type one value into the ACTIVE form input and commit it. */
-export async function typeFormValue(client: SplitProcessClient, value: string, label: string): Promise<void> {
-  await client.press('Ctrl+U')
-  await sleep(60)
-  if (value !== '') await client.type(value)
-  await sleep(80)
-  await client.press('Enter')
-  await sleep(150)
-  void label
-}
-
 /** Open the configuration form of the selected row through `key`. */
 export async function openConfigurationForm(client: SplitProcessClient, key: 'e' | 'a', label: string): Promise<void> {
   // Add exists only on the List; Edit exists only on a Detail.
@@ -272,9 +270,4 @@ export async function waitForState(
   timeoutMs = 120_000,
 ): Promise<void> {
   await waitForScreenText(client, `State: ${state}`, `${label} state ${state}`, timeoutMs)
-}
-
-/** Press the page's exact affirmative confirmation key. */
-export async function confirmWith(client: SplitProcessClient, key: 'y' | 'Y' | 's' = 'y'): Promise<void> {
-  await client.press(key)
 }

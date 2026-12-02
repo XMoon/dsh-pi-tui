@@ -214,16 +214,8 @@ async function confirmChoice(
 ): Promise<void> {
   await client.press('Enter')
   const started = Date.now()
-  let retried = false
   for (;;) {
     if (await settled()) return
-    const frame = await frameOf(client)
-    if (!retried && Date.now() - started > 1_500 && frame.includes('Choose value')) {
-      // The first Enter only revealed the native Apply verb on this frame; a
-      // conditional second activation is required for the same painted choice.
-      await client.press('Enter')
-      retried = true
-    }
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: the native choice never settled:\n${await frameOf(client)}`)
     }
@@ -285,18 +277,31 @@ async function scrollDetailTo(client: SplitProcessClient, needle: string, label:
 }
 
 /** The official Plugin Manager List refresh (never the Diagnostics read). */
-/** Dispatch the focused Detail action; a hidden selection is revealed by the
- *  first Enter, so a bounded retry is required until the label really flips. */
-async function activateDetailAction(client: SplitProcessClient, expectedLabel: string, label: string): Promise<void> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+/** Dispatch the ONE selected Detail action after its cursor is really painted. */
+async function activateDetailAction(client: SplitProcessClient, actionLabel: string, expectedLabel: string, label: string): Promise<void> {
+  // The List row Enter opens the Details preview; only a focused Details view
+  // paints the action cursor and admits an action from the keyboard.
+  for (let step = 0; step < 2 && !/Enter action/u.test(actionBarOf(await frameOf(client))); step += 1) {
     await client.press('Enter')
-    const started = Date.now()
-    while (Date.now() - started < 6_000) {
-      if ((await frameOf(client)).includes(expectedLabel)) return
-      await sleep(100)
-    }
+    await sleep(250)
   }
-  throw new Error(`${label}: the Detail action never dispatched; frame=${JSON.stringify((await frameOf(client)).slice(-2500))}`)
+  if (!/Enter action/u.test(actionBarOf(await frameOf(client)))) {
+    throw new Error(`${label}: the Details view never received focus:\n${await frameOf(client)}`)
+  }
+  await scrollDetailTo(client, actionLabel, `${label} action`)
+  const pattern = new RegExp(`^\\s*> ${actionLabel.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}`, 'mu')
+  const selectDeadline = Date.now() + 30_000
+  while (!pattern.test(await frameOf(client))) {
+    if (Date.now() >= selectDeadline) throw new Error(`${label}: the action cursor was never painted on ${JSON.stringify(actionLabel)}:\n${await frameOf(client)}`)
+    await sleep(100)
+  }
+  await client.press('Enter')
+  const started = Date.now()
+  while (Date.now() - started < 30_000) {
+    if ((await frameOf(client)).includes(expectedLabel)) return
+    await sleep(100)
+  }
+  throw new Error(`${label}: the selected Detail action never dispatched; frame=${JSON.stringify((await frameOf(client)).slice(-2500))}`)
 }
 
 async function refreshPluginList(client: SplitProcessClient, label: string): Promise<void> {
@@ -357,6 +362,7 @@ test('installed extension packages apply and dispose through the official loader
     const pidA = clientA.ready.businessPid
     const pidB = clientB.ready.businessPid
     expect(pidA, 'Client A has no business PID').not.toBe(pidB)
+    const clientPids = new Set<number>([pidA, pidB])
 
     // ── 1. Real contributions, distinct Footer and one-shot commands ─────
     for (const [client, label] of [[clientA, 'A'], [clientB, 'B']] as const) {
@@ -378,6 +384,8 @@ test('installed extension packages apply and dispose through the official loader
     }
     expect(sentinelRecords(fixtures.sentinelPath).some(record => record.event === 'tui-apply'
       && record.pid === hostPid), 'the Host applied a Client-local ./tui entry').toBe(false)
+    expect(sentinelRecords(fixtures.sentinelPath).some(record => record.event === 'tui-import'
+      && record.pid === hostPid), 'the Host imported a Client-local ./tui entry').toBe(false)
     expect(sentinelRecords(fixtures.sentinelPath).some(record => record.event === 'tui-apply'
       && record.package === pkgPlain.name), 'the non-opted-in plain package was applied by PiTui').toBe(false)
     await waitForSentinel(fixtures.sentinelPath,
@@ -471,7 +479,7 @@ test('installed extension packages apply and dispose through the official loader
     const disposesBeforeDisable = expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidA)
     await openPluginDetail(clientA, pkgA.name, 'A disable')
     await scrollDetailTo(clientA, 'Disable…', 'A disable action')
-    await activateDetailAction(clientA, 'Enable…', 'A disable')
+    await activateDetailAction(clientA, 'Disable…', 'Enable…', 'A disable')
     await leaveSettings(clientA, 'A after disable')
     try {
       await waitFor(`A disposed its entry after PM disable`, () =>
@@ -493,7 +501,7 @@ test('installed extension packages apply and dispose through the official loader
     const appliesBeforeEnable = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidA)
     await openPluginDetail(clientA, pkgA.name, 'A re-enable')
     await scrollDetailTo(clientA, 'Enable…', 'A enable action')
-    await activateDetailAction(clientA, 'Disable…', 'A re-enable')
+    await activateDetailAction(clientA, 'Enable…', 'Disable…', 'A re-enable')
     await leaveSettings(clientA, 'A after re-enable')
     await waitFor(`A created a NEW fiber after re-enable`, () =>
       Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidA) > appliesBeforeEnable))
@@ -534,6 +542,7 @@ test('installed extension packages apply and dispose through the official loader
       label: 'loader-import-fault', ...dirsFault, extensionFixture: 'import-fault',
     })
     faultImport = importFaultClient
+    clientPids.add(importFaultClient.ready.businessPid)
     await waitForText(importFaultClient, 'R8-B-LIVE', 'import-fault Client B footer')
     expect((await frameOf(importFaultClient)).includes('R8-A-LIVE'), 'the import-fault Client still painted A').toBe(false)
     await openPluginDetail(importFaultClient, pkgA.name, 'import-fault detail')
@@ -552,6 +561,7 @@ test('installed extension packages apply and dispose through the official loader
       label: 'loader-apply-fault', ...dirsFaultApply, extensionFixture: 'apply-fault',
     })
     faultApply = applyFaultClient
+    clientPids.add(applyFaultClient.ready.businessPid)
     await waitForText(applyFaultClient, 'R8-B-LIVE', 'apply-fault Client B footer')
     expect((await frameOf(applyFaultClient)).includes('R8-A-LIVE'), 'the apply-fault Client still painted A').toBe(false)
     await openPluginDetail(applyFaultClient, pkgA.name, 'apply-fault detail')
@@ -570,6 +580,8 @@ test('installed extension packages apply and dispose through the official loader
     // revision in step 6 uses A. Both are the same real mechanism and PID.
     const appliesBeforeHmr = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB)
     const disposesBeforeHmr = expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidB)
+    const importsBeforeHmr = countSentinel(fixtures.sentinelPath, record =>
+      record.event === 'tui-import' && record.package === pkgA.name && record.pid === pidB)
     const revisionBefore = clientB.readRecords()
       .filter(record => record.op === 'startup-stage' && record.stage === 'surface-ready')
       .at(-1)?.revision
@@ -583,6 +595,9 @@ test('installed extension packages apply and dispose through the official loader
       Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB) > appliesBeforeHmr
         && expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidB) > disposesBeforeHmr))
     expect((await clientB.state()).businessPids, 'the HMR replaced the Client business PID').toContain(pidB)
+    expect(countSentinel(fixtures.sentinelPath, record =>
+      record.event === 'tui-import' && record.package === pkgA.name && record.pid === pidB),
+    'the same-bytes HMR imported ./tui again').toBe(importsBeforeHmr)
     const hmrEvents = sentinelRecords(fixtures.sentinelPath)
       .filter(record => record.package === pkgA.name && record.pid === pidB)
     const lastDisposeIndex = hmrEvents.findLastIndex(record => record.event === 'tui-dispose')
@@ -600,6 +615,8 @@ test('installed extension packages apply and dispose through the official loader
     'the HMR revision registered a duplicate command handler').toBe(hmrCommandBefore + 1)
 
     // ── 6. Changed bytes while the current Fiber is live ────────────────
+    const importsBeforeChanged = countSentinel(fixtures.sentinelPath, record =>
+      record.event === 'tui-import' && record.package === pkgA.name && record.pid === pidA)
     const changed = await scene.setExtensionFixtureBytes('changed')
     expect(changed.changed, 'the installed fixture bytes were not replaced').toBe(true)
     expect(changed.path.startsWith(realpathSync(scene.installation.profileDir)),
@@ -641,7 +658,10 @@ test('installed extension packages apply and dispose through the official loader
     await waitFor(`the changed-bytes HMR disposed the old Fiber`, () =>
       Promise.resolve(expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidA) > disposesBeforeChangedHmr))
     expect(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidA),
-      'the changed bytes were imported into the SAME PID revision').toBe(appliesBeforeChangedHmr)
+      'the changed bytes were applied into the SAME PID revision').toBe(appliesBeforeChangedHmr)
+    expect(countSentinel(fixtures.sentinelPath, record =>
+      record.event === 'tui-import' && record.package === pkgA.name && record.pid === pidA),
+    'the changed bytes were imported into the SAME PID revision').toBe(importsBeforeChanged)
     await waitForText(clientA, 'R8-B-LIVE', 'B footer in the new revision')
     await waitForText(clientA, 'R8-DUAL-LIVE', 'Dual footer in the new revision')
     const revisionA = clientA
@@ -658,6 +678,7 @@ test('installed extension packages apply and dispose through the official loader
     const dirsFresh = clientDirectories(scene, 'loader-fresh')
     freshClient = await scene.startClient({ label: 'loader-fresh-client', ...dirsFresh, extensionFixture: 'loader' })
     const pidFresh = freshClient.ready.businessPid
+    clientPids.add(pidFresh)
     expect(pidFresh, 'the fresh Client reused the old business PID').not.toBe(pidOld)
     await waitForText(freshClient, 'R8-A-NEW', 'the fresh PID loading the changed fixture bytes')
     await waitForText(freshClient, 'R8-B-LIVE', 'the fresh PID B footer')
@@ -668,6 +689,9 @@ test('installed extension packages apply and dispose through the official loader
     expect(countSentinel(fixtures.sentinelPath, record => record.event === 'tui-apply'
       && record.package === pkgA.name && record.pid === pidOld), 'the old PID applied the changed bytes')
       .toBe(appliesBeforeChangedHmr)
+    expect(countSentinel(fixtures.sentinelPath, record => record.event === 'tui-import'
+      && record.package === pkgA.name && record.pid === pidOld), 'the old PID imported the changed bytes')
+      .toBe(importsBeforeChanged)
     const freshCmdBefore = countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
       && record.package === pkgA.name && record.pid === pidFresh)
     await freshClient.submit('/r8-a')
@@ -705,6 +729,12 @@ test('installed extension packages apply and dispose through the official loader
     expect(hostAfter.localHost?.hostPid, 'A/fresh exit replaced the Host PID').toBe(hostPid)
     expect(hostAfter.localHost?.instanceId, 'A/fresh exit replaced the Host instance').toBe(hostInstance)
 
+    const allImports = sentinelRecords(fixtures.sentinelPath)
+      .filter(record => record.event === 'tui-import' && typeof record.pid === 'number')
+    expect(allImports.filter(record => !clientPids.has(record.pid as number)),
+      'a non-Client process imported a Client-local ./tui entry').toEqual([])
+    expect(allImports.some(record => record.pid === hostPid),
+      'the Host imported a Client-local ./tui entry').toBe(false)
     await clientB.exitGracefully()
     clientB = undefined
     await scene.stopHost(host)

@@ -112,15 +112,19 @@ function shutdown(reason) {
   if (closing) return
   closing = true
   record('shutdown', { reason })
+  const timeout = setTimeout(() => {
+    record('shutdown-timeout')
+    process.exit(1)
+  }, 5_000)
   server.close(() => {
+    clearTimeout(timeout)
     record('closed')
     process.exit(0)
   })
+  // Drop keep-alive sockets so close() settles on the real owner, never on
+  // the timeout above.
   server.closeIdleConnections()
-  setTimeout(() => {
-    record('shutdown-timeout')
-    process.exit(0)
-  }, 5_000).unref()
+  server.closeAllConnections()
 }
 
 createInterface({ input: process.stdin }).on('line', line => {

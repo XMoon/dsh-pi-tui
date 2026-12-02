@@ -55,6 +55,28 @@ function clientDirectories(scene: SplitProcessScene, label: string): { cwd: stri
   return { cwd, home }
 }
 
+/** Read the Supervisor-owned fixture JSONL log (one record per line). */
+function readRecords(logPath: string): Array<Record<string, any>> {
+  if (!existsSync(logPath)) return []
+  return readFileSync(logPath, 'utf8').split('\n').filter(line => line.trim() !== '')
+    .map(line => JSON.parse(line) as Record<string, any>)
+}
+
+async function waitForRecord(
+  logPath: string,
+  predicate: (record: Record<string, any>) => boolean,
+  label: string,
+  timeoutMs = 60_000,
+): Promise<Record<string, any>> {
+  const started = Date.now()
+  for (;;) {
+    const found = readRecords(logPath).find(predicate)
+    if (found !== undefined) return found
+    if (Date.now() - started >= timeoutMs) throw new Error(`${label}: the expected fixture record was not observed`)
+    await sleep(100)
+  }
+}
+
 async function waitForCondition(label: string, predicate: () => Promise<boolean>, timeoutMs = 120_000): Promise<void> {
   const started = Date.now()
   for (;;) {
@@ -127,7 +149,7 @@ async function saveStdioForm(client: SplitProcessClient, expectedName: string, l
   await waitForSaved(client, label)
 }
 
-test('the settings page persists inherited and user MCP servers through the official CAS with two-client stale winner loser', async () => {
+test('the settings page persists inherited and user MCP servers and refuses a stale two-client save', async () => {
   const scene = await createSplitProcessScene()
   let host: SplitProcessHostHandle | undefined
   let clientA: SplitProcessClient | undefined
@@ -179,19 +201,31 @@ test('the settings page persists inherited and user MCP servers through the offi
 
     await openServerRow(clientA, MCP_PLUGIN, 'plugin')
     await waitForScreenText(clientA, 'Source: Plugin-owned', 'the plugin-owned source')
-    expect((await clientA.text()).includes('Saved configuration: User-added'),
+    await waitForState(clientA, 'Connected', 'the plugin-owned server')
+    await waitForRecord(fixtures.pluginLogPath, record => record.event === 'plugin-initialize',
+      'the plugin-owned server initialize')
+    const pluginFrame = await clientA.text()
+    for (const action of ['Edit [E]', 'Delete [D]', 'Reset [U]']) {
+      expect(pluginFrame, `a plugin-owned server exposes ${action}`).not.toContain(action)
+    }
+    expect(pluginFrame.includes('Saved configuration: User-added'),
       'a plugin registration has no configuration provenance').toBe(false)
-    const userBeforePluginKeys = userMcpConfig(profileDir)
+    const patchPath = settingsDocumentPath(profileDir)
+    const userBeforePluginKeys = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : undefined
     for (const key of ['e', 't', 'd', 'u']) {
       await clientA.press(key)
       await sleep(200)
     }
-    expect(userMcpConfig(profileDir), 'a plugin-owned server triggered a configuration write').toEqual(userBeforePluginKeys)
+    expect(existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : undefined,
+      'a plugin-owned server triggered any configuration write').toBe(userBeforePluginKeys)
     expect((await clientA.text()).includes('Saving configuration'),
       'a plugin-owned server started a configuration write').toBe(false)
 
     // ── 2a. Add the user stdio server through the real form ─────────────
     await backToMcpList(clientA, 'add stdio')
+    const healthyPidsBeforeAdd = new Set(readRecords(fixtures.stdio.logPath)
+      .filter(record => record.event === 'start' && record.mode === 'healthy')
+      .map(record => record.pid))
     await openConfigurationForm(clientA, 'a', 'add stdio')
     await fillStdioIdentity(clientA, fixtures, USER_STDIO)
     await saveStdioForm(clientA, USER_STDIO, 'add stdio')
@@ -200,6 +234,13 @@ test('the settings page persists inherited and user MCP servers through the offi
       await openServerRow(clientA!, USER_STDIO, 'added stdio')
       return (await clientA!.text()).includes('State: Connected')
     })
+    const addedStdioPids = new Set(readRecords(fixtures.stdio.logPath)
+      .filter(record => record.event === 'start' && record.mode === 'healthy'
+        && typeof record.pid === 'number' && !healthyPidsBeforeAdd.has(record.pid))
+      .map(record => record.pid))
+    expect(addedStdioPids.size, 'the added stdio server never started a real process').toBeGreaterThan(0)
+    expect(readRecords(fixtures.stdio.logPath).some(record => record.event === 'initialize'
+      && addedStdioPids.has(record.pid)), 'the added stdio server never initialized').toBe(true)
     const stdioEntry = expectedUserServers(profileDir)[USER_STDIO]
     expect(stdioEntry?.transport, 'the added stdio transport').toBe('stdio')
     expect(stdioEntry?.command, 'the added stdio command').toBe(fixtures.stdio.command)
@@ -226,6 +267,8 @@ test('the settings page persists inherited and user MCP servers through the offi
     await clientA.press('y')
     await waitForSaved(clientA, 'add http')
     expect(expectedUserServers(profileDir)[USER_HTTP]?.url, 'the added HTTP URL').toBe(fixtures.http.url)
+    expect(readRecords(fixtures.http.logPath).some(record => record.event === 'session-open'),
+      'the added HTTP server never opened a real session').toBe(true)
     await waitForCondition('the added HTTP server reaches Connected', async () => {
       await openServerRow(clientA!, USER_HTTP, 'added http')
       return (await clientA!.text()).includes('State: Connected')
@@ -242,7 +285,22 @@ test('the settings page persists inherited and user MCP servers through the offi
     // rewritten by an edit.
     await focusFormRow(clientA, `Arg ${String(beforeEdit.args.length + 1)}`, 'edit appended argument')
     await enterFieldValue(clientA, '--fixture-edited', 'edit appended argument value')
+    const startsBeforeEdit = readRecords(fixtures.stdio.logPath)
+      .filter(record => record.event === 'start' && record.mode === 'healthy').length
     await saveStdioForm(clientA, USER_STDIO, 'edit stdio')
+    await openServerRow(clientA, USER_STDIO, 'edit connected')
+    await waitForState(clientA, 'Connected', 'the edited stdio server')
+    const editedStartDeadline = Date.now() + 30_000
+    let editedStart: Record<string, any> | undefined
+    while (Date.now() < editedStartDeadline) {
+      editedStart = readRecords(fixtures.stdio.logPath)
+        .filter(record => record.event === 'start' && record.mode === 'healthy'
+          && Array.isArray(record.argv) && record.argv.includes('--fixture-edited')).at(-1)
+      if (editedStart !== undefined
+        && readRecords(fixtures.stdio.logPath).filter(record => record.event === 'start' && record.mode === 'healthy').length > startsBeforeEdit) break
+      await sleep(100)
+    }
+    expect(editedStart, 'the edited stdio args never opened a NEW real connection').toBeTruthy()
     const afterEdit = expectedUserServers(profileDir)[USER_STDIO]
     expect(afterEdit.args, 'the edited argument did not reach the USER patch')
       .toEqual([...beforeEdit.args, '--fixture-edited'])
@@ -355,7 +413,18 @@ test('the settings page persists inherited and user MCP servers through the offi
       await sleep(300)
     }
 
+    await openServerRow(clientA, USER_HTTP, 'A recovered discard health')
+    await waitForState(clientA, 'Disabled', 'A recovered discard state')
+    await clientA.press('p')
+    await waitForScreenText(clientA, 'Probe passed', 'A recovered discard probe')
+    await waitForState(clientA, 'Disabled', 'A recovered discard state after probe')
+    const patchBeforeDelete = readFileSync(settingsDocumentPath(profileDir), 'utf8')
+
     // ── 7. Delete both user servers; inherited and plugin stay valid ────
+    await leaveMcpPage(clientA, 'roster before delete')
+    await openMcpPage(clientA, 'roster before delete')
+    const rosterBeforeDelete = Number(/MCP servers \((\d+)\)/u.exec(await clientA.text())?.[1] ?? '0')
+    const httpRecordsBeforeDelete = readRecords(fixtures.http.logPath).length
     for (const name of [USER_STDIO, USER_HTTP]) {
       await openServerRow(clientA, name, `delete ${name}`)
       await clientA.press('d')
@@ -369,6 +438,20 @@ test('the settings page persists inherited and user MCP servers through the offi
     expect(userMcpServerNames(profileDir), 'a deleted user server remains in the USER patch')
       .not.toContain(USER_STDIO)
     expect(userMcpServerNames(profileDir), 'a deleted user server remains in the USER patch')
+      .not.toContain(USER_HTTP)
+    await leaveMcpPage(clientA, 'deleted roster')
+    await openMcpPage(clientA, 'deleted roster')
+    const rosterAfterDelete = Number(/MCP servers \((\d+)\)/u.exec(await clientA.text())?.[1] ?? '0')
+    expect(rosterAfterDelete, 'the manager roster did not drop both deleted servers').toBe(rosterBeforeDelete - 2)
+    await waitForRecord(fixtures.stdio.logPath,
+      record => record.mode === 'healthy' && (record.event === 'eof' || record.event === 'sigterm'),
+      'the deleted stdio connection terminal')
+    await sleep(1_000)
+    expect(readRecords(fixtures.http.logPath).length, 'the deleted HTTP server kept receiving traffic')
+      .toBe(httpRecordsBeforeDelete)
+    expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'), 'the delete did not converge the USER patch')
+      .not.toContain(USER_STDIO)
+    expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'), 'the delete did not converge the USER patch')
       .not.toContain(USER_HTTP)
     await openServerRow(clientA, INHERITED, 'inherited survives')
     await waitForState(clientA, 'Connected', 'the inherited server after user deletes')

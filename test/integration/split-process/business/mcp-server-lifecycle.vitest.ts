@@ -155,12 +155,20 @@ test('the one host MCP manager governs real stdio and streamable HTTP servers th
     await waitForScreenText(client, 'State: Connected', 'the stdio connected state')
 
     // ── stdio Probe: the real fixture answers initialize/tools/list ─────
+    const stdioProbeBefore = readRecords(fixtures.stdio.logPath)
+      .filter(record => record.event === 'initialize' || record.event === 'tools/list').length
     await client.press('p')
     await waitForScreenText(client, 'Probe passed', 'the stdio probe result')
     await waitForScreenText(client, '1 tool', 'the stdio probe tool count')
     const stdioStartsBeforeRestart = readRecords(fixtures.stdio.logPath)
       .filter(record => record.event === 'start' && record.mode === 'healthy')
     expect(stdioStartsBeforeRestart.length, 'the stdio fixture never started a real process').toBeGreaterThan(0)
+    const stdioProbeDeadline = Date.now() + 30_000
+    while (readRecords(fixtures.stdio.logPath)
+      .filter(record => record.event === 'initialize' || record.event === 'tools/list').length <= stdioProbeBefore) {
+      if (Date.now() >= stdioProbeDeadline) throw new Error('the stdio probe issued no new real request')
+      await sleep(100)
+    }
     await waitForRecord(fixtures.stdio.logPath,
       record => record.event === 'tools/list', 'the stdio fixture listed its tools')
     await waitForRecord(fixtures.stdio.logPath,
@@ -188,8 +196,15 @@ test('the one host MCP manager governs real stdio and streamable HTTP servers th
       .filter(record => record.event === 'session-open')
       .map(record => record.sessionId))
     expect(sessionsBefore.size, 'the HTTP fixture opened no real session').toBeGreaterThan(0)
+    const httpProbeBefore = readRecords(fixtures.http.logPath)
+      .filter(record => record.event === 'tools/list').length
     await client.press('p')
     await waitForScreenText(client, 'Probe passed', 'the HTTP probe result')
+    const httpProbeDeadline = Date.now() + 30_000
+    while (readRecords(fixtures.http.logPath).filter(record => record.event === 'tools/list').length <= httpProbeBefore) {
+      if (Date.now() >= httpProbeDeadline) throw new Error('the HTTP probe issued no new real tools/list')
+      await sleep(100)
+    }
     await waitForRecord(fixtures.http.logPath,
       record => record.event === 'tools/list', 'the HTTP fixture listed its tools')
     await client.press('x')
@@ -255,6 +270,7 @@ test('the one host MCP manager governs real stdio and streamable HTTP servers th
 
     // ── Non-closing transport: the official manager must not claim success
     await openServerRow(client, MCP_NONCLOSING, 'nonclosing')
+    await waitForState(client, 'Connected', 'the non-closing transport baseline')
     const nonclosingStart = await waitForRecord(fixtures.stdio.logPath,
       record => record.event === 'start' && record.mode === 'nonclosing',
       'the non-closing fixture process')
@@ -271,6 +287,13 @@ test('the one host MCP manager governs real stdio and streamable HTTP servers th
     // ── Plugin-owned registration: no configuration action, real revoke ──
     await openServerRow(client, MCP_PLUGIN, 'plugin')
     await waitForScreenText(client, 'Source: Plugin-owned', 'the plugin-owned source')
+    await waitForState(client, 'Connected', 'the plugin-owned server')
+    await waitForRecord(fixtures.pluginLogPath, record => record.event === 'plugin-initialize',
+      'the plugin-owned server initialize')
+    const pluginFrame = await client.text()
+    for (const action of ['Edit [E]', 'Delete [D]', 'Reset [U]']) {
+      expect(pluginFrame, `a plugin-owned server exposes ${action}`).not.toContain(action)
+    }
     const userPatch = join(scene.installation.profileDir, 'cordis.patch.yml')
     const userPatchBefore = existsSync(userPatch) ? readFileSync(userPatch, 'utf8') : undefined
     expect((await client.text()).includes('Saved configuration: User-added'),
@@ -317,6 +340,9 @@ test('the one host MCP manager governs real stdio and streamable HTTP servers th
     expect(disabledWeb.stdout, 'the Web disable output').toBe('web=disabled\n')
     expect((await managerRow(scene, host, 'after web')).fiberUid,
       'disabling Web replaced the shared mcp-manager fiber').toBe(beforeWeb.fiberUid)
+    await openServerRow(client, MCP_STDIO, 'stdio after web toggle')
+    await waitForState(client, 'Connected', 'the healthy server after the Web toggle')
+    await leaveMcpPage(client, 'MCP lifecycle after web toggle')
 
     // ── Normal client exit, Host shutdown and every owned child terminal ─
     const stoppedHttp = await scene.stopMcpFixtures()
@@ -327,6 +353,12 @@ test('the one host MCP manager governs real stdio and streamable HTTP servers th
     await scene.stopHost(host)
     host = undefined
     await waitForProcessGone(nonclosingPid, 'the non-cooperative MCP fixture')
+    await waitForRecord(fixtures.stdio.logPath,
+      record => record.event === 'sigterm' || record.event === 'eof',
+      'the healthy stdio helper terminal close')
+    const stdioTerminal = readRecords(fixtures.stdio.logPath)
+      .filter(record => record.mode === 'healthy' && (record.event === 'sigterm' || record.event === 'eof'))
+    expect(stdioTerminal.length, 'the healthy stdio helper never observed its real close').toBeGreaterThan(0)
   } finally {
     if (client !== undefined) {
       await leaveMcpPage(client, 'MCP lifecycle failure teardown').catch(() => undefined)

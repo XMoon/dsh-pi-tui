@@ -4999,6 +4999,17 @@ function runConfigDump(args, label) {
   }
 }
 
+/** Parse the private JSONL log this Supervisor owns. */
+function readMcpFixtureRecords(logPath) {
+  const text = readFileSync(logPath, 'utf8')
+  const records = []
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue
+    records.push(JSON.parse(line))
+  }
+  return records
+}
+
 async function startMcpHttpFixture({ dir, logPath }) {
   const script = join(dir, 'streamable-http.mjs')
   copySceneFixture('test/fixtures/mcp-servers/streamable-http.mjs', script)
@@ -5049,6 +5060,13 @@ async function stopMcpHttpFixture(http) {
     await assertHostGroupGone(handle, 'MCP Streamable HTTP fixture close')
     if (exit.code !== 0 || exit.signal !== null) {
       throw new Error(`the MCP Streamable HTTP fixture did not close normally: ${JSON.stringify(exit)}`)
+    }
+    const records = readMcpFixtureRecords(http.logPath)
+    if (records.some(record => record?.event === 'shutdown-timeout')) {
+      throw new Error('the MCP Streamable HTTP fixture never completed its real close (shutdown-timeout)')
+    }
+    if (!records.some(record => record?.event === 'closed')) {
+      throw new Error('the MCP Streamable HTTP fixture exited without a real closed record')
     }
     handle.finished = true
     handle.terminal = {
@@ -5130,7 +5148,13 @@ async function handlePrepareMcpFixtures(message) {
       workerBirth: receipt.worker?.birth,
     })
   } catch (error) {
-    if (fixtures.http !== undefined) await stopMcpHttpFixture(fixtures.http).catch(() => {})
+    if (fixtures.http !== undefined) {
+      try {
+        await stopMcpHttpFixture(fixtures.http)
+      } catch (stopError) {
+        throw new AggregateError([error, stopError], 'MCP fixture preparation failed and its HTTP helper cleanup also failed')
+      }
+    }
     throw error
   }
   processMcpFixtures = fixtures
@@ -5363,6 +5387,9 @@ async function handleSetExtensionFixtureBytes(message) {
   }
   if (lstatSync(entryReal).isSymbolicLink() || !statSync(entryReal).isFile()) {
     throw new Error('SET_EXTENSION_FIXTURE_BYTES: the installed fixture ./tui entry is not a regular file')
+  }
+  if (statSync(entryReal).nlink !== 1) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the installed fixture ./tui entry is a shared hard link')
   }
   const stagingPath = join(processExtensionFixtures.stagingDir, 'a', 'dist', 'tui.mjs')
   const original = readFileSync(stagingPath)
