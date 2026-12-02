@@ -127,7 +127,7 @@ const PROCESS_AT_TARGETS = new Map([
   }],
   ['acp-carrier-live', {
     file: 'test/integration/split-process/optional/acp-stdio-bridge.vitest.ts',
-    title: 'the public stdio bridge refuses without a relay and exits naturally on client EOF',
+    title: 'the public stdio bridge refuses without a relay and serves the real public bytes',
     project: 'split-process-optional',
   }],
   ['acp-bound-before-ready', {
