@@ -40,7 +40,7 @@ import type {
 } from './owner-access.ts'
 import type { ForkSourcePin, SessionOwnershipCore } from './ownership-core.ts'
 import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope } from './scope.ts'
-import { SessionArchivedAdmissionError } from './archive-admission.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from './archive-admission.ts'
 import type { SessionOwnerRef } from './subject.ts'
 import {
   runTransitionTo,
@@ -281,6 +281,7 @@ export interface FirstSessionActivationAttempt {
  */
 export type SessionForkErrorReason =
   | 'navigation-changed-before-dispatch'
+  | 'archive-refused'
   | 'host-refused'
   | 'adoption-failed'
   | 'fork-failed'
@@ -1837,6 +1838,22 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         kind: 'error' as const,
         text: 'the session changed before fork dispatch',
         reason: 'navigation-changed-before-dispatch' as const,
+        notificationNavigation: before,
+      }
+    }
+    // SB-3: a fork/rewind creates a NEW child Session — it is a new write
+    // intent, not a read-only view. Read the ONE root archive fact in the SAME
+    // synchronous stack as this identity admission and BEFORE claiming an
+    // epoch, pinning the source or dispatching the Host fork: an archived or
+    // unprovable source admits zero Host fork, child publication or owner
+    // mutation. The notification fence is the identity still current now (the
+    // claim's own epoch bump has not happened).
+    const sourceArchive = deps.archiveEligibility(sourceSessionId)
+    if (sourceArchive !== 'current') {
+      return {
+        kind: 'error' as const,
+        text: sessionArchivedAdmissionNotice(new SessionArchivedAdmissionError(sourceSessionId, sourceArchive)),
+        reason: 'archive-refused' as const,
         notificationNavigation: before,
       }
     }

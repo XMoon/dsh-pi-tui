@@ -300,7 +300,11 @@ export type PermissionPresetOutcome =
  * dispatched operation may already have applied to the previous owner.
  */
 export type PermissionPresetResult =
-  | { readonly ownership: 'refused' }
+  /** Nothing was dispatched. `reason` keeps the REAL pre-dispatch refusal:
+   *  `stale` is a moved scope; `archived`/`archive-unknown` are the Client's
+   *  archive admission (a proven archive is never reported as unknown and
+   *  vice versa). */
+  | { readonly ownership: 'refused'; readonly reason: 'stale' | 'archived' | 'archive-unknown' }
   | { readonly ownership: OperationOwnership; readonly outcome: PermissionPresetOutcome }
 
 /**

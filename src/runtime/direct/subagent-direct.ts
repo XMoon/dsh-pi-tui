@@ -245,8 +245,11 @@ export async function submitSubagentPrompt(
     // proven refusal is a known non-dispatch (the draft restores).
     const childArchive = deps.archiveEligibility?.(request.childSessionId) ?? 'current'
     const parentArchive = deps.archiveEligibility?.(request.parentSessionId) ?? 'current'
-    if (childArchive !== 'current' || parentArchive !== 'current') {
-      return { kind: 'rejected', reason: { kind: 'archived' } }
+    const blockingArchive = childArchive !== 'current' ? childArchive : parentArchive
+    if (blockingArchive !== 'current') {
+      // Carry the REAL blocking reason: an unprovable state must not be
+      // reported as a proven archive.
+      return { kind: 'rejected', reason: { kind: 'archived', reason: blockingArchive } }
     }
     // 3. Sample the Client-local request zone ONCE for this follow-up: after
     //    the async canonicalization and the cancellation check, immediately

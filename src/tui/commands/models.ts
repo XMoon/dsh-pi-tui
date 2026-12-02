@@ -16,7 +16,7 @@ import type { TuiApp } from '../../tui-app.ts'
 import type { SessionScope } from '../../app/session/scope.ts'
 import { TransitionInProgressError } from '../../app/session/operation-barrier.ts'
 import { SessionScopeSupersededError } from '../../app/session/scope.ts'
-import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '../../app/session/archive-admission.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice, SESSION_ARCHIVED_NOTICE, SESSION_ARCHIVE_UNKNOWN_NOTICE } from '../../app/session/archive-admission.ts'
 import { isCancellation, runOwned, type OwnedTaskOptions } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type {
@@ -708,6 +708,10 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // error branches keep their existing owner (the Direct command card)
         // and add no second Dock line.
         if (outcome.ownership === 'refused') {
+          // The pre-dispatch refusal carries its REAL reason: an archive
+          // admission refusal must not be reported as a moved Session.
+          if (outcome.reason === 'archived') return { kind: 'error', text: SESSION_ARCHIVED_NOTICE }
+          if (outcome.reason === 'archive-unknown') return { kind: 'error', text: SESSION_ARCHIVE_UNKNOWN_NOTICE }
           return { kind: 'error', text: 'the session changed before the permission preset could be applied — try again' }
         }
         if (outcome.ownership === 'superseded') {
@@ -941,19 +945,6 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           // subject can never drift onto a Session that appeared later.
           const owner = pickerOwner ?? runner.captureSessionScope()
           const ownerCurrent = (): boolean => runner.isSessionScopeCurrent(owner)
-          // SB-3: the preset switch is a targeted Host write; an archived or
-          // unprovable Session refuses it before any dispatch.
-          if (owner.sessionId !== undefined) {
-            const archive = runner.workspaceArchive?.archiveState(owner.sessionId) ?? 'current'
-            if (archive !== 'current') {
-              return {
-                kind: 'rejected',
-                message: archive === 'archived'
-                  ? 'Session archived — resolve or unarchive'
-                  : 'Session archive state is unknown — reopen the Session to continue',
-              }
-            }
-          }
           let dispatched = false
           const superseded = (): { kind: 'superseded'; postDispatch?: boolean } => dispatched
             ? { kind: 'superseded', postDispatch: true }
@@ -997,6 +988,26 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
               return Promise.resolve<OperationResult<{ readonly preset: string }>>({
                 ownership: 'superseded',
                 outcome: { kind: 'cancelled' },
+              })
+            }
+            // SB-3: the preset switch is a targeted Host write, so the archive
+            // fact is re-read INSIDE the transition gate and in the SAME
+            // synchronous stack as the real select dispatch. The gate may wait
+            // behind a transition, during which an exact-scope archive arrives
+            // (Direct especially); a pre-gate read would admit the dispatch to
+            // an archived owner. A refusal is a PROVEN no-dispatch, so it is
+            // not marked dispatched.
+            const archive = runner.workspaceArchive?.archiveState(sessionId) ?? 'current'
+            if (archive !== 'current') {
+              return Promise.resolve<OperationResult<{ readonly preset: string }>>({
+                ownership: 'current',
+                outcome: {
+                  kind: 'rejected',
+                  error: {
+                    code: 'session/archive-admission',
+                    message: sessionArchivedAdmissionNotice(new SessionArchivedAdmissionError(sessionId, archive)),
+                  },
+                },
               })
             }
             dispatched = true

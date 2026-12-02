@@ -167,8 +167,9 @@ export class RemoteSubagentPort implements SubagentPort {
       // before the official Client prompt dispatch.
       const childArchive = this.archiveEligibility(request.childSessionId)
       const parentArchive = this.archiveEligibility(request.parentSessionId)
-      if (childArchive !== 'current' || parentArchive !== 'current') {
-        return { kind: 'rejected', reason: { kind: 'archived' } }
+      const blockingArchive = childArchive !== 'current' ? childArchive : parentArchive
+      if (blockingArchive !== 'current') {
+        return { kind: 'rejected', reason: { kind: 'archived', reason: blockingArchive } }
       }
       // The Client-local request zone is sampled ONCE here: after the async
       // canonicalization and the cancellation check, immediately before the

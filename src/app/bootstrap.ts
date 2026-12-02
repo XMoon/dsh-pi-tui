@@ -3298,14 +3298,27 @@ export function applyRunnerWithRuntime(
     /** SB-3 §2.4: the ONE unresolved-content predicate of the current Session.
      *  It is read synchronously at dispatch and includes the undo-retention
      *  lease and uncommitted forwarded forms, so an archive gesture can never
-     *  strand content that the composer string alone does not show. */
-    const hasUnresolvedCurrentContent = (sessionId: string): boolean =>
-      ownership.currentSessionId() === sessionId
-      && ((surface.composer.mainDraft?.() ?? surface.composer.getDraft()) !== ''
+     *  strand content that the composer string alone does not show.
+     *
+     *  The TEXT side is the MAIN draft OR the visible editor draft: while an
+     *  interactive child viewer owns the editor, `getDraft()` is the CHILD's
+     *  current draft and `mainDraft()` is the parked main A. Reading only one
+     *  of them would call an editing Session "empty" (its own visible child
+     *  draft is local content this Client still carries). A one-shot viewer
+     *  reports the parked main draft through BOTH accessors, so its read-only
+     *  placeholder never becomes content. */
+    const hasUnresolvedCurrentContent = (sessionId: string): boolean => {
+      if (ownership.currentSessionId() !== sessionId) return false
+      const composer = surface.composer
+      const mainDraft = composer.mainDraft?.() ?? composer.getDraft()
+      const editorDraft = composer.getDraft()
+      return mainDraft !== ''
+        || editorDraft !== ''
         || draftImages.values().length > 0
         || draftFiles.values().length > 0
         || submissionRuntime.hasPendingQueueRecall()
-        || surface.hasReloadBlockingInteraction())
+        || surface.hasReloadBlockingInteraction()
+    }
     // SB-3: the ONE archive/unarchive action owner. It is constructed before
     // the command surface so the runner can expose it to the Session Browser,
     // and its content predicate is late-bound to the runner's draft owners
@@ -4179,7 +4192,16 @@ export function applyRunnerWithRuntime(
       releaseArchiveNavigationHold()
     }, { once: true })
     interactionDelivery?.bindArchiveEligibility((sessionId) => workspaceArchive.archiveState(sessionId))
-    const disposeArchiveSubscription = workspaceArchive.subscribe(() => {
+    /**
+     * SB-3 archive/current posture reconciliation. This is the SAME body the
+     * archive subscription runs — NOT a second owner: it consumes the latest
+     * accepted root snapshot for the CURRENT exact owner. It is installed only
+     * after the composer, submission, presentation and interaction owners are
+     * ready (see the post-mount edges below), so a fact accepted during the
+     * startup publication window can never be read through a half-constructed
+     * composer.
+     */
+    const reconcileArchivePosture = (): void => {
       if (cleanedUp || lifecycleController.signal.aborted) return
       const currentId = ownership.currentSessionId()
       if (currentId === undefined) {
@@ -4234,29 +4256,10 @@ export function applyRunnerWithRuntime(
       if (archivePostureNotice === notice) return
       archivePostureNotice = notice
       surface.display.notify(notice, 'info')
-    })
-    lifecycleController.signal.addEventListener('abort', disposeArchiveSubscription, { once: true })
+    }
     const reDriveArchivedDetach = (): void => {
       const currentId = ownership.currentSessionId()
       if (currentId !== undefined) maybeDetachArchived(currentId)
-    }
-    // The held official Question/Approval can end while the Session stays
-    // archived (timed out, aborted or stopped). Its delivery entry is the
-    // settlement edge: once the held Session has no live invocation, release
-    // the presentation hold and re-prove the detach from the CURRENT archive/
-    // content/write facts (never from the empty eligibility list alone).
-    const disposeArchiveEligibilityEdge = interactionDelivery?.subscribeEligibility(() => {
-      const held = archiveNavigationHoldSessionId
-      if (held !== undefined
-        && !interactionDelivery.currentEligibleRequests().some(request => request.sessionId === held)) {
-        releaseArchiveNavigationHold()
-      }
-      // Any official invocation lifecycle change is a settlement edge for an
-      // archived current owner; the detach proof re-reads the live facts.
-      reDriveArchivedDetach()
-    })
-    if (disposeArchiveEligibilityEdge !== undefined) {
-      lifecycleController.signal.addEventListener('abort', disposeArchiveEligibilityEdge, { once: true })
     }
 
     // PR3-A acquisition stage: the SDK renderer's tty lifetime STARTS when the
@@ -6196,11 +6199,46 @@ export function applyRunnerWithRuntime(
     const disposeArchiveDraftEdge = surface.composer.onDraftChange?.(reDriveArchivedDetach)
     const disposeArchiveWriteEdge = submissionRuntime.onClientWriteSettled?.(reDriveArchivedDetach)
     const disposeArchiveInputEdge = surface.onReloadBlockingChanged(reDriveArchivedDetach)
+    // The archive subscription and its interaction-settlement edge are
+    // installed ONLY now that the composer/submission/presentation owners
+    // exist and the re-drive edges above are bound. `WorkspaceArchiveObservation`
+    // keeps the accepted root fact itself; it does not replay snapshots, so the
+    // SAME reconciliation runs once immediately against the latest accepted
+    // fact. Without this, a Session archived between the startup publication
+    // and the subscription install would never receive its initial
+    // notice/hold/detach (no further frame would arrive).
+    const disposeArchiveSubscription = workspaceArchive.subscribe(reconcileArchivePosture)
+    // The held official Question/Approval can end while the Session stays
+    // archived (timed out, aborted or stopped). Its delivery entry is the
+    // settlement edge: once the held Session has no live invocation, release
+    // the presentation hold and re-prove the detach from the CURRENT archive/
+    // content/write facts (never from the empty eligibility list alone).
+    const disposeArchiveEligibilityEdge = interactionDelivery?.subscribeEligibility(() => {
+      const held = archiveNavigationHoldSessionId
+      if (held !== undefined
+        && !interactionDelivery.currentEligibleRequests().some(request => request.sessionId === held)) {
+        releaseArchiveNavigationHold()
+      }
+      // Any official invocation lifecycle change is a settlement edge for an
+      // archived current owner; the detach proof re-reads the live facts.
+      reDriveArchivedDetach()
+    })
+    // A real owner replacement invalidates the stale posture/hold: reconcile
+    // the KNOWN state of the new exact owner instead of leaving the old
+    // notice to describe it. Scope invalidation is the ONE existing edge.
+    const disposeArchiveScopeEdge = ownership.subscribeScopeInvalidation(() => {
+      archivePostureNotice = undefined
+      reconcileArchivePosture()
+    })
     lifecycleController.signal.addEventListener('abort', () => {
       disposeArchiveDraftEdge?.()
       disposeArchiveWriteEdge?.()
       disposeArchiveInputEdge()
+      disposeArchiveSubscription()
+      disposeArchiveEligibilityEdge?.()
+      disposeArchiveScopeEdge()
     }, { once: true })
+    reconcileArchivePosture()
     // Split-Client only: the modal-safe Alt+W entry. It commits the root
     // presentation-only hold, withdraws the local modal seat, then opens the
     // EXISTING registered `/sessions` Browser through the SAME command action.

@@ -1780,12 +1780,19 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
        * preset applies. */
       get effectivePresetId() { return deps.presets.pending() ?? deps.presets.launch },
       applyPermissionPreset: async (scope, presetId, presetSignal) => {
-        // A stale scope BEFORE the dispatch proves nothing ran: report `refused`.
-        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const }
+        // A stale scope BEFORE the dispatch proves nothing ran: report `refused`
+        // with the REAL stale reason.
+        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const, reason: 'stale' as const }
         // SB-3: an archived/unprovable Session admits NO targeted Host write,
-        // even though this bypasses the ordinary writer barrier.
-        if ((deps.archiveEligibility?.(scope.sessionId) ?? 'current') !== 'current') {
-          return { ownership: 'refused' as const }
+        // even though this bypasses the ordinary writer barrier. Preserve the
+        // real archive view: a proven archive and an unprovable state are
+        // distinct refusals, never one generic "session changed" claim.
+        const archive = deps.archiveEligibility?.(scope.sessionId) ?? 'current'
+        if (archive !== 'current') {
+          return {
+            ownership: 'refused' as const,
+            reason: archive === 'archived' ? 'archived' as const : 'archive-unknown' as const,
+          }
         }
         // PR5 v2 §1D: NO Direct-Agent prerequisite — the permission preset
         // apply is transport-neutral (ConfigPort → the official
@@ -1806,13 +1813,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         return { ownership: 'current' as const, outcome }
       },
       setSessionApprovalPolicy: async (scope, value, signal) => {
-        // SB-3: same bypass admission as the permission preset.
-        if ((deps.archiveEligibility?.(scope.sessionId) ?? 'current') !== 'current') {
-          return {
-            ownership: 'current' as const,
-            outcome: { kind: 'refused' as const, reason: 'archive-ineligible' as const },
-          }
-        }
         // M6-1 F8: the transport-neutral exact-Session approval write. A stale
         // scope BEFORE the dispatch proves nothing ran (`superseded`); a
         // dispatched write keeps whatever the port settled even when the
@@ -1821,6 +1821,19 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         // Remote session reaches the SAME semantic through
         // `piTuiSessionPolicy/setApproval`.
         if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'superseded' as const, outcome: undefined }
+        // SB-3: the same bypass admission as the permission preset, AFTER the
+        // original scope check. The real archive view is preserved: a proven
+        // archive and an unprovable state are distinct refusals.
+        const archive = deps.archiveEligibility?.(scope.sessionId) ?? 'current'
+        if (archive !== 'current') {
+          return {
+            ownership: 'current' as const,
+            outcome: {
+              kind: 'refused' as const,
+              reason: archive === 'archived' ? 'archived' as const : 'archive-unknown' as const,
+            },
+          }
+        }
         const outcome = await deps.backend.sessionPolicy.setApproval(
           scope.sessionId,
           value,
