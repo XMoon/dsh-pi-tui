@@ -2651,7 +2651,8 @@ try {
   }
   if (at === 'acp-bound-before-ready' || at === 'acp-carrier-live') {
     const notedReceipt = await waitUntil(() => {
-      const current = latestProcessReceipt(tmpBase, runId)
+      const current = latestProcessReceipt(tmpBase, runId, value =>
+        processNote(value, 'process-probe-hold', at) !== undefined)
       if (processNote(current, 'process-probe-hold', at) === undefined) return undefined
       const events = (current.notes ?? []).map(entry => entry?.event)
       if (!events.includes('acp-endpoint-reclaimed')) return undefined

@@ -29,6 +29,22 @@ function statusFields(stdout: string): Record<string, string> {
   return fields
 }
 
+function expectStrictNegatives(facts: AcpControlNegativesFacts, state: 'enabled' | 'disabled'): void {
+  expect(facts.ownerStatus).toBe(200)
+  expect(facts.ownerState).toBe(state)
+  expect(facts.ownerCacheControl).toBe('no-store')
+  expect(facts.anonymousGet).toBe(401)
+  expect(facts.anonymousControl).toBe(401)
+  expect(facts.forgedGet).toBe(401)
+  expect(facts.forgedControl).toBe(401)
+  expect(facts.wrongInstance).toBe(409)
+  expect(facts.unknownOp).toBe(400)
+  expect(facts.extraField).toBe(400)
+  expect(facts.oversize).toBe(400)
+  expect(facts.wrongMethod).toBe(404)
+  expect(facts.stateAfter).toBe(state)
+}
+
 function expectNoSecretOutput(text: string): void {
   expect(text).not.toMatch(/\/private\/|\/var\/|\/tmp\/|token|Cookie|connect/i)
   expect(text).not.toContain('acp-socket=')
@@ -56,8 +72,11 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     expect(stopped.exit).toEqual({ code: 0, signal: null })
     expect(statusFields(stopped.stdout)).toMatchObject({ host: 'stopped' })
     expect(stopped.scope.liveHosts).toEqual([])
+    expect(stopped.scope.liveClients).toEqual([])
     expect(stopped.scope.registry).toBe('absent')
     expect(stopped.scope.launch).toBe('absent')
+    expect(stopped.scope.hostSeatHeld).toBe(false)
+    expect(stopped.scope.adminSeatHeld).toBe(false)
     expect(await scene.sessionIds()).toEqual([])
 
     for (const verb of ['status', 'enable', 'disable'] as const) {
@@ -102,20 +121,8 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     // Signed Owner Cookie and the real ACP routes: read/control negatives must
     // not leak a Cookie/path and must not change the Off listener.
     const negatives: AcpControlNegativesFacts = await scene.acpControlNegatives()
-    expect(negatives.ownerStatus).toBe(200)
-    expect(negatives.ownerState).toBe('disabled')
+    expectStrictNegatives(negatives, 'disabled')
     expect(negatives.ownerInstanceId).toBe(startedInstanceId)
-    expect(negatives.ownerCacheControl).toBe('no-store')
-    expect(negatives.anonymousGet).toBe(401)
-    expect(negatives.anonymousControl).toBe(401)
-    expect(negatives.forgedGet).toBe(401)
-    expect(negatives.forgedControl).toBe(401)
-    expect(negatives.wrongInstance).toBe(409)
-    expect(negatives.unknownOp).toBe(400)
-    expect(negatives.extraField).toBe(400)
-    expect(negatives.oversize).toBe(400)
-    expect(negatives.wrongMethod).toBe(404)
-    expect(negatives.stateAfter).toBe('disabled')
     expect((await scene.acpEndpointFacts()).socket.present).toBe(false)
 
     // Public enable: exact single-line stdout, real socket, same Host.
@@ -143,6 +150,13 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     const first = await openInitialized(scene)
     liveCarrier = first.carrier
     expect((await first.carrier.facts()).relayPid).toBeTypeOf('number')
+
+    // The same strict Owner-only negatives while Enabled must not admit a
+    // foreign/forged/oversize request or disturb the live peer/endpoint.
+    const enabledNegatives = await scene.acpControlNegatives()
+    expectStrictNegatives(enabledNegatives, 'enabled')
+    expect(enabledNegatives.ownerInstanceId).toBe(startedInstanceId)
+    expect((await scene.acpEndpointFacts()).socket.present).toBe(true)
 
     // A real disable while the public peer stays connected must close the
     // natural public parent as EXT_HOST_DISCONNECTED, not hang or leak.
