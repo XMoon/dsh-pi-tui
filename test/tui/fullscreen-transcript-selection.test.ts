@@ -11,7 +11,9 @@ import { afterEach, test } from 'node:test'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { Container, ScrollView, Text, TuiAltScreen } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
+import { FocusLivePaddingComponent } from '../../src/tui/components/transcript-leaves.ts'
 import { TranscriptFolder } from '../../src/transcript.ts'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -511,4 +513,156 @@ test('a fresh fullscreen session starts a fresh logical selection', async () => 
   await vt.waitForRender()
   await dragTranscript(vt)
   assert.deepEqual(copied, ['alpha beta', 'alpha beta'])
+})
+
+test('fullscreen selection copies search match text without the file and line gutters', async () => {
+  const vt = new VirtualTerminal(72, 30)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    workspaceRoot: '/ws',
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+    present: {
+      call: () => undefined,
+      result: () => ({
+        card: 'search',
+        shape: 'matches',
+        files: [{ path: '/ws/src/foo.ts', matches: [{ lineNumber: 12, line: 'const a = 1' }] }],
+        truncated: true,
+        total: 42,
+      }),
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'grep',
+    args: '{"pattern":"const","path":"/ws/src"}',
+    result: '12: const a = 1', status: 'ok', resultBlocks: [],
+  }])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('const a = 1')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('const a = 1'), text)
+  assert.ok(!text.includes('12 │'), text)
+  assert.ok(!text.includes('src/foo.ts'), text)
+})
+
+test('fullscreen selection copies a local shell card command and body', async () => {
+  const vt = new VirtualTerminal(64, 30)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([{
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: 'echo alpha', result: 'alpha\n[exit 0]', status: 'ok',
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('echo alpha')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const folded = copied[0] ?? ''
+  assert.ok(folded.includes('echo alpha'), folded)
+  assert.ok(!folded.includes('$ echo alpha'), folded)
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.trim() === 'alpha'), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 2, vt.getViewport().join('\n'))
+  assert.ok((copied[1] ?? '').includes('alpha'), copied[1])
+})
+
+test('fullscreen selection keeps raw diff markers and file headers', async () => {
+  const vt = new VirtualTerminal(64, 30)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'apply_patch',
+    args: '{}',
+    result: 'diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new',
+    status: 'ok',
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('+new')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('diff --git a/x b/x'), text)
+  assert.ok(text.includes('-old') && text.includes('+new'), text)
+})
+
+test('fullscreen selection copies a pending steer without its status chrome', async () => {
+  const vt = new VirtualTerminal(64, 28)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([{ kind: 'assistant', turn: 0, text: 'working' }])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  app.setPendingInputPresentation({
+    queued: [],
+    tail: [{ kind: 'user', row: { id: 'p1', text: 'pending steer text', status: 'steering', foldableText: true } }],
+    running: true,
+  })
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('pending steer text')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('pending steer text'), text)
+  assert.ok(!text.includes('steering…'), text)
+})
+
+test('Focus live padding rows never add fake blank lines to a logical copy', async () => {
+  const vt = new VirtualTerminal(24, 8)
+  const copied: string[] = []
+  const tui = new TuiAltScreen(vt, false, undefined, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  try {
+    const root = new Container()
+    root.addChild(new FocusLivePaddingComponent(() => 3, () => true))
+    root.addChild(new Text('body text', 0, 0))
+    tui.setLayoutRoot(new ScrollView(root, { primary: true, selectionCopy: 'logical' }))
+    tui.start()
+    await vt.waitForRender()
+    vt.sendInput('\x1b[<0;1;1M')
+    vt.sendInput('\x1b[<32;20;4M')
+    vt.sendInput('\x1b[<0;20;4m')
+    await vt.waitForRender()
+    assert.deepEqual(copied, ['body text'])
+  } finally {
+    tui.stop()
+  }
 })

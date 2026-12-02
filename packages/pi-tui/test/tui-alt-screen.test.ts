@@ -5352,6 +5352,44 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 		}
 	});
 
+	it("keeps a non-opt-in ScrollView physical while the opted-in transcript copies logical text", async () => {
+		const legacyTerminal = new VirtualTerminal(12, 6);
+		const legacyCopied: string[] = [];
+		const legacy = new TuiAltScreen(legacyTerminal, false, undefined, {
+			copySelection: async text => {
+				legacyCopied.push(text);
+				return true;
+			},
+		});
+		const logicalTerminal = new VirtualTerminal(12, 6);
+		const logicalCopied: string[] = [];
+		const logical = new TuiAltScreen(logicalTerminal, false, undefined, {
+			copySelection: async text => {
+				logicalCopied.push(text);
+				return true;
+			},
+		});
+		try {
+			legacy.setLayoutRoot(new ScrollView(new Text("alpha beta gamma", 0, 0)));
+			logical.setLayoutRoot(new ScrollView(new Text("alpha beta gamma", 0, 0), { selectionCopy: "logical" }));
+			legacy.start();
+			logical.start();
+			await legacyTerminal.waitForRender();
+			await logicalTerminal.waitForRender();
+			for (const terminal of [legacyTerminal, logicalTerminal]) {
+				terminal.sendInput("\x1b[<0;1;1M");
+				terminal.sendInput("\x1b[<32;10;2M");
+				terminal.sendInput("\x1b[<0;10;2m");
+				await terminal.waitForRender();
+			}
+			assert.deepEqual(legacyCopied, ["alpha beta\ngamma"]);
+			assert.deepEqual(logicalCopied, ["alpha beta gamma"]);
+		} finally {
+			legacy.stop();
+			logical.stop();
+		}
+	});
+
 	it("does not copy a blockquote border that is nested inside a list item", async () => {
 		const terminal = new VirtualTerminal(30, 6);
 		const copied: string[] = [];
