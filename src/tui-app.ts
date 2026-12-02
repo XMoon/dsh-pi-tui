@@ -67,6 +67,7 @@ import {
 } from '@xmoon76/pi-tui'
 import {
   layoutSelectionRowsForText,
+  legacySelectionRowsForText,
   prefixedSelectionRows,
 } from './tui/components/transcript/selection-provenance.ts'
 import {
@@ -22729,7 +22730,7 @@ export class TuiApp {
             width,
             '…',
           )
-          row.addChild(new Text(foldedContext, 0, 0, undefined, layoutSelectionRowsForText(foldedContext)))
+          row.addChild(new Text(foldedContext, 0, 0, undefined, legacySelectionRowsForText(foldedContext)))
         }
         return row
       }
@@ -23345,8 +23346,13 @@ export class TuiApp {
           const body = block.type === 'text' ? block.text : this.blockDisplayText(block)
           const bodyLines: string[] = []
           const bodyMetadata: RowSelectionMeta[] = []
-          for (const line of sanitizeDisplayText(body).split('\n')) {
-            const wrapped = wrapTextWithAnsiWithSelection(line, contentWidth)
+          let carryJoin = ''
+          const logicalLines = sanitizeDisplayText(body).split('\n')
+          for (let lineIndex = 0; lineIndex < logicalLines.length; lineIndex++) {
+            const line = logicalLines[lineIndex]!
+            const initialJoin = lineIndex === 0 ? undefined : (carryJoin === '' ? '\n' : `${carryJoin}\n`)
+            const wrapped = wrapTextWithAnsiWithSelection(line, contentWidth, undefined, initialJoin)
+            carryJoin = wrapped.carryJoin
             for (let wrappedIndex = 0; wrappedIndex < wrapped.lines.length; wrappedIndex++) {
               const trace = wrapped.selection[wrappedIndex]!
               const bodyRow = `${bodyPrefix}${color.textDim(wrapped.lines[wrappedIndex]!)}`

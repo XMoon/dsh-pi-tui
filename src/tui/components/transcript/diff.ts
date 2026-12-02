@@ -99,7 +99,8 @@ export interface DiffViewOptions {
  */
 export interface DiffViewRow {
   readonly line: string
-  /** Chrome rows (hunk header, elision, truncation footer) are not copyable body rows. */
+  /** Body rows plus visible hunk/elision/truncation text are content; only
+   * true layout rows are excluded. */
   readonly kind: 'content' | 'layout'
   /** UI-only prefix of a body row: the anchored line-number gutter plus the two-cell diff sign. */
   readonly prefixWidth: number
@@ -153,7 +154,7 @@ export function renderDiffViewRows(diffs: readonly DiffInput[], cwd?: string, op
     // A no-op hunk has no body rows to consume or hide, so it must not turn
     // an exactly-full budget into a false truncation marker.
     if (locals.length === 0) {
-      if (headerMode !== 'none') push(header, 'layout')
+      if (headerMode !== 'none') push(header, 'content')
       continue
     }
     // Keep later hunk headers from defeating the global folded body budget.
@@ -166,7 +167,7 @@ export function renderDiffViewRows(diffs: readonly DiffInput[], cwd?: string, op
     const elideIndent = anchored ? '     ' : ''
     lastElideIndent = elideIndent
     sawHunk = true
-    if (headerMode !== 'none') push(header, 'layout')
+    if (headerMode !== 'none') push(header, 'content')
 
     for (const [index, local] of locals.entries()) {
       if (index > 0 && local.gapBefore > 0) {
@@ -175,7 +176,7 @@ export function renderDiffViewRows(diffs: readonly DiffInput[], cwd?: string, op
           break outer
         }
         const gap = local.gapBefore
-        push(color.diffMeta(`${elideIndent}… ${gap} unchanged line${gap > 1 ? 's' : ''} …`), 'layout')
+        push(color.diffMeta(`${elideIndent}… ${gap} unchanged line${gap > 1 ? 's' : ''} …`), 'content')
         body++
       }
       // Emit rows one at a time; allow mid-hunk truncation so a single huge
@@ -200,7 +201,7 @@ export function renderDiffViewRows(diffs: readonly DiffInput[], cwd?: string, op
       hidden > 0
         ? `${lastElideIndent}… ${hidden} more change${hidden > 1 ? 's' : ''} hidden (${hint})`
         : `${lastElideIndent}… more diff lines hidden (${hint})`,
-    ), 'layout')
+    ), 'content')
   }
   return out
 }

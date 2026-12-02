@@ -109,7 +109,6 @@ export class Text implements Component {
 		for (let index = 0; index < wrap.lines.length; index++) {
 			const line = wrap.lines[index]!;
 			const trace = wrap.selection[index]!;
-			const sourceRow = this.selectionSourceRows?.[trace.sourceLine];
 			const row = this.paddingY + contentLines.length;
 			// Every ordinary Text output is owned by THIS Text and its final
 			// output row; the source row only supplies spans and the exact join.

@@ -292,22 +292,6 @@ export interface TuiAltScreenOptions {
 }
 
 /** Alternate-screen TUI with a scrollable, application-owned viewport. */
-/** The OSC 8 destinations embedded in one rendered row. A repaint that keeps
- * the visible label but changes the target is a different occurrence. */
-function hyperlinkSignature(text: string): string {
-	const links: string[] = [];
-	for (let index = 0; index < text.length;) {
-		const ansi = extractAnsiCode(text, index);
-		if (ansi) {
-			if (ansi.code.startsWith("\x1b]8;")) links.push(ansi.code);
-			index += ansi.length;
-			continue;
-		}
-		index += 1;
-	}
-	return links.join("");
-}
-
 export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	readonly mode = "fullscreen" as const;
 	readonly [VIEWPORT_TUI] = true as const;
@@ -2142,7 +2126,15 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const logicalStale = this.selectionLogicalOrigin !== undefined
 				&& this.selectionAnchor.scrollView?.selectionCopy === "logical"
 				&& !this.isLogicalSelectionCurrent({ start: this.selectionAnchor, end: this.selectionAnchor });
-			const clickedUrl = isClick && !logicalStale ? this.pressedUrl : undefined;
+			const releaseCellUrl = isClick
+				? getOsc8LinkAtColumn(
+						this.previousScreen[Math.max(0, Math.min(this.terminal.rows - 1, event.y))] ?? "",
+						Math.max(0, Math.min(this.terminal.columns - 1, event.x)),
+					)
+				: undefined;
+			const clickedUrl = isClick && !logicalStale && releaseCellUrl === this.pressedUrl
+				? this.pressedUrl
+				: undefined;
 			this.pressedUrl = undefined;
 			if (clickedUrl && this.openUrl) {
 				this.clearTextSelection();
@@ -2353,7 +2345,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const after = current[row];
 			if (before === undefined || after === undefined) return false;
 			if (stripTerminalSequences(before) !== stripTerminalSequences(after)) return false;
-			if (hyperlinkSignature(before) !== hyperlinkSignature(after)) return false;
 			const beforeMeta = originMetadata?.[row];
 			const afterMeta = currentMetadata?.[row];
 			// Without provenance on a selected row the occurrence identity is not
@@ -2392,24 +2383,20 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		let text = "";
 		let emitted = false;
 		let lastRow = -2;
-		let lastWasBlank = false;
 		let lastWasContent = false;
+		let leadingBlanks = 0;
 		for (let row = selection.start.row; row <= selection.end.row; row++) {
 			const line = lines[row] ?? "";
 			const meta = metadata[row];
-			// A trusted SIXEL/Kitty anchor is a device command, never text: keep
-			// the historical skip/blank contract without parsing its cells.
+			// A trusted SIXEL/Kitty anchor is a device command, never text. It
+			// breaks a soft join; a selected endpoint image alone adds no separator.
 			if (this.isRenderableImageLine(line)) {
-				if (emitted) text += "\n";
 				lastRow = -2;
-				lastWasBlank = false;
+				lastWasContent = false;
 				continue;
 			}
 			if (meta !== undefined && meta.kind === "layout") {
-				// Layout rows never become text and break a soft join between the
-				// surrounding body rows.
 				lastRow = -2;
-				lastWasBlank = false;
 				lastWasContent = false;
 				continue;
 			}
@@ -2420,26 +2407,36 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				).trimEnd();
 				const legacyText = columns.start === 0 ? sliced.replace(/^ {1,3}/, "") : sliced;
 				if (legacyText.length === 0) {
-					// A physical blank legacy row keeps its hard-line meaning; an
-					// unselected padding-only row does not create a separator.
-					if (emitted) text += "\n";
-					lastRow = row;
-					lastWasBlank = true;
-					lastWasContent = false;
+					const physicalBlank = stripTerminalSequences(line).trim().length === 0;
+					if (physicalBlank) {
+						if (emitted) text += "\n";
+						else leadingBlanks += 1;
+						lastRow = row;
+						lastWasContent = false;
+					} else {
+						// The selection only crossed excluded columns of a real row:
+						// no separator, but the next content is not a soft neighbor.
+						lastRow = -2;
+								lastWasContent = false;
+					}
 					continue;
 				}
-				if (emitted) text += "\n";
+				if (!emitted && leadingBlanks > 0) {
+					text += "\n".repeat(leadingBlanks);
+					leadingBlanks = 0;
+				} else if (emitted) {
+					text += "\n";
+				}
 				text += legacyText;
 				emitted = true;
 				lastRow = row;
-				lastWasBlank = false;
 				lastWasContent = false;
 				continue;
 			}
 			if (meta.kind === "blank") {
 				if (emitted) text += "\n";
+				else leadingBlanks += 1;
 				lastRow = row;
-				lastWasBlank = true;
 				lastWasContent = false;
 				continue;
 			}
@@ -2452,14 +2449,16 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				rowText += stripTerminalSequences(sliceByColumn(line, start, end - start, true));
 			}
 			if (rowText.length === 0) {
-				// The selection only crossed excluded cells of a content row: no
-				// text and no newline, but the soft boundary is broken.
+				// Only excluded/empty cells were selected: no text and no newline,
+				// but the next content is no longer a soft neighbor.
 				lastRow = -2;
-				lastWasBlank = false;
 				lastWasContent = false;
 				continue;
 			}
-			if (emitted) {
+			if (!emitted && leadingBlanks > 0) {
+				text += "\n".repeat(leadingBlanks);
+				leadingBlanks = 0;
+			} else if (emitted) {
 				if (lastRow === row - 1 && lastWasContent && meta.joinBefore !== undefined) {
 					text += meta.joinBefore;
 				} else {
@@ -2471,7 +2470,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			text += rowText;
 			emitted = true;
 			lastRow = row;
-			lastWasBlank = false;
 			lastWasContent = true;
 		}
 		return text.length > 0 ? text : undefined;

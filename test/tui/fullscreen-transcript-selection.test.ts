@@ -11,7 +11,7 @@ import { afterEach, test } from 'node:test'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { type Component, Container, ScrollView, Text, TuiAltScreen } from '@xmoon76/pi-tui'
+import { type Component, Container, resetCapabilitiesCache, ScrollView, setCapabilities, Text, TuiAltScreen } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { FocusLivePaddingComponent } from '../../src/tui/components/transcript-leaves.ts'
 import { VisualAssistantBody } from '../../src/tui/components/transcript/visual-assistant-body.ts'
@@ -666,6 +666,7 @@ test('Focus live padding rows never add fake blank lines to a logical copy', asy
     assert.deepEqual(copied, ['body text'])
   } finally {
     tui.stop()
+    resetCapabilitiesCache()
   }
 })
 
@@ -812,4 +813,117 @@ test('an opaque VisualAssistant child keeps its visible text as a legacy row', a
   } finally {
     tui.stop()
   }
+})
+
+test('fullscreen selection carries context whitespace and Unicode across a line', async () => {
+  const vt = new VirtualTerminal(16, 24)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{ kind: 'system', turn: 0, text: 'abcdefghijk  \nxyz', context: true }])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('abcdefghijk')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  assert.ok((copied[0] ?? '').includes('abcdefghijk  \nxyz'), copied[0])
+})
+
+test('fullscreen selection copies a labeled folded Context summary', async () => {
+  const vt = new VirtualTerminal(64, 24)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([{
+    kind: 'system', turn: 0, text: 'payload body', label: 'Background job',
+    summary: 'the summary', icon: 'context-notice', context: true,
+    contextPresentation: { form: 'notice', sourceKind: 'subagent-settled', role: 'inject' },
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('the summary')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  assert.ok((copied[0] ?? '').includes('the summary'), copied[0])
+})
+
+test('an SVG thumbnail text fallback stays copyable', async () => {
+  setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: false })
+  const { SvgThumbnail } = await import('../../src/tui/components/media/svg-thumbnail.ts')
+  const thumbnail = new SvgThumbnail(
+    'digest',
+    '<svg/>',
+    320,
+    {
+      get: () => ({ state: 'loading' }),
+      load: () => {},
+      subscribe: () => () => {},
+    } as never,
+    { fallbackColor: text => text },
+    () => {},
+    undefined,
+    undefined,
+    'kitty',
+  )
+  const vt = new VirtualTerminal(40, 8)
+  const copied: string[] = []
+  const tui = new TuiAltScreen(vt, false, undefined, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  try {
+    tui.setLayoutRoot(new ScrollView(thumbnail, { primary: true, selectionCopy: 'logical' }))
+    tui.start()
+    await vt.waitForRender()
+    assert.ok(vt.getViewport().some(line => line.includes('Rendering SVG')), vt.getViewport().join('\n'))
+    vt.sendInput('\x1b[<0;1;1M')
+    vt.sendInput('\x1b[<32;35;1M')
+    vt.sendInput('\x1b[<0;35;1m')
+    await vt.waitForRender()
+    assert.deepEqual(copied, ['Rendering SVG image…'])
+    thumbnail.dispose()
+  } finally {
+    tui.stop()
+  }
+})
+
+test('fullscreen selection keeps a folded diff visible truncation hint', async () => {
+  const vt = new VirtualTerminal(64, 30)
+  const copied: string[] = []
+  const oldText = Array.from({ length: 20 }, (_, index) => `line ${index}`).join('\n')
+  const newText = Array.from({ length: 20 }, (_, index) => `changed ${index}`).join('\n')
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'edit',
+    args: JSON.stringify({ file_path: 'x.ts', old_string: oldText, new_string: newText }),
+    result: 'ok', status: 'ok',
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('more changes hidden')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  assert.ok((copied[0] ?? '').includes('more changes hidden'), copied[0])
 })

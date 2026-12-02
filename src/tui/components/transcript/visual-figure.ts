@@ -325,9 +325,19 @@ export class VisualFigureComponent implements Component {
           : { ...row, owner: this, row: index },
       )
     }
-    // The thumbnail/raster and the action row are presentation chrome, never
-    // Assistant text.
-    for (let index = lines.length; index < rendered.length; index++) {
+    // The thumbnail owns its own rows: readable text fallbacks stay content;
+    // pixel/protocol/spacer rows stay layout. The action row is chrome.
+    const thumbnailMetadata = getSelectionRowMetadata(thumbnailRows)
+    for (let index = 0; index < thumbnailRows.length; index++) {
+      const row = thumbnailMetadata?.[index]
+      const outputRow = lines.length + index
+      metadata.push(
+        row === undefined
+          ? { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: outputRow }
+          : { ...row, owner: this, row: outputRow },
+      )
+    }
+    for (let index = lines.length + thumbnailRows.length; index < rendered.length; index++) {
       metadata.push({ kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index })
     }
     bindSelectionRowMetadata(rendered, metadata)

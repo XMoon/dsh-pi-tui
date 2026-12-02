@@ -495,13 +495,10 @@ export class UserBubbleComponent implements Component {
   private compactWindow(
     child: string[],
     inner: number,
-  ): { rows: string[]; source: number[] } {
+  ): { rows: string[]; source?: readonly number[] } {
     this.lastCompactMarkerRow = undefined
     this.lastCollapseEligible = false
-    const identity = (): { rows: string[]; source: number[] } => ({
-      rows: child,
-      source: child.map((_line, index) => index),
-    })
+    const identity = (): { rows: string[]; source?: readonly number[] } => ({ rows: child })
     const options = this.compactOptions
     if (options === undefined) return identity()
     // The SAME shared window the relay Context row uses: decide and slice on
@@ -522,7 +519,7 @@ export class UserBubbleComponent implements Component {
     }
     this.lastCompactMarkerRow = window.markerRow
     if (window.markerRow === undefined) return identity()
-    return { rows: [...window.rows], source: [...(window.sourceIndices ?? window.rows.map((_row, index) => index))] }
+    return { rows: [...window.rows], source: window.sourceIndices }
   }
 }
 

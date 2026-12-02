@@ -288,3 +288,14 @@ test('an anchored gutter wider than four digits is measured from its actual pref
     assert.ok(row.prefixWidth === 8, `10000-line gutter must be 7 cells plus the 2-cell sign: ${row.prefixWidth}`)
   }
 })
+
+test('visible diff elision and truncation markers stay content rows', () => {
+  const oldText = Array.from({ length: 50 }, (_, i) => `old ${i}`).join('\n')
+  const newText = Array.from({ length: 50 }, (_, i) => i === 5 || i === 40 ? `changed ${i}` : `old ${i}`).join('\n')
+  const diffs = [{ path: 'f.ts', oldText, newText }]
+  const rows = renderDiffViewRows(diffs, '/ws', { maxLines: 30 })
+  assert.ok(rows.some(row => row.kind === 'content' && row.line.includes('unchanged')), 'visible elision hint must remain a content row')
+  assert.ok(rows.some(row => row.kind === 'content' && row.line.includes('f.ts')), 'visible hunk header must remain a content row')
+  const truncated = renderDiffViewRows(diffs, '/ws', { maxLines: 2 })
+  assert.ok(truncated.some(row => row.kind === 'content' && row.line.includes('more change')), 'visible truncation hint must remain a content row')
+})

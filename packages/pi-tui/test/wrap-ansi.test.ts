@@ -406,6 +406,14 @@ describe("wrapTextWithAnsiWithSelection", () => {
 		assert.equal(blank.selection[2]!.joinBefore, "\n");
 	});
 
+	it("restores the exact Unicode characters of a dropped whitespace run", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const nbsp = wrapTextWithAnsiWithSelection("abcd\u00a0 ef", 5);
+		assert.equal(nbsp.selection[1]!.joinBefore, "\u00a0 ");
+		const em = wrapTextWithAnsiWithSelection("abcd\u2003ef", 5);
+		assert.equal(em.selection[1]!.joinBefore, "\u2003");
+	});
+
 	it("drops a prefix cell from a soft-wrap join while keeping the copyable space", async () => {
 		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
 		const inherited: import("../src/selection-row-metadata.ts").RowSelectionMeta = {

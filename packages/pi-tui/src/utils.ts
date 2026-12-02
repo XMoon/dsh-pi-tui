@@ -1034,6 +1034,7 @@ type WrapCapture = {
 	/** Whitespace still copyable after the previous emitted row, carried across
 	 * an unwrapped hard logical newline. */
 	carryJoin: string;
+	inputBlank: boolean;
 	traces: WrapTrace[];
 	lineIndex: number;
 };
@@ -1051,9 +1052,20 @@ function copyableCells(capture: WrapCapture, startCol: number, endCol: number): 
 	return cells;
 }
 
-/** The exact copyable whitespace of a dropped run, in terminal cells. */
-function copyableJoin(capture: WrapCapture, startCol: number, width: number): string {
-	return " ".repeat(copyableCells(capture, startCol, startCol + width));
+/** The exact copyable characters of a dropped run. The run may contain
+ * non-ASCII whitespace (NBSP, em space, …) that `trimEnd` also removes; copy
+ * the original characters, never a synthetic same-width ASCII replacement. */
+function copyableText(capture: WrapCapture, text: string, startCol: number): string {
+	const plain = stripTerminalSequences(text);
+	let cell = startCol;
+	let copy = "";
+	for (const segment of graphemeSegmenter.segment(plain)) {
+		const width = visibleWidth(segment.segment);
+		if (width === 0) continue;
+		if (copyableCells(capture, cell, cell + width) > 0) copy += segment.segment;
+		cell += width;
+	}
+	return copy;
 }
 
 function buildWrapRowSelection(trace: WrapTrace, finalLine: string, capture: WrapCapture): WrapRowSelection {
@@ -1068,6 +1080,8 @@ function buildWrapRowSelection(trace: WrapTrace, finalLine: string, capture: Wra
 		kind = "blank";
 	} else if (capture.sourceRow?.kind === "legacy") {
 		kind = "legacy";
+	} else if (capture.inputBlank) {
+		kind = "blank";
 	} else {
 		kind = "content";
 	}
@@ -1087,8 +1101,9 @@ function buildWrapRowSelection(trace: WrapTrace, finalLine: string, capture: Wra
 		}
 		if (spans.length === 0) {
 			// A painted row can consist only of an excluded prefix or a
-			// zero-width artifact: it carries no copyable cell.
-			kind = "blank";
+			// zero-width artifact: it carries no copyable cell and is layout,
+			// not a real hard blank line.
+			kind = "layout";
 		}
 	}
 	return { kind, spans, joinBefore: trace.joinBefore, sourceLine: capture.lineIndex };
@@ -1111,8 +1126,9 @@ export function wrapTextWithAnsiWithSelection(
 	text: string,
 	width: number,
 	sourceRows?: readonly (RowSelectionMeta | undefined)[],
-): { lines: string[]; selection: readonly WrapRowSelection[] } {
-	return wrapTextWithAnsiInternal(text, width, sourceRows, true);
+	initialJoin?: string,
+): { lines: string[]; selection: readonly WrapRowSelection[]; carryJoin: string } {
+	return wrapTextWithAnsiInternal(text, width, sourceRows, true, initialJoin);
 }
 
 function wrapTextWithAnsiInternal(
@@ -1120,7 +1136,8 @@ function wrapTextWithAnsiInternal(
 	width: number,
 	sourceRows: readonly (RowSelectionMeta | undefined)[] | undefined,
 	captureSelection: boolean,
-): { lines: string[]; selection: readonly WrapRowSelection[] } {
+	initialJoin?: string,
+): { lines: string[]; selection: readonly WrapRowSelection[]; carryJoin: string } {
 	if (!text) {
 		const sourceRow = sourceRows?.[0];
 		return {
@@ -1131,6 +1148,7 @@ function wrapTextWithAnsiInternal(
 					: captureSelection
 						? [{ kind: "blank", spans: [], joinBefore: undefined, sourceLine: 0 }]
 						: [],
+			carryJoin: "",
 		};
 	}
 
@@ -1142,7 +1160,7 @@ function wrapTextWithAnsiInternal(
 	const tracker = new AnsiCodeTracker();
 	// Exact copyable whitespace trimmed from the previous logical line that
 	// belongs to the boundary with this line.
-	let carryJoin = "";
+	let carryJoin = initialJoin ?? "";
 
 	for (let lineIndex = 0; lineIndex < inputLines.length; lineIndex++) {
 		const inputLine = inputLines[lineIndex]!;
@@ -1153,11 +1171,14 @@ function wrapTextWithAnsiInternal(
 			? {
 					sourceRow,
 					firstRowJoin: lineIndex === 0
-						? sourceRow?.joinBefore
+						? sourceRow !== undefined
+							? (sourceRow.joinBefore ?? initialJoin)
+							: initialJoin
 						: sourceRow !== undefined
 							? (carryJoin + (sourceRow.joinBefore ?? "\n"))
 							: (carryJoin + "\n"),
 					carryJoin: "",
+					inputBlank: visibleWidth(inputLine) === 0,
 					traces: [],
 					lineIndex,
 				}
@@ -1183,6 +1204,7 @@ function wrapTextWithAnsiInternal(
 				: selection.length > 0
 					? selection
 					: [{ kind: "blank", spans: [], joinBefore: undefined, sourceLine: 0 }],
+		carryJoin: captureSelection ? carryJoin : "",
 	};
 }
 
@@ -1248,9 +1270,12 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 	};
 	const emit = (text: string, joinBefore: string | undefined): void => {
 		const hasContent = currentSrcStart >= 0 && visibleWidth(text) > 0;
+		const trimmedText = text.trimEnd();
+		const trimWidth = visibleWidth(text) - visibleWidth(trimmedText);
+		const sourceEnd = Math.max(currentSrcStart, currentSrcEnd - trimWidth);
 		const copyable = capture !== undefined
 			&& currentSrcStart >= 0
-			&& copyableCells(capture, currentSrcStart, currentSrcEnd) > 0;
+			&& copyableCells(capture, currentSrcStart, sourceEnd) > 0;
 		capture?.traces.push({
 			raw: text,
 			srcStart: currentSrcStart,
@@ -1259,6 +1284,11 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 		});
 		if (hasContent) emittedContent = true;
 		if (copyable) emittedCopyable = true;
+		if (capture !== undefined && trimWidth > 0 && copyableCells(capture, sourceEnd, currentSrcEnd) > 0) {
+			// A per-fragment final trim happens after all emits; account for its
+			// copyable characters now, so the NEXT row/call receives the exact join.
+			pendingJoin += copyableText(capture, text.slice(trimmedText.length), sourceEnd);
+		}
 		wrapped.push(text);
 		currentSrcStart = -1;
 		currentSrcEnd = -1;
@@ -1279,7 +1309,7 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 					currentSrcStart >= 0 && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
 				const removedWidth = visibleWidth(currentLine.slice(trimmedLine.length));
 				if (capture !== undefined && currentSrcEnd >= 0) {
-					pendingJoin += copyableJoin(capture, currentSrcEnd - removedWidth, removedWidth);
+					pendingJoin += copyableText(capture, currentLine.slice(trimmedLine.length), currentSrcEnd - removedWidth);
 				}
 				if (currentSrcEnd >= 0) currentSrcEnd -= removedWidth;
 				currentLine = trimmedLine;
@@ -1322,7 +1352,7 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 			const joinBefore = currentSrcStart >= 0 && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
 			const removedWidth = visibleWidth(currentLine.slice(trimmedLine.length));
 			if (capture !== undefined && currentSrcEnd >= 0) {
-				pendingJoin += copyableJoin(capture, currentSrcEnd - removedWidth, removedWidth);
+				pendingJoin += copyableText(capture, currentLine.slice(trimmedLine.length), currentSrcEnd - removedWidth);
 			}
 			if (currentSrcEnd >= 0) currentSrcEnd -= removedWidth;
 			let lineToWrap = trimmedLine;
@@ -1331,7 +1361,7 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 				// the style ends there and is not re-opened on the next line.
 				lineToWrap += extractAnsiCodes(token);
 				updateTrackerFromText(token, tracker);
-				if (capture !== undefined) pendingJoin += copyableJoin(capture, tokenColumn, tokenVisibleLength);
+				if (capture !== undefined) pendingJoin += copyableText(capture, token, tokenColumn);
 			}
 			const lineEndReset = tracker.getLineEndReset();
 			if (lineEndReset) {
@@ -1354,7 +1384,7 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 			currentLine += extractAnsiCodes(token);
 			// The token's visible whitespace is dropped. It is a join only when a
 			// previous copyable row exists; leading whitespace is never restored.
-			if (capture !== undefined) pendingJoin += copyableJoin(capture, tokenColumn, tokenVisibleLength);
+			if (capture !== undefined) pendingJoin += copyableText(capture, token, tokenColumn);
 		} else {
 			// Add to current line
 			currentLine += token;
@@ -1381,19 +1411,8 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 	// Trailing whitespace can cause lines to exceed the requested width
 	const trimmed = wrapped.length > 0 ? wrapped.map((line) => line.trimEnd()) : [""];
 	if (capture !== undefined) {
-		// Anything the final trim removed after the last copyable row is the
-		// proven join to the next hard logical line, not hidden source data.
-		const lastIndex = capture.traces.length - 1;
-		const lastTrace = lastIndex >= 0 ? capture.traces[lastIndex] : undefined;
-		const lastFinal = trimmed[lastIndex];
-		if (lastTrace !== undefined && lastFinal !== undefined && lastTrace.srcEnd >= 0) {
-			const finalTrim = visibleWidth(lastTrace.raw) - visibleWidth(lastFinal);
-			if (finalTrim > 0) {
-				const start = lastTrace.srcEnd - finalTrim;
-				const copyable = copyableCells(capture, start, lastTrace.srcEnd);
-				if (copyable > 0) pendingJoin += " ".repeat(copyable);
-			}
-		}
+		// The trailing join is already recorded by emit for each trimmed row;
+		// carry it to the next logical line/call.
 		capture.carryJoin = emittedCopyable ? pendingJoin : "";
 	}
 	return trimmed;

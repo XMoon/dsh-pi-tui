@@ -1431,15 +1431,19 @@ export class Markdown implements Component {
 		const metadata: RowSelectionMeta[] = [];
 		const tokenLines = this.renderToken(token, contentWidth, nextTokenType);
 		const tokenMetadata = getSelectionRowMetadata(tokenLines);
+		let carryJoin = "";
 		for (let index = 0; index < tokenLines.length; index++) {
 			const line = tokenLines[index]!;
 			const sourceRow = tokenMetadata?.[index];
 			if (isImageLine(line)) {
 				lines.push(line);
 				metadata.push({ kind: "layout", spans: [], joinBefore: undefined, owner: this, row: metadata.length });
+				carryJoin = "";
 				continue;
 			}
-			const wrap = wrapTextWithAnsiWithSelection(line, contentWidth, sourceRow === undefined ? undefined : [sourceRow]);
+			const initialJoin = index === 0 ? undefined : carryJoin === "" ? "\n" : `${carryJoin}\n`;
+			const wrap = wrapTextWithAnsiWithSelection(line, contentWidth, sourceRow === undefined ? undefined : [sourceRow], initialJoin);
+			carryJoin = wrap.carryJoin;
 			for (let wrappedIndex = 0; wrappedIndex < wrap.lines.length; wrappedIndex++) {
 				const wrappedLine = wrap.lines[wrappedIndex]!;
 				const trace = wrap.selection[wrappedIndex]!;
@@ -1792,11 +1796,14 @@ export class Markdown implements Component {
 					renderedQuoteMetadata.pop();
 				}
 
+				let quoteCarry = "";
 				for (let index = 0; index < renderedQuoteLines.length; index++) {
 					const quoteLine = renderedQuoteLines[index]!;
 					const quoteMeta = renderedQuoteMetadata[index]!;
 					const styledLine = applyQuoteStyle(quoteLine);
-					const wrap = wrapTextWithAnsiWithSelection(styledLine, quoteContentWidth, [quoteMeta]);
+					const initialJoin = index === 0 ? undefined : quoteCarry === "" ? "\n" : `${quoteCarry}\n`;
+					const wrap = wrapTextWithAnsiWithSelection(styledLine, quoteContentWidth, [quoteMeta], initialJoin);
+					quoteCarry = wrap.carryJoin;
 					for (let wrappedIndex = 0; wrappedIndex < wrap.lines.length; wrappedIndex++) {
 						const trace = wrap.selection[wrappedIndex]!;
 						this.pushSelectionRow(
@@ -2008,6 +2015,7 @@ export class Markdown implements Component {
 			const continuationPrefix = indent + " ".repeat(visibleWidth(marker));
 			const itemWidth = Math.max(1, width - visibleWidth(firstPrefix));
 			let renderedAnyLine = false;
+			let itemCarry = "";
 
 			for (const itemToken of item.tokens) {
 				if (itemToken.type === "list") {
@@ -2025,11 +2033,14 @@ export class Markdown implements Component {
 				for (let lineIndex = 0; lineIndex < itemLines.length; lineIndex++) {
 					const line = itemLines[lineIndex]!;
 					const sourceRow = itemMetadata?.[lineIndex];
+					const initialJoin = lineIndex === 0 ? undefined : itemCarry === "" ? "\n" : `${itemCarry}\n`;
 					const wrap = wrapTextWithAnsiWithSelection(
 						line,
 						itemWidth,
 						sourceRow === undefined ? undefined : [sourceRow],
+						initialJoin,
 					);
+					itemCarry = wrap.carryJoin;
 					for (let wrappedIndex = 0; wrappedIndex < wrap.lines.length; wrappedIndex++) {
 						const trace = wrap.selection[wrappedIndex]!;
 						const firstRow = !renderedAnyLine;

@@ -25,6 +25,7 @@
  * @module @xmoon76/dsh-pi-tui/tui/components/media/svg-thumbnail
  */
 
+import { bindSelectionRowMetadata } from '@xmoon76/pi-tui'
 import { Image, imageFallback, type Component } from '@xmoon76/pi-tui'
 import type { ImageGraphics, PixelBody } from '../../graphics/native-image.ts'
 import { effectiveImageProtocol, type EffectiveImageProtocol } from '../../graphics/image-capability.ts'
@@ -86,6 +87,9 @@ export class SvgThumbnail implements Component {
   private paintedBody: (SvgThumbnailBody & { readonly width: number }) | undefined
   /** The actual raster dimensions of the derivative painted at `width`. */
   private paintedPixel: { readonly width: number; readonly widthPx: number; readonly heightPx: number } | undefined
+  /** Whether the LAST renderLines result is the readable text fallback rather
+   * than a pixel/protocol body. */
+  private lastTextFallback = false
 
   constructor(
     digest: string,
@@ -183,6 +187,25 @@ export class SvgThumbnail implements Component {
     this.paintedPixel = undefined
   }
 
+  /** Bind copy provenance to the rows this component actually painted. A
+   * readable fallback is real text (minus its two-cell margin); pixel/protocol
+   * rows and spacer rows are layout. */
+  private bindThumbnailSelection(lines: string[], width: number): void {
+    bindSelectionRowMetadata(lines, lines.map((line, row) => {
+      const text = line.replace(/\u001b\[[0-9;]*m/g, '');
+      if (!this.lastTextFallback || text.trim() === '' || width <= 2) {
+        return { kind: 'layout' as const, spans: [], joinBefore: undefined, owner: this, row };
+      }
+      return {
+        kind: 'content' as const,
+        spans: [{ startCol: 2, endCol: Math.min(width, 2 + text.trimStart().length) }],
+        joinBefore: undefined,
+        owner: this,
+        row,
+      };
+    }));
+  }
+
   render(width: number): string[] {
     // The EFFECTIVE protocol (not the fork's process-wide detection) rides the
     // cache key: a live tmux admission may paint pixels where the fork reports
@@ -202,6 +225,7 @@ export class SvgThumbnail implements Component {
       lines = rendered.slice(0, this.fixedRows)
       while (lines.length < this.fixedRows) lines.push('')
     }
+    this.bindThumbnailSelection(lines, width)
     if (protocol === 'sixel') {
       this.cachedLines = undefined
       this.cachedKey = undefined
@@ -217,6 +241,7 @@ export class SvgThumbnail implements Component {
     // frame's geometry must never survive a state change at the same width.
     this.paintedBody = undefined
     this.paintedPixel = undefined
+    this.lastTextFallback = false
     // PR-4B: the old <42-cell blanket ban is gone. The placement adapts to the
     // actual grant through maxWidthCells = min(MAX_IMAGE_WIDTH, width - 2), so
     // only a grant with no pixel width after the 2-cell margins (1..2 columns)
@@ -299,12 +324,17 @@ export class SvgThumbnail implements Component {
     }
     if (state.state === 'idle') {
       this.loader.load(this.digest, this.source, this.targetWidth)
+      this.lastTextFallback = true
       return [this.theme.fallbackColor('  Rendering SVG image…')]
     }
-    if (state.state === 'loading') return [this.theme.fallbackColor('  Rendering SVG image…')]
+    if (state.state === 'loading') {
+      this.lastTextFallback = true
+      return [this.theme.fallbackColor('  Rendering SVG image…')]
+    }
     // A terminal loader state (a real failure or an evicted never-painted
     // digest): never re-request from this component; the figure keeps the
     // description and the source actions.
+    this.lastTextFallback = true
     return [this.theme.fallbackColor('  SVG image unavailable')]
   }
 }

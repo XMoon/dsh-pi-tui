@@ -5235,6 +5235,119 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 		}
 	});
 
+	it("carries a Markdown code trailing gap across its line wrapper", async () => {
+		const terminal = new VirtualTerminal(14, 8);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			const { defaultMarkdownTheme } = await import("./test-themes.ts");
+			const { Markdown } = await import("../src/components/markdown.ts");
+			tui.setLayoutRoot(new ScrollView(new Markdown("```text\nabcdefghijk  \nxyz\n```", 0, 0, defaultMarkdownTheme), {
+				primary: true,
+				selectionCopy: "logical",
+			}));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;12;3M");
+			terminal.sendInput("\x1b[<0;12;3m");
+			await terminal.waitForRender();
+			assert.ok(copied[0]?.includes("abcdefghijk  \nxyz"), JSON.stringify(copied));
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("preserves a real leading blank row when the selection starts there", async () => {
+		const terminal = new VirtualTerminal(12, 6);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text("alpha\n\nbeta", 0, 0), { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;2M");
+			terminal.sendInput("\x1b[<32;5;3M");
+			terminal.sendInput("\x1b[<0;5;3m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["\nbeta"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("does not turn an excluded prefix-only row into an extra hard line", async () => {
+		const terminal = new VirtualTerminal(20, 6);
+		const copied: string[] = [];
+		const sourceRows = [
+			{ kind: "content" as const, spans: [{ startCol: 0, endCol: 5 }], joinBefore: undefined, owner: {}, row: 0 },
+			{ kind: "content" as const, spans: [], joinBefore: undefined, owner: {}, row: 1 },
+			{ kind: "content" as const, spans: [{ startCol: 0, endCol: 4 }], joinBefore: undefined, owner: {}, row: 2 },
+		];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text("alpha\n  \nbeta", 0, 0, undefined, sourceRows), {
+				primary: true,
+				selectionCopy: "logical",
+			}));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;10;3M");
+			terminal.sendInput("\x1b[<0;10;3m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["alpha\nbeta"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("reads the committed frame while a live scroll is not painted yet", async () => {
+		const terminal = new VirtualTerminal(16, 6);
+		const copied: string[] = [];
+		const text = new Text("line1\nline2\nline3\nline4\nline5\nline6\nline7", 0, 0);
+		const view = new ScrollView(text, { primary: true, selectionCopy: "logical" });
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copyOnSelect: false,
+			copySelection: async value => {
+				copied.push(value);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(view);
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;6;2M");
+			terminal.sendInput("\x1b[<0;6;2m");
+			await terminal.waitForRender();
+			view.scrollBy(5);
+			await tui.copyActiveSelectionToClipboard();
+			assert.deepEqual(copied, ["line1\nline2"]);
+			await terminal.waitForRender();
+			await tui.copyActiveSelectionToClipboard();
+			assert.deepEqual(copied, ["line1\nline2", "line1\nline2"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("copies selected whitespace-only cells without turning them into a blank row", async () => {
 		const terminal = new VirtualTerminal(12, 6);
 		const copied: string[] = [];
@@ -5276,6 +5389,36 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 			terminal.sendInput("\x1b[<0;12;2m");
 			await terminal.waitForRender();
 			assert.deepEqual(copied, ["abcdefghijk  \nxyz"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("does not activate a link that moved to a different cell after the press", async () => {
+		const terminal = new VirtualTerminal(30, 4);
+		const opened: string[] = [];
+		const text = new Text(`${hyperlink("ab", "https://moved.example/")} cd`, 0, 0);
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			openUrl: url => {
+				opened.push(url);
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(text, { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			text.setText(`ab ${hyperlink("cd", "https://moved.example/")}`);
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1m");
+			await terminal.waitForRender();
+			assert.deepEqual(opened, []);
+			await new Promise(resolve => setTimeout(resolve, 650)); // Reason: leave the double-click window before the fresh click.
+			terminal.sendInput("\x1b[<0;4;1M");
+			terminal.sendInput("\x1b[<0;4;1m");
+			await terminal.waitForRender();
+			assert.deepEqual(opened, ["https://moved.example/"]);
 		} finally {
 			tui.stop();
 		}

@@ -27,8 +27,6 @@ export type RowSelectionMeta = Readonly<{
 	joinBefore: string | undefined;
 	owner: object;
 	row: number;
-	/** Soft-wrap fragment ordinal, only for an explicitly supplied prewrapped input row. */
-	part?: number;
 }>;
 
 const rowMetadata = new WeakMap<readonly string[], readonly RowSelectionMeta[]>();

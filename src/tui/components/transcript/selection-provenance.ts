@@ -24,6 +24,16 @@ export function layoutSelectionRows(count: number): RowSelectionMeta[] {
 }
 
 /** Layout rows for one logical text block (all of its input lines). */
+export function legacySelectionRowsForText(text: string): RowSelectionMeta[] {
+  return text.split('\n').map((_row, index) => ({
+    kind: 'legacy',
+    spans: [],
+    joinBefore: undefined,
+    owner: INPUT_OWNER,
+    row: index,
+  }))
+}
+
 export function layoutSelectionRowsForText(text: string): RowSelectionMeta[] {
   return layoutSelectionRows(text.split('\n').length)
 }

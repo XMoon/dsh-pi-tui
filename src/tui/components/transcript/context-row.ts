@@ -84,9 +84,14 @@ function wrappedBodyRows(text: string, width: number, paint: (row: string) => st
   if (text === '') return []
   const safeWidth = Math.max(1, width)
   const rows: ContextBodyRow[] = []
-  for (const logical of text.split(/\r\n|\r|\n/)) {
-    const wrapped = wrapTextWithAnsiWithSelection(logical, safeWidth)
-    const blankLogical = logical === ''
+  let carryJoin = ''
+  const logicals = text.split(/\r\n|\r|\n/)
+  for (let logicalIndex = 0; logicalIndex < logicals.length; logicalIndex++) {
+    const logical = logicals[logicalIndex]!
+    const initialJoin = logicalIndex === 0 ? undefined : (carryJoin === '' ? '\n' : `${carryJoin}\n`)
+    const wrapped = wrapTextWithAnsiWithSelection(logical, safeWidth, undefined, initialJoin)
+    carryJoin = wrapped.carryJoin
+    const blankLogical = !/\S/.test(logical)
     for (let index = 0; index < wrapped.lines.length; index++) {
       const row = wrapped.lines[index]!
       const trace = wrapped.selection[index]!
@@ -96,7 +101,10 @@ function wrappedBodyRows(text: string, width: number, paint: (row: string) => st
       if (!blankLogical && clipped === '') continue
       rows.push({
         text: paint(clipped),
-        kind: trace.kind === 'content' ? 'content' : 'blank',
+        // A whitespace-only logical line keeps the established blank-row
+        // contract even when the wrapper trims it to an empty painted row;
+        // do not turn its excluded/trimmed cells into copyable content.
+        kind: blankLogical ? 'blank' : trace.kind === 'content' ? 'content' : 'blank',
         joinBefore: trace.joinBefore,
       })
     }
@@ -120,9 +128,7 @@ function payloadRows(text: string, width: number): ContextBodyRow[] {
   const safe = sanitizeDisplayText(text)
   const body = systemContextBody(safe)
   const lines = body ?? safe.split('\n')
-  const rows: ContextBodyRow[] = []
-  for (const line of lines) rows.push(...indentedWrappedRows(line, width, color.textDim))
-  return rows
+  return indentedWrappedRows(lines.join('\n'), width, color.textDim)
 }
 
 /** Options shared by the standalone Context row components. */

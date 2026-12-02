@@ -8360,8 +8360,8 @@
    },
    "tests": [
     "packages/pi-tui/test/wrap-ansi.test.ts: X081 wrap provenance (soft/hard, multi-space, long URL, whitespace-only cells, prefix-filtered joins, blank line)",
-    "packages/pi-tui/test/tui-alt-screen.test.ts: X081 logical selection (word/line, padding, hard/blank, prefix-only endpoint, stale range, same-cell OSC8 replacement, focus-out, non-opt-in scope)",
-    "test/tui/fullscreen-transcript-selection.test.ts: real TuiApp logical copy across Markdown/user/tool/read/search/local-shell/diff/PTC/Context/Workflow/Thinking/visual/pending/presets/resize",
+    "packages/pi-tui/test/tui-alt-screen.test.ts: X081 logical selection (word/line, padding, hard/blank, prefix-only endpoint, Unicode/soft joins, stale range, same-cell/moved OSC8, focus-out, non-opt-in scope)",
+    "test/tui/fullscreen-transcript-selection.test.ts: real TuiApp logical copy across Markdown/user/tool/read/search/local-shell/diff/PTC/Context/Workflow/Thinking/visual/pending/presets/resize (including Context carry, labeled summary, SVG text fallback and visible diff truncation)",
     "test/extension/long-user-disclosure.test.ts: folded/expanded long-user logical payload and press-time painted-frame fence",
     "test/tui/diff.test.ts: anchored diff gutter measured from the actual producer prefix"
    ],
