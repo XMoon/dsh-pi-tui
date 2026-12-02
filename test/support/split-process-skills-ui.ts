@@ -75,14 +75,37 @@ export function makeProjectRoot(root: string): string {
   return root
 }
 
-/** The current composer draft, or undefined when no composer row is painted. */
-export function composerDraft(frame: string): string | undefined {
+/** The composer block between the two horizontal rules (the proven seat shape). */
+export function composerBlock(frame: string): string | undefined {
   const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯')
-    && !line.includes('[connection]'))
+  const marker = lines.findLastIndex(line => line.includes('❯'))
   if (marker < 0) return undefined
-  const at = lines[marker]!.indexOf('❯')
-  return lines[marker]!.slice(at + '❯'.length).trim()
+  const rules: number[] = []
+  lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
+  const top = rules.filter(index => index < marker).at(-1)
+  const bottom = rules.find(index => index > marker)
+  if (top === undefined || bottom === undefined) return undefined
+  return lines.slice(top + 1, bottom).join('\n')
+}
+
+/** The exact composer draft, or undefined when the composer seat is not usable. */
+export function composerDraft(frame: string): string | undefined {
+  const composer = composerBlock(frame)
+  if (composer === undefined) return undefined
+  const lines = composer.split('\n')
+  const marker = lines.findIndex(line => line.includes('❯'))
+  if (marker < 0 || lines.some((line, index) => index !== marker && line.trim() !== '')) return undefined
+  const row = lines[marker]!
+  const promptAt = row.indexOf('❯')
+  const afterPrompt = row.slice(promptAt + '❯'.length)
+  if (afterPrompt === '') return ''
+  if (!afterPrompt.startsWith(' ')) return undefined
+  let draft = afterPrompt.slice(1)
+  // A live transport notice can share the captured physical row. It is chrome,
+  // not draft text; any other suffix remains part of the exact draft.
+  const noticeAt = draft.search(/\[connection\] connection lost, retry #\d+/u)
+  if (noticeAt >= 0) draft = draft.slice(0, noticeAt)
+  return draft.trimEnd()
 }
 
 /** Wait for the composer to hold exactly the expected draft (empty accepts the placeholder). */

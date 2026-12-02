@@ -1154,17 +1154,32 @@ interface SupervisorReceipt {
 }
 
 /**
- * The current composer draft of one painted frame, or undefined when the
- * composer row is absent. This mirrors the renderer's single composer seat
- * contract; teardown uses it only to delete the exact visible characters.
+ * The exact composer draft between the painted rules, or undefined while no
+ * usable composer seat exists. A live `[connection] connection lost, retry #N`
+ * notice can share the captured physical row as chrome and is removed before
+ * the draft is compared.
  */
 function paintedComposerDraft(frame: string): string | undefined {
   const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯')
-    && !line.includes('[connection]'))
+  const marker = lines.findLastIndex(line => line.includes('❯'))
   if (marker < 0) return undefined
-  const at = lines[marker]!.indexOf('❯')
-  return lines[marker]!.slice(at + '❯'.length).trim()
+  const rules: number[] = []
+  lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
+  const top = rules.filter(index => index < marker).at(-1)
+  const bottom = rules.find(index => index > marker)
+  if (top === undefined || bottom === undefined) return undefined
+  const composer = lines.slice(top + 1, bottom)
+  const seat = composer.findIndex(line => line.includes('❯'))
+  if (seat < 0 || composer.some((line, index) => index !== seat && line.trim() !== '')) return undefined
+  const row = composer[seat]!
+  const promptAt = row.indexOf('❯')
+  const afterPrompt = row.slice(promptAt + '❯'.length)
+  if (afterPrompt === '') return ''
+  if (!afterPrompt.startsWith(' ')) return undefined
+  let draft = afterPrompt.slice(1)
+  const noticeAt = draft.search(/\[connection\] connection lost, retry #\d+/u)
+  if (noticeAt >= 0) draft = draft.slice(0, noticeAt)
+  return draft.trimEnd()
 }
 
 class ProcessClient implements SplitProcessClient {
