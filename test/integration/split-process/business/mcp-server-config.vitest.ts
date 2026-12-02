@@ -458,6 +458,11 @@ test('the settings page persists inherited and user MCP servers and refuses a st
       'the re-enabled HTTP session tools/list')
     // ── 7. Delete both user servers; inherited and plugin stay valid ────
     for (const name of [USER_STDIO, USER_HTTP]) {
+      // A Delete confirmation can yield the whole Settings lease. Start each
+      // target from a deliberate fresh lease; this is navigation, not a retry
+      // of an ambiguous mutation.
+      await leaveMcpPage(clientA, `delete ${name} fresh lease`)
+      await openMcpPage(clientA, `delete ${name} fresh lease`)
       await openServerRow(clientA, name, `delete ${name}`)
       // Bind the terminal to the connection LIVE immediately before THIS
       // target's own Delete, never an earlier connection.
