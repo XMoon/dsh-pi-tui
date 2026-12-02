@@ -14,7 +14,7 @@
  */
 
 import { safeErrorMessage } from '../process/errors.ts'
-import { detachArchiveActivity } from '../direct/session-archive-mutation-direct.ts'
+import { detachArchiveActivity } from '../session-archive-mutation-port.ts'
 import {
   remoteFailureCode,
   remoteFailureMessage,

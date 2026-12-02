@@ -19,9 +19,8 @@
  */
 
 import { safeErrorMessage } from '../process/errors.ts'
+import { detachArchiveActivity } from '../session-archive-mutation-port.ts'
 import type {
-  SessionArchiveActivity,
-  SessionArchiveActivityItem,
   SessionArchiveMutationPort,
   SessionArchiveMutationResult,
   SessionArchiveOptions,
@@ -45,31 +44,6 @@ export function directArchiveRegistry(
   ctx: DirectArchiveMutationContextLike,
 ): DirectWorkspaceArchiveRegistryLike | undefined {
   return ctx.get(WORKSPACE_REGISTRY) as DirectWorkspaceArchiveRegistryLike | undefined
-}
-
-/** Detach the official `SessionActivity` list into the port's display facts. */
-export function detachArchiveActivity(activity: unknown): readonly SessionArchiveActivity[] {
-  if (!Array.isArray(activity)) return []
-  const facts: SessionArchiveActivity[] = []
-  for (const entry of activity) {
-    if (typeof entry !== 'object' || entry === null) continue
-    const record = entry as { readonly kind?: unknown; readonly items?: unknown }
-    if (typeof record.kind !== 'string') continue
-    const items: SessionArchiveActivityItem[] = []
-    if (Array.isArray(record.items)) {
-      for (const item of record.items) {
-        if (typeof item !== 'object' || item === null) continue
-        const itemRecord = item as { readonly id?: unknown; readonly label?: unknown }
-        if (typeof itemRecord.id !== 'string') continue
-        items.push({
-          id: itemRecord.id,
-          ...(typeof itemRecord.label === 'string' ? { label: itemRecord.label } : {}),
-        })
-      }
-    }
-    facts.push({ kind: record.kind, ...(items.length === 0 ? {} : { items }) })
-  }
-  return facts
 }
 
 /** Classify one registry rejection into the port's taxonomy. */

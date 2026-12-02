@@ -34,8 +34,9 @@ interface ScriptedFacts {
   readonly port: SessionWorkspaceFactsPort
   readonly handles: ScriptedHandle[]
   readonly follows: () => number
+  /** Live view of the connection generation (the port reads the same state). */
   generation: object | undefined
-  generationListeners: Set<() => void>
+  readonly generationListeners: Set<() => void>
 }
 
 interface ScriptedHandle extends WorkspaceFactsHandle {
@@ -144,25 +145,46 @@ function scriptedFacts(): ScriptedFacts {
     },
     connectionGeneration: () => state.generation,
   }
-  return { ...state, port }
+  return {
+    port,
+    handles: state.handles,
+    follows: state.follows,
+    get generation() { return state.generation },
+    set generation(next: object | undefined) { state.generation = next },
+    generationListeners: state.generationListeners,
+  }
 }
 
 function startObservation(facts: ScriptedFacts): {
   readonly observation: WorkspaceArchiveObservation
   readonly notifications: () => number
+  /** Resolve on the NEXT published change. Register BEFORE delivering the
+   *  frame: the observation applies a frame and notifies in one synchronous
+   *  stack, so this is the authoritative settle signal for this file. */
+  readonly nextChange: () => Promise<void>
 } {
   const controller = new AbortController()
   let notifications = 0
+  let pending: Array<() => void> = []
   const diag = createDiag({ stderrLevel: 'off' })
   const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
-  observation.subscribe(() => { notifications += 1 })
+  observation.subscribe(() => {
+    notifications += 1
+    const release = pending
+    pending = []
+    for (const resolve of release) resolve()
+  })
   observation.start()
   cleanups.push(() => {
     controller.abort()
     observation.dispose()
     diag.dispose()
   })
-  return { observation, notifications: () => notifications }
+  return {
+    observation,
+    notifications: () => notifications,
+    nextChange: () => new Promise<void>(resolve => { pending.push(resolve) }),
+  }
 }
 
 const baseline = (
@@ -173,12 +195,13 @@ const baseline = (
 
 test('the first complete baseline is the ONLY ready proof and opens exactly ONE follow', async () => {
   const facts = scriptedFacts()
-  const { observation } = startObservation(facts)
+  const { observation, nextChange } = startObservation(facts)
   assert.equal(observation.snapshot().state, 'unknown', 'no baseline is never an empty universe')
   assert.equal(observation.archiveState('s1'), 'unknown', 'unknown fails the archive admission closed')
   assert.equal(facts.follows(), 1)
+  const changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE], ['s1'], ['s2']))
-  await settle()
+  await changed
   const view = observation.snapshot()
   assert.equal(view.state, 'ready')
   assert.equal(view.generation, 1)
@@ -192,26 +215,31 @@ test('the first complete baseline is the ONLY ready proof and opens exactly ONE 
 
 test('archive and pin increments replace their OWN complete set and never the other', async () => {
   const facts = scriptedFacts()
-  const { observation } = startObservation(facts)
+  const { observation, nextChange } = startObservation(facts)
+  let changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE], ['s1'], ['s3']))
-  await settle()
+  await changed
+  changed = nextChange()
   facts.handles[0]!.push({ type: 'archived', archivedSessionIds: [] })
-  await settle()
+  await changed
   assert.deepEqual([...observation.snapshot().archivedSessionIds], [])
   assert.deepEqual(observation.snapshot().pinnedSessionIds, ['s3'], 'the pin set is untouched by an archive frame')
+  changed = nextChange()
   facts.handles[0]!.push({ type: 'pinned', pinnedSessionIds: [] })
-  await settle()
+  await changed
   assert.deepEqual(observation.snapshot().pinnedSessionIds, [])
   assert.equal(observation.archiveState('s1'), 'current', 'an unarchive restores the write admission')
 })
 
 test('a replace supersedes items and both sets without relabelling the generation', async () => {
   const facts = scriptedFacts()
-  const { observation } = startObservation(facts)
+  const { observation, nextChange } = startObservation(facts)
+  let changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE], ['s1']))
-  await settle()
+  await changed
+  changed = nextChange()
   facts.handles[0]!.push({ type: 'replace', items: [OTHER], archivedSessionIds: [], pinnedSessionIds: [] })
-  await settle()
+  await changed
   const view = observation.snapshot()
   assert.equal(view.generation, 1, 'a replace belongs to the current generation')
   assert.deepEqual(view.items, [OTHER])
@@ -220,29 +248,35 @@ test('a replace supersedes items and both sets without relabelling the generatio
 
 test('upsert, remove and order keep ONE accepted item order and set', async () => {
   const facts = scriptedFacts()
-  const { observation } = startObservation(facts)
+  const { observation, nextChange } = startObservation(facts)
+  let changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE, OTHER]))
-  await settle()
+  await changed
+  changed = nextChange()
   facts.handles[0]!.push({ type: 'upsert', workspace: { ...OTHER, title: 'Renamed' } })
-  await settle()
+  await changed
   assert.deepEqual(observation.snapshot().items.map(item => item.title), ['A', 'Renamed'])
+  changed = nextChange()
   facts.handles[0]!.push({ type: 'order', workspaceIds: ['ws-b'] })
-  await settle()
+  await changed
   assert.deepEqual(observation.snapshot().items.map(item => item.workspaceId), ['ws-b', 'ws-a'],
     'unknown order ids are ignored; unlisted known items keep their relative order')
+  changed = nextChange()
   facts.handles[0]!.push({ type: 'remove', workspaceId: 'ws-a' })
-  await settle()
+  await changed
   assert.deepEqual(observation.snapshot().items.map(item => item.workspaceId), ['ws-b'])
 })
 
 test('an invalidation withdraws the proof instead of publishing an empty authoritative set', async () => {
   const facts = scriptedFacts()
-  const { observation, notifications } = startObservation(facts)
+  const { observation, notifications, nextChange } = startObservation(facts)
+  let changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE], ['s1'], ['s1']))
-  await settle()
+  await changed
   const before = notifications()
+  changed = nextChange()
   facts.handles[0]!.push({ type: 'invalidated', reason: 'reconnecting' })
-  await settle()
+  await changed
   const view = observation.snapshot()
   assert.equal(view.state, 'unknown')
   assert.deepEqual(view.items, [])
@@ -250,82 +284,81 @@ test('an invalidation withdraws the proof instead of publishing an empty authori
   assert.equal(observation.archiveState('s1'), 'unknown', 'a lost generation fails every admission closed')
   assert.ok(notifications() > before, 'the consumer is told about the lost proof exactly once')
   // The SAME handle recovers from a fresh baseline.
+  changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE], ['s1']))
-  await settle()
+  await changed
   assert.equal(observation.snapshot().state, 'ready')
   assert.equal(observation.archiveState('s1'), 'archived')
 })
 
 test('a terminal stream end is unknown and only a NEW generation opens ONE new handle', async () => {
   const facts = scriptedFacts()
-  const { observation } = startObservation(facts)
+  const { observation, nextChange } = startObservation(facts)
+  let changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE]))
-  await settle()
+  await changed
+  changed = nextChange()
   facts.handles[0]!.finish()
-  await settle()
+  await changed
   assert.equal(observation.snapshot().state, 'unknown')
   assert.equal(facts.handles.length, 1, 'the ended generation is never retried')
   assert.equal(facts.handles[0]!.disposed, 1, 'the ended handle is released exactly once')
   facts.generation = { id: 'gen-2' }
   for (const listener of [...facts.generationListeners]) listener()
-  await settle()
   assert.equal(facts.handles.length, 2, 'a genuinely new generation opens exactly ONE handle')
+  changed = nextChange()
   facts.handles[1]!.push(baseline([OTHER], ['s2']))
-  await settle()
+  await changed
   assert.equal(observation.snapshot().state, 'ready')
   assert.deepEqual([...observation.snapshot().archivedSessionIds], ['s2'])
 })
 
 test('a failed stream rebinds once on a new generation and never on the failed one', async () => {
   const facts = scriptedFacts()
-  const { observation } = startObservation(facts)
+  const { observation, nextChange } = startObservation(facts)
+  let changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE]))
-  await settle()
+  await changed
   const failed = facts.generation
+  changed = nextChange()
   facts.handles[0]!.fail(new Error('the Host denied the Workspace follow'))
-  await settle()
+  await changed
   assert.equal(observation.snapshot().state, 'unknown')
   facts.generation = failed
   for (const listener of [...facts.generationListeners]) listener()
-  await settle()
   assert.equal(facts.handles.length, 1, 'the failed generation is never retried')
   facts.generation = { id: 'gen-2' }
   for (const listener of [...facts.generationListeners]) listener()
-  await settle()
   assert.equal(facts.handles.length, 2)
 })
 
 test('an unavailable first open stays unknown and binds when a generation arrives', async () => {
   const facts = scriptedFacts()
   facts.generation = undefined
-  const { observation } = startObservation(facts)
+  const { observation, nextChange } = startObservation(facts)
   assert.equal(observation.snapshot().state, 'unknown')
   assert.equal(facts.follows(), 0, 'no follow is attempted without a generation')
   facts.generation = { id: 'gen-1' }
   for (const listener of [...facts.generationListeners]) listener()
-  await settle()
   assert.equal(facts.follows(), 1)
+  const changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE]))
-  await settle()
+  await changed
   assert.equal(observation.snapshot().state, 'ready')
 })
 
 test('dispose is exactly once: the handle is released, no later frame notifies', async () => {
   const facts = scriptedFacts()
-  const { observation, notifications } = startObservation(facts)
+  const { observation, notifications, nextChange } = startObservation(facts)
+  const changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE]))
-  await settle()
+  await changed
   const before = notifications()
   observation.dispose()
   observation.dispose()
   assert.equal(facts.handles[0]!.disposed, 1)
   facts.handles[0]!.push(baseline([OTHER]))
-  await settle()
+  await Promise.resolve()
   assert.equal(notifications(), before, 'a disposed observation publishes nothing')
   assert.equal(observation.archiveState('s1'), 'unknown')
 })
-
-async function settle(): Promise<void> {
-  await new Promise<void>(resolve => setImmediate(resolve))
-  await new Promise<void>(resolve => setImmediate(resolve))
-}

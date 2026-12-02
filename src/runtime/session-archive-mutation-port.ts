@@ -36,6 +36,32 @@ export interface SessionArchiveActivityItem {
   readonly label?: string
 }
 
+/** Detach the official `SessionActivity` list into the port's display facts.
+ *  Malformed entries are dropped; the families themselves are never renamed. */
+export function detachArchiveActivity(activity: unknown): readonly SessionArchiveActivity[] {
+  if (!Array.isArray(activity)) return []
+  const facts: SessionArchiveActivity[] = []
+  for (const entry of activity) {
+    if (typeof entry !== 'object' || entry === null) continue
+    const record = entry as { readonly kind?: unknown; readonly items?: unknown }
+    if (typeof record.kind !== 'string') continue
+    const items: SessionArchiveActivityItem[] = []
+    if (Array.isArray(record.items)) {
+      for (const item of record.items) {
+        if (typeof item !== 'object' || item === null) continue
+        const itemRecord = item as { readonly id?: unknown; readonly label?: unknown }
+        if (typeof itemRecord.id !== 'string') continue
+        items.push({
+          id: itemRecord.id,
+          ...(typeof itemRecord.label === 'string' ? { label: itemRecord.label } : {}),
+        })
+      }
+    }
+    facts.push({ kind: record.kind, ...(items.length === 0 ? {} : { items }) })
+  }
+  return facts
+}
+
 /** The terminal answer of one archive/unarchive mutation. */
 export type SessionArchiveMutationResult =
   | { readonly kind: 'archived'; readonly stopRequested: boolean }

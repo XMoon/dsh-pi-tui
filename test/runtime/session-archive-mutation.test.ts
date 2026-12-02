@@ -13,15 +13,19 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   DirectSessionArchiveMutation,
-  detachArchiveActivity,
   type DirectWorkspaceArchiveRegistryLike,
 } from '../../src/runtime/direct/session-archive-mutation-direct.ts'
+import { detachArchiveActivity } from '../../src/runtime/session-archive-mutation-port.ts'
 import {
   RemoteSessionArchiveMutation,
   remoteArchiveFailureOf,
   type RemoteWorkspaceArchiveNamespaceLike,
 } from '../../src/runtime/remote/session-archive-mutation-remote.ts'
-import type { RemoteReadResult } from '../../src/runtime/remote/session-reader-remote.ts'
+import type {
+  RemoteConnectionGeneration,
+  RemoteConnectionGenerationSource,
+  RemoteReadResult,
+} from '../../src/runtime/remote/session-reader-remote.ts'
 
 const sessionId = 'session-archive-target'
 
@@ -132,10 +136,10 @@ function remoteNamespace(
 }
 
 function remoteGeneration(): {
-  readonly source: { getSnapshot(): object | undefined; subscribe(listener: () => void): () => void }
-  generation: object | undefined
+  readonly source: RemoteConnectionGenerationSource
+  generation: RemoteConnectionGeneration | undefined
 } {
-  const state = { generation: { id: 'gen-1' } as object | undefined }
+  const state = { generation: { id: 'gen-1' } as RemoteConnectionGeneration | undefined }
   return {
     get source() {
       return {
@@ -144,7 +148,7 @@ function remoteGeneration(): {
       }
     },
     get generation() { return state.generation },
-    set generation(next: object | undefined) { state.generation = next },
+    set generation(next: RemoteConnectionGeneration | undefined) { state.generation = next },
   }
 }
 
