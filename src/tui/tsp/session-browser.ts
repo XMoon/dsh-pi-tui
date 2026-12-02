@@ -4,6 +4,7 @@ import type { PickerAction, PickerGroup, PickerItem, PickerProps } from '@stenci
 import {
   classifySessionBrowserRow,
   type SessionBrowserAnswerEligibility,
+  type SessionBrowserArchiveFact,
   type SessionBrowserArchiveFilter,
   type SessionBrowserPanelHandle,
   type SessionBrowserPanelRequest,
@@ -75,7 +76,7 @@ const NAVIGATION_MENU_ITEMS: ReadonlySet<ActionMenuItem> = new Set<ActionMenuIte
 interface SessionMenuTarget {
   readonly sessionId?: string
   readonly title?: string
-  readonly archived: boolean
+  readonly archive: SessionBrowserArchiveFact
   readonly folderWorkspaceId?: string
   readonly viewRevision: number
 }
@@ -534,7 +535,7 @@ function captureMenuTarget(panel: SessionBrowserPanel): SessionMenuTarget {
     ? panel.selectedItem.slice('workspace:'.length)
     : undefined
   return {
-    archived: row?.archive === 'archived',
+    archive: row?.archive ?? 'current',
     ...(row === undefined ? {} : { sessionId: row.id, title: titleIdentity(row) }),
     ...(folderId === undefined ? {} : { folderWorkspaceId: folderId }),
     viewRevision: panel.snapshot.workspace?.revision ?? 0,
@@ -547,9 +548,10 @@ function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget):
     // Read-only reading stays available for every Session row, archived or not.
     items.push('details')
     if (panel.request.onCopySessionId !== undefined) items.push('copy')
-    if (target.archived) {
+    if (target.archive === 'archived') {
       if (panel.request.onUnarchiveSession !== undefined) items.push('unarchive')
-    } else if (panel.request.onArchiveSession !== undefined) {
+    } else if (target.archive === 'current' && panel.request.onArchiveSession !== undefined) {
+      // An unprovable archive fact offers neither write: only Details/Copy.
       items.push('archive')
     }
   } else if (target.folderWorkspaceId !== undefined) {
@@ -1030,7 +1032,7 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
     noun: 'actions',
     focus: panel.zone === 'list' ? 'list' : undefined,
     state: 'ready',
-    ...(page.busy ? { message: target.archived ? 'Unarchiving…' : 'Archiving…' } : {}),
+    ...(page.busy ? { message: target.archive === 'archived' ? 'Unarchiving…' : 'Archiving…' } : {}),
     empty: 'No action is available for this selection.',
     total: rows.length,
     items: rows,

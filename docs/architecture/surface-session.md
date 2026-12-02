@@ -566,9 +566,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   expands or writes. The leased root consumes every wheel, so an inert wheel never scrolls
   the background Transcript; a real navigation hit retires an old press while
   an inert wheel leaves a legal press intact.
-- **One lifecycle.** Each open keeps exactly one Workspace follow, one roster
-  read owner, one incremental Activity observation and one fullscreen lease. The
-  close path aborts list/search, disposes the observation and the follow once,
+- **One lifecycle.** The Client-root archive/membership observation outlives an
+  open; each open borrows its snapshot through ONE subscription and keeps
+  exactly one roster read owner, one incremental Activity observation and one
+  fullscreen lease. The close path aborts list/search, releases that
+  subscription (never the root follow), disposes the Activity observation once,
   stops the screen once and restores the return surface once; a late result from
   any source can never paint into a newer open. An Activity update never moves
   the cursor to another Session: the selection is preserved by Session id and

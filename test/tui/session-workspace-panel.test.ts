@@ -7163,3 +7163,86 @@ test('a short confirmation frame keeps Cancel and the risks but withholds the St
   assert.deepEqual(stops, [], 'an unpainted Stop row can never be committed')
   h.dispose()
 })
+
+test('an archived row advertises Unarchive as its Enter verb and dispatches it once', async () => {
+  const calls: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  const h = harness({
+    onCopySessionId: async () => true,
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    onUnarchiveSession: async (sessionId, revision) => {
+      calls.push({ sessionId, revision })
+      return { kind: 'unarchived', notice: 'Session unarchived' }
+    },
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session', archive: 'archived' })],
+    archiveFilter: 'show',
+    workspace: {
+      revision: 3, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set([OTHER]), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  const footer = panelFrame(h)[panelFrame(h).length - 1]!
+  assert.ok(footer.includes('Unarchive [Enter]'), `the archived row advertises its real Enter verb:\n${footer}`)
+  assert.ok(!footer.includes('Open [Enter]'), 'an archived row never paints Open')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(calls, [{ sessionId: OTHER, revision: 3 }], 'Enter dispatches ONE explicit Unarchive for the painted target')
+  assert.ok(h.raw().includes('Session unarchived'), 'the real result is stated')
+  assert.deepEqual(h.resumes, [], 'Enter on an archived row never resumes')
+  h.dispose()
+})
+
+test('an unprovable archive view never claims No archived sessions under Only', async () => {
+  const h = harness()
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' })],
+    archiveFilter: 'only',
+    workspace: {
+      revision: 2, state: 'unavailable', facts: [],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: false,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  const view = h.view()
+  assert.ok(view.includes('Archive unavailable — Session archive state is unknown'),
+    `an unproven Only view states the unprovable fact:\n${view}`)
+  assert.ok(!view.includes('No archived sessions'), 'an unknown archive view never fakes an empty archived set')
+  h.dispose()
+})
+
+test('an unprovable archive row Actions page offers only the read-only Copy', async () => {
+  const h = harness({
+    onCopySessionId: async () => true,
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    onUnarchiveSession: async () => ({ kind: 'stale' }),
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session', archive: 'unknown' })],
+    archiveFilter: 'show',
+    workspace: {
+      revision: 2, state: 'unavailable', facts: [],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: false,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const page = h.view()
+  assert.ok(page.includes('Copy Session ID'), `the read-only action stays available:\n${page}`)
+  assert.ok(!page.includes('Archive session'), 'an unprovable archive fact offers no Archive')
+  assert.ok(!/^> +Unarchive/m.test(page), 'an unprovable archive fact offers no Unarchive')
+  h.dispose()
+})

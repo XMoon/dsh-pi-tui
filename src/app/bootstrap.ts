@@ -1951,9 +1951,21 @@ export function applyRunnerWithRuntime(
     if (startupResumeSessionId !== undefined) {
       // SB-3: never race the first guarded open against the archive proof.
       // A Direct baseline is already synchronously queued in the root
-      // observation; this yields until it is applied. An unknown view is still
-      // returned immediately (the adapter then fails closed or proves it).
-      await workspaceArchive.whenReady()
+      // observation; this yields until it is applied. The wait is BOUNDED: a
+      // follow that never proves a baseline must not hang startup forever; the
+      // lifecycle open then takes the existing truthful unknown/failure path.
+      const archiveProofDeadline = 5_000
+      let archiveProofTimer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          workspaceArchive.whenReady(),
+          new Promise<void>((resolve) => {
+            archiveProofTimer = setTimeout(resolve, archiveProofDeadline)
+          }),
+        ])
+      } finally {
+        if (archiveProofTimer !== undefined) clearTimeout(archiveProofTimer)
+      }
       if (lifecycleController.signal.aborted) {
         diag.dispose()
         settleSurfaceCancelled('archive admission')
@@ -4045,15 +4057,44 @@ export function applyRunnerWithRuntime(
      * for the SAME owner.
      */
     let archivePostureNotice: string | undefined
+    /**
+     * The Split Client's presentation-only hold for an archived current owner.
+     * It is committed BEFORE the local seat is withdrawn, so the local
+     * cancellation is stale to the root delivery and the official Question/
+     * Approval keeps its lifetime until Unarchive releases the hold. Direct
+     * has no root delivery hold: it never withdraws the official presentation
+     * (a Direct withdrawal would settle the Host request as cancelled); its
+     * answer gates refuse the human answer instead.
+     */
+    let archiveNavigationHold: { release(): void } | undefined
+    let archiveNavigationHoldSessionId: string | undefined
+    const releaseArchiveNavigationHold = (): void => {
+      const hold = archiveNavigationHold
+      archiveNavigationHold = undefined
+      archiveNavigationHoldSessionId = undefined
+      hold?.release()
+    }
+    const disposeArchiveHoldScope = ownership.subscribeScopeInvalidation(() => {
+      if (archiveNavigationHoldSessionId !== undefined
+        && ownership.currentSessionId() !== archiveNavigationHoldSessionId) {
+        releaseArchiveNavigationHold()
+      }
+    })
+    lifecycleController.signal.addEventListener('abort', () => {
+      disposeArchiveHoldScope()
+      releaseArchiveNavigationHold()
+    }, { once: true })
     workspaceArchive.subscribe(() => {
       if (cleanedUp || lifecycleController.signal.aborted) return
       const currentId = ownership.currentSessionId()
       if (currentId === undefined) {
+        releaseArchiveNavigationHold()
         archivePostureNotice = undefined
         return
       }
       const archiveState = workspaceArchive.archiveState(currentId)
       if (archiveState === 'current') {
+        releaseArchiveNavigationHold()
         archivePostureNotice = undefined
         return
       }
@@ -4061,19 +4102,38 @@ export function applyRunnerWithRuntime(
       // admission through the live gates, but must not withdraw an already
       // presented official Question/Approval or state a false archive posture.
       if (archiveState === 'unknown') return
-      // Presentation-only withdrawal: the official request lifetimes stay with
-      // their delivery owners and no Deny/answer is fabricated.
-      surface.withdrawPresentationForNavigation()
-      // SB-3 Remote: with no unresolved local content and no unsettled admitted
-      // write, publish live→none through the session runtime's gate/barrier.
-      // The exact Client reference is released after the commit; the Host is
-      // never stopped. Direct keeps its restricted owner (never auto-detaches).
-      if (remoteSources !== undefined && !hasUnresolvedCurrentContent(currentId)
+      // Read the unresolved-content fact BEFORE the presentation changes: a
+      // withdrawn forwarded form is still unresolved content and must never
+      // authorise the Remote detach.
+      const unresolved = hasUnresolvedCurrentContent(currentId)
+      const formPresented = surface.hasReloadBlockingInteraction()
+      if (interactionDelivery !== undefined && formPresented && archiveNavigationHold === undefined) {
+        try {
+          archiveNavigationHold = interactionDelivery.beginNavigationHold()
+          archiveNavigationHoldSessionId = currentId
+        } catch {
+          // An existing hold (the Alt+W navigation) already owns the root
+          // admission; do not replace it or fabricate a second one.
+          archiveNavigationHold = undefined
+        }
+      }
+      if (archiveNavigationHold !== undefined && archiveNavigationHoldSessionId === currentId) {
+        // The hold is committed: this withdrawal settles only local seats and
+        // can never be forwarded as a human answer.
+        surface.withdrawPresentationForNavigation()
+      }
+      // SB-3 Remote: with no unresolved local content, no withdrawn forwarded
+      // form and no unsettled admitted write, publish live→none through the
+      // session runtime's gate/barrier. The exact Client reference is released
+      // after the commit; the Host is never stopped. Direct keeps its
+      // restricted owner (never auto-detaches).
+      if (remoteSources !== undefined && !unresolved && archiveNavigationHold === undefined
         && !submissionRuntime.hasUnsettledClientWrite()) {
         archivePostureNotice = undefined
         runDetached('session archive detach', async () => {
           const outcome = await sessionRuntime.detachArchivedCurrent(() =>
-            hasUnresolvedCurrentContent(currentId) || submissionRuntime.hasUnsettledClientWrite())
+            hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
+              || submissionRuntime.hasUnsettledClientWrite())
           if (outcome.kind === 'released-with-failures') {
             for (const failure of outcome.failures) {
               diag.warn('archived Session reference release failed', {
@@ -4086,9 +4146,9 @@ export function applyRunnerWithRuntime(
         }, { diag, sessionId: () => ownership.currentSessionId() })
         return
       }
-      const notice = hasUnresolvedCurrentContent(currentId)
-        ? 'Archived · resolve draft'
-        : 'Archived · resolve'
+      const notice = archiveNavigationHold !== undefined
+        ? 'Archived · unarchive to answer'
+        : unresolved ? 'Archived · resolve draft' : 'Archived · resolve'
       if (archivePostureNotice === notice) return
       archivePostureNotice = notice
       surface.display.notify(notice, 'info')
