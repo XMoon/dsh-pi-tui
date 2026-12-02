@@ -88,6 +88,24 @@ async function waitForRecord(
   }
 }
 
+async function waitForSliceRecord(
+  logPath: string,
+  cut: number,
+  predicate: (record: Record<string, any>) => boolean,
+  label: string,
+  timeoutMs = 60_000,
+): Promise<Record<string, any>> {
+  const started = Date.now()
+  for (;;) {
+    const found = readRecords(logPath).slice(cut).find(predicate)
+    if (found !== undefined) return found
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: no post-cut fixture record: ${JSON.stringify(readRecords(logPath).slice(cut).slice(-6))}`)
+    }
+    await sleep(100)
+  }
+}
+
 async function waitForCondition(label: string, predicate: () => Promise<boolean>, timeoutMs = 120_000): Promise<void> {
   const started = Date.now()
   for (;;) {
@@ -425,15 +443,19 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     await clientA.press('p')
     await waitForScreenText(clientA, 'Probe passed', 'A recovered discard probe')
     await waitForState(clientA, 'Disabled', 'A recovered discard state after probe')
-    // Re-enable the HTTP server so the delete has a LIVE connection to stop.
+    // Re-enable the HTTP server so its own Delete has a fresh, post-gesture
+    // connection. Capture the log cut immediately before the real Enable.
+    const httpEnableCut = readRecords(fixtures.http.logPath).length
     await clientA.press('t')
     await waitForScreenPattern(clientA, /Enable server user-http\./u, 'enable before delete')
     await clientA.press('y')
     await waitForScreenText(clientA, 'Configuration saved · the server will start', 'HTTP enable before delete')
     await waitForState(clientA, 'Connected', 'the HTTP live baseline before delete')
-    const liveHttpSessions = new Set(readRecords(fixtures.http.logPath)
-      .filter(record => record.event === 'session-open').map(record => record.sessionId))
-    expect(liveHttpSessions.size, 'the enabled HTTP target has no live session').toBeGreaterThan(0)
+    const enabledSession = await waitForSliceRecord(fixtures.http.logPath, httpEnableCut,
+      record => record.event === 'session-open', 'the re-enabled HTTP session')
+    await waitForSliceRecord(fixtures.http.logPath, httpEnableCut,
+      record => record.event === 'tools/list' && record.sessionId === enabledSession.sessionId,
+      'the re-enabled HTTP session tools/list')
     // ── 7. Delete both user servers; inherited and plugin stay valid ────
     for (const name of [USER_STDIO, USER_HTTP]) {
       await openServerRow(clientA, name, `delete ${name}`)
@@ -449,7 +471,7 @@ test('the settings page persists inherited and user MCP servers and refuses a st
       if (name === USER_STDIO) {
         expect(deleteLiveStdio, 'no LIVE edited stdio process before its Delete').toBeTruthy()
       } else {
-        expect(liveHttpSessions.size, 'no real live HTTP session before its Delete').toBeGreaterThan(0)
+        await waitForState(clientA, 'Connected', 'the HTTP target before its Delete')
       }
       const deleteStartedAt = Date.now()
       const liveStdioPid = deleteLiveStdio?.pid as number | undefined
@@ -477,7 +499,7 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     expect(userMcpServerNames(profileDir), 'a deleted user server remains in the USER patch')
       .not.toContain(USER_HTTP)
     for (const name of [USER_STDIO, USER_HTTP]) {
-      await expectNoServer(clientA, name, `the deleted ${name}`)
+      await expectNoServer(clientA, name, INHERITED, `the deleted ${name}`)
     }
     expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'), 'the delete did not converge the USER patch')
       .not.toContain(USER_STDIO)

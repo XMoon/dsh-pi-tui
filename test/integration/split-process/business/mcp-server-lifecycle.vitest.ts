@@ -339,7 +339,7 @@ test('the one host MCP manager governs real stdio and streamable HTTP servers th
     await waitForSliceRecord(fixtures.pluginLogPath, pluginCut,
       record => record.event === 'plugin-exit' && record.pid === pluginPid,
       'the exact plugin-owned connection terminal')
-    await expectNoServer(client, MCP_PLUGIN, 'the revoked plugin-owned row')
+    await expectNoServer(client, MCP_PLUGIN, MCP_STDIO, 'the revoked plugin-owned row')
     expect((await client.text()).includes(MCP_PLUGIN),
       'the revoked plugin-owned row is still painted').toBe(false)
 

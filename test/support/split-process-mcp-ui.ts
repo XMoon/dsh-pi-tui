@@ -227,9 +227,28 @@ export async function backToMcpList(client: SplitProcessClient, label: string): 
  * may tail-omit a long name, so the painted list marker is not a reliable
  * identity; the filtered result and the Detail's complete `Server:` row are.
  */
-/** Fresh-lease proof that an exact server name is absent from the manager roster. */
-export async function expectNoServer(client: SplitProcessClient, name: string, label: string): Promise<void> {
+/**
+ * Fresh-lease proof that an exact server name is absent from a CURRENT roster.
+ * The SAME lease must first observe a surviving positive server's ready Detail
+ * (Connected, no loading/unavailable/read-error); an empty/error first snapshot
+ * cannot substitute for retirement. Then return to the List and filter once.
+ */
+export async function expectNoServer(
+  client: SplitProcessClient,
+  name: string,
+  positiveName: string,
+  label: string,
+): Promise<void> {
   await openMcpPage(client, label)
+  await openServerRow(client, positiveName, `${label} positive roster`)
+  await waitForState(client, 'Connected', `${label} positive roster`)
+  const positiveFrame = await frameOf(client)
+  for (const phaseText of ['UNAVAILABLE', 'READ ERROR', 'Loading MCP servers']) {
+    if (positiveFrame.includes(phaseText)) {
+      throw new Error(`${label}: the fresh roster observation is ${phaseText}, not a ready roster`)
+    }
+  }
+  await backToMcpList(client, `${label} positive list`)
   await client.press('/')
   await sleep(150)
   await client.press('Ctrl+U')
