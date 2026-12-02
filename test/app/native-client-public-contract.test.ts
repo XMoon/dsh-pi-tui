@@ -19,6 +19,11 @@ import type {
   NativeCancellableReadResult,
   NativeClient,
   NativeClientStatus,
+  NativeCommandAttachment,
+  NativeCommandExecution,
+  NativeCommandInput,
+  NativeCommandOutcome,
+  NativeCommandResult,
   NativeCreateResult,
   NativeHostIdentity,
   NativeJsonValue,
@@ -122,7 +127,7 @@ const _sessionShape: AssertAssignable<NativeSession, {
   selectPermissionPreset(presetId: string): Promise<NativeMutationResult<unknown>>
   selectPlanMode(active: boolean): Promise<NativeMutationResult<unknown>>
   commands(): Promise<NativeReadResult<unknown>>
-  command(line: string): Promise<NativeMutationResult<unknown>>
+  command(input: NativeCommandInput): Promise<NativeCommandOutcome>
   skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
   readFile(input: { readonly path: string }): Promise<NativeReadResult<unknown>>
   readAttachment(attachment: unknown): Promise<NativeReadResult<unknown>>
@@ -153,6 +158,40 @@ const _readHasNoWriteKinds:
 const _mutationHasNoOk: AssertEqual<Extract<NativeMutationResult<string>, { readonly kind: 'ok' }>, never> = true
 const _admissionHasNoCommitted:
   AssertEqual<Extract<NativeAdmissionResult<undefined>, { readonly kind: 'ok' | 'committed' }>, never> = true
+const _commandInputShape: AssertAssignable<NativeCommandInput, {
+  readonly line: string
+  readonly attachments?: readonly NativeCommandAttachment[]
+  readonly signal?: AbortSignal
+}> = true
+const _commandAttachmentHasNoText:
+  AssertEqual<Extract<NativeCommandAttachment, { readonly type: 'text' }>, never> = true
+const _commandOutcomeKinds: AssertEqual<NativeCommandOutcome['kind'],
+  'not-matched' | 'completed' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed' | 'not-dispatched'> = true
+const _commandOutcomeHasNoCommittedOrAcceptedWrapper: AssertEqual<
+  Extract<NativeCommandOutcome, { readonly kind: 'committed' | 'accepted' | 'ok' }>,
+  never
+> = true
+const _commandCompletedCarriesActualExecution: AssertEqual<
+  Extract<NativeCommandOutcome, { readonly kind: 'completed' }>,
+  { readonly kind: 'completed' } & NativeCommandExecution
+> = true
+const _commandExecutionShape: AssertAssignable<NativeCommandExecution, {
+  readonly commandId: string
+  readonly result: NativeCommandResult
+}> = true
+const _commandResultKinds: AssertEqual<NativeCommandResult['kind'], 'success' | 'error'> = true
+const _commandNotMatchedHasNoCommandId: AssertEqual<
+  'commandId' extends keyof Extract<NativeCommandOutcome, { readonly kind: 'not-matched' }> ? true : false,
+  false
+> = true
+const _commandUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<NativeCommandOutcome> ? true : false,
+  false
+> = true
+const _commandOldStringSignatureRetired: AssertEqual<
+  NativeSession['command'] extends (line: string) => Promise<unknown> ? true : false,
+  false
+> = true
 const _createPartialIdRequired: AssertAssignable<
   Extract<NativeCreateResult, { readonly kind: 'published-with-error' }>,
   { readonly sessionId: string; readonly code: string; readonly message: string }
@@ -513,6 +552,16 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_readHasNoWriteKinds)
   assert.ok(_mutationHasNoOk)
   assert.ok(_admissionHasNoCommitted)
+  assert.ok(_commandInputShape)
+  assert.ok(_commandAttachmentHasNoText)
+  assert.ok(_commandOutcomeKinds)
+  assert.ok(_commandOutcomeHasNoCommittedOrAcceptedWrapper)
+  assert.ok(_commandCompletedCarriesActualExecution)
+  assert.ok(_commandExecutionShape)
+  assert.ok(_commandResultKinds)
+  assert.ok(_commandNotMatchedHasNoCommandId)
+  assert.ok(_commandUnknownHasNoCommandId)
+  assert.ok(_commandOldStringSignatureRetired)
   assert.ok(_createPartialIdRequired)
   assert.ok(_baseUnknownHasNoCorrelation)
   assert.ok(_createUnknownRequiresRequestedId)

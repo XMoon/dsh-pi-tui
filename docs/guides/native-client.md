@@ -93,6 +93,25 @@ const accepted = await session.prompt({
 })
 if (accepted.kind !== 'accepted') throw new Error(accepted.message)
 if (accepted.requestId !== observedRequestId) throw new Error('the official request id changed')
+// A Host command that declares `input.attachments: true` receives these in
+// the submitted order; an unmatched line returns `not-matched` instead.
+const command = await session.command({
+  line: '/host-command inspect',
+  attachments: [
+    { type: 'image', mediaType: 'image/png', bytes: pngBytes },
+    { type: 'file', name: 'report.bin', bytes: new Uint8Array([1, 2, 3]) },
+  ],
+  signal,
+})
+switch (command.kind) {
+  case 'completed':
+    if (command.result.kind === 'error') throw new Error(command.result.text)
+    break
+  case 'not-matched':
+    throw new Error('the Host did not match the command')
+  default:
+    throw new Error(`${command.kind}: ${command.code}`)
+}
 await session.close()
 await client.close()
 ```
@@ -143,6 +162,29 @@ late result. Cancelling a read never cancels or stops the Agent.
 Host upload/receipt path inside the same authorized request; there is no public
 generic upload-receipt maker. Attachment reads accept only references from the
 current Host Session's native content.
+
+`command({ line, attachments?, signal? })` dispatches one explicit Host command
+on the owned Session. `line` is the complete slash command line; the Client
+neither trims nor rewrites it. `attachments` is an ordered array of only the
+existing image/file part shapes (never text). The ordered descriptors — type,
+media type, name and the `Uint8Array` reference — are captured synchronously
+before the first `await`, so replacing an input array slot or mutating a
+descriptor afterwards cannot change the validated submission; the bytes are not
+copied or frozen, and the caller must keep the referenced bytes unmodified until
+the operation settles. Images are sent inline as encoded bytes; files are staged
+through the official uploader in submitted order inside the same authorized
+request, and a known native child refuses a file-bearing input before staging
+(`NATIVE_COMMAND_SUBAGENT_FILE_UNSUPPORTED`). `completed`
+carries the official returned `commandId` and `result` (`success` or `error`);
+`not-matched` proves the official owner resolved no command and carries no id.
+A real upload or receipt failure before dispatch is `not-dispatched` with a
+message that the command was not sent, although staging IO may already have
+happened. A post-dispatch lost
+acknowledgement, cancellation, transport error or invalid response is `unknown`
+with no fabricated id; it is never retried or reconstructed from history. A
+cancelled or closed Client does not stop an already-running Host handler.
+Staged file receipts follow the official Session/storage lifetime; the SDK
+exposes no receipt deletion, garbage collection or zero-residue claim.
 
 `prompt` also accepts an optional synchronous `onRequestId(requestId)` callback.
 It is called once after the official submission is minted and any staging has
@@ -217,10 +259,13 @@ result type.
   `client.readConfiguration(sessionId)` and `client.readSessionPolicy(sessionId)`
   independently.
 - `NativeMutationResult<T>` is `committed(value)` plus the actual write
-  failures. Workspace create, rename, model/preset/permission/Plan selection
-  and command execution use it. `cancel` and `updateQueue` return
-  `NativeAdmissionResult<undefined>`: `accepted` is an official admission
-  acknowledgement, not proof that a Turn stopped or queue content changed.
+  failures. Workspace create, rename, model/preset/permission/Plan selection use
+  it. `command()` returns its own `NativeCommandOutcome`: `completed` with the
+  official `commandId`/`result`, `not-matched`, or a real failure (the
+  pre-dispatch `not-dispatched` arm is specific to the public command caller).
+  `cancel` and `updateQueue` return `NativeAdmissionResult<undefined>`:
+  `accepted` is an official admission acknowledgement, not proof that a Turn
+  stopped or queue content changed.
 - `createSession` returns `NativeCreateResult`: `committed({sessionId})` for an
   actual official identity; `published-with-error` when the official
   `session/workspace-attach-failed` error carries the actual, non-empty

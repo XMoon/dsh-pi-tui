@@ -25,7 +25,7 @@ import type {
   SessionWireHeader,
   SkillEntry,
 } from '@deepseek-ai/dsh-api-session-controller/types'
-import type { CommandDescriptor, CommandExecution } from '@deepseek-ai/dsh-commands/types'
+import type { CommandDescriptor, CommandExecution, CommandSubmitAttachment } from '@deepseek-ai/dsh-commands/types'
 import type { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { FileUploadReceiptId } from '@deepseek-ai/dsh-client-file-upload/types'
@@ -712,6 +712,31 @@ export interface NativeCommandExecution {
   readonly result: NativeCommandResult
 }
 
+/** One ordered command attachment: the existing image or file part shape only. */
+export type NativeCommandAttachment = Exclude<NativePromptPart, { readonly type: 'text' }>
+
+export interface NativeCommandInput {
+  /** The complete slash-command line; the Client neither trims nor parses it. */
+  readonly line: string
+  readonly attachments?: readonly NativeCommandAttachment[]
+  readonly signal?: AbortSignal
+}
+
+/**
+ * The truthful settlement of one command invocation. `completed` carries the
+ * official returned execution; `not-matched` proves the official owner resolved
+ * no command; the failure arms mirror the actual pre-invocation refusal and
+ * post-dispatch unknown boundaries. No `committed`/`accepted` wrapper exists.
+ */
+export type NativeCommandOutcome =
+  | { readonly kind: 'not-matched' }
+  | ({ readonly kind: 'completed' } & NativeCommandExecution)
+  | NativeMutationFailure
+  | NativeNotDispatchedFailure
+
+/** The settlement arms a typed caller consumes; caller cancellation stays public-only. */
+type NativeCommandExecutionResult = Exclude<NativeCommandOutcome, NativeNotDispatchedFailure>
+
 export interface NativeWorkspace {
   readonly workspaceId: string
   readonly path: string
@@ -798,7 +823,7 @@ export interface NativeSession {
   selectPlanMode(active: boolean): Promise<NativeConfigurationMutationResult<NativePlanProjection>>
   commands(): Promise<NativeReadResult<readonly NativeCommandDescriptor[]>>
   skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
-  command(line: string): Promise<NativeMutationResult<NativeCommandExecution | { readonly matched: false }>>
+  command(input: NativeCommandInput): Promise<NativeCommandOutcome>
   readFile(input: NativeFileReadInput): Promise<NativeReadResult<NativeFileBytes>>
   readAttachment(attachment: NativeImageAttachmentRef): Promise<NativeReadResult<NativeStoredImage>>
   observeJobs(listener: (result: NativeReadResult<readonly NativeJob[]>) => void): () => void
@@ -901,6 +926,66 @@ function nativeError(code: string, message: string): Error {
 function requireNonEmpty(value: string, label: string): string {
   if (typeof value !== 'string' || value.trim() === '') throw nativeError('NATIVE_CLIENT_INVALID_INPUT', `${label} is required`)
   return value
+}
+
+/** A fixed command attachment descriptor captured before the first await. */
+type CapturedCommandAttachment =
+  | {
+    readonly type: 'image'
+    readonly mediaType: NativeImageAttachmentRef['mediaType']
+    readonly name?: string
+    readonly bytes: Uint8Array
+  }
+  | {
+    readonly type: 'file'
+    readonly name: string
+    readonly bytes: Uint8Array
+  }
+
+/**
+ * Validate the complete ordered attachment array and capture plain descriptors
+ * synchronously, before any Host IO or await. Later staging reads only these
+ * captured descriptors: replacing an input array slot or mutating a caller's
+ * descriptor afterwards cannot change what was validated and submitted. The
+ * bytes REFERENCE is retained without copying (callers must keep the referenced
+ * bytes unmodified until the operation settles, as with prompt content).
+ */
+function captureCommandAttachments(
+  attachments: readonly NativeCommandAttachment[] | undefined,
+): readonly CapturedCommandAttachment[] {
+  if (attachments === undefined) return []
+  if (!Array.isArray(attachments)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command attachments must be an array')
+  const captured: CapturedCommandAttachment[] = []
+  for (const part of attachments) {
+    if (typeof part !== 'object' || part === null) {
+      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command attachments must be objects')
+    }
+    switch (part.type) {
+      case 'image': {
+        const { bytes, mediaType, name } = part
+        if (!(bytes instanceof Uint8Array)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'attachment bytes must be Uint8Array')
+        if (mediaType !== 'image/png' && mediaType !== 'image/jpeg'
+          && mediaType !== 'image/webp' && mediaType !== 'image/gif') {
+          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'image media type is invalid')
+        }
+        if (name !== undefined && typeof name !== 'string') {
+          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'image name must be a string')
+        }
+        captured.push({ type: 'image', mediaType, bytes, ...name === undefined ? {} : { name } })
+        break
+      }
+      case 'file': {
+        const { bytes, name } = part
+        if (!(bytes instanceof Uint8Array)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'attachment bytes must be Uint8Array')
+        requireNonEmpty(name, 'file name')
+        captured.push({ type: 'file', name, bytes })
+        break
+      }
+      default:
+        throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command attachments may contain only image or file parts')
+    }
+  }
+  return captured
 }
 
 function validateProfileName(profile: string): void {
@@ -1248,12 +1333,13 @@ async function settleWrite<T, U>(
 }
 
 /**
- * A create's success proves the official receipt. Only the pinned Gateway
- * pre-invocation refusal set proves that the addressed create never ran; every
- * business/domain code stays unknown because a create can publish before a
- * later step fails.
+ * A create or generic command success proves the official receipt. Only the
+ * pinned Gateway pre-invocation refusal set proves that the addressed operation
+ * never ran; every business/domain code stays unknown because a create can
+ * publish before a later step fails and an arbitrary command handler may have
+ * begun before it refused.
  */
-function classifyCreateWriteFailure(error: unknown): RemoteWriteFailure {
+function classifyPreInvocationWriteFailure(error: unknown): RemoteWriteFailure {
   const failure = classifyRemoteWriteFailure(error)
   if (failure.kind !== 'rejected') return failure
   return GATEWAY_PRE_INVOCATION_CODES.has(failure.error.code)
@@ -1918,16 +2004,32 @@ function skillDescriptorOf(value: SkillEntry): NativeSkillDescriptor {
 }
 
 function commandExecutionOf(value: CommandExecution): NativeCommandExecution {
-  return {
-    commandId: value.commandId,
-    result: value.result.kind === 'success'
-      ? {
+  if (typeof value !== 'object' || value === null
+    || typeof value.commandId !== 'string' || value.commandId === ''
+    || typeof value.result !== 'object' || value.result === null) {
+    throw new TypeError('command execution: invalid shape')
+  }
+  if (value.result.kind === 'success') {
+    if (value.result.text !== undefined && typeof value.result.text !== 'string') {
+      throw new TypeError('command execution: invalid success text')
+    }
+    const sourceEventSeq = value.result.sourceEventSeq
+    if (sourceEventSeq !== undefined && (!Number.isSafeInteger(sourceEventSeq) || sourceEventSeq < 0)) {
+      throw new TypeError('command execution: invalid source event sequence')
+    }
+    return {
+      commandId: value.commandId,
+      result: {
         kind: 'success',
         ...value.result.text === undefined ? {} : { text: value.result.text },
-        ...value.result.sourceEventSeq === undefined ? {} : { sourceEventSeq: value.result.sourceEventSeq },
-      }
-      : { kind: 'error', text: value.result.text },
+        ...sourceEventSeq === undefined ? {} : { sourceEventSeq },
+      },
+    }
   }
+  if (value.result.kind === 'error' && typeof value.result.text === 'string') {
+    return { commandId: value.commandId, result: { kind: 'error', text: value.result.text } }
+  }
+  throw new TypeError('command execution: invalid result kind')
 }
 
 function jobOf(value: unknown): NativeJob {
@@ -2631,34 +2733,110 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
+  /**
+   * The ONE dispatch primitive: the generated Remote receiver is called once
+   * with the typed ordered attachments. The last currentness check and the
+   * actual call share this synchronous stack; no re-admit or yield intervenes.
+   * A returned execution or no-match is the settled historical fact and is
+   * never reclassified by a later generation change.
+   */
   private async execute(
     line: string,
+    attachments: readonly CommandSubmitAttachment[],
     admission: { readonly signal: AbortSignal; readonly generation: Generation },
-    classify: (error: unknown) => RemoteWriteFailure = classifyRemoteWriteFailure,
-  ): Promise<NativeMutationResult<NativeCommandExecution | { readonly matched: false }>> {
+    classify: (error: unknown) => RemoteWriteFailure = classifyPreInvocationWriteFailure,
+  ): Promise<NativeCommandExecutionResult> {
     const interrupted = this.recheck(admission.generation)
     if (interrupted !== undefined) return interrupted
     let result: RemoteResult<CommandExecution | undefined>
     try {
-      result = await this.state.remote.commands.execute(this.sessionId as SessionId, line, [], admission.signal)
+      result = await this.state.remote.commands.execute(this.sessionId as SessionId, line, attachments, admission.signal)
     } catch (error) {
       return unknownResult(failureOf(error, 'NATIVE_COMMAND_OUTCOME_UNKNOWN', 'The command outcome could not be determined.', false))
     }
     if (!result.ok) return nativeWriteFailure(classify(result.error))
-    if (result.value === undefined) return { kind: 'committed', value: { matched: false } }
+    if (result.value === undefined) return { kind: 'not-matched' }
     try {
-      return { kind: 'committed', value: commandExecutionOf(result.value) }
+      return { kind: 'completed', ...commandExecutionOf(result.value) }
     } catch {
       return unknownResult({ code: 'NATIVE_INVALID_RESPONSE', message: 'The official command returned an unusable execution.' })
     }
   }
 
-  async command(line: string): Promise<NativeMutationResult<NativeCommandExecution | { readonly matched: false }>> {
+  async command(input: NativeCommandInput): Promise<NativeCommandOutcome> {
+    if (typeof input !== 'object' || input === null) {
+      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command input is required')
+    }
+    const line = input.line
     requireNonEmpty(line, 'line')
     if (!line.startsWith('/')) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'command line must start with a slash')
-    const admission = this.admission()
+    const attachments = captureCommandAttachments(input.attachments)
+    const admission = this.admission(input.signal)
     if ('kind' in admission) return admission
-    return await this.track(this.execute(line, admission))
+    const signal = admission.signal
+    // Register the operation before the body runs: a synchronous close during
+    // staging must be able to see and drain this operation. The microtask is
+    // ownership ordering, not a business terminal signal.
+    return await this.track(Promise.resolve().then(async (): Promise<NativeCommandOutcome> => {
+      const interruptedAtStart = this.recheck(admission.generation)
+      if (interruptedAtStart !== undefined) return interruptedAtStart
+      if (signal.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.')
+      const inputAttachments = attachments
+      // A known native child has no official command-file delivery route.
+      // Refuse the whole ordered input before any staging or business dispatch.
+      if (this.isKnownNativeChild() && inputAttachments.some(part => part.type === 'file')) {
+        return unsupportedResult(
+          'NATIVE_COMMAND_SUBAGENT_FILE_UNSUPPORTED',
+          'Native command file attachments are not supported for a native child Session.',
+        )
+      }
+      // Closed > stale > caller cancellation > the actual dispatch, rechecked
+      // after every real await and immediately before the final dispatch.
+      const preDispatchInterruption = (): NativeClosedFailure | NativeStaleFailure | NativeNotDispatchedFailure | undefined => {
+        const interrupted = this.recheck(admission.generation)
+        if (interrupted !== undefined) return interrupted
+        if (signal.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.')
+        return undefined
+      }
+      const ordered: CommandSubmitAttachment[] = []
+      try {
+        for (const part of inputAttachments) {
+          if (part.type === 'image') {
+            ordered.push({
+              type: 'image',
+              mediaType: part.mediaType,
+              data: Buffer.from(part.bytes.buffer, part.bytes.byteOffset, part.bytes.byteLength).toString('base64'),
+              ...part.name === undefined ? {} : { name: part.name },
+            })
+            continue
+          }
+          const beforeStaging = preDispatchInterruption()
+          if (beforeStaging !== undefined) return beforeStaging
+          const uploaded = await this.state.uploader.upload(this.sessionId, {
+            name: part.name,
+            byteLength: part.bytes.byteLength,
+            source: {
+              kind: 'client-stream',
+              open: () => (async function* (): AsyncIterable<Uint8Array> { yield part.bytes })(),
+            },
+          }, signal)
+          const afterStaging = preDispatchInterruption()
+          if (afterStaging !== undefined) return afterStaging
+          ordered.push({ type: 'file', receiptId: uploaded.receiptId })
+        }
+      } catch (error) {
+        const interrupted = this.recheck(admission.generation)
+        if (interrupted !== undefined) return interrupted
+        if (signal.aborted) return notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.')
+        return notDispatchedResult(
+          remoteFailureCode(error) ?? 'NATIVE_COMMAND_STAGING_FAILED',
+          'The command was not dispatched; attachment staging did not return a usable receipt.',
+        )
+      }
+      const beforeDispatch = preDispatchInterruption()
+      if (beforeDispatch !== undefined) return beforeDispatch
+      return await this.execute(line, ordered, admission)
+    }))
   }
 
   private async commandDefinition(admission: {
@@ -2722,14 +2900,14 @@ class OwnedNativeSession implements NativeSession {
       if (command.value.definitionId !== '@deepseek-ai/dsh-permission-presets') {
         return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNSUPPORTED', 'The effective permission command is not the official canonical definition.')
       }
-      const execution = await this.execute(`/permission ${presetId}`, admission, classifyConfigurationCommandFailure)
-      if (execution.kind !== 'committed') return execution
-      if ('matched' in execution.value) {
+      const execution = await this.execute(`/permission ${presetId}`, [], admission, classifyConfigurationCommandFailure)
+      if (execution.kind === 'not-matched') {
         return unsupportedResult('NATIVE_PERMISSION_COMMAND_UNAVAILABLE', 'The official permission command is not registered.')
       }
-      const commandId = execution.value.commandId
-      if (execution.value.result.kind === 'error') {
-        return unknownResult({ code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text }, { commandId })
+      if (execution.kind !== 'completed') return execution
+      const commandId = execution.commandId
+      if (execution.result.kind === 'error') {
+        return unknownResult({ code: 'NATIVE_PERMISSION_COMMAND_OUTCOME_UNKNOWN', message: execution.result.text }, { commandId })
       }
       const projections = await this.readConfigurationValues(admission)
       const readbackInterrupted = this.recheck(admission.generation)
@@ -2773,14 +2951,14 @@ class OwnedNativeSession implements NativeSession {
       if (command.value.definitionId !== '@deepseek-ai/dsh-plan-mode') {
         return unsupportedResult('NATIVE_PLAN_COMMAND_UNSUPPORTED', 'The effective plan command is not the official canonical definition.')
       }
-      const execution = await this.execute(active ? '/plan' : '/plan off', admission, classifyConfigurationCommandFailure)
-      if (execution.kind !== 'committed') return execution
-      if ('matched' in execution.value) {
+      const execution = await this.execute(active ? '/plan' : '/plan off', [], admission, classifyConfigurationCommandFailure)
+      if (execution.kind === 'not-matched') {
         return unsupportedResult('NATIVE_PLAN_COMMAND_UNAVAILABLE', 'The official plan command is not registered.')
       }
-      const commandId = execution.value.commandId
-      if (execution.value.result.kind === 'error') {
-        return unknownResult({ code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN', message: execution.value.result.text }, { commandId })
+      if (execution.kind !== 'completed') return execution
+      const commandId = execution.commandId
+      if (execution.result.kind === 'error') {
+        return unknownResult({ code: 'NATIVE_PLAN_COMMAND_OUTCOME_UNKNOWN', message: execution.result.text }, { commandId })
       }
       const projections = await this.readConfigurationValues(admission)
       const readbackInterrupted = this.recheck(admission.generation)
@@ -3725,7 +3903,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
             },
             created: value.created,
           }),
-          classifyCreateWriteFailure,
+          classifyPreInvocationWriteFailure,
         )
       })()),
       createSession: input => trackClientOperation(activeState, (async () => {
