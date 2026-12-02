@@ -9,7 +9,7 @@
  *       -> the REAL `SurfaceRuntime.repaintTarget()` projection glue
  *       -> the real mounted `TuiApp` (VirtualTerminal) committed the SAME array
  *       -> the optional read-only observer (`onTranscriptProjected`)
- *       -> PR1's pure mapper -> the real `@stencil-hq/tern` SDK surface
+ *       -> the production transcript mapper -> the real `@stencil-hq/tern` SDK surface
  *
  * STANDS-IN (never claimed as production): the runner-owned routing source
  * (the fold/window instances, the session facts and the status/preview sinks)
@@ -68,7 +68,7 @@ import type { SurfaceEventRoutingSource } from '../../src/app/surface/event-rout
 import type { AssistantLiveInput } from '../../src/runtime/assistant-stream-port.ts'
 import type { SubmissionPresentationItem } from '../../src/app/submission/presentation.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
-import { TranscriptNodeKeys, transcriptView } from '../../scripts/support/tern-tsp-transcript-view.ts'
+import { TranscriptNodeKeys, transcriptView } from '../../src/tui/tsp/transcript-view.ts'
 import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
