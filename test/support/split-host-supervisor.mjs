@@ -5388,9 +5388,6 @@ async function handleSetExtensionFixtureBytes(message) {
   if (lstatSync(entryReal).isSymbolicLink() || !statSync(entryReal).isFile()) {
     throw new Error('SET_EXTENSION_FIXTURE_BYTES: the installed fixture ./tui entry is not a regular file')
   }
-  if (statSync(entryReal).nlink !== 1) {
-    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the installed fixture ./tui entry is a shared hard link')
-  }
   const stagingPath = join(processExtensionFixtures.stagingDir, 'a', 'dist', 'tui.mjs')
   const original = readFileSync(stagingPath)
   const originalText = original.toString('utf8')
@@ -5400,6 +5397,9 @@ async function handleSetExtensionFixtureBytes(message) {
   const bytes = operation === 'changed'
     ? Buffer.from(originalText.replace('R8-A-LIVE', 'R8-A-NEW'))
     : original
+  // pnpm may hard-link the installed file from its content store. The atomic
+  // rename below replaces only THIS profile directory entry; the shared store
+  // inode is never written, so the operation remains Scene-private.
   const stats = statSync(entryReal)
   const temporary = join(parent, `.tui-${randomUUID()}.tmp`)
   writeFileSync(temporary, bytes, { mode: stats.mode & 0o777, flag: 'wx' })
