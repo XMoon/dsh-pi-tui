@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed a WebSocket transport dependency vulnerability that could cause denial of service through process memory exhaustion (CVE-2026-140009).
 
+### Fixed
+
+- Fullscreen drag-copy omits layout padding and soft wraps while preserving real line breaks and code indentation.
+
 ## [0.5.9] - 2026-12-01
 
 ### Added

@@ -1237,9 +1237,43 @@ test('fullscreen: selecting the complete expanded message copies its real text',
   vt.sendInput(`\x1b[<0;40;${lastY + 1}m`)
   await vt.waitForRender()
 
-  const expected = ['❯ line1', ...Array.from({ length: 10 }, (_, index) => `line${index + 2}`)].join('\n')
-  assert.equal(copied.join('\n'), expected, 'the complete expanded text must copy verbatim (with its prompt prefix)')
+  // X081: the fullscreen transcript selection copies the LOGICAL message text.
+  // The `❯ ` role marker and the two-cell continuation indent are presentation
+  // chrome, not message content, so they are not in the payload.
+  const expected = ['line1', ...Array.from({ length: 10 }, (_, index) => `line${index + 2}`)].join('\n')
+  assert.equal(copied.join('\n'), expected, 'the complete expanded message must copy its logical text')
   app.setFullscreen(false)
+  app.stop()
+})
+
+test('fullscreen: a copy across the folded long message keeps only the visible head and tail', async () => {
+  const vt = new VirtualTerminal(100, 40)
+  const copied: string[] = []
+  const app = new TuiApp(
+    vt,
+    { onSubmit: () => {}, onExit: () => {} },
+    { copySelection: async (text) => { copied.push(text); return true } },
+  )
+  app.start()
+  startedApps.add(app)
+  app.setTranscript([user(lines(21)), { kind: 'assistant', turn: 0, text: 'TAILANSWER' }])
+  app.setFullscreen(true)
+  const rows = await viewRows(vt)
+  assert.equal(compactMarkerCount(rows), 1, `the long message must start folded:\n${rows.join('\n')}`)
+  const headY = rows.findIndex(row => row.includes('line1'))
+  const tailY = rows.findIndex(row => row.includes('line21'))
+  assert.ok(headY >= 0 && tailY > headY, `the visible head and tail must be painted:\n${rows.join('\n')}`)
+  vt.sendInput(`\x1b[<0;1;${headY + 1}M`)
+  vt.sendInput(`\x1b[<32;60;${tailY + 1}M`)
+  vt.sendInput(`\x1b[<0;60;${tailY + 1}m`)
+  await vt.waitForRender()
+  assert.equal(copied.length, 1, `the folded drag must reach the copy policy:\n${rows.join('\n')}`)
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('line1\nline2\nline3\nline4'), text)
+  assert.ok(text.includes('line19\nline20\nline21'), text)
+  assert.ok(!text.includes('line5'), `hidden content was reconstructed:\n${text}`)
+  assert.ok(!text.includes('line10'), `hidden content was reconstructed:\n${text}`)
+  assert.ok(text.includes('rows compacted'), `the visible fold marker must survive:\n${text}`)
   app.stop()
 })
 
@@ -1401,9 +1435,11 @@ test('fullscreen: a rebuild between press and release still copies the real pain
   assert.ok(copied.length >= 1, `expected a copy gesture:\n${rows.join('\n')}`)
   const text = copied.join('\n')
   assert.ok(!text.includes('Collapse'), `no collapse chrome may ever be copied:\n${text}`)
-  // No copy filter exists any more: the painted REAL row below the user tail is
-  // copied verbatim, never blanked.
-  assert.ok(text.includes(paintedBelow.trim()), `a real painted row was wrongly blanked:\n${text}`)
+  // No copy filter exists any more: the real message row below the user tail is
+  // copied, never blanked. X081 removes only the assistant bullet chrome from
+  // the logical payload (`🐋  a-1` paints as `a-1`).
+  const paintedContent = paintedBelow.trim().replace(/^\S+\s+/u, '')
+  assert.ok(text.includes(paintedContent), `a real painted row was wrongly blanked:\n${text}`)
   app.setFullscreen(false)
   app.stop()
 })

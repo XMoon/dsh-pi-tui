@@ -886,14 +886,17 @@ workspace must return to.
 ### 10.2 Command selection read-through
 
 The Command drag selection deliberately does NOT use the alt screen's own
-`getActiveSelectionText()`: that path slices the PAINTED screen rows, trims each
-row and strips a leading 1–3 cell indent (X024), so it cannot reproduce a shell
-command's TABs, trailing spaces or soft wraps. The reader keeps its own
+`getActiveSelectionText()`: for a non-opt-in view that path slices the PAINTED
+screen rows, trims each row and strips a leading 1–3 cell indent (X024), so it
+cannot reproduce a shell command's TABs, trailing spaces or soft wraps. The
+reader keeps its own
 `visual row + display cell -> original UTF-16 half-open range` mapping instead
 and asks the alt screen only for the last painted rects. It never enables a
 second global SGR parser and never installs a second selection owner, so the
 fork's scrollbar interaction, wheel routing and native selection elsewhere on the
-same screen are untouched.
+same screen are untouched. The fullscreen transcript ScrollView is the ONE view
+that opts into the logical-row X081 projection; X024 remains the Job/legacy
+physical-row contract.
 
 ### 10.3 Settings workspace: a second, mutually exclusive screen lease
 

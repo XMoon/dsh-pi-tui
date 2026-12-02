@@ -9,4 +9,11 @@ describe("Text", () => {
 		text.setText("hello world");
 		assert.strictEqual(text.render(5), lines);
 	});
+
+	it("preserves the independent ANSI state of host rendered records", () => {
+		const records = ["\x1b[4mfirst", "second\x1b[24m"];
+		const grouped = new Text("", 0, 0, undefined, undefined, records).render(20);
+		const independentlyRendered = records.flatMap(record => new Text(record, 0, 0).render(20));
+		assert.deepStrictEqual(grouped, independentlyRendered);
+	});
 });

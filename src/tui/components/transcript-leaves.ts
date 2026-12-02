@@ -11,7 +11,14 @@
  * @module @xmoon76/dsh-pi-tui/tui/components/transcript-leaves
  */
 
-import { Text, truncateToWidth, visibleWidth } from '@xmoon76/pi-tui'
+import {
+  bindSelectionRowMetadata,
+  getSelectionRowMetadata,
+  type RowSelectionMeta,
+  Text,
+  truncateToWidth,
+  visibleWidth,
+} from '@xmoon76/pi-tui'
 import type { Component } from '@xmoon76/pi-tui'
 import { iconLead } from '../icons.ts'
 import type { IconStyle } from '../../domain/display/icons.ts'
@@ -30,9 +37,15 @@ export const DELIVERED_FILES_FOLDED_LIMIT = 4
 
 /** One blank row between consecutive transcript blocks (kimi/pi Spacer(1) parity). */
 export class Spacer implements Component {
+  private readonly row: string[]
+  constructor() {
+    this.row = bindSelectionRowMetadata([''], [
+      { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: 0 },
+    ])
+  }
   invalidate(): void {}
   render(): string[] {
-    return ['']
+    return this.row
   }
 }
 
@@ -127,7 +140,17 @@ export class FocusLivePaddingComponent implements Component {
 
   render(_width: number): string[] {
     if (!this.enabled()) return []
-    return Array.from({ length: Math.max(0, Math.floor(this.rows())) }, () => '')
+    const rows = Array.from({ length: Math.max(0, Math.floor(this.rows())) }, () => '')
+    return bindSelectionRowMetadata(
+      rows,
+      rows.map((_row, index) => ({
+        kind: 'layout' as const,
+        spans: [],
+        joinBefore: undefined,
+        owner: this,
+        row: index,
+      })),
+    )
   }
 }
 
@@ -178,6 +201,7 @@ export class BulletedComponent implements Component {
     }
     this.lastChild = child
     this.lastWidth = width
+    const childMetadata = getSelectionRowMetadata(child)
     this.cached = child.map((line, index) => {
       // A SIXEL occurrence is an inert token line, not paint text: the Screen
       // resolves it by EXACT line lookup (X072), so indenting it like a wrapped
@@ -193,6 +217,31 @@ export class BulletedComponent implements Component {
       if (index > 0 && line === '') return line
       return (index === 0 ? this.prefix : this.indent) + line
     })
+    if (childMetadata !== undefined) {
+      const metadata: RowSelectionMeta[] = child.map((line, index) => {
+        const source = childMetadata[index]
+        if (index > 0 && line.startsWith('\u2063SIXC:')) {
+          return { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
+        }
+        if (source === undefined) {
+          return { kind: 'legacy', spans: [], joinBefore: undefined, owner: this, row: index }
+        }
+        if (source.kind !== 'content') {
+          return { kind: source.kind, spans: [], joinBefore: source.joinBefore, owner: this, row: index }
+        }
+        return {
+          kind: 'content',
+          spans: source.spans.map((span) => ({
+            startCol: span.startCol + this.prefixWidth,
+            endCol: span.endCol + this.prefixWidth,
+          })),
+          joinBefore: source.joinBefore,
+          owner: this,
+          row: index,
+        }
+      })
+      bindSelectionRowMetadata(this.cached, metadata)
+    }
     return this.cached
   }
 }
@@ -387,14 +436,54 @@ export class UserBubbleComponent implements Component {
     this.lastChild = child
     this.lastWidth = width
     const indent = ' '.repeat(this.markerWidth)
-    const rows = this.compactRows(child, inner)
-    this.cached = rows.map((line, index) => {
+    const window = this.compactWindow(child, inner)
+    const childMetadata = getSelectionRowMetadata(child)
+    this.cached = window.rows.map((line, index) => {
       const prefix = index === 0 ? this.marker : indent
       // Pad to the full row so the bubble background covers the whole
       // line, wrapped continuation rows included.
       const pad = ' '.repeat(Math.max(0, inner - visibleWidth(line)))
       return this.bg(prefix + line + pad)
     })
+    if (childMetadata !== undefined) {
+      const markerIndex = (window.source?.indexOf(-1) ?? -1)
+      const metadata: RowSelectionMeta[] = window.rows.map((line, index) => {
+        const sourceIndex = window.source?.[index] ?? index
+        if (sourceIndex < 0) {
+          // The compact overflow marker is a visible independent row. It is
+          // copyable text, but it is a hard boundary: it never joins the
+          // hidden body range or the tail after it.
+          return {
+            kind: 'content',
+            spans: [{ startCol: this.markerWidth, endCol: this.markerWidth + visibleWidth(line) }],
+            joinBefore: undefined,
+            owner: this,
+            row: index,
+          }
+        }
+        const source = childMetadata[sourceIndex]
+        if (source === undefined) {
+          return { kind: 'legacy', spans: [], joinBefore: undefined, owner: this, row: index }
+        }
+        // The tail is not a new source start: it is a hard row after the
+        // marker, so it can never soft-join the hidden range.
+        const joinBefore = markerIndex >= 0 && index === markerIndex + 1 ? undefined : source.joinBefore
+        if (source.kind !== 'content') {
+          return { kind: source.kind, spans: [], joinBefore, owner: this, row: index }
+        }
+        return {
+          kind: 'content',
+          spans: source.spans.map((span) => ({
+            startCol: span.startCol + this.markerWidth,
+            endCol: span.endCol + this.markerWidth,
+          })),
+          joinBefore,
+          owner: this,
+          row: index,
+        }
+      })
+      bindSelectionRowMetadata(this.cached, metadata)
+    }
     return this.cached
   }
 
@@ -403,11 +492,15 @@ export class UserBubbleComponent implements Component {
    * the rows the current width actually produces, so a resize re-decides
    * (no baked compact count/marker position). An EXPANDED bubble keeps the
    * full rows and only records that it is collapse-eligible. */
-  private compactRows(child: string[], inner: number): string[] {
+  private compactWindow(
+    child: string[],
+    inner: number,
+  ): { rows: string[]; source?: readonly number[] } {
     this.lastCompactMarkerRow = undefined
     this.lastCollapseEligible = false
+    const identity = (): { rows: string[]; source?: readonly number[] } => ({ rows: child })
     const options = this.compactOptions
-    if (options === undefined) return child
+    if (options === undefined) return identity()
     // The SAME shared window the relay Context row uses: decide and slice on
     // the visual rows the current width produced.
     const window = longMessageDisclosureWindow(child, options, {
@@ -422,10 +515,11 @@ export class UserBubbleComponent implements Component {
     })
     if (options.expanded) {
       this.lastCollapseEligible = window.long
-      return child
+      return identity()
     }
     this.lastCompactMarkerRow = window.markerRow
-    return [...window.rows]
+    if (window.markerRow === undefined) return identity()
+    return { rows: [...window.rows], source: window.sourceIndices }
   }
 }
 

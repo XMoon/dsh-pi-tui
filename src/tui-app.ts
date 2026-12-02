@@ -42,7 +42,6 @@ import {
   stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
-  wrapTextWithAnsi,
   type Component,
   type Focusable,
   isFocusable,
@@ -63,7 +62,14 @@ import {
   dispatchMouseEvent,
   type AltScreenSearchMatch,
   type AltScreenSearchSegment,
+  type RowSelectionMeta,
+  wrapTextWithAnsiWithSelection,
 } from '@xmoon76/pi-tui'
+import {
+  layoutSelectionRowsForText,
+  legacySelectionRowsForText,
+  prefixedSelectionRows,
+} from './tui/components/transcript/selection-provenance.ts'
 import {
   SearchablePicker,
   type SearchablePickerTruncatePrimaryContext,
@@ -170,7 +176,7 @@ import {
 import { darkColors, detectThemeFromBackground, lightColors, type ColorPalette } from './domain/display/theme.ts'
 import { detectThemeFromColorFgBg, themeOptOut } from './client/theme/environment.ts'
 import { isDiffResult, summarizeDiffs } from './tui/transcript/diff-projection.ts'
-import { renderDiffLines, renderDiffView } from './tui/components/transcript/diff.ts'
+import { renderDiffLines, renderDiffView, renderDiffViewRows } from './tui/components/transcript/diff.ts'
 import { ENABLE_FOCUS_REPORTING, isFocusReport } from './tui/notification/terminal-focus.ts'
 import { TaskBrowserPanel } from './tui/panels/task-panel.ts'
 import { planTaskQuickLayout, TaskQuickAccessory } from './tui/panels/task-quick-accessory.ts'
@@ -992,10 +998,12 @@ function preview(text: string, lines: number): string {
  * original no-body shape for an empty reasoning source. */
 function expandedThinkingTextComponent(safeBodyText: string | undefined, iconStyle: IconStyle): Text {
   const head = color.textDim(`${iconLead('thinking', iconStyle)}Thinking`)
-  const body = safeBodyText === undefined
-    ? ''
-    : safeBodyText.split('\n').map(line => `  ${line}`).join('\n')
-  return new Text([head, color.textDimItalic(body)].filter(line => line !== '').join('\n'), 0, 0)
+  const bodyLines = safeBodyText === undefined ? [] : safeBodyText.split('\n')
+  const plainLines = [head, ...bodyLines.map(line => `  ${line}`)]
+  const body = bodyLines.length === 0 ? '' : color.textDimItalic(plainLines.slice(1).join('\n'))
+  const text = body === '' ? head : `${head}\n${body}`
+  const prefixes = plainLines.map((_line, index) => (index === 0 ? 0 : 2))
+  return new Text(text, 0, 0, undefined, prefixedSelectionRows(plainLines, prefixes))
 }
 
 
@@ -1129,7 +1137,8 @@ class PendingUserComponent implements Component {
     )
     this.container = new Container()
     this.container.addChild(this.bubble)
-    this.container.addChild(new Text(color.textDim(`  ${pendingUserStatusText(row, running)}`), 0, 0))
+    const status = `  ${pendingUserStatusText(row, running)}`
+    this.container.addChild(new Text(color.textDim(status), 0, 0, undefined, layoutSelectionRowsForText(status)))
   }
 
   render(width: number): string[] {
@@ -9638,6 +9647,10 @@ export class TuiApp {
         follow: 'end',
         primary: true,
         scrollbar: 'auto',
+        // The ONE transcript view whose selection copies the logical displayed
+        // text (fork divergence X081). Every other ScrollView keeps the
+        // historical physical-row copy contract.
+        selectionCopy: 'logical',
       })
       // Scroll profiler (diagnostic): a scroll request opens a frame window
       // that closes at the next paint-snapshot commit, so coalesced frames
@@ -13365,7 +13378,7 @@ export class TuiApp {
         : truncateToWidth(` ${summary}`, remaining, '…')
       return color.textDim(`${headShown}${summaryShown}${tailShown}`)
     })
-    return new Text(lines.join('\n'), 0, 0)
+    return new Text(lines.join('\n'), 0, 0, undefined, layoutSelectionRowsForText(lines.join('\n')))
   }
 
   /** The presenter bridge for one collapsed Action source
@@ -15002,7 +15015,7 @@ export class TuiApp {
           this.messagesView.addChild(gutter)
           if (entry.truncatedMarker) {
             const marker = truncateToWidth(color.textMuted('  (output may be truncated)'), width, '…')
-            this.messagesView.addChild(new TranscriptGutterComponent(new Text(marker, 0, 0)))
+            this.messagesView.addChild(new TranscriptGutterComponent(new Text(marker, 0, 0, undefined, prefixedSelectionRows([marker], [2]))))
           }
           if (index < renderedBlocks.length - 1) {
             this.messagesView.addChild(new Spacer())
@@ -15026,7 +15039,8 @@ export class TuiApp {
     if (mount) {
       chromeHeight = 0
       if (this.transcriptWindowHint !== '') {
-        const hint = new TranscriptGutterComponent(new Text(color.textDim(this.transcriptWindowHint), 0, 0))
+        const hintText = color.textDim(this.transcriptWindowHint)
+        const hint = new TranscriptGutterComponent(new Text(hintText, 0, 0, undefined, layoutSelectionRowsForText(hintText)))
         this.messagesView.addChild(hint)
         chromeHeight += hint.render(this.terminal.columns).length
       }
@@ -15043,7 +15057,7 @@ export class TuiApp {
         const line = this.notifyKind === 'info'
           ? color.textDim(`ℹ ${noticeText}`)
           : color.error(`✗ ${noticeText}`)
-        const notice = new TranscriptGutterComponent(new Text(line, 0, 0))
+        const notice = new TranscriptGutterComponent(new Text(line, 0, 0, undefined, layoutSelectionRowsForText(line)))
         this.messagesView.addChild(notice)
         chromeHeight += notice.render(this.terminal.columns).length
       }
@@ -22594,7 +22608,8 @@ export class TuiApp {
       if (message.interrupted) {
         const interrupted = new Container()
         interrupted.addChild(body)
-        interrupted.addChild(new Text(color.textDimItalic('  (interrupted)'), 0, 0))
+        const interruptedRow = color.textDimItalic('  (interrupted)')
+        interrupted.addChild(new Text(interruptedRow, 0, 0, undefined, layoutSelectionRowsForText(interruptedRow)))
         bodyWithStatus = interrupted
       }
       const withFiles = this.withDeliveredFiles(bodyWithStatus, message, expanded)
@@ -22663,7 +22678,8 @@ export class TuiApp {
         const icon = iconPrefix(message.icon ?? 'context-generic', this.iconStyle)
         const label = sanitizedPhysicalLine(message.label)
         if (expanded) {
-          row.addChild(new Text(color.textMuted(`${icon}Context injection ${label}`), 0, 0))
+          const injectionHead = color.textMuted(`${icon}Context injection ${label}`)
+          row.addChild(new Text(injectionHead, 0, 0, undefined, layoutSelectionRowsForText(injectionHead)))
           if (isPtcImageContext(message)) {
             // The producer's structured content is the ONE display authority
             // for an image-bearing PTC Context: text and images render in
@@ -22709,11 +22725,12 @@ export class TuiApp {
           // truncation uses the transcript CONTENT width (the gutter
           // contract), so the baked line fits the paint width exactly and
           // the row can never wrap.
-          row.addChild(new Text(truncateToWidth(
+          const foldedContext = truncateToWidth(
             color.textMuted(`${icon}Context injection ${label}${summary} (${this.expandHint(expandHint)} to expand)`),
             width,
             '…',
-          ), 0, 0))
+          )
+          row.addChild(new Text(foldedContext, 0, 0, undefined, legacySelectionRowsForText(foldedContext)))
         }
         return row
       }
@@ -22721,11 +22738,16 @@ export class TuiApp {
       const text = expanded
         ? `${color.textMuted('§')} ${color.textDim(unwrapped)}`
         : color.textMuted(`§ ${truncateToWidth(preview(unwrapped, 2), Math.max(1, width - 22), '…')} (${this.expandHint(expandHint)} to expand)`)
-      return new Text(text, 0, 0)
+      const rows = text.split('\n')
+      const prefixes = expanded
+        ? rows.map((_row, index) => (index === 0 ? 2 : 0))
+        : rows.map(() => 2)
+      return new Text(text, 0, 0, undefined, prefixedSelectionRows(rows, prefixes))
     }
     if (message.kind === 'summary') {
       // Windowing: turns older than the display window collapse to one line.
-      return new Text(color.textDim(sanitizeDisplayText(message.text)), 0, 0)
+      const summaryText = color.textDim(sanitizeDisplayText(message.text))
+      return new Text(summaryText, 0, 0)
     }
     if (message.kind === 'compaction') {
       // Compaction card (web CompactionItem parity): a title row with the
@@ -22760,9 +22782,12 @@ export class TuiApp {
         ? `Compacted ${message.items} history item${message.items === 1 ? '' : 's'} (~${message.tokens} tokens)`
         : ''
       const card = new Container()
-      card.addChild(new Text(title, 0, 0))
+      card.addChild(new Text(title, 0, 0, undefined, layoutSelectionRowsForText(title)))
       if (expanded) {
-        if (counts !== '') card.addChild(new Text(color.textDim(counts), 0, 0))
+        if (counts !== '') {
+          const countsText = color.textDim(counts)
+          card.addChild(new Text(countsText, 0, 0, undefined, layoutSelectionRowsForText(countsText)))
+        }
         if (message.text !== '') {
           card.addChild(new Markdown(sanitizeDisplayText(message.text), 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS))
         } else if (failed !== undefined && failed !== '') {
@@ -22848,14 +22873,16 @@ export class TuiApp {
         else this.searchSourceRegionsByMessage.delete(message)
       }
       if (expanded) {
-        card.addChild(new Text(`${headIdentity}${statusPart}`, 0, 0))
+        const commandHead = `${headIdentity}${statusPart}`
+        card.addChild(new Text(commandHead, 0, 0, undefined, layoutSelectionRowsForText(commandHead)))
         const body = outcomeText ?? ''
         if (body !== '') {
           const outcomeColor = message.outcome?.kind === 'error' ? color.error : undefined
           card.addChild(new Markdown(outcomeColor === undefined ? body : outcomeColor(body), 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS))
         }
       } else {
-        card.addChild(new Text(`${visibleIdentity}${visibleStatus}`, 0, 0))
+        const foldedCommandHead = `${visibleIdentity}${visibleStatus}`
+        card.addChild(new Text(foldedCommandHead, 0, 0, undefined, layoutSelectionRowsForText(foldedCommandHead)))
         if (outcomePreview !== undefined) {
           // A disclosure hint appears ONLY when content was actually cut
           // (more lines than the preview, or a width truncation) — a fully
@@ -22868,7 +22895,15 @@ export class TuiApp {
           const hint = truncated ? color.textDim(` (${this.expandHint(expandHint)} to expand)`) : ''
           const previewBudget = hint === '' ? width : Math.max(2, width - visibleWidth(hint))
           const preview = truncateToWidth(`  ${outcomeColor(outcomePreview)}`, previewBudget, '…')
-          card.addChild(new Text(truncateToWidth(`${preview}${hint}`, width, '…'), 0, 0))
+          const previewRow = truncateToWidth(`${preview}${hint}`, width, '…')
+          const previewEnd = Math.min(visibleWidth(previewRow), 2 + visibleWidth(outcomePreview))
+          card.addChild(new Text(previewRow, 0, 0, undefined, [{
+            kind: 'content',
+            spans: previewEnd > 2 ? [{ startCol: 2, endCol: previewEnd }] : [],
+            joinBefore: undefined,
+            owner: this,
+            row: 0,
+          }]))
         }
       }
       return card
@@ -22886,9 +22921,7 @@ export class TuiApp {
         : `Tool request not started · ${sanitizedPhysicalLine(toolTitle(message.name))}`
       card.addChild(new Text(color.error(truncateToWidth(identity, width, '…')), 0, 0))
       if (expanded && message.result !== '') {
-        for (const line of message.result.split('\n')) {
-          card.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
-        }
+        this.addContiguousTextRows(card, message.result.split('\n').map(line => color.textDim(sanitizeDisplayText(line))))
       }
       return card
     }
@@ -22989,7 +23022,7 @@ export class TuiApp {
       // Action headers and payloads are live width-aware components; every
       // other host card keeps its existing Text path and cache behavior.
       card.addChild(action === undefined
-        ? new Text(expandedHead, 0, 0)
+        ? new Text(expandedHead, 0, 0, undefined, layoutSelectionRowsForText(expandedHead))
         : new CompactTextPreview(head, 1, ''))
       // An explicitly expanded card renders diff bodies in full; the
       // default recent-turn view caps them (kimi parity). The flag is
@@ -23036,6 +23069,11 @@ export class TuiApp {
         return card
       }
       const rows: string[] = []
+      const rowPrefixes: Array<{ prefix: number; kind: 'content' | 'layout' | 'legacy' }> = []
+      const pushRow = (text: string, prefix = 0, kind: 'content' | 'layout' | 'legacy' = 'content'): void => {
+        rows.push(text)
+        rowPrefixes.push({ prefix, kind })
+      }
       // The header already carries friendly summaries (todo counts, web
       // query/url via SUMMARY_KEYS, skill name via the first string arg),
       // so the folded preview only adds a tool identity when the header
@@ -23139,41 +23177,54 @@ export class TuiApp {
       if (callPreview?.kind === 'bash' && callPreview.command !== '') {
         // The command row owns the result preview's separate line (kimi
         // ShellExecution layout), so the head row carries no result text.
-        rows.push(truncateToWidth(`${head}${callHead}`, width, '…'))
+        pushRow(truncateToWidth(`${head}${callHead}`, width, '…'), 0, 'layout')
         const commandLines = sanitizeDisplayText(callPreview.command).split('\n')
         const shown = commandLines.slice(0, FOLDED_COMMAND_LINES)
         const prompt = color.shellMode('$ ')
         const indent = '  '
         const contentWidth = Math.max(1, width - visibleWidth(indent) - visibleWidth(prompt))
-        rows.push(`${indent}${prompt}${truncateToWidth(color.textDim(shown[0] ?? ''), contentWidth, '…')}`)
+        pushRow(`${indent}${prompt}${truncateToWidth(color.textDim(shown[0] ?? ''), contentWidth, '…')}`, visibleWidth(indent) + visibleWidth(prompt))
         for (const line of shown.slice(1)) {
-          rows.push(`${indent}${' '.repeat(visibleWidth(prompt))}${truncateToWidth(color.textDim(line), contentWidth, '…')}`)
+          pushRow(`${indent}${' '.repeat(visibleWidth(prompt))}${truncateToWidth(color.textDim(line), contentWidth, '…')}`, visibleWidth(indent) + visibleWidth(prompt))
         }
         if (commandLines.length > FOLDED_COMMAND_LINES) {
-          rows.push(color.textDim(`${indent}… ${commandLines.length - FOLDED_COMMAND_LINES} more command lines (${this.expandHint(expandHint)} to expand)`))
+          pushRow(color.textDim(`${indent}… ${commandLines.length - FOLDED_COMMAND_LINES} more command lines (${this.expandHint(expandHint)} to expand)`), 2)
         }
         // The result preview gets its own row so the command never shares a
         // line with output (kimi ShellExecution layout).
         if (resultPreview !== '') {
-          rows.push(color.textDim(`  ${resultPreview}`))
+          pushRow(color.textDim(`  ${resultPreview}`), 2)
         }
       } else if (diffBody !== undefined && diffBody.length > 0) {
-        rows.push(truncateToWidth(`${headWithPreview}`, width, '…'))
-        for (const line of renderDiffView(diffBody, this.workspaceRoot, {
+        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'legacy')
+        for (const diffRow of renderDiffViewRows(diffBody, this.workspaceRoot, {
           maxLines: FOLDED_DIFF_LINES,
           expandHint: `${this.expandHint(expandHint)} to expand`,
           headerMode: message.name === 'edit'
             ? diffBody.length === 1 ? 'none' : 'stats-only'
             : 'full',
         })) {
-          rows.push(`  ${line}`)
+          if (diffRow.kind === 'layout') pushRow(`  ${diffRow.line}`, 0, 'layout')
+          else pushRow(`  ${diffRow.line}`, 2 + diffRow.prefixWidth)
         }
       } else if (structuredEditDiff) {
-        rows.push(truncateToWidth(`${headWithPreview}`, width, '…'))
+        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'legacy')
       } else {
-        rows.push(truncateToWidth(headWithPreview, width, '…'))
+        pushRow(truncateToWidth(headWithPreview, width, '…'), 0, 'legacy')
       }
-      card.addChild(new Text(rows.join('\n'), 0, 0))
+      const foldedSelectionRows: RowSelectionMeta[] = rows.map((row, index) => {
+        const meta = rowPrefixes[index]!
+        if (meta.kind === 'layout' || meta.kind === 'legacy') {
+          return { kind: meta.kind, spans: [], joinBefore: undefined, owner: this, row: index }
+        }
+        const width = visibleWidth(row)
+        // A folded diff/command source blank paints only its gutter/prefix.
+        // It is still a real source line and must contribute a hard newline.
+        return width <= meta.prefix
+          ? { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: index }
+          : { kind: 'content', spans: [{ startCol: meta.prefix, endCol: width }], joinBefore: undefined, owner: this, row: index }
+      })
+      card.addChild(new Text(rows.join('\n'), 0, 0, undefined, foldedSelectionRows))
     }
     // PTC nested sub-calls (`tool/ptc-dispatch` events): recursively
     // attached to the parent card, never top-level surface items. The child
@@ -23241,7 +23292,8 @@ export class TuiApp {
     const icon = iconPrefix(toolIconSemantic(child.name), this.iconStyle)
     const head = color.textDim(`${disclosure} ${icon}${subTitle}${subSummary === '' ? '' : ` ${subSummary}`}`)
     const pad = ' '.repeat(indent)
-    card.addChild(new Text(truncateToWidth(`${pad}${head} ${pill}`, width, '…'), 0, 0))
+    const subHeadRow = truncateToWidth(`${pad}${head} ${pill}`, width, '…')
+    card.addChild(new Text(subHeadRow, 0, 0, undefined, prefixedSelectionRows([subHeadRow], [visibleWidth(pad)])))
     hits.push({ top: row, height: 1, subCallId: child.subCallId ?? '' })
     // Proven regions for this child's fields. Header row: the title is the
     // tool NAME and the summary its ARGS; the executed `$ command` row below is
@@ -23266,7 +23318,9 @@ export class TuiApp {
       // the description, so the real command must never be lost.
       const command = this.terminalCommand(child.name, child.args)
       if (command !== '') {
-        card.addChild(new Text(truncateToWidth(`${pad}  ${this.shellPrompt(child.name)}${color.textDim(sanitizedPhysicalLine(command))}`, width, '…'), 0, 0))
+        const commandPrefix = `${pad}  ${this.shellPrompt(child.name)}`
+        const commandRow = truncateToWidth(`${commandPrefix}${color.textDim(sanitizedPhysicalLine(command))}`, width, '…')
+        card.addChild(new Text(commandRow, 0, 0, undefined, prefixedSelectionRows([commandRow], [visibleWidth(commandPrefix)])))
         rows += 1
       }
       // A sub-call with a PRESENTER generic body (the official plan-review
@@ -23281,15 +23335,51 @@ export class TuiApp {
         // The body WRAPS at the nested content width (the top-level generic
         // card's `Text` does the same): a long plan paragraph must never lose
         // its tail to a one-line truncation — the reading step has to reach the
-        // complete plan, including its last words.
+        // complete plan, including its last words. One Text per block carries
+        // a local prewrap group identity so a soft-wrapped fragment joins back
+        // to its real source row instead of becoming a hard row. (X081.)
         const contentWidth = Math.max(1, width - visibleWidth(pad) - 2)
+        const bodyPrefix = `${pad}  `
         for (const block of callView.content ?? []) {
           const body = block.type === 'text' ? block.text : this.blockDisplayText(block)
-          for (const line of sanitizeDisplayText(body).split('\n')) {
-            for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
-              card.addChild(new Text(`${pad}  ${color.textDim(wrappedLine)}`, 0, 0))
+          const bodyLines: string[] = []
+          const bodyMetadata: RowSelectionMeta[] = []
+          let carryJoin = ''
+          const logicalLines = sanitizeDisplayText(body).split('\n')
+          for (let lineIndex = 0; lineIndex < logicalLines.length; lineIndex++) {
+            const line = logicalLines[lineIndex]!
+            // The base presentation created one Text per prewrapped fragment;
+            // a pure empty fragment painted no row. Keep that omission at this
+            // production seam while retaining the per-block Text and its carry.
+            if (line === '') continue
+            const initialJoin = lineIndex === 0 ? undefined : '\n'
+            const wrapped = wrapTextWithAnsiWithSelection(line, contentWidth, undefined, initialJoin, carryJoin)
+            carryJoin = wrapped.carryJoin
+            for (let wrappedIndex = 0; wrappedIndex < wrapped.lines.length; wrappedIndex++) {
+              const trace = wrapped.selection[wrappedIndex]!
+              const styled = color.textDim(wrapped.lines[wrappedIndex]!)
+              if (styled === '') continue
+              const bodyRow = `${bodyPrefix}${styled}`
+              bodyLines.push(bodyRow)
+              const bodyWidth = visibleWidth(bodyRow)
+              const prefixWidth = visibleWidth(bodyPrefix)
+              const kind = trace.kind === 'layout'
+                ? 'layout'
+                : bodyWidth <= prefixWidth
+                  ? 'blank'
+                  : 'content'
+              bodyMetadata.push({
+                kind,
+                spans: kind === 'content' ? [{ startCol: prefixWidth, endCol: bodyWidth }] : [],
+                joinBefore: trace.joinBefore,
+                owner: this,
+                row: bodyMetadata.length,
+              })
               contentRows += 1
             }
+          }
+          if (bodyLines.length > 0) {
+            card.addChild(new Text(bodyLines.join('\n'), 0, 0, undefined, bodyMetadata))
           }
         }
         if (contentRows > 0) {
@@ -23315,8 +23405,10 @@ export class TuiApp {
         // whitelisted SGR (`sanitizeDisplayLog`), plain text and image identity
         // are escape-free. Re-projecting here with `sanitizedPhysicalLine` would
         // strip that SGR and change the established terminal-output contract.
+        const resultPrefix = `${pad}  `
         for (const line of resultLines) {
-          card.addChild(new Text(truncateToWidth(`${pad}  ${color.textDim(line)}`, width, '…'), 0, 0))
+          const resultRow = truncateToWidth(`${resultPrefix}${color.textDim(line)}`, width, '…')
+          card.addChild(new Text(resultRow, 0, 0, undefined, prefixedSelectionRows([resultRow], [visibleWidth(resultPrefix)])))
           rows += 1
         }
       }
@@ -23446,10 +23538,31 @@ export class TuiApp {
     if (command === '') return
     const styledPrompt = color.shellMode(prompt)
     const lines = sanitizeDisplayText(command).split('\n')
+    const rows: string[] = []
+    const prefixes: number[] = []
     for (const [index, line] of lines.entries()) {
       const prefix = index === 0 ? styledPrompt : ' '.repeat(visibleWidth(styledPrompt))
-      card.addChild(new Text(`${prefix}${color.textDim(line)}`, 0, 0))
+      rows.push(`${prefix}${color.textDim(line)}`)
+      prefixes.push(visibleWidth(prefix))
     }
+    this.addContiguousTextRows(card, rows, prefixes)
+  }
+
+  /** One Text for a contiguous displayed source run, so the existing wrapper
+   * owns a trailing hard-LF carry across the next retained row. Rows whose
+   * whole text is empty keep the old per-line Text omission; styled whitespace
+   * remains visible content. */
+  private addContiguousTextRows(card: Container, rows: readonly string[], prefixes?: readonly number[]): void {
+    const keptRows: string[] = []
+    const keptPrefixes: number[] = []
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index]!
+      if (row.trim() === '') continue
+      keptRows.push(row)
+      keptPrefixes.push(prefixes?.[index] ?? 0)
+    }
+    if (keptRows.length === 0) return
+    card.addChild(new Text('', 0, 0, undefined, prefixedSelectionRows(keptRows, keptPrefixes), keptRows))
   }
 
   /** The bash/pwsh command from the raw args ('' when not a terminal call). */
@@ -23484,12 +23597,14 @@ export class TuiApp {
     const indent = '  '
     const contentWidth = Math.max(1, width - visibleWidth(indent) - 2)
     const rows = [truncateToWidth(head, width, '…')]
+    const rowPrefixes = [0]
     // The command row (kimi ShellExecution layout): the local shell card's
     // `args` IS the raw command string (never JSON).
     const prompt = color.shellMode('$ ')
     rows.push(`${indent}${prompt}${truncateToWidth(color.textDim(sanitizedPhysicalLine(message.args)), contentWidth, '…')}`)
+    rowPrefixes.push(visibleWidth(indent) + visibleWidth(prompt))
     if (running) {
-      card.addChild(new Text(rows.join('\n'), 0, 0))
+      card.addChild(new Text(rows.join('\n'), 0, 0, undefined, prefixedSelectionRows(rows, rowPrefixes)))
       return
     }
     const body = sanitizeDisplayLog(message.result)
@@ -23516,8 +23631,9 @@ export class TuiApp {
     const suffix = showHint ? color.textDim(suffixText) : ''
     if (summary !== '' || markerText !== '') {
       rows.push(`${indent}${truncateToWidth(color.textDim(summary), summaryBudget, '…')}${markerText === '' ? '' : color.textDim(markerText)}${suffix}`)
+      rowPrefixes.push(visibleWidth(indent))
     }
-    card.addChild(new Text(rows.join('\n'), 0, 0))
+    card.addChild(new Text(rows.join('\n'), 0, 0, undefined, prefixedSelectionRows(rows, rowPrefixes)))
   }
 
   /** The ONE settled fact the folded shell card paints: an authoritative
@@ -23596,7 +23712,14 @@ export class TuiApp {
     const pushFieldRegion = (sourceKey: string, row: number, startCol: number, endCol: number, sourceText: string): void => {
       if (endCol > startCol) regions.push({ sourceKey, anchorRow: row, rowStart: row, rowEnd: row + 1, columns: { startCol, endCol }, sourceText })
     }
-    rows.push(truncateToWidth(head, width, '…'))
+    const rowPrefixes: number[] = []
+    const rowKinds: Array<'content' | 'layout'> = []
+    const pushWorkflowRow = (text: string, prefix: number, kind: 'content' | 'layout' = 'content'): void => {
+      rows.push(text)
+      rowPrefixes.push(prefix)
+      rowKinds.push(kind)
+    }
+    pushWorkflowRow(truncateToWidth(head, width, '…'), 0, 'layout')
     hits.push({ top: 0, height: 1, hit: { kind: 'run', runId } })
     // The run header row carries the kind word, the run name and the status
     // pill: distinct visible-column spans so each semantic field maps to its
@@ -23616,7 +23739,7 @@ export class TuiApp {
     // members stay hidden, the aggregate never does).
     const runSummary = workflowRunSummaryText(workflowStatusCounts(message.members))
     if (runSummary !== '') {
-      rows.push(truncateToWidth(color.textDim(`  ${runSummary}`), width, '…'))
+      pushWorkflowRow(truncateToWidth(color.textDim(`  ${runSummary}`), width, '…'), 2)
     }
     if (runOpen) {
       const phases = workflowPhasePresentations(message.members)
@@ -23625,11 +23748,11 @@ export class TuiApp {
         const phaseDisclosure = phaseOpen ? '▼' : '▶'
         const phaseLabel = sanitizedPhysicalLine(phase.label)
         const countLabel = phase.members.length === 1 ? '1 agent' : `${phase.members.length} agents`
-        rows.push(truncateToWidth(
+        pushWorkflowRow(truncateToWidth(
           `${color.textDim(`  ${phaseDisclosure} ${phaseLabel}`)} ${color.textMuted(countLabel)}`,
           width,
           '…',
-        ))
+        ), 4)
         hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'phase', runId, phaseKey: phase.key } })
         const phasePrefix = `  ${phaseDisclosure} `
         const phaseSpan = fieldSpans(phasePrefix, phaseLabel, undefined)
@@ -23643,11 +23766,11 @@ export class TuiApp {
             const prefix = `    ${workflowMemberMark(member.status)} `
             const memberLabel = sanitizedPhysicalLine(member.label)
             const memberStatus = sanitizedPhysicalLine(member.status)
-            rows.push(truncateToWidth(
+            pushWorkflowRow(truncateToWidth(
               `${prefix}${memberLabel} — ${color.textDim(memberStatus)}`,
               width,
               '…',
-            ))
+            ), visibleWidth(prefix))
             const spans = fieldSpans(prefix, memberLabel, memberStatus)
             const memberBase = `workflow-member.${phase.key}.${member.seq}`
             pushFieldRegion(`${memberBase}.label`, rows.length - 1, spans.labelStart, spans.labelEnd, member.label)
@@ -23661,12 +23784,12 @@ export class TuiApp {
           // viewer entry — never a dynamic running top-N (plan §5.3).
           const counts = workflowCountsText(phase.counts)
           if (counts !== '') {
-            rows.push(truncateToWidth(color.textDim(`    ${counts}`), width, '…'))
+            pushWorkflowRow(truncateToWidth(color.textDim(`    ${counts}`), width, '…'), 4)
           }
           for (const member of phase.anomalyPreview) {
             const prefix = `    ${workflowMemberMark(member.status)} `
             const memberLabel = sanitizedPhysicalLine(member.label)
-            rows.push(truncateToWidth(`${prefix}${memberLabel}`, width, '…'))
+            pushWorkflowRow(truncateToWidth(`${prefix}${memberLabel}`, width, '…'), visibleWidth(prefix))
             // The anomaly-preview row IS the visible row for that member (the
             // context row is deliberately suppressed for previewed members).
             // Its status text is not rendered, so only the label region exists.
@@ -23674,9 +23797,9 @@ export class TuiApp {
             pushFieldRegion(`workflow-member.${phase.key}.${member.seq}.label`, rows.length - 1, spans.labelStart, spans.labelEnd, member.label)
           }
           if (phase.hiddenAnomalyCount > 0) {
-            rows.push(truncateToWidth(color.textDim(`    … ${phase.hiddenAnomalyCount} more abnormal`), width, '…'))
+            pushWorkflowRow(truncateToWidth(color.textDim(`    … ${phase.hiddenAnomalyCount} more abnormal`), width, '…'), 4)
           }
-          rows.push(truncateToWidth(`    ${color.textDim('›')} View ${phase.members.length} agents`, width, '…'))
+          pushWorkflowRow(truncateToWidth(`    ${color.textDim('›')} View ${phase.members.length} agents`, width, '…'), 0, 'layout')
           hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'phase-agents', runId, phaseKey: phase.key } })
           // Search-only context row (plan §6.6): a member hidden by the large
           // phase's aggregate still gets ONE visible, highlightable row while
@@ -23690,11 +23813,11 @@ export class TuiApp {
             const prefix = `    ${color.textDim('↳')} `
             const contextLabel = sanitizedPhysicalLine(context.label)
             const contextStatus = sanitizedPhysicalLine(context.status)
-            rows.push(truncateToWidth(
+            pushWorkflowRow(truncateToWidth(
               `${prefix}${contextLabel} — ${color.textDim(contextStatus)}`,
               width,
               '…',
-            ))
+            ), visibleWidth(prefix))
             const spans = fieldSpans(prefix, contextLabel, contextStatus)
             const memberBase = `workflow-member.${phase.key}.${context.seq}`
             pushFieldRegion(`${memberBase}.label`, rows.length - 1, spans.labelStart, spans.labelEnd, context.label)
@@ -23703,11 +23826,20 @@ export class TuiApp {
         }
       }
       if (workflowRunViewAllVisible(message.members.length, phases.length)) {
-        rows.push(truncateToWidth(`  ${color.textDim('›')} View all ${message.members.length} agents`, width, '…'))
+        pushWorkflowRow(truncateToWidth(`  ${color.textDim('›')} View all ${message.members.length} agents`, width, '…'), 0, 'layout')
         hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'run-agents', runId } })
       }
     }
-    card.addChild(new Text(rows.join('\n'), 0, 0))
+    const workflowSelectionRows: RowSelectionMeta[] = rows.map((row, index) => {
+      if (rowKinds[index] === 'layout') {
+        return { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
+      }
+      const width = visibleWidth(row)
+      return width <= rowPrefixes[index]!
+        ? { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: index }
+        : { kind: 'content', spans: [{ startCol: rowPrefixes[index]!, endCol: width }], joinBefore: undefined, owner: this, row: index }
+    })
+    card.addChild(new Text(rows.join('\n'), 0, 0, undefined, workflowSelectionRows))
     this.workflowHitsByMessage.set(message, { hits, total: rows.length })
     this.searchSourceRegionsByMessage.set(message, regions)
     return card
@@ -23771,7 +23903,8 @@ export class TuiApp {
       // reason; an error/block already carries the policy/tool reason and must
       // not be relabelled as a drawing failure.
       if (message.status === 'ok') {
-        card.addChild(new Text(color.textMuted(sanitizeDisplayText(`  Drawing unavailable — ${authorization.reason}`)), 0, 0))
+        const unavailable = color.textMuted(sanitizeDisplayText(`  Drawing unavailable — ${authorization.reason}`))
+        card.addChild(new Text(unavailable, 0, 0, undefined, prefixedSelectionRows([unavailable], [2])))
       }
       return
     }
@@ -23789,7 +23922,8 @@ export class TuiApp {
       ))
     }
     if (explicitlyExpanded) {
-      card.addChild(new Text(color.textMuted('  SVG source'), 0, 0))
+      const sourceHead = color.textMuted('  SVG source')
+      card.addChild(new Text(sourceHead, 0, 0, undefined, layoutSelectionRowsForText(sourceHead)))
       card.addChild(new CompactTextPreview(sanitizeDisplayText(authorization.source), 4000, '  ', true))
     }
   }
@@ -23905,9 +24039,7 @@ export class TuiApp {
     if (isLocalShellCard(message)) {
       this.addTerminalCommandRow(card, sanitizeDisplayText(message.args), '$ ')
       if (message.result !== '') {
-        for (const line of sanitizeDisplayLog(message.result).split('\n')) {
-          card.addChild(new Text(color.textDim(line), 0, 0))
-        }
+        this.addContiguousTextRows(card, sanitizeDisplayLog(message.result).split('\n').map(line => color.textDim(line)))
       }
       return
     }
@@ -24047,7 +24179,8 @@ export class TuiApp {
         if (answerLines !== undefined) {
           for (const line of answerLines) {
             const answerLine = sanitizeDisplayText(line.text)
-            card.addChild(new Text(`  ${line.skipped ? color.textMuted(answerLine) : color.textDim(answerLine)}`, 0, 0))
+            const row = `  ${line.skipped ? color.textMuted(answerLine) : color.textDim(answerLine)}`
+            card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
           }
         }
         return
@@ -24094,30 +24227,43 @@ export class TuiApp {
     if (resultView !== undefined && !ignoreEditErrorResult) {
       switch (resultView.card) {
         case 'read': {
+          const readRows: string[] = []
+          const readPrefixes: number[] = []
           for (const line of resultView.lines) {
-            card.addChild(new Text(color.textDim(`  ${line.number} │ ${sanitizeDisplayText(line.text)}`), 0, 0))
+            const prefix = `  ${line.number} │ `
+            readRows.push(color.textDim(`${prefix}${sanitizeDisplayText(line.text)}`))
+            readPrefixes.push(visibleWidth(prefix))
           }
-          card.addChild(new Text(color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(resultView.path, this.workspaceRoot))}`), 0, 0))
-          card.addChild(new Text(color.textMuted(`  total lines: ${resultView.totalLines}`), 0, 0))
+          this.addContiguousTextRows(card, readRows, readPrefixes)
+          const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(resultView.path, this.workspaceRoot))}`)
+          const totalRow = color.textMuted(`  total lines: ${resultView.totalLines}`)
+          card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
+          card.addChild(new Text(totalRow, 0, 0, undefined, layoutSelectionRowsForText(totalRow)))
           return
         }
         case 'search': {
           if (resultView.shape === 'matches') {
             for (const file of resultView.files) {
-              card.addChild(new Text(color.textMuted(`  ${sanitizeDisplayText(relativizeToCwd(file.path, this.workspaceRoot))}`), 0, 0))
+              const fileRow = color.textMuted(`  ${sanitizeDisplayText(relativizeToCwd(file.path, this.workspaceRoot))}`)
+              card.addChild(new Text(fileRow, 0, 0, undefined, layoutSelectionRowsForText(fileRow)))
               for (const match of file.matches) {
-                card.addChild(new Text(color.textDim(`    ${match.lineNumber} │ ${sanitizeDisplayText(match.line)}`), 0, 0))
+                const prefix = `    ${match.lineNumber} │ `
+                const row = color.textDim(`${prefix}${sanitizeDisplayText(match.line)}`)
+                card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [visibleWidth(prefix)])))
               }
             }
             if (resultView.truncated) {
-              card.addChild(new Text(color.textMuted(`  … truncated — ${resultView.total} total matches`), 0, 0))
+              const row = color.textMuted(`  … truncated — ${resultView.total} total matches`)
+              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
             }
           } else {
             for (const path of resultView.paths) {
-              card.addChild(new Text(color.textDim(`  ${sanitizeDisplayText(relativizeToCwd(path, this.workspaceRoot))}`), 0, 0))
+              const row = color.textDim(`  ${sanitizeDisplayText(relativizeToCwd(path, this.workspaceRoot))}`)
+              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
             }
             if (resultView.truncated) {
-              card.addChild(new Text(color.textMuted(`  … truncated — ${resultView.total} total paths`), 0, 0))
+              const row = color.textMuted(`  … truncated — ${resultView.total} total paths`)
+              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
             }
           }
           return
@@ -24128,16 +24274,15 @@ export class TuiApp {
           // stays visible when the card expands).
           this.addTerminalCommandRow(card, this.terminalCommand(message.name, message.args), this.shellPrompt(message.name))
           if (resultView.output !== undefined && resultView.output !== '') {
-            for (const line of sanitizeDisplayLog(resultView.output).split('\n')) {
-              card.addChild(new Text(color.textDim(line), 0, 0))
-            }
+            this.addContiguousTextRows(card, sanitizeDisplayLog(resultView.output).split('\n').map(line => color.textDim(line)))
           }
           const exit = resultView.exitCode !== undefined
             ? `[exit ${resultView.exitCode}]`
             : resultView.signal !== undefined
               ? `[signal ${resultView.signal}]`
               : ''
-          if (exit !== '') card.addChild(new Text(color.textDim(exit), 0, 0))
+          const exitText = color.textDim(exit)
+          if (exit !== '') card.addChild(new Text(exitText, 0, 0, undefined, layoutSelectionRowsForText(exitText)))
           return
         }
         case 'diff': {
@@ -24257,22 +24402,30 @@ export class TuiApp {
       if (envelopes.length > 0) {
         if (envelopes.length === 1) {
           const envelope = envelopes[0] as (typeof envelopes)[number]
+          const envelopeRows: string[] = []
+          const envelopePrefixes: number[] = []
           for (const line of envelope.lines) {
-            card.addChild(new Text(color.textDim(`  ${line.number} │ ${sanitizeDisplayText(line.text)}`), 0, 0))
+            const prefix = `  ${line.number} │ `
+            envelopeRows.push(color.textDim(`${prefix}${sanitizeDisplayText(line.text)}`))
+            envelopePrefixes.push(visibleWidth(prefix))
           }
+          this.addContiguousTextRows(card, envelopeRows, envelopePrefixes)
           if (envelope.path !== '') {
-            card.addChild(new Text(color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`), 0, 0))
+            const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`)
+            card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
           }
           if (envelope.totalLines !== undefined) {
-            card.addChild(new Text(color.textMuted(`  total lines: ${envelope.totalLines}`), 0, 0))
+            const totalRow = color.textMuted(`  total lines: ${envelope.totalLines}`)
+            card.addChild(new Text(totalRow, 0, 0, undefined, layoutSelectionRowsForText(totalRow)))
           }
         } else {
           envelopes.forEach((envelope, index) => {
             const branch = index === envelopes.length - 1 ? '└─' : '├─'
             const count = envelope.totalLines ?? (envelope.lines.length > 0 ? envelope.lines.length : undefined)
-            card.addChild(new Text(color.textDim(
+            const treeRow = color.textDim(
               `  ${branch} ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}${count === undefined ? '' : ` · ${count} lines`}`,
-            ), 0, 0))
+            )
+            card.addChild(new Text(treeRow, 0, 0, undefined, layoutSelectionRowsForText(treeRow)))
           })
         }
         return
@@ -24287,10 +24440,9 @@ export class TuiApp {
       // renders its instructions body + name, never the raw XML.
       const envelope = parseSkillEnvelope(message.result)
       if (envelope !== undefined) {
-        card.addChild(new Text(color.textMuted(`  skill: ${sanitizeDisplayText(envelope.name)}`), 0, 0))
-        for (const line of sanitizeDisplayText(envelope.instructions).split('\n')) {
-          card.addChild(new Text(color.textDim(line), 0, 0))
-        }
+        const skillHead = color.textMuted(`  skill: ${sanitizeDisplayText(envelope.name)}`)
+        card.addChild(new Text(skillHead, 0, 0, undefined, layoutSelectionRowsForText(skillHead)))
+        this.addContiguousTextRows(card, sanitizeDisplayText(envelope.instructions).split('\n').map(line => color.textDim(line)))
         return
       }
       if (message.status === 'ok') return
@@ -24303,8 +24455,10 @@ export class TuiApp {
       // below the summary (the envelope summary + the actual pixels).
       const envelope = parseImageEnvelope(message.result)
       if (envelope !== undefined) {
-        card.addChild(new Text(color.textDim(`  ${sanitizeDisplayText(envelope.summary)}`), 0, 0))
-        card.addChild(new Text(color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`), 0, 0))
+        const summaryRow = color.textDim(`  ${sanitizeDisplayText(envelope.summary)}`)
+        const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`)
+        card.addChild(new Text(summaryRow, 0, 0, undefined, prefixedSelectionRows([summaryRow], [2])))
+        card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
         this.renderResultImageBlocks(card, message.resultBlocks, message)
         return
       }
@@ -24318,9 +24472,10 @@ export class TuiApp {
       // renders its verb + path, never the raw XML (read-card rule).
       const envelope = parseWriteEnvelope(message.result)
       if (envelope !== undefined) {
-        card.addChild(new Text(color.textDim(
+        const writeRow = color.textDim(
           `  ${sanitizeDisplayText(envelope.verb)} ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`,
-        ), 0, 0))
+        )
+        card.addChild(new Text(writeRow, 0, 0, undefined, prefixedSelectionRows([writeRow], [2])))
         return
       }
       if (message.status === 'ok') return
@@ -24331,9 +24486,7 @@ export class TuiApp {
       // re-apply the plain policy (that would strip the safe colors).
       const terminal = TERMINAL_RESULT_TOOLS.has(message.name)
       const diffSource = terminal ? sanitizeDisplayLog(message.result) : sanitizeDisplayText(message.result)
-      for (const line of renderDiffLines(diffSource, terminal)) {
-        card.addChild(new Text(line, 0, 0))
-      }
+      this.addContiguousTextRows(card, renderDiffLines(diffSource, terminal))
     } else {
       // Bash/pwsh keep the `$ command` row above the raw output even
       // without a presenter (the folded card's preview source).
@@ -24385,16 +24538,22 @@ export class TuiApp {
             imageIndex += 1
           }
         }
-        const lines = blocks.length > 0
-          ? resultTextLines(blocks, message.status === 'error' ? { name: 'error', code: 'tool' } : undefined)
-          : [message.result]
-        // A captured terminal stream keeps whitelisted SGR; every other
-        // external result is plain text.
-        const projectedLines = TERMINAL_RESULT_TOOLS.has(message.name)
-          ? lines.map(sanitizeDisplayLog)
-          : lines.map(sanitizeDisplayText)
-        for (const line of projectedLines) {
-          card.addChild(new Text(color.textDim(line), 0, 0))
+        const project = TERMINAL_RESULT_TOOLS.has(message.name) ? sanitizeDisplayLog : sanitizeDisplayText
+        if (blocks.length > 0) {
+          // Keep actual block records independent: a text block is the one
+          // contiguous run; process/file/image/unknown records render as their
+          // original single Text entries. Every block projects to at least one
+          // record, so no zero-record fallback exists on this branch.
+          for (const block of blocks) {
+            const records = resultTextLines([block])
+            if (block.type === 'text') {
+              this.addContiguousTextRows(card, records.map(line => color.textDim(project(line))))
+            } else {
+              for (const line of records) card.addChild(new Text(color.textDim(project(line)), 0, 0))
+            }
+          }
+        } else {
+          card.addChild(new Text(color.textDim(project(message.result)), 0, 0))
         }
       }
     }
@@ -24454,13 +24613,21 @@ export class TuiApp {
     explicitlyExpanded: boolean,
     toolName: string,
   ): void {
-    for (const line of renderDiffView(diffs, this.workspaceRoot, {
+    for (const row of renderDiffViewRows(diffs, this.workspaceRoot, {
       maxLines: explicitlyExpanded ? undefined : DIFF_PREVIEW_LINES,
       headerMode: toolName === 'edit'
         ? diffs.length === 1 ? 'none' : 'stats-only'
         : 'full',
     })) {
-      card.addChild(new Text(line, 0, 0))
+      card.addChild(new Text(
+        row.line,
+        0,
+        0,
+        undefined,
+        row.kind === 'layout'
+          ? layoutSelectionRowsForText(row.line)
+          : prefixedSelectionRows([row.line], [row.prefixWidth]),
+      ))
     }
   }
 

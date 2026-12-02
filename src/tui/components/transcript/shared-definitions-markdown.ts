@@ -17,10 +17,13 @@
  */
 
 import {
+  bindSelectionRowMetadata,
+  getSelectionRowMetadata,
   Markdown,
   type Component,
   type MarkdownOptions,
   type MarkdownTheme,
+  type RowSelectionMeta,
 } from '@xmoon76/pi-tui'
 import { sanitizeDisplayText } from '../../presentation/terminal-text.ts'
 
@@ -70,7 +73,9 @@ export class SharedDefinitionsMarkdown implements Component {
   render(width: number): string[] {
     if (this.cachedLines !== undefined && this.cachedWidth === width) return this.cachedLines
     const combined = this.combinedMarkdown.render(width)
+    const combinedMetadata = getSelectionRowMetadata(combined)
     let lines = combined
+    let metadata = combinedMetadata
     if (this.hasPrefix && this.prefixMarkdown !== undefined) {
       const body = this.bodyMarkdown.render(width)
       const prefixRows = this.prefixMarkdown.render(width).length
@@ -78,7 +83,19 @@ export class SharedDefinitionsMarkdown implements Component {
       // body renders by itself. When the body already starts with a blank row,
       // the prefix's separator merges into it and nothing may be trimmed.
       const budget = Math.min(prefixRows, Math.max(0, leadingBlankRows(combined) - leadingBlankRows(body)))
-      if (budget > 0) lines = combined.slice(budget)
+      if (budget > 0) {
+        lines = combined.slice(budget)
+        if (metadata !== undefined) {
+          const sliced: RowSelectionMeta[] = metadata.slice(budget).map((row, index) => ({ ...row, row: index }))
+          // The sliced first row is a new start: the definition prefix's soft
+          // link must not survive into the body.
+          if (sliced.length > 0) sliced[0] = { ...sliced[0]!, joinBefore: undefined }
+          metadata = sliced
+        }
+      }
+    }
+    if (metadata !== undefined && lines !== combined) {
+      bindSelectionRowMetadata(lines, metadata)
     }
     this.cachedWidth = width
     this.cachedLines = lines

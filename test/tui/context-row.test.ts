@@ -505,3 +505,15 @@ test('crossed source/form pairs never qualify as Agent identity rows', () => {
   assert.equal(agentContextSenderName(settledWithRelayForm, new Map()), undefined)
   assert.equal(agentContextSenderName(relayWithNoticeForm, new Map()), undefined)
 })
+
+test('a long whitespace-only source line keeps its existing blank paint rows', () => {
+  const rows = new NoticeContextRow({
+    message: noticeRow(undefined, ' '.repeat(80)),
+    expanded: true,
+    expandHint: 'ctrl+o',
+    iconStyle: 'emoji',
+  }).render(12)
+  const body = rows.slice(1).map(visible)
+  assert.ok(body.length > 0, `the whitespace source still paints rows:\n${rows.map(visible).join('|')}`)
+  for (const row of body) assert.equal(row.trim(), '', 'no content cells are invented from the blank source')
+})
