@@ -1460,11 +1460,16 @@ class ProcessClient implements SplitProcessClient {
       throw new Error(`${this.label}: refusing to submit /exit into an unproven composer (${seat.reason})`)
     }
     await this.type('/exit')
-    const command = observeComposer(await this.text().catch(() => ''))
-    if (command.kind !== 'draft' || command.text !== '/exit') {
-      throw new Error(
-        `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,
-      )
+    const commandDeadline = Date.now() + 5_000
+    let command = observeComposer(await this.text().catch(() => ''))
+    while (command.kind !== 'draft' || command.text !== '/exit') {
+      if (Date.now() >= commandDeadline) {
+        throw new Error(
+          `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,
+        )
+      }
+      await sleep(25)
+      command = observeComposer(await this.text().catch(() => ''))
     }
     await this.press('Enter')
     const deadline = Date.now() + 60_000
