@@ -124,6 +124,10 @@ const SCENARIOS = new Set([
   // FR4: the same real Host composition plus ONE plugin-registered server, so
   // the configuration surface must classify it Plugin-owned and offer no CRUD.
   'mcp-servers-fr4',
+  // Migrated MCP business scenes: the same real Host composition and the ONE
+  // plugin-registered server, addressed by the semantic scene name.
+  'mcp-server-lifecycle',
+  'mcp-server-config',
   // FR8: the official `exit_plan_mode` review and the official Team task board
   // driven by a real Split Client. Both scenarios only author model chunks; the
   // official ToolRuntime and the official projections do every write.
@@ -3459,23 +3463,43 @@ export async function apply(ctx) {
     })))
   }
 
-  if (scenario === 'mcp-servers-fr3' || scenario === 'mcp-servers-fr4') {
+  if (scenario === 'mcp-servers-fr3' || scenario === 'mcp-servers-fr4'
+    || scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config') {
     // FR3: one PLUGIN-OWNED server contributed for this Host row's lifetime.
     // It has no settings entry, so the management surface must classify it
     // Plugin-owned (never Configured) while it is registered.
+    const migratedPlugin = scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config'
     const inline = [
       "import { createInterface } from 'node:readline'",
+      ...(migratedPlugin ? [
+        "import { appendFileSync } from 'node:fs'",
+        "const pluginLog = process.env.C1_FR3_PLUGIN_LOG",
+        "const recordPlugin = (event, extra = {}) => { if (pluginLog !== undefined && pluginLog !== '') appendFileSync(pluginLog, JSON.stringify({ event, pid: process.pid, time: Date.now(), ...extra }) + '\\n') }",
+        "recordPlugin('plugin-start')",
+      ] : []),
       "const send = payload => process.stdout.write(JSON.stringify(payload) + '\\n')",
+      ...(migratedPlugin ? [
+        "process.on('SIGTERM', () => { recordPlugin('plugin-exit'); process.exit(0) })",
+        "process.stdin.on('end', () => { recordPlugin('plugin-exit'); process.exit(0) })",
+      ] : []),
       "createInterface({ input: process.stdin }).on('line', line => {",
       "  let m; try { m = JSON.parse(line) } catch { return }",
       "  if (m.id === undefined) return",
-      "  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fr3-plugin', version: '1.0.0' } } })",
+      ...(migratedPlugin ? [
+        "  if (m.method === 'initialize') { recordPlugin('plugin-initialize'); send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fr3-plugin', version: '1.0.0' } } }) }",
+      ] : [
+        "  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fr3-plugin', version: '1.0.0' } } })",
+      ]),
       "  else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [] } })",
       "  else if (m.method === 'ping') send({ jsonrpc: '2.0', id: m.id, result: {} })",
       "  else send({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'method not found' } })",
       "})",
     ].join('\n')
-    const pluginName = scenario === 'mcp-servers-fr4' ? 'fr4-plugin' : 'fr3-plugin'
+    const pluginName = scenario === 'mcp-servers-fr4'
+      ? 'fr4-plugin'
+      : scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config'
+        ? 'plugin-fixture'
+        : 'fr3-plugin'
     const releaseRegistration = ctx.effect(() => ctx.mcpManager.register(pluginName, {
       transport: 'stdio',
       command: process.execPath,

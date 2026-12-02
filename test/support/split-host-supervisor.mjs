@@ -25,7 +25,7 @@
 
 import { spawn, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { request as httpRequest } from 'node:http'
 import { userInfo } from 'node:os'
@@ -204,6 +204,10 @@ let exchangeCookie
 let readJsonFile
 let processC1Work
 let processC1WorkKind
+/** The ONE prepared MCP external fixture set of this Scene, or undefined. */
+let processMcpFixtures
+/** The ONE prepared Client-extension fixture set of this Scene, or undefined. */
+let processExtensionFixtures
 let processBrowserIntent = false
 let browserAdmissionOpen = true
 let browserModule
@@ -235,6 +239,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'model-defaults', 'session-policy', 'session-policy-replay',
   'f7a-authorization', 'f7b-credential-records', 'account-composition',
   'web-provider-settings', 'web-workspace-changes',
+  'mcp-server-lifecycle', 'mcp-server-config',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
@@ -4840,6 +4845,596 @@ async function handleNativeCurrentProfile() {
   }
 }
 
+const MCP_FIXTURE_MODES = new Set(['lifecycle', 'configuration'])
+const EXTENSION_FIXTURE_MODES = new Set(['config', 'loader'])
+const MCP_STDIO_MODES = ['healthy', 'fail', 'give-up', 'nonclosing']
+const MCP_HTTP_FIXTURE_KIND = 'mcp-http-fixture'
+const PROCESS_TEST_FIXTURE_ROOT = fileURLToPath(new URL('../../', import.meta.url))
+
+function processFixtureSource(relativePath) {
+  const source = join(PROCESS_TEST_FIXTURE_ROOT, relativePath)
+  if (!existsSync(source)) throw new Error(`the test fixture source is missing: ${relativePath}`)
+  return source
+}
+
+/** Copy one checked-in test fixture into a Scene-private 0600 file. */
+function copySceneFixture(sourceRelative, target) {
+  writeFileSync(target, readFileSync(processFixtureSource(sourceRelative)), { mode: 0o600, flag: 'wx' })
+  return target
+}
+
+function requirePreparedMcpFixtures(mode, label) {
+  if (processMcpFixtures === undefined || processMcpFixtures.mode !== mode) {
+    throw new Error(`${label}: this Scene prepared no ${mode} MCP fixture set`)
+  }
+  return processMcpFixtures
+}
+
+/**
+ * The exact MCP server overlay used by the lifecycle Host. It patches the ONE
+ * candidate `mcp-manager` row through the existing C1 command-line overlay;
+ * no second manager row and no production server is touched.
+ */
+function mcpLifecycleOverlay(fixtures) {
+  const args = mode => fixtures.stdio.args[mode].map(argument => JSON.stringify(argument)).join(', ')
+  const command = JSON.stringify(fixtures.stdio.command)
+  return [
+    '',
+    '- id: mcp-manager',
+    '  config:',
+    '    servers:',
+    '      fixture-stdio:',
+    '        transport: stdio',
+    `        command: ${command}`,
+    `        args: [${args('healthy')}]`,
+    '        enabled: true',
+    '      fixture-http:',
+    '        transport: streamable-http',
+    `        url: ${JSON.stringify(fixtures.http.url)}`,
+    '        enabled: true',
+    '      fixture-disabled:',
+    '        transport: stdio',
+    `        command: ${command}`,
+    `        args: [${args('healthy')}]`,
+    '        enabled: false',
+    '      fixture-credentials:',
+    '        transport: stdio',
+    `        command: ${command}`,
+    `        args: [${args('healthy')}]`,
+    '        enabled: true',
+    '        env:',
+    '          TOKEN: "${credential:MCP_TEST_MISSING}"',
+    '      fixture-fail:',
+    '        transport: stdio',
+    `        command: ${command}`,
+    `        args: [${args('fail')}]`,
+    '        enabled: true',
+    '        reconnect:',
+    '          enabled: false',
+    '      fixture-give-up:',
+    '        transport: stdio',
+    `        command: ${command}`,
+    `        args: [${args('give-up')}]`,
+    '        enabled: true',
+    '        reconnect:',
+    '          enabled: true',
+    '          initialDelayMs: 1',
+    '          maxDelayMs: 1',
+    '          maxAttempts: 1',
+    '      fixture-nonclosing:',
+    '        transport: stdio',
+    `        command: ${command}`,
+    `        args: [${args('nonclosing')}]`,
+    '        enabled: true',
+    '        startupTimeoutMs: 5000',
+    '        closeTimeoutMs: 120',
+    '',
+  ].join('\n')
+}
+
+/** The private patch-only bundle installed UNDER the USER layer. */
+function mcpInheritedBundlePatch(fixtures) {
+  const args = fixtures.stdio.args.healthy.map(argument => JSON.stringify(argument)).join(', ')
+  return [
+    '- id: mcp-manager',
+    '  config:',
+    '    servers:',
+    '      inherited-fixture:',
+    '        transport: stdio',
+    `        command: ${JSON.stringify(fixtures.stdio.command)}`,
+    `        args: [${args}]`,
+    '        enabled: true',
+    '',
+  ].join('\n')
+}
+
+/**
+ * Safe projection of the target `mcp-manager.servers` keys from a composed
+ * config dump or the profile USER patch. The raw dump is never retained.
+ */
+function projectMcpServerKeys(text) {
+  const keys = new Set()
+  let inManager = false
+  let serverIndent
+  for (const rawLine of String(text).split('\n')) {
+    const line = rawLine.replace(/\r$/u, '')
+    const rowStart = /^- id:\s*(\S+)\s*$/u.exec(line)
+    if (rowStart !== null) {
+      inManager = rowStart[1] === 'mcp-manager'
+      serverIndent = undefined
+      continue
+    }
+    if (!inManager) continue
+    const servers = /^(\s+)servers:\s*$/u.exec(line)
+    if (servers !== null) {
+      serverIndent = servers[1].length
+      continue
+    }
+    if (serverIndent === undefined || line.trim() === '') continue
+    const indent = line.length - line.trimStart().length
+    if (indent <= serverIndent) {
+      serverIndent = undefined
+      continue
+    }
+    if (indent !== serverIndent + 2) continue
+    const name = /^\s*([^\s:#][^:]*):\s*$/u.exec(line)
+    if (name === null) continue
+    keys.add(name[1].trim().replace(/^['"]|['"]$/gu, ''))
+  }
+  return [...keys]
+}
+
+function runConfigDump(args, label) {
+  try {
+    return execFileSync(scene.installation.dshInvocation[0],
+      [...scene.installation.dshInvocation.slice(1), ...args], {
+        cwd: scene.installation.profileDir,
+        env: scene.installation.env,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: 180_000,
+      })
+  } catch (error) {
+    throw new Error(`${label} failed: ${boundedErrorText(error)}`)
+  }
+}
+
+/** Parse the private JSONL log this Supervisor owns. */
+function readMcpFixtureRecords(logPath) {
+  const text = readFileSync(logPath, 'utf8')
+  const records = []
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue
+    records.push(JSON.parse(line))
+  }
+  return records
+}
+
+async function startMcpHttpFixture({ dir, logPath }) {
+  const script = join(dir, 'streamable-http.mjs')
+  copySceneFixture('test/fixtures/mcp-servers/streamable-http.mjs', script)
+  const child = spawn(process.execPath, [script, logPath], {
+    cwd: dir,
+    env: scene.installation.env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: true,
+  })
+  const entryId = `mcp-http-fixture-${String(Date.now())}-${randomUUID().slice(0, 8)}`
+  const handle = registerHelperHandle({
+    entryId,
+    kind: MCP_HTTP_FIXTURE_KIND,
+    label: 'MCP Streamable HTTP fixture',
+    child,
+    dir,
+  })
+  const startedAt = Date.now()
+  for (;;) {
+    const ready = handle.records.find(record => record?.op === 'mcp-http-fixture'
+      && record.state === 'listening' && typeof record.url === 'string')
+    if (ready !== undefined) {
+      return {
+        url: ready.url,
+        pid: child.pid,
+        entryId,
+        logPath,
+        script,
+      }
+    }
+    if (handle.exited) {
+      throw new Error(`the MCP Streamable HTTP fixture exited before listening: ${JSON.stringify(handle.exitResult ?? null)}`)
+    }
+    if (Date.now() - startedAt > 60_000) {
+      throw new Error('the MCP Streamable HTTP fixture did not report a real listen-ready record')
+    }
+    await sleep(25)
+  }
+}
+
+async function stopMcpHttpFixture(http) {
+  const handle = qualificationHelpers.find(entry => entry.entryId === http.entryId)
+  if (handle === undefined) throw new Error('the MCP Streamable HTTP fixture helper is not registered')
+  let exit = handle.exitResult
+  if (handle.exited !== true) {
+    handle.child.stdin.write('close\n')
+    exit = await waitForEntryClose(handle, 'MCP Streamable HTTP fixture close', 30_000)
+    await assertHostGroupGone(handle, 'MCP Streamable HTTP fixture close')
+    if (exit.code !== 0 || exit.signal !== null) {
+      throw new Error(`the MCP Streamable HTTP fixture did not close normally: ${JSON.stringify(exit)}`)
+    }
+    const records = readMcpFixtureRecords(http.logPath)
+    if (records.some(record => record?.event === 'shutdown-timeout')) {
+      throw new Error('the MCP Streamable HTTP fixture never completed its real close (shutdown-timeout)')
+    }
+    if (!records.some(record => record?.event === 'closed')) {
+      throw new Error('the MCP Streamable HTTP fixture exited without a real closed record')
+    }
+    handle.finished = true
+    handle.terminal = {
+      outcome: 'helper',
+      exit,
+      markers: entryStderrMarkers(handle),
+      stdoutBytes: 0,
+      stderrBytes: 0,
+    }
+    syncQualificationHelpersReceipt()
+  } else if (handle.finished !== true) {
+    throw new Error(`the MCP Streamable HTTP fixture exited abnormally: ${JSON.stringify(handle.exitResult ?? null)}`)
+  }
+  return {
+    entryId: handle.entryId,
+    pid: handle.child.pid,
+    exit: exit ?? { code: null, signal: null },
+    closed: true,
+  }
+}
+
+async function handlePrepareMcpFixtures(message) {
+  requireProcessScene('PREPARE_MCP_FIXTURES')
+  assertLifecycleOpen('PREPARE_MCP_FIXTURES')
+  if (processInstallationMutation !== undefined) {
+    throw codedInputError('INPUT_INSTALLATION_MUTATED', 'PREPARE_MCP_FIXTURES is not allowed under a mutated installation')
+  }
+  const mode = message.mode
+  if (!MCP_FIXTURE_MODES.has(mode)) {
+    throw codedInputError('INPUT_MCP_FIXTURE_MODE', `PREPARE_MCP_FIXTURES: unknown mode ${JSON.stringify(mode)}`)
+  }
+  if (processMcpFixtures !== undefined) {
+    if (processMcpFixtures.mode !== mode) {
+      throw new Error(`PREPARE_MCP_FIXTURES: this Scene already prepared the ${processMcpFixtures.mode} fixture set`)
+    }
+    return publicMcpFixtures(processMcpFixtures)
+  }
+  if (hosts.length > 0 || activeHost !== undefined) {
+    throw new Error('PREPARE_MCP_FIXTURES: fixtures must be prepared before any Host generation')
+  }
+  if (processClients.length > 0) {
+    throw new Error('PREPARE_MCP_FIXTURES: fixtures must be prepared before any Client')
+  }
+  const dir = join(scene.workDir, `mcp-fixtures-${mode}`)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  copySceneFixture('test/fixtures/mcp-servers/stdio.mjs', join(dir, 'stdio.mjs'))
+  const logPath = join(dir, 'stdio-log.jsonl')
+  writeFileSync(logPath, '', { mode: 0o600, flag: 'wx' })
+  const httpLogPath = join(dir, 'http-log.jsonl')
+  writeFileSync(httpLogPath, '', { mode: 0o600, flag: 'wx' })
+  const pluginLogPath = join(dir, 'plugin-log.jsonl')
+  writeFileSync(pluginLogPath, '', { mode: 0o600, flag: 'wx' })
+  const stdio = {
+    command: process.execPath,
+    script: join(dir, 'stdio.mjs'),
+    logPath,
+    args: Object.fromEntries(MCP_STDIO_MODES.map(name => [
+      name,
+      [join(dir, 'stdio.mjs'), name, logPath],
+    ])),
+  }
+  const fixtures = {
+    mode,
+    dir,
+    stdio,
+    pluginLogPath,
+    ...(mode === 'lifecycle' ? { unregisterPath: join(dir, 'unregister.release') } : {}),
+  }
+  try {
+    // The install mutation admission runs before this Scene owns any live
+    // helper; the HTTP listener starts only after the installation action.
+    if (mode === 'configuration') await prepareMcpInheritedBundle(fixtures)
+    fixtures.http = await startMcpHttpFixture({ dir, logPath: httpLogPath })
+    await processProbeHold('mcp-http-helper-ready', {
+      httpPid: fixtures.http.pid,
+      httpEntryId: fixtures.http.entryId,
+      workerPid: receipt.worker?.pid,
+      workerPpid: receipt.worker?.ppid,
+      workerBirth: receipt.worker?.birth,
+    })
+  } catch (error) {
+    if (fixtures.http !== undefined) {
+      try {
+        await stopMcpHttpFixture(fixtures.http)
+      } catch (stopError) {
+        throw new AggregateError([error, stopError], 'MCP fixture preparation failed and its HTTP helper cleanup also failed')
+      }
+    }
+    throw error
+  }
+  processMcpFixtures = fixtures
+  return publicMcpFixtures(fixtures)
+}
+
+async function prepareMcpInheritedBundle(fixtures) {
+  await assertNoLiveMutationConsumers({ allowStableHost: false, label: 'PREPARE_MCP_FIXTURES configuration' })
+  const packageName = '@dpt-test/mcp-inherited'
+  const staging = join(fixtures.dir, 'inherited-bundle')
+  mkdirSync(staging, { recursive: true, mode: 0o700 })
+  writeFileSync(join(staging, 'cordis.patch.yml'), mcpInheritedBundlePatch(fixtures), { mode: 0o600 })
+  writeFileSync(join(staging, 'package.json'), `${JSON.stringify({
+    name: packageName,
+    version: '1.0.0',
+    private: false,
+    description: 'Test-only private MCP inherited-config bundle',
+    files: ['cordis.patch.yml'],
+    dsh: { bundle: { patch: './cordis.patch.yml' } },
+    peerDependencies: { '@xmoon76/dsh-pi-tui': `^${scene.installFacts.version}` },
+  }, undefined, 2)}\n`, { mode: 0o600 })
+  const packDir = join(fixtures.dir, 'packed')
+  mkdirSync(packDir, { recursive: true, mode: 0o700 })
+  let packed
+  try {
+    packed = execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', packDir], {
+      cwd: staging,
+      encoding: 'utf8',
+      timeout: 120_000,
+      maxBuffer: 16 * 1024 * 1024,
+    })
+  } catch (error) {
+    throw new Error(`the private MCP inherited bundle could not be packed: ${boundedErrorText(error)}`)
+  }
+  const files = JSON.parse(packed)
+  if (!Array.isArray(files) || typeof files[0]?.filename !== 'string') {
+    throw new Error('npm pack returned no file for the private MCP inherited bundle')
+  }
+  const tarball = join(packDir, files[0].filename)
+  const install = await runTrackedOnce(scene.installation.dshInvocation,
+    ['plugin', '--profile', 'pi-tui', 'add', tarball],
+    scene.installation.profileDir, scene.installation.env,
+    'install the private MCP inherited bundle', 300_000)
+  if (install.terminal.exit.code !== 0 || install.terminal.exit.signal !== null) {
+    throw new Error(`the private MCP inherited bundle installation failed: ${JSON.stringify(install.terminal.exit)}`)
+  }
+  const installedDir = join(scene.installation.profileDir, 'node_modules', ...packageName.split('/'))
+  if (!existsSync(join(installedDir, 'package.json'))) {
+    throw new Error('the official profile did not install the private MCP inherited bundle')
+  }
+  const userPatchPath = join(scene.installation.profileDir, 'cordis.patch.yml')
+  const userBytes = existsSync(userPatchPath) ? readFileSync(userPatchPath, 'utf8') : ''
+  const defaultKeys = projectMcpServerKeys(runConfigDump(
+    ['--profile', 'pi-tui', '--dump-default-config'], 'the MCP default config dump'))
+  const effectiveKeys = projectMcpServerKeys(runConfigDump(
+    ['--profile', 'pi-tui', '--dump-config'], 'the MCP effective config dump'))
+  if (!defaultKeys.includes('inherited-fixture')) {
+    throw new Error(`the private bundle did not reach the default composition: ${JSON.stringify(defaultKeys)}`)
+  }
+  if (!effectiveKeys.includes('inherited-fixture')) {
+    throw new Error(`the private bundle did not reach the effective composition: ${JSON.stringify(effectiveKeys)}`)
+  }
+  if (projectMcpServerKeys(userBytes).includes('inherited-fixture')) {
+    throw new Error('the inherited fixture must not be present in the USER layer')
+  }
+  fixtures.inherited = {
+    packageName,
+    serverName: 'inherited-fixture',
+    installedDir,
+    userPatchPath,
+    defaultKeys,
+    effectiveKeys,
+    userKeysBefore: projectMcpServerKeys(userBytes),
+  }
+}
+
+function publicMcpFixtures(fixtures) {
+  return {
+    mode: fixtures.mode,
+    dir: fixtures.dir,
+    stdio: {
+      command: fixtures.stdio.command,
+      script: fixtures.stdio.script,
+      logPath: fixtures.stdio.logPath,
+      args: fixtures.stdio.args,
+    },
+    http: {
+      url: fixtures.http.url,
+      pid: fixtures.http.pid,
+      entryId: fixtures.http.entryId,
+      logPath: fixtures.http.logPath,
+      script: fixtures.http.script,
+    },
+    pluginLogPath: fixtures.pluginLogPath,
+    ...(fixtures.unregisterPath === undefined ? {} : { unregisterPath: fixtures.unregisterPath }),
+    ...(fixtures.inherited === undefined ? {} : { inherited: fixtures.inherited }),
+  }
+}
+
+async function handleStopMcpFixtures() {
+  requireProcessScene('STOP_MCP_FIXTURES')
+  if (processMcpFixtures === undefined) return { http: null }
+  return { http: await stopMcpHttpFixture(processMcpFixtures.http) }
+}
+
+async function handleInstallExtensionFixtures(message) {
+  requireProcessScene('INSTALL_EXTENSION_FIXTURES')
+  assertLifecycleOpen('INSTALL_EXTENSION_FIXTURES')
+  if (processInstallationMutation !== undefined) {
+    throw codedInputError('INPUT_INSTALLATION_MUTATED', 'INSTALL_EXTENSION_FIXTURES is not allowed under a mutated installation')
+  }
+  const mode = message.mode
+  if (!EXTENSION_FIXTURE_MODES.has(mode)) {
+    throw codedInputError('INPUT_EXTENSION_FIXTURE_MODE', `INSTALL_EXTENSION_FIXTURES: unknown mode ${JSON.stringify(mode)}`)
+  }
+  if (processExtensionFixtures !== undefined) {
+    if (processExtensionFixtures.mode !== mode) {
+      throw new Error(`INSTALL_EXTENSION_FIXTURES: this Scene already installed the ${processExtensionFixtures.mode} fixture set`)
+    }
+    return publicExtensionFixtures(processExtensionFixtures)
+  }
+  if (hosts.length > 0 || activeHost !== undefined || processClients.length > 0) {
+    throw new Error('INSTALL_EXTENSION_FIXTURES: fixtures must be installed before any Host or Client')
+  }
+  await assertNoLiveMutationConsumers({ allowStableHost: false, label: 'INSTALL_EXTENSION_FIXTURES' })
+  const dir = join(scene.workDir, `extension-fixtures-${mode}`)
+  const stagingDir = join(dir, 'staging')
+  const packDir = join(dir, 'packed')
+  for (const target of [dir, stagingDir, packDir]) mkdirSync(target, { recursive: true, mode: 0o700 })
+  const sentinelPath = join(dir, 'sentinel.jsonl')
+  writeFileSync(sentinelPath, '', { mode: 0o600, flag: 'wx' })
+  const installOrder = mode === 'config' ? ['a', 'b'] : ['b', 'a', 'dual', 'plain']
+  const packages = {}
+  for (const name of installOrder) {
+    const source = processFixtureSource(`test/fixtures/r8-extension-config/${name}`)
+    const target = join(stagingDir, name)
+    cpSync(source, target, { recursive: true })
+    const manifestPath = join(target, 'package.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    manifest.peerDependencies = { '@xmoon76/dsh-pi-tui': `^${scene.installFacts.version}` }
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, undefined, 2)}\n`, { mode: 0o600 })
+    if (name === 'a') {
+      const tuiPath = join(target, 'dist', 'tui.mjs')
+      const tui = readFileSync(tuiPath, 'utf8')
+      const marker = "{ id: 'omega', label: 'Omega', op: 'set', value: 'omega' },"
+      if (!tui.includes(marker)) {
+        throw new Error('the extension fixture A persisted choices lost their omega option')
+      }
+      writeFileSync(tuiPath, tui.replace(marker,
+        `${marker}\n        { id: 'sigma', label: 'Sigma', op: 'set', value: 'sigma' },`), { mode: 0o600 })
+    }
+    let packed
+    try {
+      packed = execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', packDir], {
+        cwd: target,
+        encoding: 'utf8',
+        timeout: 120_000,
+        maxBuffer: 16 * 1024 * 1024,
+      })
+    } catch (error) {
+      throw new Error(`the extension fixture ${name} could not be packed: ${boundedErrorText(error)}`)
+    }
+    const files = JSON.parse(packed)
+    if (!Array.isArray(files) || typeof files[0]?.filename !== 'string') {
+      throw new Error(`npm pack returned no file for the extension fixture ${name}`)
+    }
+    const install = await runTrackedOnce(scene.installation.dshInvocation,
+      ['plugin', '--profile', 'pi-tui', 'add', join(packDir, files[0].filename)],
+      scene.installation.profileDir, scene.installation.env,
+      `install the extension fixture ${name}`, 300_000)
+    if (install.terminal.exit.code !== 0 || install.terminal.exit.signal !== null) {
+      throw new Error(`the extension fixture ${name} installation failed: ${JSON.stringify(install.terminal.exit)}`)
+    }
+    const installedDir = realpathSync(join(scene.installation.profileDir, 'node_modules', ...manifest.name.split('/')))
+    const installedManifest = JSON.parse(readFileSync(join(installedDir, 'package.json'), 'utf8'))
+    if (installedManifest.name !== manifest.name) {
+      throw new Error(`the installed extension fixture identity changed: ${String(installedManifest.name)}`)
+    }
+    const tuiExport = installedManifest.exports?.['./tui']
+    packages[name] = {
+      name: installedManifest.name,
+      version: installedManifest.version,
+      dir: installedDir,
+      ...(typeof tuiExport === 'string'
+        ? { tuiEntry: realpathSync(join(installedDir, tuiExport)) }
+        : {}),
+    }
+  }
+  const fixtures = { mode, dir, sentinelPath, stagingDir, packages }
+  processExtensionFixtures = fixtures
+  return publicExtensionFixtures(fixtures)
+}
+
+function publicExtensionFixtures(fixtures) {
+  return {
+    mode: fixtures.mode,
+    dir: fixtures.dir,
+    sentinelPath: fixtures.sentinelPath,
+    packages: fixtures.packages,
+  }
+}
+
+async function handleSetExtensionFixtureBytes(message) {
+  requireProcessScene('SET_EXTENSION_FIXTURE_BYTES')
+  assertLifecycleOpen('SET_EXTENSION_FIXTURE_BYTES')
+  const operation = message.operation
+  if (operation !== 'changed' && operation !== 'original') {
+    throw codedInputError('INPUT_EXTENSION_FIXTURE_BYTES', 'SET_EXTENSION_FIXTURE_BYTES: operation must be changed or original')
+  }
+  if (processExtensionFixtures === undefined || processExtensionFixtures.mode !== 'loader') {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: this Scene installed no loader fixture set')
+  }
+  const pkg = processExtensionFixtures.packages.a
+  if (pkg?.tuiEntry === undefined) throw new Error('SET_EXTENSION_FIXTURE_BYTES: fixture A exposes no resolved ./tui file')
+  const profileRoot = realpathSync(scene.installation.profileDir)
+  const candidateRoot = realpathSync(scene.installFacts.packageRoot)
+  const entryPath = pkg.tuiEntry
+  const parent = realpathSync(dirname(entryPath))
+  if (parent !== dirname(entryPath)) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the installed fixture parent is not canonical')
+  }
+  const entryReal = realpathSync(entryPath)
+  const relativeToProfile = relative(profileRoot, entryReal)
+  if (relativeToProfile === '' || relativeToProfile === '..' || relativeToProfile.startsWith(`..${sep}`)) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the resolved ./tui file is outside this Scene profile')
+  }
+  const relativeToCandidate = relative(candidateRoot, entryReal)
+  if (relativeToCandidate === '' || (!relativeToCandidate.startsWith(`..${sep}`) && relativeToCandidate !== '..')) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the product package is never a fixture mutation target')
+  }
+  if (lstatSync(entryReal).isSymbolicLink() || !statSync(entryReal).isFile()) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the installed fixture ./tui entry is not a regular file')
+  }
+  // Exact A leaf admission: the RECORDED canonical package root, the canonical
+  // parent, lstat of the recorded entry (not a symlink/retarget) and
+  // entryReal === entryPath. No dependency-tree scan or identity ledger.
+  const packageRoot = realpathSync(pkg.dir)
+  if (packageRoot !== pkg.dir) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the recorded fixture A package root is not canonical')
+  }
+  const relativePackage = relative(packageRoot, entryPath)
+  if (relativePackage === '' || relativePackage === '..' || relativePackage.startsWith(`..${sep}`)) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the recorded ./tui entry is outside fixture A')
+  }
+  if (entryReal !== entryPath) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the resolved ./tui leaf is a retargeted path')
+  }
+  if (lstatSync(entryPath).isSymbolicLink() || !lstatSync(entryPath).isFile()) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the recorded ./tui leaf is not a regular file')
+  }
+  const relativeParent = relative(packageRoot, parent)
+  if (relativeParent === '' || relativeParent === '..' || relativeParent.startsWith(`..${sep}`)) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the ./tui parent is outside fixture A')
+  }
+  const stagingPath = join(processExtensionFixtures.stagingDir, 'a', 'dist', 'tui.mjs')
+  const original = readFileSync(stagingPath)
+  const originalText = original.toString('utf8')
+  if (!originalText.includes('R8-A-LIVE')) {
+    throw new Error('SET_EXTENSION_FIXTURE_BYTES: the private staging fixture lost its live marker')
+  }
+  const bytes = operation === 'changed'
+    ? Buffer.from(originalText.replace('R8-A-LIVE', 'R8-A-NEW'))
+    : original
+  // pnpm may hard-link the installed file from its content store. The atomic
+  // rename below replaces only THIS profile directory entry; the shared store
+  // inode is never written, so the operation remains Scene-private.
+  const stats = statSync(entryReal)
+  const temporary = join(parent, `.tui-${randomUUID()}.tmp`)
+  writeFileSync(temporary, bytes, { mode: stats.mode & 0o777, flag: 'wx' })
+  renameSync(temporary, entryReal)
+  const after = readFileSync(entryReal)
+  return {
+    operation,
+    path: entryReal,
+    sha256: createHash('sha256').update(after).digest('hex'),
+    bytes: after.length,
+    changed: after.toString('utf8').includes('R8-A-NEW'),
+  }
+}
+
 async function handleStartHost(message) {
   if (scene === undefined) throw new Error('START_HOST: no scene')
   if (nativeRuntime?.reservation !== undefined) {
@@ -4909,6 +5504,15 @@ async function handleStartHost(message) {
     if (message.extraEnv !== undefined) {
       throw new Error('START_HOST: a process scene does not accept arbitrary extra environment')
     }
+    if (message.extensionFixtures !== undefined && message.extensionFixtures !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST extensionFixtures may only be true when set')
+    }
+    if (message.extensionFixtures === true
+      && (processExtensionFixtures === undefined || processExtensionFixtures.mode !== 'loader')) {
+      throw new Error('START_HOST: extensionFixtures requires the loaded Client-extension fixture set')
+    }
+    if (scenario === 'mcp-server-lifecycle') requirePreparedMcpFixtures('lifecycle', 'START_HOST')
+    if (scenario === 'mcp-server-config') requirePreparedMcpFixtures('configuration', 'START_HOST')
     if (message.shellCompletionLocality !== undefined && message.shellCompletionLocality !== true) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST shellCompletionLocality may only be true when set')
     }
@@ -5098,7 +5702,9 @@ async function handleStartHost(message) {
               ? 'model-defaults'
               : scenario === 'web-provider-settings'
                 ? 'web-settings-probe'
-                : 'default'
+                : scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config'
+                  ? 'mcp-manager'
+                  : 'default'
       if (processC1Work !== undefined && processC1WorkKind !== fixtureKind) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST fixture options (${fixtureKind}) conflict with earlier Host workload (${String(processC1WorkKind)})`)
       }
@@ -5113,11 +5719,13 @@ async function handleStartHost(message) {
                 ? { keepBaseDefaultModel: true }
                 : fixtureKind === 'web-settings-probe'
                   ? { webSettingsProbe: true }
-                  : scenario === 'f7a-authorization' || scenario === 'f7b-credential-records'
-                    ? { officialAuthorization: true, officialCredentials: true }
-                    : message.enableSessionSearch === true
-                      ? { enableSessionSearch: true }
-                      : {}
+                  : fixtureKind === 'mcp-manager'
+                    ? { mcpManagerProbe: true }
+                    : scenario === 'f7a-authorization' || scenario === 'f7b-credential-records'
+                      ? { officialAuthorization: true, officialCredentials: true }
+                      : message.enableSessionSearch === true
+                        ? { enableSessionSearch: true }
+                        : {}
         processC1Work = writeC1WorkFixture(scene.installation.profileDir, scene.workDir, fixtureOptions)
         processC1WorkKind = fixtureKind
       }
@@ -5154,6 +5762,18 @@ async function handleStartHost(message) {
       }
       env.C1_SCENARIO = c1Selector
       env.C1_WORK_ROOT = workloadRoot
+      if (scenario === 'mcp-server-lifecycle') {
+        // The lifecycle servers are injected by THIS Scene's own command-line
+        // overlay (read/watch/probe/restart only); the USER layer stays the
+        // only configuration write sink for the separate configuration Scene.
+        appendFileSync(processC1Work.patchPath, mcpLifecycleOverlay(processMcpFixtures))
+        env.C1_FR3_UNREGISTER = processMcpFixtures.unregisterPath
+      }
+      if (scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config') {
+        // The plugin-owned server records its real process terminal in this
+        // Scene's private log; an ordinary Host keeps its env unchanged.
+        env.C1_FR3_PLUGIN_LOG = processMcpFixtures.pluginLogPath
+      }
       // The C1 workload owns the same official model-request evidence sink the
       // offline surface fixture created for the Scene. Keep that Scene input
       // when the C1 fixture has no per-workload path of its own.
@@ -5332,6 +5952,11 @@ async function handleStartHost(message) {
       const basePatch = readFileSync(env.SPLIT_PROCESS_EXTRA_PATCH, 'utf8').trimEnd()
       writeFileSync(accountPatchPath, `${basePatch}\n${accountPlatformPatchText}`, { mode: 0o600 })
       env.SPLIT_PROCESS_EXTRA_PATCH = accountPatchPath
+    }
+    if (message.extensionFixtures === true) {
+      // The extension fixtures record their real import/apply/dispose facts
+      // through this Scene-private sentinel. A normal Host keeps its env.
+      env.R8_EXTENSION_CONFIG_SENTINEL = processExtensionFixtures.sentinelPath
     }
   } else {
     source = message.source ?? 'profile'
@@ -7392,6 +8017,28 @@ async function handleStartProcessClient(message) {
   const invalidWorkspacePath = message.invalidWorkspacePath === true
   const recoverFromHostId = message.recoverFromHostId
   const attachRecoveredHostId = message.attachRecoveredHostId
+  const extensionFixture = message.extensionFixture
+  if (extensionFixture !== undefined
+    && extensionFixture !== 'config-probe' && extensionFixture !== 'loader'
+    && extensionFixture !== 'import-fault' && extensionFixture !== 'apply-fault') {
+    throw codedInputError('INPUT_EXTENSION_FIXTURE_KIND',
+      `START_PROCESS_CLIENT: unknown extension fixture ${JSON.stringify(extensionFixture)}`)
+  }
+  if (extensionFixture !== undefined) {
+    if (processExtensionFixtures === undefined) {
+      throw new Error('START_PROCESS_CLIENT: this Scene installed no Client-extension fixture set')
+    }
+    if (extensionFixture !== 'config-probe' && processExtensionFixtures.mode !== 'loader') {
+      throw new Error(`START_PROCESS_CLIENT: ${extensionFixture} requires the loader fixture set`)
+    }
+    const loaderHmr = extensionFixture === 'loader' && hmr === 'replace'
+    if ((hmr !== undefined && !loaderHmr) || dropPromptAck || terminalMode !== 'normal'
+      || startupStop !== undefined || expectedFailure !== undefined || privateRpcProof
+      || readAuthorityProof || holdSerialize || invalidWorkspacePath
+      || recoverFromHostId !== undefined || attachRecoveredHostId !== undefined) {
+      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT extensionFixture requires the ordinary mounted terminal path (loader may opt into replace HMR)')
+    }
+  }
   if (settingsFault !== undefined && !PROCESS_CLIENT_SETTINGS_FAULTS.has(settingsFault)) {
     throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT unknown settingsFault ${JSON.stringify(settingsFault)}`)
   }
@@ -7796,6 +8443,22 @@ async function handleStartProcessClient(message) {
         : {}),
     ...(holdSerialize ? { SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE: serializeBarrierPath } : {}),
     ...(invalidWorkspacePath ? { SPLIT_PROCESS_CLIENT_WORKSPACE_INTENT_PATH: workspaceIntentPath } : {}),
+    ...(extensionFixture === undefined
+      ? {}
+      : { R8_EXTENSION_CONFIG_SENTINEL: processExtensionFixtures.sentinelPath }),
+    ...(extensionFixture === 'config-probe'
+      ? {
+          SPLIT_PROCESS_CLIENT_EXTENSION_CONFIG_PROBE: '1',
+          SPLIT_PROCESS_CLIENT_EXTENSION_CONFIG_PACKAGES: JSON.stringify({
+            a: processExtensionFixtures.packages.a.name,
+            b: processExtensionFixtures.packages.b.name,
+            negative: `${processExtensionFixtures.packages.a.name}-renamed`,
+          }),
+        }
+      : {}),
+    ...(extensionFixture === 'import-fault' || extensionFixture === 'apply-fault'
+      ? { R8_EXTENSION_CLIENT_FAULT: extensionFixture === 'import-fault' ? 'a-import' : 'a-apply' }
+      : {}),
     ...(clientCompletionBin === undefined
       ? {}
       : {
@@ -15280,6 +15943,26 @@ async function dispatch(message) {
       case 'BOOTSTRAP_PROCESS': {
         const payload = await handleBootstrapProcess(message)
         if (payload !== undefined && requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PREPARE_MCP_FIXTURES': {
+        const payload = await handlePrepareMcpFixtures(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'STOP_MCP_FIXTURES': {
+        const payload = await handleStopMcpFixtures()
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'INSTALL_EXTENSION_FIXTURES': {
+        const payload = await handleInstallExtensionFixtures(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'SET_EXTENSION_FIXTURE_BYTES': {
+        const payload = await handleSetExtensionFixtureBytes(message)
+        if (requestId !== undefined) reply(requestId, payload)
         break
       }
       case 'START_HOST': {

@@ -54,6 +54,7 @@ const PROCESS_ATS = [
   'public-daemon-ownership-refused',
   'account-browser-launch-pending',
   'account-browser-request-active',
+  'mcp-http-helper-ready',
 ]
 /**
  * The three installed-entry windows bind ONE exact business test so the probe
@@ -68,6 +69,10 @@ const PROCESS_AT_TARGETS = new Map([
   ['host-contenders-spawned', {
     file: 'test/integration/split-process/business/host-seat.vitest.ts',
     title: 'admits exactly one Host when the same installed profile is started concurrently',
+  }],
+  ['mcp-http-helper-ready', {
+    file: 'test/integration/split-process/business/mcp-server-lifecycle.vitest.ts',
+    title: 'the one host MCP manager governs real stdio and streamable HTTP servers through probe restart negatives plugin revoke and web toggles',
   }],
   ['qualification-client-spawned', {
     file: 'test/integration/split-process/business/transport-authentication.vitest.ts',
@@ -1734,6 +1739,16 @@ try {
           const shellObservation = kernel.read(client.shellPid)
           if (shellObservation.kind !== 'alive' || shellObservation.identity.ppid !== client.ownerPid) {
             fail('terminal-owner-client-opened-before-ack: the shell is not the Owner direct child')
+          }
+        } else if (at === 'mcp-http-helper-ready') {
+          const helpers = receipt.qualificationHelpers ?? []
+          const http = helpers.find(helper => helper.kind === 'mcp-http-fixture')
+          if (http === undefined) fail('mcp-http-helper-ready: no registered MCP HTTP helper')
+          if (http.finished === true || http.exited === true) {
+            fail('mcp-http-helper-ready: the registered helper is already terminal')
+          }
+          if (!Number.isInteger(http.pid) || identityLiveness(kernel, http.pid, http.birth) !== 'live') {
+            fail('mcp-http-helper-ready: the registered helper is not the live kernel process')
           }
         } else if (at === 'host-contenders-spawned') {
           const contenders = (receipt.hosts ?? []).filter(value => value.mode === 'seat-race')
