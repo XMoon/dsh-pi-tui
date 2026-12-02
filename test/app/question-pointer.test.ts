@@ -398,3 +398,55 @@ test('a wheel in the unpainted tab/keyboard navigation window cannot scroll the 
   assert.ok(lines.join('\n').includes('FIRST-QUESTION?'), 'the keyboard-returned page paints at the top')
   assert.ok(lines.join('\n').includes('detail-00'), 'the returned page must also start at its top')
 })
+
+test('the real Question human latch refuses an archived owner, then settles the SAME invocation once after Unarchive', async () => {
+  const { vt, app } = startApp()
+  const notices: string[] = []
+  const originalNotify = app.notify.bind(app)
+  app.notify = (text, kind) => {
+    notices.push(text)
+    originalNotify(text, kind)
+  }
+  let admitted = false
+  let commitCalls = 0
+  let settlements = 0
+  const answersPromise = app.askQuestions(
+    [{ id: 'q1', question: 'ARCHIVE-GATE?', options: [{ label: 'ALPHA' }] }],
+    undefined,
+    {
+      // The REAL human-commit admission the Remote delivery hands to the
+      // presenter: a proven archive refuses without settling the invocation.
+      commit: () => {
+        commitCalls += 1
+        return admitted
+      },
+    },
+  ).then((answers) => {
+    settlements += 1
+    return answers
+  })
+
+  let lines = await view(vt)
+  assert.ok(lines.join('\n').includes('ARCHIVE-GATE?'), 'the official form is presented')
+  vt.sendInput('1')
+  lines = await view(vt)
+  assert.ok(lines.join('\n').includes('Review your answer'), `the single-question choice reaches the review page:\n${lines.join('\n')}`)
+  assert.equal(commitCalls, 0, `the review page itself never commits (got ${commitCalls})`)
+  vt.sendInput('\r')
+  lines = await view(vt)
+  assert.equal(commitCalls, 1, `Submit reaches the real human-commit latch exactly once (got ${commitCalls}): ${lines.join('\n')}`)
+  assert.equal(settlements, 0, 'a refused commit must NOT settle the official invocation')
+  assert.ok(notices.includes('Answer not sent — the Session is archived or its archive state is unknown'),
+    `the refusal is stated on the real notification sink: ${JSON.stringify(notices)}`)
+  assert.ok(lines.join('\n').includes('Review your answer'), 'the form stays live and re-submittable (no fake answer)')
+
+  // Unarchive: the SAME invocation now commits. Its first real settlement is
+  // the only answer — no replay and no second invocation.
+  admitted = true
+  vt.sendInput('\r')
+  const answers = await answersPromise
+  assert.equal(settlements, 1, 'exactly ONE settlement for the same invocation')
+  assert.equal(commitCalls, 2, 'the second Submit re-enters the same latch (no shortcut)')
+  assert.deepEqual(answers, [{ id: 'q1', selected: ['ALPHA'] }], 'the committed answer is the human selection')
+  app.dispose()
+})

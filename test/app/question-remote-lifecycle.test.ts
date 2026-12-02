@@ -51,6 +51,8 @@ function harness(options: {
   /** Make the projection unsubscribe throw AFTER doing its real release (the
    *  M3-6 PR3 partial-disposer fault injection). */
   unsubscribeFailure?: Error
+  /** SB-3: the ONE root archive fact the continued dispatch re-proves. */
+  archive?: () => 'current' | 'archived' | 'unknown'
 } = {}) {
   let provider: UserQuestionProvider | undefined
   const asks: AskRecord[] = []
@@ -111,6 +113,7 @@ function harness(options: {
     repaint: () => {},
     currentSessionId: () => currentSession,
     isAdmissibleSession: sessionId => sessionId === currentSession,
+    ...(options.archive === undefined ? {} : { archiveEligibility: options.archive }),
     diag: SILENT_DIAG,
     now: () => clock,
     tickMs: 5,
@@ -603,6 +606,57 @@ test('the timed claim, timeout and continued late answer drive the REAL TSP seat
  * continued entry keeping a draft blocks the Client from retiring; a cold
  * parked question (no local form, no local draft) does not.
  */
+test('a continued answer is never dispatched while archived, and dispatches once after Unarchive', async () => {
+  let archive: 'current' | 'archived' | 'unknown' = 'archived'
+  const delivered: AskUserQuestionAnswer[] = []
+  const h = harness({
+    archive: () => archive,
+    answerContinued: async (_sessionId, _callId, answer) => { delivered.push(answer); return 'queued' },
+  })
+  try {
+    h.attach()
+    h.setSnapshot({
+      sessionId: 'session-a',
+      active: [{ callId: 'call-cont', sessionId: 'session-a', questions: [{ id: 'q1', question: 'Pick one', options: [{ label: 'a' }] }], state: 'continued' }],
+      settled: [],
+      queuedReplyCallIds: new Set(),
+    } as never)
+    h.notifyChange()
+    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    assert.equal(h.controller.reopen('session-a', 'call-cont'), true)
+    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    assert.equal(h.asks.length, 1, 'the continued form mounted')
+
+    h.submit([{ id: 'q1', selected: ['a'] }])
+    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    assert.deepEqual(delivered, [], 'an archived Session gets ZERO answerContinued dispatches')
+    assert.ok(h.notices.some(notice => notice.includes('Session archived — resolve or unarchive')),
+      `the real refusal is stated: ${JSON.stringify(h.notices)}`)
+
+    // Unknown is equally fail-closed and is never reported as a proven archive.
+    archive = 'unknown'
+    h.controller.reopen('session-a', 'call-cont')
+    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    h.submit([{ id: 'q1', selected: ['a'] }])
+    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    assert.deepEqual(delivered, [], 'an unprovable Session gets ZERO answerContinued dispatches')
+    assert.ok(h.notices.some(notice => notice.includes('archive state is unknown')),
+      `unknown keeps its own truthful notice: ${JSON.stringify(h.notices)}`)
+
+    // Unarchive: the SAME entry is still offered and dispatches exactly once.
+    archive = 'current'
+    h.controller.reopen('session-a', 'call-cont')
+    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    assert.equal(h.asks.length, 3, 'the same continued question is re-offered')
+    h.submit([{ id: 'q1', selected: ['a'] }])
+    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    assert.deepEqual(delivered, [{ answers: [{ id: 'q1', selected: ['a'] }] }],
+      'the admitted continued answer dispatches exactly once')
+  } finally {
+    h.controller.dispose()
+  }
+})
+
 test('the question controller reports reload-blocking input only while it owns local input', async () => {
   // 1. An idle controller owns nothing.
   const idle = harness()

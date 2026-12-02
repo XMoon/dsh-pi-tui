@@ -392,6 +392,8 @@ interface SurfaceHarness extends SurfaceControls {
     toolName: string
     reason: string
     signal?: AbortSignal
+    /** SB-3: the invocation's real human-commit admission. */
+    commit?: { commit(): boolean }
   }) => Promise<ApprovalOutcome>
   /**
    * The REAL Agent interaction seam for questions: one live request delivered
@@ -946,6 +948,55 @@ test('a real Agent approval request reaches the PiTui action sheet and settles a
     assert.equal(await decision, 'allowed-once',
       'the official approval port -> presenter -> sheet -> runtime path must return the caller outcome')
     await drain()
+  } finally {
+    h.dispose()
+  }
+})
+
+test('the real approval human latch refuses an archived owner, then settles the SAME official request once after Unarchive', async () => {
+  const h = mountSurface((controls) => {
+    controls.setOwner('main')
+    controls.routeStatus('main', 'running')
+  })
+  try {
+    await drain()
+    const notices: string[] = []
+    const originalNotify = h.app.notify.bind(h.app)
+    h.app.notify = (text: string, kind?: 'info' | 'error') => {
+      notices.push(text)
+      originalNotify(text, kind)
+    }
+    let admitted = false
+    let commitCalls = 0
+    const decision = h.agentApproval({
+      toolName: 'bash',
+      reason: 'archive gate',
+      commit: {
+        // The REAL human-commit admission the Remote delivery hands to the
+        // approval runtime: a proven archive refuses without settling.
+        commit: () => {
+          commitCalls += 1
+          return admitted
+        },
+      },
+    })
+    let settled = false
+    void decision.then(() => { settled = true })
+    await h.vt.waitForRender()
+    assert.ok(h.vt.getViewport().join('\n').includes('Approve bash?'), 'the official approval sheet is presented')
+    h.vt.sendInput('y')
+    await h.vt.waitForRender()
+    assert.equal(commitCalls, 1, 'the allow gesture reaches the real human-commit latch exactly once')
+    assert.equal(settled, false, 'a refused commit must NOT settle the official request')
+    assert.ok(notices.includes('Answer not sent — the Session is archived or its archive state is unknown'),
+      `the refusal is stated on the real notification sink: ${JSON.stringify(notices)}`)
+    assert.ok(h.vt.getViewport().join('\n').includes('Approve bash?'),
+      'the prompt stays with its official lifetime (no fabricated deny)')
+
+    admitted = true
+    h.vt.sendInput('y')
+    assert.equal(await decision, 'allowed-once', 'the same invocation settles allowed-once after Unarchive')
+    assert.equal(commitCalls, 2, 'the second allow re-enters the same latch (no shortcut)')
   } finally {
     h.dispose()
   }

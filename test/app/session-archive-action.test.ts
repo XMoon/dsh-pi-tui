@@ -188,23 +188,43 @@ test('a stale painted revision and an unprovable archive view dispatch nothing',
 })
 
 test('a typed active refusal offers the confirmation and the confirmed call is ONE stop dispatch', async () => {
+  const dispatches: Array<{ readonly sessionId: string; readonly stopActivity: boolean }> = []
   const h = harness({
     mutation: {
-      archive: async (sessionId, archiveOptions) => archiveOptions?.stopActivity === true
-        ? { kind: 'archived' as const, stopRequested: true }
-        : { kind: 'active-refusal' as const, activity: [{ kind: 'turn' }] },
+      archive: async (sessionId, archiveOptions) => {
+        dispatches.push({ sessionId, stopActivity: archiveOptions?.stopActivity === true })
+        return archiveOptions?.stopActivity === true
+          ? { kind: 'archived' as const, stopRequested: true }
+          : { kind: 'active-refusal' as const, activity: [{ kind: 'turn' }] }
+      },
       unarchive: async () => ({ kind: 'unarchived' as const }),
     },
   })
   await h.publish([])
   const first = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
   assert.deepEqual(first, { kind: 'needs-confirmation', activity: [{ kind: 'turn' }] })
+  assert.deepEqual(dispatches, [{ sessionId: TARGET, stopActivity: false }],
+    'the typed active refusal is the result of exactly ONE normal (no-stop) request')
+  // Cancel/back is a ZERO-dispatch path: no confirmation reaches the mutation
+  // owner. A stale painted target is the same proof at the admission layer.
+  const paintedRevision = h.revision()
+  await h.publish([]) // a dismissed confirmation: the painted frame is superseded
+  assert.deepEqual(
+    await h.owner.confirmStop({ sessionId: TARGET, viewRevision: paintedRevision }),
+    { kind: 'stale' },
+  )
+  assert.deepEqual(dispatches, [{ sessionId: TARGET, stopActivity: false }],
+    'a cancelled/stale confirmation dispatches zero additional stop')
   const confirmed = await h.owner.confirmStop({ sessionId: TARGET, viewRevision: h.revision() })
   assert.deepEqual(confirmed, {
     kind: 'archived',
     stopRequested: true,
     notice: SESSION_ARCHIVE_STOP_REQUESTED_NOTICE,
   })
+  assert.deepEqual(dispatches, [
+    { sessionId: TARGET, stopActivity: false },
+    { sessionId: TARGET, stopActivity: true },
+  ], 'the explicit confirmation is exactly ONE stopActivity dispatch, and the ACK notice never claims "stopped"')
 })
 
 test('unarchive requires a proven archived target and reports the unarchive notice', async () => {
