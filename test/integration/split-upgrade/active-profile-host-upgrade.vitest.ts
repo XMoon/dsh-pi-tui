@@ -199,6 +199,13 @@ test('root-owned Host runtime survives active profile live install while indepen
       () => readJsonl(controlLogPath).find(e => e.kind === 'control-start' && e.version === 'v1' && e.marker === 'initial'),
       'independent control plugin v1 start',
     )
+    // Register the Host internal/status observer BEFORE the v1 -> v2 control transition
+    // so the same observer proves it actually fires on real fiber disposal/re-activation.
+    const preControlFacts = await runHostCmd(host.workRoot, 'snapshot', {})
+    assert.equal(preControlFacts.ownerStatusTransitions, 0)
+    assert.equal(preControlFacts.childStatusTransitions, 0)
+    assert.equal(preControlFacts.controlStatusTransitions, 0)
+
     writeFileSync(controlPath, controlSourceV1.replace("version = 'v1'", "version = 'v2'"), { mode: 0o600 })
     upsertControlPluginInUserPatch(profileDir, controlPath, 'pre-upgrade')
     await waitForCondition(
@@ -231,6 +238,10 @@ test('root-owned Host runtime survives active profile live install while indepen
     assert.ok(baselineFacts.childFiberCount >= 12, `expected >= 12 root owner child fibers, got ${String(baselineFacts.childFiberCount)}`)
     assert.equal(baselineFacts.ownerStatusTransitions, 0)
     assert.equal(baselineFacts.childStatusTransitions, 0)
+    assert.ok(
+      baselineFacts.controlStatusTransitions > 0,
+      `internal/status observer did not record control plugin transition during v1->v2 (got ${String(baselineFacts.controlStatusTransitions)})`,
+    )
     for (const key of REQUIRED_PRIVATE_SERVICES) {
       assert.ok(typeof baselineFacts.services[key] === 'string', `baseline missing required private service ${key}`)
     }
@@ -321,6 +332,17 @@ test('root-owned Host runtime survives active profile live install while indepen
       'terminal progress watch running=true frame',
     )
 
+    // §6.4 Settings pre-install baseline A='concise' on the live held Agent via official ConfigEditor, live provider, disk YAML, and Agent-scoped prompt assembly.
+    const settingsBeforeA = await runHostCmd(host.workRoot, 'settings-set', { sessionId, style: 'concise' })
+    assert.equal(settingsBeforeA.readback, 'concise')
+    assert.equal(settingsBeforeA.live, 'concise')
+    assert.equal(
+      readCanonicalResponseStyleFromPatchYaml(settingsBeforeA.diskPatchRaw),
+      'concise',
+      'canonical pi-tui-preferences row on disk did not persist concise before upgrade',
+    )
+    assert.match(String(settingsBeforeA.assembledStyle ?? ''), /concise/iu, 'pre-install Agent prompt assembly must be concise')
+
     // 2) Held background Job on an independent Session — require genuine official jobId admission.
     const clientJob = await current.startClient({ source: 'profile', label: 'upg-job' })
     await clientJob.submit('upg:job')
@@ -336,8 +358,15 @@ test('root-owned Host runtime survives active profile live install while indepen
     // 3) Held Subagent Child on an independent Session — require real subagent-start + child-stream-held.
     const clientChild = await current.startClient({ source: 'profile', label: 'upg-child' })
     await clientChild.submit('upg:child')
+    const childParentSessionId = (await waitForSurfaceSession(clientChild, 'clientChild opened Session')).openSessionId
+    const startedSubagent = await waitForCondition(
+      () => readJsonl(eventsPath).find(e => e.kind === 'subagent-start' && typeof e.childId === 'string' && typeof e.runId === 'string'),
+      'official subagent-start event before upgrade',
+    )
+    const originalChildId = startedSubagent.childId as string
+    const originalChildRunId = startedSubagent.runId as string
     const heldChild = await waitForCondition(
-      () => readJsonl(eventsPath).find(e => e.kind === 'child-stream-held' && typeof e.sessionId === 'string'),
+      () => readJsonl(eventsPath).find(e => e.kind === 'child-stream-held' && e.sessionId === originalChildId),
       'real subagent child held before upgrade',
     )
     const originalChildSessionId = heldChild.sessionId as string
@@ -361,6 +390,7 @@ test('root-owned Host runtime survives active profile live install while indepen
     await waitForPaintedText(clientQuestion, '[1] Proceed', 'pending Question modal painted before upgrade')
 
     // 5) Pending Approval on an independent Session — require official approval-request + durable approval/asked + painted sheet.
+    // Track waterfall callId separately from durable approval/asked request id.
     const clientApproval = await current.startClient({ source: 'profile', label: 'upg-approval' })
     await clientApproval.submit('upg:approval')
     const pendingApproval = await waitForCondition(
@@ -368,13 +398,33 @@ test('root-owned Host runtime survives active profile live install while indepen
       'official pending Approval request before upgrade',
     )
     const approvalSessionId = pendingApproval.sessionId as string
+    const originalApprovalWaterfallCallId = typeof pendingApproval.callId === 'string' && pendingApproval.callId !== ''
+      ? pendingApproval.callId
+      : null
     const approvalAsked = await waitForCondition(
       () => (hostSessionEvents(current, approvalSessionId) ?? []).find(e => e.type === 'approval/asked'),
       'durable approval/asked event before upgrade',
     )
-    const originalApprovalCallId = String(approvalAsked.data?.id ?? pendingApproval.callId ?? '')
-    assert.ok(originalApprovalCallId.length > 0, 'durable Approval request id missing')
+    const originalApprovalRequestId = String(approvalAsked.data?.id ?? '')
+    assert.ok(originalApprovalRequestId.length > 0, 'durable Approval request id missing')
     await waitForPaintedText(clientApproval, '[y] Allow once', 'pending Approval sheet painted before upgrade')
+
+    // 6) In-flight private HostUserShell.run workload (`!`) on the idle clientJob Session.
+    const jobSessionId = (await waitForSurfaceSession(clientJob, 'clientJob opened Session')).openSessionId
+    const shellStartedPath = join(current.installation.base.cwd, '.upg-shell.started')
+    const shellReleasePath = join(current.installation.base.cwd, '.upg-shell.release')
+    const shellDonePath = join(current.installation.base.cwd, '.upg-shell.done')
+    rmSync(shellStartedPath, { force: true })
+    rmSync(shellReleasePath, { force: true })
+    rmSync(shellDonePath, { force: true })
+    const jobEventsBeforeShell = (hostSessionEvents(current, jobSessionId) ?? []).length
+    await clientJob.type('!')
+    await clientJob.type("printf 'started' > .upg-shell.started; while [ ! -f .upg-shell.release ]; do sleep 0.05; done; printf 'done' > .upg-shell.done; printf 'upg-shell-done\\n'")
+    await clientJob.press('Enter')
+    await waitForCondition(
+      () => existsSync(shellStartedPath),
+      'in-flight private HostUserShell.run subprocess started before upgrade',
+    )
 
     // Live in-place official install of pair.new while the Profile Host is active.
     const liveInstall = await current.installNewProfileWhileHostActive(host)
@@ -411,8 +461,13 @@ test('root-owned Host runtime survives active profile live install while indepen
     const eventsAfterNatural = readJsonl(eventsPath)
     assert.equal(eventsAfterNatural.some(e => e.kind === 'job-event' && e.jobId === originalJobId && e.event === 'settled'), false, 'Job settled prematurely')
     assert.equal(eventsAfterNatural.some(e => e.kind === 'child-stream-released' && e.sessionId === originalChildSessionId), false, 'Child released prematurely')
-    assert.equal(eventsAfterNatural.some(e => e.kind === 'question-settled' && e.callId === originalQuestionCallId), false, 'Question settled prematurely')
-    assert.equal(eventsAfterNatural.some(e => e.kind === 'approval-settled' && e.callId === originalApprovalCallId), false, 'Approval settled prematurely')
+    assert.equal(eventsAfterNatural.some(e => e.kind === 'subagent-end' && e.childId === originalChildId), false, 'Subagent Child ended prematurely')
+    assert.equal(eventsAfterNatural.some(e => e.kind === 'question-settled' && e.sessionId === questionSessionId), false, 'Question settled prematurely')
+    assert.equal(
+      eventsAfterNatural.some(e => e.kind === 'approval-settled' && (originalApprovalWaterfallCallId === null || e.callId === originalApprovalWaterfallCallId)),
+      false,
+      'Approval settled prematurely',
+    )
     assert.equal(eventsAfterNatural.some(e => e.kind === 'watch-ended' && e.sessionId === sessionId), false, 'Watch ended prematurely')
 
     // Explicit official reconciliation: prove exact loaded owner URL is classified unmanaged-plugin.
@@ -428,33 +483,26 @@ test('root-owned Host runtime survives active profile live install while indepen
     )
     assertAllPrivateServicesIntact(reconciled.facts, baselineFacts, 'after explicit reconcile')
 
-    // Official Settings roundtrip A ('default') -> B ('explanatory') -> C ('concise') -> A ('default')
-    // through ConfigEditor, live provider, parsed canonical disk row, and Agent-scoped prompt assembly.
-    const settingsRoundtrip = await runHostCmd(host.workRoot, 'settings-roundtrip', { sessionId })
-    assert.equal(settingsRoundtrip.initialA.live, 'default', 'initial A live responseStyle must be default')
-    assert.equal(settingsRoundtrip.stepB.readback, 'explanatory')
-    assert.equal(settingsRoundtrip.stepB.live, 'explanatory')
+    // §6.4 Settings post-upgrade B='explanatory' -> A='concise' through ConfigEditor, live provider, disk YAML, and Agent-scoped prompt assembly.
+    const settingsAfterB = await runHostCmd(host.workRoot, 'settings-set', { sessionId, style: 'explanatory' })
+    assert.equal(settingsAfterB.readback, 'explanatory')
+    assert.equal(settingsAfterB.live, 'explanatory')
     assert.equal(
-      readCanonicalResponseStyleFromPatchYaml(settingsRoundtrip.stepB.diskPatchRaw),
+      readCanonicalResponseStyleFromPatchYaml(settingsAfterB.diskPatchRaw),
       'explanatory',
       'canonical pi-tui-preferences row on disk did not persist explanatory for step B',
     )
-    assert.match(String(settingsRoundtrip.stepB.assembledStyle ?? ''), /explanatory/iu)
-    assert.equal(settingsRoundtrip.stepC.readback, 'concise')
-    assert.equal(settingsRoundtrip.stepC.live, 'concise')
+    assert.match(String(settingsAfterB.assembledStyle ?? ''), /explanatory/iu)
+
+    const settingsAfterA = await runHostCmd(host.workRoot, 'settings-set', { sessionId, style: 'concise' })
+    assert.equal(settingsAfterA.readback, 'concise')
+    assert.equal(settingsAfterA.live, 'concise')
     assert.equal(
-      readCanonicalResponseStyleFromPatchYaml(settingsRoundtrip.stepC.diskPatchRaw),
+      readCanonicalResponseStyleFromPatchYaml(settingsAfterA.diskPatchRaw),
       'concise',
-      'canonical pi-tui-preferences row on disk did not persist concise for step C',
+      'canonical pi-tui-preferences row on disk did not persist concise for step A',
     )
-    assert.match(String(settingsRoundtrip.stepC.assembledStyle ?? ''), /concise/iu)
-    assert.equal(settingsRoundtrip.stepRestoreA.readback, 'default')
-    assert.equal(settingsRoundtrip.stepRestoreA.live, 'default')
-    assert.equal(
-      readCanonicalResponseStyleFromPatchYaml(settingsRoundtrip.stepRestoreA.diskPatchRaw),
-      'default',
-      'canonical pi-tui-preferences row on disk did not persist default for stepRestoreA',
-    )
+    assert.match(String(settingsAfterA.assembledStyle ?? ''), /concise/iu)
 
     // Real user /reload-client on Client A while held work and Client B remain live.
     const reloadBoundary = recordIndex(clientA)
@@ -540,7 +588,15 @@ test('root-owned Host runtime survives active profile live install while indepen
       'original terminal progress watch ended cleanly on stop-watch',
     )
 
-    // 2) Release held Job & verify exact original jobId completed with expected output.
+    // Verify zero early terminals occurred across live install, HMR, reconcile, Settings, and Client reload.
+    const eventsBeforeRelease = readJsonl(eventsPath)
+    assert.equal(eventsBeforeRelease.some(e => e.kind === 'job-event' && e.event === 'settled' && e.jobId === originalJobId), false, 'Job settled prematurely before release')
+    assert.equal(eventsBeforeRelease.some(e => e.kind === 'subagent-end' && e.childId === originalChildId), false, 'Subagent Child ended prematurely before release')
+    assert.equal(eventsBeforeRelease.some(e => e.kind === 'question-settled' && e.sessionId === questionSessionId), false, 'Pending Question settled prematurely before answer')
+    assert.equal(eventsBeforeRelease.some(e => e.kind === 'approval-settled'), false, 'Pending Approval settled prematurely before decision')
+    assert.equal(existsSync(shellDonePath), false, 'HostUserShell completed prematurely before release')
+
+    // 2) Release held Job & verify exact original jobId completed once with expected output.
     const jobReleasePath = join(current.installation.base.cwd, '.upg-job.release')
     writeFileSync(jobReleasePath, 'release\n', { mode: 0o600 })
     let settledJob: any
@@ -557,15 +613,45 @@ test('root-owned Host runtime survives active profile live install while indepen
     assert.equal(settledJob.status, 'completed', `original Job status was ${String(settledJob.status)}`)
     assert.match(String(settledJob.output ?? ''), /upg-job-done/u, 'original Job output missing upg-job-done')
 
-    // 3) Release held Child & verify exact original childSessionId released + parent settled.
+    // 3) Release held Child & verify official subagent-end terminal + child durable completion + parent durable tool/result & turn/end.
     writeFileSync(join(host.workRoot, 'child.release'), 'release\n', { mode: 0o600 })
     await waitForCondition(
       () => readJsonl(eventsPath).find(e => e.kind === 'child-stream-released' && e.sessionId === originalChildSessionId),
       'original subagent child released',
     )
+    const endedSubagent = await waitForCondition(
+      () => readJsonl(eventsPath).find(e => e.kind === 'subagent-end' && e.childId === originalChildId),
+      'official subagent-end terminal for original child',
+    )
+    assert.equal(endedSubagent.runId, originalChildRunId, 'subagent-end runId mismatch')
+    assert.notEqual(endedSubagent.stopReason, 'aborted', 'subagent-end was aborted')
+    assert.notEqual(endedSubagent.stopReason, 'error', 'subagent-end errored')
+    await waitForCondition(
+      () => (hostSessionEvents(current, originalChildId) ?? []).filter(
+        e => e.type === 'assistant/message' && JSON.stringify(e).includes('upg-child-answer'),
+      ).length === 1,
+      'durable child Session assistant/message with upg-child-answer',
+    )
+    const childTurnEnd = await waitForCondition(
+      () => (hostSessionEvents(current, originalChildId) ?? []).find(e => e.type === 'turn/end'),
+      'durable child Session turn/end',
+    )
+    assert.equal(childTurnEnd.data?.reason?.kind, 'completed', `child turn/end reason was ${JSON.stringify(childTurnEnd.data?.reason)}`)
+    const parentChildToolResult = await waitForCondition(
+      () => (hostSessionEvents(current, childParentSessionId) ?? []).find(
+        e => e.type === 'tool/result' && String(e.data?.message?.toolCallId ?? '').includes('upg-child-'),
+      ),
+      'durable parent Session subagent tool/result',
+    )
+    assert.notEqual(parentChildToolResult.data?.message?.isError, true, 'parent subagent tool/result errored')
+    const parentChildTurnEnd = await waitForCondition(
+      () => (hostSessionEvents(current, childParentSessionId) ?? []).find(e => e.type === 'turn/end'),
+      'durable parent Session turn/end after subagent',
+    )
+    assert.equal(parentChildTurnEnd.data?.reason?.kind, 'completed')
     await waitForPaintedText(clientChild, 'upg-child-delegated', 'parent Session settled after subagent child completed')
 
-    // 4) Answer Pending Question on original sessionId/callId.
+    // 4) Answer Pending Question on original sessionId/callId & verify durable tool/result + turn/end.
     await clientQuestion.type('1')
     await waitForPaintedText(clientQuestion, 'Review your answer before submit', 'Question review prompt')
     await clientQuestion.press('Enter')
@@ -580,22 +666,27 @@ test('root-owned Host runtime survives active profile live install while indepen
       'durable Question tool/result for original callId',
     )
     assert.notEqual(questionToolResult.data?.message?.isError, true, 'Question tool/result errored')
+    const questionTurnEnd = await waitForCondition(
+      () => (hostSessionEvents(current, questionSessionId) ?? []).find(e => e.type === 'turn/end'),
+      'durable Question Session turn/end',
+    )
+    assert.equal(questionTurnEnd.data?.reason?.kind, 'completed')
     await waitForPaintedText(clientQuestion, 'upg-question-settled', 'Question Session settled')
 
-    // 5) Approve Pending Approval on original sessionId/requestId & verify harmless marker file.
+    // 5) Approve Pending Approval matching waterfall callId separately from durable requestId, plus durable tool/result + turn/end + marker.
     await clientApproval.type('y')
     const settledApproval = await waitForCondition(
       () => readJsonl(eventsPath).find(
         e => e.kind === 'approval-settled'
           && e.outcome === 'allowed-once'
-          && (typeof pendingApproval.callId !== 'string' || e.callId === pendingApproval.callId),
+          && (originalApprovalWaterfallCallId === null || e.callId === originalApprovalWaterfallCallId),
       ),
       'original pending Approval settled',
     )
     assert.equal(settledApproval.outcome, 'allowed-once', `unexpected approval outcome: ${String(settledApproval.outcome)}`)
     const approvalDecided = await waitForCondition(
       () => (hostSessionEvents(current, approvalSessionId) ?? []).find(
-        e => e.type === 'approval/decided' && String(e.data?.id) === originalApprovalCallId,
+        e => e.type === 'approval/decided' && String(e.data?.id) === originalApprovalRequestId,
       ),
       'durable approval/decided for original request id',
     )
@@ -605,7 +696,70 @@ test('root-owned Host runtime survives active profile live install while indepen
       () => existsSync(approvalMarkerPath) && readFileSync(approvalMarkerPath, 'utf8') === 'upg-approval-ok',
       'approved command wrote upg-approval.marker',
     )
+    const approvalToolResult = await waitForCondition(
+      () => (hostSessionEvents(current, approvalSessionId) ?? []).find(
+        e => e.type === 'tool/result' && String(e.data?.message?.toolCallId ?? '').includes('upg-approval-'),
+      ),
+      'durable Approval tool/result',
+    )
+    assert.notEqual(approvalToolResult.data?.message?.isError, true, 'Approval tool/result errored')
+    const approvalTurnEnd = await waitForCondition(
+      () => (hostSessionEvents(current, approvalSessionId) ?? []).find(e => e.type === 'turn/end'),
+      'durable Approval Session turn/end',
+    )
+    assert.equal(approvalTurnEnd.data?.reason?.kind, 'completed')
     await waitForPaintedText(clientApproval, 'upg-approval-settled', 'Approval Session settled')
+
+    // 6) Release held private HostUserShell.run (`!`) subprocess & verify normal completion without cancellation/replay.
+    writeFileSync(shellReleasePath, 'release\n', { mode: 0o600 })
+    try {
+      await waitForCondition(
+        () => existsSync(shellDonePath) && readFileSync(shellDonePath, 'utf8') === 'done',
+        'original private HostUserShell.run subprocess wrote .upg-shell.done after upgrade',
+      )
+      await waitForHostSessionEventAfter(
+        current,
+        jobSessionId,
+        jobEventsBeforeShell,
+        event => event.type === 'user/message' && JSON.stringify(event).includes('upg-shell-done'),
+        'durable user/message carrying original HostUserShell.run output',
+      )
+      const shellTurnEnd = await waitForHostSessionEventAfter(
+        current,
+        jobSessionId,
+        jobEventsBeforeShell,
+        event => event.type === 'turn/end',
+        'durable turn/end after HostUserShell.run output',
+      )
+      assert.equal(shellTurnEnd.data?.reason?.kind, 'completed')
+      assert.equal(
+        (hostSessionEvents(current, jobSessionId) ?? []).filter(
+          event => event.type === 'user/message' && JSON.stringify(event).includes('upg-shell-done'),
+        ).length,
+        1,
+        'HostUserShell.run output replayed in durable Session',
+      )
+    } finally {
+      rmSync(shellStartedPath, { force: true })
+      rmSync(shellReleasePath, { force: true })
+      rmSync(shellDonePath, { force: true })
+    }
+
+    // Final single-terminal cardinality assertions for all original in-flight work.
+    const finalEvents = readJsonl(eventsPath)
+    assert.equal(finalEvents.filter(e => e.kind === 'job-event' && e.event === 'settled' && e.jobId === originalJobId).length, 1, 'original Job settled more than once')
+    assert.equal(finalEvents.filter(e => e.kind === 'subagent-end' && e.childId === originalChildId).length, 1, 'original Subagent Child ended more than once')
+    assert.equal(finalEvents.filter(e => e.kind === 'question-settled' && e.sessionId === questionSessionId).length, 1, 'original Pending Question settled more than once')
+    assert.equal(
+      finalEvents.filter(e => e.kind === 'approval-settled' && (originalApprovalWaterfallCallId === null || e.callId === originalApprovalWaterfallCallId)).length,
+      1,
+      'original Pending Approval waterfall settled more than once',
+    )
+    assert.equal(
+      (hostSessionEvents(current, approvalSessionId) ?? []).filter(e => e.type === 'approval/decided' && String(e.data?.id) === originalApprovalRequestId).length,
+      1,
+      'original Pending Approval durable decision recorded more than once',
+    )
 
     // New Client A submits a post-reload Turn (no replay of earlier prompts).
     const eventsBeforePostReload = (hostSessionEvents(current, sessionId) ?? []).length
@@ -653,8 +807,13 @@ test('root-owned Host runtime survives active profile live install while indepen
     )
     await waitForPaintedText(adoptClient, 'upg-adopted-fresh-answer', 'NEW Host completed fresh Turn after adoption')
 
+    await adoptClient.close()
+    await current.stopHost(newHost)
+    await current.finish()
+
     console.log('ACTIVE_PROFILE_UPGRADE_EVIDENCE', JSON.stringify({
       sceneId: current.sceneId,
+      finalized: true,
       oldVersion: current.pair.old.version,
       oldSha256: current.pair.old.sha256,
       newVersion: current.pair.new.version,
@@ -671,19 +830,18 @@ test('root-owned Host runtime survives active profile live install while indepen
       childFiberCount: baselineFacts.childFiberCount,
       ownerStatusTransitions: postSettlementFacts.ownerStatusTransitions,
       childStatusTransitions: postSettlementFacts.childStatusTransitions,
+      controlStatusTransitions: postSettlementFacts.controlStatusTransitions,
       preferencesProviderRotated: `${String(baselineFacts.preferencesProviderId)} -> ${String(naturalFacts.preferencesProviderId)}`,
+      settingsRoundtrip: `${String(settingsBeforeA.live)} -> ${String(settingsAfterB.live)} -> ${String(settingsAfterA.live)}`,
       reconcilePendingCount: reconciled.pending.length,
       heldTurn: { sessionId, attempt: heldTurnEvent.attempt, turn: heldTurnStart.data?.turn, endReason: matchedTurnEnd.data?.reason?.kind },
       originalJobId,
-      originalChildSessionId,
+      originalChild: { childId: originalChildId, runId: originalChildRunId, stopReason: endedSubagent.stopReason ?? null },
       originalQuestionCallId,
-      originalApprovalCallId,
+      originalApproval: { waterfallCallId: originalApprovalWaterfallCallId, durableRequestId: originalApprovalRequestId },
+      hostUserShellCompleted: true,
       peers: { warmPeerA, warmPeerB, newClientPeerId },
       reexecPids: { oldPid: aPid, newPid: replacement.pid },
     }))
-
-    await adoptClient.close()
-    await current.stopHost(newHost)
-    await current.finish()
   })
 })

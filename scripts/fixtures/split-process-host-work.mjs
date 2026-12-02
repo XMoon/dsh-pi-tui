@@ -4992,6 +4992,7 @@ export async function apply(ctx) {
 
     let ownerStatusTransitions = 0
     let childStatusTransitions = 0
+    let controlStatusTransitions = 0
     let trackedOwnerFiber
     let trackedChildFibers
     let listWrapped = false
@@ -5017,6 +5018,13 @@ export async function apply(ctx) {
                 fiberUid: fiber.uid ?? null,
                 state: fiber.state,
                 transitions: childStatusTransitions,
+              })
+            } else if (fiber?.runtime?.name === 'active-profile-hmr-control') {
+              controlStatusTransitions += 1
+              record('control-fiber-status', {
+                fiberUid: fiber.uid ?? null,
+                state: fiber.state,
+                transitions: controlStatusTransitions,
               })
             }
           }), 'active-profile-upgrade-owner-status')
@@ -5075,6 +5083,7 @@ export async function apply(ctx) {
         childFiberUids: liveChildren.map(f => f.uid ?? null).sort((a, b) => Number(a) - Number(b)),
         ownerStatusTransitions,
         childStatusTransitions,
+        controlStatusTransitions,
         services,
         preferencesProviderId: objId(prefs),
         responseStyle: prefs?.responseStyle?.get?.() ?? null,
@@ -5085,11 +5094,14 @@ export async function apply(ctx) {
 
     let watchAbort
     let watchDone
+    let disposed = false
+    let activeCommand = Promise.resolve()
     const cmdPath = join(root, 'hmr-cmd.json')
     let processing = false
-    const timer = setInterval(async () => {
-      if (processing || !existsSync(cmdPath)) return
+    const timer = setInterval(() => {
+      if (disposed || processing || !existsSync(cmdPath)) return
       processing = true
+      activeCommand = (async () => {
       try {
         await ensureObservers()
         const cmd = JSON.parse(readFileSync(cmdPath, 'utf8'))
@@ -5153,7 +5165,7 @@ export async function apply(ctx) {
             warnings: Array.isArray(outcome?.warnings) ? outcome.warnings : [],
             facts: await snapshotHostFacts(cmd.sessionId),
           }
-        } else if (cmd.op === 'settings-roundtrip') {
+        } else if (cmd.op === 'settings-set') {
           const configEditor = ctx.reflect.get('configEditor')
           if (configEditor === undefined) throw new Error('configEditor unavailable')
           const profileContext = ctx.reflect.get('profileContext')
@@ -5171,35 +5183,26 @@ export async function apply(ctx) {
             const match = /# Response style:\s*([^\n"]+)/u.exec(text)
             return match ? match[1].trim() : null
           }
-          const readState = async () => {
-            const entries = configEditor.entries()
-            const readback = entries.find(e => e.options?.id === 'pi-tui-preferences')?.options?.config?.responseStyle ?? null
-            const live = ctx.reflect.get('piTuiPreferences')?.responseStyle?.get?.() ?? null
-            const assembledStyle = await readPromptStyle()
-            const diskPatchRaw = patchPath !== null && existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : null
-            return {
-              readback,
-              live,
-              assembledStyle,
-              diskPatchRaw,
-              providerId: objId(ctx.reflect.get('piTuiPreferences')),
-            }
+          const entries = configEditor.entries()
+          const prefEntry = entries.find(e => e.options?.id === 'pi-tui-preferences')
+          if (prefEntry === undefined) throw new Error('pi-tui-preferences entry not found in configEditor')
+          await configEditor.edit(prefEntry, current => ({
+            ...(current && typeof current === 'object' ? current : {}),
+            responseStyle: cmd.style,
+          }))
+          const afterEntries = configEditor.entries()
+          const readback = afterEntries.find(e => e.options?.id === 'pi-tui-preferences')?.options?.config?.responseStyle ?? null
+          const live = ctx.reflect.get('piTuiPreferences')?.responseStyle?.get?.() ?? null
+          const assembledStyle = await readPromptStyle()
+          const diskPatchRaw = patchPath !== null && existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : null
+          result = {
+            targetStyle: cmd.style,
+            readback,
+            live,
+            assembledStyle,
+            diskPatchRaw,
+            providerId: objId(ctx.reflect.get('piTuiPreferences')),
           }
-          const applyStyle = async (targetStyle) => {
-            const entries = configEditor.entries()
-            const prefEntry = entries.find(e => e.options?.id === 'pi-tui-preferences')
-            if (prefEntry === undefined) throw new Error('pi-tui-preferences entry not found in configEditor')
-            await configEditor.edit(prefEntry, current => ({
-              ...(current && typeof current === 'object' ? current : {}),
-              responseStyle: targetStyle,
-            }))
-            return { targetStyle, ...(await readState()) }
-          }
-          const initialA = await readState()
-          const stepB = await applyStyle('explanatory')
-          const stepC = await applyStyle('concise')
-          const stepRestoreA = await applyStyle('default')
-          result = { initialA, stepB, stepC, stepRestoreA }
         }
         writeFileSync(
           join(root, `hmr-cmd-result-${String(cmd.id)}.json`),
@@ -5215,10 +5218,13 @@ export async function apply(ctx) {
       } finally {
         processing = false
       }
+      })()
     }, 50)
     timer.unref?.()
     ctx.effect(() => async () => {
+      disposed = true
       clearInterval(timer)
+      await activeCommand
       if (watchAbort !== undefined) {
         watchAbort.abort()
         await watchDone
