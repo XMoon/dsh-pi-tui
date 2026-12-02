@@ -41,10 +41,15 @@ import type {
   NativeReadResult,
   NativeRootHistoryOptions,
   NativeSession,
+  NativeSessionChange,
   NativeSessionConfiguration,
   NativeSessionEvent,
   NativeSessionEventEntry,
+  NativeSessionHistoryWindow,
   NativeSessionInfo,
+  NativeSessionProjections,
+  NativeSessionSnapshot,
+  NativeSessionView,
   NativeSessionPolicyRead,
   NativeSessionQueuedItem,
   NativeSessionSearchResult,
@@ -336,6 +341,90 @@ const _identityKernel: AssertAssignable<NativeHostIdentity['kernel'], {
   readonly platform: 'darwin'; readonly pid: number; readonly bootUUID: string; readonly uniqueId: string
 }> = true
 
+const _changeKinds: AssertEqual<NativeSessionChange['kind'], 'baseline' | 'state' | 'append' | 'settle-assistant'> = true
+const _baselineHasNoEntries: AssertEqual<'entries' extends keyof Extract<NativeSessionChange, { readonly kind: 'baseline' }> ? true : false, false> = true
+const _stateHasNoEntries: AssertEqual<'entries' extends keyof Extract<NativeSessionChange, { readonly kind: 'state' }> ? true : false, false> = true
+const _appendCarriesEntries: AssertAssignable<Extract<NativeSessionChange, { readonly kind: 'append' }>, {
+  readonly entries: readonly NativeSessionEventEntry[]
+}> = true
+const _settleOptionalEntry: AssertAssignable<Extract<NativeSessionChange, { readonly kind: 'settle-assistant' }>, {
+  readonly attemptId: string
+  readonly entry?: NativeSessionEventEntry
+}> = true
+const _settleRequiresAttempt: AssertEqual<{ readonly kind: 'settle-assistant'; readonly entry?: NativeSessionEventEntry } extends NativeSessionChange ? true : false, false> = true
+const _windowShape: AssertAssignable<NativeSessionHistoryWindow, {
+  readonly entries: readonly NativeSessionEventEntry[]
+  readonly hasMore: boolean
+  readonly revision: number
+  readonly change: NativeSessionChange
+}> = true
+const _viewHasNoReconcile: AssertEqual<'reconcileRequired' extends keyof NativeSessionView ? true : false, false> = true
+const _viewShape: AssertAssignable<NativeSessionView, {
+  readonly sessionId: string
+  readonly snapshot: NativeSessionSnapshot
+  readonly window: NativeSessionHistoryWindow
+}> = true
+const _snapshotRetained: AssertAssignable<NativeSessionSnapshot, {
+  readonly sessionId: string
+  readonly pendingSubmissions: readonly NativePendingSubmission[]
+  readonly running: boolean
+  readonly removed: boolean
+  readonly openState: 'cold' | 'loading' | 'open' | 'error'
+  readonly openError: { readonly code: string; readonly message: string } | null
+  readonly historyWasPartial: boolean
+  readonly blank: boolean
+  readonly lastAgentError: string | null
+  readonly awaitingFirstTurn: boolean
+  readonly projections: NativeSessionProjections
+}> = true
+const _snapshotRetiredKeys: AssertEqual<Extract<
+  'hasMore' | 'loadingOlder' | 'historyLoadStatus' | 'promptError' | 'promptAttempted',
+  keyof NativeSessionSnapshot
+>, never> = true
+const _projectionsKinds: AssertEqual<NativeSessionProjections['state'], 'current' | 'unavailable'> = true
+const _projectionsCurrentValues: AssertAssignable<Extract<NativeSessionProjections, { readonly state: 'current' }>, {
+  readonly title?: string | null
+  readonly plan?: { readonly active: boolean; readonly pending: boolean }
+  readonly tokenUsage?: {
+    readonly uncachedInputTokens: number
+    readonly outputTokens: number
+    readonly cacheReadTokens: number
+    readonly cacheWriteTokens: number
+  }
+  readonly contextPressure?: {
+    readonly pressureTokens?: number
+    readonly projectedTokens?: number
+    readonly contextWindow?: number
+  }
+  readonly inbox?: {
+    readonly 'next-turn': readonly NativeJsonValue[]
+    readonly 'next-step': readonly NativeJsonValue[]
+  }
+}> = true
+const _projectionsUnavailableReasons: AssertEqual<
+  Extract<NativeSessionProjections, { readonly state: 'unavailable' }>['reason'],
+  'idle' | 'loading' | 'migration-required' | 'error'
+> = true
+const _projectionsErrorCarriesFailure: AssertAssignable<
+  Extract<NativeSessionProjections, { readonly state: 'unavailable'; readonly reason: 'error' }>,
+  { readonly error: { readonly code: string; readonly message: string } }
+> = true
+const _projectionsCurrentHasNoReason: AssertEqual<
+  'reason' extends keyof Extract<NativeSessionProjections, { readonly state: 'current' }> ? true : false,
+  false
+> = true
+const _statusShape: AssertAssignable<NativeClientStatus, {
+  readonly transport: 'connecting' | 'connected' | 'disconnected' | 'closed'
+  readonly generationId?: number
+  readonly sessionAccess: 'current' | 'expired' | 'closed'
+  readonly pendingInteractions: number
+  readonly identity: NativeHostIdentity
+}> = true
+const _statusRetiredKeys: AssertEqual<Extract<
+  'activeWrappers' | 'liveSockets' | 'interactionIdentityGaps',
+  keyof NativeClientStatus
+>, never> = true
+
 test('package.json publishes one typed native-client subpath', () => {
   const manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')) as {
     exports?: Record<string, { types?: string; default?: string } | string>
@@ -447,6 +536,24 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_promptBytes)
   assert.ok(_eventDataTyped)
   assert.ok(_identityKernel)
+  assert.ok(_changeKinds)
+  assert.ok(_baselineHasNoEntries)
+  assert.ok(_stateHasNoEntries)
+  assert.ok(_appendCarriesEntries)
+  assert.ok(_settleOptionalEntry)
+  assert.ok(_settleRequiresAttempt)
+  assert.ok(_windowShape)
+  assert.ok(_viewHasNoReconcile)
+  assert.ok(_viewShape)
+  assert.ok(_snapshotRetained)
+  assert.ok(_snapshotRetiredKeys)
+  assert.ok(_projectionsKinds)
+  assert.ok(_projectionsCurrentValues)
+  assert.ok(_projectionsUnavailableReasons)
+  assert.ok(_projectionsErrorCarriesFailure)
+  assert.ok(_projectionsCurrentHasNoReason)
+  assert.ok(_statusShape)
+  assert.ok(_statusRetiredKeys)
   assert.ok(_pendingImagePreviewOptional)
 })
 

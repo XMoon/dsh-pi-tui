@@ -36,8 +36,16 @@ attach fails with `NATIVE_CLIENT_REALM_BUSY`.
 
 The returned identity contains the scope, instance, Host PID, real kernel birth
 discriminator, protocol and DSH/PiTUI build facts. `status()` and
-`subscribeStatus()` expose only connection/generation and identity facts; they
-never return the Host home, origin, token, registry or credentials.
+`subscribeStatus()` expose the carrier transport, the current generation id,
+`sessionAccess`, the number of pending interaction deliveries and the identity;
+they never return the Host home, origin, token, registry or credentials.
+`sessionAccess` is `current` only while this root's first authenticated
+Connection generation is still the current one, `expired` after a loss or
+replacement, and `closed` after close. A closed Client answers `status()` with
+a `closed` failure until its Client-owned cleanup has settled successfully;
+only that settlement reports `transport: 'closed'`, zero pending interactions
+and no generation, and a fresh `subscribeStatus()` after close reports it once
+as an inert observation.
 
 ## Owned Session handles
 
@@ -48,9 +56,27 @@ const session = opened.value
 const current = session.snapshot()
 const page = await session.history({ maxMessages: 20 })
 const skills = await session.skills()
+const changes: string[] = []
 let unsubscribe = () => {}
-unsubscribe = session.subscribe(change => {
-  if (change.kind === 'ok' && change.value.reconcileRequired) unsubscribe()
+unsubscribe = session.subscribe(result => {
+  if (result.kind !== 'ok') {
+    unsubscribe()
+    return
+  }
+  switch (result.value.window.change.kind) {
+    case 'baseline':
+      changes.push(`baseline ${String(result.value.window.entries.length)}`)
+      break
+    case 'state':
+      changes.push(`state ${result.value.snapshot.projections.state}`)
+      break
+    case 'append':
+      changes.push(`append ${String(result.value.window.change.entries.length)}`)
+      break
+    case 'settle-assistant':
+      changes.push(`settle ${result.value.window.change.attemptId}`)
+      break
+  }
 })
 const accepted = await session.prompt({
   content: [
@@ -218,11 +244,21 @@ old answer is revoked.
 
 For a normally opened Session on its first continuous Connection generation,
 Session or projection state can change without a new journal revision. The
-subscriber reports that change as an empty append at the same revision, not as a
-durable event. A projection load-state of `idle` does not mean already-arrived
-values are absent, and it is not a global readiness or permission claim. Full
-`window.entries` remain readable; consumers do not need to know whether the
-implementation materialized them eagerly or lazily.
+subscriber reports that change as `change.kind: 'state'` at the same revision,
+not as a durable event: `append` and `settle-assistant` are the only real
+journal deltas, and every other cut — the first window, a revision gap, a
+replace, a prepend or a different source object — is a complete `baseline`.
+`window.entries` is the immutable current contiguous cut and stays readable
+after a later publication; consumers do not need to know whether the
+implementation materialized it eagerly or lazily.
+
+`snapshot.historyWasPartial` is the official sticky history-partial fact: a
+later history page never clears it. `snapshot.openState` and `openError` carry a
+real terminal Session stream failure, which is a visible state even without a
+new journal revision. `snapshot.projections` is `current` with its actual
+values, or `unavailable` with the real reason (`idle`, `loading`,
+`migration-required` or `error`); an unavailable read never republishes a cached
+value as current, and `window.hasMore` describes only the current event cut.
 
 `listSessions()` returns one actual Host list sample in the Host's order. A
 failed or superseded read never turns an older cached roster into a successful
