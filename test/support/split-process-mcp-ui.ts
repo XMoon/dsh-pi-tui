@@ -200,6 +200,12 @@ export async function backToMcpList(client: SplitProcessClient, label: string): 
  * identity; the filtered result and the Detail's complete `Server:` row are.
  */
 export async function openServerRow(client: SplitProcessClient, name: string, label: string): Promise<void> {
+  // A form/detail Escape may already have yielded the whole Settings lease.
+  // Re-enter through the real command rather than assuming the page survived.
+  const start = await frameOf(client)
+  if (regionOf(start) === 'other' && !start.includes('Settings ·')) {
+    await openMcpPage(client, label)
+  }
   await backToMcpList(client, label)
   await client.press('/')
   await sleep(150)
