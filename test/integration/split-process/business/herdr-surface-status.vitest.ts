@@ -35,6 +35,7 @@ import {
 import {
   clearComposer,
   makeProjectRoot,
+  waitForFrame,
 } from '../../../support/split-process-skills-ui.ts'
 
 type WorkEvent = Record<string, any>
@@ -271,7 +272,10 @@ test.skipIf(process.platform !== 'linux')('reports a real Host Question as block
     const callId = String(call.data?.callId)
     expect(callId, 'the Question has no call identity').not.toBe('')
     await pane.waitForStates(['blocked'], 'herdr Question blocked')
-    const frame = await client.text()
+    // The reporter observes the logical blocked state before the modal paints;
+    // the modal is the human answer seat and must be proven before typing.
+    const frame = await waitForFrame(client, current => current.includes('[1] Proceed'),
+      'herdr Question modal', 120_000)
     expect(frame, 'the real Question modal is not painted').toContain('[1] Proceed')
 
     // The legal answer goes through the real modal and its review step.

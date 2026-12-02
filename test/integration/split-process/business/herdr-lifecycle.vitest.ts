@@ -126,8 +126,8 @@ test.skipIf(process.platform !== 'linux')('keeps a sibling Herdr pane and held T
     const prompt = 'herdr lifecycle held prompt'
     const { sessionId, turn } = await startHeldTurn(scene, host, clientA, prompt)
     await paneA.waitForStates(['working'], 'herdr lifecycle A working')
-    expect(herdrSessionReports(paneA.invocations()).some(report => report.sessionId === sessionId),
-      'Pane A never reported its Session').toBe(true)
+    await paneA.waitFor(invocations => herdrSessionReports(invocations)
+      .some(report => report.sessionId === sessionId), 'herdr lifecycle A Session report', 60_000)
 
     const clientB = await scene.startClient({
       label: 'herdr-lifecycle-b',
@@ -139,8 +139,8 @@ test.skipIf(process.platform !== 'linux')('keeps a sibling Herdr pane and held T
     const paneB = observeHerdrPane(clientB.herdr!)
     expect(clientB.ready.openSessionId, 'Pane B attached another Session').toBe(sessionId)
     await paneB.waitForStates(['working'], 'herdr lifecycle B opening working')
-    expect(herdrSessionReports(paneB.invocations()).some(report => report.sessionId === sessionId),
-      'Pane B never reported its Session').toBe(true)
+    await paneB.waitFor(invocations => herdrSessionReports(invocations)
+      .some(report => report.sessionId === sessionId), 'herdr lifecycle B Session report', 60_000)
     expect(clientA.ready.businessPid, 'the two Panes share one business PID').not.toBe(clientB.ready.businessPid)
 
     const aPaneCut = paneA.invocations().length

@@ -166,7 +166,8 @@ export async function clearComposer(
       await client.press(...Array.from({ length: Array.from(current).length }, () => 'Backspace'))
     }
   }
-  throw new Error(`${options.label}: the composer never cleared`)
+  const frame = await client.text().catch(() => '')
+  throw new Error(`${options.label}: the composer never cleared; frame=${JSON.stringify(frame.slice(-2000))}`)
 }
 
 /** Type one line into an empty composer and submit it with the real Enter gesture. */
