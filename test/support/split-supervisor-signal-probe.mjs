@@ -2663,7 +2663,7 @@ try {
     const detail = note?.detail
     if (detail === undefined) fail(`${at}: the checkpoint detail disappeared from the terminal receipt`)
     exactPathAbsent(detail.endpoint, `${at} endpoint after reclaim`)
-    const notes = (receipt.notes ?? []).map(entry => entry?.event)
+    const notes = (notedReceipt.notes ?? []).map(entry => entry?.event)
     if (!notes.includes('acp-endpoint-reclaimed')) {
       fail(`${at}: the Supervisor did not record the exact owned endpoint reclaim`)
     }
