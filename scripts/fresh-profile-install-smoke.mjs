@@ -68,7 +68,7 @@ import {
 } from './lib/dsh-smoke-harness.mjs'
 import { currentDshQualification } from './lib/dsh-compat.mjs'
 import { assertInstalledDshFamily, PACKAGE_ROOT } from './lib/dsh-distribution.mjs'
-import { createSplitSmokeProfile } from './lib/split-smoke-profile.mjs'
+import { assertInstalledWs, createSplitSmokeProfile } from './lib/split-smoke-profile.mjs'
 import { createSplitProcessScope, readStartIdentity } from './lib/split-smoke-processes.mjs'
 import { groupStillAlive, stopOwnedGroup } from './lib/owned-process-group.mjs'
 import { selectCandidate } from './qualify-tarball.mjs'
@@ -984,6 +984,7 @@ async function runUpgradeScenario({ oldCandidate, candidate, workDir, withOldPee
     clientPlatformProvisioning: withOldPeers ? 'legacy-preseed' : 'bundled',
   })
   installPlugin(profile.dshInvocation, candidate.path, profile.harnessDir, profile.env, false)
+  assertInstalledWs(profile.profilePackage, candidate.manifest.dependencies?.ws)
   assertInstalledDshFamily(profile.harnessDir, DEFAULT_DSH_TARGET)
   assertOrdinaryDependencies(profile.profilePackage)
   const expectedDependencies = withOldPeers
