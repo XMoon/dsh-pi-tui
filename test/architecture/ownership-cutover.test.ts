@@ -43,7 +43,14 @@ test('the current owner is published only through the injected SessionOwnerAcces
   assert.ok(sessionRuntimeSource.includes('const childOwner = deps.owners.fromHandle(handle)'),
     'first-session publication goes through the injected owner provider (runtime)')
   const publishes = sessionRuntimeSource.match(/core\.setCurrentOwner\(/g) ?? []
-  assert.equal(publishes.length, 4, `expected the 4 runtime publish sites, saw ${publishes.length}`)
+  // Four owner-bearing commit shapes plus the SB-3 archive live→none shape,
+  // which publishes the EMPTY owner through the same runtime commit slot.
+  assert.equal(publishes.length, 5, `expected the 5 runtime publish sites, saw ${publishes.length}`)
+  const liveToNone = spanOf(sessionRuntimeSource, 'const detachArchivedCurrent = async', 'return {\n    withWriter')
+  assert.ok(liveToNone.includes('core.setCurrentOwner(undefined, undefined)'),
+    'the archive live→none publication clears the owner inside the runtime')
+  assert.ok(!liveToNone.includes('deps.owners.fromHandle('),
+    'a sessionless detach resolves no owner through the provider')
   // The production bootstrap is still the Direct composition: it selects the
   // Direct application runtime through the M3-4 selection seam and injects
   // its owner provider into the runtime (the Remote provider is composed by
