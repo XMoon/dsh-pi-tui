@@ -23,8 +23,8 @@ import {
 } from '../../../support/split-process-fixture.ts'
 import {
   clientRecordCount,
+  herdrFirstReleaseSeqAfter,
   herdrFirstWorkingSeqAfter,
-  herdrLastReleaseSeq,
   herdrPaneStates,
   herdrPaneStatesAfter,
   herdrSessionReports,
@@ -130,6 +130,7 @@ test.skipIf(process.platform !== 'linux')('reports the held Host Turn through ca
     'herdr A live status')
     const recordCut = clientRecordCount(clientA)
     const releaseBefore = herdrPaneStates(paneA.invocations()).filter(state => state === 'release').length
+    const lossCut = paneA.invocations().length
     let lossReleaseSeq: number | undefined
     try {
       await scene.holdHerdrHostForCarrierGap(host)
@@ -145,10 +146,11 @@ test.skipIf(process.platform !== 'linux')('reports the held Host Turn through ca
         herdrPaneStates(invocations).filter(state => state === 'release').length > releaseBefore,
       'herdr A ordered release inside the hold window', 60_000)
       const lossInvocations = paneA.invocations()
-      lossReleaseSeq = herdrLastReleaseSeq(lossInvocations)
+      lossReleaseSeq = herdrFirstReleaseSeqAfter(lossInvocations, lossCut)
       expect(lossReleaseSeq, 'the ordered release is absent').toBeTypeOf('number')
-      expect(herdrPaneStatesAfter(lossInvocations, lossReleaseSeq!),
-        'the loss window fabricated an idle state after the release').not.toContain('idle')
+      expect(herdrPaneStatesAfter(lossInvocations, lossReleaseSeq!)
+        .filter(state => state !== 'release'),
+      'the loss window fabricated a Pane state after the release').toHaveLength(0)
       expect(herdrSessionReportsAfter(lossInvocations, lossReleaseSeq!),
         'the loss window fabricated a Session report after the release').toHaveLength(0)
       expect(existsSync(holdPath(host)), 'the carrier hold released the held Turn').toBe(false)
@@ -175,7 +177,8 @@ test.skipIf(process.platform !== 'linux')('reports the held Host Turn through ca
       const states = herdrPaneStatesAfter(paneA.invocations(), lossReleaseSeq!)
       const workingAt = states.indexOf('working')
       expect(workingAt, 'the requalified working state is absent').toBeGreaterThanOrEqual(0)
-      expect(states.slice(0, workingAt), 'the requalification fabricated an idle before working').not.toContain('idle')
+      expect(states.slice(0, workingAt).filter(state => state !== 'release'),
+        'the requalification fabricated a Pane state before working').toHaveLength(0)
       expect(herdrSessionReportsAfter(paneA.invocations(), lossReleaseSeq!)
         .filter(report => report.seq < requalifiedWorkingSeq!),
       'the requalification reported a Session before the working state').toHaveLength(0)

@@ -25,7 +25,7 @@ import {
   assertHerdrPaneOwnership,
   clientRecordCount,
   herdrCommandKinds,
-  herdrLastReleaseSeq,
+  herdrFirstReleaseSeqAfter,
   herdrPaneStates,
   herdrPaneStatesAfter,
   herdrSessionReports,
@@ -234,7 +234,7 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
 
     // A real Host SIGKILL: no fake stop, no released barrier.
     const recordCut = clientRecordCount(clientC)
-    const releaseCut = releaseCount(paneC.invocations())
+    const lossCut = paneC.invocations().length
     let lossReleaseSeq: number | undefined
     await scene.signalEntry(host, 'SIGKILL')
     const oldHostTerminal = await scene.finishEntry(host)
@@ -254,16 +254,16 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
       'herdr lifecycle C lost generation')
     expect(lost.host?.instanceId, 'the stale Client dropped the wrong Host identity').toBe(oldInstanceId)
     expect((await clientC.state()).exited, 'the stale Client treated the Host death as an immediate exit').toBe(false)
-    await paneC.waitFor(invocations => releaseCount(invocations) > releaseCut,
+    await paneC.waitFor(invocations => herdrFirstReleaseSeqAfter(invocations, lossCut) !== undefined,
       'herdr lifecycle C ordered withdrawal after the Host death', 90_000)
     {
       const lossInvocations = paneC.invocations()
-      const releaseSeq = herdrLastReleaseSeq(lossInvocations)
-      expect(releaseSeq, 'the ordered withdrawal is absent').toBeTypeOf('number')
-      lossReleaseSeq = releaseSeq
-      expect(herdrPaneStatesAfter(lossInvocations, releaseSeq!),
-        'the dead generation fabricated an idle state after the withdrawal').not.toContain('idle')
-      expect(herdrSessionReportsAfter(lossInvocations, releaseSeq!),
+      lossReleaseSeq = herdrFirstReleaseSeqAfter(lossInvocations, lossCut)
+      expect(lossReleaseSeq, 'the ordered withdrawal is absent').toBeTypeOf('number')
+      expect(herdrPaneStatesAfter(lossInvocations, lossReleaseSeq!)
+        .filter(state => state !== 'release'),
+      'the dead generation fabricated a Pane state after the withdrawal').toHaveLength(0)
+      expect(herdrSessionReportsAfter(lossInvocations, lossReleaseSeq!),
         'the dead generation published a Session after the withdrawal').toHaveLength(0)
     }
 

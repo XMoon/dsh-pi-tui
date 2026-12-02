@@ -24,8 +24,8 @@ import {
   clientRecordCount,
   herdrCommandKinds,
   herdrDaemonResumeArgv,
+  herdrFirstReleaseSeqAfter,
   herdrFirstWorkingSeqAfter,
-  herdrLastReleaseSeq,
   herdrPaneStates,
   herdrPaneStatesAfter,
   herdrSessionReports,
@@ -190,7 +190,7 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
       && record.sessionOpen === true && record.openSessionId === sessionB,
     'herdr publication live status')
     const recordCut = clientRecordCount(client)
-    const releasesBeforeLoss = releaseCount(pane.invocations())
+    const lossCut = pane.invocations().length
     let lossReleaseSeq: number | undefined
 
     // Real carrier loss with the Host paused: an ordered withdrawal lands while
@@ -205,15 +205,15 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
         record => record.m4b2s === 'surface-status' && record.transport !== 'connected'
           && record.generationId === undefined,
         'herdr publication lost generation')
-      await pane.waitFor(invocations => releaseCount(invocations) > releasesBeforeLoss,
+      await pane.waitFor(invocations => herdrFirstReleaseSeqAfter(invocations, lossCut) !== undefined,
         'herdr publication ordered release inside the hold window', 60_000)
       const lossInvocations = pane.invocations()
-      const releaseSeq = herdrLastReleaseSeq(lossInvocations)
-      expect(releaseSeq, 'the ordered release is absent').toBeTypeOf('number')
-      lossReleaseSeq = releaseSeq
-      expect(herdrPaneStatesAfter(lossInvocations, releaseSeq!),
-        'the loss window fabricated an idle state after the release').not.toContain('idle')
-      expect(herdrSessionReportsAfter(lossInvocations, releaseSeq!),
+      lossReleaseSeq = herdrFirstReleaseSeqAfter(lossInvocations, lossCut)
+      expect(lossReleaseSeq, 'the ordered release is absent').toBeTypeOf('number')
+      expect(herdrPaneStatesAfter(lossInvocations, lossReleaseSeq!)
+        .filter(state => state !== 'release'),
+      'the loss window fabricated a Pane state after the release').toHaveLength(0)
+      expect(herdrSessionReportsAfter(lossInvocations, lossReleaseSeq!),
         'the loss window published a Session after the release').toHaveLength(0)
       expect(existsSync(holdPath(host)), 'the carrier hold released the held Turns').toBe(false)
     } finally {
@@ -240,8 +240,8 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
     expect(freshWorkingSeq, 'the requalification did not register a working state').toBeTypeOf('number')
     {
       const states = herdrPaneStatesAfter(freshWorkingInvocations, lossReleaseSeq!)
-      expect(states.slice(0, states.indexOf('working')),
-        'the requalification fabricated an idle before working').not.toContain('idle')
+      expect(states.slice(0, states.indexOf('working')).filter(state => state !== 'release'),
+        'the requalification fabricated a Pane state before working').toHaveLength(0)
       expect(herdrSessionReportsAfter(freshWorkingInvocations, lossReleaseSeq!)
         .filter(report => report.seq < freshWorkingSeq!),
       'the requalification published a Session before the working state').toHaveLength(0)
@@ -301,6 +301,15 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
       const releaseAt = kinds.lastIndexOf('release')
       expect(kinds.some((kind, index) => kind === 'session' && index > releaseAt),
         'a Session was reported after the terminal release').toBe(false)
+    }
+    {
+      const finalInvocations = readHerdrInvocations(client.herdr!.logPath)
+      const reports = herdrSessionReports(finalInvocations)
+      const firstB = reports.findIndex(report => report.sessionId === sessionB)
+      expect(firstB, 'the final log has no Session B report').toBeGreaterThanOrEqual(0)
+      expect(reports.slice(firstB).every(report => report.sessionId === sessionB),
+        `a late Session followed B in the final log: ${JSON.stringify(reports.slice(firstB).map(report => report.sessionId))}`).toBe(true)
+      for (const report of reports.slice(firstB)) assertDaemonResume(report, sessionB)
     }
     pane.assertOwnership({ paneId: client.herdr!.paneId, ppid: client.ready.businessPid })
     hostObserver.assertEmpty('the Split Host during the publication journey')

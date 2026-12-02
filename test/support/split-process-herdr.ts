@@ -189,6 +189,17 @@ export function herdrFirstWorkingSeqAfter(
   return undefined
 }
 
+/** The first release-state seq at or after one invocation index. */
+export function herdrFirstReleaseSeqAfter(
+  invocations: readonly HerdrInvocation[],
+  afterIndex: number,
+): number | undefined {
+  for (const invocation of invocations.slice(afterIndex)) {
+    if (herdrCommandKind(invocation.argv) === 'release') return herdrSeqOf(invocation.argv)
+  }
+  return undefined
+}
+
 /** Every Session report dispatched AFTER one sequence. */
 export function herdrSessionReportsAfter(
   invocations: readonly HerdrInvocation[],

@@ -191,27 +191,15 @@ export async function waitForConfirmedDirectory(
   }, label, timeoutMs)
 }
 
-/** Clear the composer without ever submitting, using the observed draft length. */
+/** Clear the composer without ever submitting, using the shared fixture operation. */
 export async function clearComposer(
   client: SplitProcessClient,
   options: { busy?: boolean; label: string },
 ): Promise<void> {
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    const observation = observeComposer(await client.text().catch(() => ''))
-    if (observation.kind === 'empty') return
-    if (observation.kind === 'ambiguous') {
-      await sleep(50)
-      continue
-    }
-    // Never press Esc here: when the completion list is already closed, Esc is
-    // the surface's ladder key (it opens another seat) and the draft would be
-    // left behind. Exact Backspaces work with an open or closed list and never
-    // send the draft or abort a Turn.
-    await client.press(...Array.from({ length: Array.from(observation.text).length }, () => 'Backspace'))
-    if (observeComposer(await client.text().catch(() => '')).kind === 'empty') return
-  }
+  const seat = await client.clearComposerDraft()
+  if (seat.ok) return
   const frame = await client.text().catch(() => '')
-  throw new Error(`${options.label}: the composer never cleared; frame=${JSON.stringify(frame.slice(-2000))}`)
+  throw new Error(`${options.label}: the composer never cleared (${seat.reason}); frame=${JSON.stringify(frame.slice(-2000))}`)
 }
 
 /** Type one line into an empty composer and submit it with the real Enter gesture. */

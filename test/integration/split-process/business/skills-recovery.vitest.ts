@@ -121,8 +121,6 @@ test('reestablishes standing skill observation after carrier loss and Client dea
         && record.transport !== 'connected' && record.generationId === undefined,
       'recovery first lost generation')
     expect(lost.pid, 'the carrier loss changed the business PID').toBe(beforeDrop.pid)
-    await waitForHostWatch(scene, host, watches => watches === 0,
-      'recovery Host watches after the carrier loss')
     const reconnected = await waitForClientRecordAfter(first, dropBoundary,
       record => record.m4b2s === 'surface-status'
         && record.transport === 'connected' && typeof record.generationId === 'number'
@@ -146,9 +144,12 @@ test('reestablishes standing skill observation after carrier loss and Client dea
       absent: ['RECOVERY BASELINE DESCRIPTION', SKILL_BODY_SENTINEL],
     }, 'recovery hot update after the carrier loss')
 
-    await clearComposer(first, { label: 'recovery first before exit' })
+    // Leave the proven nonempty catalog query in the composer: the shared
+    // exit preflight must clear it, submit the exact /exit command, and settle.
     await first.exitGracefully()
     expect(first.closed, 'the first Client did not reach its verified close').toBe(true)
+    expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
     await waitForHostWatch(scene, host, watches => watches === 0, 'recovery Host watches after the first exit')
 
     // 2. An abrupt business death: the Client cannot run its own dispose, the

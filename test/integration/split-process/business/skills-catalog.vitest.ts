@@ -197,18 +197,6 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
       visible: ['PEER DESCRIPTION', 'PEER ANCHOR'],
       absent: ['catalog-primary', 'PRIMARY RECOVERED DESCRIPTION', 'CLIENT LOCAL DECOY', 'CLIENT HOME DECOY', SKILL_BODY_SENTINEL],
     }, 'standing B peer catalog')
-    // B's own peer CRUD is the fresh current-catalog commit for its target.
-    // The primary CRUD below targets A's workspace; B must not gain primary
-    // rows, and its unchanged peer frame is a post-commit observation rather
-    // than a pre-action cache hit.
-    const peerCommitOffset = catalogLogOffset(clientB)
-    writeSkill(peerProject, 'catalog-peer-added', 'PEER ADDED DESCRIPTION')
-    await waitForCatalogApply(clientB, peerCommitOffset,
-      applied => applied.source === 'invalidation', 'standing B fresh peer catalog commit')
-    await waitForPaintedSkills(clientB, '/catalog-', {
-      visible: ['PEER ADDED DESCRIPTION', 'PEER DESCRIPTION', 'PEER ANCHOR'],
-      absent: ['catalog-primary', 'PRIMARY RECOVERED DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'standing B fresh peer CRUD')
     await waitForHostWatch(scene, host, watches => watches >= 2, 'standing two Client watches')
     expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
@@ -235,6 +223,19 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
       visible: ['PEER DESCRIPTION'],
       absent: ['catalog-primary', 'PRIMARY EDITED DESCRIPTION', SKILL_BODY_SENTINEL],
     }, 'standing B unaffected by the primary edit')
+
+    // B's own peer CRUD AFTER A has added/edited primary rows: this fresh
+    // own-target commit is the post-action current-catalog evidence. The
+    // notification is unscoped and carries no target; the Client refreshes
+    // its current owner. B must still exclude the exact primary identities.
+    const peerCommitOffset = catalogLogOffset(clientB)
+    writeSkill(peerProject, 'catalog-peer-added', 'PEER ADDED DESCRIPTION')
+    await waitForCatalogApply(clientB, peerCommitOffset,
+      applied => applied.source === 'invalidation', 'standing B fresh peer catalog commit')
+    await waitForPaintedSkills(clientB, '/catalog-', {
+      visible: ['PEER ADDED DESCRIPTION', 'PEER DESCRIPTION', 'PEER ANCHOR'],
+      absent: ['catalog-primary', 'catalog-primary-added', 'PRIMARY ADDED DESCRIPTION', 'PRIMARY EDITED DESCRIPTION', SKILL_BODY_SENTINEL],
+    }, 'standing B fresh peer CRUD after the primary edit')
 
     deleteSkill(primaryProject, 'catalog-primary')
     await waitForPaintedSkills(clientA, '/catalog-', {

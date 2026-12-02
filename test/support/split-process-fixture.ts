@@ -355,6 +355,8 @@ export interface SplitProcessClient {
   close(): Promise<SplitProcessClientExitFacts>
   /** Use the existing current-frame safe /exit path, then close. */
   exitGracefully(): Promise<void>
+  /** The ONE ordinary composer clear operation shared by Skills and exit. */
+  clearComposerDraft(): Promise<{ ok: true } | { ok: false; reason: string }>
   /** Send one declared product signal to the real business Client PID. */
   signal(signal: 'SIGUSR1' | 'SIGUSR2' | 'SIGINT' | 'SIGTERM'): Promise<void>
   /** The ONE declared terminal-owner loss; returns the tagged verified fact. */
@@ -1426,7 +1428,7 @@ class ProcessClient implements SplitProcessClient {
    * invented and no Esc is sent. An unreadable/ambiguous seat, a failed read or
    * a non-clearing draft is refused so `/exit` can never be appended to a query.
    */
-  async clearPaintedDraft(): Promise<{ ok: true } | { ok: false; reason: string }> {
+  async clearComposerDraft(): Promise<{ ok: true } | { ok: false; reason: string }> {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const observation = observeComposer(await this.text().catch(() => ''))
       if (observation.kind === 'empty') return { ok: true }
@@ -1453,11 +1455,18 @@ class ProcessClient implements SplitProcessClient {
       await this.close()
       return
     }
-    const seat = await this.clearPaintedDraft()
+    const seat = await this.clearComposerDraft()
     if (!seat.ok) {
       throw new Error(`${this.label}: refusing to submit /exit into an unproven composer (${seat.reason})`)
     }
-    await this.submit('/exit')
+    await this.type('/exit')
+    const command = observeComposer(await this.text().catch(() => ''))
+    if (command.kind !== 'draft' || command.text !== '/exit') {
+      throw new Error(
+        `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,
+      )
+    }
+    await this.press('Enter')
     const deadline = Date.now() + 60_000
     let choiceTaken = false
     for (;;) {
