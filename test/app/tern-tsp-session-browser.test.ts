@@ -2519,6 +2519,37 @@ test('the only-known empty archived view states No archived sessions and never f
   await waitUntil('the known-ready empty Only result states the exact empty text',
     () => props(pane).empty === 'No archived sessions')
 
+  // The TREE layout must paint that same empty state: empty Folder ITEMS are
+  // not archived Sessions and would otherwise hide it behind `0 sessions`.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [archiveRows()[0]!, archiveRows()[1]!],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 4,
+    archiveFilter: 'only',
+    workspace: {
+      revision: 4,
+      state: 'ready',
+      facts: [{
+        workspaceId: ARCHIVE_WORKSPACE,
+        path: '/srv/archive',
+        title: 'Archive',
+        sessionIds: ['session-current', 'session-other'],
+      }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  })
+  await waitUntil('the tree layout paints the exact Only empty state',
+    () => props(pane).layout === 'tree' && props(pane).empty === 'No archived sessions')
+  assert.deepEqual(items(pane), [], 'no empty Folder item can hide the Only empty state')
+
   // An UNKNOWN archive view is not an empty archived result.
   m.publishSnapshot({
     listState: 'ready',
@@ -2540,7 +2571,7 @@ test('the only-known empty archived view states No archived sessions and never f
       answerEligibility: undefined,
     },
   })
-  await waitUntil('the unknown view publishes', () => props(pane).state === 'ready')
+  await waitUntil('the unknown view publishes', () => props(pane).empty !== 'No archived sessions')
   assert.notEqual(props(pane).empty, 'No archived sessions',
     'an unknown archive view never fakes a no-archived-sessions result')
   assert.equal(m.fatals.length, 0)

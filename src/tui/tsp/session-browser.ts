@@ -913,11 +913,23 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   const rows: readonly PickerItem[] = pathEntry ? [] : searching
     ? searchResults.map((result) => rowItem(result.row, undefined, result, searchStatus?.get(result.row.id), false, searchDuplicates.has(result.row.id)))
     : pickerLayerItems(panel)
-  const selected = pathEntry ? undefined : panel.selectedItem ?? (panel.selected === undefined ? undefined : `session:${panel.selected}`)
+  // ONLY a proven-ready archived view with no archived Session is the exact
+  // empty result. The tree layout otherwise keeps its Folder ITEMS (which are
+  // not archived Sessions), so the client would paint `0 sessions` Folders and
+  // never the required `No archived sessions` empty state. The empty corpus is
+  // the ONE truthful presentation of that view; an unknown/failed archive view
+  // never takes this branch.
+  const onlyEmpty = !pathEntry && !searching
+    && panel.snapshot.archiveFilter === 'only'
+    && emptyText(panel) === 'No archived sessions'
+  const visibleItems: readonly PickerItem[] = onlyEmpty ? [] : rows
+  const selected = pathEntry || onlyEmpty
+    ? undefined
+    : panel.selectedItem ?? (panel.selected === undefined ? undefined : `session:${panel.selected}`)
   const currentId = panel.request.subject.currentSessionId
   const currentItem = currentId === undefined ? undefined : `session:${currentId}`
-  const current = currentItem !== undefined && rows.some((item) => item.id === currentItem) ? [currentItem] : []
-  const order: Array<string | PickerGroup> = rows.map(item => item.id)
+  const current = currentItem !== undefined && visibleItems.some((item) => item.id === currentItem) ? [currentItem] : []
+  const order: Array<string | PickerGroup> = visibleItems.map(item => item.id)
   const pickerKey = `session-browser-picker-${panel.serial}`
   const actions = footerActions(panel).map((action): PickerAction => ({
     id: action.id,
@@ -947,10 +959,10 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
           : 'ready',
     ...(pathEntry ? { message: 'Enter an absolute Host path to add a directory.' } : statusText(panel) === undefined ? {} : { message: statusText(panel) }),
     empty: pathEntry ? 'Enter the Host absolute path, then press Enter.' : emptyText(panel),
-    total: rows.length,
-    items: rows,
+    total: visibleItems.length,
+    items: visibleItems,
     order,
-    ...(selected === undefined || !rows.some((item) => item.id === selected) ? {} : { selected }),
+    ...(selected === undefined || !visibleItems.some((item) => item.id === selected) ? {} : { selected }),
     current,
     actions,
   }
