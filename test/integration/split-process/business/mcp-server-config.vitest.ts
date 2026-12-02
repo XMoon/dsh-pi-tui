@@ -55,6 +55,16 @@ function clientDirectories(scene: SplitProcessScene, label: string): { cwd: stri
   return { cwd, home }
 }
 
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false
+    throw error
+  }
+}
+
 /** Read the Supervisor-owned fixture JSONL log (one record per line). */
 function readRecords(logPath: string): Array<Record<string, any>> {
   if (!existsSync(logPath)) return []
@@ -418,13 +428,25 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     await clientA.press('p')
     await waitForScreenText(clientA, 'Probe passed', 'A recovered discard probe')
     await waitForState(clientA, 'Disabled', 'A recovered discard state after probe')
-    const patchBeforeDelete = readFileSync(settingsDocumentPath(profileDir), 'utf8')
+    // Re-enable the HTTP server so the delete has a LIVE connection to stop.
+    await clientA.press('t')
+    await waitForScreenPattern(clientA, /Enable server user-http\./u, 'enable before delete')
+    await clientA.press('y')
+    await waitForScreenText(clientA, 'Configuration saved · the server will start', 'HTTP enable before delete')
+    await waitForState(clientA, 'Connected', 'the HTTP live baseline before delete')
+    const httpSessionsBeforeDelete = new Set(readRecords(fixtures.http.logPath)
+      .filter(record => record.event === 'session-open')
+      .map(record => record.sessionId))
 
     // ── 7. Delete both user servers; inherited and plugin stay valid ────
-    await leaveMcpPage(clientA, 'roster before delete')
-    await openMcpPage(clientA, 'roster before delete')
-    const rosterBeforeDelete = Number(/MCP servers \((\d+)\)/u.exec(await clientA.text())?.[1] ?? '0')
-    const httpRecordsBeforeDelete = readRecords(fixtures.http.logPath).length
+    const liveStdioStart = readRecords(fixtures.stdio.logPath)
+      .filter(record => record.event === 'start' && record.mode === 'healthy'
+        && Array.isArray(record.argv) && record.argv.includes('--fixture-edited')
+        && typeof record.pid === 'number' && processAlive(record.pid))
+      .at(-1)
+    expect(liveStdioStart, 'no LIVE edited stdio process before delete').toBeTruthy()
+    const liveStdioPid = liveStdioStart!.pid as number
+    const deleteStartedAt = Date.now()
     for (const name of [USER_STDIO, USER_HTTP]) {
       await openServerRow(clientA, name, `delete ${name}`)
       await clientA.press('d')
@@ -439,16 +461,34 @@ test('the settings page persists inherited and user MCP servers and refuses a st
       .not.toContain(USER_STDIO)
     expect(userMcpServerNames(profileDir), 'a deleted user server remains in the USER patch')
       .not.toContain(USER_HTTP)
-    await leaveMcpPage(clientA, 'deleted roster')
-    await openMcpPage(clientA, 'deleted roster')
-    const rosterAfterDelete = Number(/MCP servers \((\d+)\)/u.exec(await clientA.text())?.[1] ?? '0')
-    expect(rosterAfterDelete, 'the manager roster did not drop both deleted servers').toBe(rosterBeforeDelete - 2)
+    for (const name of [USER_STDIO, USER_HTTP]) {
+      await leaveMcpPage(clientA, `absent ${name}`)
+      await openMcpPage(clientA, `absent ${name}`)
+      await clientA.press('/')
+      await sleep(150)
+      await clientA.press('Ctrl+U')
+      await clientA.type(name)
+      await sleep(200)
+      await clientA.press('Enter')
+      await sleep(200)
+      await waitForScreenText(clientA, 'No managed MCP servers match', `the deleted ${name} is absent from the roster`)
+    }
     await waitForRecord(fixtures.stdio.logPath,
-      record => record.mode === 'healthy' && (record.event === 'eof' || record.event === 'sigterm'),
-      'the deleted stdio connection terminal')
+      record => record.pid === liveStdioPid
+        && (record.event === 'eof' || record.event === 'sigterm')
+        && typeof record.time === 'number' && record.time >= deleteStartedAt,
+      'the exact deleted stdio process terminal')
+    // Pinned-SDK boundary: close() aborts the transport without a session
+    // DELETE and keeps the HTTP keep-alive socket open (observed: neither a
+    // delete nor a socket close appears). The available product evidence for
+    // the LIVE captured session is that it receives no request after delete;
+    // an HTTP socket terminal is therefore NOT_VERIFIED, never fabricated.
     await sleep(1_000)
-    expect(readRecords(fixtures.http.logPath).length, 'the deleted HTTP server kept receiving traffic')
-      .toBe(httpRecordsBeforeDelete)
+    expect(readRecords(fixtures.http.logPath).filter(record =>
+      (record.event === 'request' || record.event === 'tools/list')
+      && httpSessionsBeforeDelete.has(record.sessionId)
+      && typeof record.time === 'number' && record.time >= deleteStartedAt),
+    'the deleted HTTP live session received a new request').toEqual([])
     expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'), 'the delete did not converge the USER patch')
       .not.toContain(USER_STDIO)
     expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'), 'the delete did not converge the USER patch')

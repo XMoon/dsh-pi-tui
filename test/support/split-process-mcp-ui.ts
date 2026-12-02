@@ -120,6 +120,17 @@ export function userMcpServerNames(profileDir: string): string[] {
 }
 
 export async function openMcpPage(client: SplitProcessClient, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await openMcpPageOnce(client, `${label}${attempt === 0 ? '' : ' retry'}`)
+    // A queued Escape from the previous lease can arrive just after the page
+    // paints; re-open instead of letting the next gesture hit the composer.
+    await sleep(150)
+    if ((await frameOf(client)).includes(MCP_PAGE)) return
+  }
+  throw new Error(`${label}: the MCP page did not stay mounted:\n${await frameOf(client)}`)
+}
+
+async function openMcpPageOnce(client: SplitProcessClient, label: string): Promise<void> {
   await leaveToComposer(client, `${label} composer`)
   await client.press('Ctrl+U')
   await client.type('/settings')

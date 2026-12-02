@@ -58,6 +58,17 @@ function reply(message, sessionId) {
   }
 }
 
+const socketSessions = new WeakMap()
+
+function rememberSessionSocket(socket, sessionId) {
+  let ids = socketSessions.get(socket)
+  if (ids === undefined) {
+    ids = new Set()
+    socketSessions.set(socket, ids)
+  }
+  ids.add(sessionId)
+}
+
 const server = createServer((req, res) => {
   if (req.method === 'GET') {
     record('get-rejected')
@@ -87,6 +98,7 @@ const server = createServer((req, res) => {
     if (initialize && (typeof headerSession !== 'string' || !sessions.has(headerSession))) {
       const sessionId = `mcp-http-${randomUUID()}`
       sessions.set(sessionId, { createdAt: Date.now() })
+      rememberSessionSocket(req.socket, sessionId)
       record('session-open', { sessionId })
       const initReply = reply(messages.find(message => message?.method === 'initialize'), sessionId)
       res.writeHead(200, {
@@ -96,7 +108,10 @@ const server = createServer((req, res) => {
       return
     }
     const sessionId = typeof headerSession === 'string' ? headerSession : null
-    if (sessionId !== null) record('request', { sessionId, method: messages.map(message => message?.method ?? null) })
+    if (sessionId !== null) {
+      rememberSessionSocket(req.socket, sessionId)
+      record('request', { sessionId, method: messages.map(message => message?.method ?? null) })
+    }
     const responses = messages.map(message => reply(message, sessionId)).filter(Boolean)
     if (responses.length === 0) {
       res.writeHead(202, { 'content-type': 'application/json' }).end()
@@ -131,6 +146,14 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (line.trim() === 'close') shutdown('control')
 })
 process.on('SIGTERM', () => shutdown('sigterm'))
+
+server.on('connection', socket => {
+  socket.on('close', () => {
+    const ids = socketSessions.get(socket)
+    if (ids === undefined) return
+    for (const sessionId of ids) record('session-socket-close', { sessionId })
+  })
+})
 
 server.listen(0, '127.0.0.1', () => {
   const address = server.address()

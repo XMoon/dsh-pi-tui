@@ -348,17 +348,25 @@ test('the one host MCP manager governs real stdio and streamable HTTP servers th
     const stoppedHttp = await scene.stopMcpFixtures()
     expect(stoppedHttp.http?.closed, 'the HTTP fixture closed through its real close path').toBe(true)
     expect(stoppedHttp.http?.exit, 'the HTTP fixture exit').toEqual({ code: 0, signal: null })
+    // The restart may retry once; bind the Host-stop terminal to the process
+    // that is ACTUALLY live immediately before the stop, never a transient.
+    const liveHealthy = readRecords(fixtures.stdio.logPath)
+      .filter(record => record.event === 'start' && record.mode === 'healthy'
+        && typeof record.pid === 'number' && processAlive(record.pid))
+      .at(-1)
+    expect(liveHealthy, 'no live healthy stdio process before Host stop').toBeTruthy()
+    const liveHealthyPid = liveHealthy!.pid as number
     await client.exitGracefully()
     client = undefined
+    const stopStartedAt = Date.now()
     await scene.stopHost(host)
     host = undefined
     await waitForProcessGone(nonclosingPid, 'the non-cooperative MCP fixture')
     await waitForRecord(fixtures.stdio.logPath,
-      record => record.event === 'sigterm' || record.event === 'eof',
-      'the healthy stdio helper terminal close')
-    const stdioTerminal = readRecords(fixtures.stdio.logPath)
-      .filter(record => record.mode === 'healthy' && (record.event === 'sigterm' || record.event === 'eof'))
-    expect(stdioTerminal.length, 'the healthy stdio helper never observed its real close').toBeGreaterThan(0)
+      record => record.pid === liveHealthyPid
+        && (record.event === 'sigterm' || record.event === 'eof')
+        && typeof record.time === 'number' && record.time >= stopStartedAt,
+      'the exact live stdio process terminal close')
   } finally {
     if (client !== undefined) {
       await leaveMcpPage(client, 'MCP lifecycle failure teardown').catch(() => undefined)
