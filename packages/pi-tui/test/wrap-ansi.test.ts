@@ -437,6 +437,33 @@ describe("wrapTextWithAnsiWithSelection", () => {
 		assert.equal(wrapped.selection[1]!.joinBefore, "  \n");
 	});
 
+	it("combines an initial carry with a prewrapped inherited boundary", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const soft: import("../src/selection-row-metadata.ts").RowSelectionMeta = {
+			kind: "content",
+			spans: [{ startCol: 0, endCol: 2 }],
+			joinBefore: " ",
+			owner: {},
+			row: 0,
+		};
+		const wrapped = wrapTextWithAnsiWithSelection("bc", 5, [soft], undefined, "  ");
+		assert.equal(wrapped.selection[0]!.joinBefore, "   ");
+		const hard = wrapTextWithAnsiWithSelection("bc", 5, undefined, "\n", "  ");
+		assert.equal(hard.selection[0]!.joinBefore, "  \n");
+	});
+
+	it("keeps a long-token gap between intermediate fragments", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const wrapped = wrapTextWithAnsiWithSelection("abcd\u00a0efghijkl", 5);
+		assert.deepEqual(wrapped.lines, ["abcd", "efghi", "jkl"]);
+		assert.equal(wrapped.selection[1]!.joinBefore, "\u00a0");
+		assert.equal(wrapped.selection[2]!.joinBefore, "");
+		assert.equal(
+			wrapped.selection.map((row, index) => `${index === 0 ? "" : row.joinBefore}${wrapped.lines[index]}`).join(""),
+			"abcd\u00a0efghijkl",
+		);
+	});
+
 	it("keeps a whitespace-only logical row as copyable cells, not a blank", async () => {
 		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
 		const wrapped = wrapTextWithAnsiWithSelection("alpha\n   \nbeta", 10);
@@ -460,7 +487,8 @@ describe("wrapTextWithAnsiWithSelection", () => {
 		assert.deepEqual(wrapped.selection[0]!.spans, []);
 		assert.deepEqual(wrapped.selection[1]!.spans, [{ startCol: 0, endCol: 4 }]);
 		// The first painted row carried no copyable cell (only the inherited
-		// prefix), so the dropped whitespace is not a leading join.
-		assert.equal(wrapped.selection[1]!.joinBefore, undefined);
+		// prefix); the exact copyable space belongs before the first fragment
+		// that actually carries a selected cell.
+		assert.equal(wrapped.selection[1]!.joinBefore, " ");
 	});
 });

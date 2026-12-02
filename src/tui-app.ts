@@ -23350,8 +23350,8 @@ export class TuiApp {
           const logicalLines = sanitizeDisplayText(body).split('\n')
           for (let lineIndex = 0; lineIndex < logicalLines.length; lineIndex++) {
             const line = logicalLines[lineIndex]!
-            const initialJoin = lineIndex === 0 ? undefined : (carryJoin === '' ? '\n' : `${carryJoin}\n`)
-            const wrapped = wrapTextWithAnsiWithSelection(line, contentWidth, undefined, initialJoin)
+            const initialJoin = lineIndex === 0 ? undefined : '\n'
+            const wrapped = wrapTextWithAnsiWithSelection(line, contentWidth, undefined, initialJoin, carryJoin)
             carryJoin = wrapped.carryJoin
             for (let wrappedIndex = 0; wrappedIndex < wrapped.lines.length; wrappedIndex++) {
               const trace = wrapped.selection[wrappedIndex]!

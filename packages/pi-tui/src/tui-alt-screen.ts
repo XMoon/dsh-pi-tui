@@ -2123,16 +2123,17 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			// can act on a repainted replacement. (X081.) The stale latch is
 			// still consumed below so the host's own click fence cannot retain
 			// it for a later, unrelated press.
-			const logicalStale = this.selectionLogicalOrigin !== undefined
-				&& this.selectionAnchor.scrollView?.selectionCopy === "logical"
+			const logicalScope = this.selectionLogicalOrigin !== undefined
+				&& this.selectionAnchor.scrollView?.selectionCopy === "logical";
+			const logicalStale = logicalScope
 				&& !this.isLogicalSelectionCurrent({ start: this.selectionAnchor, end: this.selectionAnchor });
-			const releaseCellUrl = isClick
+			const releaseCellUrl = isClick && logicalScope
 				? getOsc8LinkAtColumn(
 						this.previousScreen[Math.max(0, Math.min(this.terminal.rows - 1, event.y))] ?? "",
 						Math.max(0, Math.min(this.terminal.columns - 1, event.x)),
 					)
 				: undefined;
-			const clickedUrl = isClick && !logicalStale && releaseCellUrl === this.pressedUrl
+			const clickedUrl = isClick && !logicalStale && (!logicalScope || releaseCellUrl === this.pressedUrl)
 				? this.pressedUrl
 				: undefined;
 			this.pressedUrl = undefined;

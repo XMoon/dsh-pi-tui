@@ -176,7 +176,7 @@ export function renderDiffViewRows(diffs: readonly DiffInput[], cwd?: string, op
           break outer
         }
         const gap = local.gapBefore
-        push(color.diffMeta(`${elideIndent}… ${gap} unchanged line${gap > 1 ? 's' : ''} …`), 'content')
+        push(color.diffMeta(`${elideIndent}… ${gap} unchanged line${gap > 1 ? 's' : ''} …`), 'content', visibleWidth(elideIndent))
         body++
       }
       // Emit rows one at a time; allow mid-hunk truncation so a single huge
@@ -201,7 +201,7 @@ export function renderDiffViewRows(diffs: readonly DiffInput[], cwd?: string, op
       hidden > 0
         ? `${lastElideIndent}… ${hidden} more change${hidden > 1 ? 's' : ''} hidden (${hint})`
         : `${lastElideIndent}… more diff lines hidden (${hint})`,
-    ), 'content')
+    ), 'content', visibleWidth(lastElideIndent))
   }
   return out
 }

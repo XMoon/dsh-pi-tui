@@ -5235,6 +5235,29 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 		}
 	});
 
+	it("copies a three-fragment long token without moving its Unicode gap", async () => {
+		const terminal = new VirtualTerminal(8, 6);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text("abcd\u00a0efghijkl", 0, 0), { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;6;3M");
+			terminal.sendInput("\x1b[<0;6;3m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["abcd\u00a0efghijkl"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("carries a Markdown code trailing gap across its line wrapper", async () => {
 		const terminal = new VirtualTerminal(14, 8);
 		const copied: string[] = [];

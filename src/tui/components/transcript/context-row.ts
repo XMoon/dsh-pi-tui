@@ -80,16 +80,21 @@ function bodyGeometry(width: number): { indent: string; contentWidth: number } {
  * Provenance is per LOGICAL LINE: a blank or whitespace-only line keeps its
  * established blank-row contract.
  */
-function wrappedBodyRows(text: string, width: number, paint: (row: string) => string): ContextBodyRow[] {
-  if (text === '') return []
+function wrappedBodyRowsWithCarry(
+  text: string,
+  width: number,
+  paint: (row: string) => string,
+  initialCarry = '',
+): { rows: ContextBodyRow[]; carryJoin: string } {
+  if (text === '') return { rows: [], carryJoin: initialCarry }
   const safeWidth = Math.max(1, width)
   const rows: ContextBodyRow[] = []
-  let carryJoin = ''
+  let carryJoin = initialCarry
   const logicals = text.split(/\r\n|\r|\n/)
   for (let logicalIndex = 0; logicalIndex < logicals.length; logicalIndex++) {
     const logical = logicals[logicalIndex]!
-    const initialJoin = logicalIndex === 0 ? undefined : (carryJoin === '' ? '\n' : `${carryJoin}\n`)
-    const wrapped = wrapTextWithAnsiWithSelection(logical, safeWidth, undefined, initialJoin)
+    const initialJoin = logicalIndex === 0 ? undefined : '\n'
+    const wrapped = wrapTextWithAnsiWithSelection(logical, safeWidth, undefined, initialJoin, carryJoin)
     carryJoin = wrapped.carryJoin
     const blankLogical = !/\S/.test(logical)
     for (let index = 0; index < wrapped.lines.length; index++) {
@@ -104,12 +109,19 @@ function wrappedBodyRows(text: string, width: number, paint: (row: string) => st
         // A whitespace-only logical line keeps the established blank-row
         // contract even when the wrapper trims it to an empty painted row;
         // do not turn its excluded/trimmed cells into copyable content.
-        kind: blankLogical ? 'blank' : trace.kind === 'content' ? 'content' : 'blank',
+        // blankLogical only preserves the original paint/artifact decision.
+        // A row that actually paints body spaces is content (those spaces are
+        // selectable); only a truly zero-width painted row is blank.
+        kind: clipped === '' ? 'blank' : 'content',
         joinBefore: trace.joinBefore,
       })
     }
   }
-  return rows
+  return { rows, carryJoin }
+}
+
+function wrappedBodyRows(text: string, width: number, paint: (row: string) => string): ContextBodyRow[] {
+  return wrappedBodyRowsWithCarry(text, width, paint).rows
 }
 
 /** The card BODY rows of one logical text: the text wraps/truncates at the
@@ -128,7 +140,16 @@ function payloadRows(text: string, width: number): ContextBodyRow[] {
   const safe = sanitizeDisplayText(text)
   const body = systemContextBody(safe)
   const lines = body ?? safe.split('\n')
-  return indentedWrappedRows(lines.join('\n'), width, color.textDim)
+  const { indent, contentWidth } = bodyGeometry(width)
+  const rows: ContextBodyRow[] = []
+  let carryJoin = ''
+  for (const line of lines) {
+    if (line === '') continue
+    const wrapped = wrappedBodyRowsWithCarry(line, contentWidth, row => color.textDim(`${indent}${row}`), carryJoin)
+    rows.push(...wrapped.rows)
+    carryJoin = wrapped.carryJoin
+  }
+  return rows
 }
 
 /** Options shared by the standalone Context row components. */

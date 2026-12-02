@@ -666,7 +666,6 @@ test('Focus live padding rows never add fake blank lines to a logical copy', asy
     assert.deepEqual(copied, ['body text'])
   } finally {
     tui.stop()
-    resetCapabilitiesCache()
   }
 })
 
@@ -896,9 +895,10 @@ test('an SVG thumbnail text fallback stays copyable', async () => {
     vt.sendInput('\x1b[<0;35;1m')
     await vt.waitForRender()
     assert.deepEqual(copied, ['Rendering SVG image…'])
-    thumbnail.dispose()
   } finally {
+    thumbnail.dispose()
     tui.stop()
+    resetCapabilitiesCache()
   }
 })
 
@@ -926,4 +926,119 @@ test('fullscreen selection keeps a folded diff visible truncation hint', async (
   await dragTranscript(vt)
   assert.equal(copied.length, 1, vt.getViewport().join('\n'))
   assert.ok((copied[0] ?? '').includes('more changes hidden'), copied[0])
+})
+
+test('expanded Notice keeps its base paint and does not invent an omitted empty line', async () => {
+  const vt = new VirtualTerminal(64, 24)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'system', turn: 0, text: 'alpha\n\nbeta', label: 'subagent-settled',
+    icon: 'context-notice', context: true,
+    contextPresentation: { form: 'notice', sourceKind: 'subagent-settled', role: 'inject' },
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const viewport = vt.getViewport()
+  const alpha = viewport.findIndex(line => line.includes('alpha'))
+  const beta = viewport.findIndex(line => line.includes('beta'))
+  assert.ok(alpha >= 0 && beta === alpha + 1, viewport.join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, viewport.join('\n'))
+  assert.ok((copied[0] ?? '').includes('alpha\nbeta'), copied[0])
+  assert.ok(!(copied[0] ?? '').includes('alpha\n\nbeta'), copied[0])
+})
+
+test('Relay keeps a real painted whitespace-only body line selectable', async () => {
+  const vt = new VirtualTerminal(64, 24)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([{
+    kind: 'system', turn: 0, text: 'alpha\n   \nbeta', label: 'agent-message',
+    icon: 'context-generic', context: true,
+    contextPresentation: { form: 'relay', sourceKind: 'agent-message', senderSessionId: 'child-2', role: 'inject' },
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const viewport = vt.getViewport()
+  assert.ok(viewport.some(line => line.trim() === ''), viewport.join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, viewport.join('\n'))
+  assert.ok((copied[0] ?? '').includes('alpha\n   \nbeta'), copied[0])
+})
+
+test('Focus TuiApp copies across two messages without Spacer padding rows', async () => {
+  const vt = new VirtualTerminal(64, 24)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    displayState: { preset: 'focus' },
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([
+    { kind: 'user', turn: 0, text: 'first message' },
+    { kind: 'assistant', turn: 0, text: 'second message' },
+  ])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('first message') && text.includes('second message'), text)
+  assert.ok(!text.includes('\n\n\n'), text)
+})
+
+test('PTC generic prewrapped long text keeps its exact soft-wrap payload', async () => {
+  const vt = new VirtualTerminal(72, 30)
+  const copied: string[] = []
+  const longLine = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega'
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+    present: {
+      call: name => name === 'plan'
+        ? { card: 'generic', title: 'plan', content: [{ type: 'text', text: `${longLine}\n\npara two` }] }
+        : undefined,
+      result: () => undefined,
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'run_code', args: '{}', result: 'ok', status: 'ok',
+    subCalls: [{
+      kind: 'tool', turn: 0, name: 'plan', args: '{}', result: '', status: 'ok',
+      subCallId: 's1', parentCallId: 'root-1', rootCallId: 'root-1',
+    }],
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('alpha beta')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const text = copied[0] ?? ''
+  assert.ok(text.includes(longLine), text)
+  assert.ok(text.includes('para two'), text)
 })

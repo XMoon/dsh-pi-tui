@@ -1127,8 +1127,9 @@ export function wrapTextWithAnsiWithSelection(
 	width: number,
 	sourceRows?: readonly (RowSelectionMeta | undefined)[],
 	initialJoin?: string,
+	initialCarry?: string,
 ): { lines: string[]; selection: readonly WrapRowSelection[]; carryJoin: string } {
-	return wrapTextWithAnsiInternal(text, width, sourceRows, true, initialJoin);
+	return wrapTextWithAnsiInternal(text, width, sourceRows, true, initialJoin, initialCarry);
 }
 
 function wrapTextWithAnsiInternal(
@@ -1137,6 +1138,7 @@ function wrapTextWithAnsiInternal(
 	sourceRows: readonly (RowSelectionMeta | undefined)[] | undefined,
 	captureSelection: boolean,
 	initialJoin?: string,
+	initialCarry = "",
 ): { lines: string[]; selection: readonly WrapRowSelection[]; carryJoin: string } {
 	if (!text) {
 		const sourceRow = sourceRows?.[0];
@@ -1160,7 +1162,7 @@ function wrapTextWithAnsiInternal(
 	const tracker = new AnsiCodeTracker();
 	// Exact copyable whitespace trimmed from the previous logical line that
 	// belongs to the boundary with this line.
-	let carryJoin = initialJoin ?? "";
+	let carryJoin = initialCarry;
 
 	for (let lineIndex = 0; lineIndex < inputLines.length; lineIndex++) {
 		const inputLine = inputLines[lineIndex]!;
@@ -1171,9 +1173,11 @@ function wrapTextWithAnsiInternal(
 			? {
 					sourceRow,
 					firstRowJoin: lineIndex === 0
-						? sourceRow !== undefined
-							? (sourceRow.joinBefore ?? initialJoin)
-							: initialJoin
+						? sourceRow?.joinBefore !== undefined
+							? `${initialCarry}${sourceRow.joinBefore}`
+							: initialJoin !== undefined || initialCarry !== ""
+								? `${initialCarry}${initialJoin ?? "\n"}`
+								: undefined
 						: sourceRow !== undefined
 							? (carryJoin + (sourceRow.joinBefore ?? "\n"))
 							: (carryJoin + "\n"),
@@ -1252,7 +1256,6 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 	// Whitespace dropped since the last content row (trailing trim or a dropped
 	// whitespace token). This is the EXACT join for the next content row.
 	let pendingJoin = "";
-	let emittedContent = false;
 	let emittedCopyable = false;
 
 	const appendToken = (srcStart: number, srcEnd: number): void => {
@@ -1263,13 +1266,20 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 	// Consume the join accumulated since the previous emitted row. Only a row
 	// that actually carries content consumes it; an empty overflow artifact must
 	// not swallow the gap that belongs to the next real row.
+	const currentCopyable = (text?: string): boolean => {
+		if (capture === undefined || currentSrcStart < 0) return false;
+		const trimWidth = text === undefined ? 0 : visibleWidth(text) - visibleWidth(text.trimEnd());
+		return copyableCells(capture, currentSrcStart, currentSrcEnd - trimWidth) > 0;
+	};
 	const takeJoin = (): string | undefined => {
-		const join = emittedCopyable ? pendingJoin : capture?.firstRowJoin;
-		pendingJoin = "";
-		return join;
+		if (pendingJoin !== "") {
+			const join = pendingJoin;
+			pendingJoin = "";
+			return join;
+		}
+		return emittedCopyable ? "" : capture?.firstRowJoin;
 	};
 	const emit = (text: string, joinBefore: string | undefined): void => {
-		const hasContent = currentSrcStart >= 0 && visibleWidth(text) > 0;
 		const trimmedText = text.trimEnd();
 		const trimWidth = visibleWidth(text) - visibleWidth(trimmedText);
 		const sourceEnd = Math.max(currentSrcStart, currentSrcEnd - trimWidth);
@@ -1282,7 +1292,6 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 			srcEnd: currentSrcEnd,
 			joinBefore: copyable ? joinBefore : undefined,
 		});
-		if (hasContent) emittedContent = true;
 		if (copyable) emittedCopyable = true;
 		if (capture !== undefined && trimWidth > 0 && copyableCells(capture, sourceEnd, currentSrcEnd) > 0) {
 			// A per-fragment final trim happens after all emits; account for its
@@ -1305,8 +1314,7 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 			if (currentLine) {
 				// Trim before adding the reset, which would otherwise block the final trimEnd()
 				const trimmedLine = currentLine.trimEnd();
-				const joinBefore =
-					currentSrcStart >= 0 && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
+				const joinBefore = currentCopyable() && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
 				const removedWidth = visibleWidth(currentLine.slice(trimmedLine.length));
 				if (capture !== undefined && currentSrcEnd >= 0) {
 					pendingJoin += copyableText(capture, currentLine.slice(trimmedLine.length), currentSrcEnd - removedWidth);
@@ -1326,14 +1334,12 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 			// Break long token - breakLongWord handles its own resets
 			const broken = breakLongWord(token, width, tracker);
 			let brokenSourceColumn = tokenColumn;
-			let fragmentJoin = emittedContent ? pendingJoin : capture?.firstRowJoin;
-			pendingJoin = "";
 			for (let i = 0; i < broken.length - 1; i++) {
 				const fragment = broken[i]!;
 				const fragmentWidth = visibleWidth(fragment);
 				appendToken(brokenSourceColumn, brokenSourceColumn + fragmentWidth);
+				const fragmentJoin = currentCopyable(fragment) ? takeJoin() : undefined;
 				emit(fragment, fragmentJoin);
-				fragmentJoin = "";
 				brokenSourceColumn += fragmentWidth;
 			}
 			currentLine = broken[broken.length - 1]!;
@@ -1349,7 +1355,7 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 		if (totalNeeded > width && currentVisibleLength > 0) {
 			// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
 			const trimmedLine = currentLine.trimEnd();
-			const joinBefore = currentSrcStart >= 0 && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
+			const joinBefore = currentCopyable() && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
 			const removedWidth = visibleWidth(currentLine.slice(trimmedLine.length));
 			if (capture !== undefined && currentSrcEnd >= 0) {
 				pendingJoin += copyableText(capture, currentLine.slice(trimmedLine.length), currentSrcEnd - removedWidth);
@@ -1400,7 +1406,7 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 		// every emitted physical line is self-contained: content appended after
 		// the wrap (cell padding, table borders) cannot inherit the color.
 		// (dsh-pi-tui divergence X021.)
-		const joinBefore = currentSrcStart >= 0 && visibleWidth(currentLine) > 0 ? takeJoin() : undefined;
+		const joinBefore = currentCopyable(currentLine) && visibleWidth(currentLine) > 0 ? takeJoin() : undefined;
 		const lineEndReset = tracker.getLineEndReset();
 		if (lineEndReset) {
 			currentLine += lineEndReset;

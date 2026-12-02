@@ -1441,8 +1441,8 @@ export class Markdown implements Component {
 				carryJoin = "";
 				continue;
 			}
-			const initialJoin = index === 0 ? undefined : carryJoin === "" ? "\n" : `${carryJoin}\n`;
-			const wrap = wrapTextWithAnsiWithSelection(line, contentWidth, sourceRow === undefined ? undefined : [sourceRow], initialJoin);
+			const initialJoin = index === 0 ? undefined : "\n";
+			const wrap = wrapTextWithAnsiWithSelection(line, contentWidth, sourceRow === undefined ? undefined : [sourceRow], initialJoin, carryJoin);
 			carryJoin = wrap.carryJoin;
 			for (let wrappedIndex = 0; wrappedIndex < wrap.lines.length; wrappedIndex++) {
 				const wrappedLine = wrap.lines[wrappedIndex]!;
@@ -1801,8 +1801,8 @@ export class Markdown implements Component {
 					const quoteLine = renderedQuoteLines[index]!;
 					const quoteMeta = renderedQuoteMetadata[index]!;
 					const styledLine = applyQuoteStyle(quoteLine);
-					const initialJoin = index === 0 ? undefined : quoteCarry === "" ? "\n" : `${quoteCarry}\n`;
-					const wrap = wrapTextWithAnsiWithSelection(styledLine, quoteContentWidth, [quoteMeta], initialJoin);
+					const initialJoin = index === 0 ? undefined : "\n";
+					const wrap = wrapTextWithAnsiWithSelection(styledLine, quoteContentWidth, [quoteMeta], initialJoin, quoteCarry);
 					quoteCarry = wrap.carryJoin;
 					for (let wrappedIndex = 0; wrappedIndex < wrap.lines.length; wrappedIndex++) {
 						const trace = wrap.selection[wrappedIndex]!;
@@ -2033,12 +2033,13 @@ export class Markdown implements Component {
 				for (let lineIndex = 0; lineIndex < itemLines.length; lineIndex++) {
 					const line = itemLines[lineIndex]!;
 					const sourceRow = itemMetadata?.[lineIndex];
-					const initialJoin = lineIndex === 0 ? undefined : itemCarry === "" ? "\n" : `${itemCarry}\n`;
+					const initialJoin = lineIndex === 0 ? undefined : "\n";
 					const wrap = wrapTextWithAnsiWithSelection(
 						line,
 						itemWidth,
 						sourceRow === undefined ? undefined : [sourceRow],
 						initialJoin,
+						itemCarry,
 					);
 					itemCarry = wrap.carryJoin;
 					for (let wrappedIndex = 0; wrappedIndex < wrap.lines.length; wrappedIndex++) {
