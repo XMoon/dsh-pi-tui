@@ -4578,9 +4578,6 @@ export class SessionWorkspacePanel implements Component {
         if (this.canManageSessions()) {
           segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 4, short: 'Actions', action: 'actions', ink: 'secondary', targetId })
         }
-        if (this.host.onSetArchiveFilter !== undefined) {
-          segments.push({ text: `View [${SESSION_WORKSPACE_CHORDS.view.label}]`, priority: 4, short: 'View', action: 'view', ink: 'secondary' })
-        }
       } else if (selected.kind === 'folder' || selected.kind === 'session') {
         const enter = this.enterAction(selected)
         const targetId = selected.kind === 'session' ? selected.sessionId : selected.id
