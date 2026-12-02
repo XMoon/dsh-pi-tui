@@ -313,7 +313,7 @@ test('fullscreen selection keeps a folded multi-line command blank line', async 
       type: 'tool/call', seq: SessionSeq(1), time: 1_700_000_000_001,
       data: {
         turn: 1, step: 0, callId: ToolCallId('c4'), name: 'bash',
-        arguments: JSON.stringify({ command: 'echo a\n\necho b' }),
+        arguments: JSON.stringify({ command: 'echo a\n\necho b\necho c\necho d' }),
       },
     },
     {
@@ -339,6 +339,7 @@ test('fullscreen selection keeps a folded multi-line command blank line', async 
   assert.equal(copied.length, 1, text)
   const payload = copied[0] ?? ''
   assert.ok(payload.includes('echo a\n\necho b'), payload)
+  assert.ok(payload.includes('more command lines'), payload)
 })
 
 test('fullscreen selection copies an expanded diff body without signs or gutters', async () => {
@@ -552,6 +553,7 @@ test('fullscreen selection copies search match text without the file and line gu
   assert.equal(copied.length, 1, vt.getViewport().join('\n'))
   const text = copied[0] ?? ''
   assert.ok(text.includes('const a = 1'), text)
+  assert.ok(text.includes('… truncated — 42 total matches'), text)
   assert.ok(!text.includes('12 │'), text)
   assert.ok(!text.includes('src/foo.ts'), text)
 })
@@ -1048,4 +1050,66 @@ test('PTC generic prewrapped long text keeps its exact soft-wrap payload', async
   const text = copied[0] ?? ''
   assert.ok(text.includes(longLine), text)
   assert.ok(text.includes('para two'), text)
+})
+
+test('a narrow read presenter keeps a two-line trailing-space carry', async () => {
+  const vt = new VirtualTerminal(18, 30)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    workspaceRoot: '/ws',
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+    present: {
+      call: () => undefined,
+      result: () => ({
+        card: 'read',
+        lines: [{ number: 1, text: 'abcde  ' }, { number: 2, text: 'xyz' }],
+        path: '/ws/src/x.ts',
+        offset: 1,
+        totalLines: 2,
+      }),
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'read', args: '{"path":"src/x.ts"}',
+    result: '1: abcde  \n2: xyz', status: 'ok', resultBlocks: [],
+  }])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  assert.ok((copied[0] ?? '').includes('abcde  \nxyz'), JSON.stringify(copied[0]))
+})
+
+test('a narrow terminal command keeps its hard-LF trailing-space carry', async () => {
+  const vt = new VirtualTerminal(16, 30)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+    present: {
+      call: () => undefined,
+      result: () => ({ card: 'terminal', output: 'ok', exitCode: 0 }),
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'bash',
+    args: JSON.stringify({ command: 'abcdefghi  \nxyz' }),
+    result: 'ok', status: 'ok', resultBlocks: [],
+  }])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  assert.ok((copied[0] ?? '').includes('abcdefghi  \nxyz'), JSON.stringify(copied[0]))
 })

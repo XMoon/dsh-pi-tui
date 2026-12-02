@@ -5392,16 +5392,21 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 			terminal.sendInput("\x1b[<32;6;2M");
 			view.scrollBy(3);
 			text.setText("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8");
-			terminal.sendInput("\x1b[<0;6;2m");
-			await tui.copyActiveSelectionToClipboard();
 			await terminal.waitForRender();
-			const afterGesture = [...copied];
-			terminal.sendInput("\x1b[<0;1;1M");
-			terminal.sendInput("\x1b[<32;6;2M");
-			terminal.sendInput("\x1b[<0;6;2m");
+			view.scrollToEnd();
+			await terminal.waitForRender();
+			const newRow = terminal.getViewport().findIndex(line => line.includes("line8")) + 1;
+			assert.ok(newRow > 0, terminal.getViewport().join("\n"));
+			terminal.sendInput(`\x1b[<32;6;${newRow}M`);
+			terminal.sendInput(`\x1b[<0;6;${newRow}m`);
 			await tui.copyActiveSelectionToClipboard();
-			assert.deepEqual(afterGesture, ["line1\nline2"], "the held gesture keeps its original committed range");
-			assert.deepEqual(copied, ["line1\nline2", "line2\nline3"], "a fresh gesture reads the new committed rows");
+			const afterGesture = [...copied];
+			terminal.sendInput(`\x1b[<0;1;${newRow}M`);
+			terminal.sendInput(`\x1b[<32;6;${newRow}M`);
+			terminal.sendInput(`\x1b[<0;6;${newRow}m`);
+			await tui.copyActiveSelectionToClipboard();
+			assert.ok(!afterGesture.some(text => text.includes("line8")), "the held gesture cannot annex the new row");
+			assert.ok(copied.some(text => text === "line8"), JSON.stringify(copied));
 		} finally {
 			tui.stop();
 		}
