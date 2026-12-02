@@ -103,6 +103,7 @@ export type ProcessHostScenario =
   | 'model-defaults' | 'session-policy' | 'session-policy-replay'
   | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
   | 'web-provider-settings' | 'web-workspace-changes'
+  | 'mcp-server-lifecycle' | 'mcp-server-config'
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read'
 
@@ -192,6 +193,8 @@ export interface StartProcessHostOptions {
   webFault?: 'duplicate-modules'
   /** Opt-in only: enable the official session-query index for this Scene's Host. */
   enableSessionSearch?: true
+  /** Opt-in only: record the Client-extension fixture sentinel for this Host. */
+  extensionFixtures?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -598,6 +601,8 @@ export interface StartProcessClientOptions {
   invalidWorkspacePath?: true
   recoverFromHostId?: string
   attachRecoveredHostId?: string
+  /** One fixed Client-extension fixture journey derived by the Supervisor. */
+  extensionFixture?: 'config-probe' | 'loader' | 'import-fault' | 'apply-fault'
 }
 
 /** A bounded official record match; never a Worker-supplied predicate. */
@@ -827,6 +832,69 @@ export type AccountBrowserAction =
   | { readonly kind: 'complete-oauth'; readonly authorizeUrl: string; readonly holdRequest?: true }
   | { readonly kind: 'web-menu' }
 
+export type ProcessMcpFixtureMode = 'lifecycle' | 'configuration'
+
+export interface SplitProcessMcpStdioFacts {
+  readonly command: string
+  readonly script: string
+  readonly logPath: string
+  readonly args: Record<'healthy' | 'fail' | 'give-up' | 'nonclosing', string[]>
+}
+
+export interface SplitProcessMcpHttpFacts {
+  readonly url: string
+  readonly pid: number
+  readonly entryId: string
+  readonly logPath: string
+  readonly script: string
+}
+
+export interface SplitProcessMcpInheritedFacts {
+  readonly packageName: string
+  readonly serverName: string
+  readonly installedDir: string
+  readonly userPatchPath: string
+  readonly defaultKeys: string[]
+  readonly effectiveKeys: string[]
+  readonly userKeysBefore: string[]
+}
+
+/** One Supervisor-owned external MCP fixture set. */
+export interface SplitProcessMcpFixtureFacts {
+  readonly mode: ProcessMcpFixtureMode
+  readonly dir: string
+  readonly stdio: SplitProcessMcpStdioFacts
+  readonly http: SplitProcessMcpHttpFacts
+  readonly pluginLogPath: string
+  readonly unregisterPath?: string
+  readonly inherited?: SplitProcessMcpInheritedFacts
+}
+
+export type ProcessExtensionFixtureMode = 'config' | 'loader'
+
+export interface SplitProcessExtensionPackageFacts {
+  readonly name: string
+  readonly version: string
+  readonly dir: string
+  readonly tuiEntry?: string
+}
+
+/** One Supervisor-owned installed Client-extension fixture set. */
+export interface SplitProcessExtensionFixtureFacts {
+  readonly mode: ProcessExtensionFixtureMode
+  readonly dir: string
+  readonly sentinelPath: string
+  readonly packages: Partial<Record<'a' | 'b' | 'dual' | 'plain', SplitProcessExtensionPackageFacts>>
+}
+
+export interface SplitProcessExtensionBytesFacts {
+  readonly operation: 'changed' | 'original'
+  readonly path: string
+  readonly sha256: string
+  readonly bytes: number
+  readonly changed: boolean
+}
+
 export interface SplitProcessScene {
   /** The Scenario's unique Supervisor receipt/run identity. */
   readonly runId: string
@@ -845,6 +913,14 @@ export interface SplitProcessScene {
   /** Bounded typed Supervisor IPC, for boundary negatives on a real Scene. */
   request(type: string, payload: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, any>>
   startHost(options?: StartProcessHostOptions): Promise<SplitProcessHostHandle>
+  /** Prepare THIS Scene's private MCP external fixtures (before any Host/Client). */
+  prepareMcpFixtures(mode: ProcessMcpFixtureMode): Promise<SplitProcessMcpFixtureFacts>
+  /** Stop the Supervisor-owned Streamable HTTP helper through its real close path. */
+  stopMcpFixtures(): Promise<{ http: { entryId: string; pid: number; exit: { code: number | null; signal: string | null }; closed: boolean } | null }>
+  /** Install THIS Scene's private npm-packed Client-extension fixtures. */
+  installExtensionFixtures(mode: ProcessExtensionFixtureMode): Promise<SplitProcessExtensionFixtureFacts>
+  /** Atomically replace fixture A's installed `./tui` bytes (loader mode only). */
+  setExtensionFixtureBytes(operation: 'changed' | 'original'): Promise<SplitProcessExtensionBytesFacts>
   hostStatus(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** Safe counters and booleans from the Supervisor-owned controlled Platform. */
   accountObservation(host: SplitProcessHostHandle): Promise<Record<string, any>>
@@ -1564,6 +1640,7 @@ class ProcessScene implements SplitProcessScene {
   readonly #tmpBase: string
   readonly #clients: ProcessClient[] = []
   readonly #publicLaunches: PublicDaemon[] = []
+  #mcpPrepared = false
 
   constructor(
     facts: Record<string, any>,
@@ -1628,6 +1705,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.webUi === undefined ? {} : { webUi: options.webUi }),
       ...(options.webFault === undefined ? {} : { webFault: options.webFault }),
       ...(options.enableSessionSearch === undefined ? {} : { enableSessionSearch: options.enableSessionSearch }),
+      ...(options.extensionFixtures === undefined ? {} : { extensionFixtures: options.extensionFixtures }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -1661,6 +1739,28 @@ class ProcessScene implements SplitProcessScene {
       exited: false,
     }
     return host
+  }
+
+  async prepareMcpFixtures(mode: ProcessMcpFixtureMode): Promise<SplitProcessMcpFixtureFacts> {
+    const payload = await this.request('PREPARE_MCP_FIXTURES', { mode }, 600_000)
+    this.#mcpPrepared = true
+    return payload as SplitProcessMcpFixtureFacts
+  }
+
+  async stopMcpFixtures(): Promise<{
+    http: { entryId: string; pid: number; exit: { code: number | null; signal: string | null }; closed: boolean } | null
+  }> {
+    return await this.request('STOP_MCP_FIXTURES', {}, 120_000) as {
+      http: { entryId: string; pid: number; exit: { code: number | null; signal: string | null }; closed: boolean } | null
+    }
+  }
+
+  async installExtensionFixtures(mode: ProcessExtensionFixtureMode): Promise<SplitProcessExtensionFixtureFacts> {
+    return await this.request('INSTALL_EXTENSION_FIXTURES', { mode }, 1_200_000) as SplitProcessExtensionFixtureFacts
+  }
+
+  async setExtensionFixtureBytes(operation: 'changed' | 'original'): Promise<SplitProcessExtensionBytesFacts> {
+    return await this.request('SET_EXTENSION_FIXTURE_BYTES', { operation }, 120_000) as SplitProcessExtensionBytesFacts
   }
 
   #entryHandle(payload: Record<string, any>): EntryQualificationHandle {
@@ -1945,6 +2045,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.invalidWorkspacePath === undefined ? {} : { invalidWorkspacePath: options.invalidWorkspacePath }),
       ...(options.recoverFromHostId === undefined ? {} : { recoverFromHostId: options.recoverFromHostId }),
       ...(options.attachRecoveredHostId === undefined ? {} : { attachRecoveredHostId: options.attachRecoveredHostId }),
+      ...(options.extensionFixture === undefined ? {} : { extensionFixture: options.extensionFixture }),
     }
   }
 
@@ -2125,6 +2226,16 @@ class ProcessScene implements SplitProcessScene {
       if (launch.closed) continue
       try {
         await launch.reclaim()
+      } catch (error) {
+        errors.push(asError(error))
+      }
+    }
+    if (this.#mcpPrepared) {
+      // The normal business path stops this helper explicitly and proves its
+      // own close; teardown only guarantees the Supervisor-owned resource can
+      // not outlive the Scene.
+      try {
+        await this.stopMcpFixtures()
       } catch (error) {
         errors.push(asError(error))
       }

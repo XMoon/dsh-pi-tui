@@ -1,0 +1,273 @@
+/**
+ * The real PiTui `Settings → Tools → MCP servers` page interactions shared by
+ * the two MCP business cases.
+ *
+ * This is a test-support page driver, not a second Settings authority: every
+ * read/confirm is a real key gesture against the installed candidate and every
+ * business fact is read back from the painted page or the official USER patch.
+ * The production controller keeps the only write path.
+ */
+
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+import { parse as parseYaml } from 'yaml'
+
+import type { SplitProcessClient } from './split-process-fixture.ts'
+import { leaveToComposer, waitForFrame } from './split-process-web-ui.ts'
+
+export const MCP_PAGE = 'Settings · Tools · MCP servers'
+export const MCP_STDIO = 'fixture-stdio'
+export const MCP_HTTP = 'fixture-http'
+export const MCP_DISABLED = 'fixture-disabled'
+export const MCP_CREDENTIALS = 'fixture-credentials'
+export const MCP_FAIL = 'fixture-fail'
+export const MCP_GIVE_UP = 'fixture-give-up'
+export const MCP_NONCLOSING = 'fixture-nonclosing'
+export const MCP_PLUGIN = 'plugin-fixture'
+
+const TOOLS_ROWS = ['Visual tools', 'Shell execution', 'Web Search / Fetch', 'MCP servers', 'Computer Use']
+
+async function frameOf(client: SplitProcessClient): Promise<string> {
+  return await client.text()
+}
+
+export async function waitForScreenText(
+  client: SplitProcessClient,
+  text: string,
+  label: string,
+  timeoutMs = 90_000,
+): Promise<string> {
+  let last = ''
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    last = await frameOf(client)
+    if (last.includes(text)) return last
+    if (Date.now() >= deadline) {
+      const diagnostic = last.split('\n')
+        .filter(line => /server|mcp|state|source|probe|restart|saved|disabled|connected/iu.test(line))
+      throw new Error(`${label}: ${JSON.stringify({ wanted: text, diagnosticLines: diagnostic.slice(-18) })}`)
+    }
+    await sleep(50)
+  }
+}
+
+export async function waitForScreenPattern(
+  client: SplitProcessClient,
+  pattern: RegExp,
+  label: string,
+  timeoutMs = 90_000,
+): Promise<string> {
+  let last = ''
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    last = await frameOf(client)
+    if (pattern.test(last)) return last
+    if (Date.now() >= deadline) {
+      const diagnostic = last.split('\n')
+        .filter(line => /server|mcp|state|source|probe|restart|saved|disabled|connected|not saved/iu.test(line))
+      throw new Error(`${label}: ${JSON.stringify({ wanted: String(pattern), diagnosticLines: diagnostic.slice(-18) })}`)
+    }
+    await sleep(50)
+  }
+}
+
+function actionBarOf(frame: string): string {
+  const lines = frame.split('\n').map(line => line.trim())
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (lines[index] !== '') return lines[index]!
+  }
+  return ''
+}
+
+function regionOf(frame: string): 'list' | 'detail' | 'form' | 'other' {
+  const bar = actionBarOf(frame)
+  if (/Save \[S\]/u.test(bar)) return 'form'
+  if (/Probe \[P\]|Edit \[E\]/u.test(bar)) return 'detail'
+  if (/Add \[A\]|Open \[Enter\]/u.test(bar)) return 'list'
+  return 'other'
+}
+
+/** The current USER patch path of the active profile (the official sink). */
+export function settingsDocumentPath(profileDir: string): string {
+  return join(profileDir, 'cordis.patch.yml')
+}
+
+/** The last USER `mcp-manager` config object, or undefined when absent. */
+export function userMcpConfig(profileDir: string): Record<string, any> | undefined {
+  const path = settingsDocumentPath(profileDir)
+  if (!existsSync(path)) return undefined
+  const document = parseYaml(readFileSync(path, 'utf8'))
+  if (!Array.isArray(document)) return undefined
+  for (let index = document.length - 1; index >= 0; index -= 1) {
+    const row = document[index]
+    if (row === null || typeof row !== 'object' || Array.isArray(row)) continue
+    if (row.id !== 'mcp-manager' || row.insert !== undefined) continue
+    if (row.config === null || typeof row.config !== 'object' || Array.isArray(row.config)) return undefined
+    return row.config as Record<string, any>
+  }
+  return undefined
+}
+
+/** The USER `mcp-manager.servers` keys of the active profile. */
+export function userMcpServerNames(profileDir: string): string[] {
+  const config = userMcpConfig(profileDir)
+  const servers = config?.servers
+  return servers !== null && typeof servers === 'object' && !Array.isArray(servers)
+    ? Object.keys(servers)
+    : []
+}
+
+export async function openMcpPage(client: SplitProcessClient, label: string): Promise<void> {
+  await leaveToComposer(client, `${label} composer`)
+  await client.press('Ctrl+U')
+  await client.type('/settings')
+  await client.press('Enter')
+  await waitForScreenText(client, 'Settings · Categories', `${label} Settings categories`, 120_000)
+  const railFocused = async (): Promise<boolean> => {
+    const categories = ['About', 'Models', 'Account', 'Agent', 'Appearance', 'Conversation', 'Input & Terminal', 'Tools', 'Plugins']
+    const frame = await frameOf(client)
+    return frame.split('\n').some(line => new RegExp(`^\\s*(?:│\\s*)?> (?:${categories.join('|')})\\b`, 'u').test(line))
+  }
+  if (!(await railFocused())) {
+    await client.press('Tab')
+    await sleep(200)
+  }
+  for (let step = 0; step < 16; step += 1) {
+    if (/^\s*> Tools\b/mu.test(await frameOf(client))) break
+    await client.press('Down')
+    await sleep(160)
+  }
+  if (!/^\s*> Tools\b/mu.test(await frameOf(client))) throw new Error(`${label}: the Tools category was never selected`)
+  await client.press('Enter')
+  await waitForScreenText(client, 'Settings · Tools', `${label} Tools rows`, 60_000)
+  const selectedToolsRow = (frame: string): number | undefined => {
+    for (const line of frame.split('\n')) {
+      const marker = line.indexOf('> ')
+      if (marker < 0) continue
+      const tail = line.slice(marker + 2)
+      const index = TOOLS_ROWS.findIndex(row => tail.startsWith(row))
+      if (index >= 0) return index
+    }
+    return undefined
+  }
+  const target = TOOLS_ROWS.indexOf('MCP servers')
+  let current = selectedToolsRow(await frameOf(client))
+  for (let step = 0; step < 8 && current !== target; step += 1) {
+    const down = current === undefined || current < target
+    await client.press(down ? 'Down' : 'Up')
+    await sleep(160)
+    current = selectedToolsRow(await frameOf(client))
+  }
+  if (!/^.*> MCP servers(?:\s|$)/mu.test(await frameOf(client))) {
+    throw new Error(`${label}: the MCP servers row was never selected:\n${await frameOf(client)}`)
+  }
+  await client.press('Enter')
+  await waitForScreenText(client, MCP_PAGE, `${label} MCP page`, 120_000)
+}
+
+/** Leave the MCP page and the whole Settings lease back to the composer. */
+export async function leaveMcpPage(client: SplitProcessClient, label: string): Promise<void> {
+  await leaveToComposer(client, label)
+}
+
+async function discardIfDirty(client: SplitProcessClient): Promise<void> {
+  const frame = await frameOf(client)
+  if (!frame.includes('Discard changes?')) return
+  await client.press('d')
+  await sleep(300)
+}
+
+/** Return to the MCP List (the page's action bar is the view authority). */
+export async function backToMcpList(client: SplitProcessClient, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await discardIfDirty(client)
+    const frame = await frameOf(client)
+    if (regionOf(frame) === 'list') return
+    if (regionOf(frame) === 'other' && !frame.includes('Settings ·')) {
+      throw new Error(`${label}: the MCP page lost the Settings lease`)
+    }
+    await client.press('Escape')
+    await sleep(320)
+  }
+  throw new Error(`${label}: the page never returned to its list:\n${await frameOf(client)}`)
+}
+
+/**
+ * Open ONE exact server through the page's real name filter. The List column
+ * may tail-omit a long name, so the painted list marker is not a reliable
+ * identity; the filtered result and the Detail's complete `Server:` row are.
+ */
+export async function openServerRow(client: SplitProcessClient, name: string, label: string): Promise<void> {
+  await backToMcpList(client, label)
+  await client.press('/')
+  await sleep(150)
+  await client.press('Ctrl+U')
+  await client.type(name)
+  await sleep(200)
+  await client.press('Enter')
+  await sleep(200)
+  await client.press('Home')
+  await sleep(150)
+  await client.press('Enter')
+  await waitForScreenText(client, `Server: ${name}`, `${label} detail`, 60_000)
+}
+
+function focusedRowLabel(frame: string): string | undefined {
+  const match = /> ([^:\n]+):/u.exec(frame)
+  return match === null ? undefined : (match[1] ?? '').trim()
+}
+
+/** Move the form focus onto the row whose label starts with `label`. */
+export async function focusFormRow(client: SplitProcessClient, label: string, where: string): Promise<void> {
+  for (let step = 0; step < 20; step += 1) {
+    const current = focusedRowLabel(await frameOf(client))
+    if (current !== undefined && current.startsWith(label)) return
+    await client.press('Down')
+    await sleep(120)
+  }
+  throw new Error(`${where}: the form row ${JSON.stringify(label)} was never focused:\n${await frameOf(client)}`)
+}
+
+/** Type one value into the ACTIVE form input and commit it. */
+export async function typeFormValue(client: SplitProcessClient, value: string, label: string): Promise<void> {
+  await client.press('Ctrl+U')
+  await sleep(60)
+  if (value !== '') await client.type(value)
+  await sleep(80)
+  await client.press('Enter')
+  await sleep(150)
+  void label
+}
+
+/** Open the configuration form of the selected row through `key`. */
+export async function openConfigurationForm(client: SplitProcessClient, key: 'e' | 'a', label: string): Promise<void> {
+  // Add exists only on the List; Edit exists only on a Detail.
+  if (key === 'a') await backToMcpList(client, `${label} add origin`)
+  await client.press(key)
+  await waitForScreenText(client, 'Identity', `${label} form painted`, 60_000)
+}
+
+/** Assert the official saved receipt and that it is not a connection claim. */
+export async function waitForSaved(client: SplitProcessClient, label: string): Promise<void> {
+  await waitForScreenText(client, 'Saved · waiting for Host reconcile', `${label} saved status`, 90_000)
+  const frame = await frameOf(client)
+  if (/Saved · waiting for Host reconcile · Connected/u.test(frame)) {
+    throw new Error(`${label}: a saved configuration must never be painted as a connection`)
+  }
+}
+
+export async function waitForState(
+  client: SplitProcessClient,
+  state: string,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<void> {
+  await waitForScreenText(client, `State: ${state}`, `${label} state ${state}`, timeoutMs)
+}
+
+/** Press the page's exact affirmative confirmation key. */
+export async function confirmWith(client: SplitProcessClient, key: 'y' | 'Y' | 's' = 'y'): Promise<void> {
+  await client.press(key)
+}
