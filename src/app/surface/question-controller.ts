@@ -934,6 +934,12 @@ export class QuestionSurfaceController {
             : 'Session archive state is unknown — reopen the Session to continue',
           'error',
         )
+        // The local form has already settled by this second cut, so the entry
+        // must return to the SAME parked state a refused/bad answer uses:
+        // its draft and question survive, and the Task Center can reopen it
+        // after Unarchive. Leaving it `visible` would falsely report an on-screen
+        // form whose flow is already gone (reopen would only repaint).
+        this.park(entry)
         return
       }
       const outcome = await this.deps.port.answerContinued(
