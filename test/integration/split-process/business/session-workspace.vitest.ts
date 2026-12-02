@@ -975,10 +975,15 @@ test('an archived sibling stays archived and read-only after a real Host restart
     await clientC.press('Down')
     await clientC.press('Enter')
     const only = await waitFramePredicate(clientC, frame =>
-      frame.includes('Archived only') && frame.includes('Archived ·'),
+      frame.includes('Archived only') && /Archived · restart B seed/u.test(frame),
     'the archived sibling is still listed under Only after the restart', 60_000)
-    expect(only).toContain(shortSessionId(sessionX))
+    expect(only).toContain('Archived ·')
     expect(durableEvents(scene, sessionX), 'archive read-back never mutates Session history').toEqual(archivedCut)
+    for (let step = 0; step < 3 && (await clientC.text()).includes('Sessions ·'); step += 1) {
+      await clientC.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientC, 'Sessions ·', 'C closes the Workspace before exit', 30_000)
     await exitClientNormally(clientC, 'restart C')
     clientA = undefined
     await scene.stopHost(host)
