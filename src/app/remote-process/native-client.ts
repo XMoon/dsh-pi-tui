@@ -2315,12 +2315,16 @@ class OwnedNativeSession implements NativeSession {
       } catch {
         result = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Session window is unusable.')
       }
+      // Any terminal publication releases the whole observation before the
+      // consumer callback can reenter.
+      if (result.kind !== 'ok') {
+        if (released) return
+        release()
+      }
       try { listener(result) } catch (error) {
         this.state.diag.error('native-client: Session listener failed', { error: safeErrorMessage(error) })
         release()
-        return
       }
-      if (result.kind !== 'ok') release()
     }
     try {
       offs.push(this.binding.session.subscribe(notify))

@@ -31,6 +31,7 @@ import type {
   NativePromptResolution,
   NativePromptResolutionResult,
   NativeSession,
+  NativeSessionChange,
   NativeSessionConfiguration,
   NativeSessionEvent,
   NativeSessionInfo,
@@ -72,6 +73,12 @@ function countFiles(root: string): number {
 
 function hasEstablishedSocket(port: number): boolean {
   const result = spawnSync('lsof', ['-a', '-p', String(process.pid), '-iTCP', '-sTCP:ESTABLISHED', '-nP', '-F', 'n'], { encoding: 'utf8' })
+  // lsof exits 1 when nothing matches; a missing/failed probe is not an
+  // absence, so it must never satisfy a release negative control.
+  if (result.error !== undefined) throw new Error(`lsof probe failed: ${result.error.message}`)
+  if (result.status !== 0 && result.status !== 1) {
+    throw new Error(`lsof probe exited ${String(result.status)}: ${result.stderr.trim()}`)
+  }
   return result.status === 0 && result.stdout.split('\n').some(line => line.includes(`:${String(port)}`))
 }
 
@@ -303,6 +310,7 @@ async function waitForPromptTerminal(
 function watchSession(session: NativeSession): {
   readonly latest: () => NativeSessionView | undefined
   readonly events: () => readonly NativeSessionEvent[]
+  readonly changes: () => readonly NativeSessionChange[]
   readonly transientCount: () => number
   readonly failure: () => unknown
   readonly release: () => void
@@ -311,12 +319,14 @@ function watchSession(session: NativeSession): {
   let failure: unknown
   let transients = 0
   const bySeq = new Map<number, NativeSessionEvent>()
+  const changes: NativeSessionChange[] = []
   const off = session.subscribe(result => {
     if (result.kind !== 'ok') {
       failure ??= result
       return
     }
     latest = result.value
+    changes.push(result.value.window.change)
     for (const entry of result.value.window.entries) {
       if (entry.type === 'transient') transients += 1
       else bySeq.set(entry.event.seq, entry.event)
@@ -325,6 +335,7 @@ function watchSession(session: NativeSession): {
   return {
     latest: () => latest,
     events: () => [...bySeq.values()],
+    changes: () => changes,
     transientCount: () => transients,
     failure: () => failure,
     release: off,
@@ -1097,6 +1108,47 @@ test('qualifies the installed Native Client business and interaction paths', { t
           events => events.some(event => event.type === 'assistant/message' && eventText(event as unknown as SessionEvent).includes('foreground answer')))
         expect(watched.transientCount(), 'the real model stream reached the Native observer').toBeGreaterThan(0)
         expect(watched.failure()).toBeUndefined()
+        // The real assistant settlement reaches the observer: the exact
+        // attempt's transient is retired and the canonical durable
+        // assistant/message stays in the window with the other entries.
+        {
+          const appendedAttempts = watched.changes().flatMap(change => change.kind === 'append'
+            ? change.entries.filter(entry => entry.type === 'transient').map(entry => entry.event.data.attemptId)
+            : [])
+          expect(appendedAttempts.length, 'the real live model chunks must arrive as observed appends').toBeGreaterThan(0)
+          const settlement = defined(await waitFor('real assistant settlement change', () => watched.changes().find(change =>
+            change.kind === 'settle-assistant' && appendedAttempts.includes(change.attemptId)),
+          change => change !== undefined, 20_000), 'real assistant settlement change')
+          assert(settlement.kind === 'settle-assistant')
+          const durableAssistant = defined(durableEvents(scene, created.sessionId).find(event =>
+            event.type === 'assistant/message' && eventText(event).includes('foreground answer')), 'canonical durable assistant/message')
+          const durableAssistantSeq = seqOf(durableAssistant)
+          if (settlement.entry !== undefined) {
+            assert(settlement.entry.type === 'event')
+            expect(settlement.entry.event.type).toBe('assistant/message')
+            expect(settlement.entry.event.seq).toBe(durableAssistantSeq)
+            expect(JSON.stringify(settlement.entry.event.data)).toBe(JSON.stringify(durableAssistant.data))
+          }
+          const settledView = defined(await waitFor('settled Native window', () => watched.latest(),
+            view => view !== undefined && !view.window.entries.some(entry => entry.type === 'transient'
+              && entry.event.data.attemptId === settlement.attemptId)), 'settled Native window')
+          expect(settledView.window.entries.filter(entry => entry.type === 'event' && entry.event.seq === durableAssistantSeq),
+            'the settled cut carries exactly one canonical durable assistant/message').toHaveLength(1)
+          expect(settledView.window.entries.some(entry => entry.type === 'event'
+            && entry.event.type === 'user/message'
+            && (entry.event.data as { source?: { rpcId?: string } }).source?.rpcId === prompt.requestId),
+          'the settlement must preserve the other durable entries').toBe(true)
+          pass('real-assistant-settlement', {
+            attemptId: settlement.attemptId,
+            settlementCarriesEntry: settlement.entry !== undefined,
+            settlementKind: settlement.kind,
+            durableAssistantSeq,
+            durableAssistantType: 'assistant/message',
+            transientRetired: true,
+            userMessagePreserved: true,
+            appendedTransients: appendedAttempts.length,
+          })
+        }
         // A second ordinary prompt gives the cold idle wait two committed
         // assistant records on one producer Session.
         const secondPrompt = accepted(await sibling.prompt({ content: [{ type: 'text', text: 'native foreground second' }] }), 'second foreground prompt')
@@ -1524,6 +1576,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
             // fault injection, not a Host-originated natural failure.
             const streamId = longFollow.streamId
             const socket = longFollow.socket
+            const generationBeforeFailure = ok(second.status(), 'status before the delivered stream failure').generationId
             mux.replaceNextItem(socket, streamId, {
               type: 'error',
               streamId,
@@ -1545,6 +1598,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
             expect(failedSnapshot.openError?.code).toBe('gateway/internal')
             expect(failedSnapshot.historyWasPartial).toBe(true)
             expect(mux.replacedFrames()).toHaveLength(1)
+            const statusAfterFailure = ok(second.status(), 'status after the delivered stream failure')
+            expect(statusAfterFailure.generationId, 'a terminal Session stream error is not a Connection replacement').toBe(generationBeforeFailure)
+            expect(statusAfterFailure.transport).toBe('connected')
+            expect(statusAfterFailure.sessionAccess).toBe('current')
             const healthy = ok(await second.readSession(long.sessionId, { maxMessages: 5 }), 'healthy passive read after stream failure')
             expect(healthy.records.length).toBeGreaterThan(0)
             expect(ok(await second.listSessions(), 'healthy root roster after stream failure')
@@ -1568,6 +1625,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
               replacedOriginalType: mux.replacedFrames()[0]?.originalType,
               openState: failed.value.snapshot.openState,
               openError: failed.value.snapshot.openError,
+              sameRootGeneration: statusAfterFailure.generationId === generationBeforeFailure,
               previousCutPreserved: true,
               noFakeSettlement: true,
               healthyRootRead: true,
@@ -1962,12 +2020,20 @@ test('qualifies the installed Native Client business and interaction paths', { t
           && result.value.window.change.kind === 'append'
           ? result.value.window.change.entries.filter(entry => entry.type === 'event').map(entry => entry.event.seq)
           : [])
+        expect(deliveredDeltaSeqs.length,
+          'the released real journal must reach the observer as observed append deltas').toBeGreaterThan(0)
         expect(new Set(deliveredDeltaSeqs).size).toBe(deliveredDeltaSeqs.length)
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const cancelledEnd = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'turn/end', 'observed cancelled turn/end')
         const cancelledTurn = Number(nearestTurnStart(durableEvents(scene, sessionId), cancelledEnd).data?.turn)
         await waitForTurnEnd(scene, sessionId, cancelledTurn, 'observed cancelled turn')
+        const durableSeqsAfterRelease = durableEvents(scene, sessionId)
+          .filter(event => typeof event.seq === 'number').map(seqOf)
+        for (const seq of deliveredDeltaSeqs) {
+          expect(durableSeqsAfterRelease,
+            'every observed append delta must be an actual durable Session event').toContain(seq)
+        }
 
         const sibling = ok(await client.openSession(sessionId), 'independent observer sibling')
         let siblingCalls = 0
@@ -1982,6 +2048,18 @@ test('qualifies the installed Native Client business and interaction paths', { t
         await waitFor('sibling survives another listener failure', () => siblingCalls, value => value > siblingBeforeRename)
         expect(throwingCalls).toBe(1)
         offThrow()
+
+        // An explicit off must leave the released observer silent while the
+        // still-live observer receives the next real rename.
+        let offDemoCalls = 0
+        const offDemo = sibling.subscribe(() => { offDemoCalls += 1 })
+        const offDemoInitial = offDemoCalls
+        expect(offDemoInitial).toBeGreaterThan(0)
+        offDemo()
+        const siblingBeforeOffRename = siblingCalls
+        committed(await session.rename('native sibling after off title'), 'rename after explicit off')
+        await waitFor('live sibling observes the post-off rename', () => siblingCalls, value => value > siblingBeforeOffRename)
+        expect(offDemoCalls, 'an explicitly released observer must stay silent').toBe(offDemoInitial)
 
         let reentrantClose: Promise<void> | undefined
         let reentrantCalls = 0
@@ -2046,7 +2124,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(failedList?.kind).not.toBe('accepted')
         const recoveredRoster = ok(await client.listSessions(), 'Session roster after injected read failure')
         expect(recoveredRoster).toEqual(beforeFailure)
-        expect(recoveredRoster.find(row => row.sessionId === sessionId)?.title).toBe('native sibling title')
+        expect(recoveredRoster.find(row => row.sessionId === sessionId)?.title).toBe('native sibling after off title')
 
         let responseArrived = false
         let responseReleased = false
@@ -2228,7 +2306,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // the old aggregate stays terminal while a root configuration read on
         // the replacement generation is independently current.
         expect(ok(await client!.readConfiguration(sessionId), 'replacement-generation root configuration').title)
-          .toBe('native sibling title')
+          .toBe('native sibling after off title')
         offSubagents()
         const hostAfterDrop = await scene.hostStatus(host)
         expect(hostAfterDrop.localHost.instanceId).toBe(host.ready.localHost.instanceId)
@@ -4733,12 +4811,20 @@ test('qualifies the installed Native Client business and interaction paths', { t
         let closeAdmitted = false
         let callbacksAtCloseAdmission = 0
         let reentrantClose: Promise<void> | undefined
+        const statusA: Array<NativeResultLike<NativeClientStatus>> = []
+        const statusB: Array<NativeResultLike<NativeClientStatus>> = []
         const offStatus = client.subscribeStatus(result => {
+          statusA.push(result)
           if (closeAdmitted || result.kind !== 'ok' || result.value.transport === 'connected') return
           closeAdmitted = true
           reentrantClose = client!.close()
           callbacksAtCloseAdmission = reentrantViews.length
         })
+        // A second live subscriber must never receive an outer captured
+        // active status after A's synchronous close admitted the terminal.
+        const offStatusB = client.subscribeStatus(result => { statusB.push(result) })
+        expect(statusA[0]).toMatchObject({ kind: 'ok', value: { transport: 'connected' } })
+        expect(statusB[0]).toMatchObject({ kind: 'ok', value: { transport: 'connected' } })
         const offReentrant = reentrantSession.observeSubagents(result => { reentrantViews.push(result) })
         defined(await waitFor('reentrant-close initial Subagent observation', () => reentrantViews.at(-1),
           result => result?.kind === 'ok'), 'reentrant-close initial Subagent observation')
@@ -4763,12 +4849,19 @@ test('qualifies the installed Native Client business and interaction paths', { t
         assert(reentrantClose !== undefined)
         await settleWithin(reentrantClose, 'observer close reentry settlement', 30_000)
         expect(reentrantViews.length, 'Subagent observer must stay silent after close admission').toBe(callbacksAtCloseAdmission)
+        const closedTerminals = statusB.filter(result => result.kind !== 'ok' || result.value.transport === 'closed')
+        expect(closedTerminals, 'the second subscriber must receive exactly one closed terminal').toHaveLength(1)
+        expect(statusB.at(-1), 'no captured active status may follow the closed terminal').toBe(closedTerminals[0])
+        expect(statusB.filter(result => result.kind === 'ok' && result.value.transport === 'connected'),
+          'the second subscriber observes exactly the real initial connected status').toHaveLength(1)
+        expect(statusA.at(-1)).toBe(closedTerminals[0])
         const reentrantClosedStatus = ok(client.status(), 'observer close reentry closed status')
         expect(reentrantClosedStatus.transport).toBe('closed')
         expect(reentrantClosedStatus.sessionAccess).toBe('closed')
         expect(reentrantClosedStatus.pendingInteractions).toBe(0)
         expect(beforeReentrantLoss.transport).toBe('connected')
         offStatus()
+        offStatusB()
         offReentrant()
         const freshClient = await attach(scene, host)
         let freshRediscovery: { readonly childId: string; readonly records: number } | undefined
@@ -4813,6 +4906,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
           staleChildHistory: staleChildHistory.kind,
           freshRediscovery,
           closedWithObserver: true,
+          statusBroadcast: {
+            initialConnected: statusA[0]?.kind === 'ok' && statusA[0].value.transport === 'connected',
+            secondSubscriberStatuses: statusB.map(result => result.kind === 'ok' ? result.value.transport : result.kind),
+            closedTerminals: closedTerminals.length,
+            noActiveStatusAfterTerminal: statusB.at(-1) === closedTerminals[0],
+          },
           activeJobStreamId: activeJobOpen.streamId,
           reentrantCloseSilent: true,
           reentrantCloseStatus: reentrantClosedStatus,
