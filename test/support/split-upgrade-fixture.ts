@@ -251,6 +251,12 @@ export interface UpgradeScene {
     startupExpectation?: 'ready' | 'expected-failure'
   }): Promise<UpgradeClientHandle>
   installNewProfileForReload(): Promise<InstalledPackageFacts>
+  installNewProfileWhileHostActive(host: OpaqueHostHandle): Promise<InstalledPackageFacts & {
+    readonly oldRealpath: string
+    readonly newRealpath: string
+    readonly ownerBytesChanged: boolean
+    readonly preferencesBytesChanged: boolean
+  }>
   activateNewProfileAfterOldStopped(): Promise<InstalledPackageFacts>
   /**
    * Run ONE real new-build qualification Client process against the live old
@@ -810,6 +816,20 @@ class Scene implements UpgradeScene {
 
   async installNewProfileForReload(): Promise<InstalledPackageFacts> {
     return await this.#supervisor.request('UPGRADE_INSTALL_NEW_PROFILE_FOR_RELOAD', {}, { timeoutMs: 600_000 })
+  }
+
+  async installNewProfileWhileHostActive(host: OpaqueHostHandle): Promise<InstalledPackageFacts & {
+    readonly oldRealpath: string
+    readonly newRealpath: string
+    readonly ownerBytesChanged: boolean
+    readonly preferencesBytesChanged: boolean
+  }> {
+    this.#assertHost(host)
+    return await this.#supervisor.request(
+      'UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE',
+      { hostId: host.hostId },
+      { timeoutMs: 600_000 },
+    )
   }
 
   async activateNewProfileAfterOldStopped(): Promise<InstalledPackageFacts> {

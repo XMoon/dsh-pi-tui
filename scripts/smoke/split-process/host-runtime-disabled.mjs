@@ -19,8 +19,8 @@ function assert(condition, message) {
   if (!condition) throw new SplitSmokeAssertionError(message)
 }
 
-/** The fixed audit error a Host without the Host Runtime owner row must report. */
-const HOST_RUNTIME_OWNER_AUDIT = /expected exactly one active piTuiHostRuntime owner row, found 0/u
+/** The fixed audit error a Host without the Host Runtime config carrier row must report. */
+const HOST_RUNTIME_OWNER_AUDIT = /expected exactly one active piTuiHostRuntimeConfig owner row, found 0/u
 
 /**
  * Disable the one built-in Host Runtime row after the Host-only overlay, then
@@ -40,7 +40,9 @@ export async function runHostRuntimeDisabled({ EntryProcess, entries, base, work
     // The ROW is what this control disables: the installed module artifact must
     // still be there, otherwise the claim would silently become artifact absence.
     assert(existsSync(join(profilePackage, 'dist', 'host-runtime.mjs')),
-      'the Host Runtime artifact must stay installed when only its row is disabled')
+      'the Host Runtime carrier artifact must stay installed when only its row is disabled')
+    assert(existsSync(join(profilePackage, 'dist', 'host-runtime-owner.mjs')),
+      'the root-owned Host Runtime artifact must stay installed when only the carrier row is disabled')
     const host = new EntryProcess('host', entries.host, {
       ...base,
       env: { ...base.env, SPLIT_PROCESS_EXTRA_PATCH: patchPath },

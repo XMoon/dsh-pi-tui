@@ -22,7 +22,7 @@ import {
   assertRemoteHostPrerequisites,
   REMOTE_HOST_PREREQUISITE_SERVICES,
 } from '../remote/host-prerequisites.ts'
-import { PI_TUI_HOST_READY_SERVICE } from '../host/pi-tui-host-runtime.ts'
+import { PI_TUI_HOST_READY_SERVICE } from '../host/host-runtime-ready.ts'
 import { PI_TUI_FILE_REFERENCES_NAMESPACE } from '../../runtime/remote/pi-tui-file-reference-contract.ts'
 import { PI_TUI_TERMINAL_PROGRESS_NAMESPACE } from '../../runtime/remote/pi-tui-terminal-progress-contract.ts'
 import { PI_TUI_WEB_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-web-access-contract.ts'
@@ -57,6 +57,26 @@ function loaderOf(context: Context): LoaderLike {
   return loader
 }
 
+/** Structural view of the mounted root-owned Host Runtime fiber. */
+export interface RootRuntimeOwnerFiberLike {
+  readonly state: number
+  readonly uid: number | null
+  readonly parent?: { readonly fiber?: unknown }
+}
+
+/** Mounted root-owned Host Runtime identity passed from the Host entry. */
+export interface RootRuntimeOwnerFacts {
+  readonly fiber: RootRuntimeOwnerFiberLike
+  readonly plugin: unknown
+}
+
+/** Verified qualification projection of the root-owned Host Runtime. */
+export interface RootRuntimeOwnerStatus {
+  readonly fiberUid: number
+  readonly parentFiberUid: number
+  readonly state: 'active'
+}
+
 /** The Host-only readiness facts reported to the qualification launcher. */
 export interface HostEntryStatus {
   readonly processRole: 'host'
@@ -65,6 +85,7 @@ export interface HostEntryStatus {
   readonly phase: 'ready'
   readonly fiberOwner: 'dsh-profile-root'
   readonly rootFiberUid?: number
+  readonly rootRuntimeOwner: RootRuntimeOwnerStatus
   readonly transport: 'listening'
   readonly sessionOpen: false
   readonly profile: string
@@ -228,6 +249,10 @@ const OFFICIAL_LOADER_OWNER_PACKAGES = [
   // account Typert owner: the Host-only overlay must not mount a second
   // controller row.
   { owner: 'deepseekAccount', id: 'deepseek-account', name: '@deepseek-ai/dsh-deepseek-account' },
+  // The legacy Split Host config compatibility carrier: cold-start admission
+  // requires this exact Loader row to be active before the root-owned business
+  // runtime mounts.
+  { owner: 'piTuiHostRuntimeConfig', id: 'split-host-pi-tui-runtime', name: '@xmoon76/dsh-pi-tui/host-runtime' },
 ] as const
 
 /**
@@ -277,16 +302,107 @@ export async function settleHostEntries(context: Context): Promise<void> {
 }
 
 /**
+ * Cold-start admission before mounting the root-owned Host Runtime: the legacy
+ * config carrier row (`split-host-pi-tui-runtime` ->
+ * `@xmoon76/dsh-pi-tui/host-runtime`) must be ACTIVE exactly once and the
+ * canonical `piTuiPreferences` provider must be initially live.
+ */
+export function assertHostRuntimeColdAdmission(context: Context): void {
+  const entries = [...loaderOf(context).entries()]
+  const active = entries.filter(
+    entry => entry.options.id === 'split-host-pi-tui-runtime' && entry.fiber?.state === FIBER_ACTIVE,
+  )
+  if (active.length !== 1) {
+    const visible = entries.map(entry => `${entry.options.id}:${fiberStateLabel(entry)}`)
+    throw new Error(
+      `local host entry: expected exactly one active piTuiHostRuntimeConfig owner row, found ${String(active.length)}; entries=${visible.join(',')}`,
+    )
+  }
+  if (active[0].options.name !== '@xmoon76/dsh-pi-tui/host-runtime') {
+    throw new Error(
+      `local host entry: expected exactly one active piTuiHostRuntimeConfig row for "@xmoon76/dsh-pi-tui/host-runtime" named "split-host-pi-tui-runtime", found ${JSON.stringify(active[0].options.name)}`,
+    )
+  }
+  if (context.reflect.get('piTuiPreferences') === undefined) {
+    throw new Error('local host entry: the canonical "pi-tui-preferences" provider is not live')
+  }
+}
+
+/**
+ * Verify that the root-owned PiTui Host Runtime is ACTIVE as a direct child of
+ * the official Host root fiber and is the exact singleton fiber registered for
+ * its actual plugin callback.
+ */
+export function verifyRootRuntimeOwner(
+  context: Context,
+  owner: RootRuntimeOwnerFacts,
+): RootRuntimeOwnerStatus {
+  if (owner === undefined || owner === null || owner.fiber === undefined || owner.fiber === null) {
+    throw new Error('local host entry: the root-owned pi-tui-host-runtime-owner fiber is missing')
+  }
+  const root = (context as unknown as {
+    readonly root?: {
+      readonly fiber?: { readonly uid?: number | null }
+      readonly registry?: {
+        get(plugin: unknown): { readonly fibers?: Iterable<unknown>; readonly callback?: unknown } | undefined
+      }
+    }
+  }).root
+  const rootFiber = root?.fiber
+  if (rootFiber === undefined || typeof rootFiber.uid !== 'number') {
+    throw new Error('local host entry: the official Host root fiber is unavailable')
+  }
+  if (owner.fiber.state !== FIBER_ACTIVE) {
+    throw new Error(`local host entry: root-owned pi-tui-host-runtime-owner fiber is not active (state=${String(owner.fiber.state)})`)
+  }
+  if (typeof owner.fiber.uid !== 'number') {
+    throw new Error('local host entry: root-owned pi-tui-host-runtime-owner fiber has no numeric uid')
+  }
+  if (owner.fiber === rootFiber) {
+    throw new Error('local host entry: root-owned pi-tui-host-runtime-owner fiber cannot be the root fiber itself')
+  }
+  if (owner.fiber.parent?.fiber !== rootFiber) {
+    throw new Error('local host entry: root-owned pi-tui-host-runtime-owner fiber must be a direct child of the official Host root fiber')
+  }
+  const runtime = root?.registry?.get(owner.plugin)
+  if (runtime === undefined) {
+    throw new Error('local host entry: root-owned pi-tui-host-runtime-owner plugin is not registered on the official Host root')
+  }
+  const expectedCallback = typeof owner.plugin === 'function'
+    ? owner.plugin
+    : (typeof owner.plugin === 'object' && owner.plugin !== null && 'apply' in owner.plugin
+      ? (owner.plugin as { readonly apply?: unknown }).apply
+      : undefined)
+  if (typeof expectedCallback !== 'function' || runtime.callback !== expectedCallback) {
+    throw new Error('local host entry: root-owned pi-tui-host-runtime-owner registry callback mismatch')
+  }
+  const fibers = runtime.fibers === undefined ? [] : [...runtime.fibers]
+  if (fibers.length !== 1 || fibers[0] !== owner.fiber) {
+    throw new Error(
+      `local host entry: expected exactly one live root-owned pi-tui-host-runtime-owner fiber in registry, found ${String(fibers.length)}`,
+    )
+  }
+  return {
+    fiberUid: owner.fiber.uid,
+    parentFiberUid: rootFiber.uid,
+    state: 'active',
+  }
+}
+
+/**
  * Prove the production Host prerequisite set is live and collect the readiness
- * facts. Must run after {@link settleHostEntries}; a missing prerequisite is a
- * hard failure, never a degraded ready.
+ * facts. Must run after {@link settleHostEntries} and root runtime mount; a
+ * missing prerequisite or invalid root runtime owner is a hard failure, never
+ * a degraded ready.
  */
 export function collectHostEntryStatus(
   context: Context,
   identity: { readonly profile: string; readonly processStartIdentity?: string },
+  rootOwner: RootRuntimeOwnerFacts,
 ): HostEntryStatus {
   assertRemoteHostPrerequisites(context)
   assertHostOnlyComposition(context)
+  const rootRuntimeOwner = verifyRootRuntimeOwner(context, rootOwner)
   const entries = [...loaderOf(context).entries()]
   /** Only ACTIVE rows own a service; a disabled/absent row proves nothing. */
   const activeIds = (id: string): readonly string[] => entries
@@ -311,7 +427,7 @@ export function collectHostEntryStatus(
     settingsController: activeIds('split-host-settings-controller'),
     deepseekAccount: activeIds('deepseek-account'),
     sessionLogExport: activeIds('split-host-session-log-download'),
-    piTuiHostRuntime: activeIds('split-host-pi-tui-runtime'),
+    piTuiHostRuntimeConfig: activeIds('split-host-pi-tui-runtime'),
     // The ONE process-global Cordis inspect provider registration. A missing,
     // inactive or duplicated row is a Host composition failure.
     cordisInspectProviders: activeIds('split-host-cordis-inspect-providers'),
@@ -423,6 +539,7 @@ export function collectHostEntryStatus(
     phase: 'ready',
     fiberOwner: 'dsh-profile-root',
     ...(rootFiber?.uid == null ? {} : { rootFiberUid: rootFiber.uid }),
+    rootRuntimeOwner,
     transport: 'listening',
     sessionOpen: false,
     profile: identity.profile,

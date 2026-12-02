@@ -87,7 +87,7 @@ import WorkspaceController from '@deepseek-ai/dsh-api-workspace-controller'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import * as piTuiHostRuntime from '../../src/app/host/pi-tui-host-runtime.ts'
+import * as piTuiHostRuntimeOwner from '../../src/app/host/pi-tui-host-runtime-owner.ts'
 import { PreferencesConfig as CanonicalPreferencesConfig } from '../../src/app/config/schema.ts'
 import * as performanceHost from '../../src/app/host/performance-host.ts'
 import type { RemotePromptSerializer } from '../../src/runtime/remote/session-writer-remote.ts'
@@ -515,7 +515,7 @@ export async function createRemoteApplicationHostFixture(
     // the same canonical references a real Host profile would.
     ctx.provide('piTuiPreferences', CanonicalPreferencesConfig({ ...(options.preferences ?? {}) } as never))
     if (options.beforeHostRuntime !== undefined) await options.beforeHostRuntime(ctx)
-    if (options.withoutHostRuntime !== true) await ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    if (options.withoutHostRuntime !== true) await ctx.plugin(piTuiHostRuntimeOwner)
     await ctx.plugin(performanceHost)
     // The official `workspace` Remote owner (the `workspace-controller` Host
     // row): an ordinary Remote create names a Host WorkspaceId, so the Host must

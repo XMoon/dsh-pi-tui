@@ -26,6 +26,8 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdir
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { isAbsolute, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { symbols } from '@deepseek-ai/cordis'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -141,6 +143,8 @@ const SCENARIOS = new Set([
   // ACP v1 client system prompt append: only real scripted text answers plus
   // the sanitized model-facing system facts; the case owns every assertion.
   'acp-system-prompt',
+  // Root-owned Host Runtime active-profile live-upgrade qualification.
+  'active-profile-upgrade',
 ])
 
 /**
@@ -2086,6 +2090,159 @@ class C1Model extends LlmAdapter {
       this.record('long-turn-released', { sessionId, attempt })
       yield { type: 'text-delta', index: 0, text: second }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: `${first}${second}` } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
+
+    if (this.scenario === 'active-profile-upgrade') {
+      const authoredUser = [...(options.messages ?? [])].reverse()
+        .find(message => message?.role === 'user' && message?.source?.kind === 'user')
+      const authoredText = (authoredUser?.content ?? [])
+        .map(part => (typeof part?.text === 'string' ? part.text : '')).join('')
+      if (userText.includes('upg-child-task')) {
+        this.record('child-stream-held', { sessionId, userText })
+        await waitForBarrier(process.env.C1_HOLD_CHILD, signal)
+        this.record('child-stream-released', { sessionId })
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `upg-child-answer ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-child-answer ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (authoredText.includes('upg:long-turn')) {
+        const attempt = (this.longTurnCount.get(sessionId) ?? 0) + 1
+        this.longTurnCount.set(sessionId, attempt)
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `long-turn started ${token}` }
+        this.record('long-turn-held', {
+          sessionId,
+          attempt,
+          userText: authoredText.slice(0, 400),
+          agentStatus: this.agentStatusOf(sessionId),
+        })
+        await waitForBarrier(process.env.C1_HOLD_LONG_TURN, signal)
+        this.record('long-turn-released', { sessionId, attempt })
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `long-turn answer ${String(attempt)} ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (authoredText.includes('upg:job')) {
+        if (!this.toolIssued.has(sessionId)) {
+          this.toolIssued.add(sessionId)
+          const release = process.env.C1_HOLD_JOB ?? join(this.root, 'job.release')
+          const command = `while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done; printf 'upg-job-done'`
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `upg-job-${sessionId}`,
+              name: 'bash',
+              arguments: JSON.stringify({ command, description: 'Hold active-profile upgrade job', run_in_background: true }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `upg-job-accepted ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-job-accepted ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (authoredText.includes('upg:child')) {
+        if (!this.toolIssued.has(sessionId)) {
+          this.toolIssued.add(sessionId)
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `upg-child-${sessionId}`,
+              name: 'subagent',
+              arguments: JSON.stringify({ description: 'Active-profile upgrade child', prompt: `upg-child-task ${token}` }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `upg-child-delegated ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-child-delegated ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (authoredText.includes('upg:question')) {
+        if (!this.toolIssued.has(sessionId)) {
+          this.toolIssued.add(sessionId)
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `upg-question-${sessionId}`,
+              name: 'ask_user_question',
+              arguments: JSON.stringify({
+                questions: [{
+                  question: 'Confirm active-profile upgrade question',
+                  header: 'Upgrade',
+                  options: [
+                    { label: 'Proceed', description: 'Continue after live upgrade' },
+                    { label: 'Cancel', description: 'Cancel' },
+                  ],
+                  multiSelect: false,
+                }],
+              }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `upg-question-settled ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-question-settled ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (authoredText.includes('upg:approval')) {
+        if (!this.toolIssued.has(sessionId)) {
+          this.toolIssued.add(sessionId)
+          const marker = join(this.root, 'upg-approval.marker')
+          const command = `printf 'upg-approval-ok' > ${shellQuote(marker)}`
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `upg-approval-${sessionId}`,
+              name: 'bash',
+              arguments: JSON.stringify({
+                command,
+                description: 'Active-profile upgrade approval marker',
+                sandbox_permissions: 'danger-full-access',
+                justification: 'Verify pending approval survives active profile live install.',
+              }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `upg-approval-settled ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-approval-settled ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      const replyText = authoredText.includes('upg:post-reload')
+        ? `upg-post-reload-answer ${token}`
+        : `upg-warm-answer ${token}`
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: replyText }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: replyText } }
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
@@ -4768,5 +4925,236 @@ export async function apply(ctx) {
         ],
       })
     }
+  }
+
+  if (scenario === 'active-profile-upgrade') {
+    const objectIds = new WeakMap()
+    let nextObjectId = 1
+    const objId = (value) => {
+      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return null
+      const raw = value[symbols.original] ?? value
+      let id = objectIds.get(raw)
+      if (id === undefined) {
+        id = `obj-${String(nextObjectId++)}`
+        objectIds.set(raw, id)
+      }
+      return id
+    }
+    const SERVICE_KEYS = [
+      'piTuiFileReferences',
+      'piTuiTerminalProgress',
+      'piTuiHostUserShell',
+      'piTuiWebAccess',
+      'piTuiAcpAccess',
+      'piTuiSkills',
+      'piTuiAuthorization',
+      'piTuiPromptPresence',
+      'piTuiHistorySearch',
+    ]
+    const findRootOwner = () => {
+      for (const [callback, runtime] of ctx.root.registry.entries()) {
+        if (runtime?.name === 'pi-tui-host-runtime-owner') {
+          const fibers = [...(runtime.fibers ?? [])]
+          return { callback, runtime, fiber: fibers[0], fiberCount: fibers.length }
+        }
+      }
+      return undefined
+    }
+    const snapshotHostFacts = (sessionId) => {
+      const owner = findRootOwner()
+      const services = {}
+      for (const key of SERVICE_KEYS) services[key] = objId(ctx.reflect.get(key))
+      const prefs = ctx.reflect.get('piTuiPreferences')
+      const agent = typeof sessionId === 'string' && sessionId !== '' ? ctx.agents.get(sessionId) : undefined
+      return {
+        ownerFiberUid: owner?.fiber?.uid ?? null,
+        ownerFiberState: owner?.fiber?.state ?? null,
+        ownerFiberCount: owner?.fiberCount ?? 0,
+        ownerCallbackId: objId(owner?.callback),
+        ownerFiberId: objId(owner?.fiber),
+        services,
+        preferencesProviderId: objId(prefs),
+        responseStyle: prefs?.responseStyle?.get?.() ?? null,
+        agentId: objId(agent),
+        sessionObjId: objId(agent?.session),
+      }
+    }
+
+    let ownerStatusTransitions = 0
+    let trackedOwnerFiber
+    let listWrapped = false
+    let origFileRefList
+    let wrappedFileRefTarget
+    const ensureObservers = () => {
+      if (trackedOwnerFiber === undefined) {
+        const owner = findRootOwner()
+        if (owner?.fiber !== undefined) {
+          trackedOwnerFiber = owner.fiber
+          ctx.effect(() => ctx.on('internal/status', fiber => {
+            if (fiber === trackedOwnerFiber) {
+              ownerStatusTransitions += 1
+              record('owner-fiber-status', {
+                fiberUid: fiber.uid ?? null,
+                state: fiber.state,
+                transitions: ownerStatusTransitions,
+              })
+            }
+          }), 'active-profile-upgrade-owner-status')
+        }
+      }
+      if (!listWrapped) {
+        const svc = ctx.reflect.get('piTuiFileReferences')
+        const raw = svc?.[symbols.original] ?? svc
+        if (raw !== undefined && typeof raw.list === 'function') {
+          listWrapped = true
+          wrappedFileRefTarget = raw
+          origFileRefList = raw.list
+          raw.list = async function observedFileReferencesList(...args) {
+            const invocation = this?.ctx?.invocation
+            const peerId = invocation?.peer?.id ?? null
+            const principalKind = invocation?.peer?.principal?.kind ?? null
+            const result = await origFileRefList.apply(this, args)
+            const items = result?.kind === 'ok' && Array.isArray(result.items)
+              ? result.items
+              : Array.isArray(result)
+                ? result
+                : []
+            record('private-file-ref-list', {
+              sessionId: typeof args[0] === 'string' ? args[0] : null,
+              query: typeof args[1] === 'string' ? args[1] : null,
+              peerId,
+              principalKind,
+              resultKind: result?.kind ?? null,
+              paths: items.map(item => item?.path ?? item),
+            })
+            return result
+          }
+          ctx.effect(() => () => {
+            if (wrappedFileRefTarget !== undefined && origFileRefList !== undefined) {
+              wrappedFileRefTarget.list = origFileRefList
+            }
+          }, 'active-profile-upgrade-file-ref-observer')
+        }
+      }
+    }
+
+    let watchAbort
+    let watchDone
+    const cmdPath = join(root, 'hmr-cmd.json')
+    let processing = false
+    const timer = setInterval(async () => {
+      if (processing || !existsSync(cmdPath)) return
+      processing = true
+      try {
+        ensureObservers()
+        const cmd = JSON.parse(readFileSync(cmdPath, 'utf8'))
+        rmSync(cmdPath, { force: true })
+        let result = {}
+        if (cmd.op === 'snapshot') {
+          result = { ...snapshotHostFacts(cmd.sessionId), ownerStatusTransitions }
+        } else if (cmd.op === 'start-watch') {
+          const progressSvc = ctx.reflect.get('piTuiTerminalProgress')
+          const progress = progressSvc?.[symbols.original] ?? progressSvc
+          watchAbort = new AbortController()
+          const iter = progress.watch(cmd.sessionId, watchAbort.signal)
+          watchDone = (async () => {
+            try {
+              for await (const frame of iter) {
+                record('watch-frame', {
+                  sessionId: cmd.sessionId,
+                  frameKind: frame.kind,
+                  hostEpoch: frame.hostEpoch ?? null,
+                  agentEpoch: frame.agentEpoch ?? null,
+                  revision: frame.revision ?? null,
+                  running: frame.running ?? null,
+                  outcome: frame.outcome ?? null,
+                })
+              }
+            } catch (error) {
+              if (!watchAbort.signal.aborted) {
+                record('watch-error', { error: String(error?.message ?? error) })
+              }
+            } finally {
+              record('watch-ended', { sessionId: cmd.sessionId, aborted: watchAbort.signal.aborted })
+            }
+          })()
+          result = { started: true }
+        } else if (cmd.op === 'stop-watch') {
+          watchAbort?.abort()
+          await watchDone
+          result = { stopped: true }
+        } else if (cmd.op === 'reconcile') {
+          const hmr = ctx.reflect.get('hmr')
+          if (hmr === undefined) throw new Error('hmr service unavailable')
+          const outcome = await hmr.runExclusive(() => hmr.reconcileProfile())
+          result = {
+            restartReason: outcome?.restartReason ?? null,
+            pending: Array.isArray(outcome?.pending)
+              ? outcome.pending.map(item => ({
+                url: item?.url ?? null,
+                reason: item?.reason ?? null,
+                plugin: item?.plugin ?? null,
+              }))
+              : [],
+            warnings: Array.isArray(outcome?.warnings) ? outcome.warnings : [],
+            facts: { ...snapshotHostFacts(cmd.sessionId), ownerStatusTransitions },
+          }
+        } else if (cmd.op === 'settings-roundtrip') {
+          const configEditor = ctx.reflect.get('configEditor')
+          if (configEditor === undefined) throw new Error('configEditor unavailable')
+          const agent = ctx.agents.get(cmd.sessionId)
+          if (agent === undefined) throw new Error(`held agent ${String(cmd.sessionId)} not found`)
+          const readPromptStyle = async () => {
+            const promptSvc = ctx.reflect.get('systemPrompt')
+            const assembled = await promptSvc?.assemble?.({ scope: agent })
+            const text = typeof assembled === 'string'
+              ? assembled
+              : typeof assembled?.system === 'string'
+                ? assembled.system
+                : JSON.stringify(assembled ?? '')
+            const match = /# Response style:\s*([^\n"]+)/u.exec(text)
+            return match ? match[1].trim() : null
+          }
+          const applyStyle = async (targetStyle) => {
+            const entries = configEditor.entries()
+            const prefEntry = entries.find(e => e.options?.id === 'pi-tui-preferences')
+            if (prefEntry === undefined) throw new Error('pi-tui-preferences entry not found in configEditor')
+            await configEditor.edit(prefEntry, current => ({
+              ...(current && typeof current === 'object' ? current : {}),
+              responseStyle: targetStyle,
+            }))
+            const afterEntries = configEditor.entries()
+            const readback = afterEntries.find(e => e.options?.id === 'pi-tui-preferences')?.options?.config?.responseStyle ?? null
+            const live = ctx.reflect.get('piTuiPreferences')?.responseStyle?.get?.() ?? null
+            const assembledStyle = await readPromptStyle()
+            return {
+              targetStyle,
+              readback,
+              live,
+              assembledStyle,
+              providerId: objId(ctx.reflect.get('piTuiPreferences')),
+            }
+          }
+          const stepB = await applyStyle('explanatory')
+          const stepA = await applyStyle('concise')
+          result = { stepB, stepA }
+        }
+        writeFileSync(
+          join(root, `hmr-cmd-result-${String(cmd.id)}.json`),
+          JSON.stringify({ ok: true, id: cmd.id, result }),
+          { mode: 0o600 },
+        )
+      } catch (error) {
+        writeFileSync(
+          join(root, `hmr-cmd-result-error.json`),
+          JSON.stringify({ ok: false, error: String(error?.message ?? error) }),
+          { mode: 0o600 },
+        )
+      } finally {
+        processing = false
+      }
+    }, 50)
+    timer.unref?.()
+    ctx.effect(() => () => clearInterval(timer), 'active-profile-upgrade-cmd-poller')
   }
 }

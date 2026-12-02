@@ -4459,6 +4459,103 @@ async function handleUpgradeInstallNewProfileForReload() {
   return facts
 }
 
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
+
+async function handleUpgradeInstallNewProfileWhileActive(message) {
+  if (scene?.kind !== 'upgrade') throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: no upgrade scene')
+  if (nativeRuntime !== undefined) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: a native Scene installs Profiles through installManagedProfile')
+  }
+  if (scene.liveUpgradeInstalled === true) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: pair.new was already installed while active')
+  }
+  const handle = activeHost
+  if (handle === undefined || handle.hostId !== message?.hostId) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: unknown or inactive Host')
+  }
+  if (handle.source !== 'profile' || handle.generation !== 1 || handle.scenario !== 'active-profile-upgrade') {
+    throw new Error(
+      `UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: requires generation-1 profile Host running active-profile-upgrade (got source=${String(handle.source)} gen=${String(handle.generation)} scenario=${String(handle.scenario)})`,
+    )
+  }
+  if (scene.profileInstall?.version !== scene.pair.old.version) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: profile is not on pair.old before live install')
+  }
+  assertSplitUpgradePairStillQualified(scene.pair)
+  assertLifecycleOpen('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE')
+  // Require an observed held Turn that has not been released before installing.
+  const eventsPath = join(handle.workRoot, 'events.jsonl')
+  if (!existsSync(eventsPath)) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: no C1 event log exists for the active Host')
+  }
+  const c1Events = readFileSync(eventsPath, 'utf8')
+    .split('\n')
+    .filter(line => line.trim() !== '')
+    .map(line => JSON.parse(line))
+  const heldEvent = c1Events.find(event => event.kind === 'long-turn-held')
+  if (heldEvent === undefined) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: no held Turn observed before live install')
+  }
+  const releasedAlready = c1Events.some(
+    event => event.kind === 'long-turn-released' && event.sessionId === heldEvent.sessionId,
+  )
+  if (releasedAlready) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: held Turn already released before live install')
+  }
+  const hostPidBefore = handle.child.pid
+  const pgidBefore = hostPgid(handle)
+  if (!pidAlive(hostPidBefore) || !processGroupAlive(pgidBefore)) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: active Host is not alive before live install')
+  }
+  const statusBefore = await queryHostStatus(handle)
+  const identityBefore = safeIdentity(statusBefore.localHost)
+  const rootOwnerBefore = statusBefore.rootRuntimeOwner
+  if (rootOwnerBefore?.state !== 'active' || typeof rootOwnerBefore?.fiberUid !== 'number') {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: active Host has no verified rootRuntimeOwner before live install')
+  }
+  const oldRealpath = realpathSync(scene.installation.profilePackage)
+  const oldOwnerSha = sha256File(join(oldRealpath, 'dist', 'host-runtime-owner.mjs'))
+  const oldPrefsSha = sha256File(join(oldRealpath, 'dist', 'preferences.mjs'))
+  const facts = await installProfilePackage(scene.pair.new.path)
+  if (handle.exited || handle.child.exitCode !== null || handle.child.signalCode !== null
+    || !pidAlive(hostPidBefore) || !processGroupAlive(pgidBefore)) {
+    throw new Error('UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: active Host exited during live profile install')
+  }
+  const statusAfter = await queryHostStatus(handle)
+  assertIdentityKept(safeIdentity(statusAfter.localHost), identityBefore, 'UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE')
+  if (statusAfter.rootRuntimeOwner?.state !== 'active' || statusAfter.rootRuntimeOwner?.fiberUid !== rootOwnerBefore.fiberUid) {
+    throw new Error(
+      `UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: rootRuntimeOwner changed during live install (${JSON.stringify(rootOwnerBefore)} -> ${JSON.stringify(statusAfter.rootRuntimeOwner)})`,
+    )
+  }
+  const newRealpath = realpathSync(scene.installation.profilePackage)
+  const newOwnerSha = sha256File(join(newRealpath, 'dist', 'host-runtime-owner.mjs'))
+  const newPrefsSha = sha256File(join(newRealpath, 'dist', 'preferences.mjs'))
+  const ownerBytesChanged = newOwnerSha !== oldOwnerSha
+  const preferencesBytesChanged = newPrefsSha !== oldPrefsSha
+  if (!ownerBytesChanged || !preferencesBytesChanged) {
+    throw new Error(
+      `UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE: expected changed installed owner and preferences bytes (ownerChanged=${String(ownerBytesChanged)}, prefsChanged=${String(preferencesBytesChanged)})`,
+    )
+  }
+  scene.profileInstall = facts
+  scene.liveUpgradeInstalled = true
+  const result = {
+    ...facts,
+    oldRealpath,
+    newRealpath,
+    ownerBytesChanged,
+    preferencesBytesChanged,
+  }
+  writeReceipt({
+    profile: { ...(receipt.profile ?? {}), newWhileActive: result },
+    phase: 'NEW_PROFILE_INSTALLED_WHILE_ACTIVE',
+  })
+  return result
+}
+
 async function handleUpgradeActivateNewProfileAfterStop() {
   if (scene?.kind !== 'upgrade') throw new Error('UPGRADE_ACTIVATE_NEW_PROFILE_AFTER_STOP: no upgrade scene')
   if (nativeRuntime !== undefined) {
@@ -5993,8 +6090,15 @@ async function handleStartHost(message) {
       SPLIT_PROCESS_EXTRA_PATCH: scene.c1Work.patchPath,
       C1_SCENARIO: message.scenario,
       C1_WORK_ROOT: workRoot,
-      ...(scene.kind === 'upgrade' && message.scenario === 'long-turn'
+      ...(scene.kind === 'upgrade' && (message.scenario === 'long-turn' || message.scenario === 'active-profile-upgrade')
         ? { C1_HOLD_LONG_TURN: join(workRoot, 'long-turn.release') }
+        : {}),
+      ...(scene.kind === 'upgrade' && message.scenario === 'active-profile-upgrade'
+        ? {
+          C1_HOLD_JOB: join(workRoot, 'job.release'),
+          C1_HOLD_CHILD: join(workRoot, 'child.release'),
+          C1_HMR_CONTROL_LOG: join(workRoot, 'hmr-control.jsonl'),
+        }
         : {}),
       DSH_PI_TUI_ENTRY_RECORDS: '1',
       SPLIT_PROCESS_DSH_ANCHOR: scene.installation.anchor,
@@ -6960,7 +7064,7 @@ async function handleUpgradeReleaseHeldTurn(message) {
     throw new Error('UPGRADE_RELEASE_HELD_TURN: Host OS process or process group is not alive')
   }
   const releasePath = join(handle.workRoot, 'long-turn.release')
-  if (handle.scenario !== 'long-turn' || !existsSync(join(handle.workRoot, 'events.jsonl'))) {
+  if ((handle.scenario !== 'long-turn' && handle.scenario !== 'active-profile-upgrade') || !existsSync(join(handle.workRoot, 'events.jsonl'))) {
     throw new Error('UPGRADE_RELEASE_HELD_TURN: the active Host is not the long-turn generation')
   }
   const status = await queryHostStatus(handle)
@@ -14534,7 +14638,7 @@ async function validateHostAttemptTerminal(handle, exit) {
   expect(failure.services?.piTuiHostReady !== true, 'a refused Host startup published piTuiHostReady')
   const errorText = String(failure.error ?? '')
   if (mode === 'host-runtime-disabled') {
-    expect(/expected exactly one active piTuiHostRuntime owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
+    expect(/expected exactly one active piTuiHostRuntimeConfig owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
   } else if (mode === 'tui-row-enabled') {
     expect(/forbidden TUI\/Client-UI rows are (?:active|not disabled): tui-app/u.test(errorText), 'the real product failure did not match its declared startup class')
   } else if (mode === 'connection-disabled') {
@@ -14548,10 +14652,10 @@ async function validateHostAttemptTerminal(handle, exit) {
     expect(/expected exactly one active deepseekAccount owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
     expect(failure.services?.deepseekAccount !== true, 'the refused Host reported a live deepseekAccount service')
   } else if (mode === 'host-runtime-absent') {
-    expect(/expected exactly one active piTuiHostRuntime owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-    const markers = entryStderrMarkers(handle)
-    expect(markers.loaderImportFailed && markers.moduleNotFound,
-      'the real Loader module-absence markers are missing from the Host stderr')
+    expect(failure.phase === 'after-boot', `expected an after-boot failure, got ${String(failure.phase)}`)
+    expect(/ERR_MODULE_NOT_FOUND|Cannot find module|host-runtime-owner\.mjs/u.test(errorText), 'the real product failure did not match its declared startup class')
+    expect(cleanupCompleted.length === 1, 'the missing root runtime owner artifact did not produce one completed cleanup')
+    expect(cleanupFailures.length === 0, 'the missing root runtime owner artifact reported an unexpected cleanup failure')
   } else if (mode === 'host-bootstrap-absent') {
     expect(failure.phase === 'after-boot', `expected an after-boot failure, got ${String(failure.phase)}`)
     expect(cleanupCompleted.length === 1, 'the missing bootstrap chunk did not produce one completed cleanup')
@@ -15183,7 +15287,7 @@ async function handleSetInstallationFault(message) {
   }
   if (fault === 'host-runtime-absent') {
     await assertNoLiveMutationConsumers({ allowStableHost: false, label: 'SET_INSTALLATION_FAULT host-runtime-absent' })
-    const artifact = join(packageRoot, 'dist', 'host-runtime.mjs')
+    const artifact = join(packageRoot, 'dist', 'host-runtime-owner.mjs')
     const absent = `${artifact}.artifact-absent`
     const packageScopeBarrier = join(installation.dshHome, 'package.json')
     const barrierBody = '{"name":"dsh-split-process-package-scope-barrier","private":true}\n'
@@ -15194,9 +15298,8 @@ async function handleSetInstallationFault(message) {
         throw new Error('SET_INSTALLATION_FAULT: an enclosing profiles manifest carries the candidate package name')
       }
     }
-    const profileRequire = createRequire(join(installation.profileDir, 'package.json'))
-    if (profileRequire.resolve('@xmoon76/dsh-pi-tui/host-runtime') !== realpathSync(artifact)) {
-      throw new Error('SET_INSTALLATION_FAULT: the profile copy is not the normal resolvable Host Runtime artifact')
+    if (!existsSync(artifact) || realpathSync(artifact) !== join(packageRoot, 'dist', 'host-runtime-owner.mjs')) {
+      throw new Error('SET_INSTALLATION_FAULT: the profile copy does not contain the exact root-owned Host Runtime artifact')
     }
     const ancestorCopies = []
     for (let directory = dirname(installation.profileDir); ; directory = dirname(directory)) {
@@ -15239,14 +15342,8 @@ async function handleSetInstallationFault(message) {
       atomicReplaceFile(packageScopeBarrier, Buffer.from(barrierBody), 0o600, 'install barrier write')
       renameSync(artifact, absent)
       mutation.artifactRenamed = true
-      let resolutionError
-      try {
-        profileRequire.resolve('@xmoon76/dsh-pi-tui/host-runtime')
-      } catch (error) {
-        resolutionError = error
-      }
-      if (resolutionError === undefined) {
-        throw new Error('SET_INSTALLATION_FAULT: the renamed artifact is still resolvable from the profile anchor')
+      if (existsSync(artifact)) {
+        throw new Error('SET_INSTALLATION_FAULT: the renamed root-owned Host Runtime artifact still exists on disk')
       }
       writeReceipt({ installationMutation: { fault, target: artifact, recordedAt: now() } })
       appendNote('installation-mutation-committed', { fault, target: artifact, candidateSha256: processCandidate.candidateSha256 })
@@ -15932,6 +16029,11 @@ async function dispatch(message) {
       }
       case 'UPGRADE_INSTALL_NEW_PROFILE_FOR_RELOAD': {
         const payload = await handleUpgradeInstallNewProfileForReload()
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE': {
+        const payload = await handleUpgradeInstallNewProfileWhileActive(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }

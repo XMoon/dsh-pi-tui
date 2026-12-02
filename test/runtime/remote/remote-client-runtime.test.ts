@@ -54,7 +54,7 @@ import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { JobId, type JobHandle } from '@deepseek-ai/dsh-jobs'
 import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import * as piTuiHostRuntime from '../../../src/app/host/pi-tui-host-runtime.ts'
+import * as piTuiHostRuntimeOwner from '../../../src/app/host/pi-tui-host-runtime-owner.ts'
 import { PreferencesConfig as CanonicalPreferencesConfig } from '../../../src/app/config/schema.ts'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import * as performanceHost from '../../../src/app/host/performance-host.ts'
@@ -230,7 +230,7 @@ async function createHostFixture(
     await ctx.plugin(WorkspaceRegistry)
     await ctx.plugin(SkillRegistry)
     ctx.provide('piTuiPreferences', CanonicalPreferencesConfig({} as never))
-    await ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    await ctx.plugin(piTuiHostRuntimeOwner)
     await ctx.plugin(performanceHost)
     // The rc.2 credentials service ships one concrete provider whose
     // declaration is `abstract`; construct it inside the plugin fiber the way

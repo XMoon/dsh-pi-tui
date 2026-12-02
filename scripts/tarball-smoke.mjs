@@ -555,16 +555,19 @@ function main() {
     check('types dist/acp-preferences.d.mts', has('dist/acp-preferences.d.mts'))
     check('exports entry dist/host-runtime.mjs', has('dist/host-runtime.mjs'))
     check('types dist/host-runtime.d.mts', has('dist/host-runtime.d.mts'))
+    check('internal root-owned Host Runtime artifact dist/host-runtime-owner.mjs', has('dist/host-runtime-owner.mjs'))
     check('exports entry dist/preferences.mjs', has('dist/preferences.mjs'))
     check('types dist/preferences.d.mts', has('dist/preferences.d.mts'))
-    // M4-B2-HF: ONE Loader subpath for the built-in Host composition. The two
-    // private business services must never become installable business
-    // subpaths of their own.
-    check('host-runtime is the only new Loader subpath',
+    // M4-B2-HF: ONE Loader subpath for the legacy Host config carrier. The
+    // internal root-owned runtime and private business services must never
+    // become public package subpaths or bins.
+    check('host-runtime is the only Host Runtime Loader subpath and host-runtime-owner is internal',
       pkg.exports?.['./host-runtime'] !== undefined
+        && pkg.exports?.['./host-runtime-owner'] === undefined
         && pkg.exports?.['./file-reference-host'] === undefined
-        && pkg.exports?.['./terminal-progress-host'] === undefined,
-      `exports=${Object.keys(pkg.exports ?? {}).join(',')}`)
+        && pkg.exports?.['./terminal-progress-host'] === undefined
+        && pkg.bin === undefined,
+      `exports=${Object.keys(pkg.exports ?? {}).join(',')} bin=${JSON.stringify(pkg.bin)}`)
     check('the generated Web roster layer is packaged',
       has('generated/web-access/cordis.patch.yml'),
       'the generated bundle layer must ship or the installed Web rows disappear')
@@ -732,13 +735,18 @@ function main() {
       // `app/host/extension-config-carrier` is the R8-E PR-1 trusted Config-only
       // carrier row, exposed as the flat `./extension-config` subpath.
       const isRoot = name === 'dist/index.d.mts'
+      const isInternalHostOwner = name === 'dist/host-runtime-owner.d.mts'
+      if (!isInternalHostOwner && /host-runtime-owner|pi-tui-host-runtime-owner/.test(text)) {
+        dtsLeaks.push(`${name}: references internal host-runtime-owner`)
+      }
       for (const line of lines) {
         const match = /\/\/#region\s+(\S+)/.exec(line)
         if (match) {
           const regionPath = match[1]
-          const allowed = /^src\/(app\/bootstrap\/profile|app\/config\/preferences|app\/config\/schema|app\/host\/acp-preferences|app\/host\/features\/file-reference|app\/host\/features\/terminal-progress|app\/host\/performance-host|app\/host\/pi-tui-host-runtime|app\/host\/extension-config-carrier|app\/host\/visual-tools|app\/host\/web-preferences|app\/remote-process\/daemon-launcher|app\/remote-process\/native-client|app\/session\/interrupt|app\/submission\/command-policy|app\/submission\/pending-input|app\/surface\/compaction-presentation|app\/surface\/pending-presentation|app\/surface\/task-presentation|app\/surface\/viewer-policy|builtins|client\/launcher\/profile|client\/media\/image\/types|commands|display-preset|domain\/catalog\/skill|domain\/catalog\/surface|domain\/command\/policy|domain\/communication\/policy|domain\/media\/types|domain\/shell\/danger|extension\/advanced|extension\/advanced-types|extension\/public-types|extension\/service|extension\/slot-map|extension\/unstable|extension\/unstable-types|extensions|index|runtime\/direct\/surface-catalog|runtime\/process\/diagnostics|startup)\.d\.ts$/.test(regionPath)
+          const allowed = /^src\/(app\/bootstrap\/profile|app\/config\/preferences|app\/config\/schema|app\/host\/acp-preferences|app\/host\/features\/file-reference|app\/host\/features\/terminal-progress|app\/host\/host-runtime-ready|app\/host\/performance-host|app\/host\/pi-tui-host-runtime|app\/host\/extension-config-carrier|app\/host\/visual-tools|app\/host\/web-preferences|app\/remote-process\/daemon-launcher|app\/remote-process\/native-client|app\/session\/interrupt|app\/submission\/command-policy|app\/submission\/pending-input|app\/surface\/compaction-presentation|app\/surface\/pending-presentation|app\/surface\/task-presentation|app\/surface\/viewer-policy|builtins|client\/launcher\/profile|client\/media\/image\/types|commands|display-preset|domain\/catalog\/skill|domain\/catalog\/surface|domain\/command\/policy|domain\/communication\/policy|domain\/media\/types|domain\/shell\/danger|extension\/advanced|extension\/advanced-types|extension\/public-types|extension\/service|extension\/slot-map|extension\/unstable|extension\/unstable-types|extensions|index|runtime\/direct\/surface-catalog|runtime\/process\/diagnostics|startup)\.d\.ts$/.test(regionPath)
           const rootAllowed = isRoot && /^src\/tui-app\.d\.ts$/.test(regionPath)
-          if (!allowed && !rootAllowed) dtsLeaks.push(`${name}: region ${regionPath}`)
+          const internalHostOwnerAllowed = isInternalHostOwner && /^src\/app\/host\/pi-tui-host-runtime-owner\.d\.ts$/.test(regionPath)
+          if (!allowed && !rootAllowed && !internalHostOwnerAllowed) dtsLeaks.push(`${name}: region ${regionPath}`)
         }
       }
       // (c) fork imports and fork module names anywhere.
@@ -957,13 +965,10 @@ console.log('installed Darwin native helper exposes the pinned five-function API
             + "if (typeof m[7].apply !== 'function') throw new Error('visual-tools apply');"
             + "if (!Array.isArray(m[7].inject)) throw new Error('visual-tools inject');"
             + "if (m[8].name !== 'pi-tui-host-runtime') throw new Error('host-runtime row');"
+            + "if (typeof m[8].Config !== 'function' && typeof m[8].Config !== 'object') throw new Error('host-runtime Config');"
             + "if (typeof m[8].apply !== 'function') throw new Error('host-runtime apply');"
-            // The built-in Host Runtime is a public entry, so the PACKED row must
-            // still export a valid dependency declaration. Its exact service set is
-            // a Host-composition fact owned by the Host composition/readiness tests,
-            // not by this packaging gate: a legitimate new inject must not force this
-            // historical list to be frozen here.
-            + "if (!Array.isArray(m[8].inject) || m[8].inject.length === 0 || m[8].inject.some(dep => typeof dep !== 'string' || dep === '') || new Set(m[8].inject).size !== m[8].inject.length) throw new Error('host-runtime inject');"
+            // Legacy Split Host config carrier: must carry no business inject.
+            + "if (m[8].inject !== undefined) throw new Error('host-runtime carrier must not declare business inject');"
             + "if (m[9].name !== 'pi-tui-web-preferences') throw new Error('web-preferences row');"
             + "if (typeof m[9].Config !== 'function' && typeof m[9].Config !== 'object') throw new Error('web-preferences Config');"
             + "if (typeof m[9].apply !== 'function') throw new Error('web-preferences apply');"

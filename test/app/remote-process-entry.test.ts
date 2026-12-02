@@ -114,7 +114,7 @@ test('the shared Host prerequisite gate names the first missing service', () => 
   assert.doesNotThrow(() => assertRemoteHostPrerequisites(ctx))
 })
 
-test('the Host audit fails closed when the Connection owner row is not active', () => {
+test('the Host audit fails closed when the Connection owner row is not active', async () => {
   const context = new Context()
   for (const service of REMOTE_HOST_PREREQUISITE_SERVICES) context.provide(service, {} as never)
   context.provide('connection', {} as never)
@@ -133,10 +133,16 @@ test('the Host audit fails closed when the Connection owner row is not active', 
     active('webserver', '@deepseek-ai/dsh-host-webserver'),
   ]
   context.provide('loader', { entries: () => entries, await: async () => {} } as never)
-  assert.throws(
-    () => collectHostEntryStatus(context, { profile: 'pi-tui' }),
-    /connection owner row, found 0/u,
-  )
+  const ownerPlugin = { name: 'pi-tui-host-runtime-owner', apply() {} }
+  const ownerFiber = await context.root.plugin(ownerPlugin)
+  try {
+    assert.throws(
+      () => collectHostEntryStatus(context, { profile: 'pi-tui' }, { fiber: ownerFiber, plugin: ownerPlugin }),
+      /connection owner row, found 0/u,
+    )
+  } finally {
+    await context.fiber.dispose()
+  }
 })
 
 test('the Client-only subtree mounts on a plain Client Context and reports not-connected', async () => {

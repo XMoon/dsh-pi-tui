@@ -12,9 +12,11 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, symbols } from '@deepseek-ai/cordis'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import * as piTuiHostRuntime from '../../src/app/host/pi-tui-host-runtime.ts'
+import * as piTuiHostRuntimeOwner from '../../src/app/host/pi-tui-host-runtime-owner.ts'
+import { PI_TUI_HOST_READY_SERVICE } from '../../src/app/host/host-runtime-ready.ts'
 import { PreferencesConfig as CanonicalPreferencesConfig } from '../../src/app/config/schema.ts'
 import {
   PI_TUI_FILE_REFERENCES_NAMESPACE,
@@ -102,7 +104,7 @@ function bindingOf(ctx: Context, serviceKey: string): PrivateBindingLike {
 
 test('one contribution registers every private service and publishes readiness last', async () => {
   const ctx = await hostContext()
-  const fiber = ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+  const fiber = ctx.plugin(piTuiHostRuntimeOwner)
   await fiber
   assert.equal(fiber.state, FIBER_ACTIVE, 'the runtime fiber must be active after apply')
   assert.ok(ctx.reflect.get(piTuiHostRuntime.PI_TUI_HOST_READY_SERVICE) !== undefined,
@@ -182,7 +184,7 @@ test('one contribution registers every private service and publishes readiness l
 
 test('disposing the ONE built-in fiber withdraws every service, the contribution and live watchers', async () => {
   const ctx = await hostContext()
-  const fiber = ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+  const fiber = ctx.plugin(piTuiHostRuntimeOwner)
   await fiber
   const terminalProgress = ctx.reflect.get('piTuiTerminalProgress') as {
     watch(sessionId: string, signal: AbortSignal): AsyncGenerator<PiTuiTerminalProgressFrame>
@@ -229,7 +231,7 @@ test('disposing the ONE built-in fiber withdraws every service, the contribution
 
 test('a Host without the optional sandbox services still becomes Ready (M6-1 F8 per-call resolution)', async () => {
   const ctx = await hostContext({ sandboxPolicy: false, sandbox: false })
-  const fiber = ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+  const fiber = ctx.plugin(piTuiHostRuntimeOwner)
   await fiber
   assert.equal(ctx.reflect.get(piTuiHostRuntime.PI_TUI_HOST_READY_SERVICE) !== undefined, true,
     'piTuiHostReady must exist without the optional sandbox services')
@@ -241,17 +243,110 @@ test('a Host without the optional sandbox services still becomes Ready (M6-1 F8 
 })
 
 test('every required Host inject keeps the fiber from completing when missing', async () => {
-  for (const missing of ['piTuiPreferences', 'typert', 'agents', 'fileReferences', 'workingDirectory', 'sessions', 'subprocess', 'workspaceRegistry', 'skills', 'agentPresets'] as const) {
+  for (const missing of ['typert', 'agents', 'fileReferences', 'workingDirectory', 'sessions', 'subprocess', 'workspaceRegistry', 'skills', 'agentPresets'] as const) {
     const ctx = await hostContext({ [missing]: false })
-    const fiber = ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    const fiber = ctx.plugin(piTuiHostRuntimeOwner)
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.notEqual(fiber.state, FIBER_ACTIVE,
       `the runtime must not complete without "${missing}"`)
-    assert.equal(ctx.reflect.get(piTuiHostRuntime.PI_TUI_HOST_READY_SERVICE), undefined,
+    assert.equal(ctx.reflect.get(PI_TUI_HOST_READY_SERVICE), undefined,
       `piTuiHostReady must not exist without "${missing}"`)
     await fiber.dispose()
     await ctx.fiber.dispose()
   }
+})
+
+test('missing canonical preferences rejects owner mount without publishing readiness', async () => {
+  const ctx = await hostContext({ piTuiPreferences: false })
+  await assert.rejects(
+    Promise.resolve(ctx.plugin(piTuiHostRuntimeOwner)),
+    /canonical "pi-tui-preferences" preferences are missing/u,
+  )
+  assert.equal(ctx.reflect.get(PI_TUI_HOST_READY_SERVICE), undefined)
+  assert.equal(ctx.typert.local.get('piTuiFileReferences/list'), undefined)
+  await ctx.fiber.dispose()
+})
+
+test('replacing the canonical preferences provider keeps the root owner and private services alive', async () => {
+  const ctx = await hostContext({ piTuiPreferences: false })
+  const firstPrefsFiber = ctx.plugin(childCtx => {
+    childCtx.provide('piTuiPreferences', CanonicalPreferencesConfig({
+      localShellSandbox: 'bypass',
+      responseStyle: 'concise',
+    } as never))
+  })
+  await firstPrefsFiber
+
+  const ownerFiber = await ctx.root.plugin(piTuiHostRuntimeOwner)
+  const initialUid = ownerFiber.uid
+  const initialRuntime = ctx.root.registry.get(piTuiHostRuntimeOwner)
+  assert.ok(initialRuntime !== undefined)
+  const initialFibers = [...initialRuntime.fibers]
+  assert.equal(initialFibers.length, 1)
+  assert.equal(initialFibers[0] === ownerFiber, true)
+  const unwrap = (service: unknown): unknown =>
+    (service as { readonly [symbols.original]?: unknown } | undefined)?.[symbols.original] ?? service
+  const initialShellService = unwrap(ctx.reflect.get('piTuiHostUserShell'))
+  const initialProgressService = unwrap(ctx.reflect.get('piTuiTerminalProgress'))
+
+  let statusTransitions = 0
+  ctx.on('internal/status', fiber => {
+    if (fiber === ownerFiber) statusTransitions += 1
+  })
+
+  // Dispose old canonical provider and mount replacement provider.
+  await firstPrefsFiber.dispose()
+  assert.equal(ownerFiber.state, FIBER_ACTIVE, 'disposing canonical preferences must not tear down the root owner')
+  assert.equal(ownerFiber.uid, initialUid)
+  assert.equal(statusTransitions, 0)
+
+  const secondPrefsFiber = ctx.plugin(childCtx => {
+    childCtx.provide('piTuiPreferences', CanonicalPreferencesConfig({
+      localShellSandbox: 'sandbox',
+      responseStyle: 'explanatory',
+    } as never))
+  })
+  await secondPrefsFiber
+
+  assert.equal(ownerFiber.state, FIBER_ACTIVE)
+  assert.equal(ownerFiber.uid, initialUid)
+  assert.equal(statusTransitions, 0)
+  assert.equal(unwrap(ctx.reflect.get('piTuiHostUserShell')) === initialShellService, true)
+  assert.equal(unwrap(ctx.reflect.get('piTuiTerminalProgress')) === initialProgressService, true)
+  const runtimeAfter = ctx.root.registry.get(piTuiHostRuntimeOwner)
+  assert.ok(runtimeAfter !== undefined)
+  const fibersAfter = [...runtimeAfter.fibers]
+  assert.equal(fibersAfter.length, 1)
+  assert.equal(fibersAfter[0] === ownerFiber, true)
+  const livePrefs = ctx.reflect.get('piTuiPreferences') as {
+    readonly localShellSandbox: { get(): string }
+    readonly responseStyle: { get(): string }
+  }
+  assert.equal(livePrefs.localShellSandbox.get(), 'sandbox')
+  assert.equal(livePrefs.responseStyle.get(), 'explanatory')
+
+  await ctx.fiber.dispose()
+})
+
+test('legacy config carrier mounts without private services, Typert contribution, or readiness marker', async () => {
+  const ctx = await hostContext()
+  const configured: Array<{ options: unknown; fiber: unknown }> = []
+  ctx.provide('settings', {
+    configure(options: unknown, fiber: unknown) {
+      configured.push({ options, fiber })
+      return () => {}
+    },
+  })
+  const carrierFiber = await ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+  assert.equal(carrierFiber.state, FIBER_ACTIVE)
+  assert.equal(configured.length, 1)
+  assert.deepEqual(configured[0]!.options, { auto: false })
+  assert.equal(configured[0]!.fiber === carrierFiber, true)
+  assert.equal(ctx.reflect.get(PI_TUI_HOST_READY_SERVICE), undefined)
+  assert.equal(ctx.reflect.get('piTuiFileReferences'), undefined)
+  assert.equal(ctx.reflect.get('piTuiTerminalProgress'), undefined)
+  assert.equal(ctx.typert.local.get('piTuiFileReferences/list'), undefined)
+  await ctx.fiber.dispose()
 })
 
 test('a failing second service mount unwinds the first service and the contribution', async () => {
@@ -259,7 +354,7 @@ test('a failing second service mount unwinds the first service and the contribut
   // Pre-owning the terminal-progress service key makes the SECOND child mount
   // reject after the contribution and the file-reference service are live.
   ctx.provide('piTuiTerminalProgress', { preOwned: true })
-  const fiber = ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+  const fiber = ctx.plugin(piTuiHostRuntimeOwner)
   await assert.rejects(Promise.resolve(fiber), /has been registered|already registered/iu)
   assert.equal(ctx.reflect.get('piTuiFileReferences'), undefined,
     'the first child service must be withdrawn on failure')
@@ -272,7 +367,7 @@ test('a failing second service mount unwinds the first service and the contribut
 
 test('a Host without a Loader keeps readiness and reports the Web access row unusable', async () => {
   const ctx = await hostContext({ loader: false })
-  const fiber = ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+  const fiber = ctx.plugin(piTuiHostRuntimeOwner)
   await fiber
   assert.equal(fiber.state, FIBER_ACTIVE,
     'the built-in runtime must still mount without a Loader service')
@@ -288,7 +383,7 @@ test('a failing THIRD service mount unwinds the earlier services and the contrib
   // Pre-owning the Web access service key makes the THIRD child mount reject
   // after the contribution and both earlier services are live.
   ctx.provide('piTuiWebAccess', { preOwned: true })
-  const fiber = ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+  const fiber = ctx.plugin(piTuiHostRuntimeOwner)
   await assert.rejects(Promise.resolve(fiber), /has been registered|already registered/iu)
   assert.equal(ctx.reflect.get('piTuiFileReferences'), undefined,
     'the first child service must be withdrawn on the third mount failure')
@@ -307,7 +402,7 @@ test('a failing FIFTH service mount unwinds the earlier services and the contrib
   // every earlier service is live: readiness must never be published and the
   // whole private roster must be withdrawn.
   ctx.provide('piTuiSkills', { preOwned: true })
-  const fiber = ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+  const fiber = ctx.plugin(piTuiHostRuntimeOwner)
   await assert.rejects(Promise.resolve(fiber), /has been registered|already registered/iu)
   assert.equal(ctx.reflect.get('piTuiFileReferences'), undefined)
   assert.equal(ctx.reflect.get('piTuiTerminalProgress'), undefined)
@@ -321,14 +416,14 @@ test('a failing FIFTH service mount unwinds the earlier services and the contrib
 
 test('a second mount on the same Host is rejected; a separate Host owns its own contribution', async () => {
   const first = await hostContext()
-  await first.plugin(piTuiHostRuntime, { sessionId: '' } as never)
-  await assert.rejects(Promise.resolve(first.plugin(piTuiHostRuntime, { sessionId: '' } as never)), /already registered/iu,
+  await first.plugin(piTuiHostRuntimeOwner)
+  await assert.rejects(Promise.resolve(first.plugin(piTuiHostRuntimeOwner)), /already registered/iu,
     'the same Host must reject a duplicate package contribution')
   assert.ok(first.reflect.get(piTuiHostRuntime.PI_TUI_HOST_READY_SERVICE) !== undefined,
     'the rejection must not damage the live runtime')
 
   const second = await hostContext()
-  await second.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+  await second.plugin(piTuiHostRuntimeOwner)
   assert.ok(second.reflect.get(piTuiHostRuntime.PI_TUI_HOST_READY_SERVICE) !== undefined)
   const firstService = first.reflect.get('piTuiFileReferences') as object
   const secondService = second.reflect.get('piTuiFileReferences') as object

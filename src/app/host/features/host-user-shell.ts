@@ -67,7 +67,7 @@ export interface PiTuiHostUserShellHostDeps {
   readonly sandbox: () => SandboxServiceLike | undefined
   readonly subprocess: () => SubprocessServiceLike | undefined
   readonly pathCompletion: HostShellPathCompletionBridge
-  readonly shellPolicy: () => HostUserShellPolicy
+  readonly shellPolicy: () => HostUserShellPolicy | undefined
   /** The live official `ctx.shell` service on Windows; absent when the
    * composition has no official local shell capability. */
   readonly shell?: () => HostShellServiceLike | undefined
@@ -292,6 +292,9 @@ export class PiTuiHostUserShellService extends TypertRemoteService {
       return refused('scope-unavailable', 'the expected Host working directory does not match the live Session')
     }
     const hostPolicy = this.deps.shellPolicy()
+    if (hostPolicy === undefined) {
+      return refused('policy-unavailable', 'the Host shell policy is unavailable — nothing was executed')
+    }
     if (policy !== hostPolicy) {
       return refused('policy-unavailable', 'the requested shell policy does not match the current Host preference — refresh settings and retry')
     }
@@ -356,7 +359,11 @@ export class PiTuiHostUserShellService extends TypertRemoteService {
           if (!this.isSameIdentity(sessionId, exact) || this.effectiveCwd(exact.session) !== cwd) {
             throw new HostShellExecutionVeto('scope-unavailable', 'the Host Session or working directory changed during shell preparation')
           }
-          if (this.deps.shellPolicy() !== policy) {
+          const currentPolicy = this.deps.shellPolicy()
+          if (currentPolicy === undefined) {
+            throw new HostShellExecutionVeto('policy-unavailable', 'the Host shell policy became unavailable during preparation — nothing was executed')
+          }
+          if (currentPolicy !== policy) {
             throw new HostShellExecutionVeto('policy-unavailable', 'the Host shell policy changed during preparation — nothing was executed')
           }
         },

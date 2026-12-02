@@ -288,8 +288,12 @@ export async function runAuthenticatedLifecycle(context) {
       sessionController: 'split-host-session-controller',
       settingsController: 'split-host-settings-controller',
       sessionLogExport: 'split-host-session-log-download',
-      piTuiHostRuntime: 'split-host-pi-tui-runtime',
+      piTuiHostRuntimeConfig: 'split-host-pi-tui-runtime',
     }
+    assert(hostReady.rootRuntimeOwner?.state === 'active'
+      && typeof hostReady.rootRuntimeOwner?.fiberUid === 'number'
+      && hostReady.rootRuntimeOwner?.parentFiberUid === hostReady.rootFiberUid,
+    `T21 rootRuntimeOwner invalid: ${JSON.stringify(hostReady.rootRuntimeOwner)}`)
     for (const [owner, id] of Object.entries(t21Rows)) {
       const owners = hostReady.ownerEntries?.[owner]
       assert(Array.isArray(owners) && owners.length === 1 && owners[0] === id,
@@ -792,16 +796,19 @@ export async function runAuthenticatedLifecycle(context) {
     assert(hostAfterC1.rootFiberUid === hostReady.rootFiberUid, 'T10 Host root fiber identity changed')
     // T25: the Client that ran the probe exited; the same Host PID/instance and
     // the one built-in Host Runtime owner remain, and later Clients still attach.
-    const t25RuntimeOwners = hostAfterC1.ownerEntries?.piTuiHostRuntime
+    const t25RuntimeOwners = hostAfterC1.ownerEntries?.piTuiHostRuntimeConfig
     assert(Array.isArray(t25RuntimeOwners) && t25RuntimeOwners.length === 1
       && t25RuntimeOwners[0] === 'split-host-pi-tui-runtime',
-    `T25 the built-in Host Runtime owner changed after Client exit: ${JSON.stringify(t25RuntimeOwners)}`)
+    `T25 the Host Runtime carrier row changed after Client exit: ${JSON.stringify(t25RuntimeOwners)}`)
+    assert(hostAfterC1.rootRuntimeOwner?.state === 'active'
+      && hostAfterC1.rootRuntimeOwner?.fiberUid === hostReady.rootRuntimeOwner?.fiberUid,
+    `T25 the root-owned Host Runtime fiber changed after Client exit: ${JSON.stringify(hostAfterC1.rootRuntimeOwner)}`)
     assert(hostAfterC1.localHost.instanceId === hostReady.localHost.instanceId,
       'T25 the Host instance changed after Client exit')
     trace('t25-client-detach', {
       hostPid: hostAfterC1.localHost.hostPid,
       instanceId: hostAfterC1.localHost.instanceId,
-      hostRuntimeOwner: hostAfterC1.ownerEntries.piTuiHostRuntime,
+      hostRuntimeOwner: hostAfterC1.rootRuntimeOwner,
       hostAlive: alive(hostReady.pid),
     })
 

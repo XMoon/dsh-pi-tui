@@ -157,10 +157,12 @@ export async function runOfficialWebComposition(context) {
   }
   /** The Host authorities the Web composition must not duplicate. */
   const assertHostOwnersUnchanged = (ready, label) => {
-    for (const owner of ['connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController', 'sessionController', 'fileUpload', 'settingsController', 'typertGateway', 'jobController', 'piTuiHostRuntime', 'cordisInspectProviders']) {
+    for (const owner of ['connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController', 'sessionController', 'fileUpload', 'settingsController', 'typertGateway', 'jobController', 'piTuiHostRuntimeConfig', 'cordisInspectProviders']) {
       assert(ready.ownerEntries?.[owner]?.length === 1,
         `${label}: the ${owner} owner count is ${JSON.stringify(ready.ownerEntries?.[owner])}, expected exactly one`)
     }
+    assert(ready.rootRuntimeOwner?.state === 'active' && typeof ready.rootRuntimeOwner?.fiberUid === 'number',
+      `${label}: rootRuntimeOwner is not active (${JSON.stringify(ready.rootRuntimeOwner)})`)
     assert(ready.webServer?.host === '127.0.0.1' && typeof ready.webServer?.port === 'number' && ready.webServer.port > 0,
       `${label}: the ONE loopback listener is not a bound 127.0.0.1 port (${JSON.stringify(ready.webServer)})`)
   }

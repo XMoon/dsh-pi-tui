@@ -19,10 +19,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { HOST_ONLY_PATCH } from '../../src/app/remote-process/local-host-entry.ts'
 import {
   assertHostOnlyComposition,
+  assertHostRuntimeColdAdmission,
   collectHostEntryStatus,
+  verifyRootRuntimeOwner,
+  type RootRuntimeOwnerFacts,
 } from '../../src/app/remote-process/host-bootstrap.ts'
 import { REMOTE_HOST_PREREQUISITE_SERVICES } from '../../src/app/remote/host-prerequisites.ts'
-import { PI_TUI_HOST_READY_SERVICE } from '../../src/app/host/pi-tui-host-runtime.ts'
+import { PI_TUI_HOST_READY_SERVICE } from '../../src/app/host/host-runtime-ready.ts'
 import { PI_TUI_CREDENTIAL_RECORDS_NAMESPACE } from '../../src/runtime/remote/pi-tui-credential-records-contract.ts'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../../src/app/host/features/web-roster.ts'
 import { PI_TUI_SESSION_POLICY_NAMESPACE } from '../../src/runtime/remote/pi-tui-session-policy-contract.ts'
@@ -216,11 +219,10 @@ const HOST_EXECUTION_INJECT: ReadonlyArray<{ id: string; inject: readonly string
   { id: 'split-host-settings-controller', inject: ['typert'] },
   { id: 'split-host-session-log-download', inject: ['commands', 'connection'] },
   { id: 'split-host-cordis-inspect-providers', inject: ['cordisInspect', 'tools'] },
-  { id: 'split-host-pi-tui-runtime', inject: ['typert', 'agents', 'fileReferences', 'workingDirectory', 'sessions', 'subprocess', 'workspaceRegistry', 'skills', 'agentPresets'] },
 ]
 
 /**
- * Pin the exact dependency set of the thirteen Host execution rows. Shared by
+ * Pin the exact dependency set of the Host execution rows. Shared by
  * the positive assertion and its negative control so the control proves THIS
  * assertion group rejects a reintroduced `tuiStartup`, not a private copy.
  */
@@ -228,21 +230,17 @@ function assertHostExecutionInject(entries: readonly OverlayEntry[]): void {
   const rows = entries.flatMap(entry => entry.insert ?? [entry])
   const bundleRows = BUNDLE_ENTRIES.flatMap(entry => entry.insert ?? [entry])
   for (const { id, inject } of HOST_EXECUTION_INJECT) {
-    // The Host Runtime row is DECLARED by the bundle so the USER profile can own
-    // its config (the official ConfigEditor refuses an overlay-overridden row);
-    // the overlay only enables it. Every other row stays overlay-declared.
-    const isRuntime = id === 'split-host-pi-tui-runtime'
-    const owner = isRuntime ? bundleRows : rows
-    const matches = owner.filter(candidate => candidate.id === id)
-    assert.equal(matches.length, 1, `the ${isRuntime ? 'bundle' : 'overlay'} must own exactly one "${id}" row`)
+    const matches = rows.filter(candidate => candidate.id === id)
+    assert.equal(matches.length, 1, `the overlay must own exactly one "${id}" row`)
     assert.deepEqual(matches[0].inject, inject, `the "${id}" row inject mismatch`)
     assert.equal(matches[0].inject?.includes('tuiStartup'), false,
       `the "${id}" row must not depend on the mutable tuiStartup provider`)
-    if (isRuntime) {
-      assert.equal(rows.every(candidate => candidate.id !== id || candidate.name === undefined),
-        true, 'the overlay must only enable the bundle-declared Host Runtime row')
-    }
   }
+  const runtimeMatches = bundleRows.filter(candidate => candidate.id === 'split-host-pi-tui-runtime')
+  assert.equal(runtimeMatches.length, 1, 'the bundle must own exactly one "split-host-pi-tui-runtime" carrier row')
+  assert.equal(runtimeMatches[0].inject, undefined, 'the legacy config carrier must not declare business inject')
+  assert.equal(rows.every(candidate => candidate.id !== 'split-host-pi-tui-runtime' || candidate.name === undefined),
+    true, 'the overlay must only enable the bundle-declared Host Runtime config carrier row')
   // The existing bundle rows are overridden in place; inserting them again would
   // create a second service owner instead of retuning the production row. The
   // official session-stats row keeps its own bundle declaration and only
@@ -269,7 +267,7 @@ const FOUNDATION_ROWS: ReadonlyArray<{ owner: string; id: string; name: string }
   { owner: 'settingsController', id: 'split-host-settings-controller', name: '@deepseek-ai/dsh-api-settings-controller' },
   { owner: 'sessionLogExport', id: 'split-host-session-log-download', name: '@deepseek-ai/dsh-session-log-export' },
   { owner: 'cordisInspectProviders', id: 'split-host-cordis-inspect-providers', name: '@deepseek-ai/dsh-tool-cordis/host' },
-  { owner: 'piTuiHostRuntime', id: 'split-host-pi-tui-runtime', name: '@xmoon76/dsh-pi-tui/host-runtime' },
+  { owner: 'piTuiHostRuntimeConfig', id: 'split-host-pi-tui-runtime', name: '@xmoon76/dsh-pi-tui/host-runtime' },
 ]
 
 test('the shared deliverable guidance is inherited by Direct and Split without Web coupling', () => {
@@ -1098,12 +1096,34 @@ function hostContext(rows: FixtureRow[], overrides: Record<string, unknown> = {}
   services.set(PI_TUI_DEFAULT_MODEL_NAMESPACE, {})
   services.set(PI_TUI_HOST_READY_SERVICE, {})
   services.set('piTuiPerformanceReady', {})
+  services.set('piTuiPreferences', {})
   for (const [name, value] of Object.entries(overrides)) services.set(name, value)
-  return {
+  const rootFiber = { uid: 1 }
+  const ownerPlugin = { name: 'pi-tui-host-runtime-owner', apply() {} }
+  const ownerFiber = { state: 2, uid: 99, parent: { fiber: rootFiber } }
+  const registry = new Map<unknown, { callback: unknown; fibers: unknown[] }>([
+    [ownerPlugin, { callback: ownerPlugin.apply, fibers: [ownerFiber] }],
+  ])
+  const ctx = {
     reflect: { get: (name: string) => services.get(name) },
     loader: { entries: () => rows, await: async () => undefined },
-    fiber: { uid: 1 },
-  } as unknown as Context
+    fiber: rootFiber,
+    root: { fiber: rootFiber, registry },
+    __defaultRootOwner: { fiber: ownerFiber, plugin: ownerPlugin } as RootRuntimeOwnerFacts,
+  }
+  return ctx as unknown as Context
+}
+
+function defaultRootOwnerOf(ctx: Context): RootRuntimeOwnerFacts {
+  return (ctx as unknown as { readonly __defaultRootOwner: RootRuntimeOwnerFacts }).__defaultRootOwner
+}
+
+function collectStatus(
+  ctx: Context,
+  identity: { readonly profile: string; readonly processStartIdentity?: string } = { profile: 'pi-tui' },
+  rootOwner: RootRuntimeOwnerFacts = defaultRootOwnerOf(ctx),
+) {
+  return collectHostEntryStatus(ctx, identity, rootOwner)
 }
 
 test('the Host Cordis inspect registry must expose the four Host providers exactly once', () => {
@@ -1111,11 +1131,11 @@ test('the Host Cordis inspect registry must expose the four Host providers exact
   assert.ok(providerRow !== undefined, 'the inspect provider owner row must be part of the foundation rows')
   // Positive control: the row is ACTIVE and the live registry publishes all
   // four first-party Host providers exactly once.
-  const status = collectHostEntryStatus(hostContext(baselineRows()), { profile: 'pi-tui' })
+  const status = collectStatus(hostContext(baselineRows()), { profile: 'pi-tui' })
   assert.deepEqual(status.ownerEntries.cordisInspectProviders, ['split-host-cordis-inspect-providers'])
   // A missing provider is not a degraded Ready.
   assert.throws(
-    () => collectHostEntryStatus(hostContext(baselineRows(), {
+    () => collectStatus(hostContext(baselineRows(), {
       cordisInspect: { list: () => ['Service', 'Event', 'Config'].map(id => ({ platform: 'host', id })) },
     }), { profile: 'pi-tui' }),
     /expected exactly one "Tool" Host Cordis inspect provider, found 0/u,
@@ -1123,7 +1143,7 @@ test('the Host Cordis inspect registry must expose the four Host providers exact
   // A duplicated provider id is the official registry's own failure mode and
   // must never be reported as Ready.
   assert.throws(
-    () => collectHostEntryStatus(hostContext(baselineRows(), {
+    () => collectStatus(hostContext(baselineRows(), {
       cordisInspect: {
         list: () => [
           { platform: 'host', id: 'Service' }, { platform: 'host', id: 'Event' },
@@ -1136,12 +1156,12 @@ test('the Host Cordis inspect registry must expose the four Host providers exact
   )
   // No registry at all is a Host composition failure, not a skipped check.
   assert.throws(
-    () => collectHostEntryStatus(hostContext(baselineRows(), { cordisInspect: undefined }), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(baselineRows(), { cordisInspect: undefined }), { profile: 'pi-tui' }),
     /official cordisInspect registry is not live/u,
   )
   // Client-plane providers do not satisfy the Host requirement.
   assert.throws(
-    () => collectHostEntryStatus(hostContext(baselineRows(), {
+    () => collectStatus(hostContext(baselineRows(), {
       cordisInspect: { list: () => ['Service', 'Event', 'Config', 'Tool'].map(id => ({ platform: 'client', id })) },
     }), { profile: 'pi-tui' }),
     /expected exactly one "Service" Host Cordis inspect provider, found 0/u,
@@ -1149,12 +1169,13 @@ test('the Host Cordis inspect registry must expose the four Host providers exact
 })
 
 test('the readiness audit passes only when every owner row and binding is real', () => {
-  const status = collectHostEntryStatus(hostContext(baselineRows()), { profile: 'pi-tui' })
+  const status = collectStatus(hostContext(baselineRows()), { profile: 'pi-tui' })
   assert.equal(status.phase, 'ready')
   assert.equal(status.sessionOpen, false, 'Host RPC readiness is not an open Client Session')
   assert.equal(status.terminalProgressWatches, 0, 'the Host reports no live terminal-progress watch')
   assert.equal(status.skillInvalidationWatches, 0, 'the Host reports no live private Skills subscription')
-  assert.deepEqual(status.ownerEntries.piTuiHostRuntime, ['split-host-pi-tui-runtime'])
+  assert.deepEqual(status.ownerEntries.piTuiHostRuntimeConfig, ['split-host-pi-tui-runtime'])
+  assert.deepEqual(status.rootRuntimeOwner, { fiberUid: 99, parentFiberUid: 1, state: 'active' })
   assert.deepEqual(status.ownerEntries.performance, ['pi-tui-performance-host'])
   assert.deepEqual(status.ownerEntries.visualTools, ['pi-tui-visual-tools'])
   // The ONE official Workspace registry and controller owners.
@@ -1174,7 +1195,7 @@ test('the readiness audit passes only when every owner row and binding is real',
   for (const { owner, id } of FOUNDATION_ROWS) {
     assert.deepEqual(status.ownerEntries[owner], [id], `${owner} owner row mismatch`)
   }
-  const webStatus = collectHostEntryStatus(hostContext(baselineRows(), {
+  const webStatus = collectStatus(hostContext(baselineRows(), {
     messageFeedback: {},
     pluginInventory: {},
     sessionReferenceResolver: {},
@@ -1191,22 +1212,22 @@ test('the Workspace owners fail the audit unless each official package is ACTIVE
     ? { ...candidate, fiber: { state: 0, uid: rowUid('workspace-controller') } }
     : candidate)
   assert.throws(
-    () => collectHostEntryStatus(hostContext(disabled), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(disabled), { profile: 'pi-tui' }),
     /expected exactly one active workspaceController owner row, found 0/u,
   )
   const absent = baselineRows().filter(candidate => candidate.options.id !== 'workspace-controller')
   assert.throws(
-    () => collectHostEntryStatus(hostContext(absent), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(absent), { profile: 'pi-tui' }),
     /expected exactly one active workspaceController owner row, found 0/u,
   )
   // Control 2: a readable service object is not a working Workspace API. A
   // missing or different Typert binding must fail the audit.
   assert.throws(
-    () => collectHostEntryStatus(hostContext(baselineRows(), { workspaceController: {} }), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(baselineRows(), { workspaceController: {} }), { profile: 'pi-tui' }),
     /workspaceController.*Typert binding|workspaceController\/workspace/u,
   )
   assert.throws(
-    () => collectHostEntryStatus(
+    () => collectStatus(
       hostContext(baselineRows(), { workspaceController: typertService('directoryPickerController', 'directoryPicker') }),
       { profile: 'pi-tui' },
     ),
@@ -1220,7 +1241,7 @@ test('the Workspace owners fail the audit unless each official package is ACTIVE
     fiber: { state: 2, uid: rowUid('split-host-workspace-controller') },
   })
   assert.throws(
-    () => collectHostEntryStatus(hostContext(imposter), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(imposter), { profile: 'pi-tui' }),
     /exactly one active workspaceController row for "@deepseek-ai\/dsh-api-workspace-controller" named "workspace-controller"/u,
   )
   // The same duplicate-package rule covers the Registry.
@@ -1229,13 +1250,13 @@ test('the Workspace owners fail the audit unless each official package is ACTIVE
     fiber: { state: 2, uid: rowUid('workspace-hidden') },
   })
   assert.throws(
-    () => collectHostEntryStatus(hostContext(duplicateRegistry), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(duplicateRegistry), { profile: 'pi-tui' }),
     /exactly one active workspaceRegistry row for "@deepseek-ai\/dsh-workspace" named "workspace"/u,
   )
   // A missing Registry row is a Host startup failure, not a degraded ready.
   const missingRegistry = baselineRows().filter(candidate => candidate.options.id !== 'workspace')
   assert.throws(
-    () => collectHostEntryStatus(hostContext(missingRegistry), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(missingRegistry), { profile: 'pi-tui' }),
     /expected exactly one active workspaceRegistry owner row, found 0/u,
   )
 })
@@ -1247,22 +1268,22 @@ test('the directory-browse backend fails Ready unless its official row and child
     ? { ...candidate, fiber: { state: 0, uid: rowUid('directory-picker') } }
     : candidate)
   assert.throws(
-    () => collectHostEntryStatus(hostContext(disabled), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(disabled), { profile: 'pi-tui' }),
     /expected exactly one active directoryPicker owner row, found 0/u,
   )
   const absent = baselineRows().filter(candidate => candidate.options.id !== 'directory-picker')
   assert.throws(
-    () => collectHostEntryStatus(hostContext(absent), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(absent), { profile: 'pi-tui' }),
     /expected exactly one active directoryPicker owner row, found 0/u,
   )
   // Control 2: the controller can be readable while its child Remote owner is
   // missing; `directoryPicker/list` has no Host handler in that state.
   assert.throws(
-    () => collectHostEntryStatus(hostContext(baselineRows(), { directoryPickerController: {} }), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(baselineRows(), { directoryPickerController: {} }), { profile: 'pi-tui' }),
     /directoryPickerController.*Typert binding/u,
   )
   assert.throws(
-    () => collectHostEntryStatus(
+    () => collectStatus(
       hostContext(baselineRows(), {
         directoryPickerController: typertService('directoryPickerController', 'workspace'),
       }),
@@ -1277,7 +1298,7 @@ test('the directory-browse backend fails Ready unless its official row and child
     fiber: { state: 2, uid: rowUid('split-host-directory-picker') },
   })
   assert.throws(
-    () => collectHostEntryStatus(hostContext(imposter), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(imposter), { profile: 'pi-tui' }),
     /exactly one active directoryPicker row for "@deepseek-ai\/dsh-host-directory-picker-browse" named "directory-picker"/u,
   )
 })
@@ -1288,20 +1309,20 @@ test('the Host account owner fails Ready without one exact package row and accou
     ? { ...candidate, fiber: { state: 0, uid: rowUid(id) } }
     : candidate)
   assert.throws(
-    () => collectHostEntryStatus(hostContext(disabled), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(disabled), { profile: 'pi-tui' }),
     /expected exactly one active deepseekAccount owner row, found 0/u,
   )
   const absent = baselineRows().filter(candidate => candidate.options.id !== id)
   assert.throws(
-    () => collectHostEntryStatus(hostContext(absent), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(absent), { profile: 'pi-tui' }),
     /expected exactly one active deepseekAccount owner row, found 0/u,
   )
   assert.throws(
-    () => collectHostEntryStatus(hostContext(baselineRows(), { deepseekAccount: {} }), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(baselineRows(), { deepseekAccount: {} }), { profile: 'pi-tui' }),
     /deepseekAccount.*Typert binding/u,
   )
   assert.throws(
-    () => collectHostEntryStatus(
+    () => collectStatus(
       hostContext(baselineRows(), { deepseekAccount: typertService('otherController', 'other') }),
       { profile: 'pi-tui' },
     ),
@@ -1312,13 +1333,13 @@ test('the Host account owner fails Ready without one exact package row and accou
     fiber: { state: 2, uid: rowUid('deepseek-account-copy') },
   })
   assert.throws(
-    () => collectHostEntryStatus(hostContext(duplicatePackage), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(duplicatePackage), { profile: 'pi-tui' }),
     /exactly one active deepseekAccount row for.*named "deepseek-account"/u,
   )
 })
 
 test('the Host status reports the live Loader fiber UID of each row and never invents one', () => {
-  const status = collectHostEntryStatus(hostContext(baselineRows()), { profile: 'pi-tui' })
+  const status = collectStatus(hostContext(baselineRows()), { profile: 'pi-tui' })
   const byId = new Map(status.entries.map(entry => [entry.id, entry]))
   // Positive: every ACTIVE row carries the UID of the live fiber object.
   for (const { id } of FOUNDATION_ROWS) {
@@ -1335,7 +1356,7 @@ test('the Host status reports the live Loader fiber UID of each row and never in
   const withoutUid = baselineRows().map(candidate => candidate.options.id === 'split-host-session-stats'
     ? { ...candidate, fiber: { state: 2 } }
     : candidate)
-  const degraded = collectHostEntryStatus(hostContext(withoutUid), { profile: 'pi-tui' })
+  const degraded = collectStatus(hostContext(withoutUid), { profile: 'pi-tui' })
   const missing = degraded.entries.find(entry => entry.id === 'split-host-session-stats')
   assert.equal(missing?.state, 'active')
   assert.equal(missing?.fiberUid, undefined,
@@ -1350,14 +1371,14 @@ test('a duplicated or inactive protected row still fails even with fiber UIDs pr
     fiber: { state: 2, uid: rowUid('split-host-turn-outline') + 500 },
   })
   assert.throws(
-    () => collectHostEntryStatus(hostContext(duplicated), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(duplicated), { profile: 'pi-tui' }),
     /expected exactly one active turnOutline owner row/u,
   )
   const inactive = baselineRows().map(candidate => candidate.options.id === 'split-host-settings-controller'
     ? { ...candidate, fiber: { state: 1, uid: rowUid('split-host-settings-controller') } }
     : candidate)
   assert.throws(
-    () => collectHostEntryStatus(hostContext(inactive), { profile: 'pi-tui' }),
+    () => collectStatus(hostContext(inactive), { profile: 'pi-tui' }),
     /expected exactly one active settingsController owner row/u,
   )
 })
@@ -1369,7 +1390,7 @@ test('the Host status reports live terminal-progress subscribers, not a cached f
     },
   })
   assert.equal(
-    collectHostEntryStatus(watched, { profile: 'pi-tui' }).terminalProgressWatches,
+    collectStatus(watched, { profile: 'pi-tui' }).terminalProgressWatches,
     2,
     'the status must count the actual subscribers in the Host service',
   )
@@ -1379,31 +1400,31 @@ test('a missing foundation row, a missing binding or a duplicate row fails the a
   for (const { owner, id } of FOUNDATION_ROWS) {
     const rows = baselineRows().filter(candidate => candidate.options.id !== id)
     assert.throws(
-      () => collectHostEntryStatus(hostContext(rows), { profile: 'pi-tui' }),
+      () => collectStatus(hostContext(rows), { profile: 'pi-tui' }),
       new RegExp(`expected exactly one active ${owner} owner row`, 'u'),
       `missing ${id} must fail the audit`,
     )
     // A second active copy of the same row must also fail the exactly-one rule.
     const duplicated = baselineRows().concat({ options: { id, name: 'duplicate' }, fiber: { state: 2 } })
     assert.throws(
-      () => collectHostEntryStatus(hostContext(duplicated), { profile: 'pi-tui' }),
+      () => collectStatus(hostContext(duplicated), { profile: 'pi-tui' }),
       new RegExp(`expected exactly one active ${owner} owner row`, 'u'),
     )
   }
 
   const missingBindingContext = hostContext(baselineRows(), { sessionController: {} })
   assert.throws(
-    () => collectHostEntryStatus(missingBindingContext, { profile: 'pi-tui' }),
+    () => collectStatus(missingBindingContext, { profile: 'pi-tui' }),
     /sessionController.*Typert binding/u,
   )
   const missingReady = hostContext(baselineRows(), { [PI_TUI_HOST_READY_SERVICE]: undefined })
   assert.throws(
-    () => collectHostEntryStatus(missingReady, { profile: 'pi-tui' }),
+    () => collectStatus(missingReady, { profile: 'pi-tui' }),
     /piTuiHostReady/u,
   )
   const missingPrivateService = hostContext(baselineRows(), { piTuiFileReferences: undefined })
   assert.throws(
-    () => collectHostEntryStatus(missingPrivateService, { profile: 'pi-tui' }),
+    () => collectStatus(missingPrivateService, { profile: 'pi-tui' }),
     /piTuiFileReferences/u,
     'a missing live private service must fail even when the readiness marker exists',
   )
@@ -1421,5 +1442,80 @@ test('an active forbidden TUI row or an enabled-but-absent one fails the declara
   assert.throws(
     () => assertHostOnlyComposition(hostContext(enabledButAbsent)),
     /not disabled/u,
+  )
+})
+
+test('cold admission rejects missing, disabled, or misnamed legacy config carrier or missing canonical preferences', () => {
+  assert.doesNotThrow(() => assertHostRuntimeColdAdmission(hostContext(baselineRows())))
+
+  const disabled = baselineRows().map(candidate =>
+    candidate.options.id === 'split-host-pi-tui-runtime'
+      ? { ...candidate, fiber: { state: 0, uid: rowUid('split-host-pi-tui-runtime') } }
+      : candidate)
+  assert.throws(
+    () => assertHostRuntimeColdAdmission(hostContext(disabled)),
+    /expected exactly one active piTuiHostRuntimeConfig owner row, found 0/u,
+  )
+
+  const missing = baselineRows().filter(candidate => candidate.options.id !== 'split-host-pi-tui-runtime')
+  assert.throws(
+    () => assertHostRuntimeColdAdmission(hostContext(missing)),
+    /expected exactly one active piTuiHostRuntimeConfig owner row, found 0/u,
+  )
+
+  const wrongName = baselineRows().map(candidate =>
+    candidate.options.id === 'split-host-pi-tui-runtime'
+      ? { ...candidate, options: { ...candidate.options, name: '@other/host-runtime' } }
+      : candidate)
+  assert.throws(
+    () => assertHostRuntimeColdAdmission(hostContext(wrongName)),
+    /expected exactly one active piTuiHostRuntimeConfig row for "@xmoon76\/dsh-pi-tui\/host-runtime"/u,
+  )
+
+  assert.throws(
+    () => assertHostRuntimeColdAdmission(hostContext(baselineRows(), { piTuiPreferences: undefined })),
+    /canonical "pi-tui-preferences" provider is not live/u,
+  )
+})
+
+test('root runtime owner verification rejects missing, inactive, wrong-parent, unregistered, or duplicated fibers', () => {
+  const ctx = hostContext(baselineRows())
+  const validOwner = defaultRootOwnerOf(ctx)
+  assert.deepEqual(verifyRootRuntimeOwner(ctx, validOwner), { fiberUid: 99, parentFiberUid: 1, state: 'active' })
+
+  assert.throws(
+    () => verifyRootRuntimeOwner(ctx, undefined as unknown as RootRuntimeOwnerFacts),
+    /fiber is missing/u,
+  )
+  assert.throws(
+    () => verifyRootRuntimeOwner(ctx, { ...validOwner, fiber: { ...validOwner.fiber, state: 1 } }),
+    /not active/u,
+  )
+  const rootFiber = (ctx as unknown as { readonly root: { readonly fiber: RootRuntimeOwnerFacts['fiber'] } }).root.fiber
+  assert.throws(
+    () => verifyRootRuntimeOwner(ctx, { ...validOwner, fiber: { ...rootFiber, state: 2 } as unknown as RootRuntimeOwnerFacts['fiber'] }),
+    /direct child|root fiber itself/u,
+  )
+  assert.throws(
+    () => verifyRootRuntimeOwner(ctx, { ...validOwner, fiber: { state: 2, uid: 99, parent: { fiber: { uid: 77 } } } }),
+    /direct child of the official Host root fiber/u,
+  )
+  assert.throws(
+    () => verifyRootRuntimeOwner(ctx, { ...validOwner, plugin: { name: 'unregistered', apply() {} } }),
+    /not registered on the official Host root/u,
+  )
+
+  const dupCtx = hostContext(baselineRows())
+  const dupOwner = defaultRootOwnerOf(dupCtx)
+  const dupRegistry = (dupCtx as unknown as {
+    readonly root: { readonly registry: Map<unknown, { callback: unknown; fibers: unknown[] }> }
+  }).root.registry
+  dupRegistry.set(dupOwner.plugin, {
+    callback: (dupOwner.plugin as { apply: unknown }).apply,
+    fibers: [dupOwner.fiber, { state: 2, uid: 100, parent: dupOwner.fiber.parent }],
+  })
+  assert.throws(
+    () => verifyRootRuntimeOwner(dupCtx, dupOwner),
+    /expected exactly one live root-owned pi-tui-host-runtime-owner fiber in registry, found 2/u,
   )
 })

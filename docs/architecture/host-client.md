@@ -137,10 +137,13 @@ a staging failure proves no command was dispatched.
 
 `src/app/host/**` is the bundle's permanent Host plane: it registers with
 explicit `inject` and `ctx.reflect.get`, and consumers read only semantic DTOs or
-port values. `src/app/host/pi-tui-host-runtime.ts` is the ONE built-in Host
-Runtime Loader row; `src/app/host/features/**` are its private business
-modules, not independent plugins. The row publishes readiness only after the
-shared private contribution and every required service binding are live.
+port values. `src/app/host/pi-tui-host-runtime-owner.ts` is the ONE root-owned
+Host Runtime mounted directly on the official Host root Context;
+`src/app/host/features/**` are its private business modules, not independent
+plugins, and `src/app/host/pi-tui-host-runtime.ts` (`split-host-pi-tui-runtime`)
+is retained only as the legacy config compatibility carrier. The root-owned
+runtime publishes readiness only after the shared private contribution and every
+required service binding are live.
 
 Process roots and the sanctioned lazy edge are owned by
 [overview.md](./overview.md#composition-zone). Direct (the production default)
@@ -592,17 +595,33 @@ with the Host.
 
 ### Host composition and the built-in PiTui runtime
 
-The Host Profile's Loader is the only Host composition authority: one
-`runProfile()` creates the Host Context, and every Host service row is owned by
-that Loader. The Host-only overlay disables the TUI surface rows, keeps the B1
-Connection and API-remotes rows, and adds exactly the official Session-serving
-rows plus ONE built-in `@xmoon76/dsh-pi-tui/host-runtime` row. That built-in row
-owns the package's ONE private Typert contribution and its private business
-services. The actual registrations and binding assertions are owned by
-[the Host Runtime](../../src/app/host/pi-tui-host-runtime.ts), not a second
-inventory here. Its feature modules are not independent Loader rows,
-configurable plugins or package subpaths. The row publishes `piTuiHostReady`
-only after every required service binding is live.
+The Host Profile's Loader is the composition authority for official Host
+services and user plugins: one `runProfile()` creates the Host Context, the
+Host-only overlay disables the TUI surface rows, keeps the B1 Connection and
+API-remotes rows, adds the official Session-serving rows, and enables the legacy
+`split-host-pi-tui-runtime` (`@xmoon76/dsh-pi-tui/host-runtime`) config
+compatibility carrier for cold-start admission, migration reads, and hiding its
+retired Settings page. That Loader row owns no private Typert contribution, no
+business services, and no root business teardown authority.
+
+After Loader settlement and canonical `pi-tui-preferences` migration, the Host
+entry mounts [the root-owned Host Runtime](../../src/app/host/pi-tui-host-runtime-owner.ts)
+once directly on the official Host root Context. That root-owned child owns the
+package's ONE private Typert contribution, its private business services, the
+Host Agent prompt owner, and the `piTuiHostReady` readiness gate (published only
+after every required service binding is live). Its feature modules are not
+independent Loader rows, configurable plugins or package subpaths.
+
+Because the private Host Runtime is root-owned rather than Loader-row-owned and
+reads canonical `piTuiPreferences` live per call instead of hard-injecting it, a
+normal active-profile `@xmoon76/dsh-pi-tui` package install within the same
+exact DSH runtime does not tear down the running private Host runtime.
+Independent plugin HMR and live canonical Settings updates remain active, while
+an explicit Host restart is required to adopt a new installed Host build.
+Genuine removal or invalidation of required dependency providers still follows
+Cordis DI semantics; this contract does not guarantee uninterrupted survival
+across arbitrary dependency teardown, plugin disable/removal, or cross-DSH
+upgrades.
 
 Host Workspace authority has exactly two owners, both official bundle rows with
 the stable ids the official web bundle uses: `workspace`
@@ -743,11 +762,12 @@ are each live exactly once.
 The Host execution graph does not depend on the mutable `tui-startup` provider.
 The Host-only overlay overrides the existing `webserver`, `workspace-files`,
 `workspace-controller` and `directory-picker` rows with `inject: []` and
-removes `tuiStartup` from the eight Host-only execution rows, which keep only their real service dependencies
+removes `tuiStartup` from the Host-only execution rows, which keep only their real service dependencies
 (`split-host-connection`, `split-host-file-upload`,
 `split-host-session-stats`, `split-host-turn-outline`,
 `split-host-session-controller`, `split-host-settings-controller`,
-`split-host-session-log-download`, `split-host-pi-tui-runtime`). A variable
+`split-host-session-log-download`), while `split-host-pi-tui-runtime` stays a
+config-only carrier with no business inject. A variable
 Startup module lifetime therefore cannot own — and dispose with itself — the
 Session, Agent, Connection and attachment ownership established for accepted
 work; the row lifetimes stay with the single DSH Loader. The `tui-startup` row

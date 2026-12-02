@@ -56,9 +56,12 @@ function candidateFiles() {
     // mirror the REAL published entry set (the tarball smoke imports every
     // public subpath), including the plugin name the row is loaded by.
     'dist/performance-host.mjs': "export const name = 'pi-tui-performance-host'\n",
-    // M4-B2-HF: the ONE built-in PiTui Host Runtime Loader entry.
+    // M4-B2-HF: legacy Split Host config compatibility carrier (no business inject).
     'dist/host-runtime.mjs': "export const name = 'pi-tui-host-runtime'\n"
-      + "export const inject = ['typert', 'agents', 'fileReferences', 'workingDirectory', 'sessions', 'sandboxPolicy', 'sandbox', 'subprocess']\n"
+      + "export const Config = () => {}\n"
+      + "export function apply() {}\n",
+    // Internal root-owned PiTui Host Runtime artifact (no public package export).
+    'dist/host-runtime-owner.mjs': "export const name = 'pi-tui-host-runtime-owner'\n"
       + "export async function apply() {}\n",
     // The REAL published row surface, including the two tool names it has
     // exported since it shipped (the tarball smoke asserts them).

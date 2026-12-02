@@ -27,10 +27,12 @@ const bundleConfig = defineConfig({
     './src/extension/advanced.ts',
     './src/extension/unstable.ts',
     { 'performance-host': './src/app/host/performance-host.ts' },
-    // M4-B2-HF: the ONE built-in PiTui Host Runtime Loader entry. Internal Host
-    // composition surface, not a user-installable business plugin; the two
-    // private business services stay internal modules.
+    // M4-B2-HF: the legacy Split Host config carrier Loader entry. Internal
+    // Host composition surface, not a user-installable business plugin.
     { 'host-runtime': './src/app/host/pi-tui-host-runtime.ts' },
+    // Root-owned PiTui Host Runtime internal artifact (no package export or
+    // bin). Mounted directly on the official Host root Context after boot.
+    { 'host-runtime-owner': './src/app/host/pi-tui-host-runtime-owner.ts' },
     // PR-D: the Host-plane visual tool row. Nested source module + flat dist
     // entry, exactly the performance-host precedent; the root ledger stays
     // closed at seven stable entries.

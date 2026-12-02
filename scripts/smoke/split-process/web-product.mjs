@@ -440,10 +440,12 @@ export const runWebProductQualification = async context => {
   /** The single official owner graph, asserted on every Product Host edge. */
   const assertSingleHostOwners = (ready, label) => {
     for (const owner of ['connection', 'apiRemotes', 'typertGateway', 'workspaceRegistry', 'workspaceController',
-      'sessionController', 'fileUpload', 'settingsController', 'jobController', 'piTuiHostRuntime', 'cordisInspectProviders']) {
+      'sessionController', 'fileUpload', 'settingsController', 'jobController', 'piTuiHostRuntimeConfig', 'cordisInspectProviders']) {
       assert(ready.ownerEntries?.[owner]?.length === 1,
         `${label}: the ${owner} owner count is ${JSON.stringify(ready.ownerEntries?.[owner])}, expected exactly one`)
     }
+    assert(ready.rootRuntimeOwner?.state === 'active' && typeof ready.rootRuntimeOwner?.fiberUid === 'number',
+      `${label}: rootRuntimeOwner is not active (${JSON.stringify(ready.rootRuntimeOwner)})`)
     assert(ready.webServer?.host === '127.0.0.1' && typeof ready.webServer?.port === 'number' && ready.webServer.port > 0,
       `${label}: the ONE loopback listener is not a bound 127.0.0.1 port`)
     assert(ready.services?.piTuiWebAccess === true, `${label}: the private Web access service is missing`)
