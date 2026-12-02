@@ -2808,3 +2808,20 @@ test('a stale archive result and a stale footer token dispatch nothing and repor
     () => sheetText(pane, 'dock').includes('Archive unavailable — view changed'))
   assert.equal(m.fatals.length, 0)
 })
+
+test('Only keeps a real archived row instead of forcing the empty corpus over it', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  await waitUntil('Only lists the real archived Session', () =>
+    items(pane).some((item) => item.id === 'session:session-archived'))
+  assert.equal(props(pane).layout, 'tree')
+  assert.ok(items(pane).some((item) => String(item.label).startsWith('Archived · ')),
+    'the archived row keeps its shared marker')
+  assert.ok(items(pane).length > 0, 'a non-empty archived corpus is never replaced by the empty text')
+})

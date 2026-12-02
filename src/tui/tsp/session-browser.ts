@@ -923,7 +923,13 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   // never takes this branch.
   const onlyEmpty = !pathEntry && !searching
     && panel.snapshot.archiveFilter === 'only'
-    && emptyText(panel) === 'No archived sessions'
+    && panel.snapshot.listState === 'ready'
+    && panel.snapshot.workspace?.state === 'ready'
+    && panel.snapshot.workspace.baselineProven
+    // The Picker's `empty` text is NOT a zero-row proof: `No archived
+    // sessions` is also its fallback label for a ready Only view. Force the
+    // empty corpus ONLY when the real row projection produced no Session.
+    && !rows.some(item => item.id.startsWith('session:'))
   const visibleItems: readonly PickerItem[] = onlyEmpty ? [] : rows
   const selected = pathEntry || onlyEmpty
     ? undefined
