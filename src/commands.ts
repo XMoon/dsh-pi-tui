@@ -38,6 +38,7 @@ import type { ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult, CommandDescriptor, CommandDefinition } from '@deepseek-ai/dsh-commands'
 import { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { TransitionInProgressError } from './app/session/operation-barrier.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from './app/session/archive-admission.ts'
 import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope } from './app/session/scope.ts'
 import type { WorkspaceNextIntentOwner } from './app/session/workspace-next-intent.ts'
 import type { SessionSwitchOutcome } from './app/session/runtime.ts'
@@ -2448,6 +2449,15 @@ export function registerTuiCommands(
           return { kind: 'error', text: message }
         }
       } catch (error) {
+        if (error instanceof SessionArchivedAdmissionError) {
+          // SB-3: nothing was written. Restore the exact invocation line and
+          // state the archive fact; no retry is scheduled.
+          const liveApp = app as TuiApp
+          const merged = mergeDraft(liveApp.getDraft(), line)
+          liveApp.setEditorText(merged)
+          recordCommandDraftDisposition(commandId, 'restored')
+          return { kind: 'error', text: sessionArchivedAdmissionNotice(error) }
+        }
         if (error instanceof TransitionInProgressError) {
           const liveApp = app as TuiApp
           const merged = mergeDraft(liveApp.getDraft(), line)

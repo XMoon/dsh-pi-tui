@@ -155,6 +155,9 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly workspaceArchive?: () => import('../session/workspace-archive-observation.ts').WorkspaceArchiveObservation | undefined
   /** SB-3: the Client-local Session Browser view preference, read live. */
   readonly sessionBrowserView?: () => import('./session-browser-view-owner.ts').SessionBrowserViewOwner | undefined
+  /** SB-3: the Client-root archive fact for the write bypasses that do not run
+   *  through the session writer barrier (approval policy / permission preset). */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** PR3-A: the renderer-neutral notice sink (registration/refresh failures
    *  are background-reachable under a read-only TSP renderer). */
   readonly notify: (text: string, kind?: 'error' | 'info') => void
@@ -1776,6 +1779,11 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       applyPermissionPreset: async (scope, presetId, presetSignal) => {
         // A stale scope BEFORE the dispatch proves nothing ran: report `refused`.
         if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const }
+        // SB-3: an archived/unprovable Session admits NO targeted Host write,
+        // even though this bypasses the ordinary writer barrier.
+        if ((deps.archiveEligibility?.(scope.sessionId) ?? 'current') !== 'current') {
+          return { ownership: 'refused' as const }
+        }
         // PR5 v2 §1D: NO Direct-Agent prerequisite — the permission preset
         // apply is transport-neutral (ConfigPort → the official
         // /permission path); a Remote session must reach it without any
@@ -1795,6 +1803,13 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         return { ownership: 'current' as const, outcome }
       },
       setSessionApprovalPolicy: async (scope, value, signal) => {
+        // SB-3: same bypass admission as the permission preset.
+        if ((deps.archiveEligibility?.(scope.sessionId) ?? 'current') !== 'current') {
+          return {
+            ownership: 'current' as const,
+            outcome: { kind: 'refused' as const, reason: 'archive-ineligible' as const },
+          }
+        }
         // M6-1 F8: the transport-neutral exact-Session approval write. A stale
         // scope BEFORE the dispatch proves nothing ran (`superseded`); a
         // dispatched write keeps whatever the port settled even when the

@@ -3232,6 +3232,7 @@ export function applyRunnerWithRuntime(
       sessionBrowserStatus: () => override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus,
       workspaceArchive: () => workspaceArchive,
       sessionBrowserView: () => sessionBrowserView,
+      archiveEligibility: (sessionId: string) => workspaceArchive.archiveState(sessionId),
       presetPresentation: () => surface.presetPresentation,
       // PR3-A: registration/refresh failures are background-reachable under a
       // read-only TSP renderer; the notice goes through the display seam.
@@ -3998,6 +3999,7 @@ export function applyRunnerWithRuntime(
       }),
       status: { sessionCwd: () => status.sessionCwd() },
       tuiSettings,
+      archiveEligibility: (sessionId: string) => workspaceArchive.archiveState(sessionId),
       shell: userShellPort,
       submission: {
         settleAck: (reason, options) => submission.settleLocalSubmitAck(reason, options),
@@ -4715,6 +4717,7 @@ export function applyRunnerWithRuntime(
     })
     surface.attachQueueManager(queueManager)
     applicationEvents = createApplicationEvents({
+      archiveEligibility: (sessionId: string) => workspaceArchive.archiveState(sessionId),
       submission,
       queueManager: {
         open: (options) => { queueManager?.open(options) },

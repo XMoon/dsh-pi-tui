@@ -3386,6 +3386,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       }
     }
     if (result.outcome.kind === 'refused') {
+      if (result.outcome.reason === 'archive-ineligible') {
+        return { outcome: 'not-saved', reason: 'Session archived — resolve or unarchive' }
+      }
       return { outcome: 'not-saved', reason: `the Host refused the approval policy write (${result.outcome.reason})` }
     }
     if (result.outcome.kind === 'unconfirmed') {

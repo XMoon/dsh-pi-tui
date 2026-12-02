@@ -46,6 +46,10 @@ import {
   type SteerSubjectLike,
 } from './steer.ts'
 import { SessionScopeSupersededError, type LiveSessionScope } from '../session/scope.ts'
+import {
+  SessionArchivedAdmissionError,
+  sessionArchivedAdmissionNotice,
+} from '../session/archive-admission.ts'
 
 /** One accepted queue pull-back whose local representation waits on a transition. */
 export interface PendingQueueRecall {
@@ -352,6 +356,44 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
     attempt?.rejected()
   }
 
+  /**
+   * SB-3: settle ONE proven archive pre-dispatch refusal. The exact draft and
+   * its staged media stay with the editor through the SAME owner-aware restore
+   * the stale path uses; only the notice states the archive fact.
+   */
+  const settleArchiveRefusedSubmission = (
+    submission: PromptSubmission,
+    attempt: PromptAttemptSettlement | undefined,
+    notice: string,
+  ): void => {
+    if (surface.ownsComposerHold?.(submission.requestId) === true) {
+      surface.settleLocalSubmission(submission.requestId)
+      surface.settleSubmitAck('submit refused by archive admission', { token: submission.ackToken, terminal: true })
+      surface.notify(`${notice} — the draft was kept in the editor`, 'error')
+      attempt?.rejected()
+      return
+    }
+    if (surface.composerHoldActive?.() === true) {
+      const restored = surface.restoreStaleDraftIntoEditor(submission.text, submission.staleSubject, submission.requestId)
+      surface.settleLocalSubmission(submission.requestId)
+      surface.settleSubmitAck('submit refused by archive admission', { token: submission.ackToken, terminal: true })
+      surface.notify(restored === 'dropped'
+        ? `${notice} — the draft could not be restored`
+        : `${notice} — the draft will be restored after the current send settles`, 'error')
+      attempt?.rejected()
+      return
+    }
+    const restored = surface.restoreStaleDraftIntoEditor(submission.text, submission.staleSubject, submission.requestId)
+    surface.settleLocalSubmission(submission.requestId)
+    surface.settleSubmitAck('submit refused by archive admission', { token: submission.ackToken, terminal: true })
+    surface.notify(restored === 'dropped'
+      ? `${notice} — the draft could not be restored`
+      : restored === 'merged'
+        ? `${notice} — the draft was appended to the editor`
+        : notice, 'error')
+    attempt?.rejected()
+  }
+
   /** PR2/F3: the owner-aware restore used by every runtime site. */
   const restoreDraft = (text: string, ownerRequestId?: string, originSubject?: unknown): void => {
     if (surface.restoreSubmissionDraft !== undefined) {
@@ -592,6 +634,13 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
           surface.refuseByTransitionFence(text)
           attempt?.rejected()
         }
+        return
+      }
+      // SB-3: a proven archive refusal is a pre-dispatch refusal too: the
+      // exact draft/media stay with the editor and the notice names the
+      // archive fact (never a generic failure).
+      if (error instanceof SessionArchivedAdmissionError) {
+        settleArchiveRefusedSubmission(submission, attempt, sessionArchivedAdmissionNotice(error))
         return
       }
       // A stale capture is refused at the writer admission (BEFORE the task
@@ -878,7 +927,8 @@ export function pullBackQueue(deps: PullBackQueueDeps): void {
   const releaseRecalled = deps.pinRecalledDrafts(recalledText)
   let draftApplied = false
   let settledRemovals = 0
-  let failureKind: 'transition' | 'stale' | 'indeterminate' | 'cancelled' | undefined
+  let failureKind: 'transition' | 'stale' | 'archive' | 'indeterminate' | 'cancelled' | undefined
+  let archiveRefusalNotice: string | undefined
   const discardStaged = (from = 0): void => {
     for (const entry of recalledEntries.slice(from)) {
       for (const attachment of entry.staged) deps.discardStagedDraft(attachment.kind, attachment.id)
@@ -1044,6 +1094,10 @@ export function pullBackQueue(deps: PullBackQueueDeps): void {
     if (error instanceof TransitionInProgressError) {
       discardStaged()
       failureKind = 'transition'
+    } else if (error instanceof SessionArchivedAdmissionError) {
+      discardStaged()
+      failureKind = 'archive'
+      archiveRefusalNotice = sessionArchivedAdmissionNotice(error)
     } else if (error instanceof SessionScopeSupersededError) {
       discardStaged()
       failureKind = 'stale'
@@ -1060,6 +1114,10 @@ export function pullBackQueue(deps: PullBackQueueDeps): void {
       if (deps.isDisposed()) return
       if (failureKind === 'transition') {
         deps.notify('a session transition is in progress — try again in a moment', 'info')
+        return
+      }
+      if (failureKind === 'archive') {
+        deps.notify(archiveRefusalNotice ?? 'Session archived — resolve or unarchive', 'info')
         return
       }
       if (failureKind === 'stale') {
@@ -2036,6 +2094,16 @@ export function executeHostCommandSubmission(
       // dispatch: a PROVEN pre-dispatch refusal (nothing ran), never the generic
       // command-failure / command-health-error path. Restore the draft, settle
       // the ack and surface the transition notice.
+      if (error instanceof SessionArchivedAdmissionError) {
+        // SB-3: nothing was dispatched. The exact draft is restored like the
+        // transition refusal, with the truthful archive notice.
+        deps.restoreSubmissionDraft(text, submitRequestId, input.staleSubject)
+        deps.settleLocalSubmission(submitRequestId)
+        deps.settleSubmitAck('submit refused by archive admission', { token: submitAckToken, terminal: true })
+        deps.settleComposerHold?.('rejected')
+        deps.notify(sessionArchivedAdmissionNotice(error), 'error')
+        return
+      }
       if (error instanceof TransitionInProgressError) {
         deps.refuseByTransitionFence(text)
         deps.settleLocalSubmission(submitRequestId)

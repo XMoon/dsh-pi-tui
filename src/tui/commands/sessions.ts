@@ -23,6 +23,7 @@ import type {
 } from '../../app/command/session-browser-presentation.ts'
 import { TransitionInProgressError } from '../../app/session/operation-barrier.ts'
 import { SessionScopeSupersededError, type SessionScope } from '../../app/session/scope.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '../../app/session/archive-admission.ts'
 import { SessionNavigationStopError, type NavigationIntent, type TransitionOutcome } from '../../app/session/transition.ts'
 import type { SessionSwitchOutcome } from '../../app/session/runtime.ts'
 import { cancellationError, isCancellation, runOwned } from '../../runtime/process/tasks.ts'
@@ -871,6 +872,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           return { kind: 'error', text: message }
         }
       } catch (error) {
+        if (error instanceof SessionArchivedAdmissionError) {
+          const text = sessionArchivedAdmissionNotice(error)
+          notifyTitleRefusal(text)
+          return { kind: 'error', text }
+        }
         if (error instanceof TransitionInProgressError) return transitioning()
         if (error instanceof SessionScopeSupersededError) return stale()
         if (isCancellation(error)) throw error
@@ -898,6 +904,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       notify(`title regenerated: ${outcome.title}`, 'info')
       return { kind: 'success' }
     } catch (error) {
+      if (error instanceof SessionArchivedAdmissionError) {
+        const text = sessionArchivedAdmissionNotice(error)
+        notifyTitleRefusal(text)
+        return { kind: 'error', text }
+      }
       if (error instanceof TransitionInProgressError) return transitioning()
       if (error instanceof SessionScopeSupersededError) return stale()
       if (isCancellation(error)) throw error

@@ -46,6 +46,10 @@ export class SessionArchivedAdmissionError extends Error {
 }
 
 /** The ONE user-visible wording of an archive admission refusal. */
+export function sessionArchivedAdmissionNotice(error: SessionArchivedAdmissionError): string {
+  return error.reason === 'archived' ? SESSION_ARCHIVED_NOTICE : SESSION_ARCHIVE_UNKNOWN_NOTICE
+}
+
 export const SESSION_ARCHIVED_NOTICE = 'Session archived — resolve or unarchive'
 /** The ONE user-visible wording of an unprovable archive state. */
 export const SESSION_ARCHIVE_UNKNOWN_NOTICE = 'Session archive state is unknown — reopen the Session to continue'

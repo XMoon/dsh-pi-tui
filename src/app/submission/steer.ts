@@ -19,6 +19,7 @@
 
 import { TransitionInProgressError } from '../session/operation-barrier.ts'
 import { SessionScopeSupersededError } from '../session/scope.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '../session/archive-admission.ts'
 import { cancellationError } from '../../runtime/process/tasks.ts'
 import type { SessionWriter, WriteError, WriteOutcome } from '../../runtime/session-writer-port.ts'
 import type { PendingInputReader, PendingInputSnapshot } from '../../runtime/pending-input-reader-port.ts'
@@ -266,6 +267,13 @@ export async function steerAll(deps: SteerDeps, text: string, options: SteerAllO
       if (error instanceof TransitionInProgressError) {
         deps.restoreDraft(text)
         deps.notify(deps.fenceNotice !== undefined ? deps.fenceNotice() : deps.staleNotice(), 'info')
+        return 'stale'
+      }
+      if (error instanceof SessionArchivedAdmissionError) {
+        // SB-3: a proven archive refusal keeps the exact draft and states the
+        // archive fact; the steer gesture did not send anything.
+        deps.restoreDraft(text)
+        deps.notify(sessionArchivedAdmissionNotice(error), 'info')
         return 'stale'
       }
       if (error instanceof SessionScopeSupersededError) {

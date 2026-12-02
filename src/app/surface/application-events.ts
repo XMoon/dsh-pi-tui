@@ -170,6 +170,9 @@ export interface ApplicationEventsOwner {
 
 /** The narrow capabilities the A5b-5 application-event owner consumes. */
 export interface ApplicationEventsDeps {
+  /** SB-3: the Client-root archive fact for the viewer child dispatch, which
+   *  bypasses the ordinary session writer barrier. Production supplies it. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** A5b-4: the user-input workflow owner. */
   readonly submission: SubmissionController
   /** PR-Q: the application-level queued-message manager opener. The events
@@ -823,6 +826,24 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         childSessionId: submit.childSessionId,
         delivery,
         content: [{ type: 'text', text: submit.text }],
+      }
+      // SB-3: the viewed child's own archive posture (and its real immediate
+      // ancestor) gates this dispatch; an archived/unknown target keeps the
+      // exact child draft and dispatches nothing.
+      const childArchive = deps.archiveEligibility?.(submit.childSessionId) ?? 'current'
+      const parentArchive = deps.archiveEligibility?.(submit.parentSessionId) ?? 'current'
+      if (childArchive !== 'current' || parentArchive !== 'current') {
+        const notice = childArchive === 'archived' || parentArchive === 'archived'
+          ? 'Session archived — resolve or unarchive'
+          : 'Session archive state is unknown — reopen the Session to continue'
+        deps.viewer.settleSubmit(
+          request,
+          submit.text,
+          { kind: 'rejected', reason: { kind: 'error', message: notice } },
+          viewerGeneration,
+        )
+        app.notify(notice, 'error')
+        return
       }
       const promptViewerAbort = deps.viewer.followUpSignal()
       deps.lifecycle.runOwned('subagent prompt', () => deps.subagentDelivery.subagent.prompt(request, {

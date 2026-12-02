@@ -102,6 +102,10 @@ export interface UserShellDeps<ExactAgent extends InterruptAgentLike> {
   readonly status: { sessionCwd(): string }
   /** The TUI-settings facade (the Host user-shell policy), read live. */
   readonly tuiSettings: { get(): TuiSettingsDoc } | undefined
+  /** SB-3: the Client-root archive fact for the pre-dispatch shell admission.
+   *  Omitted in a composition without the Client-root observation (fixtures);
+   *  production always supplies it. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** The Host-owned user-shell execution port (the shell amendment's ONE
    * execution authority; never `ctx.shell`, never a Client spawn). */
   readonly shell: HostUserShellPort
@@ -386,6 +390,21 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
     // the settle logic stays in onResult and the cancellation/failure
     // semantics stay per-task (runOwned — AGENTS.md).
     runOwned('user shell', async () => {
+      // SB-3: an archived (or unprovable) Session cannot start a Host shell
+      // command. The card settles with the truthful refusal and NOTHING runs.
+      const archive = deps.archiveEligibility?.(scope.sessionId) ?? 'current'
+      if (archive !== 'current') {
+        releaseController()
+        settle(
+          archive === 'archived'
+            ? 'Session archived — resolve or unarchive'
+            : 'Session archive state is unknown — reopen the Session to continue',
+          'error',
+          false,
+        )
+        shellTerminalAck('host user-shell refused by archive admission')
+        return
+      }
       const outcome = await deps.shell.execute({
         sessionId: scope.sessionId,
         cwd: deps.status.sessionCwd(),
