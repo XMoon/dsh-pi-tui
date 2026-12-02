@@ -2971,6 +2971,14 @@ async function cleanup(reason, options = {}) {
       clean = false
       appendNote('acp-occupant-cleanup-failed', { reason, detail: boundedError(error) })
     }
+    if (acpPathReplacement !== undefined) {
+      try {
+        await restoreAcpPathInternal(reason)
+      } catch (error) {
+        clean = false
+        appendNote('acp-path-restore-failed', { reason, detail: boundedError(error) })
+      }
+    }
     try {
       await closeAcpCarriers(reason)
     } catch (error) {
@@ -7368,6 +7376,8 @@ const acpCarriers = new Map()
 let acpCarrierSequence = 0
 /** The ONE endpoint inode this Scene's real Host actually bound and a consumer proved. */
 let acpEndpointReservation
+/** The ONE registered logical-path replacement in front of a live listener. */
+let acpPathReplacement
 const ACP_CARRIER_CHUNK_BYTES = 64 * 1024
 const ACP_CARRIER_QUEUE_LIMIT = 4 * 1024 * 1024
 const ACP_SUN_PATH_BYTES = 104
@@ -7581,7 +7591,13 @@ function tryCaptureAcpStdioRelay(carrier) {
   if (carrier.kind !== 'stdio' || carrier.child === undefined) return carrier.relay
   if (carrier.child.exitCode !== null || carrier.child.signalCode !== null) return carrier.relay
   const observation = requirePublicObservation('ACP_CARRIER_FACTS')
-  const expectedEntry = realpathSync(join(scene.installation.profilePackage, 'dist', 'acp-stdio.mjs'))
+  let expectedEntry
+  try {
+    expectedEntry = realpathSync(join(scene.installation.profilePackage, 'dist', 'acp-stdio.mjs'))
+  } catch (error) {
+    if (error?.code === 'ENOENT') return carrier.relay
+    throw error
+  }
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
   const parentBirth = captureEntryBirth(carrier.child, 'ACP stdio relay')
   if (parentBirth === undefined) return carrier.relay
@@ -7756,6 +7772,8 @@ function acpPathFacts(path) {
       uid: stats.uid,
       mode: stats.mode & 0o7777,
       size: stats.size,
+      ctimeMs: stats.ctimeMs,
+      mtimeMs: stats.mtimeMs,
     }
   } catch (error) {
     if (error?.code === 'ENOENT') {
@@ -7770,6 +7788,8 @@ function acpPathFacts(path) {
         uid: null,
         mode: null,
         size: null,
+        ctimeMs: null,
+        mtimeMs: null,
       }
     }
     throw new Error(`ACP path facts: ${boundedError(error)}`)
@@ -8069,6 +8089,41 @@ async function handleProbeAcpConnect(message) {
   }
 }
 
+const ACP_CLI_ARGS = new Map([
+  ['help', ['acp', '--help']],
+  ['bare', ['acp']],
+  ['stdio-session', ['acp', 'stdio', '--session', 'probe']],
+  ['root-help', ['--help']],
+])
+
+async function handleRunAcpCli(message) {
+  const label = 'RUN_ACP_CLI'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const kind = message.kind
+  const args = ACP_CLI_ARGS.get(kind)
+  if (args === undefined) throw codedInputError('INPUT_ACP_CLI_KIND', `${label}: unknown kind ${JSON.stringify(kind)}`)
+  const helper = await runTrackedOnce(scene.installation.dshInvocation, ['--profile', 'pi-tui', ...args],
+    scene.installation.profileDir, scene.installation.env, `${label} ${kind}`, 120_000, {
+      projectStdout: async (stdout, exit, { stderr, truncated }) => ({
+        stdout,
+        stderrSummary: stderr,
+        exit,
+        truncated,
+      }),
+    })
+  const projection = helper.cliProjection
+  if (projection?.truncated === true) throw new Error(`${label}: the CLI output exceeded the bounded transcript`)
+  return {
+    kind,
+    exit: helper.exitResult,
+    stdout: projection?.stdout ?? '',
+    stderr: projection?.stderrSummary ?? '',
+    stdoutBytes: projection?.stdout?.length ?? 0,
+    stderrBytes: projection?.stderrSummary?.length ?? 0,
+  }
+}
+
 /** Reclaim ONLY the endpoint inode the real Host bound and a consumer proved. */
 function cleanupAcpEndpointReservation(reason) {
   const reservation = acpEndpointReservation
@@ -8108,6 +8163,85 @@ function cleanupAcpEndpointReservation(reason) {
   })
   writeReceipt({})
   acpEndpointReservation = undefined
+}
+
+async function handleReplaceAcpPath(message) {
+  const label = 'REPLACE_ACP_PATH'
+  const { handle, scopeId } = resolveAcpCarrierHost(message.hostId, label)
+  if (acpPathReplacement !== undefined) throw new Error(`${label}: an ACP path replacement is already active`)
+  if (acpOccupant !== undefined) throw new Error(`${label}: an ACP occupant is already active`)
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+  const facts = acpPathFacts(endpoint)
+  if (!facts.isSocket || facts.uid === null || facts.uid !== process.getuid?.()) {
+    throw new Error(`${label}: the live endpoint is not the owned socket`)
+  }
+  const saved = join(scopeDir, `.acp-sock.saved-${String(process.pid)}-${String(Date.now())}`)
+  if (existsSync(saved)) throw new Error(`${label}: the reserved saved path already exists`)
+  renameSync(endpoint, saved)
+  try {
+    writeFileSync(endpoint, ACP_FOREIGN_FILE_BYTES, { mode: 0o600, flag: 'wx' })
+  } catch (error) {
+    renameSync(saved, endpoint)
+    throw new Error(`${label}: the sentinel could not be created: ${boundedError(error)}`)
+  }
+  const sentinel = acpPathFacts(endpoint)
+  const savedFacts = acpPathFacts(saved)
+  if (!sentinel.isFile || sentinel.isSymbolicLink || !savedFacts.isSocket
+    || savedFacts.dev !== facts.dev || savedFacts.ino !== facts.ino) {
+    try {
+      unlinkSync(endpoint)
+      renameSync(saved, endpoint)
+    } catch { /* the primary identity failure is retained */ }
+    throw new Error(`${label}: the replaced path does not carry the exact saved socket/sentinel identity`)
+  }
+  acpPathReplacement = {
+    hostId: handle.hostId,
+    scopeId,
+    endpoint,
+    saved,
+    dev: facts.dev,
+    ino: facts.ino,
+    sentinelDev: sentinel.dev,
+    sentinelIno: sentinel.ino,
+  }
+  appendNote('acp-path-replaced', { scopeId, dev: facts.dev, ino: facts.ino })
+  writeReceipt({})
+  return acpEndpointFactsOf(scopeId)
+}
+
+async function restoreAcpPathInternal(reason) {
+  const replacement = acpPathReplacement
+  if (replacement === undefined) return undefined
+  const saved = acpPathFacts(replacement.saved)
+  const sentinel = acpPathFacts(replacement.endpoint)
+  if (!saved.isSocket || saved.dev !== replacement.dev || saved.ino !== replacement.ino) {
+    throw new Error(`${reason}: the saved live ACP socket identity changed`)
+  }
+  if (!sentinel.isFile || sentinel.isSymbolicLink
+    || sentinel.dev !== replacement.sentinelDev || sentinel.ino !== replacement.sentinelIno) {
+    throw new Error(`${reason}: the replaced ACP path sentinel identity changed`)
+  }
+  if (!readFileSync(replacement.endpoint).equals(ACP_FOREIGN_FILE_BYTES)) {
+    throw new Error(`${reason}: the replaced ACP path sentinel bytes changed`)
+  }
+  unlinkSync(replacement.endpoint)
+  renameSync(replacement.saved, replacement.endpoint)
+  const restored = acpPathFacts(replacement.endpoint)
+  if (!restored.isSocket || restored.dev !== replacement.dev || restored.ino !== replacement.ino) {
+    throw new Error(`${reason}: the restored ACP endpoint is not the saved live socket`)
+  }
+  acpPathReplacement = undefined
+  appendNote('acp-path-restored', { scopeId: replacement.scopeId, dev: replacement.dev, ino: replacement.ino })
+  writeReceipt({})
+  return acpEndpointFactsOf(replacement.scopeId)
+}
+
+async function handleRestoreAcpPath(message) {
+  requireProcessScene('RESTORE_ACP_PATH')
+  assertLifecycleOpen('RESTORE_ACP_PATH')
+  if (acpPathReplacement === undefined) throw new Error('RESTORE_ACP_PATH: no ACP path replacement is active')
+  return await restoreAcpPathInternal('RESTORE_ACP_PATH')
 }
 
 function handleAcpCarrierFacts(message) {
@@ -15431,6 +15565,14 @@ async function handleFinalize(message) {
         preconditions.push(boundedErrorText(error))
       }
     }
+    if (acpPathReplacement !== undefined) {
+      preconditions.push('the ACP logical path replacement is still active')
+      try {
+        await restoreAcpPathInternal('FINALIZE')
+      } catch (error) {
+        preconditions.push(boundedErrorText(error))
+      }
+    }
     for (const handle of hosts) {
       if (handle.mode !== undefined && handle.finished !== true && handle.acceptedHost !== true) {
         preconditions.push(`the Host attempt ${String(handle.label)} is not finished`)
@@ -17872,7 +18014,8 @@ async function handleSetInstallationFault(message) {
   }
   const fault = message.fault
   if (fault !== 'host-runtime-absent' && fault !== 'host-bootstrap-absent'
-    && fault !== 'client-bootstrap-drift' && fault !== 'client-domain-module-absent') {
+    && fault !== 'client-bootstrap-drift' && fault !== 'client-domain-module-absent'
+    && fault !== 'acp-stdio-entry-absent') {
     throw codedInputError('INPUT_INSTALLATION_FAULT', `SET_INSTALLATION_FAULT: unknown fault ${JSON.stringify(fault)}`)
   }
   if (processCandidate === undefined || scene.installFacts === undefined) {
@@ -17993,6 +18136,47 @@ async function handleSetInstallationFault(message) {
       writeReceipt({ installationMutation: { fault, target: chunkPath, recordedAt: now() } })
       appendNote('installation-mutation-committed', { fault, target: chunkPath })
       return { ...base, target: chunkPath, hostEntryPresent: true }
+    } catch (error) {
+      try {
+        await mutation.restore()
+        processInstallationMutation = undefined
+      } catch (restoreError) {
+        appendNote('installation-mutation-rollback-failed', { fault, reason: boundedError(restoreError) })
+      }
+      throw error
+    }
+  }
+  if (fault === 'acp-stdio-entry-absent') {
+    requireReadyHost('SET_INSTALLATION_FAULT acp-stdio-entry-absent')
+    await assertNoLiveMutationConsumers({ allowStableHost: true, label: 'SET_INSTALLATION_FAULT acp-stdio-entry-absent' })
+    const artifact = join(packageRoot, 'dist', 'acp-stdio.mjs')
+    const absent = `${artifact}.absent`
+    const artifactStat = statSync(artifact)
+    if (!artifactStat.isFile() || artifactStat.isSymbolicLink()) {
+      throw new Error('SET_INSTALLATION_FAULT: the installed ACP stdio entry is not a regular file')
+    }
+    const mutation = {
+      ...base,
+      target: artifact,
+      absentPath: absent,
+      sha256: createHash('sha256').update(readFileSync(artifact)).digest('hex'),
+      mode: artifactStat.mode & 0o777,
+      renamed: false,
+      restore: async () => {
+        if (mutation.renamed) {
+          renameSync(absent, artifact)
+          mutation.renamed = false
+        }
+      },
+    }
+    processInstallationMutation = mutation
+    try {
+      renameSync(artifact, absent)
+      mutation.renamed = true
+      if (existsSync(artifact)) throw new Error('SET_INSTALLATION_FAULT: the absent ACP stdio entry still exists')
+      writeReceipt({ installationMutation: { fault, target: artifact, recordedAt: now() } })
+      appendNote('installation-mutation-committed', { fault, target: artifact, sha256: mutation.sha256 })
+      return { ...base, target: artifact, absentPath: absent, sha256: mutation.sha256, mode: mutation.mode, entryPresent: false }
     } catch (error) {
       try {
         await mutation.restore()
@@ -18189,14 +18373,16 @@ async function restoreInstallationMutation({ compensating = false } = {}) {
   const mutation = processInstallationMutation
   if (mutation === undefined) throw new Error('RESTORE_INSTALLATION: no scoped installation mutation is active')
   if (mutation.fault !== 'client-bootstrap-drift' && mutation.fault !== 'client-domain-module-absent'
-    && activeHost !== undefined) {
+    && mutation.fault !== 'acp-stdio-entry-absent' && activeHost !== undefined) {
     throw new Error('RESTORE_INSTALLATION: the Host artifact mutation cannot be restored under a live Host')
   }
   if (!compensating) {
     if (hosts.some(handle => handle.mode !== undefined && handle.finished !== true && handle.acceptedHost !== true)) {
       throw new Error('RESTORE_INSTALLATION: a Host attempt is not finished')
     }
-    const allowStableHost = mutation.fault === 'client-bootstrap-drift' || mutation.fault === 'client-domain-module-absent'
+    const allowStableHost = mutation.fault === 'client-bootstrap-drift'
+      || mutation.fault === 'client-domain-module-absent'
+      || mutation.fault === 'acp-stdio-entry-absent'
     await assertNoLiveMutationConsumers({ allowStableHost, label: 'RESTORE_INSTALLATION' })
     await assertClientSeatFree(scene.installation, processScope.scopeId, 'RESTORE_INSTALLATION')
     if (!allowStableHost) await assertSceneHostSeatFree('RESTORE_INSTALLATION')
@@ -18911,6 +19097,21 @@ async function dispatch(message) {
       }
       case 'PROBE_ACP_BOUND_BEFORE_READY': {
         const payload = await handleProbeAcpBoundBeforeReady(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RUN_ACP_CLI': {
+        const payload = await handleRunAcpCli(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'REPLACE_ACP_PATH': {
+        const payload = await handleReplaceAcpPath(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RESTORE_ACP_PATH': {
+        const payload = await handleRestoreAcpPath(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }

@@ -768,6 +768,17 @@ export type DiscoveryRefusal =
   | 'wrong-token'
   | 'scope-directory'
 
+export type AcpCliKind = 'help' | 'bare' | 'stdio-session' | 'root-help'
+
+export interface AcpCliFacts {
+  readonly kind: AcpCliKind
+  readonly exit: { readonly code: number | null; readonly signal: string | null }
+  readonly stdout: string
+  readonly stderr: string
+  readonly stdoutBytes: number
+  readonly stderrBytes: number
+}
+
 export interface AcpCarrierFacts {
   readonly carrierId: string
   readonly kind: 'raw' | 'stdio'
@@ -824,6 +835,8 @@ export interface AcpPathFacts {
   readonly uid: number | null
   readonly mode: number | null
   readonly size: number | null
+  readonly ctimeMs: number | null
+  readonly mtimeMs: number | null
 }
 
 export interface AcpEndpointFacts {
@@ -912,7 +925,7 @@ export interface BootstrapCliFacts {
 }
 
 export interface InstallFaultFacts {
-  fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent'
+  fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent' | 'acp-stdio-entry-absent'
   target: string
   payloadHashBefore: string
   buildIdBefore: string
@@ -1119,6 +1132,8 @@ export interface SplitProcessScene {
   webServingFacts(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** One real installed `dsh --profile pi-tui web <verb>` run. */
   webCli(verb: WebCliVerb): Promise<WebCliFacts>
+  /** One fixed public ACP help/usage invocation (no Host probe). */
+  runAcpCli(kind: AcpCliKind): Promise<AcpCliFacts>
   /** Fixed anonymous/wrong-source/forged-cookie probes of the Web control route. */
   webControlNegatives(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** Fixed callback controls against the exact current Host loopback listener. */
@@ -1150,6 +1165,10 @@ export interface SplitProcessScene {
     code?: string
     marker?: string
   }>
+  /** Replace the live logical endpoint with one owned regular-file sentinel. */
+  replaceAcpPath(host: SplitProcessHostHandle): Promise<AcpEndpointFacts>
+  /** Restore the exact saved live socket after one logical-path refusal. */
+  restoreAcpPath(host: SplitProcessHostHandle): Promise<AcpEndpointFacts>
   /** Re-arm the released ACP mutation barrier before one real stop window. */
   rearmAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void>
   /** Release the ACP mutation barrier so the held controller mutation settles. */
@@ -1226,7 +1245,7 @@ export interface SplitProcessScene {
   finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryTerminalFacts>
   acceptHostWinner(handle: HostAttemptHandle): Promise<SplitProcessHostHandle>
   runBootstrapCli(mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts>
-  setInstallationFault(fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent'): Promise<InstallFaultFacts>
+  setInstallationFault(fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent' | 'acp-stdio-entry-absent'): Promise<InstallFaultFacts>
   restoreInstallation(): Promise<void>
   startIdentityWitness(kind: 'live-non-host' | 'linux-zombie'): Promise<IdentityWitnessHandle>
   finishIdentityWitness(handle: IdentityWitnessHandle): Promise<void>
@@ -2269,7 +2288,7 @@ class ProcessScene implements SplitProcessScene {
   }
 
   async setInstallationFault(
-    fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent',
+    fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent' | 'acp-stdio-entry-absent',
   ): Promise<InstallFaultFacts> {
     return await this.request('SET_INSTALLATION_FAULT', { fault }, 180_000) as InstallFaultFacts
   }
@@ -2386,6 +2405,10 @@ class ProcessScene implements SplitProcessScene {
     await this.request('RELEASE_HERDR_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
   }
 
+  async runAcpCli(kind: AcpCliKind): Promise<AcpCliFacts> {
+    return await this.request('RUN_ACP_CLI', { kind }, 120_000) as AcpCliFacts
+  }
+
   async openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier> {
     assert(!host.exited, `Host ${host.hostId} is not alive`)
     const facts = await this.request('OPEN_ACP_RAW', { hostId: host.hostId, label: host.hostId }, 120_000) as AcpCarrierFacts
@@ -2445,6 +2468,14 @@ class ProcessScene implements SplitProcessScene {
     return await this.request('PROBE_ACP_CONNECT', {
       ...(host === undefined ? {} : { hostId: host.hostId }),
     }, 30_000) as { connected: boolean; code?: string; marker?: string }
+  }
+
+  async replaceAcpPath(host: SplitProcessHostHandle): Promise<AcpEndpointFacts> {
+    return await this.request('REPLACE_ACP_PATH', { hostId: host.hostId }, 60_000) as AcpEndpointFacts
+  }
+
+  async restoreAcpPath(host: SplitProcessHostHandle): Promise<AcpEndpointFacts> {
+    return await this.request('RESTORE_ACP_PATH', { hostId: host.hostId }, 60_000) as AcpEndpointFacts
   }
 
   #acpCarrier(facts: AcpCarrierFacts): AcpCarrier {

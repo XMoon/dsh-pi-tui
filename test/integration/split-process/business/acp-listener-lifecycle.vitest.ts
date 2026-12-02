@@ -8,7 +8,7 @@
  * accepted bound generation retires its endpoint on normal stop.
  */
 
-import { existsSync, lstatSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -19,9 +19,11 @@ import {
   type AcpEndpointFacts,
   type HostAttemptHandle,
   type QualificationClientHandle,
+  type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { makeProjectRoot } from '../../../support/split-process-skills-ui.ts'
 import { AcpRawPeer } from '../../../support/split-acp-client.ts'
 
 async function waitForGone(path: string, label: string, timeoutMs = 60_000): Promise<void> {
@@ -89,6 +91,7 @@ test('the pre-Ready ACP listener admits real peers, enforces capacity and retire
   const scene = await createSplitProcessScene()
   let testError: unknown
   let prepPeer: QualificationClientHandle | undefined
+  let readyClient: SplitProcessClient | undefined
   try {
     // ── The persisted next-start preference is the ONLY reason a cold Host
     // binds before Ready. Prove the default Off, write On through the real
@@ -197,6 +200,20 @@ test('the pre-Ready ACP listener admits real peers, enforces capacity and retire
     expect(readyHost.ready.localHost?.scopeId, 'the accepted Ready registry names the bound scope').toBe(scene.scope.scopeId)
     expect(existsSync(registryPath), 'the accepted bound Host publishes its registry').toBe(true)
     expectPrivateSocket(endpointPath, scene.scopeDir)
+    const readyRoot = join(scene.workDir, 'acp-ready-tui')
+    const readyHome = join(readyRoot, 'home')
+    mkdirSync(readyHome, { recursive: true, mode: 0o700 })
+    readyClient = await scene.startClient({
+      label: 'acp-ready-tui',
+      cwd: makeProjectRoot(join(readyRoot, 'cwd')),
+      home: readyHome,
+      cols: 120,
+      rows: 40,
+    })
+    expect(readyClient.ready.transport, 'an authenticated Client reaches the accepted bound Host').toBe('connected')
+    expect(readyClient.ready.hostPid, 'the Client binds the same accepted Host PID').toBe(readyHost.ready.localHost?.hostPid)
+    await readyClient.exitGracefully()
+    readyClient = undefined
     await scene.stopHost(readyHost)
     await waitForGone(endpointPath, 'the endpoint after normal stop')
     expect(existsSync(registryPath), 'normal stop removes the registry').toBe(false)
@@ -207,6 +224,9 @@ test('the pre-Ready ACP listener admits real peers, enforces capacity and retire
   } finally {
     if (prepPeer !== undefined) {
       try { await scene.finishEntry(prepPeer) } catch { /* the Supervisor backstop owns the refuse path */ }
+    }
+    if (readyClient !== undefined) {
+      try { await readyClient.exitGracefully() } catch { /* the Scene backstop owns the refuse path */ }
     }
     await disposeScene(scene, testError, 'ACP listener lifecycle')
   }
@@ -254,7 +274,10 @@ test('a SIGKILL leaves the stale endpoint inode and the next cold Host reclaims 
     const reclaimed = await scene.acpEndpointFacts(cold)
     expect(reclaimed.endpoint, 'the cold Host reuses the exact profile endpoint').toBe(endpoint)
     expect(reclaimed.socket.isSocket, 'the reclaimed endpoint is a socket').toBe(true)
-    expect(reclaimed.socket.ino, 'the cold Host bound a NEW inode, not the stale one').not.toBe(stale.socket.ino)
+    const reclaimedSameInode = reclaimed.socket.dev === stale.socket.dev
+      && reclaimed.socket.ino === stale.socket.ino
+    expect(reclaimedSameInode && reclaimed.socket.ctimeMs === stale.socket.ctimeMs,
+      'the cold Host bound a fresh endpoint object, not the stale one').toBe(false)
     expect(cold.pid, 'the old Host PID never resurrects').not.toBe(crashed.hostPid)
     const fresh = new AcpRawPeer(await scene.openAcpRaw(cold))
     expect((await fresh.initialize()).result?.protocolVersion, 'the reclaimed endpoint serves ACP v1').toBe(1)
@@ -375,7 +398,10 @@ test('an unsafe file or live foreign listener refuses ACP enable without deletio
     expect(await scene.acpAccess(peer, true), 'Enable re-binds a fresh endpoint').toMatchObject({ ok: true, status: 'enabled' })
     const reenabled = await scene.acpEndpointFacts(host)
     expect(reenabled.socket.isSocket, 'the re-enabled endpoint is a socket').toBe(true)
-    expect(reenabled.socket.ino, 'the re-enabled endpoint uses a fresh inode').not.toBe(enabled.socket.ino)
+    const reenabledSameInode = reenabled.socket.dev === enabled.socket.dev
+      && reenabled.socket.ino === enabled.socket.ino
+    expect(reenabledSameInode && reenabled.socket.ctimeMs === enabled.socket.ctimeMs,
+      'the re-enabled endpoint is a fresh filesystem object').toBe(false)
     const fresh = new AcpRawPeer(await scene.openAcpRaw(host))
     expect((await fresh.initialize()).result?.protocolVersion, 'the re-enabled endpoint serves ACP v1').toBe(1)
     await fresh.close()
