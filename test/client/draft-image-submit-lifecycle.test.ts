@@ -429,3 +429,29 @@ function preparedImageCount(text: string, store: DraftImageStore): number {
   return preparePrompt('session-check', text, { images: store }).segments
     .filter(segment => segment.type === 'image').length
 }
+
+test('the undo-history retirement reports the store disposal on the existing draft-change edge', () => {
+  const vt = new VirtualTerminal(100, 32)
+  let undoReleased = false
+  let undoReleases = 0
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    draftImagePreviewUndo: {
+      registerUndoOwner: () => {},
+      reconcileUndoOwner: () => {},
+      releaseUndoForOwner: () => { undoReleased = true; undoReleases += 1 },
+    },
+    imageTheme: { fallbackColor: text => text },
+  })
+  app.start()
+  startedApps.add(app)
+  const observations: boolean[] = []
+  app.onDraftChange(() => { observations.push(undoReleased) })
+  const editor = (app as unknown as { editor: { onUndoHistoryRetired?: () => void } }).editor
+  assert.ok(editor.onUndoHistoryRetired !== undefined,
+    'the app installs the ONE undo-history retirement callback on the real editor')
+  editor.onUndoHistoryRetired!()
+  assert.equal(undoReleases, 1, 'the store leases are released exactly once')
+  assert.deepEqual(observations, [true],
+    'the draft-change edge observes the FINAL disposal (released), never the pre-release retained state')
+  app.stop()
+})
