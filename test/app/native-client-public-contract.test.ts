@@ -333,6 +333,31 @@ const _promptBytes: AssertAssignable<NativePromptInput['content'][number], {
 } | {
   readonly type: 'file'; readonly name: string; readonly bytes: Uint8Array
 }> = true
+const _promptInputOnRequestId: AssertEqual<NonNullable<NativePromptInput['onRequestId']>, (requestId: string) => void> = true
+const _promptInputOnRequestIdOptional: AssertEqual<undefined extends NativePromptInput['onRequestId'] ? true : false, true> = true
+const _promptInputWithoutCallback: AssertAssignable<{
+  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+}, NativePromptInput> = true
+const _promptAcceptedRequestIdRequired: AssertEqual<
+  Extract<NativePromptResult, { readonly kind: 'accepted' }>['requestId'],
+  string
+> = true
+const _promptUnknownRequestIdRequired: AssertEqual<
+  Extract<NativePromptResult, { readonly kind: 'unknown' }>['requestId'],
+  string
+> = true
+const _promptRejectedRequestIdOptional: AssertEqual<
+  Extract<NativePromptResult, { readonly kind: 'rejected' }>['requestId'],
+  string | undefined
+> = true
+const _promptNotDispatchedRequestIdOptional: AssertEqual<
+  Extract<NativePromptResult, { readonly kind: 'not-dispatched' }>['requestId'],
+  string | undefined
+> = true
+const _promptResolutionFailureHasNoRequestId: AssertEqual<
+  'requestId' extends keyof Extract<NativePromptResolutionResult, { readonly kind: 'not-dispatched' }> ? true : false,
+  false
+> = true
 const _pendingImagePreviewOptional: AssertEqual<{} extends Pick<Extract<NativePendingSubmission['attachments'][number], { readonly type: 'image' }>['value'], 'previewUrl'> ? true : false, true> = true
 const _eventDataTyped: AssertAssignable<NativeSessionEvent['data'], NativeJsonValue> = true
 const _identityKernel: AssertAssignable<NativeHostIdentity['kernel'], {
@@ -534,6 +559,14 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_questionRequestShape)
   assert.ok(_approvalOutcomes)
   assert.ok(_promptBytes)
+  assert.ok(_promptInputOnRequestId)
+  assert.ok(_promptInputOnRequestIdOptional)
+  assert.ok(_promptInputWithoutCallback)
+  assert.ok(_promptAcceptedRequestIdRequired)
+  assert.ok(_promptUnknownRequestIdRequired)
+  assert.ok(_promptRejectedRequestIdOptional)
+  assert.ok(_promptNotDispatchedRequestIdOptional)
+  assert.ok(_promptResolutionFailureHasNoRequestId)
   assert.ok(_eventDataTyped)
   assert.ok(_identityKernel)
   assert.ok(_changeKinds)
@@ -865,6 +898,28 @@ test('service-reported cancellation after dispatch stays unknown with the prompt
     code: 'NATIVE_OPERATION_CANCELLED_AFTER_DISPATCH',
     message: 'The official prompt call was cancelled after it entered the dispatch path.',
     requestId: 'request-1',
+  })
+})
+
+test('a definite prompt refusal and an indeterminate outcome keep the minted request id', () => {
+  const rejected = classifyRemoteWriteFailure({
+    code: 'subagent/delivery-unavailable',
+    message: 'the continuable child cannot continue without its live root',
+  })
+  assert.equal(rejected.kind, 'rejected')
+  assert.deepEqual(nativePromptWriteFailure(rejected, 'request-2'), {
+    kind: 'rejected',
+    code: 'subagent/delivery-unavailable',
+    message: 'the continuable child cannot continue without its live root',
+    requestId: 'request-2',
+  })
+  const indeterminate = classifyRemoteWriteFailure({ code: 'gateway/internal', message: 'unknown outcome' })
+  assert.equal(indeterminate.kind, 'indeterminate')
+  assert.deepEqual(nativePromptWriteFailure(indeterminate, 'request-3'), {
+    kind: 'unknown',
+    code: 'gateway/internal',
+    message: 'unknown outcome',
+    requestId: 'request-3',
   })
 })
 

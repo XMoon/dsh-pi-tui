@@ -25,7 +25,7 @@ export function nativeWriteFailure(failure: RemoteWriteFailure): NativeWriteFail
 
 export function nativePromptWriteFailure(failure: RemoteWriteFailure, requestId: string): NativePromptResult {
   if (failure.kind === 'rejected') {
-    return { kind: 'rejected', code: failure.error.code, message: failure.error.message }
+    return { kind: 'rejected', code: failure.error.code, message: failure.error.message, requestId }
   }
   if (failure.kind === 'cancelled') {
     return { kind: 'unknown', code: 'NATIVE_OPERATION_CANCELLED_AFTER_DISPATCH', message: 'The official prompt call was cancelled after it entered the dispatch path.', requestId }

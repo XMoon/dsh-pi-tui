@@ -2523,14 +2523,43 @@ test('qualifies the installed Native Client business and interaction paths', { t
     {
       const host = await scene.startHost({ scenario: 'foreground-tool', holdTool: true })
       let client: NativeClient | undefined
+      const hostOrigin = host.ready.localHost.origin
+      assert(typeof hostOrigin === 'string' && hostOrigin !== '')
+      const originalFetch = globalThis.fetch
+      let uploadCalls = 0
+      let promptCalls = 0
+      let uploadsBeforePrompt = -1
+      let callbackCountBeforePrompt = -1
+      const callbackIds: string[] = []
+      let uploadsAtCallback = -1
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, hostOrigin)
+        if (url.pathname === '/api/session/uploadFileBinary') uploadCalls += 1
+        if (methodOf(init) === 'session/prompt') {
+          promptCalls += 1
+          uploadsBeforePrompt = uploadCalls
+          callbackCountBeforePrompt = callbackIds.length
+        }
+        return await originalFetch(input, init)
+      }
       try {
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'file-input')
         const bytes = Buffer.from('native typed file payload\n', 'utf8')
-        const prompt = accepted(await session.prompt({ content: [
-          { type: 'text', text: 'native typed file input' },
-          { type: 'file', name: 'native-input.txt', bytes },
-        ] }), 'typed file prompt')
+        const prompt = accepted(await session.prompt({
+          content: [
+            { type: 'text', text: 'native typed file input' },
+            { type: 'file', name: 'native-input.txt', bytes },
+          ],
+          onRequestId: requestId => {
+            callbackIds.push(requestId)
+            uploadsAtCallback = uploadCalls
+          },
+        }), 'typed file prompt')
+        expect(callbackIds, 'the staging callback observes exactly the official request id').toEqual([prompt.requestId])
+        expect(uploadsAtCallback, 'the real upload must already have happened when the callback runs').toBeGreaterThanOrEqual(1)
+        expect(uploadsBeforePrompt, 'the business prompt must follow the real staged upload').toBeGreaterThanOrEqual(1)
+        expect(callbackCountBeforePrompt, 'the callback must run before the business prompt is dispatched').toBe(1)
         const user = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'user/message' && event.data?.source?.rpcId === prompt.requestId,
           'typed file durable user/message')
@@ -2558,8 +2587,42 @@ test('qualifies the installed Native Client business and interaction paths', { t
           event => event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId,
           'typed file tool/result')
         expect(toolResult.data?.message?.isError).not.toBe(true)
-        pass('typed-file-input', { sessionId, attachment: file, modelRow, terminal, toolCallId: toolCall.data?.callId })
+
+        // The staging/business boundary is one real upload: after the receipt
+        // exists, the callback aborts, and no business prompt may be sent.
+        const abort = new AbortController()
+        const abortIds: string[] = []
+        const uploadsBeforeAbort = uploadCalls
+        const promptsBeforeAbort = promptCalls
+        const abortBytes = Buffer.from('native abort staging payload\n', 'utf8')
+        const aborted = await session.prompt({
+          content: [
+            { type: 'text', text: 'native typed file abort after staging' },
+            { type: 'file', name: 'native-abort.txt', bytes: abortBytes },
+          ],
+          signal: abort.signal,
+          onRequestId: requestId => {
+            abortIds.push(requestId)
+            abort.abort(new Error('qualification: abort after the staged receipt'))
+          },
+        })
+        expect(aborted.kind, `staging-complete abort must stay pre-dispatch: ${resultSummary(aborted)}`).toBe('not-dispatched')
+        expect(aborted).toMatchObject({ code: 'NATIVE_OPERATION_CANCELLED', requestId: abortIds[0] })
+        expect(abortIds).toHaveLength(1)
+        expect(typeof abortIds[0]).toBe('string')
+        expect(uploadCalls - uploadsBeforeAbort, 'the aborted prompt still staged its file exactly once').toBe(1)
+        expect(promptCalls - promptsBeforeAbort, 'an aborted staged prompt must dispatch no business prompt').toBe(0)
+        pass('typed-file-input', {
+          sessionId,
+          attachment: file,
+          modelRow,
+          terminal,
+          toolCallId: toolCall.data?.callId,
+          callback: { count: callbackIds.length, idMatched: callbackIds[0] === prompt.requestId, uploadsBeforePrompt },
+          stagingAbort: { result: aborted.kind, code: aborted.kind === 'not-dispatched' ? aborted.code : undefined, uploads: 1, dispatches: 0 },
+        })
       } finally {
+        globalThis.fetch = originalFetch
         await client?.close()
         await scene.stopHost(host)
       }
@@ -3295,6 +3358,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
       let promptPayload: unknown
       let pageCalls = 0
       let promptHeld = false
+      const callbackIds: string[] = []
+      let callbackCountAtPromptDispatch = -1
       globalThis.fetch = async (input, init) => {
         const method = methodOf(init)
         if (method === 'session/page') pageCalls += 1
@@ -3304,6 +3369,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // retirement frame.
         if (pendingRequestId === undefined && method === 'session/prompt' && typeof init?.body === 'string') {
           promptPayload = JSON.parse(init.body)
+          callbackCountAtPromptDispatch = callbackIds.length
           const requestId = requestIdOfPayload(promptPayload)
           if (requestId !== undefined) pendingRequestId = requestId
         }
@@ -3332,9 +3398,14 @@ test('qualifies the installed Native Client business and interaction paths', { t
             if (submission.requestId === pendingRequestId) echoResolution = client!.resolvePrompt(sessionId, pendingRequestId)
           }
         })
-        const prompting = session.prompt({ content: [{ type: 'text', text: 'native accepted echo' }] })
+        const prompting = session.prompt({
+          content: [{ type: 'text', text: 'native accepted echo' }],
+          onRequestId: requestId => { callbackIds.push(requestId) },
+        })
         const requestId = defined(await waitFor('pending Native request id', () => pendingRequestId, value => value !== undefined, 15_000)
           .catch(error => { throw new Error(`${error instanceof Error ? error.message : String(error)}; payload=${JSON.stringify(promptPayload)}`) }), 'pending Native request id')
+        expect(callbackCountAtPromptDispatch, 'the callback must record the minted id synchronously before the business prompt is dispatched').toBe(1)
+        expect(callbackIds, 'the callback observes exactly the official request id').toEqual([requestId])
         await waitFor('accepted Native echo', () => {
           const snapshot = session.snapshot()
           return observedEchoes.has(requestId)
@@ -3398,7 +3469,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
         })
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const terminal = await waitForPromptTerminal(scene, sessionId, requestId, 'accepted-echo prompt')
-        pass('accepted-echo-resolution', { sessionId, requestId, pageCalls, terminal })
+        pass('accepted-echo-resolution', {
+          sessionId,
+          requestId,
+          pageCalls,
+          terminal,
+          callback: { count: callbackIds.length, idMatched: callbackIds[0] === requestId, callbackBeforeDispatch: callbackCountAtPromptDispatch === 1 },
+        })
       } finally {
         promptGate.resolve()
         globalThis.fetch = originalFetch
@@ -3424,7 +3501,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(liveState.active).toBe(true)
         expect(liveState.running).toBe(true)
         expect(liveState.queue).toEqual([])
-        const queued = accepted(await session.prompt({ content: [{ type: 'text', text: 'native queued then steered' }] }), 'queued prompt')
+        const queuedCallbackIds: string[] = []
+        const queued = accepted(await session.prompt({
+          content: [{ type: 'text', text: 'native queued then steered' }],
+          onRequestId: requestId => { queuedCallbackIds.push(requestId) },
+        }), 'queued prompt')
+        expect(queuedCallbackIds, 'the queued prompt callback observes its own official request id').toEqual([queued.requestId])
         const queuedEvent = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-turn'
             && (event.data?.inserted ?? []).some((item: Record<string, any>) => item?.source?.rpcId === queued.requestId),
@@ -3722,8 +3804,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
             if (created.kind !== 'committed') throw new Error('ACK child create: ' + created.kind)
             const session = await client.openSession(created.value.sessionId)
             if (session.kind !== 'ok') throw new Error('ACK child open: ' + session.kind)
-            const result = await session.value.prompt({ content: [{ type: 'text', text: process.env.NAF_ACK_MARKER }] })
-            process.send?.({ type: 'result', sessionId: created.value.sessionId, result, injectionProof: { promptResponseSeen, ackBodyCancelled } })
+            const callbackIds = []
+            const result = await session.value.prompt({
+              content: [{ type: 'text', text: process.env.NAF_ACK_MARKER }],
+              onRequestId: requestId => { callbackIds.push(requestId) },
+            })
+            process.send?.({ type: 'result', sessionId: created.value.sessionId, result, callbackIds, injectionProof: { promptResponseSeen, ackBodyCancelled } })
             await client.close()
             process.disconnect?.()
           } catch (error) {
@@ -3770,6 +3856,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           ackBodyCancelled: true,
         })
         const requestId = accepted(result, 'ACK-loss prompt reconciled by official acceptance evidence').requestId
+        expect(message.callbackIds, 'the fresh realm callback observes the same official request id').toEqual([requestId])
         await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
           'ACK-loss held Turn')
@@ -4986,6 +5073,565 @@ test('qualifies the installed Native Client business and interaction paths', { t
     } catch (cleanupError) {
       if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'Native qualification and Scene cleanup both failed')
       throw cleanupError
+    }
+    if (primary === undefined) {
+      evidence.status = 'PASS'
+      save()
+    }
+  }
+})
+
+// The installed candidate proves one official prompt identity across dispatch,
+// fences, and the real continuable-child route. It uses the existing child
+// work fixture and real Host generations; no structural fake stands in for a
+// Host catalog, prompt route or Turn.
+test('qualifies Native prompt identity admission and continuable child delivery', { timeout: 900_000 }, async () => {
+  const scene = await createSplitProcessScene()
+  const previousEnv = {
+    HOME: process.env.HOME,
+    DSH_HOME: process.env.DSH_HOME,
+    SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
+  }
+  const evidenceFile = join(evidenceDir, 'native-prompt-identity-evidence.json')
+  const evidence: Record<string, any> = {
+    startedAt: new Date().toISOString(),
+    candidate: scene.candidate,
+    scope: scene.scope,
+    results: {} as Record<string, string>,
+  }
+  const save = (): void => {
+    writeFileSync(evidenceFile, JSON.stringify(evidence, null, 2), { mode: 0o600 })
+  }
+  const pass = (name: string, detail: unknown): void => {
+    evidence.results[name] = 'PASS'
+    evidence[name] = detail
+    save()
+  }
+
+  type ObservedWireCall = {
+    readonly order: number
+    readonly phase: string
+    readonly kind: 'session/prompt' | 'subagents/prompt' | 'subagents/interruptByUser' | 'session/cancel' | 'upload'
+    readonly target?: string
+    readonly sessionId?: string
+    readonly childSessionId?: string
+    readonly requestId?: string
+    readonly delivery?: string
+    readonly content?: readonly Record<string, any>[]
+    readonly rawArgs?: string
+  }
+  const wireCalls: ObservedWireCall[] = []
+  const fetchTraces: string[] = []
+  const promptCallbackCounts = new Map<number, number>()
+  const callbackTrackers = new Map<string, string[]>()
+  let wireOrder = 0
+  let wirePhase = 'live'
+  const originalFetch = globalThis.fetch
+  const targetOfArgs = (args: unknown): string | undefined => {
+    if (typeof args === 'string') return args
+    if (Array.isArray(args)) return typeof args[0] === 'string' ? args[0] : undefined
+    if (typeof args !== 'object' || args === null) return undefined
+    const record = args as Record<string, unknown>
+    if (typeof record.childSessionId === 'string') return record.childSessionId
+    if (typeof record.sessionId === 'string') return record.sessionId
+    return undefined
+  }
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, 'http://localhost')
+    const method = methodOf(init)
+    if (fetchTraces.length < 120) fetchTraces.push(`${url.pathname}:${method ?? '-'}:${typeof init?.body}:${typeof init?.body === 'string' ? init.body.slice(0, 120) : ''}`)
+    if (method === 'session/prompt' || method === 'subagents/prompt'
+      || method === 'subagents/interruptByUser' || method === 'session/cancel') {
+      const envelope = typeof init?.body === 'string' ? JSON.parse(init.body) as { payload?: unknown } : undefined
+      // Unary RPC bodies wrap the generated method arguments in
+      // `payload.args`, and a single named parameter (`request`) is keyed by
+      // its name. Mux stream frames use `payload.args` directly.
+      let args: unknown = envelope?.payload
+      for (let depth = 0; depth < 3 && args !== null && typeof args === 'object'; depth += 1) {
+        const wrapper = args as Record<string, unknown>
+        if ('args' in wrapper) { args = wrapper.args; continue }
+        if ('request' in wrapper) { args = wrapper.request; continue }
+        break
+      }
+      const record = typeof args === 'object' && args !== null && !Array.isArray(args) ? args as Record<string, any> : undefined
+      const target = targetOfArgs(args)
+      const kind = method as ObservedWireCall['kind']
+      const order = wireOrder++
+      const tracker = target === undefined ? undefined : callbackTrackers.get(`${kind}:${target}`)
+      if (tracker !== undefined) promptCallbackCounts.set(order, tracker.length)
+      wireCalls.push({
+        order,
+        phase: wirePhase,
+        kind,
+        ...target === undefined ? {} : { target },
+        ...typeof record?.sessionId === 'string' ? { sessionId: record.sessionId } : {},
+        ...typeof record?.childSessionId === 'string' ? { childSessionId: record.childSessionId } : {},
+        requestId: requestIdOfPayload(args),
+        ...typeof record?.delivery === 'string' ? { delivery: record.delivery } : {},
+        ...Array.isArray(record?.content) ? { content: record.content as Record<string, any>[] } : {},
+        ...args === undefined ? {} : { rawArgs: JSON.stringify(args) },
+      })
+    } else if (url.pathname === '/api/session/uploadFileBinary') {
+      wireCalls.push({ order: wireOrder++, phase: wirePhase, kind: 'upload' })
+    }
+    return await originalFetch(input, init)
+  }
+
+  const promptCalls = (target: string): readonly ObservedWireCall[] => wireCalls.filter(call =>
+    (call.kind === 'session/prompt' || call.kind === 'subagents/prompt') && call.target === target)
+  const childCancelCalls = (): readonly ObservedWireCall[] => wireCalls.filter(call => call.kind === 'subagents/interruptByUser')
+  const ordinaryCancelCalls = (): readonly ObservedWireCall[] => wireCalls.filter(call => call.kind === 'session/cancel')
+  const uploadCalls = (): readonly ObservedWireCall[] => wireCalls.filter(call => call.kind === 'upload')
+  const nativeClients: NativeClient[] = []
+  const hosts: SplitProcessHostHandle[] = []
+  let primary: unknown
+  try {
+    process.env.HOME = scene.installation.base.env.HOME
+    process.env.DSH_HOME = scene.installation.dshHome
+    process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
+    const nativeEntry = join(scene.installation.profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'native-client.mjs')
+    expect(existsSync(nativeEntry), `installed Native entry is absent: ${nativeEntry}`).toBe(true)
+    ;({ attachNativeClient } = await import(pathToFileURL(nativeEntry).href) as {
+      attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
+    })
+    evidence.nativeEntry = nativeEntry
+    save()
+
+    const host = await scene.startHost({ scenario: 'child', holdChild: true })
+    hosts.push(host)
+    const marker = `ns4p-${Date.now()}-${process.pid}`
+    const client = await attach(scene, host)
+    nativeClients.push(client)
+    const parent = await createSession(scene, client, 'ns4p-child')
+    const { sessionId, session } = parent
+
+    // I2a.1 — a callback throw is a typed pre-dispatch failure carrying the
+    // minted id; no business request and no acceptance evidence exist.
+    const throwIds: string[] = []
+    let throwCalls = 0
+    const dispatchesBeforeThrow = promptCalls(sessionId).length
+    const usersBeforeThrow = durableEvents(scene, sessionId).filter(event => event.type === 'user/message').length
+    const threw = await session.prompt({
+      content: [{ type: 'text', text: `${marker}-callback-throw` }],
+      onRequestId: requestId => {
+        throwCalls += 1
+        throwIds.push(requestId)
+        throw undefined
+      },
+    })
+    expect(threw.kind, resultSummary(threw)).toBe('not-dispatched')
+    expect(threw).toMatchObject({ code: 'NATIVE_PROMPT_NOT_DISPATCHED', requestId: throwIds[0] })
+    expect(throwCalls).toBe(1)
+    expect(throwIds).toHaveLength(1)
+    expect(typeof throwIds[0]).toBe('string')
+    expect(throwIds[0]!.length).toBeGreaterThan(0)
+    expect(promptCalls(sessionId).length, 'a throwing callback must dispatch no business prompt').toBe(dispatchesBeforeThrow)
+    const usersAfterThrow = durableEvents(scene, sessionId).filter(event => event.type === 'user/message')
+    expect(usersAfterThrow.length).toBe(usersBeforeThrow)
+    expect(usersAfterThrow.some(event => event.data?.source?.rpcId === throwIds[0])).toBe(false)
+    const throwSnapshot = session.snapshot()
+    assert(throwSnapshot.kind === 'ok')
+    expect(throwSnapshot.value.pendingSubmissions.some(entry => entry.requestId === throwIds[0])).toBe(false)
+
+    // I2a.2 — a callback abort keeps the capture bound to the same code path
+    // while a pre-aborted admission never mints an id or calls back.
+    const abortController = new AbortController()
+    const abortIds: string[] = []
+    const dispatchesBeforeAbort = promptCalls(sessionId).length
+    const aborted = await session.prompt({
+      content: [{ type: 'text', text: `${marker}-callback-abort` }],
+      signal: abortController.signal,
+      onRequestId: requestId => {
+        abortIds.push(requestId)
+        abortController.abort(new Error('qualification: abort before dispatch'))
+      },
+    })
+    expect(aborted).toMatchObject({ kind: 'not-dispatched', code: 'NATIVE_OPERATION_CANCELLED', requestId: abortIds[0] })
+    expect(abortIds).toHaveLength(1)
+    expect(promptCalls(sessionId).length, 'a callback abort must dispatch no business prompt').toBe(dispatchesBeforeAbort)
+    expect(durableEvents(scene, sessionId).some(event =>
+      event.type === 'user/message' && event.data?.source?.rpcId === abortIds[0])).toBe(false)
+    const preAbort = new AbortController()
+    preAbort.abort(new Error('qualification: pre-aborted admission'))
+    let preAbortCalls = 0
+    const preAborted = await session.prompt({
+      content: [{ type: 'text', text: `${marker}-pre-aborted` }],
+      signal: preAbort.signal,
+      onRequestId: () => { preAbortCalls += 1 },
+    })
+    expect(preAborted).toMatchObject({ kind: 'not-dispatched', code: 'NATIVE_OPERATION_CANCELLED' })
+    expect('requestId' in preAborted ? preAborted.requestId : undefined).toBe(undefined)
+    expect(preAbortCalls, 'a pre-aborted admission never calls back').toBe(0)
+
+    // I2a.3 — a callback close must drain through the existing handle
+    // ownership: this handle closes, its sibling and the root stay usable.
+    const closingHandle = ok(await client.openSession(sessionId), 'sibling parent handle for close reentry')
+    let closeCallbackCalls = 0
+    let closeRequestId: string | undefined
+    let closeSettlement: Promise<void> | undefined
+    const dispatchesBeforeClose = promptCalls(sessionId).length
+    const closedPrompt = await closingHandle.prompt({
+      content: [{ type: 'text', text: `${marker}-callback-close` }],
+      onRequestId: requestId => {
+        closeCallbackCalls += 1
+        closeRequestId = requestId
+        closeSettlement = closingHandle.close()
+      },
+    })
+    expect(closedPrompt.kind, resultSummary(closedPrompt)).toBe('closed')
+    expect(closedPrompt).toMatchObject({ code: 'NATIVE_SESSION_CLOSED', requestId: closeRequestId })
+    expect(closeCallbackCalls).toBe(1)
+    expect(promptCalls(sessionId).length, 'a callback close must dispatch no business prompt').toBe(dispatchesBeforeClose)
+    assert(closeSettlement !== undefined)
+    await settleWithin(closeSettlement, 'callback Session close settlement', 60_000)
+    expect(closingHandle.snapshot().kind).toBe('closed')
+    expect(ok(client.status(), 'root status after callback Session close').transport).toBe('connected')
+    const siblingAlive = await session.rename(`${marker}-sibling-alive`)
+    expect(siblingAlive.kind, resultSummary(siblingAlive)).toBe('committed')
+    pass('fences', {
+      callbackThrow: { result: threw.kind, code: threw.kind === 'not-dispatched' ? threw.code : undefined, requestId: throwIds[0], dispatches: 0 },
+      callbackAbort: { result: aborted.kind, code: aborted.kind === 'not-dispatched' ? aborted.code : undefined, requestId: abortIds[0], dispatches: 0 },
+      preAborted: { result: preAborted.kind, callbacks: preAbortCalls, requestId: 'absent' },
+      callbackClose: { result: closedPrompt.kind, code: closedPrompt.kind === 'closed' ? closedPrompt.code : undefined, requestId: closeRequestId, dispatches: 0 },
+      siblingAlive: siblingAlive.kind,
+    })
+
+    // I2b.1 — one real parent prompt mints the id before the actual
+    // session/prompt wire call and starts a real continuable child.
+    const subagentViews: Array<NativeResultLike<NativeSubagentSnapshot>> = []
+    const offSubagents = session.observeSubagents(result => { subagentViews.push(result) })
+    defined(await waitFor('initial child observation', () => subagentViews.at(-1),
+      result => result?.kind === 'ok'), 'initial child observation')
+    const parentCallbackIds: string[] = []
+    callbackTrackers.set(`session/prompt:${sessionId}`, parentCallbackIds)
+    const parentPrompt = accepted(await session.prompt({
+      content: [{ type: 'text', text: `${marker}-parent` }],
+      onRequestId: requestId => { parentCallbackIds.push(requestId) },
+    }), 'parent prompt that starts the continuable child')
+    const parentWire = defined(promptCalls(sessionId).find(call => call.requestId === parentPrompt.requestId), 'parent session/prompt wire')
+    expect(parentCallbackIds).toEqual([parentPrompt.requestId])
+    expect(parentWire.target).toBe(sessionId)
+    expect(promptCallbackCounts.get(parentWire.order), 'the parent callback ran before its business prompt').toBe(1)
+    const childView = defined(await waitFor('running continuable child', () => subagentViews.at(-1),
+      result => result?.kind === 'ok'
+        && result.value.descendants.some(entry => entry.kind === 'child' && entry.activity === 'running')), 'running continuable child')
+    assert(childView.kind === 'ok')
+    const child = childView.value.descendants.find(entry => entry.kind === 'child' && entry.activity === 'running')!
+    assert(child.kind === 'child')
+    expect(child.parentId).toBe(sessionId)
+    expect(child.id).not.toBe(sessionId)
+    expect(child.mode).toBe('continuable')
+    const catalog = await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'subagent/catalog' && event.data?.childId === child.id,
+      'subagent/catalog child identity')
+    expect(catalog.data?.mode).toBe('continuable')
+    const heldChild = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'child-stream-held' && event.sessionId === child.id,
+      'child initial stream held')
+    expect(heldChild.sessionId).toBe(child.id)
+    const childInitialUser = await scene.waitForSessionEvent(child.id, 0,
+      event => event.type === 'user/message' && eventText(event).includes('c1-child-task'),
+      'child initial durable user/message')
+    const childInitialTurn = Number(nearestTurnStart(durableEvents(scene, child.id), childInitialUser).data?.turn)
+    expect(Number.isSafeInteger(childInitialTurn)).toBe(true)
+
+    // I2b.2 — a known child refuses the whole ordered input before any
+    // upload, mint, callback or business dispatch.
+    const childHandle = ok(await client.openSession(child.id), 'open continuable child')
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#3060a0' } }).png().toBuffer()
+    const uploadsBeforeChildFile = uploadCalls().length
+    const dispatchesBeforeChildFile = promptCalls(child.id).length
+    let childFileCallbacks = 0
+    const childFile = await childHandle.prompt({
+      content: [
+        { type: 'text', text: `${marker}-child-file` },
+        { type: 'image', mediaType: 'image/png', bytes: png, name: 'ns4p-child.png' },
+        { type: 'file', name: 'ns4p-child.txt', bytes: Buffer.from('ns4p child file\n', 'utf8') },
+      ],
+      onRequestId: () => { childFileCallbacks += 1 },
+    })
+    expect(childFile, resultSummary(childFile)).toMatchObject({ kind: 'unsupported', code: 'NATIVE_PROMPT_SUBAGENT_FILE_UNSUPPORTED' })
+    expect('requestId' in childFile ? childFile.requestId : undefined).toBe(undefined)
+    expect(childFileCallbacks, 'a refused child file input never calls back').toBe(0)
+    expect(uploadCalls().length, 'a known child file must never reach the upload route').toBe(uploadsBeforeChildFile)
+    expect(promptCalls(child.id).length, 'a known child file must never reach a prompt route').toBe(dispatchesBeforeChildFile)
+
+    // I2b.3 — ordered text/image/text reaches the official child route with
+    // the callback id equal to the wire id, and the queue response is not a
+    // Turn terminal.
+    const childCallbackIds: string[] = []
+    callbackTrackers.set(`subagents/prompt:${child.id}`, childCallbackIds)
+    const childQueue = accepted(await childHandle.prompt({
+      content: [
+        { type: 'text', text: `${marker}-child-A` },
+        { type: 'image', mediaType: 'image/png', bytes: png, name: 'ns4p-child.png' },
+        { type: 'text', text: `${marker}-child-B` },
+      ],
+      mode: 'queue',
+      onRequestId: requestId => { childCallbackIds.push(requestId) },
+    }), 'child queue prompt')
+    expect(childCallbackIds).toEqual([childQueue.requestId])
+    const childWire = defined(promptCalls(child.id).find(call => call.kind === 'subagents/prompt' && call.requestId === childQueue.requestId), 'child subagents/prompt wire')
+    expect(childWire.childSessionId).toBe(child.id)
+    expect(childWire.delivery).toBe('queue')
+    expect(promptCallbackCounts.get(childWire.order), 'the child callback ran before its business prompt').toBe(1)
+    const wireTypes = (childWire.content ?? []).map(part => part.type)
+    expect(wireTypes).toEqual(['text', 'image', 'text'])
+    const wireTexts = (childWire.content ?? []).filter(part => part.type === 'text').map(part => part.text)
+    expect(wireTexts).toEqual([`${marker}-child-A`, `${marker}-child-B`])
+    const wireImage = (childWire.content ?? []).find(part => part.type === 'image')
+    expect(wireImage?.mediaType).toBe('image/png')
+    expect(wireImage?.data).toBe(png.toString('base64'))
+
+    // I2b.4 — the still-held initial Turn is interrupted through the official
+    // child cancel route; keepInbox preserves the queued continuation, which
+    // reaches the real model and completes with the callback id.
+    const childCancelsBefore = childCancelCalls().length
+    const ordinaryCancelsBefore = ordinaryCancelCalls().length
+    acceptedVoid(await childHandle.cancel(), 'child cancel')
+    const childCancelWires = childCancelCalls().slice(childCancelsBefore)
+    expect(childCancelWires, 'the child cancel must use exactly one official child interrupt').toHaveLength(1)
+    expect(childCancelWires[0]!.target).toBe(child.id)
+    expect(childCancelWires[0]!.rawArgs).toContain(child.id)
+    expect(ordinaryCancelCalls().length, 'a child cancel must not use the ordinary Session cancel route').toBe(ordinaryCancelsBefore)
+    const childEnd = await scene.waitForSessionEvent(child.id, 0,
+      event => event.type === 'turn/end' && event.data?.turn === childInitialTurn,
+      'cancelled child initial turn/end')
+    expect(childEnd.data?.reason?.kind, 'the cancelled initial child Turn must end aborted').toBe('aborted')
+    expect(childEnd.data?.reason?.reason?.kind).toBe('user')
+    // The official keepInbox contract PARKS queued work after an aborted
+    // turn; the next waking send claims the preserved message. This wake is a
+    // real additional prompt, not a replay of the preserved one.
+    writeFileSync(host.childReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
+    const wakePrompt = accepted(await childHandle.prompt({
+      content: [{ type: 'text', text: `${marker}-child-wake` }],
+    }), 'child wake prompt after preserved continuation')
+    const continuationHeld = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'child-stream-held' && event.sessionId === child.id
+        && typeof event.userText === 'string' && event.userText.includes(`${marker}-child-A`),
+      'queued child continuation reached the real provider hold')
+    expect(continuationHeld.userText).toContain(`${marker}-child-B`)
+    const continuation = await scene.waitForSessionEvent(child.id, 0,
+      event => event.type === 'user/message' && event.data?.source?.rpcId === childQueue.requestId,
+      'queued child continuation durable user/message')
+    const continuationContent = (continuation.data?.content ?? []) as Record<string, any>[]
+    expect(continuationContent.map(part => part.type)).toEqual(['text', 'image', 'text'])
+    expect(continuationContent.filter(part => part.type === 'text').map(part => part.text))
+      .toEqual([`${marker}-child-A`, `${marker}-child-B`])
+    const continuationImage = continuationContent.find(part => part.type === 'image')?.attachment as NativeImageAttachmentRef
+    expect(continuationImage).toBeDefined()
+    expect(continuationImage.mediaType).toBe('image/png')
+    expect(continuationImage.bytes).toBe(png.byteLength)
+    const continuationTerminal = await waitForPromptTerminal(scene, child.id, childQueue.requestId, 'queued child continuation')
+    const continuationAssistant = defined(await waitFor('child continuation assistant inside its Turn', () =>
+      durableEvents(scene, child.id).find(event =>
+        event.type === 'assistant/message'
+        && seqOf(event) > Number(continuationTerminal.turnStartSeq)
+        && seqOf(event) < Number(continuationTerminal.turnEndSeq)
+        && eventText(event).includes('child answer')), value => value !== undefined), 'child continuation assistant inside its Turn')
+    const wakeTerminal = await waitForPromptTerminal(scene, child.id, wakePrompt.requestId, 'child wake prompt')
+    expect(Number(wakeTerminal.turnStartSeq)).toBeGreaterThanOrEqual(Number(continuationTerminal.turnStartSeq))
+    const promptEvidencePath = scene.installation.base.env.SPLIT_PROCESS_PROMPT_EVIDENCE
+    const modelRow = await waitFor('child continuation model evidence', () => {
+      if (!existsSync(promptEvidencePath)) return undefined
+      const text = readFileSync(promptEvidencePath, 'utf8')
+      if (!text.endsWith('\n')) return undefined
+      return text.slice(0, -1).split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, any>)
+        .filter(row => row.userImages?.some((entry: Record<string, any>) => entry.attachmentId === continuationImage.attachmentId))
+        .find(row => row.userTexts?.some((entry: string) => entry.includes(`${marker}-child-A`) && entry.includes(`${marker}-child-B`)))
+    }, row => row !== undefined)
+    const modelEvidence = defined(modelRow, 'child continuation model evidence')
+    expect(modelEvidence.userImages).toContainEqual(expect.objectContaining({
+      attachmentId: continuationImage.attachmentId,
+      mediaType: 'image/png',
+      bytes: png.byteLength,
+    }))
+    const parentTerminal = await waitForPromptTerminal(scene, sessionId, parentPrompt.requestId, 'parent prompt that started the child')
+    expect(ordinaryCancelCalls().length, 'the parent Turn must never be cancelled').toBe(ordinaryCancelsBefore)
+    pass('child-admission', {
+      parentSessionId: sessionId,
+      child: { id: child.id, mode: child.mode, parentId: child.parentId },
+      parent: { requestId: parentPrompt.requestId, callbackBeforeWire: promptCallbackCounts.get(parentWire.order) === 1, terminal: parentTerminal },
+      childFile: { result: childFile.kind, code: childFile.kind === 'unsupported' ? childFile.code : undefined, callbacks: childFileCallbacks, uploads: 0, dispatches: 0 },
+      childQueue: {
+        requestId: childQueue.requestId,
+        delivery: childWire.delivery,
+        contentTypes: wireTypes,
+        callbackBeforeWire: promptCallbackCounts.get(childWire.order) === 1,
+      },
+      childCancel: { accepted: true, wireTarget: childCancelWires[0]!.target },
+      initialTurn: { turn: childInitialTurn, terminal: childEnd.data?.reason?.kind, cause: childEnd.data?.reason?.reason?.kind },
+      continuation: {
+        turn: continuationTerminal.turn,
+        userSeq: continuationTerminal.userSeq,
+        messageId: continuationTerminal.messageId,
+        assistantSeq: seqOf(continuationAssistant),
+        terminalSeqs: [continuationTerminal.turnStartSeq, continuationTerminal.turnEndSeq],
+        preservedAfterCancel: true,
+        wakeRequestId: wakePrompt.requestId,
+        wakeTurn: wakeTerminal.turn,
+        image: { attachmentId: continuationImage.attachmentId, mediaType: continuationImage.mediaType, bytes: continuationImage.bytes },
+        modelRow: { userImages: modelEvidence.userImages.length, markerMatched: true },
+      },
+    })
+
+    // I2d — a callback root close fences the prompt, settles through the
+    // existing Client cleanup and leaves the same Host attachable.
+    const rootCloseCallbackIds: string[] = []
+    let rootCloseSettlement: Promise<void> | undefined
+    const dispatchesBeforeRootClose = promptCalls(sessionId).length
+    const rootClosed = await session.prompt({
+      content: [{ type: 'text', text: `${marker}-callback-root-close` }],
+      onRequestId: requestId => {
+        rootCloseCallbackIds.push(requestId)
+        rootCloseSettlement = client.close()
+      },
+    })
+    expect(rootClosed.kind, resultSummary(rootClosed)).toBe('closed')
+    expect(rootClosed).toMatchObject({ code: 'NATIVE_CLIENT_CLOSED', requestId: rootCloseCallbackIds[0] })
+    expect(rootCloseCallbackIds).toHaveLength(1)
+    expect(promptCalls(sessionId).length, 'a callback root close must dispatch no business prompt').toBe(dispatchesBeforeRootClose)
+    assert(rootCloseSettlement !== undefined)
+    await settleWithin(rootCloseSettlement, 'callback root close settlement', 60_000)
+    expect(session.snapshot().kind).toBe('closed')
+    expect(ok(client.status(), 'closed root status').transport).toBe('closed')
+    const oldRead = await session.history()
+    expect(oldRead.kind, 'an old aggregate never revives after root close').toBe('closed')
+    const freshClient = await attach(scene, host)
+    nativeClients.push(freshClient)
+    let freshFacts: Record<string, unknown>
+    try {
+      const freshStatus = ok(freshClient.status(), 'fresh root on the same Host')
+      expect(freshStatus.identity.scopeId).toBe(scene.scope.scopeId)
+      expect(freshStatus.identity.instanceId).toBe(host.ready.localHost.instanceId)
+      const freshRoster = ok(await freshClient.listSessions(), 'fresh roster on the same Host')
+      expect(freshRoster.some(row => row.sessionId === sessionId)).toBe(true)
+      expect(freshRoster.some(row => row.sessionId === child.id)).toBe(true)
+      const freshParent = ok(await freshClient.openSession(sessionId), 'fresh parent open on the same Host')
+      const freshViews: Array<NativeResultLike<NativeSubagentSnapshot>> = []
+      const offFresh = freshParent.observeSubagents(result => { freshViews.push(result) })
+      defined(await waitFor('fresh child rediscovery on the same Host', () => freshViews.at(-1),
+        result => result?.kind === 'ok'
+          && result.value.descendants.some(entry => entry.kind === 'child' && entry.id === child.id),
+        30_000), 'fresh child rediscovery on the same Host')
+      offFresh()
+      await freshParent.close()
+      const freshChildInfo = ok(await freshClient.readSessionInfo(child.id), 'fresh passive child header on the same Host')
+      expect(freshChildInfo.parentSessionId).toBe(sessionId)
+      freshFacts = {
+        instanceId: freshStatus.identity.instanceId,
+        roster: { parent: true, child: true },
+        childParent: freshChildInfo.parentSessionId,
+        oldAggregate: oldRead.kind,
+      }
+    } finally {
+      await freshClient.close()
+    }
+    pass('root-close-reentry', {
+      result: rootClosed.kind,
+      requestId: rootCloseCallbackIds[0],
+      dispatches: 0,
+      fresh: freshFacts,
+    })
+
+    // I2c — a genuinely new Host generation cannot continue the persisted
+    // child without its live tree root: the real Host refuses the delivery
+    // while the callback still reports the minted id.
+    await scene.stopHost(host)
+    const coldHost = await scene.startHost({ scenario: 'child', holdChild: true })
+    hosts.push(coldHost)
+    wirePhase = 'cold'
+    const coldClient = await attach(scene, coldHost)
+    nativeClients.push(coldClient)
+    try {
+      const coldStatus = ok(coldClient.status(), 'cold Host status')
+      expect(coldStatus.identity.scopeId).toBe(scene.scope.scopeId)
+      expect(coldStatus.identity.instanceId).toBe(coldHost.ready.localHost.instanceId)
+      expect(coldStatus.identity.instanceId).not.toBe(host.ready.localHost.instanceId)
+      const coldRoster = ok(await coldClient.listSessions(), 'cold Host roster')
+      const coldParentRow = defined(coldRoster.find(row => row.sessionId === sessionId), 'cold Host persisted parent row')
+      expect(coldParentRow.agentAvailable, 'the persisted parent must be cold on the new Host').toBe(false)
+      ok(await coldClient.readSession(sessionId, { maxMessages: 1 }), 'passive cold parent catalog read')
+      let coldChildOpen = await coldClient.openSession(child.id)
+      if (coldChildOpen.kind !== 'ok') {
+        ok(await coldClient.readSessionInfo(child.id), 'passive cold child header read')
+        coldChildOpen = await coldClient.openSession(child.id)
+      }
+      const coldChild = ok(coldChildOpen, 'exact cold child open')
+      try {
+        const coldCallbackIds: string[] = []
+        const coldMarker = `${marker}-cold-refusal`
+        const coldDispatchesBefore = promptCalls(child.id).length
+        const coldPrompt = await coldChild.prompt({
+          content: [{ type: 'text', text: coldMarker }],
+          onRequestId: requestId => { coldCallbackIds.push(requestId) },
+        })
+        expect(coldCallbackIds, 'the cold refusal still reports the minted id').toHaveLength(1)
+        expect(coldPrompt.kind, resultSummary(coldPrompt)).toBe('rejected')
+        expect(coldPrompt).toMatchObject({ code: 'subagent/delivery-unavailable', requestId: coldCallbackIds[0] })
+        const coldWires = promptCalls(child.id).slice(coldDispatchesBefore)
+        expect(coldWires, 'the cold child prompt reaches the official child route exactly once').toHaveLength(1)
+        expect(coldWires[0]!.kind).toBe('subagents/prompt')
+        expect(coldWires[0]!.requestId).toBe(coldCallbackIds[0])
+        expect(coldWires[0]!.target).toBe(child.id)
+        const coldUsers = durableEvents(scene, child.id)
+        expect(coldUsers.some(event => event.type === 'user/message'
+          && (event.data?.source?.rpcId === coldCallbackIds[0] || eventText(event).includes(coldMarker))),
+        'a refused cold delivery leaves no durable user acceptance').toBe(false)
+        const coldRosterAfter = ok(await coldClient.listSessions(), 'cold Host roster after refusal')
+        expect(defined(coldRosterAfter.find(row => row.sessionId === sessionId), 'cold parent row after refusal').agentAvailable).toBe(false)
+        pass('cold-refusal', {
+          requestId: coldCallbackIds[0],
+          result: coldPrompt.kind,
+          code: coldPrompt.kind === 'rejected' ? coldPrompt.code : undefined,
+          wire: { kind: coldWires[0]!.kind, target: coldWires[0]!.target, delivery: coldWires[0]!.delivery },
+          parentCold: true,
+          durableUser: false,
+        })
+      } finally {
+        await coldChild.close()
+      }
+    } finally {
+      await coldClient.close()
+    }
+    evidence.completedAt = new Date().toISOString()
+  } catch (error) {
+    primary = error
+    evidence.status = 'FAIL'
+    evidence.error = error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error)
+    evidence.fetchTraces = fetchTraces
+    evidence.wireCalls = wireCalls.slice(0, 40)
+    save()
+    throw error
+  } finally {
+    globalThis.fetch = originalFetch
+    const cleanupErrors: unknown[] = []
+    for (const client of [...nativeClients].reverse()) {
+      try { await client.close() } catch (error) { cleanupErrors.push(error) }
+    }
+    for (const host of hosts) {
+      if (host.exited) continue
+      try { await scene.stopHost(host) } catch (error) { cleanupErrors.push(error) }
+    }
+    if (previousEnv.HOME === undefined) delete process.env.HOME
+    else process.env.HOME = previousEnv.HOME
+    if (previousEnv.DSH_HOME === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousEnv.DSH_HOME
+    if (previousEnv.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
+    else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousEnv.SPLIT_PROCESS_DSH_ANCHOR
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      cleanupErrors.push(cleanupError)
+    }
+    if (cleanupErrors.length > 0) {
+      if (primary !== undefined) {
+        throw new AggregateError([primary, ...cleanupErrors], 'Native prompt identity qualification and Scene cleanup both failed')
+      }
+      evidence.status = 'FAIL'
+      evidence.cleanupErrors = cleanupErrors.map(error => error instanceof Error ? error.message : String(error))
+      save()
+      throw cleanupErrors[0]
     }
     if (primary === undefined) {
       evidence.status = 'PASS'
