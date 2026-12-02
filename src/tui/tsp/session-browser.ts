@@ -12,7 +12,10 @@ import {
   type SessionBrowserRow,
   type SessionBrowserSearchResult,
 } from '../../app/command/session-browser-presentation.ts'
-import type { SessionArchiveActionOutcome } from '../../app/command/session-archive-action.ts'
+import {
+  SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
+  type SessionArchiveActionOutcome,
+} from '../../app/command/session-archive-action.ts'
 import type { SessionArchiveActivity } from '../../runtime/session-archive-mutation-port.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { sanitizeSessionSearchInput } from '../../domain/session/browser.ts'
@@ -439,7 +442,11 @@ function browsePrimary(panel: SessionBrowserPanel): FooterBase | undefined {
   if (panel.snapshot.resumePending || panel.unarchivePending) return undefined
   const row = selectedSessionRow(panel)
   if (row !== undefined) {
-    if (row.archive === 'archived') return panel.request.onUnarchiveSession === undefined ? undefined : 'unarchive'
+    const archive = row.archive ?? 'current'
+    if (archive === 'archived') return panel.request.onUnarchiveSession === undefined ? undefined : 'unarchive'
+    // An unprovable archive fact is never permission to Open: no primary is
+    // painted, and the Enter/activate admission refuses with a truthful notice.
+    if (archive !== 'current') return undefined
     if (row.id === panel.request.subject.currentSessionId) return undefined
     return 'resume'
   }
@@ -1748,7 +1755,8 @@ export class TspSessionBrowser {
     // The ONE applicable primary of the current typed target.
     if (base === 'resume') {
       const row = selectedSessionRow(panel)
-      if (row !== undefined && row.id !== panel.request.subject.currentSessionId && row.archive !== 'archived') {
+      if (row !== undefined && row.id !== panel.request.subject.currentSessionId
+        && (row.archive ?? 'current') === 'current') {
         this.act(panel, panel.revision, { kind: 'resume', sessionId: row.id, source: 'footer' })
       }
       return
@@ -1967,16 +1975,22 @@ export class TspSessionBrowser {
         return
       case 'resume': {
         if (panel.snapshot.resumePending || !visibleRows(panel).some((row) => row.id === intent.sessionId)) return
-        // SB-3: an archived row is READ-ONLY. It remains inspectable, but
-        // Resume is refused before any intent reaches the application.
-        if (visibleRows(panel).find(row => row.id === intent.sessionId)?.archive === 'archived') {
-          this.notify('Session archived — resolve or unarchive', 'error')
-          return
-        }
         // Activating the Session this Browser was opened from closes it: it is
-        // a return to the same Session, never a Resume intent.
+        // a return to the same Session, never a Resume intent. The current row
+        // keeps this Return path even when its own archive fact is restricted.
         if (intent.sessionId === panel.request.subject.currentSessionId) {
           this.close(panel, true)
+          return
+        }
+        // SB-3: an archived row is READ-ONLY and an unprovable archive fact is
+        // never permission to Open. Both are refused before any intent reaches
+        // the application; the notice names the real reason.
+        const archive = visibleRows(panel).find(row => row.id === intent.sessionId)?.archive ?? 'current'
+        if (archive !== 'current') {
+          this.notify(
+            archive === 'archived' ? 'Session archived — resolve or unarchive' : SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
+            'error',
+          )
           return
         }
         panel.selected = intent.sessionId

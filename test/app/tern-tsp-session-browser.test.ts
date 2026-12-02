@@ -33,7 +33,7 @@ import {
   sendSelect,
   type WireNode,
 } from '../support/tsp-picker-wire.ts'
-import { inertActivityObservation } from '../support/session-workspace-facts-fake.ts'
+import { inertActivityObservation, unconfiguredSessionWorkspaceFacts } from '../support/session-workspace-facts-fake.ts'
 import type { ActivityObservation } from '../../src/runtime/session-workspace-facts-port.ts'
 
 /** An observation that publishes the given facts for every roster commit. */
@@ -292,13 +292,18 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
   const diag = createDiag({ stderrLevel: 'off' })
   t.after(() => diag.dispose())
   // SB-3: the ONE Client-root archive observation, started before the open and
-  // borrowed by the Browser instead of a per-open follow.
+  // borrowed by the Browser instead of a per-open follow. A case that does not
+  // configure Workspace facts still needs a PROVEN archive fact for admission;
+  // the shared fake publishes the truthful empty composition baseline (nothing
+  // archived), while the read owner keeps that case's flat Workspace fallback.
   const archiveController = new AbortController()
-  const workspaceArchive = workspaceFacts === undefined
-    ? undefined
-    : new WorkspaceArchiveObservation({ facts: workspaceFacts, signal: archiveController.signal, diag })
-  workspaceArchive?.start()
-  t.after(() => { archiveController.abort(); workspaceArchive?.dispose() })
+  const workspaceArchive = new WorkspaceArchiveObservation({
+    facts: workspaceFacts ?? unconfiguredSessionWorkspaceFacts(),
+    signal: archiveController.signal,
+    diag,
+  })
+  workspaceArchive.start()
+  t.after(() => { archiveController.abort(); workspaceArchive.dispose() })
   const resumeIntents: Array<{ sessionId: string; currentSessionId: string | undefined; source: string }> = []
   const resumeSettlements: Array<(outcome: import('../../src/app/command/session-browser-read.ts').SessionBrowserResumeSettlement) => void> = []
   let current = true
@@ -317,7 +322,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     diag,
     sessionId: () => currentSessionId ?? undefined,
     sessionWorkspaceFacts: workspaceFacts,
-    ...(workspaceArchive === undefined ? {} : { workspaceArchive }),
+    workspaceArchive,
     ...ownerCallbacks,
     onResumeIntent: (intent, _scope, settle) => { resumeIntents.push(intent); resumeSettlements.push(settle) },
   })
@@ -2576,6 +2581,36 @@ test('an archived row keeps the Archived prefix and offers no Resume/Archive', a
   assert.deepEqual(archiveCalls, [], 'Enter on an archived row dispatches no archive')
   assert.ok(pane.frameCount() >= frames)
   await waitUntil('the refusal is stated truthfully', () => sheetText(pane, 'dock').includes('Session archived'))
+})
+
+function unknownArchiveFacts(): SessionWorkspaceFactsPort {
+  return {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+}
+
+test('an unprovable archive view never offers or dispatches Resume', async (t) => {
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    unknownArchiveFacts(), { onAddDirectory: () => {} })
+  const { pane } = m
+  await waitUntil('the rows are listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the Session row is selected', () => props(pane).selected === 'session:session-other')
+  assert.deepEqual(footerBases(pane), ['close', 'actions'],
+    'no Resume primary is painted when the archive fact is unknown')
+  pane.key('\r')
+  await waitUntil('the unknown admission is stated truthfully',
+    () => sheetText(pane, 'dock').includes('Archive unavailable — Session archive state is unknown'))
+  assert.deepEqual(m.resumeIntents, [], 'Enter dispatches no Resume intent under an unknown archive view')
 })
 
 test('the danger confirmation defaults to Cancel, dispatches ONE stop and withholds an unpaintable commit', async (t) => {

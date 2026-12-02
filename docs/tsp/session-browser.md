@@ -248,20 +248,39 @@ production default; TSP keeps the experimental opt-in described in
   query owner. On both renderers the Current row's Enter/activate returns
   (closes the Browser) while every other listed row is the pre-existing guarded
   Resume; the read-owner admission and settlement contract above is unchanged.
-- Footer order is Close, Details, Use directory (sessionless Folder selection),
-  New session, Add directory, Resume; each unavailable action carries its own
-  reason and only enabled actions take keyboard focus. With a Folder
-  selected there is no Session target, so the inapplicable Details and Resume
-  buttons are omitted rather than painted disabled; the remaining actions keep
-  their order and labels, and Add stays pointer-contained in the narrow client
-  action bar. Show more keeps the existing disabled session actions. Resume keeps the `primary` action
-  designation when offered; it is enabled only for a listed, non-current
-  selection while no switch is pending. Loading, empty, unavailable, error, no
-  selection, current-row and pending states keep it disabled with an explicit
-  action reason. The client represents disabled Resume as `primary off`; the
-  label can be unreadable while hovered. This is an Owner-accepted external
-  client limitation: no styling change is authorized and reason-tooltip paint is
-  unverified.
+- The native footer is ONE compact shape at every supported width: `Close`,
+  `Actions` and the ONE applicable primary — `Resume` for a normal non-current
+  Session row, `Unarchive` for an archived row, the Folder's `New session`
+  (`· Current` only on the proved hidden-current Workspace) or `Use directory`,
+  and no primary for the current row or no target. A disabled Resume
+  placeholder is never painted. A missing or unprovable archive fact never
+  offers Resume. The client may render a disabled primary as `primary off`; its
+  label can be unreadable while hovered (Owner-accepted external limitation, no
+  styling change authorized).
+- Details, Copy Session ID, Archive/Unarchive, the applicable Folder secondary,
+  View Options and Add directory live in a same-layer Actions Picker. Pointer
+  `select` only highlights; the explicit `Select` or the row's real activation
+  commits the ONE captured target/view revision through the existing archive
+  action owner, shared clipboard policy or Client-local view owner. Archived
+  rows keep the `Archived · ` label and never offer Resume or Archive;
+  `Unarchive` is their only recovery action. The applicable actions are omitted,
+  not painted disabled, for the current/no-target states.
+- The same-layer View page applies Archived sessions Hide/Show/Only immediately
+  through the Client-root view owner and returns to the SAME Browse query,
+  selection and expansion. A non-default filter is named in the subtitle; a
+  proven-ready Only empty result states `No archived sessions`, while an unknown
+  or failed archive view never claims an empty archived set. `F3`/`F4` are exact
+  unmodified local chords derived from `SESSION_WORKSPACE_CHORDS`; they are inert
+  in the Details Reader, the directory path editor, a suspended modal and the
+  page seats.
+- A typed active refusal opens the same-layer Stop-and-archive confirmation:
+  the exact target, the Host's real activity families, the queued-input-discard
+  risk and the retained history are readable together; Cancel is the initial
+  choice and dispatches nothing, and only an explicit `Stop & Archive` sends ONE
+  `stopActivity:true`. When the exact target is no longer in the accepted view,
+  the commit control and its admission are withheld. The archive ACK remains a
+  durable archive request, never proof that work stopped or that the queue was
+  retained.
 - The Reader owner validates the active panel, captured subject, listed target
   and pending latch. Browser events and native typed direct matches are admitted
   only for this read's listed main rows; typed direct matching is suppressed
