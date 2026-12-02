@@ -1132,8 +1132,12 @@ export interface SplitProcessScene {
   stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts>
   /** One Supervisor-owned raw UDS carrier to the exact current Host/attempt. */
   openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier>
-  /** One Supervisor-owned real public stdio bridge child. */
-  openAcpStdio(): Promise<AcpCarrier>
+  /** One Supervisor-owned real public stdio bridge child for the exact Host. */
+  openAcpStdio(host?: SplitProcessHostHandle): Promise<AcpCarrier>
+  /** Hold the external probe at one live raw+stdio carrier owner checkpoint. */
+  probeAcpCarrierLive(raw: AcpCarrier, stdio: AcpCarrier): Promise<void>
+  /** Hold the external probe at the native bound-before-Ready checkpoint. */
+  probeAcpBoundBeforeReady(attempt: HostAttemptHandle): Promise<void>
   /** Read-only facts of the exact current/profile ACP root and endpoint. */
   acpEndpointFacts(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpEndpointFacts>
   /** Place one owned foreign occupant at the exact endpoint (no caller path). */
@@ -2390,13 +2394,25 @@ class ProcessScene implements SplitProcessScene {
     return carrier
   }
 
-  async openAcpStdio(): Promise<AcpCarrier> {
+  async openAcpStdio(host?: SplitProcessHostHandle): Promise<AcpCarrier> {
     const facts = await this.request('OPEN_ACP_STDIO', {
       label: `acp-stdio-${String(++this.#acpControlSequence)}`,
+      ...(host === undefined ? {} : { hostId: host.hostId }),
     }, 120_000) as AcpCarrierFacts
     const carrier = this.#acpCarrier(facts)
     this.#acpCarriers.push(carrier)
     return carrier
+  }
+
+  async probeAcpCarrierLive(raw: AcpCarrier, stdio: AcpCarrier): Promise<void> {
+    await this.request('PROBE_ACP_CARRIER_LIVE', {
+      rawCarrierId: raw.carrierId,
+      stdioCarrierId: stdio.carrierId,
+    }, 600_000)
+  }
+
+  async probeAcpBoundBeforeReady(attempt: HostAttemptHandle): Promise<void> {
+    await this.request('PROBE_ACP_BOUND_BEFORE_READY', { entryId: attempt.entryId }, 600_000)
   }
 
   async acpEndpointFacts(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpEndpointFacts> {

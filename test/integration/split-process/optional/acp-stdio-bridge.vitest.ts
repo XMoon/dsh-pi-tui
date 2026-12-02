@@ -20,6 +20,7 @@ import {
   type QualificationClientHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { AcpRawPeer } from '../../../support/split-acp-client.ts'
 
 function exitOf(terminal: Record<string, any>): { code: number | null; signal: string | null } {
   return { code: terminal.code ?? null, signal: terminal.signal ?? null }
@@ -67,7 +68,7 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
 
     // ── Ready Host with the default-Off listener: no relay, fixed refusal. ──
     const host = await scene.startHost()
-    const off = await scene.openAcpStdio()
+    const off = await scene.openAcpStdio(host)
     const offTerminal = await off.waitTerminal(120_000)
     expect(exitOf(offTerminal), 'disabled listener exit code').toEqual({ code: 3, signal: null })
     expect(stderrOf(offTerminal), 'disabled listener refusal code').toContain('ACP_STDIO_LISTENER_DISABLED')
@@ -78,7 +79,7 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
     // ── A real enabled listener + the official SDK over the public bytes. ──
     peer = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
     expect(await scene.acpAccess(peer, true), 'the runtime listener is enabled').toMatchObject({ ok: true, status: 'enabled' })
-    const bridge = await scene.openAcpStdio()
+    const bridge = await scene.openAcpStdio(host)
     const app = acp.client({ name: 'dsh-pi-tui-acp-transport-control' })
     const connection = app.connect(acp.ndJsonStream(bridge.writable, bridge.readable))
     const initialized = await connection.agent.request(acp.methods.agent.initialize, {
@@ -90,6 +91,11 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
     expect(initialized.agentInfo.version, 'the handshake names the installed bundle version').toBe(scene.scope.bundleVersion)
     const bridgeFacts = await waitForRelay(bridge, 'the first public bridge')
     expectRealRelay(bridgeFacts, 'the first public bridge')
+    const rawCarrier = await scene.openAcpRaw(host)
+    const rawPeer = new AcpRawPeer(rawCarrier)
+    expect((await rawPeer.initialize()).result?.protocolVersion, 'the sibling raw peer initializes ACP v1').toBe(1)
+    await scene.probeAcpCarrierLive(rawCarrier, bridge)
+    await rawPeer.close()
     const hostBefore = await scene.hostStatus(host)
     // Real client-first EOF: half-close stdin only, never SDK.close/endInput.
     await bridge.endInput()
@@ -107,7 +113,7 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
     // ── A real listener retirement while the client holds stdin open is not
     // an orderly EOF: the public command exits 4 with the fixed disconnect
     // class, and the unchanged Host still serves after re-enable. ────────────
-    const held = await scene.openAcpStdio()
+    const held = await scene.openAcpStdio(host)
     const heldConnection = acp.client({ name: 'dsh-pi-tui-acp-transport-control' })
       .connect(acp.ndJsonStream(held.writable, held.readable))
     const heldInit = await heldConnection.agent.request(acp.methods.agent.initialize, {
@@ -133,7 +139,7 @@ test('the public stdio bridge refuses without a relay and exits naturally on cli
       ok: true,
       status: 'enabled',
     })
-    const fresh = await scene.openAcpStdio()
+    const fresh = await scene.openAcpStdio(host)
     const freshConnection = acp.client({ name: 'dsh-pi-tui-acp-transport-control' })
       .connect(acp.ndJsonStream(fresh.writable, fresh.readable))
     expect((await freshConnection.agent.request(acp.methods.agent.initialize, {

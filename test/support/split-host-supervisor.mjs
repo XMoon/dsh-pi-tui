@@ -3227,6 +3227,15 @@ async function cleanup(reason, options = {}) {
           if (scene?.kind !== 'process') throw error
         }
       }
+      if (scene?.kind === 'process' && acpOccupant === undefined
+        && acpEndpointReservation !== undefined && !hosts.some(handle => !handle.exited)) {
+        try {
+          cleanupAcpEndpointReservation(reason)
+        } catch (error) {
+          clean = false
+          appendNote('acp-endpoint-reclaim-failed', { reason, detail: boundedError(error) })
+        }
+      }
       activeHost = undefined
       await settleAccounts()
       if (scene !== undefined) {
@@ -7357,6 +7366,8 @@ async function handleReleaseAcpMutationBarrier(message) {
 
 const acpCarriers = new Map()
 let acpCarrierSequence = 0
+/** The ONE endpoint inode this Scene's real Host actually bound and a consumer proved. */
+let acpEndpointReservation
 const ACP_CARRIER_CHUNK_BYTES = 64 * 1024
 const ACP_CARRIER_QUEUE_LIMIT = 4 * 1024 * 1024
 const ACP_SUN_PATH_BYTES = 104
@@ -7644,6 +7655,7 @@ async function handleOpenAcpCarrierRaw(message) {
   } finally {
     release()
   }
+  rememberAcpEndpointReservation(scopeId, endpoint, acpPathFacts(endpoint))
   const carrier = createAcpCarrier({
     kind: 'raw',
     label: message.label,
@@ -7664,6 +7676,9 @@ async function handleOpenAcpCarrierStdio(message) {
   requireProcessScene(label)
   assertLifecycleOpen(label)
   if (typeof message.label !== 'string' || message.label === '') throw new Error(`${label}: label is required`)
+  const bound = typeof message.hostId === 'string'
+    ? resolveAcpCarrierHost(message.hostId, label)
+    : undefined
   const program = scene.installation.dshInvocation[0]
   const argv = [...scene.installation.dshInvocation.slice(1), '--profile', 'pi-tui', 'acp', 'stdio']
   const env = { ...scene.installation.env }
@@ -7691,14 +7706,14 @@ async function handleOpenAcpCarrierStdio(message) {
   const carrier = createAcpCarrier({
     kind: 'stdio',
     label: message.label,
-    hostId: typeof message.hostId === 'string' ? message.hostId : null,
-    endpoint: null,
+    hostId: bound?.handle.hostId ?? null,
+    endpoint: bound === undefined ? null : acpEndpointFor(bound.scopeId),
     stream: child.stdout,
     child,
     helper,
-    hostPid: null,
-    hostBirth: null,
-    scopeId: processScope?.scopeId ?? null,
+    hostPid: bound?.handle.child.pid ?? null,
+    hostBirth: bound?.handle.birth ?? null,
+    scopeId: bound?.scopeId ?? processScope?.scopeId ?? null,
   })
   carrier.stderr = stderr
   appendNote('acp-carrier-opened', { carrierId: carrier.carrierId, kind: 'stdio', parentPid: child.pid })
@@ -7716,6 +7731,16 @@ async function handleOpenAcpCarrierStdio(message) {
 let acpOccupant
 const ACP_FOREIGN_FILE_BYTES = Buffer.from('dsh-pi-tui-acp-foreign-file\n', 'utf8')
 const ACP_FOREIGN_LISTENER_MARKER = 'dsh-pi-tui-acp-foreign-listener\n'
+
+function rememberAcpEndpointReservation(scopeId, endpoint, facts) {
+  if (!facts.isSocket || facts.dev === null || facts.ino === null) return
+  acpEndpointReservation = {
+    scopeId,
+    endpoint,
+    dev: facts.dev,
+    ino: facts.ino,
+  }
+}
 
 function acpPathFacts(path) {
   try {
@@ -8044,6 +8069,47 @@ async function handleProbeAcpConnect(message) {
   }
 }
 
+/** Reclaim ONLY the endpoint inode the real Host bound and a consumer proved. */
+function cleanupAcpEndpointReservation(reason) {
+  const reservation = acpEndpointReservation
+  if (reservation === undefined) return
+  const current = acpPathFacts(reservation.endpoint)
+  if (current.present) {
+    if (!current.isSocket || current.dev !== reservation.dev || current.ino !== reservation.ino) {
+      throw new Error(`${reason}: the ACP endpoint is no longer the captured Host socket`)
+    }
+    unlinkSync(reservation.endpoint)
+  }
+  if (process.platform === 'darwin') {
+    const root = acpScopeDirFor(reservation.scopeId)
+    const priv = join(root, '.acp-priv')
+    const privFacts = acpPathFacts(priv)
+    if (privFacts.present) {
+      if (!privFacts.isDirectory || privFacts.isSymbolicLink || privFacts.uid !== process.getuid()) {
+        throw new Error(`${reason}: the Darwin private bind directory is not the owned directory`)
+      }
+      if (readdirSync(priv).length !== 0) throw new Error(`${reason}: the Darwin private bind directory is not empty`)
+      rmdirSync(priv)
+    }
+    const rootFacts = acpPathFacts(root)
+    if (rootFacts.present) {
+      if (!rootFacts.isDirectory || rootFacts.isSymbolicLink || rootFacts.uid !== process.getuid() || rootFacts.mode !== 0o700) {
+        throw new Error(`${reason}: the Darwin ACP root is not the owned 0700 directory`)
+      }
+      if (readdirSync(root).length !== 0) throw new Error(`${reason}: the Darwin ACP root is not empty`)
+      rmdirSync(root)
+    }
+  }
+  appendNote('acp-endpoint-reclaimed', {
+    scopeId: reservation.scopeId,
+    dev: reservation.dev,
+    ino: reservation.ino,
+    reason,
+  })
+  writeReceipt({})
+  acpEndpointReservation = undefined
+}
+
 function handleAcpCarrierFacts(message) {
   return carrierFacts(acpCarrierById(message.carrierId, 'ACP_CARRIER_FACTS'))
 }
@@ -8145,6 +8211,136 @@ async function handleAcpCarrierClose(message) {
   return { closed: true, terminal }
 }
 
+/** Kill the exact owned stdio parent/relay group on abnormal teardown only. */
+function forceCloseAcpStdioCarrier(carrier, reason) {
+  const child = carrier.child
+  if (carrier.helper?.birth !== undefined && child.exitCode === null && child.signalCode === null) {
+    try {
+      assertKernelGroupSignalOwnership(processKernelReaders(), child.pid, carrier.helper.birth, reason)
+      process.kill(-child.pid, 'SIGKILL')
+      return
+    } catch (error) {
+      appendNote('acp-stdio-group-kill-unavailable', { carrierId: carrier.carrierId, reason, detail: boundedError(error) })
+    }
+  }
+  const relay = carrier.relay
+  if (relay !== undefined) {
+    const observation = readKernelProcess(relay.pid)
+    if (observation.kind === 'alive' && serializeKernelIdentity(observation.identity) === relay.birth) {
+      try { process.kill(relay.pid, 'SIGKILL') } catch { /* the exact relay already exited */ }
+    }
+  }
+  try { child.kill('SIGKILL') } catch { /* the exact parent already exited */ }
+}
+
+async function handleProbeAcpCarrierLive(message) {
+  const label = 'PROBE_ACP_CARRIER_LIVE'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const raw = acpCarrierById(message.rawCarrierId, label)
+  const stdio = acpCarrierById(message.stdioCarrierId, label)
+  if (raw.kind !== 'raw' || stdio.kind !== 'stdio') {
+    throw new Error(`${label}: the carrier kinds are not raw+stdio`)
+  }
+  if (raw.terminalSettled || stdio.terminalSettled || raw.closed || stdio.closed) {
+    throw new Error(`${label}: a carrier is already terminal`)
+  }
+  if (raw.bytesIn <= 0 || raw.bytesOut <= 0 || stdio.bytesIn <= 0 || stdio.bytesOut <= 0) {
+    throw new Error(`${label}: both carriers must have completed a real initialized exchange`)
+  }
+  if (raw.hostPid === null || raw.hostBirth === null || raw.endpoint === null
+    || raw.scopeId === null || stdio.hostPid !== raw.hostPid || stdio.hostBirth !== raw.hostBirth) {
+    throw new Error(`${label}: the raw/stdio carriers do not share one captured Host identity`)
+  }
+  const hostObservation = readKernelProcess(raw.hostPid)
+  if (hostObservation.kind !== 'alive'
+    || serializeKernelIdentity(hostObservation.identity) !== raw.hostBirth) {
+    throw new Error(`${label}: the shared Host is not the live kernel birth`)
+  }
+  rememberAcpEndpointReservation(raw.scopeId, raw.endpoint, acpPathFacts(raw.endpoint))
+  if (stdio.child.exitCode !== null || stdio.child.signalCode !== null) {
+    throw new Error(`${label}: the public stdio parent already exited`)
+  }
+  const relay = tryCaptureAcpStdioRelay(stdio)
+  if (relay === undefined) throw new Error(`${label}: the installed public relay identity is not captured`)
+  if (relay.exec === true) {
+    throw new Error(`${label}: the public command exec'd the installed relay in place; the distinct parent/relay window is unavailable`)
+  }
+  if (relay.pid === stdio.child.pid) throw new Error(`${label}: the relay identity is not distinct from the public parent`)
+  const relayObservation = readKernelProcess(relay.pid)
+  if (relayObservation.kind !== 'alive'
+    || serializeKernelIdentity(relayObservation.identity) !== relay.birth) {
+    throw new Error(`${label}: the public relay is not the live kernel birth`)
+  }
+  const rawFacts = carrierFacts(raw)
+  const stdioFacts = carrierFacts(stdio)
+  await processProbeHold('acp-carrier-live', {
+    workerPid: receipt.worker?.pid,
+    workerPpid: receipt.worker?.ppid,
+    workerBirth: receipt.worker?.birth,
+    hostPid: raw.hostPid,
+    hostBirth: raw.hostBirth,
+    endpoint: raw.endpoint,
+    scopeId: raw.scopeId,
+    raw: rawFacts,
+    stdio: stdioFacts,
+    relay: { pid: relay.pid, birth: relay.birth, entry: relay.entry, parentPid: stdio.child.pid },
+  })
+  return { point: 'acp-carrier-live', raw: rawFacts, stdio: stdioFacts }
+}
+
+async function handleProbeAcpBoundBeforeReady(message) {
+  const label = 'PROBE_ACP_BOUND_BEFORE_READY'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const handle = findHostAttemptById(message.entryId, label)
+  if (handle.mode !== 'acp-bound') throw new Error(`${label}: the attempt is not an acp-bound generation`)
+  if (handle.ready !== undefined || handle.readyRecord !== undefined) {
+    throw new Error(`${label}: the attempt already reached Ready`)
+  }
+  if (handle.exited || handle.child.exitCode !== null || handle.child.signalCode !== null) {
+    throw new Error(`${label}: the bound attempt already exited`)
+  }
+  if (typeof handle.birth !== 'string' || handle.birth === '') {
+    throw new Error(`${label}: the bound attempt has no captured kernel birth`)
+  }
+  const scopeId = handle.expectedScopeId
+  if (typeof scopeId !== 'string' || !/^[0-9a-f]{64}$/u.test(scopeId)) {
+    throw new Error(`${label}: the bound attempt has no canonical scope id`)
+  }
+  const endpoint = acpEndpointFor(scopeId)
+  const endpointFacts = acpPathFacts(endpoint)
+  if (!endpointFacts.isSocket) throw new Error(`${label}: the native endpoint is not bound`)
+  rememberAcpEndpointReservation(scopeId, endpoint, endpointFacts)
+  if (acpPathFacts(join(acpScopeDirFor(scopeId), 'instance.json')).present) {
+    throw new Error(`${label}: a pre-Ready generation already published the registry`)
+  }
+  const barrier = handle.barriers?.bound
+  if (typeof barrier !== 'string' || barrier === '') {
+    throw new Error(`${label}: the bound attempt has no registered barrier`)
+  }
+  if (existsSync(barrier)) throw new Error(`${label}: the bound barrier is already released`)
+  assertProcessHostSignalOwnership(handle, label)
+  await processProbeHold('acp-bound-before-ready', {
+    workerPid: receipt.worker?.pid,
+    workerPpid: receipt.worker?.ppid,
+    workerBirth: receipt.worker?.birth,
+    attemptId: handle.entryId,
+    hostId: handle.hostId,
+    pid: handle.child.pid,
+    birth: handle.birth,
+    pgid: hostPgid(handle),
+    scopeId,
+    endpoint,
+    registryPath: join(acpScopeDirFor(scopeId), 'instance.json'),
+    barrier: basename(barrier),
+    barrierPath: barrier,
+    ready: false,
+    registryAbsent: true,
+  })
+  return { point: 'acp-bound-before-ready', attemptId: handle.entryId, pid: handle.child.pid, birth: handle.birth, scopeId }
+}
+
 async function closeAcpCarriers(reason) {
   const live = [...acpCarriers.values()].filter(carrier => !carrier.closed && !carrier.terminalSettled)
   for (const carrier of live) {
@@ -8152,7 +8348,7 @@ async function closeAcpCarriers(reason) {
       carrier.stream.destroy()
     } else {
       try { carrier.child.stdin.end() } catch { /* already closed */ }
-      try { carrier.child.kill('SIGKILL') } catch { /* already gone */ }
+      forceCloseAcpStdioCarrier(carrier, `${reason}: ACP stdio`)
     }
   }
   for (const carrier of live) {
@@ -18705,6 +18901,16 @@ async function dispatch(message) {
       }
       case 'PROBE_ACP_CONNECT': {
         const payload = await handleProbeAcpConnect(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PROBE_ACP_CARRIER_LIVE': {
+        const payload = await handleProbeAcpCarrierLive(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PROBE_ACP_BOUND_BEFORE_READY': {
+        const payload = await handleProbeAcpBoundBeforeReady(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }

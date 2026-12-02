@@ -122,6 +122,7 @@ test('the pre-Ready ACP listener admits real peers, enforces capacity and retire
     await waitForPresent(endpointPath, 'the pre-Ready listener endpoint')
     expectPrivateSocket(endpointPath, scene.scopeDir)
     expect(existsSync(registryPath), 'the pre-Ready listener must not publish the registry').toBe(false)
+    await scene.probeAcpBoundBeforeReady(stopAttempt!)
 
     const preReadyPeer = await openBoundRawPeer(scene, stopAttempt!)
     await preReadyPeer.close()

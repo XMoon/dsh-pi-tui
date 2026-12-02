@@ -57,6 +57,8 @@ const PROCESS_ATS = [
   'account-browser-request-active',
   'mcp-http-helper-ready',
   'herdr-host-carrier-gap-held',
+  'acp-carrier-live',
+  'acp-bound-before-ready',
 ]
 /**
  * The three installed-entry windows bind ONE exact business test so the probe
@@ -123,8 +125,18 @@ const PROCESS_AT_TARGETS = new Map([
     file: 'test/integration/split-process/business/herdr-surface-status.vitest.ts',
     title: 'reports the held Host Turn through carrier loss and isolates sibling Herdr panes',
   }],
+  ['acp-carrier-live', {
+    file: 'test/integration/split-process/optional/acp-stdio-bridge.vitest.ts',
+    title: 'the public stdio bridge refuses without a relay and exits naturally on client EOF',
+    project: 'split-process-optional',
+  }],
+  ['acp-bound-before-ready', {
+    file: 'test/integration/split-process/business/acp-listener-lifecycle.vitest.ts',
+    title: 'the pre-Ready ACP listener admits real peers, enforces capacity and retires on an admitted stop',
+  }],
 ])
 const PROCESS_MODES = ['process-worker-kill', 'process-main-signal']
+const PROCESS_SIBLING_ATS = new Set(['clients-ready', 'acp-carrier-live', 'acp-bound-before-ready'])
 const CROSS_HOME_CASE = 'cross-home-seat-refusal'
 const PROCESS_CASE_TARGETS = new Map([
   ['cross-home-seat-refusal', {
@@ -1171,10 +1183,12 @@ function assertProcessSiblingDistinct(sibling, target) {
   // identity checks below bind each birth to its own PID.
   const siblingClient = (sibling.processClients ?? [])[0]
   const targetClient = (target.processClients ?? [])[0]
-  requireDistinctSiblingFact('Client identity', siblingClient?.clientId, targetClient?.clientId)
-  requireDistinctSiblingFact('native session', siblingClient?.sessionId, targetClient?.sessionId)
-  requireDistinctSiblingFact('Client scratch', siblingClient?.scratch, targetClient?.scratch)
-  requireDistinctSiblingFact('Client shell PID', siblingClient?.shellPid, targetClient?.shellPid)
+  if (targetClient !== undefined) {
+    requireDistinctSiblingFact('Client identity', siblingClient?.clientId, targetClient.clientId)
+    requireDistinctSiblingFact('native session', siblingClient?.sessionId, targetClient.sessionId)
+    requireDistinctSiblingFact('Client scratch', siblingClient?.scratch, targetClient.scratch)
+    requireDistinctSiblingFact('Client shell PID', siblingClient?.shellPid, targetClient.shellPid)
+  }
   const siblingBusiness = (siblingClient?.businessIdentities ?? []).map(value => `${String(value.pid)}:${String(value.birth)}`)
   if (siblingBusiness.length === 0) fail('the sibling process Scene has no live business Client identity')
   const targetBusiness = (target.processClients ?? []).flatMap(entry =>
@@ -1362,7 +1376,7 @@ if (upgradeMode) {
   })
   vitestPid = process.pid
 } else {
-  if (mode === 'process-worker-kill' && at === 'clients-ready') {
+  if (mode === 'process-worker-kill' && PROCESS_SIBLING_ATS.has(at)) {
     // The sibling is a SEPARATE real Vitest invocation, never a second worker of
     // the target invocation: it waits at its authenticated checkpoint until this
     // probe releases it after the target is reclaimed, then finishes its own
@@ -1943,6 +1957,105 @@ try {
             || identityLiveness(kernel, client.businessIdentities[0].pid, client.businessIdentities[0].birth) !== 'live') {
             fail('herdr-host-carrier-gap-held: the live Client business identity is not alive')
           }
+        } else if (at === 'acp-bound-before-ready') {
+          const note = processNote(receipt, 'process-probe-hold', at)
+          const detail = note?.detail
+          if (detail === undefined || typeof detail.endpoint !== 'string'
+            || typeof detail.registryPath !== 'string' || typeof detail.barrierPath !== 'string'
+            || typeof detail.scopeId !== 'string') {
+            fail('acp-bound-before-ready: the checkpoint lacks exact endpoint/registry/barrier facts')
+          }
+          const attempt = (receipt.hosts ?? []).find(value => value.entryId === detail.attemptId)
+          if (attempt === undefined) fail('acp-bound-before-ready: no registered bound attempt')
+          if (attempt.mode !== 'acp-bound') fail('acp-bound-before-ready: the attempt mode is not acp-bound')
+          if (attempt.ready !== undefined) fail('acp-bound-before-ready: the attempt already reached Ready')
+          if (identityLiveness(kernel, attempt.pid, attempt.birth) !== 'live') {
+            fail('acp-bound-before-ready: the attempt is not the live kernel process')
+          }
+          if (!Number.isInteger(attempt.pgid) || !groupAlive(attempt.pgid)) {
+            fail('acp-bound-before-ready: the attempt process group is not alive')
+          }
+          let endpoint
+          try {
+            endpoint = lstatSync(detail.endpoint)
+          } catch (error) {
+            fail(`acp-bound-before-ready: the native endpoint is not bound (${String(error?.code)})`)
+          }
+          if (endpoint === undefined || !endpoint.isSocket()) fail('acp-bound-before-ready: the endpoint is not a socket')
+          if (typeof process.getuid === 'function' && endpoint.uid !== process.getuid()) {
+            fail('acp-bound-before-ready: the endpoint is not owned by this uid')
+          }
+          exactPathAbsent(detail.registryPath, 'acp-bound-before-ready registry')
+          exactPathAbsent(detail.barrierPath, 'acp-bound-before-ready pending barrier')
+          const liveReady = (receipt.hosts ?? []).filter(host => host.ready !== undefined && host.exited !== true)
+          if (liveReady.length !== 0) fail('acp-bound-before-ready: another accepted Ready Host is live')
+        } else if (at === 'acp-carrier-live') {
+          const note = processNote(receipt, 'process-probe-hold', at)
+          const detail = note?.detail
+          const raw = detail?.raw
+          const stdio = detail?.stdio
+          const relay = detail?.relay
+          if (detail === undefined || raw?.kind !== 'raw' || stdio?.kind !== 'stdio' || relay === undefined) {
+            fail('acp-carrier-live: the checkpoint lacks both carriers and the relay facts')
+          }
+          if (raw.bytesIn <= 0 || raw.bytesOut <= 0 || stdio.bytesIn <= 0 || stdio.bytesOut <= 0) {
+            fail('acp-carrier-live: a carrier has no completed initialized exchange')
+          }
+          if (raw.hostPid !== detail.hostPid || raw.hostBirth !== detail.hostBirth
+            || stdio.hostPid !== raw.hostPid || stdio.hostBirth !== raw.hostBirth) {
+            fail('acp-carrier-live: the carriers do not share one captured Host')
+          }
+          if (identityLiveness(kernel, raw.hostPid, raw.hostBirth) !== 'live') {
+            fail('acp-carrier-live: the shared Host is not the live kernel birth')
+          }
+          if (identityLiveness(kernel, stdio.pid, stdio.birth) !== 'live') {
+            fail('acp-carrier-live: the public parent is not the live kernel birth')
+          }
+          if (identityLiveness(kernel, relay.pid, relay.birth) !== 'live') {
+            fail('acp-carrier-live: the public relay is not the live kernel birth')
+          }
+          if (relay.pid === stdio.pid) fail('acp-carrier-live: the relay is not distinct from the public parent')
+          if (typeof relay.entry !== 'string' || !relay.entry.endsWith('/dist/acp-stdio.mjs')) {
+            fail('acp-carrier-live: the captured relay is not the installed acp-stdio entry')
+          }
+          let endpoint
+          try {
+            endpoint = lstatSync(detail.endpoint)
+          } catch (error) {
+            fail(`acp-carrier-live: the Host endpoint is absent (${String(error?.code)})`)
+          }
+          if (endpoint === undefined || !endpoint.isSocket()) fail('acp-carrier-live: the Host endpoint is not a socket')
+          if (typeof process.getuid === 'function' && endpoint.uid !== process.getuid()) {
+            fail('acp-carrier-live: the Host endpoint is not owned by this uid')
+          }
+        }
+      }
+      if (processMode && PROCESS_SIBLING_ATS.has(at) && at !== 'clients-ready' && siblingChild !== undefined) {
+        siblingSnapshot = await waitProcessSiblingCheckpoint(tmpBase, siblingRunId, kernel, receipt)
+      }
+      if (processMode && (at === 'acp-carrier-live' || at === 'acp-bound-before-ready')) {
+        const note = processNote(receipt, 'process-probe-hold', at)
+        const detail = note?.detail
+        if (at === 'acp-bound-before-ready') {
+          const attempt = (receipt.hosts ?? []).find(value => value.entryId === detail?.attemptId)
+          if (attempt === undefined || identityLiveness(kernel, attempt.pid, attempt.birth) !== 'live') {
+            fail('acp-bound-before-ready: the bound attempt died before the Worker SIGKILL')
+          }
+          if (!Number.isInteger(attempt.pgid) || !groupAlive(attempt.pgid)) {
+            fail('acp-bound-before-ready: the bound attempt group is not alive before the Worker SIGKILL')
+          }
+          if (!existsSync(detail.endpoint) || existsSync(detail.barrierPath)) {
+            fail('acp-bound-before-ready: the endpoint/barrier state changed before the Worker SIGKILL')
+          }
+        } else {
+          if (identityLiveness(kernel, detail.raw.hostPid, detail.raw.hostBirth) !== 'live'
+            || identityLiveness(kernel, detail.stdio.pid, detail.stdio.birth) !== 'live'
+            || identityLiveness(kernel, detail.relay.pid, detail.relay.birth) !== 'live') {
+            fail('acp-carrier-live: a captured owner died before the Worker SIGKILL')
+          }
+        }
+        if (siblingSnapshot !== undefined) {
+          assertProcessSiblingStillLive(kernel, siblingSnapshot, `${String(at)} sibling at the signal trigger`)
         }
       }
       if (at === 'bootstrap-install') {
@@ -2536,6 +2649,39 @@ try {
       fail('herdr-host-carrier-gap-held: the existing cleanup owner recorded no release')
     }
   }
+  if (at === 'acp-bound-before-ready' || at === 'acp-carrier-live') {
+    const note = processNote(receipt, 'process-probe-hold', at)
+    const detail = note?.detail
+    if (detail === undefined) fail(`${at}: the checkpoint detail disappeared from the terminal receipt`)
+    exactPathAbsent(detail.endpoint, `${at} endpoint after reclaim`)
+    const notes = (receipt.notes ?? []).map(entry => entry?.event)
+    if (!notes.includes('acp-endpoint-reclaimed')) {
+      fail(`${at}: the Supervisor did not record the exact owned endpoint reclaim`)
+    }
+    if (at === 'acp-bound-before-ready') {
+      exactPathAbsent(detail.registryPath, `${at} registry after reclaim`)
+      exactPathAbsent(detail.barrierPath, `${at} barrier after reclaim`)
+      if (receipt.host !== undefined && receipt.host.exited !== true) {
+        fail(`${at}: an accepted Ready Host is still live after reclaim`)
+      }
+      if ((receipt.hosts ?? []).some(host => host.mode === 'acp-bound'
+        && host.ready !== undefined && host.exited !== true)) {
+        fail(`${at}: a bound attempt is still a live accepted Ready Host after reclaim`)
+      }
+    } else {
+      if (!notes.includes('acp-carriers-closed')) {
+        fail(`${at}: the Supervisor did not record carrier closure`)
+      }
+      for (const [label, entry] of [
+        ['raw Host', { pid: detail.raw.hostPid, birth: detail.raw.hostBirth }],
+        ['stdio parent', { pid: detail.stdio.pid, birth: detail.stdio.birth }],
+        ['stdio relay', { pid: detail.relay.pid, birth: detail.relay.birth }],
+      ]) {
+        const state = identityLiveness(kernel, entry.pid, entry.birth)
+        if (state !== 'gone' && state !== 'foreign') fail(`${at}: the ${label} is ${state}`)
+      }
+    }
+  }
   // The exact kernel Host seat this Scene published must be free again.
   if (!(await hostSeatFree(receipt.scope?.hostSeat))) {
     fail('the process Scene Host seat is still held after the terminal receipt')
@@ -2561,8 +2707,8 @@ try {
     }
     if (receipt.installationMutation !== undefined) fail('client-domain-absent: the mutation ledger is still active')
   }
-  if (mode === 'process-worker-kill' && at === 'clients-ready') {
-    if (siblingSnapshot === undefined) fail('the clients-ready sibling snapshot is missing')
+  if (mode === 'process-worker-kill' && PROCESS_SIBLING_ATS.has(at)) {
+    if (siblingSnapshot === undefined) fail(`${String(at)}: the sibling snapshot is missing`)
     assertProcessSiblingStillLive(kernel, siblingSnapshot, 'clients-ready sibling after target reclaim')
     if (siblingChild === undefined) fail('the clients-ready sibling invocation is missing')
     writeFileSync(processSiblingReleaseFile, 'release\n', { mode: 0o600 })
