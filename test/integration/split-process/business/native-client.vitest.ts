@@ -1116,13 +1116,17 @@ test('qualifies the installed Native Client business and interaction paths', { t
             ? change.entries.filter(entry => entry.type === 'transient').map(entry => entry.event.data.attemptId)
             : [])
           expect(appendedAttempts.length, 'the real live model chunks must arrive as observed appends').toBeGreaterThan(0)
-          const settlement = defined(await waitFor('real assistant settlement change', () => watched.changes().find(change =>
-            change.kind === 'settle-assistant' && appendedAttempts.includes(change.attemptId)),
-          change => change !== undefined, 20_000), 'real assistant settlement change')
-          assert(settlement.kind === 'settle-assistant')
           const durableAssistant = defined(durableEvents(scene, created.sessionId).find(event =>
             event.type === 'assistant/message' && eventText(event).includes('foreground answer')), 'canonical durable assistant/message')
           const durableAssistantSeq = seqOf(durableAssistant)
+          // The answer Step is the LAST transient attempt before the turn ends;
+          // pair its own settlement with its canonical durable message, not the
+          // earlier tool-call Step's settlement.
+          const answerAttempt = defined(appendedAttempts.at(-1), 'answer-step transient attempt')
+          const settlement = defined(await waitFor('real answer-step settlement change', () => watched.changes().find(change =>
+            change.kind === 'settle-assistant' && change.attemptId === answerAttempt),
+          change => change !== undefined, 20_000), 'real answer-step settlement change')
+          assert(settlement.kind === 'settle-assistant')
           if (settlement.entry !== undefined) {
             assert(settlement.entry.type === 'event')
             expect(settlement.entry.event.type).toBe('assistant/message')
@@ -1131,21 +1135,25 @@ test('qualifies the installed Native Client business and interaction paths', { t
           }
           const settledView = defined(await waitFor('settled Native window', () => watched.latest(),
             view => view !== undefined && !view.window.entries.some(entry => entry.type === 'transient'
-              && entry.event.data.attemptId === settlement.attemptId)), 'settled Native window')
+              && entry.event.data.attemptId === answerAttempt)), 'settled Native window')
           expect(settledView.window.entries.filter(entry => entry.type === 'event' && entry.event.seq === durableAssistantSeq),
             'the settled cut carries exactly one canonical durable assistant/message').toHaveLength(1)
           expect(settledView.window.entries.some(entry => entry.type === 'event'
             && entry.event.type === 'user/message'
             && (entry.event.data as { source?: { rpcId?: string } }).source?.rpcId === prompt.requestId),
-          'the settlement must preserve the other durable entries').toBe(true)
+          'the settlement must preserve the user message').toBe(true)
+          expect(settledView.window.entries.some(entry => entry.type === 'event' && entry.event.seq === seqOf(toolCall)),
+            'the settlement must preserve the earlier tool-call entry').toBe(true)
           pass('real-assistant-settlement', {
             attemptId: settlement.attemptId,
             settlementCarriesEntry: settlement.entry !== undefined,
             settlementKind: settlement.kind,
             durableAssistantSeq,
             durableAssistantType: 'assistant/message',
+            answerStepAttempts: appendedAttempts,
             transientRetired: true,
             userMessagePreserved: true,
+            toolCallPreserved: true,
             appendedTransients: appendedAttempts.length,
           })
         }
