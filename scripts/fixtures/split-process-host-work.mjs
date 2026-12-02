@@ -4074,6 +4074,9 @@ export async function apply(ctx) {
         }
       }
       if (block?.type === 'image' && block.attachment?.attachmentId !== undefined) {
+        // The Host attachment Store is the ONE authority for the durable image
+        // bytes: a metadata-only record cannot prove what was stored.
+        const stored = await ctx.attachments.readImage(block.attachment)
         return {
           order,
           type: 'image',
@@ -4082,6 +4085,9 @@ export async function apply(ctx) {
           width: block.attachment.width,
           height: block.attachment.height,
           bytes: block.attachment.bytes,
+          storedBytes: stored.data.byteLength,
+          storedMediaType: stored.ref.mediaType,
+          sha256: createHash('sha256').update(stored.data).digest('hex'),
         }
       }
       return { order, type: typeof block?.type === 'string' ? block.type : 'unknown', unsupported: true }

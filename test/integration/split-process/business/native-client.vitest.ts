@@ -65,6 +65,16 @@ function digest(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
+/**
+ * The same canonical 1x1 PNG literal used by the TUI command-attachment anchor.
+ * The official image admission keeps this fixture's bytes unchanged, so the
+ * Native command test can compare the Host Store readback digest exactly.
+ */
+const PNG_1X1_BYTES = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
+
 function countFiles(root: string): number {
   return existsSync(root)
     ? readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length
@@ -1260,12 +1270,61 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const commands = ok(await configured.session.commands(), 'commands')
         expect(commands.some(command => command.name === 'plan')).toBe(true)
         expect(commands.some(command => command.name === 'footer')).toBe(false)
-        const unknownCommand = committed(await configured.session.command('/native-unknown-command'), 'unknown command')
-        expect(unknownCommand).toEqual({ matched: false })
-        const tuiOnlyCommand = committed(await configured.session.command('/footer'), 'TUI-only command')
-        expect(tuiOnlyCommand).toEqual({ matched: false })
-        const command = committed(await configured.session.command('/plan'), 'command /plan')
-        expect('matched' in command ? command.matched : command.result.kind).toBe('success')
+        {
+          const originalFetch = globalThis.fetch
+          const commandLines: string[] = []
+          let promptDispatches = 0
+          globalThis.fetch = async (input, init) => {
+            const method = methodOf(init)
+            if (method === 'session/prompt') promptDispatches += 1
+            if (method === 'commands/execute') {
+              const envelope = typeof init?.body === 'string' ? JSON.parse(init.body) as { payload?: { args?: { line?: unknown } } } : undefined
+              commandLines.push(typeof envelope?.payload?.args?.line === 'string' ? envelope.payload.args.line : '')
+            }
+            return await originalFetch(input, init)
+          }
+          try {
+            const runsBefore = durableEvents(scene, configured.sessionId).filter(event => event.type === 'command/run').length
+            const usersBefore = durableEvents(scene, configured.sessionId).filter(event => event.type === 'user/message').length
+            const unknownCommand = await configured.session.command({ line: '/native-unknown-command' })
+            expect(unknownCommand.kind, resultSummary(unknownCommand)).toBe('not-matched')
+            expect(commandLines).toEqual(['/native-unknown-command'])
+            const tuiOnlyCommand = await configured.session.command({ line: '/footer' })
+            expect(tuiOnlyCommand.kind, resultSummary(tuiOnlyCommand)).toBe('not-matched')
+            expect(commandLines).toEqual(['/native-unknown-command', '/footer'])
+            expect(durableEvents(scene, configured.sessionId).filter(event => event.type === 'command/run'),
+              'not-matched commands log no command lifecycle').toHaveLength(runsBefore)
+            const planCommand = await configured.session.command({ line: '/plan' })
+            expect(planCommand.kind, resultSummary(planCommand)).toBe('completed')
+            assert(planCommand.kind === 'completed')
+            expect(planCommand.result.kind).toBe('success')
+            expect(typeof planCommand.commandId === 'string' && planCommand.commandId !== '').toBe(true)
+            expect(commandLines).toEqual(['/native-unknown-command', '/footer', '/plan'])
+            const planRun = await scene.waitForSessionEvent(configured.sessionId, 0,
+              event => event.type === 'command/run' && event.data?.commandId === planCommand.commandId,
+              'generic /plan command/run')
+            expect(planRun.data?.name).toBe('plan')
+            const planDone = await scene.waitForSessionEvent(configured.sessionId, 0,
+              event => event.type === 'command/done' && event.data?.commandId === planCommand.commandId,
+              'generic /plan command/done')
+            expect(planDone.data?.kind).toBe('success')
+            expect(durableEvents(scene, configured.sessionId).filter(event => event.type === 'command/run'),
+              'only the matched command logs a lifecycle pair').toHaveLength(runsBefore + 1)
+            expect(durableEvents(scene, configured.sessionId).filter(event => event.type === 'user/message'),
+              'a command line never becomes a user message').toHaveLength(usersBefore)
+            expect(promptDispatches, 'a command line never falls back to a prompt').toBe(0)
+            pass('generic-command-settlement', {
+              notMatched: [unknownCommand.kind, tuiOnlyCommand.kind],
+              dispatches: commandLines.length,
+              commandId: planCommand.commandId,
+              runSeq: seqOf(planRun),
+              doneSeq: seqOf(planDone),
+              promptDispatches,
+            })
+          } finally {
+            globalThis.fetch = originalFetch
+          }
+        }
         await waitFor('plan active after /plan', async () => ok(await first!.readConfiguration(configured.sessionId), 'configuration').plan,
           plan => plan?.active === true)
         const effortModel = models.groups.flatMap(group => group.models).find(model => model.id === 'c1')
@@ -2832,6 +2891,66 @@ test('qualifies the installed Native Client business and interaction paths', { t
           () => session.selectPlanMode(false),
           { kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISSING' })
 
+        // A generic command's ordinary domain error does not prove the
+        // handler never ran: it settles unknown, never rejected.
+        executions = 0
+        let genericDispatchMarker: string | undefined
+        let genericFailureCode: string | undefined
+        let malformedExecutionCode: string | undefined
+        await withFetch(async (input, init) => {
+          if (methodOf(init) === 'commands/execute') {
+            executions += 1
+            const envelope = typeof init?.body === 'string' ? JSON.parse(init.body) as { payload?: { args?: { line?: unknown } } } : undefined
+            genericDispatchMarker = typeof envelope?.payload?.args?.line === 'string' ? envelope.payload.args.line : undefined
+            return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              assert(payload.result?.ok === true)
+              payload.result.ok = false
+              payload.result.error = { code: 'session/model-unavailable', message: 'controlled generic command domain error' }
+              delete payload.result.value
+            })
+          }
+          return await originalFetch(input, init)
+        }, async () => {
+          const generic = await session.command({ line: '/plan off' })
+          expect(generic.kind, resultSummary(generic)).toBe('unknown')
+          assert(generic.kind === 'unknown')
+          // A controlled response rewrite may be rejected by the strict
+          // client codec before the SDK sees the domain code; either way the
+          // outcome must stay unknown, never rejected or a fabricated success.
+          expect(typeof generic.code).toBe('string')
+          expect(generic.code.length).toBeGreaterThan(0)
+          expect('commandId' in generic ? generic.commandId : undefined,
+            'an unproven generic command fabricates no command id').toBeUndefined()
+          genericFailureCode = generic.code
+        })
+        expect(executions, 'the generic command wire error must not be replayed').toBe(1)
+        expect(genericDispatchMarker).toBe('/plan off')
+
+        // A returned execution missing its non-empty id is unknown, not a
+        // completed command and never a fabricated id.
+        executions = 0
+        await withFetch(async (input, init) => {
+          if (methodOf(init) === 'commands/execute') {
+            executions += 1
+            return await rewriteRemoteResponse(await originalFetch(input, init), payload => {
+              assert(payload.result?.ok === true)
+              payload.result.value = { commandId: '', result: { kind: 'success' } }
+            })
+          }
+          return await originalFetch(input, init)
+        }, async () => {
+          const malformed = await session.command({ line: '/plan' })
+          expect(malformed.kind, resultSummary(malformed)).toBe('unknown')
+          assert(malformed.kind === 'unknown')
+          // The strict client codec may turn the malformed value into a
+          // carrier failure; the outcome must still be unknown with no id.
+          expect(typeof malformed.code).toBe('string')
+          expect(malformed.code.length).toBeGreaterThan(0)
+          expect('commandId' in malformed ? malformed.commandId : undefined,
+            'a malformed execution fabricates no command id').toBeUndefined()
+          malformedExecutionCode = malformed.code
+        })
+        expect(executions, 'the malformed execution must not be replayed').toBe(1)
         let closedExecutions = 0
         const projectionGate = Promise.withResolvers<void>()
         const projectionSeen = Promise.withResolvers<void>()
@@ -2868,6 +2987,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
           planCommandId: planHandlerCommandId,
           readbackCommandIds: [permissionReadbackCommandId, planReadbackCommandId],
           postDispatchCommandId: postDispatchResult.commandId ?? null,
+          genericDomainErrorUnknown: true,
+          genericDomainErrorCode: genericFailureCode ?? null,
+          malformedExecutionUnknown: true,
+          malformedExecutionCode: malformedExecutionCode ?? null,
         })
       } finally {
         globalThis.fetch = originalFetch
@@ -3873,27 +3996,59 @@ test('qualifies the installed Native Client business and interaction paths', { t
     }
 
     // A real official command entered its Host handler before Session close
-    // cancelled the caller. Native must report unknown, never not-dispatched.
+    // cancelled the caller; a second invocation is cancelled by its caller
+    // signal without closing the handle. Both must report unknown, never
+    // not-dispatched, and the released handlers prove the Host kept working.
     {
       const host = await scene.startHost({ scenario: 'command-cancel', commandCancel: true })
       let client: NativeClient | undefined
       try {
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'command-cancel')
-        const command = session.command('/native-cancel')
+        const first = session.command({ line: '/native-cancel' })
         const started = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'command-cancel-started' && event.sessionId === sessionId,
-          'official command handler started')
+          'first official command handler started')
         const closing = session.close()
-        const result = await command
-        expect(result.kind, `post-dispatch command cancellation must be unknown: ${resultSummary(result)}`).toBe('unknown')
+        const firstResult = await first
+        expect(firstResult.kind, `handle close after dispatch must stay unknown: ${resultSummary(firstResult)}`).toBe('unknown')
+        expect('commandId' in firstResult ? firstResult.commandId : undefined, 'a closed handle fabricates no command id').toBeUndefined()
         await closing
         expect(session.snapshot().kind).toBe('closed')
+
+        const reopened = ok(await client.openSession(sessionId), 'second owned command handle')
+        const abort = new AbortController()
+        const second = reopened.command({ line: '/native-cancel', signal: abort.signal })
+        const secondStarted = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'command-cancel-started' && event.sessionId === sessionId
+            && event.commandId !== started.commandId,
+          'second official command handler started')
+        abort.abort(new Error('qualification: abort one dispatched command'))
+        const secondResult = await second
+        expect(secondResult.kind, `caller abort after dispatch must stay unknown: ${resultSummary(secondResult)}`).toBe('unknown')
+        expect('commandId' in secondResult ? secondResult.commandId : undefined, 'a caller abort fabricates no command id').toBeUndefined()
+        expect(reopened.snapshot().kind, 'a caller abort never closes the owned handle').toBe('ok')
+        const renamed = await reopened.rename('native command cancel survivor')
+        expect(renamed.kind, resultSummary(renamed)).toBe('committed')
+
         writeFileSync(host.commandCancelReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
-        const released = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
-          event => event.kind === 'command-cancel-released' && event.commandId === started.commandId,
-          'official command handler released')
-        pass('post-dispatch-cancel', { sessionId, commandId: started.commandId, result, released })
+        const [releasedFirst, releasedSecond] = await Promise.all([
+          fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+            event => event.kind === 'command-cancel-released' && event.commandId === started.commandId,
+            'first official command handler released'),
+          fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+            event => event.kind === 'command-cancel-released' && event.commandId === secondStarted.commandId,
+            'second official command handler released'),
+        ])
+        expect(releasedFirst.commandId).toBe(started.commandId)
+        expect(releasedSecond.commandId).toBe(secondStarted.commandId)
+        await reopened.close()
+        pass('post-dispatch-cancel', {
+          sessionId,
+          first: { commandId: started.commandId, result: firstResult.kind },
+          second: { commandId: secondStarted.commandId, result: secondResult.kind, handleSurvived: true },
+          released: [releasedFirst.commandId, releasedSecond.commandId],
+        })
       } finally {
         await client?.close()
         await scene.stopHost(host)
@@ -4602,8 +4757,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
           return await withAbort(planDecision.promise, request.signal)
         } })
         const created = await createSession(scene, first, 'plan')
-        const entered = committed(await created.session.command('/plan'), 'Plan /plan')
-        expect('matched' in entered ? entered.matched : entered.result.kind).toBe('success')
+        const entered = await created.session.command({ line: '/plan' })
+        expect(entered.kind, resultSummary(entered)).toBe('completed')
+        assert(entered.kind === 'completed')
+        expect(entered.result.kind).toBe('success')
         await waitFor('Plan active readback', async () => ok(await first!.readConfiguration(created.sessionId), 'Plan configuration').plan,
           plan => plan?.active === true)
         const off = committed(await created.session.selectPlanMode(false), 'Plan off readback')
@@ -5111,13 +5268,14 @@ test('qualifies Native prompt identity admission and continuable child delivery'
   type ObservedWireCall = {
     readonly order: number
     readonly phase: string
-    readonly kind: 'session/prompt' | 'subagents/prompt' | 'subagents/interruptByUser' | 'session/cancel' | 'upload'
+    readonly kind: 'session/prompt' | 'subagents/prompt' | 'subagents/interruptByUser' | 'session/cancel' | 'commands/execute' | 'upload'
     readonly target?: string
     readonly sessionId?: string
     readonly childSessionId?: string
     readonly requestId?: string
     readonly delivery?: string
     readonly content?: readonly Record<string, any>[]
+    readonly line?: string
     readonly rawArgs?: string
   }
   const wireCalls: ObservedWireCall[] = []
@@ -5134,6 +5292,7 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     const record = args as Record<string, unknown>
     if (typeof record.childSessionId === 'string') return record.childSessionId
     if (typeof record.sessionId === 'string') return record.sessionId
+    if (typeof record.agentId === 'string') return record.agentId
     return undefined
   }
   globalThis.fetch = async (input, init) => {
@@ -5141,7 +5300,8 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     const method = methodOf(init)
     if (fetchTraces.length < 120) fetchTraces.push(`${url.pathname}:${method ?? '-'}:${typeof init?.body}:${typeof init?.body === 'string' ? init.body.slice(0, 120) : ''}`)
     if (method === 'session/prompt' || method === 'subagents/prompt'
-      || method === 'subagents/interruptByUser' || method === 'session/cancel') {
+      || method === 'subagents/interruptByUser' || method === 'session/cancel'
+      || method === 'commands/execute') {
       const envelope = typeof init?.body === 'string' ? JSON.parse(init.body) as { payload?: unknown } : undefined
       // Unary RPC bodies wrap the generated method arguments in
       // `payload.args`, and a single named parameter (`request`) is keyed by
@@ -5169,6 +5329,7 @@ test('qualifies Native prompt identity admission and continuable child delivery'
         requestId: requestIdOfPayload(args),
         ...typeof record?.delivery === 'string' ? { delivery: record.delivery } : {},
         ...Array.isArray(record?.content) ? { content: record.content as Record<string, any>[] } : {},
+        ...typeof record?.line === 'string' ? { line: record.line } : {},
         ...args === undefined ? {} : { rawArgs: JSON.stringify(args) },
       })
     } else if (url.pathname === '/api/session/uploadFileBinary') {
@@ -5356,6 +5517,24 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     expect(uploadCalls().length, 'a known child file must never reach the upload route').toBe(uploadsBeforeChildFile)
     expect(promptCalls(child.id).length, 'a known child file must never reach a prompt route').toBe(dispatchesBeforeChildFile)
 
+    // A file-bearing command on the same known child is refused at the same
+    // pre-staging boundary: no upload and no commands/execute dispatch.
+    const commandDispatchesBeforeChildFile = wireCalls.filter(call => call.kind === 'commands/execute').length
+    const childCommandFile = await childHandle.command({
+      line: `/files inspect ${marker}-child-command`,
+      attachments: [
+        { type: 'image', mediaType: 'image/png', bytes: png, name: 'ns4p-child-command.png' },
+        { type: 'file', name: 'ns4p-child-command.txt', bytes: Buffer.from('ns4p child command file\n', 'utf8') },
+      ],
+    })
+    expect(childCommandFile, resultSummary(childCommandFile)).toMatchObject({
+      kind: 'unsupported',
+      code: 'NATIVE_COMMAND_SUBAGENT_FILE_UNSUPPORTED',
+    })
+    expect(uploadCalls().length, 'a known child command file must never reach the upload route').toBe(uploadsBeforeChildFile)
+    expect(wireCalls.filter(call => call.kind === 'commands/execute').length,
+      'a known child command file must never reach a command dispatch').toBe(commandDispatchesBeforeChildFile)
+
     // I2b.3 — ordered text/image/text reaches the official child route with
     // the callback id equal to the wire id, and the queue response is not a
     // Turn terminal.
@@ -5453,6 +5632,12 @@ test('qualifies Native prompt identity admission and continuable child delivery'
       child: { id: child.id, mode: child.mode, parentId: child.parentId },
       parent: { requestId: parentPrompt.requestId, callbackBeforeWire: promptCallbackCounts.get(parentWire.order) === 1, terminal: parentTerminal },
       childFile: { result: childFile.kind, code: childFile.kind === 'unsupported' ? childFile.code : undefined, callbacks: childFileCallbacks, uploads: 0, dispatches: 0 },
+      childCommandFile: {
+        result: childCommandFile.kind,
+        code: childCommandFile.kind === 'unsupported' ? childCommandFile.code : undefined,
+        uploads: 0,
+        dispatches: 0,
+      },
       childQueue: {
         requestId: childQueue.requestId,
         delivery: childWire.delivery,
@@ -5627,6 +5812,434 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     if (cleanupErrors.length > 0) {
       if (primary !== undefined) {
         throw new AggregateError([primary, ...cleanupErrors], 'Native prompt identity qualification and Scene cleanup both failed')
+      }
+      evidence.status = 'FAIL'
+      evidence.cleanupErrors = cleanupErrors.map(error => error instanceof Error ? error.message : String(error))
+      save()
+      throw cleanupErrors[0]
+    }
+    if (primary === undefined) {
+      evidence.status = 'PASS'
+      save()
+    }
+  }
+})
+
+test('qualifies Native command attachment staging and settlement', { timeout: 600_000 }, async () => {
+  const scene = await createSplitProcessScene()
+  const previousEnv = {
+    HOME: process.env.HOME,
+    DSH_HOME: process.env.DSH_HOME,
+    SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
+  }
+  const evidenceFile = join(evidenceDir, 'native-command-attachment-evidence.json')
+  const evidence: Record<string, any> = {
+    startedAt: new Date().toISOString(),
+    candidate: scene.candidate,
+    scope: scene.scope,
+    results: {} as Record<string, string>,
+  }
+  const save = (): void => {
+    writeFileSync(evidenceFile, JSON.stringify(evidence, null, 2), { mode: 0o600 })
+  }
+  const pass = (name: string, detail: unknown): void => {
+    evidence.results[name] = 'PASS'
+    evidence[name] = detail
+    save()
+  }
+
+  type ObservedCall = {
+    readonly order: number
+    readonly kind: 'commands/execute' | 'commands/list' | 'session/prompt' | 'upload'
+    readonly line?: string
+    readonly target?: string
+    readonly submittedAttachments?: readonly Record<string, any>[]
+    readonly receipt?: {
+      readonly receiptId?: string
+      readonly attachmentId?: string
+      readonly name?: string
+      readonly bytes?: number
+    }
+  }
+  const observedCalls: ObservedCall[] = []
+  let callOrder = 0
+  let triggerOnUploadResponse: ((payload: Record<string, any>) => void) | undefined
+  let interceptCommandResponse: ((line: string, response: Response) => Promise<Response> | Response) | undefined
+  const originalFetch = globalThis.fetch
+  const decodeArgs = (init: RequestInit | undefined): Record<string, any> | undefined => {
+    if (typeof init?.body !== 'string') return undefined
+    const envelope = JSON.parse(init.body) as Record<string, any>
+    let args: unknown = envelope.payload
+    for (let depth = 0; depth < 3 && args !== null && typeof args === 'object'; depth += 1) {
+      const wrapper = args as Record<string, unknown>
+      if ('args' in wrapper) { args = wrapper.args; continue }
+      if ('request' in wrapper) { args = wrapper.request; continue }
+      break
+    }
+    return typeof args === 'object' && args !== null && !Array.isArray(args) ? args as Record<string, any> : undefined
+  }
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, 'http://localhost')
+    const method = methodOf(init)
+    if (method === 'commands/execute' || method === 'commands/list' || method === 'session/prompt') {
+      const args = decodeArgs(init)
+      observedCalls.push({
+        order: callOrder++,
+        kind: method as ObservedCall['kind'],
+        ...typeof args?.line === 'string' ? { line: args.line } : {},
+        ...typeof args?.agentId === 'string' ? { target: args.agentId } : {},
+        ...Array.isArray(args?.submittedAttachments)
+          ? { submittedAttachments: args.submittedAttachments as Record<string, any>[] }
+          : {},
+      })
+      const response = await originalFetch(input, init)
+      if (method === 'commands/execute' && interceptCommandResponse !== undefined) {
+        return await interceptCommandResponse(typeof args?.line === 'string' ? args.line : '', response)
+      }
+      return response
+    }
+    if (url.pathname === '/api/session/uploadFileBinary') {
+      const response = await originalFetch(input, init)
+      // Clone the REAL binary response and read the actual receipt envelope;
+      // the wire request itself is never modified.
+      const payload = await response.clone().json() as Record<string, any>
+      observedCalls.push({
+        order: callOrder++,
+        kind: 'upload',
+        receipt: {
+          ...typeof payload?.value?.receiptId === 'string' ? { receiptId: payload.value.receiptId } : {},
+          ...typeof payload?.value?.file?.attachmentId === 'string' ? { attachmentId: payload.value.file.attachmentId } : {},
+          ...typeof payload?.value?.file?.name === 'string' ? { name: payload.value.file.name } : {},
+          ...typeof payload?.value?.file?.bytes === 'number' ? { bytes: payload.value.file.bytes } : {},
+        },
+      })
+      triggerOnUploadResponse?.(payload)
+      return response
+    }
+    return await originalFetch(input, init)
+  }
+  const commandExecutions = (marker: string): readonly ObservedCall[] => observedCalls.filter(call =>
+    call.kind === 'commands/execute' && call.line !== undefined && call.line.includes(marker))
+  const uploads = (): readonly ObservedCall[] => observedCalls.filter(call => call.kind === 'upload')
+  const promptDispatches = (): readonly ObservedCall[] => observedCalls.filter(call => call.kind === 'session/prompt')
+  const nativeClients: NativeClient[] = []
+  const hosts: SplitProcessHostHandle[] = []
+  let primary: unknown
+  try {
+    process.env.HOME = scene.installation.base.env.HOME
+    process.env.DSH_HOME = scene.installation.dshHome
+    process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
+    const nativeEntry = join(scene.installation.profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'native-client.mjs')
+    expect(existsSync(nativeEntry), `installed Native entry is absent: ${nativeEntry}`).toBe(true)
+    ;({ attachNativeClient } = await import(pathToFileURL(nativeEntry).href) as {
+      attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
+    })
+    evidence.nativeEntry = nativeEntry
+    save()
+
+    const host = await scene.startHost({ scenario: 'host-command-attachments' })
+    hosts.push(host)
+    const seeded = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'cfr-host-session-created' && event.sessionId === 'command-attachments-session',
+      'command attachment Host seeded Session')
+    expect(seeded.sessionId).toBe('command-attachments-session')
+    const sessionId = String(seeded.sessionId)
+    const client = await attach(scene, host)
+    nativeClients.push(client)
+    const seededRow = defined(await waitFor('seeded Session roster visibility', async () => {
+      const rows = ok(await client.listSessions(), 'seeded Session roster')
+      return rows.find(row => row.sessionId === sessionId)
+    }, row => row !== undefined), 'seeded Session roster row')
+    expect(seededRow.agentAvailable, 'the seeded fixture Session is live').toBe(true)
+    const session = ok(await client.openSession(sessionId), 'open seeded command attachment Session')
+
+    // A. Ordered mixed image/file command reaches the real Host handler, the
+    // durable attachment Store and the real command lifecycle exactly once.
+    const mixedMarker = `native-command-mixed-${Date.now()}-${process.pid}`
+    const imageInput = { type: 'image', mediaType: 'image/png', bytes: PNG_1X1_BYTES, name: 'native-command.png' } as const
+    const fileABytes = Buffer.from('native command file A payload\n', 'utf8')
+    const fileBPayload = Buffer.from('native command file B payload\n', 'utf8')
+    const fileBBacking = Buffer.from(`view:${fileBPayload.toString('utf8')}:tail`, 'utf8')
+    const fileBBytes = new Uint8Array(fileBBacking.buffer, fileBBacking.byteOffset + 'view:'.length, fileBPayload.byteLength)
+    expect(Buffer.from(fileBBytes).equals(fileBPayload), 'the second file input is a real typed-array view').toBe(true)
+    const uploadsBeforeMixed = uploads().length
+    const mixed = await session.command({
+      line: `/files inspect ${mixedMarker}`,
+      attachments: [
+        imageInput,
+        { type: 'file', name: 'native-command-a.txt', bytes: fileABytes },
+        imageInput,
+        { type: 'file', name: 'native-command-b.txt', bytes: fileBBytes },
+      ],
+    })
+    expect(mixed.kind, resultSummary(mixed)).toBe('completed')
+    assert(mixed.kind === 'completed')
+    expect(mixed.result).toMatchObject({ kind: 'success', text: 'file verified' })
+    const mixedInvocation = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'cfr-command-invocation'
+        && typeof event.args === 'string' && event.args.includes(mixedMarker),
+      'ordered mixed command Host invocation')
+    expect(mixedInvocation.sessionId).toBe(sessionId)
+    expect(mixedInvocation.commandId).toBe(mixed.commandId)
+    expect(String(mixedInvocation.args)).toContain('inspect')
+    const mixedAttachments = mixedInvocation.attachments as Record<string, any>[]
+    expect(mixedAttachments.map(entry => entry.type)).toEqual(['image', 'file', 'image', 'file'])
+    expect(mixedAttachments[0]!.attachmentId).toBe(mixedAttachments[2]!.attachmentId)
+    expect(typeof mixedAttachments[0]!.attachmentId).toBe('string')
+    expect(mixedAttachments[0]!.mediaType).toBe('image/png')
+    expect(mixedAttachments[0]!.storedMediaType).toBe('image/png')
+    expect(mixedAttachments[0]!.width).toBe(1)
+    expect(mixedAttachments[0]!.height).toBe(1)
+    expect(mixedAttachments[0]!.bytes).toBe(PNG_1X1_BYTES.byteLength)
+    expect(mixedAttachments[0]!.storedBytes, 'the Store readback proves the durable image byte length').toBe(PNG_1X1_BYTES.byteLength)
+    expect(mixedAttachments[0]!.sha256, 'the Store readback proves the durable image bytes').toBe(digest(PNG_1X1_BYTES))
+    expect(mixedAttachments[1]!.name).toBe('native-command-a.txt')
+    expect(mixedAttachments[1]!.refBytes).toBe(fileABytes.byteLength)
+    expect(mixedAttachments[1]!.bytes).toBe(fileABytes.byteLength)
+    expect(mixedAttachments[1]!.sha256).toBe(digest(fileABytes))
+    expect(mixedAttachments[3]!.name).toBe('native-command-b.txt')
+    expect(mixedAttachments[3]!.refBytes).toBe(fileBPayload.byteLength)
+    expect(mixedAttachments[3]!.bytes).toBe(fileBPayload.byteLength)
+    expect(mixedAttachments[3]!.sha256).toBe(digest(fileBPayload))
+    expect(mixedAttachments[1]!.sha256).not.toBe(mixedAttachments[3]!.sha256)
+
+    const mixedWire = commandExecutions(mixedMarker)
+    expect(mixedWire).toHaveLength(1)
+    expect(mixedWire[0]!.target).toBe(sessionId)
+    const wireAttachments = mixedWire[0]!.submittedAttachments!
+    expect(wireAttachments.map(part => part.type)).toEqual(['image', 'file', 'image', 'file'])
+    expect(wireAttachments[0]!.mediaType).toBe('image/png')
+    expect(wireAttachments[0]!.data).toBe(PNG_1X1_BYTES.toString('base64'))
+    expect(wireAttachments[2]!.data).toBe(PNG_1X1_BYTES.toString('base64'))
+    const mixedUploads = uploads().slice(uploadsBeforeMixed)
+    expect(mixedUploads).toHaveLength(2)
+    expect(mixedUploads[0]!.receipt?.name).toBe('native-command-a.txt')
+    expect(mixedUploads[0]!.receipt?.bytes).toBe(fileABytes.byteLength)
+    expect(mixedUploads[1]!.receipt?.name).toBe('native-command-b.txt')
+    expect(mixedUploads[1]!.receipt?.bytes).toBe(fileBPayload.byteLength)
+    expect(typeof mixedUploads[0]!.receipt?.receiptId).toBe('string')
+    expect(mixedUploads[0]!.receipt?.receiptId).not.toBe(mixedUploads[1]!.receipt?.receiptId)
+    expect(mixedUploads[0]!.order).toBeLessThan(mixedWire[0]!.order)
+    expect(mixedUploads[1]!.order).toBeLessThan(mixedWire[0]!.order)
+    expect(wireAttachments[1]!.receiptId).toBe(mixedUploads[0]!.receipt?.receiptId)
+    expect(wireAttachments[3]!.receiptId).toBe(mixedUploads[1]!.receipt?.receiptId)
+
+    const mixedRun = await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'command/run' && event.data?.commandId === mixed.commandId,
+      'mixed command/run')
+    expect(mixedRun.data?.name).toBe('files')
+    expect(String(mixedRun.data?.args)).toContain(mixedMarker)
+    const mixedDone = await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'command/done' && event.data?.commandId === mixed.commandId,
+      'mixed command/done')
+    expect(mixedDone.data?.kind).toBe('success')
+    expect(durableEvents(scene, sessionId).filter(event => event.type === 'command/run'
+      && event.data?.commandId === mixed.commandId)).toHaveLength(1)
+    expect(durableEvents(scene, sessionId).filter(event => event.type === 'command/done'
+      && event.data?.commandId === mixed.commandId)).toHaveLength(1)
+    expect(durableEvents(scene, sessionId).some(event => event.type === 'user/message'
+      && eventText(event).includes(mixedMarker)), 'a command never inserts a user message').toBe(false)
+    expect(observedCalls.filter(call => call.kind === 'commands/list'),
+      'a matched generic command needs no catalog preflight').toHaveLength(0)
+    pass('mixed-command-attachments', {
+      commandId: mixed.commandId,
+      sessionId,
+      invocation: {
+        attachments: mixedAttachments.map(entry => ({
+          type: entry.type,
+          name: entry.name,
+          bytes: entry.bytes,
+          storedBytes: entry.storedBytes,
+          sha256: entry.sha256,
+        })),
+      },
+      wire: {
+        dispatches: mixedWire.length,
+        receipts: [wireAttachments[1]!.receiptId, wireAttachments[3]!.receiptId],
+        uploads: mixedUploads.map(call => call.receipt),
+      },
+      lifecycle: { runSeq: seqOf(mixedRun), doneSeq: seqOf(mixedDone), doneKind: mixedDone.data?.kind },
+    })
+
+    // B. A real command that does not declare attachments completes with an
+    // official error after the file was staged, and never enters the handler.
+    const noFilesMarker = `native-command-no-files-${Date.now()}-${process.pid}`
+    const uploadsBeforeNoFiles = uploads().length
+    const noFiles = await session.command({
+      line: `/no-files ${noFilesMarker}`,
+      attachments: [{ type: 'file', name: 'native-command-refused.txt', bytes: fileABytes }],
+    })
+    expect(noFiles.kind, resultSummary(noFiles)).toBe('completed')
+    assert(noFiles.kind === 'completed')
+    expect(noFiles.result.kind).toBe('error')
+    assert(noFiles.result.kind === 'error')
+    expect(noFiles.result.text).toContain('does not accept attachments')
+    expect(uploads().length - uploadsBeforeNoFiles,
+      'the ordered file was really staged before the official executor refused it').toBe(1)
+    expect(commandExecutions(noFilesMarker)).toHaveLength(1)
+    const noFilesRun = await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'command/run' && event.data?.commandId === noFiles.commandId,
+      'no-files command/run')
+    expect(noFilesRun.data?.name).toBe('no-files')
+    const noFilesDone = await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'command/done' && event.data?.commandId === noFiles.commandId,
+      'no-files command/done')
+    expect(noFilesDone.data?.kind).toBe('error')
+    expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+      event.kind === 'cfr-command-invocation' && event.command === 'no-files'
+      && typeof event.args === 'string' && event.args.includes(noFilesMarker)),
+    'an undeclared-attachment refusal never reaches the handler').toBe(false)
+    pass('undeclared-command-attachments', {
+      commandId: noFiles.commandId,
+      result: noFiles.result,
+      handlerInvoked: false,
+      uploads: 1,
+      lifecycle: { runSeq: seqOf(noFilesRun), doneSeq: seqOf(noFilesDone), doneKind: noFilesDone.data?.kind },
+    })
+
+    // C. A pre-aborted caller and an invalid tail both finish before staging.
+    const preAbort = new AbortController()
+    preAbort.abort(new Error('qualification: pre-aborted command'))
+    const uploadsBeforePreAbort = uploads().length
+    const executionsBeforePreAbort = commandExecutions('pre-aborted-').length
+    const preAborted = await session.command({
+      line: `/files inspect pre-aborted-${mixedMarker}`,
+      attachments: [{ type: 'file', name: 'native-command-pre-aborted.txt', bytes: fileABytes }],
+      signal: preAbort.signal,
+    })
+    expect(preAborted, resultSummary(preAborted)).toMatchObject({ kind: 'not-dispatched', code: 'NATIVE_OPERATION_CANCELLED' })
+    expect(uploads().length, 'a pre-aborted command stages nothing').toBe(uploadsBeforePreAbort)
+    expect(commandExecutions('pre-aborted-').length).toBe(executionsBeforePreAbort)
+
+    const uploadsBeforeInvalid = uploads().length
+    const executionsBeforeInvalid = observedCalls.filter(call => call.kind === 'commands/execute').length
+    await expect(session.command({
+      line: `/files inspect invalid-${mixedMarker}`,
+      attachments: [
+        { type: 'file', name: 'native-command-valid-first.txt', bytes: fileABytes },
+        { type: 'text', text: 'not a command attachment' } as never,
+      ],
+    })).rejects.toMatchObject({ code: 'NATIVE_CLIENT_INVALID_INPUT' })
+    expect(uploads().length, 'the complete array is validated before any staging').toBe(uploadsBeforeInvalid)
+    expect(observedCalls.filter(call => call.kind === 'commands/execute').length).toBe(executionsBeforeInvalid)
+    pass('command-staging-admission', {
+      preAborted,
+      invalidTail: 'NATIVE_CLIENT_INVALID_INPUT',
+      uploads: 0,
+      dispatches: 0,
+    })
+
+    // D. A caller abort after the real staged receipt keeps the command
+    // business-undispatched.
+    const stagingAbort = new AbortController()
+    let stagingAbortReceipt: string | undefined
+    let stagingAbortTriggered = false
+    triggerOnUploadResponse = payload => {
+      if (stagingAbortTriggered) return
+      stagingAbortTriggered = true
+      stagingAbortReceipt = typeof payload?.value?.receiptId === 'string' ? payload.value.receiptId : undefined
+      stagingAbort.abort(new Error('qualification: abort after the actual staged receipt'))
+    }
+    const uploadsBeforeStagingAbort = uploads().length
+    const executionsBeforeStagingAbort = observedCalls.filter(call => call.kind === 'commands/execute').length
+    const stagingAbortMarker = `native-command-staging-abort-${Date.now()}-${process.pid}`
+    const stagedAbort = await session.command({
+      line: `/files inspect ${stagingAbortMarker}`,
+      attachments: [{ type: 'file', name: 'native-command-staging-abort.txt', bytes: fileABytes }],
+      signal: stagingAbort.signal,
+    })
+    triggerOnUploadResponse = undefined
+    expect(stagedAbort, resultSummary(stagedAbort)).toMatchObject({ kind: 'not-dispatched', code: 'NATIVE_OPERATION_CANCELLED' })
+    expect(stagingAbortTriggered).toBe(true)
+    expect(typeof stagingAbortReceipt).toBe('string')
+    expect(uploads().length - uploadsBeforeStagingAbort, 'exactly one real upload happened before the abort').toBe(1)
+    expect(uploads()[uploadsBeforeStagingAbort]!.receipt?.receiptId).toBe(stagingAbortReceipt)
+    expect(observedCalls.filter(call => call.kind === 'commands/execute').length,
+      'a staged abort dispatches no business command').toBe(executionsBeforeStagingAbort)
+    pass('command-staging-abort', {
+      result: stagedAbort,
+      uploads: 1,
+      receiptId: stagingAbortReceipt,
+      dispatches: 0,
+    })
+
+    // E. A real completed command whose acknowledgement is lost stays
+    // unknown without a fabricated id, and the Host work is observable.
+    const deliveryMarker = `native-command-delivery-${Date.now()}-${process.pid}`
+    let droppedDelivery: { readonly commandId: string; readonly result: Record<string, any> } | undefined
+    interceptCommandResponse = async (line, response) => {
+      if (!line.includes(deliveryMarker)) return response
+      const payload = await response.clone().json() as Record<string, any>
+      assert(payload.result?.ok === true)
+      droppedDelivery = {
+        commandId: String(payload.result.value.commandId),
+        result: payload.result.value.result as Record<string, any>,
+      }
+      throw new Error('qualification: dropped command acknowledgement')
+    }
+    const delivery = await session.command({ line: `/files inspect ${deliveryMarker}` })
+    interceptCommandResponse = undefined
+    expect(delivery.kind, resultSummary(delivery)).toBe('unknown')
+    expect('commandId' in delivery ? delivery.commandId : undefined,
+      'a lost acknowledgement fabricates no command id').toBeUndefined()
+    expect(commandExecutions(deliveryMarker), 'the lost acknowledgement is never replayed').toHaveLength(1)
+    const dropped = defined(droppedDelivery, 'actual dropped command execution')
+    expect(dropped.result.kind).toBe('success')
+    const droppedRun = await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'command/run' && event.data?.commandId === dropped.commandId,
+      'dropped acknowledgement command/run')
+    expect(droppedRun.data?.name).toBe('files')
+    const droppedDone = await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'command/done' && event.data?.commandId === dropped.commandId,
+      'dropped acknowledgement command/done')
+    expect(droppedDone.data?.kind).toBe('success')
+    const droppedInvocation = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'cfr-command-invocation'
+        && typeof event.args === 'string' && event.args.includes(deliveryMarker),
+      'dropped acknowledgement Host invocation')
+    expect(droppedInvocation.commandId).toBe(dropped.commandId)
+    expect(promptDispatches(), 'no command ever falls back to a prompt').toHaveLength(0)
+    pass('command-lost-acknowledgement', {
+      result: delivery.kind,
+      commandId: 'absent',
+      dispatches: 1,
+      durable: { runSeq: seqOf(droppedRun), doneSeq: seqOf(droppedDone), doneKind: droppedDone.data?.kind },
+      hostInvocation: dropped.commandId,
+    })
+
+    await session.close()
+    evidence.completedAt = new Date().toISOString()
+  } catch (error) {
+    primary = error
+    evidence.status = 'FAIL'
+    evidence.error = error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error)
+    evidence.observedCalls = observedCalls.slice(0, 40)
+    save()
+    throw error
+  } finally {
+    globalThis.fetch = originalFetch
+    const cleanupErrors: unknown[] = []
+    for (const client of [...nativeClients].reverse()) {
+      try { await client.close() } catch (error) { cleanupErrors.push(error) }
+    }
+    for (const host of hosts) {
+      if (host.exited) continue
+      try { await scene.stopHost(host) } catch (error) { cleanupErrors.push(error) }
+    }
+    if (previousEnv.HOME === undefined) delete process.env.HOME
+    else process.env.HOME = previousEnv.HOME
+    if (previousEnv.DSH_HOME === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousEnv.DSH_HOME
+    if (previousEnv.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
+    else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousEnv.SPLIT_PROCESS_DSH_ANCHOR
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      cleanupErrors.push(cleanupError)
+    }
+    if (cleanupErrors.length > 0) {
+      if (primary !== undefined) {
+        throw new AggregateError([primary, ...cleanupErrors], 'Native command attachment qualification and Scene cleanup both failed')
       }
       evidence.status = 'FAIL'
       evidence.cleanupErrors = cleanupErrors.map(error => error instanceof Error ? error.message : String(error))
