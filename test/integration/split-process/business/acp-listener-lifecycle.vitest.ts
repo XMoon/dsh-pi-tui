@@ -278,7 +278,7 @@ test('a SIGKILL leaves the stale endpoint inode and the next cold Host reclaims 
       && reclaimed.socket.ino === stale.socket.ino
     expect(reclaimedSameInode && reclaimed.socket.ctimeMs === stale.socket.ctimeMs,
       'the cold Host bound a fresh endpoint object, not the stale one').toBe(false)
-    expect(cold.pid, 'the old Host PID never resurrects').not.toBe(crashed.hostPid)
+    expect(cold.ready.localHost?.hostPid, 'the old Host PID never resurrects').not.toBe(crashed.hostPid)
     const fresh = new AcpRawPeer(await scene.openAcpRaw(cold))
     expect((await fresh.initialize()).result?.protocolVersion, 'the reclaimed endpoint serves ACP v1').toBe(1)
     await fresh.close()

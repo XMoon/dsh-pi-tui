@@ -17,6 +17,7 @@ import {
   createSplitProcessScene,
   type QualificationClientHandle,
   type SplitProcessClient,
+  type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 import { makeProjectRoot } from '../../../support/split-process-skills-ui.ts'

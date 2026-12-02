@@ -718,6 +718,7 @@ export interface EntryRecordMatch {
   phase?: string
   signal?: string
   op?: string
+  code?: string
 }
 
 export type EntryRecord = Record<string, any>
@@ -1224,9 +1225,9 @@ export interface SplitProcessScene {
     refusal?: DiscoveryRefusal
     foundationBarrier?: true
   }): Promise<QualificationClientHandle[]>
-  entryRecordFacts(handle: EntryQualificationHandle): Promise<EntryRecordFacts>
-  entryRecords(handle: EntryQualificationHandle): Promise<EntryRecord[]>
-  waitEntryRecord(handle: EntryQualificationHandle, match: EntryRecordMatch, timeoutMs?: number): Promise<EntryRecord>
+  entryRecordFacts(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryRecordFacts>
+  entryRecords(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryRecord[]>
+  waitEntryRecord(handle: EntryQualificationHandle | SplitProcessHostHandle, match: EntryRecordMatch, timeoutMs?: number): Promise<EntryRecord>
   entryStatus(handle: QualificationClientHandle): Promise<EntryRecord>
   qualificationControl(
     handle: QualificationClientHandle,
@@ -2194,7 +2195,7 @@ class ProcessScene implements SplitProcessScene {
     })
   }
 
-  async entryRecordFacts(handle: EntryQualificationHandle): Promise<EntryRecordFacts> {
+  async entryRecordFacts(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryRecordFacts> {
     const payload = await this.request('ENTRY_RECORDS', { entryId: handle.entryId }, 60_000)
     return {
       entryId: String(payload.entryId),
@@ -2214,12 +2215,12 @@ class ProcessScene implements SplitProcessScene {
     }
   }
 
-  async entryRecords(handle: EntryQualificationHandle): Promise<EntryRecord[]> {
+  async entryRecords(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryRecord[]> {
     return (await this.entryRecordFacts(handle)).records
   }
 
   async waitEntryRecord(
-    handle: EntryQualificationHandle,
+    handle: EntryQualificationHandle | SplitProcessHostHandle,
     match: EntryRecordMatch,
     timeoutMs = 240_000,
   ): Promise<EntryRecord> {
@@ -2410,7 +2411,7 @@ class ProcessScene implements SplitProcessScene {
   }
 
   async openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier> {
-    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    assert(!('exited' in host) || !host.exited, `Host ${host.hostId} is not alive`)
     const facts = await this.request('OPEN_ACP_RAW', { hostId: host.hostId, label: host.hostId }, 120_000) as AcpCarrierFacts
     const carrier = this.#acpCarrier(facts)
     this.#acpCarriers.push(carrier)
