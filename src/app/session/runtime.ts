@@ -35,6 +35,7 @@ import type {
   NavigationStopReceipt,
   SessionOwnerAccess,
   SessionOwnerRetirement,
+  SessionRetirementFailure,
   SessionRetirementReport,
 } from './owner-access.ts'
 import type { ForkSourcePin, SessionOwnershipCore } from './ownership-core.ts'
@@ -127,9 +128,10 @@ export interface SessionRuntimeSurface {
    * owner's entries with them, and ADOPTS the sessionless pool's entries for
    * the first Session. State-only and synchronous: called INSIDE the commit
    * section, right after `setCurrentOwner`, before any post-commit await.
-   * @param owner - the published Session's id.
+   * @param owner - the published Session's id, or undefined when the archive
+   *   posture publishes live→none.
    */
-  beginInputHistoryScope(owner: string): void
+  beginInputHistoryScope(owner: string | undefined): void
   /**
    * Phase 3B / B3-B: physically close a mounted History editor-seat tenant whose
    * captured Session scope is no longer current. Called at the SAME synchronous
@@ -336,6 +338,15 @@ export type SessionSwitchOutcome =
   | { readonly kind: 'indeterminate'; readonly message: string }
   | { readonly kind: 'cancelled' }
 
+/** SB-3 Remote archive detach: the terminal answer of ONE live→none attempt. */
+export type ArchiveDetachOutcome =
+  | { readonly kind: 'detached'; readonly sessionId: string }
+  /** The preconditions were not (or no longer) true; nothing was published. */
+  | { readonly kind: 'skipped'; readonly reason: 'unsupported' | 'no-owner' | 'not-current' | 'not-archived' | 'unresolved' | 'superseded' | 'disposed' }
+  /** The live→none publication committed but releasing its exact reference
+   *  reported contained failures. */
+  | { readonly kind: 'released-with-failures'; readonly sessionId: string; readonly failures: readonly SessionRetirementFailure[] }
+
 export interface SessionRuntime {
   /**
    * Run one scope-bound TUI writer. The admission is a NO-YIELD section:
@@ -367,6 +378,16 @@ export interface SessionRuntime {
    * a backend refusal/unknown carrier result keeps its typed settlement.
    */
   interrupt(scope: LiveSessionScope): Promise<WriteOutcome<undefined>>
+  /**
+   * SB-3 Remote archive detach: when the current owner's archive fact is
+   * `archived`, no unresolved local content remains and the admitted writers
+   * have settled, publish live→none through the SAME transition gate/barrier
+   * and the fixed ordinary-commit order. Only a `detach-client` backend may
+   * do this (Remote); Direct keeps its exact restricted owner and never calls
+   * it. The exact owner reference is released once AFTER the commit, never
+   * with a Host stop.
+   */
+  detachArchivedCurrent(hasUnresolvedContent: () => boolean): Promise<ArchiveDetachOutcome>
   /** Run one ordinary session transition/switch (plan §4A). */
   transitionTo<T>(steps: TransitionSteps<T>): Promise<TransitionOutcome<T>>
   /**
@@ -2969,10 +2990,95 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     creating = self
     return promise
   }
+  /**
+   * SB-3 live→none publication for an archived current owner (Remote only).
+   *
+   * The gate/barrier admission freezes a concurrent transition and drains the
+   * admitted writers. Every proof (exact owner, exact scope, archive fact and
+   * the caller's unresolved-content read) happens synchronously immediately
+   * before `runOrdinaryCommit`; there is no await between the last proof and
+   * the publication. The retirement release runs AFTER the commit and never
+   * waits for Host idle: `detach-client` releases this Client's exact
+   * reference only.
+   */
+  const detachArchivedCurrent = async (hasUnresolvedContent: () => boolean): Promise<ArchiveDetachOutcome> => {
+    if (deps.retirement.navigationKind !== 'detach-client') {
+      return { kind: 'skipped', reason: 'unsupported' }
+    }
+    if (deps.lifecycleSignal.aborted) return { kind: 'skipped', reason: 'superseded' }
+    let outcome: ArchiveDetachOutcome = { kind: 'skipped', reason: 'no-owner' }
+    let retiredOwner: SessionOwnerRef | undefined
+    let retiredSessionId: string | undefined
+    await core.gate.run(() => core.barrier.runTransition(async () => {
+      if (deps.surface.isSurfaceDisposed()) {
+        outcome = { kind: 'skipped', reason: 'disposed' }
+        return
+      }
+      const owner = core.owner()
+      const sessionId = core.currentSessionId()
+      if (owner === undefined || sessionId === undefined) {
+        outcome = { kind: 'skipped', reason: 'no-owner' }
+        return
+      }
+      const scope = deps.captureScope()
+      if (scope.sessionId !== sessionId || !deps.isScopeCurrent(scope)) {
+        outcome = { kind: 'skipped', reason: 'not-current' }
+        return
+      }
+      if (deps.archiveEligibility(sessionId) !== 'archived') {
+        outcome = { kind: 'skipped', reason: 'not-archived' }
+        return
+      }
+      if (hasUnresolvedContent()) {
+        outcome = { kind: 'skipped', reason: 'unresolved' }
+        return
+      }
+      // The commit point re-proves every captured fact in the SAME synchronous
+      // stack (no await after the barrier admission): a switch, a newer
+      // generation or a revoked archive fact refuses before any publication.
+      if (core.owner() !== owner
+        || core.currentSessionId() !== sessionId
+        || deps.captureScope().sessionId !== sessionId
+        || !deps.isScopeCurrent(scope)
+        || deps.archiveEligibility(sessionId) !== 'archived'
+        || hasUnresolvedContent()) {
+        outcome = { kind: 'skipped', reason: 'superseded' }
+        return
+      }
+      runOrdinaryCommit({
+        isSurfaceDisposed: deps.surface.isSurfaceDisposed,
+        settlePendingQueueRecalls: deps.surface.settlePendingQueueRecalls,
+        settleLocalSubmitAck: deps.surface.settleLocalSubmitAck,
+        resetSubmitLatency: deps.surface.resetSubmitLatency,
+        bumpGeneration: core.bumpGeneration,
+        publishOwner: () => {
+          core.setCurrentOwner(undefined, undefined)
+          deps.surface.bindInputRecallScope(undefined)
+          deps.surface.beginInputHistoryScope(undefined)
+          deps.surface.retireStaleHistorySeat()
+          deps.surface.retireStaleModelPicker()
+          return undefined
+        },
+        setCompletionOwner: deps.surface.setCompletionOwner,
+      }, undefined)
+      // The publication is synchronous and committed; withdrawing the
+      // presentation is still inside the same state-only commit section.
+      deps.surface.withdrawReplacedPresentation()
+      retiredOwner = owner
+      retiredSessionId = sessionId
+      outcome = { kind: 'detached', sessionId }
+    }))
+    if (retiredOwner === undefined || retiredSessionId === undefined) return outcome
+    const report = await deps.retirement.retire(retiredOwner, 'transition')
+    if (report.failures.length === 0) return outcome
+    return { kind: 'released-with-failures', sessionId: retiredSessionId, failures: report.failures }
+  }
+
   return {
     withWriter,
     withControl,
     interrupt,
+    detachArchivedCurrent,
     withNavigation,
     transitionTo,
     switchSession,

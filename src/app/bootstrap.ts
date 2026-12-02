@@ -4059,6 +4059,28 @@ export function applyRunnerWithRuntime(
       // Presentation-only withdrawal: the official request lifetimes stay with
       // their delivery owners and no Deny/answer is fabricated.
       surface.withdrawPresentationForNavigation()
+      // SB-3 Remote: with no unresolved local content and no unsettled admitted
+      // write, publish live→none through the session runtime's gate/barrier.
+      // The exact Client reference is released after the commit; the Host is
+      // never stopped. Direct keeps its restricted owner (never auto-detaches).
+      if (remoteSources !== undefined && !hasUnresolvedCurrentContent(currentId)
+        && !submissionRuntime.hasUnsettledClientWrite()) {
+        archivePostureNotice = undefined
+        runDetached('session archive detach', async () => {
+          const outcome = await sessionRuntime.detachArchivedCurrent(() =>
+            hasUnresolvedCurrentContent(currentId) || submissionRuntime.hasUnsettledClientWrite())
+          if (outcome.kind === 'released-with-failures') {
+            for (const failure of outcome.failures) {
+              diag.warn('archived Session reference release failed', {
+                session: outcome.sessionId,
+                phase: failure.phase,
+                error: failure.error,
+              })
+            }
+          }
+        }, { diag, sessionId: () => ownership.currentSessionId() })
+        return
+      }
       const notice = hasUnresolvedCurrentContent(currentId)
         ? 'Archived · resolve draft'
         : 'Archived · resolve'
