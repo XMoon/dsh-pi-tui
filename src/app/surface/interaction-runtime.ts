@@ -82,6 +82,8 @@ export interface InteractionRuntimeOptions {
    * is forwarded to the app exactly as before this slice.
    */
   readonly isAdmissibleSession: (sessionId: string) => boolean
+  /** SB-3: the Client-root archive fact for the continued late answer. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** The surface coalesced repaint (the controller asks for it after a mutation). */
   readonly schedulePaint: () => void
   /** The attached Task Center's diagnostics channel (late-bound: the Task Center
@@ -556,6 +558,7 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
         repaint: () => options.schedulePaint(),
         currentSessionId: () => options.currentSessionId(),
         isAdmissibleSession: sessionId => options.isAdmissibleSession(sessionId),
+        archiveEligibility: sessionId => options.archiveEligibility?.(sessionId) ?? 'current',
         diag: options.diag(),
       })
       controller.attach()

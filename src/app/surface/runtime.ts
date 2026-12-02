@@ -936,6 +936,8 @@ export interface AgentContextIdentitySource {
 export interface SurfaceRuntimeOptions {
   /** The TUI package version rendered in the initial status snapshot. */
   readonly tuiVersion: string
+  /** SB-3: the Client-root archive fact for the continued late answer. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /**
    * The concrete terminal notification presentation (TS5 §14.3): the
    * composition zone selects the TUI implementation and injects it here, so no
@@ -2045,6 +2047,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     currentSessionId: () => options.committedSessionId === undefined
       ? routingSource?.currentSessionId()
       : options.committedSessionId?.(),
+    ...(options.archiveEligibility === undefined ? {} : { archiveEligibility: options.archiveEligibility }),
     // ADMISSION/PRESENTATION currentness (B3 findings F10/F12/F13): the surface's
     // OWN authority — the Session it shows, plus a Session it is currently
     // OPENING (a tentative opening is not an owner replacement, so its request is

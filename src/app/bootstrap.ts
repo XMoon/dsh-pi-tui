@@ -998,6 +998,9 @@ export function applyRunnerWithRuntime(
     if (programResumeReporter !== undefined) clientProgramResume?.attach(programResumeReporter)
     const surface = createSurfaceRuntime<SessionEvent>({
       tuiVersion: bundleVersion(),
+      // SB-3: late-bound Client-root archive fact (assigned right after the
+      // selected runtime exists, before any interaction can be answered).
+      archiveEligibility: (sessionId: string) => workspaceArchiveRef?.archiveState(sessionId) ?? 'current',
       notificationPresentation,
       notificationMode: tuiSettings?.get().notificationMode,
       notificationMethod: tuiSettings?.get().notificationMethod,

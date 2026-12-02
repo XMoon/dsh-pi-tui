@@ -126,6 +126,10 @@ export interface QuestionControllerDeps {
    * an ordinary poll.
    */
   readonly isAdmissibleSession: (sessionId: string) => boolean
+  /** SB-3: the Client-root archive fact for the continued late answer. Absent
+   *  only in a composition without the archive observation (fixtures), where
+   *  the legacy continued behavior is preserved with no fabricated fact. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** Monotonic-enough local clock (tests inject). */
   readonly now?: () => number
   /** Countdown tick interval (tests inject a short one). */
@@ -893,6 +897,12 @@ export class QuestionSurfaceController {
       // is a reopen of the SAME call (§6).
       onDraftChange: (draft) => { entry.draft = draft },
       ...entry.draft === undefined ? {} : { initialDraft: entry.draft },
+      // SB-3: a human continued answer may only latch while the Session is
+      // archive-eligible. A refusal keeps the form open; the answer is never
+      // dispatched on the user's behalf.
+      ...(this.deps.archiveEligibility === undefined
+        ? {}
+        : { commit: () => this.deps.archiveEligibility!(entry.sessionId) === 'current' }),
     }
     try {
       // The panel is withdrawn through THIS signal when authority changes or
@@ -900,6 +910,19 @@ export class QuestionSurfaceController {
       // The Agent CONTINUED: the answer arrives as a new turn, so this form is
       // not an Agent-blocking wait even though it came from the Agent channel.
       const answers = await this.deps.ask(entry.questions.map(toTuiQuestion), controller.signal, status, false)
+      // SB-3: re-prove the archive posture IMMEDIATELY before the official
+      // continued dispatch (an archive can land after the local latch). The
+      // answer is preserved on the entry and never dispatched.
+      const archive = this.deps.archiveEligibility?.(entry.sessionId) ?? 'current'
+      if (archive !== 'current') {
+        this.deps.notify(
+          archive === 'archived'
+            ? 'Session archived — resolve or unarchive'
+            : 'Session archive state is unknown — reopen the Session to continue',
+          'error',
+        )
+        return
+      }
       const outcome = await this.deps.port.answerContinued(
         entry.sessionId,
         entry.callId,
