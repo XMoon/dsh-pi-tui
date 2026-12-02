@@ -4082,12 +4082,16 @@ export function applyRunnerWithRuntime(
     const maybeDetachArchived = (currentId: string): boolean => {
       if (remoteSources === undefined || workspaceArchive.archiveState(currentId) !== 'archived') return false
       if (hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
-        || submissionRuntime.hasUnsettledClientWrite()) return false
+        || submissionRuntime.hasUnsettledClientWrite()
+        || interactionDelivery?.hasCommittedPending(currentId) === true
+        || interactionDelivery?.currentEligibleRequests().some(request => request.sessionId === currentId) === true) return false
       archivePostureNotice = undefined
       runDetached('session archive detach', async () => {
-        const outcome = await sessionRuntime.detachArchivedCurrent(() =>
+        const outcome = await sessionRuntime.detachArchivedCurrent(currentId, () =>
           hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
-            || submissionRuntime.hasUnsettledClientWrite())
+            || submissionRuntime.hasUnsettledClientWrite()
+            || interactionDelivery?.hasCommittedPending(currentId) === true
+            || interactionDelivery?.currentEligibleRequests().some(request => request.sessionId === currentId) === true)
         if (outcome.kind === 'released-with-failures') {
           for (const failure of outcome.failures) {
             diag.warn('archived Session reference release failed', {
@@ -4111,7 +4115,7 @@ export function applyRunnerWithRuntime(
       releaseArchiveNavigationHold()
     }, { once: true })
     interactionDelivery?.bindArchiveEligibility((sessionId) => workspaceArchive.archiveState(sessionId))
-    workspaceArchive.subscribe(() => {
+    const disposeArchiveSubscription = workspaceArchive.subscribe(() => {
       if (cleanedUp || lifecycleController.signal.aborted) return
       const currentId = ownership.currentSessionId()
       if (currentId === undefined) {
@@ -4167,6 +4171,7 @@ export function applyRunnerWithRuntime(
       archivePostureNotice = notice
       surface.display.notify(notice, 'info')
     })
+    lifecycleController.signal.addEventListener('abort', disposeArchiveSubscription, { once: true })
     const reDriveArchivedDetach = (): void => {
       const currentId = ownership.currentSessionId()
       if (currentId !== undefined) maybeDetachArchived(currentId)
@@ -4178,9 +4183,12 @@ export function applyRunnerWithRuntime(
     // content/write facts (never from the empty eligibility list alone).
     const disposeArchiveEligibilityEdge = interactionDelivery?.subscribeEligibility(() => {
       const held = archiveNavigationHoldSessionId
-      if (held === undefined) return
-      if (interactionDelivery.currentEligibleRequests().some(request => request.sessionId === held)) return
-      releaseArchiveNavigationHold()
+      if (held !== undefined
+        && !interactionDelivery.currentEligibleRequests().some(request => request.sessionId === held)) {
+        releaseArchiveNavigationHold()
+      }
+      // Any official invocation lifecycle change is a settlement edge for an
+      // archived current owner; the detach proof re-reads the live facts.
       reDriveArchivedDetach()
     })
     if (disposeArchiveEligibilityEdge !== undefined) {

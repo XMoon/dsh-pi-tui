@@ -112,7 +112,9 @@ export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort 
       // result unprovable. It is never a definite refusal.
       return { kind: 'indeterminate', message: safeErrorMessage(error) }
     }
-    if (!result.ok) return remoteArchiveFailureOf(result.error)
+    // The dispatched call belongs to the captured generation even when the
+    // reply reports a typed failure: an old-carrier refusal must not become a
+    // definite refusal for the new generation.
     const current = this.generation.getSnapshot()
     if (current === undefined || !Object.is(current, captured)) {
       return {
@@ -120,6 +122,7 @@ export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort 
         message: 'the Host connection changed while the Workspace write settled',
       }
     }
+    if (!result.ok) return remoteArchiveFailureOf(result.error)
     return success
   }
 }

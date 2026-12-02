@@ -1762,7 +1762,10 @@ workspace/question/approval store and keeps no cross-session cache.
   folds membership, the registry-global archive set and the pin set into ONE
   snapshot for every consumer. A lost carrier makes the whole view `unknown`,
   never an empty set; a later generation's baseline replaces it. The Browser
-  borrows that snapshot and subscribes; it opens no second follow. A Direct
+  borrows that snapshot and subscribes; it opens no second follow. A ready
+  proof is bound to the transport generation that delivered its baseline: a
+  synchronous archive admission on a replaced generation reports `unknown`
+  until the recovering follow proves a fresh baseline, never the old view. A Direct
   global event is read from its committed payload, never from a re-read of the
   lagging registry getter. `followWorkspaces(signal, mode)` remains the
   caller-owned ONE-shot read for `-c`, explicit probes and suites that must
@@ -1794,7 +1797,9 @@ workspace/question/approval store and keeps no cross-session cache.
   receipt, a client-visible stop failure does not exist in the supported
   release, and an `indeterminate` result is never retried. The Client-root
   observation, not the mutation reply, remains the archive fact for every
-  later admission.
+  later admission. A dispatched reply is classified against the generation
+  captured before dispatch: an old-carrier success or refusal is
+  `indeterminate`, never a current-page authorization or a definite refusal.
 - **Direct parity.** Direct reads the exact live Agent status and the official
   `workspaceRegistry` it already owns; it fabricates no cross-Session pending
   fact (`attention: 'unknown'`) because it owns no Gateway forwarded-event truth

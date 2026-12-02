@@ -110,6 +110,12 @@ export class SessionArchiveActionOwner {
     if (mutation === undefined) return { kind: 'unavailable', notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE }
     if (this.stale(target)) return { kind: 'stale' }
     if (this.deps.observation.archiveState(target.sessionId) !== 'current') return { kind: 'stale' }
+    // The confirmation is the FINAL admission, not a registry-revision-only
+    // authorization: the same current-A unresolved-content precheck used by
+    // normal archive still holds at this later synchronous dispatch.
+    if (this.deps.currentSessionId() === target.sessionId && this.deps.hasUnresolvedContent(target.sessionId)) {
+      return { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE }
+    }
     return this.settle(await mutation.archive(target.sessionId, { stopActivity: true }), 'archive')
   }
 

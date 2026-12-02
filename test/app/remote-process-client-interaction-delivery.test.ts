@@ -775,3 +775,25 @@ test('the commit admission reads the LIVE archive fact and refuses an archived S
   assert.deepEqual(result, CANCEL)
   delivery.dispose()
 })
+
+test('a committed human answer never escapes after its official generation is replaced', async () => {
+  const { seat, delivery, setGeneration } = createDelivery()
+  const answer = deferred<AskUserQuestionAnswer>()
+  delivery.attachSurface(1, {
+    onQuestion: async (request) => {
+      assert.equal(request.commit?.commit(), true, 'the human latch is admitted on the original generation')
+      return answer.promise
+    },
+    onApproval: () => 'rejected',
+  })
+  const pending = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-generation' } }, async () => PROCEED)
+  await tick()
+  assert.equal(delivery.hasCommittedPending('session-1'), true,
+    'the committed invocation is admitted settlement responsibility')
+  setGeneration(2)
+  answer.resolve(PROCEED)
+  await assert.rejects(pending, /committed invocation generation ended/u,
+    'a local committed latch is not proof of the original official generation')
+  assert.equal(delivery.hasCommittedPending('session-1'), false, 'the settled entry leaves the responsibility set')
+  delivery.dispose()
+})

@@ -395,3 +395,26 @@ test('whenReady resolves on the first proof, on a terminal failure and after dis
   last.observation.dispose()
   await disposed
 })
+
+test('a transport generation replacement withdraws the ready proof synchronously and rebaselines', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  let changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE], ['s1']))
+  await changed
+  assert.equal(observation.archiveState('s1'), 'archived')
+  assert.equal(facts.follows(), 1)
+
+  // The OLD view must stop authorizing immediately, before the async
+  // invalidation frame is consumed or the follow rebaselines.
+  facts.generation = { id: 'gen-2' }
+  for (const listener of facts.generationListeners) listener()
+  assert.equal(observation.snapshot().state, 'unknown', 'the stale ready view is withdrawn synchronously')
+  assert.equal(observation.archiveState('s1'), 'unknown', 'a stale transport generation proves no archive fact')
+  assert.equal(facts.follows(), 1, 'a non-terminal replacement keeps the ONE recovering follow')
+
+  changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE], []))
+  await changed
+  assert.equal(observation.archiveState('s1'), 'current', 'the fresh baseline proves the new transport generation')
+})

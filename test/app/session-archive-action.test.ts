@@ -275,3 +275,35 @@ test('an absent mutation capability stays unavailable instead of faking a result
   })
   assert.equal((await owner.unarchive({ sessionId: TARGET, viewRevision: 0 })).kind, 'unavailable')
 })
+
+test('the confirmed stop re-reads the exact current target and unresolved content before dispatch', async () => {
+  let unresolved = false
+  let stopDispatches = 0
+  const h = harness({
+    current: () => TARGET,
+    unresolved: sessionId => sessionId === TARGET && unresolved,
+    mutation: {
+      archive: async (_sessionId, archiveOptions) => {
+        if (archiveOptions?.stopActivity !== true) {
+          return { kind: 'active-refusal' as const, activity: [{ kind: 'turn' }] }
+        }
+        stopDispatches += 1
+        return { kind: 'archived' as const, stopRequested: true }
+      },
+      unarchive: async () => ({ kind: 'unarchived' as const }),
+    },
+  })
+  await h.publish([])
+  const first = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(first, { kind: 'needs-confirmation', activity: [{ kind: 'turn' }] })
+
+  unresolved = true
+  const refused = await h.owner.confirmStop({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(refused, { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE })
+  assert.equal(stopDispatches, 0, 'a late draft refuses the confirm with zero stop dispatch')
+
+  unresolved = false
+  const confirmed = await h.owner.confirmStop({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.equal(confirmed.kind, 'archived')
+  assert.equal(stopDispatches, 1, 'the cleared target dispatches the ONE explicit stop')
+})

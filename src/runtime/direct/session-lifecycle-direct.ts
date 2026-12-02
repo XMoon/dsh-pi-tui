@@ -388,6 +388,19 @@ export class DirectSessionLifecycle implements SessionLifecycle {
 
   /** Release a published-but-unadoptable Direct owner. Returns a secondary
    *  cleanup failure message, or undefined when the handoff succeeded. */
+  private archiveOpenRefusal(sessionId: string): OpenResult {
+    const archive = this.archiveEligibility(sessionId)
+    return {
+      ownership: 'current',
+      outcome: {
+        kind: 'unavailable',
+        message: archive === 'archived'
+          ? `session "${sessionId}" is archived; unarchive it before opening`
+          : `session "${sessionId}" cannot be opened: the archive state is unknown`,
+      },
+    }
+  }
+
   private async releasePublishedOwner(handle: AgentHandle): Promise<string | undefined> {
     if (this.ownerPool !== undefined) {
       this.ownerPool.park(handle)
@@ -472,12 +485,20 @@ export class DirectSessionLifecycle implements SessionLifecycle {
     if (!await this.waitForReleaseOrAbort(request.sessionId, request.signal)) {
       return { ownership: 'current', outcome: { kind: 'cancelled' } }
     }
+    if (this.archiveEligibility(request.sessionId) !== 'current') {
+      return this.archiveOpenRefusal(request.sessionId)
+    }
     try {
       // The Direct adapter owns the persisted-preset lookup the official open
       // semantic needs in-process: the recorded preset wins (a session that
       // switched while blank ran every turn under the newer composition).
       const recorded = await recordedSessionPreset(this.ctx, request.sessionId, request.signal)
       const composition = await this.compose(recorded)
+      // The archive fact can change during the persisted-preset/compose awaits.
+      // The SAME target must still be current before the resume acquires it.
+      if (this.archiveEligibility(request.sessionId) !== 'current') {
+        return this.archiveOpenRefusal(request.sessionId)
+      }
       // `resume` is deliberately the Direct service call; `open` is the
       // transport-neutral semantic exposed to the runner and future clients.
       const handle = await agents.resume({
@@ -486,6 +507,22 @@ export class DirectSessionLifecycle implements SessionLifecycle {
         setup: composition.setup,
         signal: request.signal,
       })
+      // Post-acquire cut: an archive/unknown fact observed while the resume
+      // was in flight never publishes an opened target. The fresh handle is
+      // parked (or disposed without an owner pool), never silently leaked.
+      if (this.archiveEligibility(request.sessionId) !== 'current') {
+        const cleanup = await this.releasePublishedOwner(handle)
+        if (cleanup !== undefined) {
+          return {
+            ownership: 'current',
+            outcome: {
+              kind: 'unavailable',
+              message: `session "${request.sessionId}" is no longer openable and its owner cleanup failed: ${cleanup}`,
+            },
+          }
+        }
+        return this.archiveOpenRefusal(request.sessionId)
+      }
       return {
         ownership: 'current',
         outcome: { kind: 'opened', handle: { session: { id: String(handle.agent.session.id) }, direct: { agent: handle.agent, ownerHandle: handle } } },

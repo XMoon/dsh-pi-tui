@@ -741,3 +741,152 @@ test('paints a real running subagent as a parent Working count without a child r
     await disposeScene(scene, primary, 'real running child count')
   }
 })
+
+test('archives a sibling Session through the real Actions page, shows it only under Only, and unarchives it', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'workspace-archive-a', ...clientDirectories(scene, 'workspace-archive-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'archive A empty Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'archive A seed')
+    const clientB = await scene.startClient({ label: 'workspace-archive-b', ...clientDirectories(scene, 'workspace-archive-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'archive B own Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'archive B seed')
+
+    await openWorkspace(clientA, 'A opens the Workspace to archive the sibling')
+    await focusSearchResult(clientA, sessionX, 'A selects the sibling to archive')
+    const eventsBefore = durableEvents(scene, sessionX)
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'the real Actions page is open', 30_000)
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Session archived', 'the official archive mutation succeeded', 60_000)
+    const hidden = await clientA.text()
+    expect(sessionRow(hidden, sessionX), 'the archived row stayed visible under Hide').toBeUndefined()
+
+    // The archived row is reachable only under the real View filter; its Enter
+    // verb is the explicit Unarchive, not Open.
+    await clientA.press('F4')
+    await waitFrame(clientA, 'View Options', 'the real View page is open', 30_000)
+    await clientA.press('Down')
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    const only = await waitFramePredicate(clientA, frame =>
+      frame.includes('Archived only') && frame.includes('Archived ·'),
+    'Only paints the archived sibling', 60_000)
+    expect(only).toContain('Unarchive [Enter]')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Session unarchived', 'the real Unarchive succeeded', 60_000)
+    expect(durableEvents(scene, sessionX), 'archive/unarchive mutated no Session history').toEqual(eventsBefore)
+    for (let step = 0; step < 3 && (await clientA.text()).includes('Sessions ·'); step += 1) {
+      await clientA.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientA, 'Sessions ·', 'A closes the Workspace before exit', 30_000)
+    await exitClientNormally(clientA, 'workspace archive A')
+    await exitClientNormally(clientB, 'workspace archive B')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace archive')
+  }
+})
+
+test('an external archive keeps a current draft restricted, then clears and detaches to sessionless', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'workspace-external-a', ...clientDirectories(scene, 'workspace-external-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'external archive A Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'external archive A seed')
+    const clientB = await scene.startClient({ label: 'workspace-external-b', ...clientDirectories(scene, 'workspace-external-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'external archive B Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'external archive B seed')
+
+    await clientA.type('keep this draft through the external archive')
+    await waitForComposerPrefix(clientA, 'keep this draft', 'A holds a real draft')
+    await openWorkspace(clientB, 'B opens the Workspace to archive A\'s Session')
+    await focusSearchResult(clientB, sessionY, 'B selects A\'s Session')
+    await clientB.press('F3')
+    await waitFrame(clientB, 'Session Actions', 'B Actions page', 30_000)
+    await clientB.press('Down')
+    await clientB.press('Enter')
+    await waitFrame(clientB, 'Session archived', 'B archives A\'s current Session', 60_000)
+
+    // The archived current owner stays A while its draft is unresolved; clearing
+    // the draft is the content-disposition edge that re-proves live→none.
+    await clientA.press('Ctrl+U')
+    await clientA.waitForSurfaceStatus(record => record.sessionOpen === false,
+      'A detaches to sessionless after the draft is cleared', 60_000)
+    await clientB.press('Backspace')
+    await waitFrame(clientB, 'Search all workspaces', 'B returns to the search editor', 30_000)
+    await clientB.press('Shift+Tab')
+    await waitFrameGone(clientB, 'Search all workspaces', 'B returns to browse', 30_000)
+    for (let step = 0; step < 3 && (await clientB.text()).includes('Sessions ·'); step += 1) {
+      await clientB.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientB, 'Sessions ·', 'B closes the Workspace before exit', 30_000)
+    await exitClientNormally(clientA, 'external archive A')
+    await exitClientNormally(clientB, 'external archive B')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace external archive')
+  }
+})
+
+test('an active sibling offers the explicit Stop and archive confirmation in the real UI', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'workspace-active-a', ...clientDirectories(scene, 'workspace-active-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'active archive A Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'active archive A seed')
+    const clientB = await scene.startClient({ label: 'workspace-active-b', ...clientDirectories(scene, 'workspace-active-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'active archive B Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'active archive B seed')
+    await triggerQuestion(scene, host, clientB, sessionX,
+      'active archive question seed', 'active archive pending Question')
+
+    await openWorkspace(clientA, 'A opens the Workspace to archive the active sibling')
+    await focusSearchResult(clientA, sessionX, 'A selects the active sibling')
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A Actions page', 30_000)
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    const confirm = await waitFrame(clientA, 'Stop and archive?', 'the Host active refusal offers the explicit confirmation', 60_000)
+    expect(confirm).toContain('Cancel')
+    expect(confirm).toContain('Stop & Archive')
+    // Cancel is the default; Down selects the explicit stop.
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Archived · Stop requested', 'the explicit stop-and-archive request was accepted', 60_000)
+    await waitFrameGone(clientB, '[1] Proceed', 'the stopped child Question left the other Client', 60_000)
+
+    for (let step = 0; step < 3 && (await clientA.text()).includes('Sessions ·'); step += 1) {
+      await clientA.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientA, 'Sessions ·', 'A closes the Workspace before exit', 30_000)
+    await exitClientNormally(clientA, 'active archive A')
+    await sleep(500)
+    await clientB.press('Escape')
+    await clientB.exitGracefully()
+    const exitB = await clientB.close()
+    expect(exitB.code, 'active archive B: native exit code').toBe(0)
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace active archive')
+  }
+})

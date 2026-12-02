@@ -238,9 +238,11 @@ export async function submitSubagentPrompt(
       }
     }
     if (signal.aborted) return { kind: 'rejected', reason: { kind: 'cancelled' } }
-    // SB-3: the real ancestor chain (the viewed child and its immediate
-    // parent) must both be archive-eligible BEFORE the child inbox accepts
-    // anything. A proven refusal is a known non-dispatch (the draft restores).
+    // SB-3: the viewer admits only a depth-1 interactive DIRECT child
+    // (depth>1 is `readonly-nested`), so the child and its immediate parent
+    // are the COMPLETE reachable human-prompt chain from the root owner. Both
+    // must be archive-eligible before the child inbox accepts anything. A
+    // proven refusal is a known non-dispatch (the draft restores).
     const childArchive = deps.archiveEligibility?.(request.childSessionId) ?? 'current'
     const parentArchive = deps.archiveEligibility?.(request.parentSessionId) ?? 'current'
     if (childArchive !== 'current' || parentArchive !== 'current') {

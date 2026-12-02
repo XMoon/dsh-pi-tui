@@ -394,6 +394,10 @@ export function createSplitClientInteractionDelivery(
       // No official request lifetime to wait for: nothing can answer now.
       return await new Promise<T>(() => {})
     }
+    const committedDispositionCurrent = (): boolean =>
+      !disposed
+      && lifetime.aborted !== true
+      && Object.is(entry.generation, options.generation.getSnapshot())
     for (;;) {
       if (disposed) return await withholdForDisposedRoot()
       try {
@@ -424,9 +428,13 @@ export function createSplitClientInteractionDelivery(
         if (lifetime.aborted) throw abortReason(lifetime)
         // SB-3: the committed disposition keeps the ACTUAL human result even
         // when a hold/epoch/subject change raced the local latch; the official
-        // lifetime above already proved the invocation is still real. An
-        // UNCOMMITTED attempt keeps every original currentness guard.
-        if (entry.committed) return result
+        // lifetime above already proved the invocation is still real. The
+        // ORIGINAL official generation must still be current: a token prune or
+        // local epoch is not a substitute for the invocation's generation.
+        if (entry.committed) {
+          if (committedDispositionCurrent()) return result
+          throw new Error('client interaction delivery: the committed invocation generation ended before its result')
+        }
         if (current === attachment
           && navigationHold === hold
           && presentationEpoch === epoch
@@ -437,8 +445,12 @@ export function createSplitClientInteractionDelivery(
         if (disposed) return await withholdForDisposedRoot()
         if (lifetime.aborted) throw abortReason(lifetime)
         // A committed invocation forwards the REAL failure too: a business
-        // error is never rewritten into a successful answer.
-        if (entry.committed) throw error
+        // error is never rewritten into a successful answer. The same original
+        // generation/lifetime proof applies before forwarding it.
+        if (entry.committed) {
+          if (committedDispositionCurrent()) throw error
+          throw new Error('client interaction delivery: the committed invocation generation ended before its failure')
+        }
         if (current === attachment
           && navigationHold === hold
           && presentationEpoch === epoch
@@ -511,6 +523,12 @@ export function createSplitClientInteractionDelivery(
   owned.push(options.remote.$on('approval/request', deliverApproval))
 
   return {
+    hasCommittedPending(sessionId): boolean {
+      for (const entry of eligibleRequests.values()) {
+        if (entry.committed && entry.token.sessionId === sessionId) return true
+      }
+      return false
+    },
     bindArchiveEligibility(eligibility): void {
       archiveEligibility = eligibility
       // An archive fact change is a presentation-admission change: wake every

@@ -442,7 +442,10 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Split Client commits a presentation-only hold BEFORE withdrawing a LIVE
   forwarded Question/Approval, so its local cancellation is never forwarded and
   a re-offer after Unarchive keeps the official request; that held form paints
-  `Archived · unarchive to answer`. A continued form or refused admission wait
+  `Archived · unarchive to answer`. A confirmed Stop-and-Archive is a FINAL
+  admission: it re-reads the exact current target and its unresolved content at
+  the later dispatch, so the earlier danger page's registry revision alone can
+  never authorize a stale stop. A continued form or refused admission wait
   is local state, not a withdrawable forwarded seat, so it installs no root
   hold. Direct has no root hold and preserves the official presentation; its
   answer/approval commit gates refuse the human decision with an explicit

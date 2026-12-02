@@ -750,6 +750,20 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
       if (deps.lifecycle.isCleanedUp()) return
       const app = deps.surface.app
       const viewerGeneration = app.getViewerGeneration()
+      // SB-3 authority: only a depth-1 interactive DIRECT child may submit a
+      // human prompt. Nested descendants are `readonly-nested` by the viewer
+      // admission (plan §6.10), so the prompt route cannot reach a deeper
+      // ancestor chain; the port's child+parent check therefore covers every
+      // reachable human prompt. Keep the restore path for a forged/stale submit.
+      const submittedView = deps.viewer.read()
+      if (submittedView === undefined
+        || submittedView.id !== submit.childSessionId
+        || submittedView.parentSessionId !== submit.parentSessionId
+        || submittedView.access !== 'interactive-direct-child'
+        || deps.lifecycle.currentSessionId() !== submit.parentSessionId) {
+        app.restoreSubagentDraft(submit.childSessionId, submit.text)
+        return
+      }
       // The viewer editor's text becomes the prompt's content parts at the
       // client boundary (text today; image parts join with the viewer's image
       // intake). Resolve the Web composer policy against the CHILD's activity;

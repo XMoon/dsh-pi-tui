@@ -83,6 +83,9 @@ export class WorkspaceArchiveObservation {
   private handle: WorkspaceFactsHandle | undefined
   private generationOff: (() => void) | undefined
   private generationObserved = false
+  /** The transport/handle generation the accepted ready view was proven on.
+   *  Direct has no transport generation; Remote must match the live one. */
+  private acceptedTransportGeneration: unknown
   private started = false
   private terminal = false
   private failedGeneration: unknown
@@ -106,7 +109,12 @@ export class WorkspaceArchiveObservation {
     if (!this.generationObserved && this.facts.observeConnectionGeneration !== undefined) {
       this.generationObserved = true
       this.generationOff = this.facts.observeConnectionGeneration(() => {
-        if (this.disposed || !this.terminal) return
+        if (this.disposed) return
+        // The synchronous admission read must stop trusting the accepted view
+        // the instant the transport generation changes; the recovering follow
+        // then delivers the next baseline.
+        if (!this.transportCurrent()) this.markUnknown()
+        if (!this.terminal) return
         const live = this.facts.connectionGeneration?.()
         if (live === undefined) return
         if (this.failedGeneration !== undefined && Object.is(live, this.failedGeneration)) return
@@ -131,7 +139,9 @@ export class WorkspaceArchiveObservation {
   /** The current accepted view. Callers must treat `state:'unknown'` as
    *  "not proven" and never as an empty Workspace/archive universe. */
   snapshot(): WorkspaceArchiveView {
-    return this.view
+    if (this.view.state !== 'ready' || this.transportCurrent()) return this.view
+    // A ready view proven on a replaced transport is not the current proof.
+    return { ...EMPTY_VIEW, revision: this.view.revision, generation: this.view.generation }
   }
 
   /** Coalesced change notification; the owner publishes on its own frame. */
@@ -148,8 +158,16 @@ export class WorkspaceArchiveObservation {
 
   /** The archive posture of one Session id under the LAST accepted view. */
   archiveState(sessionId: string): WorkspaceArchiveState {
-    if (this.disposed || this.view.state !== 'ready') return 'unknown'
+    if (this.disposed || this.view.state !== 'ready' || !this.transportCurrent()) return 'unknown'
     return this.view.archivedSessionIds.has(sessionId) ? 'archived' : 'current'
+  }
+
+  /** Whether the accepted ready view still belongs to the live transport.
+   *  Direct has no transport generation and keeps its registry-handle proof. */
+  private transportCurrent(): boolean {
+    if (this.facts.connectionGeneration === undefined) return true
+    const live = this.facts.connectionGeneration()
+    return live !== undefined && Object.is(live, this.acceptedTransportGeneration)
   }
 
   revision(): number {
@@ -240,6 +258,11 @@ export class WorkspaceArchiveObservation {
           if (!this.itemsById.has(item.workspaceId)) this.order.push(item.workspaceId)
           this.itemsById.set(item.workspaceId, item)
         }
+        // Bind the accepted view to the generation the follow attempt was
+        // opened against; a later replacement invalidates this proof
+        // synchronously (not after an async invalidation frame).
+        this.acceptedTransportGeneration = this.facts.connectionGeneration?.()
+          ?? this.handle?.attemptedGeneration?.()
         this.view = {
           items: this.itemsOf(),
           archivedSessionIds: new Set(frame.archivedSessionIds),

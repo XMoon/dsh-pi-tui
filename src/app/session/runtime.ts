@@ -387,7 +387,10 @@ export interface SessionRuntime {
    * it. The exact owner reference is released once AFTER the commit, never
    * with a Host stop.
    */
-  detachArchivedCurrent(hasUnresolvedContent: () => boolean): Promise<ArchiveDetachOutcome>
+  detachArchivedCurrent(
+    targetSessionId: string,
+    hasUnresolvedContent: () => boolean,
+  ): Promise<ArchiveDetachOutcome>
   /** Run one ordinary session transition/switch (plan §4A). */
   transitionTo<T>(steps: TransitionSteps<T>): Promise<TransitionOutcome<T>>
   /**
@@ -818,6 +821,26 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           // the original operation still owns the captured scope/lifetime.
           const nextOwner = deps.owners.fromHandle(next as SessionHandle)
           if (nextOwner === undefined) throw new Error('transition published a handle without an owned Session generation')
+          // The FINAL synchronous target cut: the lifecycle open has returned,
+          // but the archive fact could have changed during its last await. A
+          // never-published acquired owner is released exactly once here.
+          if (steps.requireArchiveCurrent === true && steps.target.id !== undefined
+            && deps.archiveEligibility(steps.target.id) !== 'current') {
+            if (nextOwner !== oldOwner) {
+              preCommitRelease = deps.retirement.retire(nextOwner, 'transition').then(report => {
+                for (const failure of report.failures) {
+                  deps.diag.error('archived target pre-commit release failed', {
+                    session: nextHandle.session.id,
+                    phase: failure.phase,
+                    error: failure.error,
+                  })
+                }
+              })
+            }
+            throw new LifecycleError('unavailable', 'current',
+              `session "${steps.target.id}" is archived or its archive state is unknown; it was not opened`,
+              undefined, steps.target.id)
+          }
           if (actualId && !commitCurrent()) {
             if (nextOwner === oldOwner) {
               // `fromHandle` transferred the wrapper to the still-current
@@ -1338,6 +1361,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       }
       const result = await transitionTo({
         target: { id: sessionId },
+        requireArchiveCurrent: true,
         // The quiesce callback is the ONLY proof that the old Turn reached
         // idle; the failure note below distinguishes it from a stop request.
         onOldOwnerQuiesced: () => { oldOwnerQuiesced = true },
@@ -3006,15 +3030,31 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * waits for Host idle: `detach-client` releases this Client's exact
    * reference only.
    */
-  const detachArchivedCurrent = async (hasUnresolvedContent: () => boolean): Promise<ArchiveDetachOutcome> => {
+  const detachArchivedCurrent = async (
+    targetSessionId: string,
+    hasUnresolvedContent: () => boolean,
+  ): Promise<ArchiveDetachOutcome> => {
     if (deps.retirement.navigationKind !== 'detach-client') {
       return { kind: 'skipped', reason: 'unsupported' }
     }
     if (deps.lifecycleSignal.aborted) return { kind: 'skipped', reason: 'superseded' }
+    // Capture the EXACT owner/scope/generation at enqueue time. The archive
+    // task for A must never re-target a later B that happens to be current
+    // when the gate admits it.
+    const capturedOwner = core.owner()
+    const capturedSessionId = core.currentSessionId()
+    const capturedGeneration = core.generation()
+    const capturedScope = deps.captureScope()
+    if (capturedOwner === undefined || capturedSessionId !== targetSessionId
+      || capturedScope.sessionId !== targetSessionId || !deps.isScopeCurrent(capturedScope)) {
+      return { kind: 'skipped', reason: 'not-current' }
+    }
     let outcome: ArchiveDetachOutcome = { kind: 'skipped', reason: 'no-owner' }
     let retiredOwner: SessionOwnerRef | undefined
     let retiredSessionId: string | undefined
-    await core.gate.run(() => core.barrier.runTransition(async () => {
+    let commitError: unknown
+    try {
+      await core.gate.run(() => core.barrier.runTransition(async () => {
       if (deps.surface.isSurfaceDisposed()) {
         outcome = { kind: 'skipped', reason: 'disposed' }
         return
@@ -3025,8 +3065,14 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         outcome = { kind: 'skipped', reason: 'no-owner' }
         return
       }
+      if (owner !== capturedOwner || sessionId !== targetSessionId
+        || core.generation() !== capturedGeneration) {
+        outcome = { kind: 'skipped', reason: 'superseded' }
+        return
+      }
       const scope = deps.captureScope()
-      if (scope.sessionId !== sessionId || !deps.isScopeCurrent(scope)) {
+      if (scope.sessionId !== sessionId || !deps.isScopeCurrent(scope)
+        || !deps.isScopeCurrent(capturedScope)) {
         outcome = { kind: 'skipped', reason: 'not-current' }
         return
       }
@@ -3058,6 +3104,10 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         bumpGeneration: core.bumpGeneration,
         publishOwner: () => {
           core.setCurrentOwner(undefined, undefined)
+          // The publication point is the release obligation: a synchronous
+          // seam throwing below must not strand the exact old reference.
+          retiredOwner = owner
+          retiredSessionId = sessionId
           deps.surface.bindInputRecallScope(undefined)
           deps.surface.beginInputHistoryScope(undefined)
           deps.surface.retireStaleHistorySeat()
@@ -3069,12 +3119,20 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       // The publication is synchronous and committed; withdrawing the
       // presentation is still inside the same state-only commit section.
       deps.surface.withdrawReplacedPresentation()
-      retiredOwner = owner
-      retiredSessionId = sessionId
       outcome = { kind: 'detached', sessionId }
-    }))
-    if (retiredOwner === undefined || retiredSessionId === undefined) return outcome
+      }))
+    } catch (error) {
+      // A post-publication synchronous seam may have thrown AFTER the old
+      // owner left the current slot. Keep the release obligation; never
+      // roll back and never touch a new owner.
+      commitError = error
+    }
+    if (retiredOwner === undefined || retiredSessionId === undefined) {
+      if (commitError !== undefined) throw commitError
+      return outcome
+    }
     const report = await deps.retirement.retire(retiredOwner, 'transition')
+    if (commitError !== undefined) throw commitError
     if (report.failures.length === 0) return outcome
     return { kind: 'released-with-failures', sessionId: retiredSessionId, failures: report.failures }
   }

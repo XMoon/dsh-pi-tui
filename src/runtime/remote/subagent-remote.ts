@@ -162,8 +162,9 @@ export class RemoteSubagentPort implements SubagentPort {
         }
       }
       if (signal.aborted) return { kind: 'rejected', reason: { kind: 'cancelled' } }
-      // SB-3: the real child/ancestor archive proof before the official
-      // Client prompt dispatch.
+      // SB-3: the viewer route admits only a depth-1 interactive direct child,
+      // so child+parent is the complete reachable chain; both must be current
+      // before the official Client prompt dispatch.
       const childArchive = this.archiveEligibility(request.childSessionId)
       const parentArchive = this.archiveEligibility(request.parentSessionId)
       if (childArchive !== 'current' || parentArchive !== 'current') {

@@ -2330,7 +2330,7 @@ test('an archived current owner with no unresolved content publishes live→none
   const cancelBefore = binding.cancelCalls()
   h.events.length = 0
   const generation = h.core.generation()
-  const outcome = await h.runtime.detachArchivedCurrent(() => false)
+  const outcome = await h.runtime.detachArchivedCurrent('session-a', () => false)
   assert.deepEqual(outcome, { kind: 'detached', sessionId: 'session-a' })
   assert.equal(h.core.currentSessionId(), undefined, 'the owner publication is sessionless')
   assert.ok(h.core.generation() > generation, 'the generation reset ran in the same commit')
@@ -2348,7 +2348,7 @@ test('archive detach stays restricted while unresolved content or a foreign arch
   const h = harness({ archive: () => 'archived' })
   h.publishRetained('session-a')
   const before = h.core.generation()
-  assert.deepEqual(await h.runtime.detachArchivedCurrent(() => true), {
+  assert.deepEqual(await h.runtime.detachArchivedCurrent('session-a', () => true), {
     kind: 'skipped', reason: 'unresolved',
   })
   assert.equal(h.core.currentSessionId(), 'session-a', 'unresolved content keeps the exact restricted owner')
@@ -2357,7 +2357,7 @@ test('archive detach stays restricted while unresolved content or a foreign arch
 
   const current = harness({ archive: () => 'current' })
   current.publishRetained('session-a')
-  assert.deepEqual(await current.runtime.detachArchivedCurrent(() => false), {
+  assert.deepEqual(await current.runtime.detachArchivedCurrent('session-a', () => false), {
     kind: 'skipped', reason: 'not-archived',
   })
   assert.equal(current.core.currentSessionId(), 'session-a')
@@ -2369,7 +2369,7 @@ test('only a detach-client backend may publish archive live→none', async () =>
     retirement: { navigationKind: 'stop-and-quiesce' },
   })
   h.publishRetained('session-a')
-  assert.deepEqual(await h.runtime.detachArchivedCurrent(() => false), {
+  assert.deepEqual(await h.runtime.detachArchivedCurrent('session-a', () => false), {
     kind: 'skipped', reason: 'unsupported',
   })
   assert.equal(h.core.currentSessionId(), 'session-a', 'a Direct-shaped owner is never auto-detached')
@@ -3001,4 +3001,40 @@ test('RBS-2 F3/F4: disconnected admission never late-captures a reconnect, and r
   const recovered = await h.runtime.activateFirstSession('input').promise
   assert.equal(recovered.kind, 'ready')
   assert.equal(h.creates(), 2)
+})
+
+test('an archive detach for A never re-targets a later current B', async () => {
+  const h = harness({ archive: () => 'archived' })
+  h.publishRetained('session-a')
+  const outcome = await h.runtime.detachArchivedCurrent('session-b', () => false)
+  assert.deepEqual(outcome, { kind: 'skipped', reason: 'not-current' })
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the mismatched task touches no owner')
+  assert.equal(h.countRefs('session-a'), 1)
+})
+
+test('a post-publication cleanup throw still releases the exact retired reference once', async () => {
+  const h = harness({ archive: () => 'archived' })
+  h.publishRetained('session-a')
+  h.failNextCompletionOwnerAfterPublication()
+  await assert.rejects(
+    h.runtime.detachArchivedCurrent('session-a', () => false),
+    /completion seam exploded after publication/u,
+  )
+  assert.equal(h.core.currentSessionId(), undefined, 'the publication happened and is never rolled back')
+  assert.equal(h.countRefs('session-a'), 0, 'the old exact reference is still released exactly once')
+  assert.ok(h.events.includes('release:session-a@current=(none)'))
+})
+
+test('a target archived while its open was in flight is released before publication', async () => {
+  let archive: 'current' | 'archived' = 'current'
+  const h = harness({ archive: () => archive })
+  h.publishRetained('session-a')
+  const before = h.core.generation()
+  h.arms.set('session-b', { duringOpen: async () => { archive = 'archived' } })
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archived/u)
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the old owner stays current after the pre-commit refusal')
+  assert.equal(h.core.generation(), before, 'a never-published target does not bump the surface generation')
+  assert.equal(h.countRefs('session-b'), 0, 'the acquired target is released exactly once')
 })
