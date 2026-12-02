@@ -3265,6 +3265,10 @@ async function cleanup(reason, options = {}) {
           : []
         const crossHomeSeatsFree = crossHomeFacts.every(facts => facts.settled === true)
         const aliasUnproven = crossHomeFacts.length > 0 && !crossHomeSeatsFree
+        // An unresolved independent producer can leave a live captured Host
+        // whose ownership is not proven. The final receipt must not claim the
+        // Host/qualification seats free in that state.
+        const seatsUnproven = aliasUnproven || independentDaemonJoinBlocked
         const compensation = options.failure === undefined ? undefined : {
           attempted: true,
           completed: clean,
@@ -3280,8 +3284,10 @@ async function cleanup(reason, options = {}) {
               reason,
               completedAt: now(),
               hostsExited: hosts.every(handle => handle.exited),
-              hostSeatFree: aliasUnproven ? false : true,
-              qualificationSeatFree: scene.kind === 'process' ? (aliasUnproven ? false : true) : undefined,
+              hostSeatFree: seatsUnproven ? false : true,
+              qualificationSeatFree: scene.kind === 'process' ? (seatsUnproven ? false : true) : undefined,
+              independentDaemonProducersJoined: !independentDaemonJoinBlocked,
+              ...(independentDaemonJoinBlocked ? { independentDaemonJoinBlocked: true } : {}),
               crossHome: crossHomeFacts,
               crossHomeSeatsFree,
               sceneRootRemoved: false,
