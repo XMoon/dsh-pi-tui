@@ -882,22 +882,22 @@ test('an active sibling offers the explicit Stop and archive confirmation in the
     expect(confirm).toContain('Work will be requested to stop')
     expect(confirm).toContain('Session history will be retained')
     expect(confirm).toMatch(/Running turn|Queued|active work/u)
-    // Cancel is the default and dispatches NOTHING: the active Question keeps
-    // its real lifetime and no archive is written.
+    // Cancel is the default and dispatches NOTHING: no archive was written and
+    // the active Question kept its real lifetime. The Archive row stays
+    // selected on the SAME Actions page, so the explicit confirmation is
+    // re-dispatched immediately (no window for a different local seat to land).
     const cancelCut = durableEvents(scene, sessionX).length
+    const settledBefore = workEvents(host).filter(event =>
+      event.kind === 'question-settled' && event.sessionId === sessionX).length
     await clientA.press('Escape')
     await waitFrame(clientA, 'Session Actions', 'Cancel returns to the Actions page')
-    await clientA.press('Escape')
-    await waitFrameGone(clientA, 'Stop and archive?', 'Cancel leaves the danger page')
-    await waitFrame(clientB, '[1] Proceed', 'Cancel archived nothing; the active Question remains')
-    await clientA.press('F3')
-    await waitFrame(clientA, 'Session Actions', 'A reopens the Actions page')
-    await clientA.press('Down')
-    await clientA.press('Enter')
-    await waitFrame(clientA, 'Stop and archive?', 'the explicit confirmation is offered again')
     expect(durableEvents(scene, sessionX).slice(cancelCut).some(event =>
       event.type === 'approval/decided' || event.type === 'turn/end'),
     'Cancel settled no Host work').toBe(false)
+    expect(workEvents(host).filter(event =>
+      event.kind === 'question-settled' && event.sessionId === sessionX)).toHaveLength(settledBefore)
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Stop and archive?', 'the explicit confirmation is offered again')
     // Down selects the explicit stop.
     await clientA.press('Down')
     await clientA.press('Enter')
