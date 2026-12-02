@@ -23562,7 +23562,7 @@ export class TuiApp {
       keptPrefixes.push(prefixes?.[index] ?? 0)
     }
     if (keptRows.length === 0) return
-    card.addChild(new Text(keptRows.join('\n'), 0, 0, undefined, prefixedSelectionRows(keptRows, keptPrefixes)))
+    card.addChild(new Text('', 0, 0, undefined, prefixedSelectionRows(keptRows, keptPrefixes), keptRows))
   }
 
   /** The bash/pwsh command from the raw args ('' when not a terminal call). */
@@ -23870,7 +23870,9 @@ export class TuiApp {
         return
       }
       const text = parts.humanText === '' ? message.result : parts.humanText
-      if (text !== '') this.addContiguousTextRows(card, text.split('\n').map(line => paint(sanitizeDisplayText(line))))
+      if (text !== '') {
+        for (const line of text.split('\n')) card.addChild(new Text(paint(sanitizeDisplayText(line)), 0, 0))
+      }
       return
     }
     if (message.name === PRESENT_VISUAL_TOOL_NAME) {
@@ -23881,7 +23883,9 @@ export class TuiApp {
         blocks: message.resultBlocks,
         text: message.result,
       })
-      this.addContiguousTextRows(card, human.text.split('\n').map(line => paint(sanitizeDisplayText(line))))
+      for (const line of human.text.split('\n')) {
+        if (line !== '') card.addChild(new Text(paint(sanitizeDisplayText(line)), 0, 0))
+      }
       return
     }
     // SVG: the readable description is ALWAYS visible; the drawing is an
@@ -23891,7 +23895,9 @@ export class TuiApp {
     const detailRows = authorization.state === 'ready'
       ? svgDetailRows(authorization.fact)
       : parts.humanText === '' ? message.result.split('\n') : parts.humanText.split('\n')
-    this.addContiguousTextRows(card, detailRows.map(line => paint(sanitizeDisplayText(line))))
+    for (const line of detailRows) {
+      if (line !== '') card.addChild(new Text(paint(sanitizeDisplayText(line)), 0, 0))
+    }
     if (authorization.state === 'text') {
       // A successful result whose credential/admission failed gets an explicit
       // reason; an error/block already carries the policy/tool reason and must
@@ -24286,7 +24292,9 @@ export class TuiApp {
         case 'web': {
           // Web WebBlock parity: the structured retrieval (search sources /
           // fetch URL + status) replaces the raw result text.
-          this.addContiguousTextRows(card, webCardLines(resultView).map(line => color.textDim(sanitizeDisplayText(line))))
+          for (const line of webCardLines(resultView)) {
+            card.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
+          }
           return
         }
         case 'generic': {
@@ -24530,15 +24538,26 @@ export class TuiApp {
             imageIndex += 1
           }
         }
-        const lines = blocks.length > 0
-          ? resultTextLines(blocks, message.status === 'error' ? { name: 'error', code: 'tool' } : undefined)
-          : [message.result]
-        // A captured terminal stream keeps whitelisted SGR; every other
-        // external result is plain text.
-        const projectedLines = TERMINAL_RESULT_TOOLS.has(message.name)
-          ? lines.map(sanitizeDisplayLog)
-          : lines.map(sanitizeDisplayText)
-        this.addContiguousTextRows(card, projectedLines.map(line => color.textDim(line)))
+        const errorContext = message.status === 'error' ? { name: 'error', code: 'tool' } : undefined
+        const project = TERMINAL_RESULT_TOOLS.has(message.name) ? sanitizeDisplayLog : sanitizeDisplayText
+        if (blocks.length > 0) {
+          // Keep actual block records independent: a text block is the one
+          // contiguous run; process/file/image/unknown records render as their
+          // original single Text entries.
+          for (const block of blocks) {
+            const records = resultTextLines([block], errorContext)
+            if (block.type === 'text') {
+              this.addContiguousTextRows(card, records.map(line => color.textDim(project(line))))
+            } else {
+              for (const line of records) card.addChild(new Text(color.textDim(project(line)), 0, 0))
+            }
+          }
+          if (resultTextLines(blocks, undefined).length === 0 && errorContext !== undefined) {
+            card.addChild(new Text(color.textDim(project(`${errorContext.name}: ${errorContext.code}`)), 0, 0))
+          }
+        } else {
+          card.addChild(new Text(color.textDim(project(message.result)), 0, 0))
+        }
       }
     }
   }

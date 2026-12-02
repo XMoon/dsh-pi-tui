@@ -1113,3 +1113,58 @@ test('a narrow terminal command keeps its hard-LF trailing-space carry', async (
   assert.equal(copied.length, 1, vt.getViewport().join('\n'))
   assert.ok((copied[0] ?? '').includes('abcdefghi  \nxyz'), JSON.stringify(copied[0]))
 })
+
+test('a web presenter keeps a multiline answer as one independent record', async () => {
+  const vt = new VirtualTerminal(64, 28)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+    present: {
+      call: () => undefined,
+      result: () => ({ card: 'web', kind: 'search', answer: 'first\nsecond line', sources: [{ url: 'x' }], truncated: false }),
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'web_search', args: '{}',
+    result: 'ok', status: 'ok', resultBlocks: [],
+  }])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('first\nsecond line'), text)
+  assert.ok(text.includes('• x'), text)
+})
+
+test('terminal output records do not leak underline ANSI state across records', async () => {
+  const vt = new VirtualTerminal(40, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => undefined,
+      result: () => ({ card: 'terminal', output: '\x1b[4mfirst\nsecond\x1b[24m', exitCode: 0 }),
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'bash', args: '{"command":"run"}',
+    result: 'ok', status: 'ok', resultBlocks: [],
+  }])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const viewport = vt.getViewport()
+  const firstRow = viewport.findIndex(line => line.includes('first'))
+  const secondRow = viewport.findIndex(line => line.includes('second'))
+  assert.ok(firstRow >= 0 && secondRow === firstRow + 1, viewport.join('\n'))
+  const buffer = (vt as unknown as { xterm: { buffer: { active: { getLine(row: number): { getCell(col: number): { isUnderline(): boolean } } } } } }).xterm.buffer.active
+  assert.equal(Boolean(buffer.getLine(firstRow)!.getCell(0)!.isUnderline()), true)
+  assert.equal(Boolean(buffer.getLine(secondRow)!.getCell(0)!.isUnderline()), false)
+})

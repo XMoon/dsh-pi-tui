@@ -26,6 +26,10 @@ export class Text implements Component {
 	 * prewrapped fragments) passes this. (dsh-pi-tui divergence X081.)
 	 */
 	private selectionSourceRows?: readonly (RowSelectionMeta | undefined)[];
+	/** Immutable independently rendered input records. When present, each
+	 * record is wrapped by its own ANSI tracker; only copy carry crosses the
+	 * record boundary. This is for host provenance runs, not a public mode. */
+	private renderedRecords?: readonly string[];
 
 	// Cache for rendered output
 	private cachedText?: string;
@@ -38,12 +42,14 @@ export class Text implements Component {
 		paddingY: number = 1,
 		customBgFn?: (text: string) => string,
 		selectionSourceRows?: readonly (RowSelectionMeta | undefined)[],
+		renderedRecords?: readonly string[],
 	) {
 		this.text = text;
 		this.paddingX = paddingX;
 		this.paddingY = paddingY;
 		this.customBgFn = customBgFn;
 		this.selectionSourceRows = selectionSourceRows;
+		this.renderedRecords = renderedRecords;
 	}
 
 	setText(text: string): void {
@@ -52,6 +58,7 @@ export class Text implements Component {
 		this.text = text;
 		// Supplied physical-row provenance belongs to the old text.
 		this.selectionSourceRows = undefined;
+		this.renderedRecords = undefined;
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
@@ -82,7 +89,7 @@ export class Text implements Component {
 		}
 
 		// Don't render anything if there's no actual text
-		if (!this.text || this.text.trim() === "") {
+		if (this.renderedRecords === undefined && (!this.text || this.text.trim() === "")) {
 			const result: string[] = [];
 			this.cachedText = this.text;
 			this.cachedWidth = width;
@@ -97,8 +104,34 @@ export class Text implements Component {
 		const paddingX = Math.min(this.paddingX, Math.max(0, Math.floor((width - 1) / 2)));
 		const contentWidth = Math.max(1, width - paddingX * 2);
 
-		// Wrap text (this preserves ANSI codes but does NOT pad)
-		const wrap = wrapTextWithAnsiWithSelection(normalizedText, contentWidth, this.selectionSourceRows);
+		// Wrap text (this preserves ANSI codes but does NOT pad). A host
+		// contiguous run supplies immutable independently rendered records:
+		// each record gets a fresh ANSI tracker and only copy carry crosses.
+		const wrappedLines: string[] = [];
+		const wrappedSelection: NonNullable<ReturnType<typeof wrapTextWithAnsiWithSelection>>['selection'][number][] = [];
+		if (this.renderedRecords !== undefined) {
+			let carry = "";
+			for (let index = 0; index < this.renderedRecords.length; index++) {
+				const record = this.renderedRecords[index]!.replace(/\t/g, "   ");
+				const sourceRow = this.selectionSourceRows?.[index];
+				const result = wrapTextWithAnsiWithSelection(
+					record,
+					contentWidth,
+					sourceRow === undefined ? undefined : [sourceRow],
+					index === 0 ? undefined : "\n",
+					carry,
+				);
+				carry = result.carryJoin;
+				for (let lineIndex = 0; lineIndex < result.lines.length; lineIndex++) {
+					wrappedLines.push(result.lines[lineIndex]!);
+					wrappedSelection.push(result.selection[lineIndex]!);
+				}
+			}
+		} else {
+			const wrap = wrapTextWithAnsiWithSelection(normalizedText, contentWidth, this.selectionSourceRows);
+			wrappedLines.push(...wrap.lines);
+			wrappedSelection.push(...wrap.selection);
+		}
 
 		// Add margins and background to each line
 		const leftMargin = " ".repeat(paddingX);
@@ -106,9 +139,9 @@ export class Text implements Component {
 		const contentLines: string[] = [];
 		const contentMetadata: RowSelectionMeta[] = [];
 
-		for (let index = 0; index < wrap.lines.length; index++) {
-			const line = wrap.lines[index]!;
-			const trace = wrap.selection[index]!;
+		for (let index = 0; index < wrappedLines.length; index++) {
+			const line = wrappedLines[index]!;
+			const trace = wrappedSelection[index]!;
 			const row = this.paddingY + contentLines.length;
 			// Every ordinary Text output is owned by THIS Text and its final
 			// output row; the source row only supplies spans and the exact join.
