@@ -759,9 +759,13 @@ test('an uncommitted attempt racing a hold is re-presented and never forwarded (
 
 test('the commit admission reads the LIVE archive fact and refuses an archived Session', async () => {
   const { seat, delivery } = createDelivery()
-  delivery.bindArchiveEligibility(() => 'archived')
+  let archive: 'current' | 'archived' = 'current'
+  delivery.bindArchiveEligibility(() => archive)
   delivery.attachSurface(1, {
     onQuestion: async (request) => {
+      // The form was admitted while current; the archive lands before the
+      // human commit latch, so ONLY the commit gate can refuse it.
+      archive = 'archived'
       assert.equal(request.commit?.commit(), false, 'an archived Session never latches a human answer')
       return CANCEL
     },
