@@ -29,6 +29,13 @@ import type { SubmitPendingDetail } from './ack.ts'
 export interface SubmissionComposerPort {
   /** The editor's current draft in its WIRE form (`TuiApp.getDraft`). */
   getDraft(): string
+  /**
+   * SB-3: the MAIN Session's draft, distinct from `getDraft()` while an
+   * interactive child viewer owns the visible editor (that draft belongs to
+   * the CHILD). Same owner, no second store. ABSENT means the renderer has no
+   * separate main draft (TSP) and `getDraft()` is the only draft fact.
+   */
+  mainDraft?(): string
   /** Write the editor draft (`TuiApp.setDraft`). */
   setDraft(text: string): void
   /** Replace the visible editor text (`TuiApp.setEditorText`) — the draft

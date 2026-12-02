@@ -1247,3 +1247,35 @@ test('the WorkspaceId is the ONLY directory argument on the create RPC', async (
   assert.equal(request.workspaceId, 'ws-a')
   assert.equal('cwd' in request, false, 'no cwd may ever ride a WorkspaceId create')
 })
+
+test('the opened handle carries the open operation archive currentness read', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'current')
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'opened')
+  const handle = result.outcome.kind === 'opened' ? result.outcome.handle : undefined
+  assert.equal(typeof handle?.archiveCurrent, 'function', 'the adapter owns the final-cut read')
+  assert.equal(handle!.archiveCurrent!(), true, 'the exact current target admits the commit')
+  // A newer archived fact refuses the SAME open operation at its final cut.
+  h.setArchiveState(() => 'archived')
+  assert.equal(handle!.archiveCurrent!(), false)
+  // A replaced transport generation refuses it even when the root still says
+  // current.
+  h.setArchiveState(() => 'current')
+  h.setGeneration(2)
+  assert.equal(handle!.archiveCurrent!(), false)
+})
+
+test('an unknown root keeps the bounded proof valid only on its own generation', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: [] } }])
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'opened')
+  const handle = result.outcome.kind === 'opened' ? result.outcome.handle : undefined
+  assert.equal(handle!.archiveCurrent!(), true, 'the SAME generation bounded read stands')
+  h.setGeneration(2)
+  assert.equal(handle!.archiveCurrent!(), false, 'a replaced generation invalidates the proof')
+})

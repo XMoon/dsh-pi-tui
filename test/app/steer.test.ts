@@ -1163,3 +1163,34 @@ test('a child-archive dispatch refusal mutates no queue occurrence and states th
   assert.ok(notices.some(notice => notice.includes('Session archived — resolve or unarchive')),
     `the archive fact is stated: ${JSON.stringify(notices)}`)
 })
+
+test('an admitted sweep keeps its later occurrences after a later archive observation', async () => {
+  const agent = fakeAgent(['m1', 'm2'])
+  const notices: string[] = []
+  let admitted = 0
+  let archiveObserved = false
+  const deps = makeDeps({
+    agent: () => agent,
+    notices,
+    dispatchAdmission: () => {
+      admitted += 1
+      if (archiveObserved) throw new SessionArchivedAdmissionError('session-child', 'archived')
+    },
+  })
+  const baseWriter = deps.writer
+  deps.writer = {
+    prompt: baseWriter.prompt,
+    updateQueue: async (sessionId, itemId, action) => {
+      const outcome = await baseWriter.updateQueue(sessionId, itemId, action)
+      // The archive fact is observed only AFTER the first occurrence's Host
+      // outcome: the admitted sweep must still settle the second occurrence.
+      archiveObserved = true
+      return outcome
+    },
+  }
+  const outcome = await steerAll(deps, '', { draftHasPayload: false })
+  assert.equal(outcome, 'ok')
+  assert.equal(admitted, 1, 'ONE admission for the admitted sweep, never per occurrence')
+  assert.deepEqual(agent.state.nextTurn, [], 'both admitted occurrences were steered')
+  assert.ok(!notices.some(notice => notice.includes('archived')), 'no stale archive refusal for the admitted sweep')
+})

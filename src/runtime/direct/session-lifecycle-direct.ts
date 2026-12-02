@@ -461,11 +461,19 @@ export class DirectSessionLifecycle implements SessionLifecycle {
     // live Agent and SessionWriteLease. Claim it before any cold observation or
     // `agents.resume()` so opening the parked child never creates a second
     // writer for the same Session.
+    const archiveCurrent = (): boolean => this.archiveEligibility(request.sessionId) === 'current'
     const parked = this.ownerPool?.claim(request.sessionId)
     if (parked !== undefined) {
       return {
         ownership: 'current',
-        outcome: { kind: 'opened', handle: { session: { id: String(parked.agent.session.id) }, direct: { agent: parked.agent, ownerHandle: parked } } },
+        outcome: {
+          kind: 'opened',
+          handle: {
+            session: { id: String(parked.agent.session.id) },
+            direct: { agent: parked.agent, ownerHandle: parked },
+            archiveCurrent,
+          },
+        },
       }
     }
     const agents = this.ctx.get('agents') as AgentsServiceLike | undefined
@@ -525,7 +533,14 @@ export class DirectSessionLifecycle implements SessionLifecycle {
       }
       return {
         ownership: 'current',
-        outcome: { kind: 'opened', handle: { session: { id: String(handle.agent.session.id) }, direct: { agent: handle.agent, ownerHandle: handle } } },
+        outcome: {
+          kind: 'opened',
+          handle: {
+            session: { id: String(handle.agent.session.id) },
+            direct: { agent: handle.agent, ownerHandle: handle },
+            archiveCurrent,
+          },
+        },
       }
     } catch (error) {
       // A mid-open abort is a client-local cancellation, not an unavailable

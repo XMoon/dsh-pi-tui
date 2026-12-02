@@ -733,3 +733,20 @@ test('open with a current archive state keeps claiming the parked owner first', 
   assert.deepEqual(claims, ['session-old'], 'the parked owner is claimed first')
   assert.deepEqual(resumes, [], 'a parked owner never falls through to a second resume')
 })
+
+test('a Direct opened handle answers the archive final cut from the same live fact', async () => {
+  let state: 'current' | 'archived' | 'unknown' = 'current'
+  const agents = {
+    create: async () => { throw new Error('open never creates') },
+    resume: async () => ({ agent: { session: { id: 'session-old' } }, dispose: async () => {} }),
+  }
+  const lifecycle = new DirectSessionLifecycle(host(agents), compose(), undefined, () => state)
+  const result = await lifecycle.open(openRequest)
+  assert.equal(result.outcome.kind, 'opened')
+  const handle = result.outcome.kind === 'opened' ? result.outcome.handle : undefined
+  assert.equal(handle?.archiveCurrent?.(), true)
+  state = 'archived'
+  assert.equal(handle?.archiveCurrent?.(), false, 'an observed archive refuses the same open at its commit')
+  state = 'unknown'
+  assert.equal(handle?.archiveCurrent?.(), false, 'Direct cannot prove unknown from a bounded read')
+})

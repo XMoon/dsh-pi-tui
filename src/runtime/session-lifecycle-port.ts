@@ -195,6 +195,15 @@ export interface SessionHandle {
    * exactly this Client generation on retirement; the Direct runner does not
    * take it over, and a Direct backend leaves it undefined. */
   readonly client?: ClientSessionOwner
+  /**
+   * SB-3: the OPEN OPERATION's own synchronous archive currentness read. The
+   * lifecycle adapter that admitted this open owns the exact target/transport
+   * proof behind it; the application's final commit calls this immediately
+   * before publishing the owner (a newer archived fact or a replaced
+   * generation refuses the same operation). Optional: a composition without an
+   * archive capability, and non-open handles (create/fork), omit it.
+   */
+  readonly archiveCurrent?: () => boolean
 }
 
 /** The session LIFECYCLE domain port. */

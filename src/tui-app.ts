@@ -25997,6 +25997,16 @@ export class TuiApp {
    * restores, re-entry seed); the visible text is the CURRENT-session
    * truth. A one-shot viewer returns the preserved main draft (already
    * the wire form). */
+  mainDraft(): string {
+    // The MAIN Session's draft. While an interactive viewer owns the visible
+    // editor, `getDraft()` is the CHILD's draft and the main draft is the
+    // parked slot this same owner keeps; the archive posture must not mistake
+    // an empty child draft for an empty main A.
+    return this.viewerMode === undefined
+      ? this.expandedSeatWireDraft()
+      : (this.mainDraftBeforeViewer ?? '')
+  }
+
   getDraft(): string {
     const target = this.viewerMode
     if (target === undefined) return this.expandedSeatWireDraft()

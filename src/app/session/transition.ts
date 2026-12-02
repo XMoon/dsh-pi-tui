@@ -164,12 +164,6 @@ export interface TransitionSteps<T> {
   /** Called synchronously right after the new owner is published into the
    *  ownership core, before any post-commit await (hydrate/catalog). */
   onPublished?: () => void
-  /** SB-3: re-prove the target's archive admission at the FINAL synchronous
-   *  publication cut, after the lifecycle open returned. Existing-target
-   *  navigation supplies the operation-local predicate (the root fact may be
-   *  unknown while the SAME generation's bounded proof admitted the target);
-   *  first/New creation omits it. */
-  requireArchiveCurrent?: () => boolean
   /** Create or resume the child. A rejection is NEVER retried: the old
    * session stays current and the caller may retry. */
   create: () => Promise<T>

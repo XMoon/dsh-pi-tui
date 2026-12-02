@@ -679,6 +679,10 @@ export function applyRunnerWithRuntime(
     // through this closure, which only runs once a transition starts (after
     // binding).
     let submissionRuntime!: SubmissionRuntime
+    /** SB-3: the submission controller's aggregate accepted-write read (its
+     *  FIFO/prepare/hold responsibility OR the runtime writer). Late-bound: the
+     *  controller is created after the archive posture subscription. */
+    let submissionAggregateUnsettled: (() => boolean) | undefined
     /** The synchronous live-scope capture for a site whose owner is already
      *  known (its `agentNow()` guard ran) — a missing owner is an invariant
      *  break, never a silent no-op. */
@@ -1412,7 +1416,6 @@ export function applyRunnerWithRuntime(
       lifecycle: selectedRuntime.backend.sessionLifecycle,
       lifecycleSignal: lifecycleController.signal,
       archiveEligibility: sessionId => workspaceArchive.archiveState(sessionId),
-      archiveRevision: () => workspaceArchive.revision(),
       workspaceNextIntent,
       // M6-1/F5-B: the AUTO launch-cwd candidate's live re-proof (absent for a
       // Direct/sessionless launch proposal, whose cwd IS this Host process's).
@@ -1992,6 +1995,16 @@ export function applyRunnerWithRuntime(
           sessionId: String(startupResumeSessionId),
           signal: lifecycleController.signal,
         }))
+        // SB-3: the OPEN OPERATION's own archive currentness read is the final
+        // canonical-startup cut. A newer archived fact refuses the resume and
+        // releases the acquired owner exactly once; the surface then starts
+        // sessionless with the truthful resume failure.
+        if (handle.archiveCurrent !== undefined && !handle.archiveCurrent()) {
+          const refused = handle
+          handle = undefined
+          await sessionRuntime.releaseUnpublishedOwner(refused)
+          throw new Error(`session ${startupResumeSessionId} is archived or its archive state changed; unarchive it before opening`)
+        }
         resumeResolved = true
         // Suspend the pre-mount status before ANY ordinary log output
         // (uniform rule): the status owns the current terminal line, and
@@ -3240,10 +3253,9 @@ export function applyRunnerWithRuntime(
      *  strand content that the composer string alone does not show. */
     const hasUnresolvedCurrentContent = (sessionId: string): boolean =>
       ownership.currentSessionId() === sessionId
-      && (surface.composer.getDraft() !== ''
+      && ((surface.composer.mainDraft?.() ?? surface.composer.getDraft()) !== ''
         || draftImages.values().length > 0
         || draftFiles.values().length > 0
-        || draftImages.undoRetainedCount() > 0
         || submissionRuntime.hasPendingQueueRecall()
         || surface.hasReloadBlockingInteraction())
     // SB-3: the ONE archive/unarchive action owner. It is constructed before
@@ -4076,6 +4088,11 @@ export function applyRunnerWithRuntime(
       archiveNavigationHoldSessionId = undefined
       hold?.release()
     }
+    /** The accepted-write read the archive detach uses: the submission
+     *  controller's aggregate (outer FIFO/prepare/hold OR the runtime writer),
+     *  falling back to the runtime while the controller is not built yet. */
+    const hasUnsettledClientWork = (): boolean =>
+      submissionAggregateUnsettled?.() ?? submissionRuntime.hasUnsettledClientWrite()
     /** The ONE Remote detach attempt. It re-reads the CURRENT facts before the
      *  gate/barrier commit; a still-unresolved draft, a withdrawn forwarded
      *  form (hold), or an unsettled admitted write keeps the restricted owner
@@ -4083,16 +4100,14 @@ export function applyRunnerWithRuntime(
     const maybeDetachArchived = (currentId: string): boolean => {
       if (remoteSources === undefined || workspaceArchive.archiveState(currentId) !== 'archived') return false
       if (hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
-        || submissionRuntime.hasUnsettledClientWrite()
-        || interactionDelivery?.hasCommittedPending(currentId) === true
-        || interactionDelivery?.currentEligibleRequests().some(request => request.sessionId === currentId) === true) return false
+        || hasUnsettledClientWork()
+        || interactionDelivery?.hasCommittedPending(currentId) === true) return false
       archivePostureNotice = undefined
       runDetached('session archive detach', async () => {
         const outcome = await sessionRuntime.detachArchivedCurrent(currentId, () =>
           hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
-            || submissionRuntime.hasUnsettledClientWrite()
-            || interactionDelivery?.hasCommittedPending(currentId) === true
-            || interactionDelivery?.currentEligibleRequests().some(request => request.sessionId === currentId) === true)
+            || hasUnsettledClientWork()
+            || interactionDelivery?.hasCommittedPending(currentId) === true)
         if (outcome.kind === 'released-with-failures') {
           for (const failure of outcome.failures) {
             diag.warn('archived Session reference release failed', {
@@ -4780,6 +4795,12 @@ export function applyRunnerWithRuntime(
       requestExit: () => exitIntent.request('plain'),
       isPlanActive: (agent) => projectedPlanActive(ctx.get('sessionProjections') as PlanProjectionLike | undefined, (agent as Agent).session) === true,
     })
+
+    submissionAggregateUnsettled = () => submission.hasUnsettledClientWrite()
+    if (submission.onClientWriteSettled !== undefined) {
+      const settledEdge = submission.onClientWriteSettled(() => { reDriveArchivedDetach() })
+      lifecycleController.signal.addEventListener('abort', settledEdge, { once: true })
+    }
 
     // A5b-3c: the client-local artifact-save workflow (`/export` +
     // `/transcript`), including its in-flight dedupe set and save-location

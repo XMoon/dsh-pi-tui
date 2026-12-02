@@ -756,6 +756,18 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // every existing ordering guarantee); an unknown view performs ONE bounded
     // baseline read on the captured generation (never retaining the target).
     // Archived/unknown targets are refused with zero retain.
+    // The bounded read that proved this exact target current on the captured
+    // generation (only an UNKNOWN root view needs one).
+    let boundedProof = false
+    const archiveCurrent = (): boolean => {
+      if (isAborted(request.signal) || !Object.is(captured, this.generation.getSnapshot())) return false
+      const state = this.archiveEligibility(request.sessionId)
+      if (state === 'current') return true
+      if (state === 'archived') return false
+      // A still-unknown root is admissible only on the SAME transport
+      // generation whose bounded read proved this exact target current.
+      return boundedProof
+    }
     const knownBefore = this.archiveEligibility(request.sessionId)
     if (knownBefore !== 'unknown') {
       if (knownBefore !== 'current') {
@@ -768,6 +780,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       if (before.kind !== 'current') {
         return { ownership: 'current', outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, before.kind, false) } }
       }
+      boundedProof = true
     }
     // published acquisition IS `retain`: it materializes the exact generation
     // (and starts its initial history open) without moving any Client-global
@@ -871,6 +884,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
         owner.release()
         return { ownership: 'current', outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, after.kind, true) } }
       }
+      boundedProof = true
     }
     const opened = owner.openState()
     if (opened.openState !== 'open') {
@@ -889,7 +903,10 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     }
     return {
       ownership: 'current',
-      outcome: { kind: 'opened', handle: { session: { id: request.sessionId }, client: owner } },
+      outcome: {
+        kind: 'opened',
+        handle: { session: { id: request.sessionId }, client: owner, archiveCurrent },
+      },
     }
   }
 

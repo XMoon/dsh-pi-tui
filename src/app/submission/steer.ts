@@ -413,6 +413,12 @@ async function steerAllCore(deps: SteerDeps, text: string, options: SteerAllOpti
     const outcome = await deliverPrompt(deps, now, message, mode)
     return handleWriteOutcome(deps, text, outcome)
   }
+  // ONE dispatch admission for this admitted sweep: the target's archive
+  // fact is proven immediately before the FIRST write (after every async
+  // preparation). Later occurrences belong to the SAME admitted gesture and
+  // settle by their original Host outcome — a later archive observation never
+  // turns the sweep into a second admission or rewrites what it already sent.
+  deps.dispatchAdmission?.()
   let steeredCount = 0
   for (const message of snapshot) {
     // Queue steering is one async occurrence at a time. Re-check the exact
@@ -429,7 +435,6 @@ async function steerAllCore(deps: SteerDeps, text: string, options: SteerAllOpti
       deps.notify(deps.fenceNotice !== undefined ? deps.fenceNotice() : deps.staleNotice(), 'info')
       return 'stale'
     }
-    deps.dispatchAdmission?.()
     const outcome = await deliverQueued(deps, current, message.id)
     if (outcome.kind === 'committed') {
       steeredCount += 1
