@@ -816,10 +816,11 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         const childArchiveAdmission = (): void => {
           const child = deps.archiveEligibility?.(submit.childSessionId) ?? 'current'
           const parent = deps.archiveEligibility?.(submit.parentSessionId) ?? 'current'
-          if (child === 'current' && parent === 'current') return
+          const blocking = child !== 'current' ? child : parent
+          if (blocking === 'current') return
           throw new SessionArchivedAdmissionError(
             child === 'current' ? submit.parentSessionId : submit.childSessionId,
-            child === 'archived' || parent === 'archived' ? 'archived' : 'unknown',
+            blocking,
           )
         }
         // SB-3 C3: a child steer is accepted LOCAL WRITE responsibility. Take
@@ -860,6 +861,16 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
             } finally {
               // The restore above IS part of this write's settlement: release
               // only after it, so the detach final cut can never overtake it.
+              endClientWrite()
+            }
+          },
+          // runOwned routes a real cancellation EXCLUSIVELY here. The steer's
+          // cancelled branch already restored the draft; the latch keeps this
+          // idempotent. Release after the restore for the same final-cut order.
+          onCancel: () => {
+            try {
+              restoreChildDraft(submit.text)
+            } finally {
               endClientWrite()
             }
           },
@@ -929,6 +940,21 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
           }
         },
         onError: (error) => {
+          try {
+            deps.viewer.settleSubmit(
+              request,
+              submit.text,
+              { kind: 'rejected', reason: { kind: 'error', message: safeErrorMessage(error) } },
+              viewerGeneration,
+            )
+          } finally {
+            endClientWrite()
+          }
+        },
+        // The same terminal ownership for a real cancellation: the viewer
+        // follow-up never reached acceptance, so settle the pending submit
+        // and only then release the local-write lease.
+        onCancel: (error) => {
           try {
             deps.viewer.settleSubmit(
               request,

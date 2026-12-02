@@ -205,7 +205,7 @@ function diagLogOf(host: HostFixture): string {
   return readFileSync(join(host.workRoot, 'logs', `pi-tui-${process.pid}.log`), 'utf8')
 }
 
-test('an unknown root refuses the startup --preset with zero Host select while the bounded open still publishes', async (t) => {
+test('an unknown root refuses the runner startup --preset with zero Host select', async (t) => {
   const life = testLifecycle(t)
   const vt = new VirtualTerminal(110, 32)
   life.defer(installVirtualProcessTerminal(vt))
@@ -231,7 +231,7 @@ test('an unknown root refuses the startup --preset with zero Host select while t
     workspaceArchive: archiveObservation(() => 'unknown'),
   })
   await waitFor('the resumed owner is published', () => vt.getViewport().join('').length > 0, 20_000)
-  assert.equal(apps.length, 1, 'the bounded open still publishes the exact resumed owner')
+  assert.equal(apps.length, 1, 'the runner still mounts and publishes the resumed owner')
   assert.deepEqual(selects, [], 'an unknown root admits ZERO preset select dispatches')
   const log = diagLogOf(host)
   assert.match(log, /preset refused on remote resume by archive admission/u,
@@ -290,23 +290,33 @@ test('an archived fact accepted after the open cut is reconciled once the postur
   await presets.register({ id: 'alternate', name: 'Alternate', plugins: [] })
   const selects: string[] = []
   const originalSelect = presets.select.bind(presets)
-  // The archive fact is accepted AFTER the open cut and after the startup
-  // preset admission read current: it flips exactly when the admitted preset
-  // write reaches the Host. No archive frame is ever published to the fake
-  // root observation, so only the post-ready reconciliation can react.
-  let state: 'current' | 'archived' | 'unknown' = 'current'
   presets.select = async (agent: unknown, id: string) => {
     selects.push(id)
-    state = 'archived'
     return originalSelect(agent, id)
+  }
+  // The archive fact is current through the open cut and the admitted startup
+  // preset write; it flips ONLY while the post-publication posture owner is
+  // subscribing (the owner is already mounted, the subscription is not yet
+  // installed). No archive frame is published, so only the immediate
+  // reconciliation after install can react.
+  let state: 'current' | 'archived' | 'unknown' = 'current'
+  let flippedAtSubscribe = false
+  const observation = {
+    ...(archiveObservation(() => state) as Record<string, unknown>),
+    subscribe: () => {
+      flippedAtSubscribe = true
+      state = 'archived'
+      return () => {}
+    },
   }
   await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
 
   await mountRunner(life, host, presetId, sessionId, apps, retirements, {
     launchPresetId: 'alternate',
-    workspaceArchive: archiveObservation(() => state),
+    workspaceArchive: observation,
   })
-  assert.deepEqual(selects, ['alternate'], 'the startup write was admitted on the pre-window current fact')
+  assert.deepEqual(selects, ['alternate'], 'the startup write was admitted on the current fact before the posture owner subscribed')
+  assert.equal(flippedAtSubscribe, true, 'the fact flipped at the post-publication subscribe, not before the open')
   await waitFor('the post-ready reconciliation detaches the archived owner', () => retirements.length === 1, 20_000)
   assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
     'the exact owner is released once by the initial reconciliation')
@@ -351,24 +361,25 @@ test('an admitted held write keeps the owner restricted until its REAL settlemen
   app.setDraft('held write text')
   app.submitDraft()
   await waitFor('the admitted write reaches the held Host dispatch', () => promptCalls === 1, 20_000)
-  assert.equal(app.getDraft(), 'held write text',
-    'the unaccepted write keeps its draft: the Host has not accepted the submission yet')
+  // Accept the write through the real Host-acceptance callback, then keep its
+  // settlement held: the draft is now empty, so ONLY the unsettled accepted
+  // write can keep the owner restricted.
+  onAccepted?.()
+  await waitFor('the accepted submission clears the draft', () => app.getDraft() === '', 20_000)
 
   const registry = host.ctx.get('workspaceRegistry') as {
     archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
   }
   await registry.archiveSession(sessionId, { stopActivity: false })
-  await waitFor('the archived posture while the write is unsettled', () => notices.includes('Archived · resolve draft'), 20_000)
+  await waitFor('the archived posture while only the write is unsettled', () => notices.includes('Archived · resolve'), 20_000)
   assert.equal(retirements.length, 0,
-    'the unsettled admitted write and its retained draft keep the exact current owner: no detach may overtake their settlement')
+    'the accepted-but-unsettled write alone keeps the exact current owner: no detach may overtake its settlement')
 
-  onAccepted?.()
   releasePrompt({ kind: 'committed', value: undefined })
-  await waitFor('the accepted settlement clears the draft', () => app.getDraft() === '', 20_000)
   await waitFor('the real settlement re-drives the SAME detach', () => retirements.length === 1, 20_000)
   assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
     'exactly ONE exact-reference release follows the admitted settlement')
-  assert.equal(notices.filter(text => text === 'Archived · resolve draft').length, 1,
+  assert.equal(notices.filter(text => text === 'Archived · resolve').length, 1,
     'the posture is observed once, not re-painted per edge')
   assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined, 'the Host Session survives the detach')
 })

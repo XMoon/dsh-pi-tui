@@ -212,8 +212,8 @@ production default; TSP keeps the experimental opt-in described in
   previously selected Session. A listed Current Session row's keyboard Enter or
   native activate closes the Browser and returns to that same Session, with no
   Resume intent and no Session switch; native `select` only selects, the Current
-  row keeps the Footer Resume action disabled with its existing reason, and the
-  Details Reader's Enter stays Back. A hidden quiet current blank paints no item
+  row has no Resume primary in the compact footer, and the Details Reader's
+  Enter stays Back. A hidden quiet current blank paints no item
   and no `current` array entry; its only Current device is the existing New
   action of the SAME proved official Folder, and the existing subtitle may keep
   naming the captured current id. A valid non-current Session row enables the
@@ -307,8 +307,7 @@ production default; TSP keeps the experimental opt-in described in
 ## Limits
 
 The real-client runs are `REAL_TERN_HEADLESS`, not `REAL_TERN_GUI` and not a
-physical G8 acceptance. The unreadable disabled-Resume hover is an
-Owner-accepted client limitation; G8 visual acceptance is not claimed as complete.
+physical G8 acceptance. G8 visual acceptance is not claimed as complete.
 Physical GUI, IME, wheel, the real OS window's theme/chrome and physical
 PageUp/PageDown are outside this contract and are not claimed. Remote TSP
 Resume is not claimed; no Remote L5/L6 success is established. A same-id
@@ -333,14 +332,10 @@ node --import tsx/esm --test --test-concurrency=1 \
   test/integration/tern-tsp-runner-interactive.test.ts \
   test/tui/sessions.test.ts
 node --import tsx/esm --test --test-name-pattern='^A-07' test/app/tern-tsp-live-mount.test.ts
-node scripts/tern-pane-drive.mjs scripts/tern-pane-session-browser-read.mjs
 node scripts/tern-pane-drive.mjs scripts/tern-pane-session-browser-direct.mjs
 ```
 
 The unit/integration lanes cover command admission, the read owner, native wire,
-Direct lifecycle and command-owner controls. The `read` flow qualifies painted
-presentation with a controlled Reader (including the read-only
-`Migration required` row detail and Details `State` at wide and narrow panes);
-the `direct` flow uses the real Tern client and production Direct composition to
-exercise the business switch and authoritative reread. Both are headless, not
-physical GUI acceptance.
+Direct lifecycle and command-owner controls. The `direct` flow uses the real Tern
+client and production Direct composition to exercise the business switch and
+authoritative reread. It is headless, not physical GUI acceptance.

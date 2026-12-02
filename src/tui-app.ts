@@ -5881,11 +5881,6 @@ export class TuiApp {
         this.pasteRanges.retireAll()
         this.pasteEditAnchor = undefined
         undo.releaseUndoForOwner(this.editor)
-        // SB-3: the undo-store disposal is a REAL draft-content disposition. The
-        // existing draft-change edge must observe it after the release so an
-        // archive-detach re-drive can never keep a stale retention-only image
-        // as unresolved content once the owner itself is gone.
-        this.notifyDraftChange()
       }
     }
     this.imageTheme = options.imageTheme
