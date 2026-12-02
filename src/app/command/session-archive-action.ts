@@ -1,0 +1,150 @@
+/**
+ * The Session Browser archive/unarchive action owner (SB-3).
+ *
+ * One gesture = ONE dispatch. The owner captures the painted target's
+ * observation revision, re-proves it synchronously, applies the current-A
+ * unresolved-content pre-check, dispatches the ONE official mutation and
+ * reports its outcome. It never writes a second archive store: the Client-root
+ * observation remains the only local archive fact, and the Host reply is
+ * reported as THIS operation's result, never as a registry readback.
+ *
+ * A typed active refusal is the ONLY path that offers a second, explicitly
+ * confirmed `stopActivity: true` call. Cancel/Back dispatch nothing.
+ *
+ * @module @xmoon76/dsh-pi-tui/app/command/session-archive-action
+ */
+
+import type { Diag } from '../../runtime/process/diagnostics.ts'
+import type {
+  SessionArchiveActivity,
+  SessionArchiveMutationPort,
+  SessionArchiveMutationResult,
+} from '../../runtime/session-archive-mutation-port.ts'
+import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
+
+/** The exact painted row a gesture addressed. `viewRevision` is the
+ *  observation revision that painted it; a newer accepted view makes the
+ *  gesture stale (zero dispatch). */
+export interface SessionArchiveTarget {
+  readonly sessionId: string
+  readonly viewRevision: number
+}
+
+/** The terminal answer of one archive/unarchive gesture. */
+export type SessionArchiveActionOutcome =
+  | { readonly kind: 'archived'; readonly stopRequested: boolean; readonly notice: string }
+  | { readonly kind: 'unarchived'; readonly notice: string }
+  /** A typed active refusal: the caller may now present the danger
+   *  confirmation and, only if the user explicitly confirms, call
+   *  {@link SessionArchiveActionOwner.confirmStop}. */
+  | { readonly kind: 'needs-confirmation'; readonly activity: readonly SessionArchiveActivity[] }
+  /** The current Session still owns unresolved local content (§2.4): nothing
+   *  was dispatched and the caller returns to its own seat. */
+  | { readonly kind: 'blocked-draft'; readonly notice: string }
+  /** The painted target/view changed before dispatch: nothing was dispatched. */
+  | { readonly kind: 'stale' }
+  /** The local archive view cannot prove the target state (or the mutation
+   *  capability is absent): nothing was dispatched. */
+  | { readonly kind: 'unavailable'; readonly notice: string }
+  /** A proved refusal: nothing was written. */
+  | { readonly kind: 'refused'; readonly notice: string }
+  /** The mutation was dispatched but its durable result is unprovable. */
+  | { readonly kind: 'indeterminate'; readonly notice: string }
+
+/** The notices the ONE notice sink receives. These are operation results, not
+ *  registry facts. */
+export const SESSION_ARCHIVED_NOTICE = 'Session archived'
+export const SESSION_ARCHIVE_STOP_REQUESTED_NOTICE = 'Archived · Stop requested'
+export const SESSION_UNARCHIVED_NOTICE = 'Session unarchived'
+export const SESSION_ARCHIVE_UNKNOWN_NOTICE = 'Archive outcome unknown'
+export const SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE = 'Archive unavailable — Session archive state is unknown'
+export const SESSION_ARCHIVE_UNAVAILABLE_NOTICE = 'Archive unavailable'
+export const SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE = 'Archived · resolve draft'
+
+/** The narrow dependencies of the action owner (no Browser/TUI coupling). */
+export interface SessionArchiveActionDeps {
+  /** The official mutation seam; absent in a composition that cannot prove it
+   *  (the action then stays unavailable and dispatches nothing). */
+  readonly mutation: SessionArchiveMutationPort | undefined
+  /** The ONE Client-root archive/membership observation. */
+  readonly observation: WorkspaceArchiveObservation
+  /** The §2.4 unresolved-content read for the current Session: draft length,
+   *  staged image/file stores (undo retention included) and an unsettled
+   *  pending queue recall. Read synchronously at dispatch. */
+  readonly hasUnresolvedContent: (sessionId: string) => boolean
+  readonly currentSessionId: () => string | undefined
+  readonly diag: Diag
+}
+
+/** The ONE archive action owner. */
+export class SessionArchiveActionOwner {
+  private readonly deps: SessionArchiveActionDeps
+
+  constructor(deps: SessionArchiveActionDeps) {
+    this.deps = deps
+  }
+
+  /** Archive the exact painted target. A typed active refusal returns the
+   *  danger-confirmation offer instead of retrying. */
+  async archive(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
+    const mutation = this.deps.mutation
+    if (mutation === undefined) return { kind: 'unavailable', notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE }
+    if (this.stale(target)) return { kind: 'stale' }
+    const state = this.deps.observation.archiveState(target.sessionId)
+    if (state === 'unknown') return { kind: 'unavailable', notice: SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE }
+    if (state === 'archived') return { kind: 'stale' }
+    if (this.deps.currentSessionId() === target.sessionId && this.deps.hasUnresolvedContent(target.sessionId)) {
+      return { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE }
+    }
+    return this.settle(await mutation.archive(target.sessionId), 'archive')
+  }
+
+  /** The explicitly confirmed Stop-and-Archive: ONE `stopActivity: true`
+   *  dispatch for the SAME painted target. */
+  async confirmStop(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
+    const mutation = this.deps.mutation
+    if (mutation === undefined) return { kind: 'unavailable', notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE }
+    if (this.stale(target)) return { kind: 'stale' }
+    if (this.deps.observation.archiveState(target.sessionId) !== 'current') return { kind: 'stale' }
+    return this.settle(await mutation.archive(target.sessionId, { stopActivity: true }), 'archive')
+  }
+
+  /** Restore one proven archived Session. */
+  async unarchive(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
+    const mutation = this.deps.mutation
+    if (mutation === undefined) return { kind: 'unavailable', notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE }
+    if (this.stale(target)) return { kind: 'stale' }
+    if (this.deps.observation.archiveState(target.sessionId) !== 'archived') return { kind: 'stale' }
+    return this.settle(await mutation.unarchive(target.sessionId), 'unarchive')
+  }
+
+  private stale(target: SessionArchiveTarget): boolean {
+    return this.deps.observation.revision() !== target.viewRevision
+  }
+
+  private settle(
+    result: SessionArchiveMutationResult,
+    operation: 'archive' | 'unarchive',
+  ): SessionArchiveActionOutcome {
+    const refuseNotice = (message: string): string =>
+      operation === 'archive' ? `Not archived · ${message}` : `Not unarchived · ${message}`
+    switch (result.kind) {
+      case 'archived':
+        return {
+          kind: 'archived',
+          stopRequested: result.stopRequested,
+          notice: result.stopRequested ? SESSION_ARCHIVE_STOP_REQUESTED_NOTICE : SESSION_ARCHIVED_NOTICE,
+        }
+      case 'unarchived':
+        return { kind: 'unarchived', notice: SESSION_UNARCHIVED_NOTICE }
+      case 'active-refusal':
+        return { kind: 'needs-confirmation', activity: result.activity }
+      case 'refused':
+        this.deps.diag.warn('session archive refused', { code: result.code, error: result.message })
+        return { kind: 'refused', notice: refuseNotice(result.message) }
+      case 'indeterminate':
+        this.deps.diag.warn('session archive outcome unknown', { error: result.message })
+        return { kind: 'indeterminate', notice: SESSION_ARCHIVE_UNKNOWN_NOTICE }
+    }
+  }
+}
