@@ -321,6 +321,7 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
     lifecycleSignal: controller.signal,
     surface,
     isScopeCurrent: (scope) => scopeAuthority?.isCurrent(scope) ?? currentScope,
+    archiveEligibility: () => 'current',
     captureScope: () => scopeAuthority?.capture() ?? ({ sessionId: core.currentSessionId() } as SessionScope),
     diag,
   })
@@ -1069,6 +1070,7 @@ test('a Direct-shaped owned fork handle adopts directly without any lifecycle op
       resetOpening: () => {},
     } satisfies SessionRuntimeSurface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag: fakeDiag,
   })
@@ -1227,6 +1229,7 @@ test('a Direct pre-publication commit throw releases the child once and never re
       resetOpening: () => {},
     } satisfies SessionRuntimeSurface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag: fakeDiag,
   })
@@ -1369,6 +1372,7 @@ test('a Direct fork post-publication completion-seam throw never rolls back or r
       resetOpening: () => {},
     } satisfies SessionRuntimeSurface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag: fakeDiag,
   })
@@ -1464,6 +1468,7 @@ test('the ordinary pre-publication release is AWAITED: a slow Direct retire keep
       resetOpening: () => {},
     } satisfies SessionRuntimeSurface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag: fakeDiag,
   })
@@ -2615,6 +2620,7 @@ function firstActivationHarness(options: {
     lifecycleSignal: lifecycleController.signal,
     surface,
     isScopeCurrent: (scope) => scopes.isCurrent(scope),
+    archiveEligibility: () => 'current',
     captureScope: () => scopes.capture(),
     captureLiveScope: () => scopes.captureLive(),
     isConnectionGenerationCurrent: (gen) => gen !== undefined && Object.is(connectionGen, gen),

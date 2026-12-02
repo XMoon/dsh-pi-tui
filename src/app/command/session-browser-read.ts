@@ -35,12 +35,11 @@ import type {
   SessionInspectorSource,
   SessionWorkspaceFact,
   SessionWorkspaceFactsPort,
-  WorkspaceFactsFrame,
-  WorkspaceFactsHandle,
 } from '../../runtime/session-workspace-facts-port.ts'
 import { SupersededReadError } from '../../runtime/read-error.ts'
 import type { SessionBrowserStatusSnapshot, SessionBrowserStatusView } from '../../runtime/session-browser-status.ts'
 import type { SessionScope } from '../session/scope.ts'
+import type { WorkspaceArchiveObservation, WorkspaceArchiveView } from '../session/workspace-archive-observation.ts'
 
 const FIRST_PROJECTION_BATCH = 20
 const PROJECTION_BATCH_SIZE = 50
@@ -117,22 +116,19 @@ interface ActiveRead {
   searchPage: SessionContentSearchPage | undefined
   searchError: string | undefined
   hasMore: boolean
-  workspaceHandle: WorkspaceFactsHandle | undefined
   workspaceById: Map<string, SessionWorkspaceFact>
   workspaceOrder: string[]
+  /** The accepted registry-global archive/pin sets. Meaningful only while
+   *  `workspaceBaselineProven`: an unknown view is never an empty set. */
+  workspaceArchivedSessionIds: ReadonlySet<string>
+  workspacePinnedSessionIds: readonly string[]
   workspaceBaselineProven: boolean
   workspaceState: 'loading' | 'ready' | 'unavailable'
   workspaceRevision: number
   workspaceError: string | undefined
-  /** Whether the ONE Workspace follow ended terminally for this generation: a
-   *  NEW Connection generation may open ONE new logical handle. */
-  workspaceTerminal: boolean
-  /** How many Connection generation changes this open observed. A change that
-   *  landed BEFORE a terminal failure is still the legal rebind trigger. */
-  /** The attempt identity of the last terminal Workspace failure: only a live
-   *  generation different from THIS identity may open one new logical handle. */
-  workspaceFailedGeneration: unknown
-  workspaceGenerationOff: (() => void) | undefined
+  /** The ONE subscription to the Client-root archive/membership observation.
+   *  Per-open abort only unsubscribes; the observation outlives the Browser. */
+  workspaceArchiveUnsubscribe: (() => void) | undefined
   /** The accepted roster's painted semantics: the ONE input of the roster
    *  delta, so an unchanged official list never bumps the revision or restarts
    *  projections/search. */
@@ -206,6 +202,10 @@ export interface SessionBrowserReadOwnerOptions {
   readonly diag: Diag
   readonly sessionId?: () => string | undefined
   readonly sessionWorkspaceFacts?: SessionWorkspaceFactsPort
+  /** The ONE Client-root archive/membership observation, borrowed for this
+   *  open. It outlives the Browser (and every surface revision) and is never
+   *  written or disposed by the read owner. */
+  readonly workspaceArchive?: WorkspaceArchiveObservation
   /** The ONE Client-root status view, borrowed for this open. It outlives the
    *  Browser and is never written or disposed by the read owner. */
   readonly sessionBrowserStatus?: SessionBrowserStatusView
@@ -284,6 +284,8 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         const fact = panel.workspaceById.get(id)
         return fact === undefined ? [] : [fact]
       }),
+      archivedSessionIds: panel.workspaceArchivedSessionIds,
+      pinnedSessionIds: panel.workspacePinnedSessionIds,
       baselineProven: panel.workspaceBaselineProven,
       ...activityProvenanceOf(panel),
       answerEligibility: panel.answerEligibility,
@@ -662,12 +664,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const listSubscription = panel.listSubscription
     panel.listSubscription = undefined
     listSubscription?.()
-    const workspaceHandle = panel.workspaceHandle
-    panel.workspaceHandle = undefined
-    workspaceHandle?.dispose()
-    const workspaceGenerationOff = panel.workspaceGenerationOff
-    panel.workspaceGenerationOff = undefined
-    workspaceGenerationOff?.()
+    const workspaceArchiveUnsubscribe = panel.workspaceArchiveUnsubscribe
+    panel.workspaceArchiveUnsubscribe = undefined
+    workspaceArchiveUnsubscribe?.()
     const unsubscribeEligibility = panel.eligibilitySubscription
     panel.eligibilitySubscription = undefined
     unsubscribeEligibility?.()
@@ -749,54 +748,27 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         ? mergeSearchPage(panel.rows, panel.query, panel.searchPage)
         : localResults(panel)
 
-  const applyWorkspaceFrame = (panel: ActiveRead, frame: WorkspaceFactsFrame): void => {
-    switch (frame.type) {
-      case 'baseline':
-      case 'replace':
-        panel.workspaceById.clear()
-        panel.workspaceOrder = []
-        for (const workspace of frame.items) {
-          if (!panel.workspaceById.has(workspace.workspaceId)) panel.workspaceOrder.push(workspace.workspaceId)
-          panel.workspaceById.set(workspace.workspaceId, workspace)
-        }
-        panel.workspaceBaselineProven = true
-        break
-      case 'upsert':
-        if (!panel.workspaceById.has(frame.workspace.workspaceId)) panel.workspaceOrder.push(frame.workspace.workspaceId)
-        panel.workspaceById.set(frame.workspace.workspaceId, frame.workspace)
-        break
-      case 'remove':
-        panel.workspaceById.delete(frame.workspaceId)
-        panel.workspaceOrder = panel.workspaceOrder.filter(id => id !== frame.workspaceId)
-        break
-      case 'order': {
-        const known = frame.workspaceIds.filter(id => panel.workspaceById.has(id))
-        const listed = new Set(known)
-        panel.workspaceOrder = [...known, ...panel.workspaceOrder.filter(id => !listed.has(id))]
-        break
-      }
-      case 'invalidated':
-        // The current generation's membership is no longer proven. The panel
-        // keeps its ONE handle and falls back to the flat roster until the
-        // official stream delivers a fresh baseline.
-        clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-        return
+  const applyWorkspaceView = (panel: ActiveRead, view: WorkspaceArchiveView): void => {
+    if (view.state === 'ready') {
+      panel.workspaceById = new Map(view.items.map(item => [item.workspaceId, item] as const))
+      panel.workspaceOrder = view.items.map(item => item.workspaceId)
+      panel.workspaceArchivedSessionIds = view.archivedSessionIds
+      panel.workspacePinnedSessionIds = view.pinnedSessionIds
+      panel.workspaceBaselineProven = true
+      panel.workspaceState = 'ready'
+      panel.workspaceError = undefined
+    } else {
+      // The root observation's `unknown` is never an empty archive universe:
+      // membership proof is withdrawn and the flat roster fallback applies.
+      panel.workspaceById = new Map()
+      panel.workspaceOrder = []
+      panel.workspaceArchivedSessionIds = new Set<string>()
+      panel.workspacePinnedSessionIds = []
+      panel.workspaceBaselineProven = false
+      panel.workspaceState = view.revision === 0 ? 'loading' : 'unavailable'
+      panel.workspaceError = panel.workspaceState === 'unavailable' ? 'Workspace membership unavailable' : undefined
     }
-    panel.workspaceState = 'ready'
-    panel.workspaceError = undefined
-    panel.workspaceRevision += 1
-    panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
-    if (panel.query !== '') acceptSearchResults(panel, currentSearchResults(panel))
-    publish(panel)
-  }
-
-  const clearWorkspaceFacts = (panel: ActiveRead, message: string): void => {
-    panel.workspaceById.clear()
-    panel.workspaceOrder = []
-    panel.workspaceBaselineProven = false
-    panel.workspaceState = 'unavailable'
-    panel.workspaceError = message
-    panel.workspaceRevision += 1
+    panel.workspaceRevision = Math.max(panel.workspaceRevision, view.revision)
     panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
     if (panel.query !== '') acceptSearchResults(panel, currentSearchResults(panel))
     publish(panel)
@@ -1157,99 +1129,16 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     if (panel.publicationDepth === 0) publish(panel)
   }
 
-  /** Release the ONE Workspace handle of this panel (exactly once). */
-  const disposeWorkspaceHandle = (panel: ActiveRead): void => {
-    const handle = panel.workspaceHandle
-    panel.workspaceHandle = undefined
-    handle?.dispose()
-  }
-
-  /** Install the ONE per-open Connection-generation observation. It is
-   *  installed even when the first follow cannot open, because the ONLY
-   *  recovery trigger for that open is the arrival of a real generation. */
-  const installWorkspaceGenerationObservation = (panel: ActiveRead): void => {
-    const facts = options.sessionWorkspaceFacts
-    if (panel.workspaceGenerationOff !== undefined || facts?.observeConnectionGeneration === undefined) return
-    panel.workspaceGenerationOff = facts.observeConnectionGeneration(() => {
-      if (!isActive(panel) || !panel.workspaceTerminal) return
-      const live = facts.connectionGeneration?.()
-      if (live === undefined) return
-      if (panel.workspaceFailedGeneration !== undefined
-        && Object.is(live, panel.workspaceFailedGeneration)) return
-      startWorkspaceFollow(panel)
-    })
-  }
-
-  /** Open the ONE per-open Workspace follow in the OFFICIAL recovering mode:
-   *  a lost physical carrier invalidates the membership and the official
-   *  Gateway stream restores a fresh baseline in the SAME handle. A terminal
-   *  failure marks the handle ended; a NEW Connection generation may open ONE
-   *  new logical handle (never a same-generation retry). */
-  const startWorkspaceFollow = (panel: ActiveRead): void => {
-    const facts = options.sessionWorkspaceFacts
-    if (facts === undefined || panel.disposed || panel.workspaceHandle !== undefined) return
-    // The ONE per-open generation observation exists from this open onward,
-    // even when no usable Connection exists yet: a follow that cannot open on a
-    // disconnected Client must still rebind when a real generation arrives.
-    installWorkspaceGenerationObservation(panel)
-    let handle: WorkspaceFactsHandle
-    try {
-      handle = facts.followWorkspaces(panel.controller.signal, 'recovering')
-    } catch (error) {
-      options.diag.error('session workspace follow failed', { error: safeErrorMessage(error) })
-      panel.workspaceTerminal = true
-      clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-      return
-    }
-    panel.workspaceTerminal = false
-    panel.workspaceFailedGeneration = undefined
-    panel.workspaceHandle = handle
-    // The handle IDENTITY is this observation's generation. A rebind after a
-    // terminal failure replaces `panel.workspaceHandle`, so a late frame or a
-    // late completion from the OLD handle must never paint into, or clear, the
-    // newer membership.
-    const ownsHandle = (): boolean => !panel.disposed && panel.workspaceHandle === handle
-    /** One terminal failure may rebind exactly once. The committed failed
-     *  attempt identity is the SOLE decision input (never the disposed handle):
-     *  only a DEFINED live generation different from it opens a new logical
-     *  handle; an unknown identity never guesses. */
-    const rebindAfterTerminal = (): void => {
-      if (!isActive(panel) || panel.workspaceHandle !== undefined) return
-      const liveGeneration = options.sessionWorkspaceFacts?.connectionGeneration?.()
-      if (liveGeneration === undefined) return
-      const failedAttempt = panel.workspaceFailedGeneration
-      if (failedAttempt !== undefined && Object.is(failedAttempt, liveGeneration)) return
-      startWorkspaceFollow(panel)
-    }
-    runOwned('session workspace follow', async () => {
-      for await (const frame of handle) {
-        if (cancellation(panel) || !ownsHandle()) return
-        applyWorkspaceFrame(panel, frame)
-      }
-      if (!cancellation(panel) && ownsHandle()) clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-    }, {
-      diag: options.diag,
-      sessionId: options.sessionId,
-      isCancellation: () => cancellation(panel),
-      onResult: () => {
-        if (!isActive(panel) || !ownsHandle()) return
-        // Commit terminal state AND the attempt identity before publishing the
-        // unavailable frame: the recovery decision must never read a disposed
-        // handle's identity.
-        panel.workspaceFailedGeneration = handle.attemptedGeneration?.()
-        panel.workspaceTerminal = true
-        disposeWorkspaceHandle(panel)
-        clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-        rebindAfterTerminal()
-      },
-      onError: () => {
-        if (!isActive(panel) || !ownsHandle()) return
-        panel.workspaceFailedGeneration = handle.attemptedGeneration?.()
-        panel.workspaceTerminal = true
-        disposeWorkspaceHandle(panel)
-        clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-        rebindAfterTerminal()
-      },
+  /** Borrow the ONE Client-root archive/membership observation: the accepted
+   *  snapshot paints the projection and every later accepted change repaints
+   *  it. The observation outlives this open; abort only unsubscribes. */
+  const startWorkspaceObservation = (panel: ActiveRead): void => {
+    const archive = options.workspaceArchive
+    if (archive === undefined || panel.workspaceArchiveUnsubscribe !== undefined) return
+    applyWorkspaceView(panel, archive.snapshot())
+    panel.workspaceArchiveUnsubscribe = archive.subscribe(() => {
+      if (panel.disposed || panel.controller.signal.aborted) return
+      applyWorkspaceView(panel, archive.snapshot())
     })
   }
 
@@ -1484,16 +1373,15 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         disposed: false,
         rosterRows: [],
         rows: [],
-        workspaceHandle: undefined,
         workspaceById: new Map(),
         workspaceOrder: [],
+        workspaceArchivedSessionIds: new Set<string>(),
+        workspacePinnedSessionIds: [],
         workspaceBaselineProven: false,
         workspaceState: 'loading',
         workspaceRevision: 0,
         workspaceError: undefined,
-        workspaceTerminal: false,
-        workspaceFailedGeneration: undefined,
-        workspaceGenerationOff: undefined,
+        workspaceArchiveUnsubscribe: undefined,
         rosterSemantics: '',
         activityHandle: undefined,
         activityUnsubscribe: undefined,
@@ -1615,7 +1503,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       if (openOptions.initialQuery !== undefined && openOptions.initialQuery !== '') {
         publish(panel, openOptions.initialQuery)
       }
-      startWorkspaceFollow(panel)
+      startWorkspaceObservation(panel)
       // Subscribe before the first read so an eligibility change cannot land in
       // the gap between a cached view and its subscription.
       const subscribeEligibility = options.subscribeForwardedAnswerEligibility

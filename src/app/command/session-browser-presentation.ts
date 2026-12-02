@@ -144,6 +144,14 @@ export interface SessionBrowserWorkspaceSnapshot {
   readonly revision: number
   readonly state: 'loading' | 'ready' | 'unavailable'
   readonly facts: readonly SessionWorkspaceFact[]
+  /** The complete registry-global archive set of the accepted view. It is
+   *  meaningful only while `state === 'ready'`: an unknown view is never an
+   *  empty "nothing archived" fact, and every archive admission reads the
+   *  Client-root observation directly. */
+  readonly archivedSessionIds: ReadonlySet<string>
+  /** The complete registry-global pin set of the accepted view (same
+   *  readiness rule as {@link archivedSessionIds}). */
+  readonly pinnedSessionIds: readonly string[]
   readonly baselineProven: boolean
   readonly activityRevision?: number
   readonly activityRosterRevision?: number

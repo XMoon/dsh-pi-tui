@@ -135,6 +135,7 @@ import { createProfileDaemonAdmin, profileDaemonAdminRun, resolveDirectDaemonAdm
 import type { ModelSelectionDto } from '../runtime/catalog-port.ts'
 import { SupersededReadError } from '../runtime/read-error.ts'
 import { selectApplicationRuntime } from './bootstrap/runtime-selection.ts'
+import { WorkspaceArchiveObservation } from './session/workspace-archive-observation.ts'
 import { createPresentationBridge } from './bootstrap/presentation-bridge.ts'
 import { createTaskSource } from './bootstrap/task-source.ts'
 import { installRuntimeEventWiring, installSessionEventWiring } from './bootstrap/event-wiring.ts'
@@ -1198,6 +1199,24 @@ export function applyRunnerWithRuntime(
      * the selection adopted. Undefined on the Direct branch; every
      * Direct-shaped read below checks the selected kind before touching it.
      */
+    // SB-3: the ONE Client-root archive/membership observation. A Split Client
+    // root hands its process-lifetime instance through the override (it starts
+    // before the first guarded open and outlives surface revisions); Direct
+    // owns the observation in this process. It opens ONE official recovering
+    // Workspace follow and is the ONLY local archive fact every new
+    // write/answer intent and every archived-target admission reads.
+    const workspaceArchive = override?.workspaceArchive
+      ?? new WorkspaceArchiveObservation({
+        facts: selectedRuntime.backend.sessionWorkspaceFacts,
+        signal: lifecycleController.signal,
+        diag,
+      })
+    if (override?.workspaceArchive === undefined) {
+      workspaceArchive.start()
+      lifecycleController.signal.addEventListener('abort', () => {
+        workspaceArchive.dispose()
+      }, { once: true })
+    }
     const remoteSources = override === undefined ? undefined : override.presentation
     /**
      * Feature History PR2-A: the Split Client root's process-lifetime input
@@ -1368,6 +1387,7 @@ export function applyRunnerWithRuntime(
       retirement: selectedRuntime.retirement,
       lifecycle: selectedRuntime.backend.sessionLifecycle,
       lifecycleSignal: lifecycleController.signal,
+      archiveEligibility: sessionId => workspaceArchive.archiveState(sessionId),
       workspaceNextIntent,
       // M6-1/F5-B: the AUTO launch-cwd candidate's live re-proof (absent for a
       // Direct/sessionless launch proposal, whose cwd IS this Host process's).
@@ -3172,6 +3192,7 @@ export function applyRunnerWithRuntime(
       acpPresentation: () => surface.acpPresentation,
               sessionBrowserPresentation: () => surface.sessionBrowserPresentation,
       sessionBrowserStatus: () => override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus,
+      workspaceArchive: () => workspaceArchive,
       presetPresentation: () => surface.presetPresentation,
       // PR3-A: registration/refresh failures are background-reachable under a
       // read-only TSP renderer; the notice goes through the display seam.

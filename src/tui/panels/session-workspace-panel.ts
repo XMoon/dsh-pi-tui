@@ -421,11 +421,21 @@ function rebaseOffset(offset: number, selected: number, count: number, viewport:
 interface WorkspaceProjection {
   readonly order: readonly string[]
   readonly byId: ReadonlyMap<string, SessionWorkspaceFact>
+  /** The complete registry-global archive set of the accepted generation. */
+  readonly archivedSessionIds: ReadonlySet<string>
+  /** The complete registry-global pin set of the accepted generation. */
+  readonly pinnedSessionIds: readonly string[]
   /** Whether a valid official baseline was received and has not been lost. */
   readonly proven: boolean
 }
 
-const EMPTY_PROJECTION: WorkspaceProjection = { order: [], byId: new Map(), proven: false }
+const EMPTY_PROJECTION: WorkspaceProjection = {
+  order: [],
+  byId: new Map(),
+  archivedSessionIds: new Set<string>(),
+  pinnedSessionIds: [],
+  proven: false,
+}
 
 /** Fold ONE official follow frame. Unknown `order` ids are ignored; an
  *  `upsert` appends a genuinely new WorkspaceId. */
@@ -439,7 +449,13 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
         if (!byId.has(item.workspaceId)) order.push(item.workspaceId)
         byId.set(item.workspaceId, item)
       }
-      return { order, byId, proven: true }
+      return {
+        order,
+        byId,
+        archivedSessionIds: new Set(frame.archivedSessionIds),
+        pinnedSessionIds: frame.pinnedSessionIds,
+        proven: true,
+      }
     }
     case 'upsert': {
       const byId = new Map(projection.byId)
@@ -447,13 +463,25 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
       const order = projection.byId.has(frame.workspace.workspaceId)
         ? projection.order
         : [...projection.order, frame.workspace.workspaceId]
-      return { order, byId, proven: projection.proven }
+      return {
+        order,
+        byId,
+        archivedSessionIds: projection.archivedSessionIds,
+        pinnedSessionIds: projection.pinnedSessionIds,
+        proven: projection.proven,
+      }
     }
     case 'remove': {
       if (!projection.byId.has(frame.workspaceId)) return projection
       const byId = new Map(projection.byId)
       byId.delete(frame.workspaceId)
-      return { order: projection.order.filter((id) => id !== frame.workspaceId), byId, proven: projection.proven }
+      return {
+        order: projection.order.filter((id) => id !== frame.workspaceId),
+        byId,
+        archivedSessionIds: projection.archivedSessionIds,
+        pinnedSessionIds: projection.pinnedSessionIds,
+        proven: projection.proven,
+      }
     }
     case 'order': {
       const known = frame.workspaceIds.filter((id) => projection.byId.has(id))
@@ -461,9 +489,18 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
       return {
         order: [...known, ...projection.order.filter((id) => !listed.has(id))],
         byId: projection.byId,
+        archivedSessionIds: projection.archivedSessionIds,
+        pinnedSessionIds: projection.pinnedSessionIds,
         proven: projection.proven,
       }
     }
+    case 'archived':
+      return {
+        ...projection,
+        archivedSessionIds: new Set(frame.archivedSessionIds),
+      }
+    case 'pinned':
+      return { ...projection, pinnedSessionIds: frame.pinnedSessionIds }
     case 'invalidated':
       // The current generation's membership is no longer proven: drop it now
       // and keep the panel's flat fallback until a fresh baseline arrives.
@@ -757,6 +794,8 @@ export class SessionWorkspacePanel implements Component {
       const projection: WorkspaceProjection = {
         order: snapshot.workspace.facts.map(fact => fact.workspaceId),
         byId: new Map(snapshot.workspace.facts.map(fact => [fact.workspaceId, fact] as const)),
+        archivedSessionIds: snapshot.workspace.archivedSessionIds,
+        pinnedSessionIds: snapshot.workspace.pinnedSessionIds,
         proven: snapshot.workspace.baselineProven,
       }
       this.workspaces = projection
@@ -843,7 +882,7 @@ export class SessionWorkspacePanel implements Component {
   workspaceUnavailable(message: string): void {
     if (this.disposed) return
     this.workspaceError = message
-    this.workspaces = { order: [], byId: new Map(), proven: false }
+    this.workspaces = EMPTY_PROJECTION
     this.recomputeWorkspaceScope()
     // The stream failure IS the current scope fact. A one-time missing/lost
     // Current fallback that this same open set earlier is now superseded by

@@ -1731,6 +1731,10 @@ test('commands submitted before /new publishes its Session run on the new Sessio
     },
     get: (id: string) => id === workspace.id ? workspace : undefined,
     list: () => [workspace],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    archiveSession: async () => {},
+    unarchiveSession: async () => {},
   }
   context = new Context()
   // `/preset status` needs a preset roster to answer; the read itself is not
@@ -1875,6 +1879,10 @@ test('/exit is not deferred behind a pending /new pre-gate Workspace resolution'
     },
     get: (id: string) => id === workspace.id ? workspace : undefined,
     list: () => [workspace],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    archiveSession: async () => {},
+    unarchiveSession: async () => {},
   }
   context = new Context()
   context.provide('agentPresets', {
@@ -1941,6 +1949,10 @@ test('a refused /new Workspace pre-selection restores a deferred queue pull-back
     },
     get: () => undefined,
     list: () => [],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    archiveSession: async () => {},
+    unarchiveSession: async () => {},
   }
   context = new Context()
   context.provide('agentPresets', {

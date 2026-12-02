@@ -138,6 +138,7 @@ function bind(input: {
     lifecycleSignal: new AbortController().signal,
     surface: sampled.surface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: undefined }),
     diag: createDiag({ stderrLevel: 'off' }),
   } as unknown as SessionRuntimeDeps

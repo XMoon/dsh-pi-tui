@@ -73,6 +73,7 @@ type SessionCommandRunner = Pick<
   | 'sessionMarkdown'
   | 'sessionWorkspaceFacts'
   | 'sessionBrowserStatus'
+  | 'workspaceArchive'
   | 'hostDirectoryBrowse'
   | 'sessionBrowserPresentation'
   | 'sessionWriter'
@@ -453,6 +454,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       diag: runner.diag,
       sessionId: () => runner.currentSessionId,
       sessionWorkspaceFacts: runner.sessionWorkspaceFacts,
+      ...(runner.workspaceArchive === undefined ? {} : { workspaceArchive: runner.workspaceArchive }),
       sessionBrowserStatus: runner.sessionBrowserStatus,
        forwardedAnswerEligibility: runner.forwardedAnswerEligibility,
        subscribeForwardedAnswerEligibility: runner.subscribeForwardedAnswerEligibility,

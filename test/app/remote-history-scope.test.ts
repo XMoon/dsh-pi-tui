@@ -316,7 +316,7 @@ test('a sessionless capture follows the confirmed Workspace and revokes on inten
     diag: DIAG,
   })
   await new Promise(resolve => setTimeout(resolve, 5))
-  handle.push({ type: 'baseline', items: [WORKSPACE] })
+  handle.push({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [WORKSPACE] })
   await waitFor(() => scope.directory().available, 'workspace baseline')
   assert.equal(scope.directory().cwd, '/repo/a')
   assert.equal(scope.isCurrent(), true)
@@ -336,7 +336,7 @@ test('a sessionless capture follows the confirmed Workspace and revokes on inten
     sessionId: undefined, isScopeCurrent: () => true, sessionFacts: undefined,
     workspaceFacts: workspacePort(removalHandle), workspaceIntent: removalIntent, diag: DIAG,
   })
-  removalHandle.push({ type: 'baseline', items: [WORKSPACE] })
+  removalHandle.push({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [WORKSPACE] })
   await waitFor(() => removal.directory().available, 'removal baseline')
   removalHandle.push({ type: 'remove', workspaceId: 'workspace-a' })
   await waitFor(() => !removal.isCurrent(), 'removal revocation')
@@ -349,9 +349,9 @@ test('a sessionless capture follows the confirmed Workspace and revokes on inten
     sessionId: undefined, isScopeCurrent: () => true, sessionFacts: undefined,
     workspaceFacts: workspacePort(replaceHandle), workspaceIntent: replaceIntent, diag: DIAG,
   })
-  replaceHandle.push({ type: 'baseline', items: [WORKSPACE] })
+  replaceHandle.push({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [WORKSPACE] })
   await waitFor(() => replaced.directory().available, 'replace baseline')
-  replaceHandle.push({ type: 'replace', items: [{ ...WORKSPACE, path: '/repo/replaced' }] })
+  replaceHandle.push({ type: 'replace', archivedSessionIds: [], pinnedSessionIds: [], items: [{ ...WORKSPACE, path: '/repo/replaced' }] })
   await waitFor(() => !replaced.isCurrent(), 'replace path mutation')
   replaced.dispose()
 
@@ -362,7 +362,7 @@ test('a sessionless capture follows the confirmed Workspace and revokes on inten
     sessionId: undefined, isScopeCurrent: () => true, sessionFacts: undefined,
     workspaceFacts: workspacePort(endHandle), workspaceIntent: endIntent, diag: DIAG,
   })
-  endHandle.push({ type: 'baseline', items: [WORKSPACE] })
+  endHandle.push({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [WORKSPACE] })
   await waitFor(() => ended.directory().available, 'end baseline')
   endHandle.end()
   await waitFor(() => !ended.isCurrent(), 'stream end revocation')

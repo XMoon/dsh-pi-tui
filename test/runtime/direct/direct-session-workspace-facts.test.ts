@@ -32,7 +32,17 @@ interface DirectHarness {
   readonly ctx: DirectFactsContextLike
   readonly facts: DirectSessionWorkspaceFacts
   readonly agents: Record<string, DirectFactsAgentLike>
-  setWorkspaceRows(rows: readonly WorkspaceFactEntityLike[]): void
+  /** Replace the registry's own table + set GETTERS (a baseline read). */
+  setRegistry(rows: readonly WorkspaceFactEntityLike[], archived?: readonly string[], pinned?: readonly string[]): void
+  /** Publish one committed registry-global write payload. The getters stay
+   *  deliberately STALE: the adapter must fold the payload, never re-read. */
+  emitGlobalChange(state: {
+    readonly workspaceIds: readonly string[]
+    readonly archivedSessionIds?: readonly string[]
+    readonly pinnedSessionIds?: readonly string[]
+  }): void
+  /** Publish one committed `workspaces` table write payload. */
+  emitRecordChange(operation: 'put' | 'deleted', key: string, value?: unknown): void
   emitDomainChange(domain: string): void
   /** Fire one official Agent lifecycle event (agent/status|created|disposed). */
   emitAgent(event: 'agent/status' | 'agent/created' | 'agent/disposed', id: string): void
@@ -43,20 +53,26 @@ function directHarness(options: {
   registry?: boolean
   agents?: Record<string, DirectFactsAgentLike>
   workspaces?: readonly WorkspaceFactEntityLike[]
+  archivedSessionIds?: readonly string[]
+  pinnedSessionIds?: readonly string[]
 }): DirectHarness {
   let rows = options.workspaces ?? []
+  let archived = options.archivedSessionIds ?? []
+  let pinned = options.pinnedSessionIds ?? []
   const agents = options.agents ?? {}
   let offCount = 0
-  const listeners: Array<(change: { readonly domain: string }) => void> = []
+  const listeners: Array<(change: Record<string, unknown>) => void> = []
   const agentListeners = new Map<string, Array<(payload: { readonly agent: { readonly id: string } }) => void>>()
   const registry = {
     list: () => rows,
+    get archivedSessionIds() { return archived },
+    get pinnedSessionIds() { return pinned },
   }
   const ctx = {
     get: (name: string) => (name === 'workspaceRegistry' && options.registry !== false ? registry : undefined),
     on: (name: string, listener: (payload: never) => unknown) => {
       if (name === 'domain/changed') {
-        listeners.push(listener as unknown as (change: { readonly domain: string }) => void)
+        listeners.push(listener as unknown as (change: Record<string, unknown>) => void)
       } else {
         const registered = agentListeners.get(name) ?? []
         registered.push(listener as unknown as (payload: { readonly agent: { readonly id: string } }) => void)
@@ -69,7 +85,30 @@ function directHarness(options: {
     ctx,
     agents,
     facts: new DirectSessionWorkspaceFacts(ctx, id => agents[id], id => agents[id]),
-    setWorkspaceRows: next => { rows = next },
+    setRegistry: (next, nextArchived = [], nextPinned = []) => {
+      rows = next
+      archived = nextArchived
+      pinned = nextPinned
+    },
+    emitGlobalChange: (state) => {
+      const change = {
+        domain: 'workspace',
+        table: '',
+        key: '',
+        operation: 'put',
+        value: {
+          initialized: true,
+          workspaceIds: state.workspaceIds,
+          archivedSessionIds: state.archivedSessionIds ?? [],
+          pinnedSessionIds: state.pinnedSessionIds ?? [],
+        },
+      }
+      for (const listener of listeners) listener(change)
+    },
+    emitRecordChange: (operation, key, value) => {
+      const change = { domain: 'workspace', table: 'workspaces', key, operation, ...(operation === 'put' ? { value } : {}) }
+      for (const listener of listeners) listener(change)
+    },
     emitDomainChange: domain => { for (const listener of listeners) listener({ domain }) },
     emitAgent: (event, id) => {
       for (const listener of agentListeners.get(event) ?? []) listener({ agent: { id } })
@@ -240,6 +279,8 @@ test('UA-07 the Direct Workspace baseline is the official registry list', async 
         { workspaceId: 'ws-a', path: '/host/a', title: 'A', sessionIds: ['s1'] },
         { workspaceId: 'ws-b', path: '/host/b', title: 'B', sessionIds: [] },
       ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
     },
   })
   handle.dispose()
@@ -248,21 +289,40 @@ test('UA-07 the Direct Workspace baseline is the official registry list', async 
   assert.equal(h.offCount(), 1, 'the domain subscription is released exactly once')
 })
 
-test('UA-07 a Workspace domain change publishes a REPLACEMENT re-read from the registry', async () => {
+test('UA-07 a committed registry write folds its payload, never the stale getters', async () => {
   const h = directHarness({
     workspaces: [{ id: 'ws-a', path: '/host/a', title: 'A', sessionIds: [] }],
+    archivedSessionIds: ['s-old'],
   })
   const handle = h.facts.followWorkspaces()
   const iterator = handle[Symbol.asyncIterator]()
-  await iterator.next()
+  const baseline = await iterator.next()
+  assert.deepEqual(baseline.done === true ? undefined : baseline.value, {
+    type: 'baseline',
+    items: [{ workspaceId: 'ws-a', path: '/host/a', title: 'A', sessionIds: [] }],
+    archivedSessionIds: ['s-old'],
+    pinnedSessionIds: [],
+  })
   const next = iterator.next()
-  // The authoritative table changed between the baseline and the commit event:
-  // the replacement must carry the CURRENT registry, not the event payload.
-  h.setWorkspaceRows([{ id: 'ws-b', path: '/host/b', title: 'B', sessionIds: ['s2'] }])
-  h.emitDomainChange('workspace')
+  // The committed write (durable BEFORE the event) already carries the new
+  // archive set; the registry getters are still the OLD ones here. The adapter
+  // must publish the payload's complete sets and never re-read a getter.
+  h.emitGlobalChange({ workspaceIds: ['ws-a'], archivedSessionIds: ['s-new'], pinnedSessionIds: ['s-new'] })
   assert.deepEqual(await next, {
     done: false,
-    value: { type: 'replace', items: [{ workspaceId: 'ws-b', path: '/host/b', title: 'B', sessionIds: ['s2'] }] },
+    value: {
+      type: 'replace',
+      items: [{ workspaceId: 'ws-a', path: '/host/a', title: 'A', sessionIds: [] }],
+      archivedSessionIds: ['s-new'],
+      pinnedSessionIds: ['s-new'],
+    },
+  })
+  // A `workspaces` table put folds that one record's committed payload.
+  const afterRecord = iterator.next()
+  h.emitRecordChange('put', 'ws-a', { path: '/host/a', title: 'Renamed', sessionIds: ['s9'], createdAt: 'c', updatedAt: 'u' })
+  assert.deepEqual(await afterRecord, {
+    done: false,
+    value: { type: 'upsert', workspace: { workspaceId: 'ws-a', path: '/host/a', title: 'Renamed', sessionIds: ['s9'] } },
   })
   // A non-Workspace domain write is not a Workspace fact.
   h.emitDomainChange('session-log')
@@ -290,8 +350,7 @@ test('UA-09 dispose drops queued Workspace frames with the subscription', async 
   const handle = h.facts.followWorkspaces()
   const iterator = handle[Symbol.asyncIterator]()
   // A committed change queues a replacement BEFORE the caller iterates.
-  h.setWorkspaceRows([{ id: 'ws-b', path: '/host/b', title: 'B', sessionIds: [] }])
-  h.emitDomainChange('workspace')
+  h.emitGlobalChange({ workspaceIds: ['ws-a'] })
   handle.dispose()
   assert.deepEqual(await iterator.next(), { done: true, value: undefined },
     'a disposed generation publishes neither the baseline nor the queued replacement')

@@ -12,6 +12,7 @@ import type {
 import { TspSessionBrowser } from '../../src/tui/tsp/session-browser.ts'
 import type { SessionContentSearchPage, SessionProjectionSummary, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { findSessionMatch, formatSessionAge, shortSessionId } from '../../src/tui/pickers/sessions.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
@@ -246,6 +247,14 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
   }
   const diag = createDiag({ stderrLevel: 'off' })
   t.after(() => diag.dispose())
+  // SB-3: the ONE Client-root archive observation, started before the open and
+  // borrowed by the Browser instead of a per-open follow.
+  const archiveController = new AbortController()
+  const workspaceArchive = workspaceFacts === undefined
+    ? undefined
+    : new WorkspaceArchiveObservation({ facts: workspaceFacts, signal: archiveController.signal, diag })
+  workspaceArchive?.start()
+  t.after(() => { archiveController.abort(); workspaceArchive?.dispose() })
   const resumeIntents: Array<{ sessionId: string; currentSessionId: string | undefined; source: string }> = []
   const resumeSettlements: Array<(outcome: import('../../src/app/command/session-browser-read.ts').SessionBrowserResumeSettlement) => void> = []
   let current = true
@@ -264,6 +273,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     diag,
     sessionId: () => currentSessionId ?? undefined,
     sessionWorkspaceFacts: workspaceFacts,
+    ...(workspaceArchive === undefined ? {} : { workspaceArchive }),
     ...ownerCallbacks,
     onResumeIntent: (intent, _scope, settle) => { resumeIntents.push(intent); resumeSettlements.push(settle) },
   })
@@ -374,7 +384,7 @@ test('workspace-first TSP browse uses official Workspace ids and emits real fold
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
         yield {
-          type: 'baseline' as const,
+          type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const,
           items: [
             { workspaceId: 'ws-project', path: '/srv/project', title: 'Project', sessionIds: ['session-current'] },
             { workspaceId: 'ws-other', path: '/srv/other', title: 'Other', sessionIds: ['session-other'] },
@@ -402,7 +412,7 @@ test('keyboard Enter toggles the selected Folder and reveals selected Show more 
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [{ workspaceId: 'ws-current', path: '/srv/project', title: 'Project', sessionIds: sessionRows.map(item => item.id) }] }
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [{ workspaceId: 'ws-current', path: '/srv/project', title: 'Project', sessionIds: sessionRows.map(item => item.id) }] }
         if (signal?.aborted === true) return
         await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
       },
@@ -436,7 +446,7 @@ test('expanding a non-current TSP folder reveals its first five history rows', a
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-current', path: '/srv/current', title: 'Current', sessionIds: ['session-current'] },
           { workspaceId: 'ws-other', path: '/srv/other', title: 'Other', sessionIds: history.map(item => item.id) },
         ] }
@@ -467,7 +477,7 @@ test('sessionless TSP Browse prioritizes the Host-confirmed next-create Workspac
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-other', path: '/other', title: 'Other', sessionIds: [] },
           { workspaceId: 'ws-next', path: '/next', title: 'Next target', sessionIds: nextRows.map(item => item.id) },
         ] }
@@ -497,7 +507,7 @@ test('Welcome chooser lists official folders and Add directory retains rejected 
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [{ workspaceId: 'ws-existing', path: '/srv/existing', title: 'Existing', sessionIds: [] }] }
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [{ workspaceId: 'ws-existing', path: '/srv/existing', title: 'Existing', sessionIds: [] }] }
         if (signal?.aborted === true) return
         await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
       },
@@ -545,7 +555,7 @@ test('a failed Activity sample is ONE low-noise diagnostic and never fabricates 
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -586,7 +596,7 @@ test('a Folder or Show more selection never inherits the previous Session action
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other', ...history.map(item => item.id)] },
         ] }
         if (signal?.aborted === true) return
@@ -631,7 +641,7 @@ test('synthetic Unassigned/ambiguous groups never authorize a Host create or dir
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-empty', path: '/srv/empty', title: 'Empty', sessionIds: [] },
         ] }
         if (signal?.aborted === true) return
@@ -683,7 +693,7 @@ test('the same Activity facts paint the compact row status and the complete Deta
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -729,7 +739,7 @@ test('global Cards search never keeps a Folder-only Footer action target', async
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -766,7 +776,7 @@ test('the Folder New session action delegates its exact Workspace and retires on
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -844,7 +854,7 @@ test('Use directory selects a canonical official Workspace and closes the sessio
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [{ workspaceId: 'ws-existing', path: '/srv/canonical', title: 'Existing', sessionIds: [] }] }
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [{ workspaceId: 'ws-existing', path: '/srv/canonical', title: 'Existing', sessionIds: [] }] }
         if (signal?.aborted === true) return
         await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
       },
@@ -958,7 +968,7 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-current', path: '/srv/current', title: 'Project', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -1048,7 +1058,7 @@ test('TSP F2: an exact unmodified F2 opens the SAME admitted Details reading', a
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -1806,7 +1816,7 @@ test('TSP PR3: the real presenter reports its typed Session row and keeps it thr
       dispose() {},
       async *[Symbol.asyncIterator]() {
         yield {
-          type: 'baseline' as const,
+          type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const,
           items: [{
             workspaceId: 'ws-current',
             path: '/workspace/project',
@@ -1870,7 +1880,7 @@ test('TSP PR2: inspector-only data never invalidates a painted native action', a
       dispose() {},
       async *[Symbol.asyncIterator]() {
         yield {
-          type: 'baseline' as const,
+          type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const,
           items: [{
             workspaceId: 'ws-current',
             path: '/workspace/project',

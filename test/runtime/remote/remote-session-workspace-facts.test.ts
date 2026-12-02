@@ -568,7 +568,7 @@ function workspaceNamespace(frames: readonly RemoteWorkspaceFollowFrameLike[]): 
         [Symbol.asyncIterator]: async function* () {
           for (let index = 0; index < frames.length; index += 1) {
             hook(index)
-            yield frames[index]
+            yield withCompleteSets(frames[index] as unknown as Record<string, unknown>) as never
           }
         },
         dispose: () => {
@@ -590,7 +590,23 @@ function workspaceNamespace(frames: readonly RemoteWorkspaceFollowFrameLike[]): 
 const workspaceView = (id: string, sessionIds: readonly string[] = []) =>
   ({ workspaceId: id, path: `/host/${id}`, title: `Workspace ${id}`, sessionIds })
 
-test('UA-07 the Workspace stream forwards baseline + every official increment and ignores archived/pinned', async () => {
+/** The official baseline/replace value always carries both complete Session
+ *  sets; fixture frames that omit them mean the empty sets. A frame that
+ *  deliberately omits one (to exercise the rejection) bypasses this helper. */
+const withCompleteSets = (frame: Record<string, unknown>): Record<string, unknown> => {
+  if (frame.type !== 'baseline' && frame.type !== 'replace') return frame
+  const value = frame.value as { items: readonly unknown[]; archivedSessionIds?: readonly string[]; pinnedSessionIds?: readonly string[] }
+  return {
+    ...frame,
+    value: {
+      items: value.items,
+      archivedSessionIds: value.archivedSessionIds ?? [],
+      pinnedSessionIds: value.pinnedSessionIds ?? [],
+    },
+  }
+}
+
+test('UA-07 the Workspace stream forwards baseline + every official increment including the archive/pin sets', async () => {
   const workspace = workspaceNamespace([
     { type: 'baseline', value: { items: [workspaceView('a', ['s1'])] } },
     { type: 'upsert', workspace: workspaceView('b') },
@@ -605,11 +621,13 @@ test('UA-07 the Workspace stream forwards baseline + every official increment an
   const got: unknown[] = []
   for await (const frame of handle) got.push(frame)
   assert.deepEqual(got, [
-    { type: 'baseline', items: [{ workspaceId: 'a', path: '/host/a', title: 'Workspace a', sessionIds: ['s1'] }] },
+    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'a', path: '/host/a', title: 'Workspace a', sessionIds: ['s1'] }] },
     { type: 'upsert', workspace: { workspaceId: 'b', path: '/host/b', title: 'Workspace b', sessionIds: [] } },
     { type: 'order', workspaceIds: ['b', 'a'] },
+    { type: 'archived', archivedSessionIds: ['s9'] },
+    { type: 'pinned', pinnedSessionIds: ['s1'] },
     { type: 'remove', workspaceId: 'a' },
-    { type: 'replace', items: [{ workspaceId: 'c', path: '/host/c', title: 'Workspace c', sessionIds: [] }] },
+    { type: 'replace', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'c', path: '/host/c', title: 'Workspace c', sessionIds: [] }] },
   ])
   assert.equal(workspace.follows(), 1)
   assert.equal(workspace.disposed(), 1, 'the per-open stream is disposed exactly once')
@@ -645,7 +663,7 @@ test('UA-10 a generation replacement ends the open Workspace stream', async () =
   workspace.onFrame(index => { if (index === 1) h.setGeneration('gen-2') })
   const iterator = handle[Symbol.asyncIterator]()
   const first = await iterator.next()
-  assert.deepEqual(first, { done: false, value: { type: 'baseline', items: [] } })
+  assert.deepEqual(first, { done: false, value: { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [] } })
   await assert.rejects(() => iterator.next(), SupersededReadError)
   assert.equal(workspace.disposed(), 1)
 })
@@ -1259,8 +1277,8 @@ function scriptedWorkspaceStream(
 
 test('UA-12 a recovering follow invalidates membership on a carrier failure and restores a fresh baseline in the SAME handle', async () => {
   const stream = scriptedWorkspaceStream(() => [
-    { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('old')] } } },
-    { generation: 2, frame: { type: 'baseline', value: { items: [workspaceView('new')] } } },
+    { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('old')], archivedSessionIds: [], pinnedSessionIds: [] } } },
+    { generation: 2, frame: { type: 'baseline', value: { items: [workspaceView('new')], archivedSessionIds: [], pinnedSessionIds: [] } } },
     { generation: 2, frame: { type: 'upsert', workspace: workspaceView('extra') } },
   ])
   const h = harness({ workspaceStream: stream.source })
@@ -1280,9 +1298,9 @@ test('UA-12 a recovering follow invalidates membership on a carrier failure and 
   handle.dispose()
   await iterator.next()
   assert.deepEqual(frames, [
-    { type: 'baseline', items: [{ workspaceId: 'old', path: '/host/old', title: 'Workspace old', sessionIds: [] }] },
+    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'old', path: '/host/old', title: 'Workspace old', sessionIds: [] }] },
     { type: 'invalidated', reason: 'reconnecting' },
-    { type: 'baseline', items: [{ workspaceId: 'new', path: '/host/new', title: 'Workspace new', sessionIds: [] }] },
+    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'new', path: '/host/new', title: 'Workspace new', sessionIds: [] }] },
     { type: 'upsert', workspace: { workspaceId: 'extra', path: '/host/extra', title: 'Workspace extra', sessionIds: [] } },
   ])
   assert.equal(stream.carrierFailures.length, 1)

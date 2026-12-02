@@ -64,6 +64,7 @@ import type {
   WorkspaceFollowMode,
   WorkspaceInvalidatedReason,
 } from '../session-workspace-facts-port.ts'
+import { completeIdList } from '../session-workspace-facts-port.ts'
 import { detachSessionInspector, INSPECTOR_PROJECTION_KEYS } from '../session-inspector-projection.ts'
 import type {
   RemoteConnectionGeneration,
@@ -478,15 +479,32 @@ function workspaceFactOf(view: RemoteWorkspaceViewLike): SessionWorkspaceFact {
   }
 }
 
-/** Map one forwarded official frame; `archived`/`pinned` belong to no U-A fact. */
-function workspaceFrameOf(frame: RemoteWorkspaceFollowFrameLike): WorkspaceFactsFrame | undefined {
+/** Map one forwarded official frame.
+ *
+ *  `baseline`/`replace` carry the COMPLETE registry-global archive/pin sets
+ *  beside the Workspace items, so an incomplete frame is rejected rather than
+ *  silently read as "nothing archived". `archived`/`pinned` are independent
+ *  complete-set increments. The official `order` increment is Workspace
+ *  display order only and never rewrites either Session set. */
+function workspaceFrameOf(frame: RemoteWorkspaceFollowFrameLike): WorkspaceFactsFrame {
   switch (frame.type) {
     case 'baseline':
     case 'replace':
       if (!Array.isArray(frame.value?.items)) {
         throw new Error('the Host Workspace frame carries no complete item list')
       }
-      return { type: frame.type, items: frame.value.items.map(workspaceFactOf) }
+      return {
+        type: frame.type,
+        items: frame.value.items.map(workspaceFactOf),
+        archivedSessionIds: completeIdList(
+          frame.value.archivedSessionIds,
+          'the Host Workspace baseline archive set',
+        ),
+        pinnedSessionIds: completeIdList(
+          frame.value.pinnedSessionIds,
+          'the Host Workspace baseline pin set',
+        ),
+      }
     case 'upsert':
       if (frame.workspace === undefined) {
         throw new Error('the Host Workspace upsert carries no workspace')
@@ -502,10 +520,18 @@ function workspaceFrameOf(frame: RemoteWorkspaceFollowFrameLike): WorkspaceFacts
         throw new Error('the Host Workspace order carries no id list')
       }
       return { type: 'order', workspaceIds: frame.workspaceIds.map(String) }
+    case 'archived':
+      return {
+        type: 'archived',
+        archivedSessionIds: completeIdList(frame.archivedSessionIds, 'the Host Workspace archive increment'),
+      }
+    case 'pinned':
+      return {
+        type: 'pinned',
+        pinnedSessionIds: completeIdList(frame.pinnedSessionIds, 'the Host Workspace pin increment'),
+      }
     default:
-      // `archived`/`pinned` are registry-global Session sets, not U-A Workspace
-      // membership: they are ignored, never reinterpreted as a Workspace fact.
-      return undefined
+      throw new Error(`the Host Workspace stream forwarded an unknown frame '${frame.type}'`)
   }
 }
 
@@ -1371,12 +1397,12 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
         this.requireCurrent()
         const mapped = workspaceFrameOf(frame)
         if (!baselined) {
-          if (mapped?.type !== 'baseline') {
+          if (mapped.type !== 'baseline') {
             throw new Error('the Host Workspace stream did not begin with a baseline')
           }
           baselined = true
         }
-        if (mapped !== undefined) yield mapped
+        yield mapped
       }
     } finally {
       raw.dispose()
@@ -1516,7 +1542,7 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
         if (item.generation !== acceptedGeneration) {
           // A new PHYSICAL generation must open with exactly one fresh
           // baseline, validated before it is accepted.
-          if (frame?.type !== 'baseline') {
+          if (frame.type !== 'baseline') {
             throw new Error('the Host Workspace stream did not begin with a baseline')
           }
           item.accept()
@@ -1525,13 +1551,13 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
           yield frame
           continue
         }
-        if (frame?.type === 'baseline') {
+        if (frame.type === 'baseline') {
           // A second opening baseline inside the SAME physical generation has
           // no protocol meaning: the membership was never invalidated between
           // them, so accepting it would silently rewrite the proven baseline.
           throw new Error('the Host Workspace stream repeated an opening baseline')
         }
-        if (frame !== undefined) yield frame
+        yield frame
       }
     } finally {
       this.logical = undefined

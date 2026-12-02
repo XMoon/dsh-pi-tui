@@ -32,6 +32,7 @@ import type {
   WorkspaceFactsHandle,
   WorkspaceFollowMode,
 } from '../session-workspace-facts-port.ts'
+import { completeIdList } from '../session-workspace-facts-port.ts'
 import { detachSessionInspector, INSPECTOR_PROJECTION_KEYS } from '../session-inspector-projection.ts'
 import { safeErrorMessage } from '../process/errors.ts'
 import { SupersededReadError } from '../read-error.ts'
@@ -52,9 +53,13 @@ export interface DirectFactsAgentLike {
   readonly session?: { readonly header?: { readonly origin?: unknown; readonly parentSession?: unknown } }
 }
 
-/** The read-only registry subset: `list()` is the ONE Workspace authority. */
+/** The read-only registry subset: `list()` plus the two registry-global
+ *  Session sets are the ONE Workspace authority. The sets are complete
+ *  arrays, never increments. */
 export interface DirectWorkspaceRegistryFactsLike {
   list(): readonly WorkspaceFactEntityLike[]
+  readonly archivedSessionIds: readonly string[]
+  readonly pinnedSessionIds: readonly string[]
 }
 
 /** One caller-owned exact cold observation lease (the official `observeSession`
@@ -96,6 +101,7 @@ export interface DirectInspectorReads {
 }
 
 const WORKSPACE_DOMAIN = 'workspace'
+const WORKSPACES_TABLE = 'workspaces'
 
 function workspaceFactOf(entity: WorkspaceFactEntityLike): SessionWorkspaceFact {
   return {
@@ -339,9 +345,40 @@ class DirectActivityObservation implements ActivityObservation {
 }
 
 /**
+ * One committed `domain/changed` write of the official workspace domain. The
+ * structural subset is exactly what the official feed guarantees: a global
+ * singleton write (`table: ''`, key `''`) carries the complete registry state,
+ * and one `workspaces` table write carries its record payload.
+ */
+interface DirectWorkspaceDomainChangeLike {
+  readonly domain: string
+  readonly table: string
+  readonly key: string
+  readonly operation: 'put' | 'deleted'
+  readonly value?: unknown
+}
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function textField(value: unknown, label: string): string {
+  if (typeof value !== 'string') throw new Error(`${label} is not text`)
+  return value
+}
+
+/**
  * One per-open Direct Workspace observation: the official registry baseline
- * plus one replacement per committed Workspace domain change. The Registry
- * itself stays the only table; this handle holds no second Workspace cache.
+ * plus every committed Workspace domain change.
+ *
+ * The observation FOLDS the committed event payload: a `domain/changed`
+ * listener runs while the registry's own getters can still be behind the
+ * payload that was already made durable (the archive/pin sets are the known
+ * case), so an increment is never derived from a re-read of `list()` or the
+ * set getters. The singleton write owns membership/order and both
+ * registry-global Session sets; a `workspaces` table write owns that one
+ * record (title/path/membership). The Registry itself stays the only table;
+ * this handle holds no durable authority and never writes.
  */
 class DirectWorkspaceFactsHandle implements WorkspaceFactsHandle {
   private readonly ctx: DirectFactsContextLike
@@ -349,8 +386,16 @@ class DirectWorkspaceFactsHandle implements WorkspaceFactsHandle {
   private readonly waiters: Array<(frame: WorkspaceFactsFrame | undefined) => void> = []
   private readonly abortCleanup: (() => void) | undefined
   private readonly off: () => void
+  /** The item map of the LAST accepted membership, updated by committed table
+   *  payloads. It is a projection of the accepted frames, never a second
+   *  registry and never a source of truth. */
+  private readonly items = new Map<string, SessionWorkspaceFact>()
+  private order: readonly string[] = []
+  private archived: readonly string[] = []
+  private pinned: readonly string[] = []
   private ended = false
   private disposed = false
+  private failure: Error | undefined
 
   constructor(ctx: DirectFactsContextLike, signal: AbortSignal | undefined) {
     this.ctx = ctx
@@ -358,20 +403,18 @@ class DirectWorkspaceFactsHandle implements WorkspaceFactsHandle {
     if (registry === undefined) {
       throw new Error('the Host Workspace registry is unavailable')
     }
-    this.queue.push({ type: 'baseline', items: registry.list().map(workspaceFactOf) })
-    this.off = ctx.on('domain/changed', change => {
-      if (change.domain !== WORKSPACE_DOMAIN) return
-      if (this.ended) return
-      // Re-read the ONE official registry: an increment is never derived from
-      // the event payload, and an unmounted registry ends the generation
-      // instead of publishing an empty Workspace set.
-      const current = this.registry()
-      if (current === undefined) {
-        this.finish()
-        return
-      }
-      this.push({ type: 'replace', items: current.list().map(workspaceFactOf) })
+    const items = registry.list().map(workspaceFactOf)
+    for (const item of items) this.items.set(item.workspaceId, item)
+    this.order = items.map(item => item.workspaceId)
+    this.archived = completeIdList(registry.archivedSessionIds, 'the Host Workspace registry archive set')
+    this.pinned = completeIdList(registry.pinnedSessionIds, 'the Host Workspace registry pin set')
+    this.queue.push({
+      type: 'baseline',
+      items,
+      archivedSessionIds: this.archived,
+      pinnedSessionIds: this.pinned,
     })
+    this.off = ctx.on('domain/changed', change => { this.apply(change) })
     if (signal === undefined) {
       this.abortCleanup = undefined
     } else {
@@ -382,7 +425,78 @@ class DirectWorkspaceFactsHandle implements WorkspaceFactsHandle {
   }
 
   private registry(): DirectWorkspaceRegistryFactsLike | undefined {
-    return directWorkspaceRegistry(this.ctx)
+    // The official registry service carries both complete-set getters; the
+    // shared lifecycle subset intentionally declares only what it consumes.
+    return directWorkspaceRegistry(this.ctx) as DirectWorkspaceRegistryFactsLike | undefined
+  }
+
+  /** Fold ONE committed write. A malformed payload is a protocol violation:
+   *  the observation stops proving membership (its consumer treats the end as
+   *  unknown) instead of publishing a fabricated empty or partial view. */
+  private apply(change: DirectWorkspaceDomainChangeLike): void {
+    if (this.ended || change.domain !== WORKSPACE_DOMAIN) return
+    // An unmounted registry ends the generation: its durable authority is
+    // gone, so the remaining frames can no longer be proven against it.
+    if (this.registry() === undefined) {
+      this.finish()
+      return
+    }
+    try {
+      if (change.table === '') this.applySingleton(change)
+      else if (change.table === WORKSPACES_TABLE) this.applyRecord(change)
+    } catch (error) {
+      this.failure = error instanceof Error ? error : new Error(String(error))
+      this.finish()
+    }
+  }
+
+  private applySingleton(change: DirectWorkspaceDomainChangeLike): void {
+    if (change.operation !== 'put') {
+      throw new Error('the Host Workspace singleton cannot be deleted')
+    }
+    if (!isRecord(change.value)) throw new Error('the Host Workspace singleton carries no state')
+    const order = completeIdList(change.value.workspaceIds, 'the Host Workspace order')
+    const archived = completeIdList(change.value.archivedSessionIds, 'the Host Workspace archive set')
+    const pinned = completeIdList(change.value.pinnedSessionIds, 'the Host Workspace pin set')
+    const items = order.map(workspaceId => this.items.get(workspaceId))
+    const missing = items.findIndex(item => item === undefined)
+    if (missing !== -1) {
+      // The complete order proves the Workspace exists; an item map that never
+      // received its record is a protocol violation, never an empty Folder.
+      throw new Error(`the Host Workspace order names an unreceived Workspace '${order[missing]}'`)
+    }
+    this.order = order
+    this.archived = archived
+    this.pinned = pinned
+    this.push({
+      type: 'replace',
+      items: items as readonly SessionWorkspaceFact[],
+      archivedSessionIds: archived,
+      pinnedSessionIds: pinned,
+    })
+  }
+
+  private applyRecord(change: DirectWorkspaceDomainChangeLike): void {
+    const workspaceId = change.key
+    if (typeof workspaceId !== 'string' || workspaceId.length === 0) {
+      throw new Error('a Host Workspace record change carries no Workspace id')
+    }
+    if (change.operation === 'deleted') {
+      this.items.delete(workspaceId)
+      this.push({ type: 'remove', workspaceId })
+      return
+    }
+    if (!isRecord(change.value)) throw new Error('a Host Workspace record change carries no record')
+    const fact: SessionWorkspaceFact = {
+      workspaceId,
+      path: textField(change.value.path, 'the Host Workspace record path'),
+      title: textField(change.value.title, 'the Host Workspace record title'),
+      sessionIds: completeIdList(change.value.sessionIds, 'the Host Workspace record membership'),
+    }
+    this.items.set(workspaceId, fact)
+    // A newly created record is announced by the following singleton write,
+    // whose complete order is its membership; until then it is not a Folder.
+    if (this.order.includes(workspaceId)) this.push({ type: 'upsert', workspace: fact })
   }
 
   private push(frame: WorkspaceFactsFrame): void {
@@ -428,7 +542,10 @@ class DirectWorkspaceFactsHandle implements WorkspaceFactsHandle {
     try {
       for (;;) {
         const frame = await this.next()
-        if (frame === undefined) return
+        if (frame === undefined) {
+          if (this.failure !== undefined) throw this.failure
+          return
+        }
         yield frame
       }
     } finally {

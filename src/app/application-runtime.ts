@@ -383,6 +383,12 @@ export interface RemoteApplicationOverride {
    * disposal. The runner binds its committed current Session through this seam.
    */
   readonly sessionBrowserStatus?: import('../runtime/session-browser-status.ts').SessionBrowserStatusView
+  /**
+   * Split-Client only (SB-3): the ONE Client-root archive/membership
+   * observation. Every surface revision borrows it; the Client root owns its
+   * lifetime and disposal, and it starts before the first guarded open.
+   */
+  readonly workspaceArchive?: import('./session/workspace-archive-observation.ts').WorkspaceArchiveObservation
   /** Split-Client only: the Client-root interaction delivery owner. */
   readonly interactionDelivery?: SplitClientInteractionDeliveryControl
   /**

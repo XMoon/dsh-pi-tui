@@ -96,13 +96,48 @@ export interface WorkspaceInvalidatedFrame {
   readonly reason: WorkspaceInvalidatedReason
 }
 
-/** One per-open Workspace follow frame (the official frame subset U-A forwards). */
+/**
+ * One per-open Workspace follow frame (the official frame subset U-A forwards).
+ *
+ * The registry-global archive and pin sets are COMPLETE sets, never increments
+ * and never deltas. A baseline/replace frame must carry both; a frame that
+ * omits one is NOT an empty set — the Host could not prove the membership
+ * view, so the adapter rejects the frame instead of fabricating `unarchived`.
+ * `archived`/`pinned` are independent complete-set increments: each replaces
+ * its own set and never rewrites the other.
+ */
 export type WorkspaceFactsFrame =
-  | { readonly type: 'baseline' | 'replace'; readonly items: readonly SessionWorkspaceFact[] }
+  | {
+    readonly type: 'baseline' | 'replace'
+    readonly items: readonly SessionWorkspaceFact[]
+    readonly archivedSessionIds: readonly string[]
+    readonly pinnedSessionIds: readonly string[]
+  }
   | { readonly type: 'upsert'; readonly workspace: SessionWorkspaceFact }
   | { readonly type: 'remove'; readonly workspaceId: string }
   | { readonly type: 'order'; readonly workspaceIds: readonly string[] }
+  | { readonly type: 'archived'; readonly archivedSessionIds: readonly string[] }
+  | { readonly type: 'pinned'; readonly pinnedSessionIds: readonly string[] }
   | WorkspaceInvalidatedFrame
+
+/**
+ * Validate ONE official complete id list (the registry-global Session sets or
+ * the Workspace order) before it can become a Workspace fact. The official
+ * contract delivers complete lists; a missing, malformed or non-canonical
+ * value is a protocol violation, and treating it as an empty list would
+ * silently claim every Session unarchived. The label names the offending
+ * field for the diagnostic.
+ */
+export function completeIdList(value: unknown, label: string): readonly string[] {
+  if (!Array.isArray(value)) throw new Error(`${label} is not a complete id list`)
+  const ids = value.map((id, index) => {
+    if (typeof id !== 'string' || id.length === 0) {
+      throw new Error(`${label} item ${index} is not a canonical id`)
+    }
+    return id
+  })
+  return ids
+}
 
 /** One caller-owned per-open Workspace observation. */
 export interface WorkspaceFactsHandle extends AsyncIterable<WorkspaceFactsFrame> {

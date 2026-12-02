@@ -39,6 +39,7 @@ import type {
 } from './owner-access.ts'
 import type { ForkSourcePin, SessionOwnershipCore } from './ownership-core.ts'
 import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope } from './scope.ts'
+import { SessionArchivedAdmissionError } from './archive-admission.ts'
 import type { SessionOwnerRef } from './subject.ts'
 import {
   runTransitionTo,
@@ -198,6 +199,12 @@ export interface SessionRuntimeDeps {
   readonly surface: SessionRuntimeSurface
   /** Synchronous scope-currentness read (the runner's scope authority). */
   isScopeCurrent(scope: SessionScope): boolean
+  /** The ONE Client-local archive fact for a write admission (SB-3): `current`
+   *  admits, `archived`/`unknown` refuse the new intent. It is read in the SAME
+   *  synchronous stack as the scope check and the barrier occupancy, and it is
+   *  never re-read after dispatch. The composition always supplies it; a
+   *  sessionless surface never reaches `withWriter`. */
+  archiveEligibility(sessionId: string): 'current' | 'archived' | 'unknown'
   /** ONE synchronous scope capture over the same authority (a navigation
    *  intent pins the owner/generation it is leaving BEFORE its first await). */
   captureScope(): SessionScope
@@ -480,6 +487,14 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    */
   const withWriter = <T>(scope: LiveSessionScope, task: () => Promise<T> | T): Promise<T> => {
     if (!deps.isScopeCurrent(scope)) return Promise.reject(new SessionScopeSupersededError())
+    // The archive fact is read in the SAME synchronous stack as the scope check
+    // and the barrier occupancy: a transition or an archive arriving right
+    // after this writer returns must wait for it, and a stale archive view
+    // refuses the intent BEFORE any dispatch.
+    const archive = deps.archiveEligibility(scope.sessionId)
+    if (archive !== 'current') {
+      return Promise.reject(new SessionArchivedAdmissionError(scope.sessionId, archive))
+    }
     return core.barrier.runWriter(scope.sessionId, async () => task())
   }
 

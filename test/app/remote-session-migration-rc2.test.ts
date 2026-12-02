@@ -230,6 +230,7 @@ test('a failed Remote open never replaces the current Session, its draft, or rep
     lifecycleSignal: controller.signal,
     surface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag,
   })

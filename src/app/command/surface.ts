@@ -149,6 +149,10 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   /** The Client-root status view, read live; absent in fixtures/compositions
    *  that never installed one. Never disposed or written by this surface. */
   readonly sessionBrowserStatus?: () => import('../../runtime/session-browser-status.ts').SessionBrowserStatusView | undefined
+  /** SB-3: the Client-root archive/membership observation, read live. It is
+   *  the ONE local archive fact the Session Browser borrows and every guarded
+   *  admission reads; the surface never writes or disposes it. */
+  readonly workspaceArchive?: () => import('../session/workspace-archive-observation.ts').WorkspaceArchiveObservation | undefined
   /** PR3-A: the renderer-neutral notice sink (registration/refresh failures
    *  are background-reachable under a read-only TSP renderer). */
   readonly notify: (text: string, kind?: 'error' | 'info') => void
@@ -1572,6 +1576,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       app: deps.app(),
       get sessionBrowserPresentation() { return deps.sessionBrowserPresentation?.() },
       get sessionBrowserStatus() { return deps.sessionBrowserStatus?.() },
+      get workspaceArchive() { return deps.workspaceArchive?.() },
       diag: deps.diag,
       get currentSessionId() { return deps.ownership.currentSessionId() },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,

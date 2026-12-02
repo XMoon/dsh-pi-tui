@@ -52,6 +52,8 @@ import type { HostDirectoryBrowseOutcome } from '../../runtime/host-directory-br
 import type { WorkspaceFactsFrame } from '../../runtime/session-workspace-facts-port.ts'
 import { RemotePromptSerializerProduction } from '../../runtime/remote/prompt-serializer-remote.ts'
 import { createRemoteSessionBrowserStatus } from '../../runtime/remote/session-workspace-facts-remote.ts'
+import { createDiag } from '../../runtime/process/diagnostics.ts'
+import { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
 import type { RemoteSessionAddedSummary } from '../../runtime/remote/session-workspace-facts-remote.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
@@ -770,6 +772,17 @@ async function startSurfaceLocalClient(
     },
   })
 
+  /**
+   * SB-3: the ONE process-lifetime archive/membership observation. It lives
+   * OUTSIDE the per-revision loop (an HMR replacement re-borrows the SAME
+   * fact), starts before the first guarded open and is released only by the
+   * whole-Client teardown. Its facts port is the official Domain graph's
+   * stateless read adapter; the observation owns its own follow handle.
+   */
+  const workspaceArchiveLifetime = new AbortController()
+  const archiveDiag = composition.diag ?? createDiag({ stderrLevel: 'off' })
+  let workspaceArchive: WorkspaceArchiveObservation | undefined
+
   let currentRevision: SurfaceRevision | undefined
   let revisionSequence = 0
   let disposed = false
@@ -932,6 +945,17 @@ async function startSurfaceLocalClient(
       ...(signal === undefined ? {} : { signal }),
       ...(promptSerializer === undefined ? {} : { promptSerializer }),
     })
+    // SB-3: start the root archive observation BEFORE the runner can perform
+    // its first guarded open. The adapter itself is a stateless read seam over
+    // the root Domain graph.
+    if (workspaceArchive === undefined) {
+      workspaceArchive = new WorkspaceArchiveObservation({
+        facts: revision.application.selected.backend.sessionWorkspaceFacts,
+        signal: workspaceArchiveLifetime.signal,
+        diag: archiveDiag,
+      })
+      workspaceArchive.start()
+    }
     composition.onQualification?.({ op: 'startup-stage', stage: 'application-ready', revision: revision.id })
     // The application runtime's official PluginManager/Config ports are live:
     // activate the external PiTui packages on THIS Client revision before the
@@ -993,6 +1017,8 @@ async function startSurfaceLocalClient(
       inputRecall,
       // SB-2: the SAME process-lifetime root status view across revisions.
       sessionBrowserStatus,
+      // SB-3: the SAME process-lifetime archive/membership observation.
+      ...(workspaceArchive === undefined ? {} : { workspaceArchive }),
       // Client-local only: the Plugin Manager controller's committed inventory
       // callback lands on THIS revision's live mount owner. A superseded or
       // disposed revision is ignored instead of publishing stale state.
@@ -1964,6 +1990,7 @@ async function startSurfaceLocalClient(
     }
     try { delivery.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     try { sessionBrowserStatus.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    try { workspaceArchiveLifetime.abort(); workspaceArchive?.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     let primary = error instanceof Error ? error : new Error(String(error))
     for (const cleanupError of cleanupErrors) primary = mergeCause(primary, cleanupError)
     throw primary
@@ -2056,6 +2083,8 @@ async function startSurfaceLocalClient(
       // Root-only: a revision replacement re-borrows the status view; only this
       // whole-Client teardown releases its subscriptions.
       try { sessionBrowserStatus.dispose() } catch (error) { errors.push(error) }
+      try { workspaceArchiveLifetime.abort(); workspaceArchive?.dispose() } catch (error) { errors.push(error) }
+      try { archiveDiag.dispose() } catch (error) { errors.push(error) }
       // Stop the official Gateway/Connection BEFORE the Session Client goes
       // away: while the pump is live its Agent resolver must stay mounted; the
       // transport disposal is what aborts any remaining delivery task.

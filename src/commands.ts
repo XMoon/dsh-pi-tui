@@ -327,6 +327,10 @@ export interface TuiCommandRunner {  ctx: Context
   /** The Client-root read-only Session Browser status view, when the composition
    *  installed one. Never a second Session owner or a Host fact store. */
   readonly sessionBrowserStatus?: import('./runtime/session-browser-status.ts').SessionBrowserStatusView
+  /** The Client-root archive/membership observation (SB-3). The Browser borrows
+   *  its snapshot; the writer/answer admission reads it as the ONE local
+   *  archive fact. Never a second registry or a Host write. */
+  readonly workspaceArchive?: import('./app/session/workspace-archive-observation.ts').WorkspaceArchiveObservation
   /** The runner's diagnostics channel (stderr + $DSH_HOME/logs). */
   diag: Diag
   /** The current session id. SYNC display/diagnostics ONLY — never an operation
