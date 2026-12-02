@@ -405,7 +405,12 @@ export interface PublicDaemonHostFacts {
   pgid: number
   sid: number
   ppidAtCapture: number
+  parentBirthAtCapture?: string | null
+  officialProfile?: string | null
+  officialAnchor?: string | null
+  reservedProfile?: string
   registeredAt: string
+  authenticatedAt?: string | null
   attemptByLaunchId?: string | null
   published?: boolean
   winner?: boolean
@@ -567,6 +572,75 @@ export interface PublicScopeStateFacts {
   hosts: Array<{ pid: number; birth: string }>
 }
 
+export type IndependentDaemonVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'uninstall'
+export type IndependentDaemonBackend = 'omitted' | 'direct' | 'daemon' | 'wire-local'
+
+export interface IndependentDaemonOptions {
+  /** Only daemon status accepts the fixed backend-override enum. */
+  backend?: IndependentDaemonBackend
+  /** Only daemon logs accepts a per-source bound in 1..1000. */
+  lines?: number
+}
+
+export interface IndependentDaemonScopeFacts {
+  scopeId: string
+  registry: 'present' | 'absent'
+  launch: 'present' | 'absent'
+  service: 'absent' | 'exists'
+  manager: 'systemd' | 'launchd'
+  unit: string | null
+  liveHosts: Array<{ pid: number; birth: string }>
+  liveClients: Array<{ pid: number; birth: string; entry: 'local-client.mjs' }>
+  hostSeatHeld: boolean
+  adminSeatHeld: boolean
+  accountScopeDir: 'present' | 'absent' | null
+  adminSeatAcquisitionPending: boolean
+}
+
+export type IndependentDaemonHostFacts = PublicDaemonHostFacts
+
+export interface IndependentDaemonResult {
+  producerId: string
+  label: string
+  verb: IndependentDaemonVerb
+  exit: { code: number | null; signal: string | null }
+  stdout: string
+  stderr: string
+  stdoutBytes: number
+  stderrBytes: number
+  truncated: boolean
+  helperEntryId: string
+  helperPid: number | null
+  helperBirth: string | null
+  helperFinished: boolean
+  host: PublicDaemonHostFacts | null
+  previousHost: PublicDaemonHostFacts | null
+  hosts: PublicDaemonHostFacts[]
+  scope: IndependentDaemonScopeFacts
+}
+
+export interface IndependentDaemonRaceResult {
+  producers: IndependentDaemonResult[]
+  host: PublicDaemonHostFacts
+  hosts: PublicDaemonHostFacts[]
+  scope: IndependentDaemonScopeFacts
+}
+
+export interface IndependentDaemonSceneFacts {
+  mode: 'plain' | 'held-work'
+  fixturePath?: string
+  proofPath?: string
+  markerPath?: string
+  sessionId?: string
+}
+
+export interface IndependentAdminSeatFacts {
+  held: true
+  platform: 'linux' | 'darwin'
+  scopeId: string
+  kind: 'linux-abstract' | 'darwin-file'
+}
+
 export interface PublicDaemonTermOrder {
   sentAt: string
   observedAt: string
@@ -704,6 +778,7 @@ export interface EntryStderrMarkers {
   loaderImportFailed: boolean
   moduleNotFound: boolean
   requiredTuiSurfaceMissing: boolean
+  launcherRowMissing?: boolean
 }
 
 export interface EntryRecordFacts {
@@ -734,11 +809,13 @@ export interface EntryTerminalFacts {
 }
 
 export interface BootstrapCliFacts {
-  mode: 'inherited-host-role' | 'direct-help'
+  mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'
   entryId: string
   exit: { code: number | null; signal: string | null }
   markers: EntryStderrMarkers
   profilePatchRestored: boolean
+  /** Present for the independent-daemon launcher-missing read-only negative. */
+  scope?: IndependentDaemonScopeFacts
 }
 
 export interface InstallFaultFacts {
@@ -979,6 +1056,15 @@ export interface SplitProcessScene {
     backend: 'daemon'
     args?: PublicDaemonArgs
   }): Promise<{ exit: { code: number | null; signal: string | null }; text: string }>
+  /** The fixed opt-in independent-daemon facts when the Scene declared one. */
+  readonly independentDaemon?: IndependentDaemonSceneFacts
+  /** One real installed public management command with a direct Host capture. */
+  runIndependentDaemon(verb: IndependentDaemonVerb, options?: IndependentDaemonOptions): Promise<IndependentDaemonResult>
+  /** Exactly two real concurrent `daemon start` children in one Supervisor call. */
+  raceIndependentDaemonStarts(): Promise<IndependentDaemonRaceResult>
+  /** Hold this Profile's real production admin seat for the BUSY negative control. */
+  holdIndependentAdminSeat(): Promise<IndependentAdminSeatFacts>
+  releaseIndependentAdminSeat(): Promise<void>
   /** The fixed opt-in authority control (no caller-controlled command/PID/env). */
   runPublicAuthorityControl(): Promise<Record<string, any>>
   startHostAttempts(options: {
@@ -1010,7 +1096,7 @@ export interface SplitProcessScene {
   signalEntry(handle: EntryQualificationHandle | SplitProcessHostHandle, signal: EntrySignal | 'SIGHUP'): Promise<void>
   finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryTerminalFacts>
   acceptHostWinner(handle: HostAttemptHandle): Promise<SplitProcessHostHandle>
-  runBootstrapCli(mode: 'inherited-host-role' | 'direct-help'): Promise<BootstrapCliFacts>
+  runBootstrapCli(mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts>
   setInstallationFault(fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent'): Promise<InstallFaultFacts>
   restoreInstallation(): Promise<void>
   startIdentityWitness(kind: 'live-non-host' | 'linux-zombie'): Promise<IdentityWitnessHandle>
@@ -1106,7 +1192,35 @@ interface SupervisorReceipt {
   qualificationHelpers?: Array<Record<string, any>>
   installationMutation?: Record<string, any>
   compensation?: { attempted?: boolean; completed?: boolean; failure?: string }
-  cleanup?: { sceneRootRemoved?: boolean; hostsExited?: boolean; hostSeatFree?: boolean; qualificationSeatFree?: boolean }
+  cleanup?: {
+    sceneRootRemoved?: boolean
+    hostsExited?: boolean
+    hostSeatFree?: boolean
+    qualificationSeatFree?: boolean
+    publicHandlersJoined?: boolean
+    independentDaemonProducersJoined?: boolean
+  }
+  independentDaemon?: {
+    mode?: 'plain' | 'held-work' | null
+    adminSeatHeld?: boolean
+    producers?: Array<{
+      producerId?: string
+      label?: string
+      verb?: string
+      settled?: boolean
+      spawnedAt?: string | null
+      helper?: {
+        pid?: number | null
+        birth?: string | null
+        startedAt?: string | null
+        closedAt?: string | null
+        finished?: boolean
+        exited?: boolean
+      } | null
+      host?: PublicDaemonHostFacts | null
+      previousHost?: PublicDaemonHostFacts | null
+    }>
+  }
   processClients?: Array<{
     clientId?: string
     label?: string
@@ -1740,6 +1854,7 @@ class ProcessScene implements SplitProcessScene {
   readonly installation: SplitProcessInstallation
   readonly scope: SplitProcessScopeFacts
   readonly scopeDir: string
+  readonly independentDaemon: IndependentDaemonSceneFacts | undefined
   readonly #supervisor: SupervisorClient
   readonly #tmpBase: string
   readonly #clients: ProcessClient[] = []
@@ -1758,6 +1873,7 @@ class ProcessScene implements SplitProcessScene {
     this.installation = facts.installation as SplitProcessInstallation
     this.scope = facts.scope as SplitProcessScopeFacts
     this.scopeDir = join(this.installation.dshHome, 'run', 'dsh-pi-tui', this.scope.scopeId)
+    this.independentDaemon = facts.independentDaemon as IndependentDaemonSceneFacts | undefined
     this.#supervisor = supervisor
     this.#tmpBase = tmpBase
   }
@@ -2009,7 +2125,7 @@ class ProcessScene implements SplitProcessScene {
     return host
   }
 
-  async runBootstrapCli(mode: 'inherited-host-role' | 'direct-help'): Promise<BootstrapCliFacts> {
+  async runBootstrapCli(mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts> {
     return await this.request('RUN_BOOTSTRAP_CLI', { mode }, 240_000) as BootstrapCliFacts
   }
 
@@ -2246,6 +2362,30 @@ class ProcessScene implements SplitProcessScene {
     }, 240_000) as { exit: { code: number | null; signal: string | null }; text: string }
   }
 
+  async runIndependentDaemon(
+    verb: IndependentDaemonVerb,
+    options: IndependentDaemonOptions = {},
+  ): Promise<IndependentDaemonResult> {
+    return await this.request('INDEPENDENT_DAEMON', {
+      verb,
+      label: `independent-${verb}`,
+      ...(options.backend === undefined ? {} : { backend: options.backend }),
+      ...(options.lines === undefined ? {} : { lines: options.lines }),
+    }, 360_000) as IndependentDaemonResult
+  }
+
+  async raceIndependentDaemonStarts(): Promise<IndependentDaemonRaceResult> {
+    return await this.request('INDEPENDENT_DAEMON_RACE_START', {}, 600_000) as IndependentDaemonRaceResult
+  }
+
+  async holdIndependentAdminSeat(): Promise<IndependentAdminSeatFacts> {
+    return await this.request('INDEPENDENT_ADMIN_SEAT_HOLD', {}, 120_000) as IndependentAdminSeatFacts
+  }
+
+  async releaseIndependentAdminSeat(): Promise<void> {
+    await this.request('INDEPENDENT_ADMIN_SEAT_RELEASE', {}, 120_000)
+  }
+
   async publicDaemonRequest(
     launchId: string,
     type: string,
@@ -2380,12 +2520,15 @@ class ProcessScene implements SplitProcessScene {
   }
 }
 
-async function createScene(options: { browser?: true } = {}): Promise<ProcessScene> {
+async function createScene(options: { browser?: true; independentDaemon?: 'plain' | 'held-work' } = {}): Promise<ProcessScene> {
   const tmpBase = requireAbsoluteDirectory('SPLIT_VITEST_TMP_BASE')
   const tarball = requireCandidateTarball()
   const candidate = profileModule.inspectImmutableSplitCandidate(tarball)
   const parentRunId = process.env.SPLIT_VITEST_RUN_ID
   if (options.browser === true) accountBrowserModule.assertAccountBrowserInput()
+  if (options.browser === true && options.independentDaemon !== undefined) {
+    throw new Error('createSplitProcessScene: browser and independentDaemon are mutually exclusive')
+  }
   const runId = `split-process-${randomUUID()}`
   const supervisor = new SupervisorClient({ runId })
   try {
@@ -2394,6 +2537,7 @@ async function createScene(options: { browser?: true } = {}): Promise<ProcessSce
       expectedSha256: candidate.candidateSha256,
       tmpBase,
       ...(options.browser === undefined ? {} : { browser: options.browser }),
+      ...(options.independentDaemon === undefined ? {} : { independentDaemon: options.independentDaemon }),
       workerPid: process.pid,
       workerPpid: process.ppid,
       sceneId: runId,
@@ -2418,7 +2562,10 @@ async function createScene(options: { browser?: true } = {}): Promise<ProcessSce
  * unique Supervisor receipt and a unique Scene root under the run's private
  * base.
  */
-export async function createSplitProcessScene(options: { browser?: true } = {}): Promise<SplitProcessScene> {
+export async function createSplitProcessScene(options: {
+  browser?: true
+  independentDaemon?: 'plain' | 'held-work'
+} = {}): Promise<SplitProcessScene> {
   return await createScene(options)
 }
 
