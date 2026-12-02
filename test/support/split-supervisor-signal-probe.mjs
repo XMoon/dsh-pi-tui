@@ -2650,7 +2650,11 @@ try {
     }
   }
   if (at === 'acp-bound-before-ready' || at === 'acp-carrier-live') {
-    const note = processNote(receipt, 'process-probe-hold', at)
+    const notedReceipt = await waitUntil(() => {
+      const current = latestProcessReceipt(tmpBase, runId)
+      return processNote(current, 'process-probe-hold', at) !== undefined ? current : undefined
+    }, `${String(at)} terminal checkpoint note`, 30_000)
+    const note = processNote(notedReceipt, 'process-probe-hold', at)
     const detail = note?.detail
     if (detail === undefined) fail(`${at}: the checkpoint detail disappeared from the terminal receipt`)
     exactPathAbsent(detail.endpoint, `${at} endpoint after reclaim`)
@@ -2661,10 +2665,10 @@ try {
     if (at === 'acp-bound-before-ready') {
       exactPathAbsent(detail.registryPath, `${at} registry after reclaim`)
       exactPathAbsent(detail.barrierPath, `${at} barrier after reclaim`)
-      if (receipt.host !== undefined && receipt.host.exited !== true) {
+      if (notedReceipt.host !== undefined && notedReceipt.host.exited !== true) {
         fail(`${at}: an accepted Ready Host is still live after reclaim`)
       }
-      if ((receipt.hosts ?? []).some(host => host.mode === 'acp-bound'
+      if ((notedReceipt.hosts ?? []).some(host => host.mode === 'acp-bound'
         && host.ready !== undefined && host.exited !== true)) {
         fail(`${at}: a bound attempt is still a live accepted Ready Host after reclaim`)
       }
