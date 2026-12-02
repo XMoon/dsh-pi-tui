@@ -109,7 +109,16 @@ function harness(options: {
     ...fakeDiag,
     error: (message, fields) => { diagnostics.push({ message, fields }) },
   }
-  const calls = { forks: 0, opens: [] as string[], creates: 0, fromHandle: 0, openings: 0, openingIds: [] as string[] }
+  const calls = {
+    forks: 0,
+    opens: [] as string[],
+    creates: 0,
+    fromHandle: 0,
+    openings: 0,
+    openingIds: [] as string[],
+    /** SB-3: the backend-owned unpublished cleanup (never ordinary retirement). */
+    releaseUnpublished: 0,
+  }
   const live = new Map<string, { binding: FakeBinding; refs: number }>()
   const arms = new Map<string, OpenArm>()
   let forkHook: (() => void) | undefined
@@ -241,6 +250,10 @@ function harness(options: {
           },
         },
       }
+    },
+    releaseUnpublished: async (handle: SessionHandle): Promise<void> => {
+      calls.releaseUnpublished += 1
+      handle.client?.release()
     },
     fork: async (request): Promise<ForkResult> => {
       calls.forks += 1
@@ -3050,6 +3063,8 @@ test('a target archived while its open was in flight is released before publicat
   assert.equal(h.core.currentSessionId(), 'session-a', 'the old owner stays current after the pre-commit refusal')
   assert.equal(h.core.generation(), before, 'a never-published target does not bump the surface generation')
   assert.equal(h.countRefs('session-b'), 0, 'the acquired target is released exactly once')
+  assert.equal(h.calls.releaseUnpublished, 1,
+    'the production transition uses the backend-owned unpublished cleanup, not ordinary retirement')
 })
 
 test('an archived Direct target is refused BEFORE the navigation stop', async () => {

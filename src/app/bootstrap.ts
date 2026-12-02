@@ -1953,6 +1953,8 @@ export function applyRunnerWithRuntime(
     // lifecycle await. Once resume resolves, its creation-only signal no
     // longer owns the returned handle (DSH contract).
     let resumeResolved = false
+    /** The recorded preset of the Session the publication actually committed. */
+    let publishedPreset: string | undefined
     if (startupResumeSessionId !== undefined) {
       // SB-3: never race the first guarded open against the archive proof.
       // A Direct baseline is already synchronously queued in the root
@@ -1975,22 +1977,6 @@ export function applyRunnerWithRuntime(
         diag.dispose()
         settleSurfaceCancelled('archive admission')
         return
-      }
-      /**
-       * SB-3: the canonical-startup archive admission. The OPEN OPERATION's own
-       * currentness read is consumed before the startup preset write and again
-       * immediately before the real owner publication. A newer archived fact
-       * refuses the resume with ZERO further dispatch, releases the acquired
-       * owner through the owner-specific path, and leaves the surface
-       * sessionless with the truthful failure.
-       */
-      const refuseStaleArchiveResume = async (): Promise<boolean> => {
-        if (handle === undefined || handle.archiveCurrent === undefined || handle.archiveCurrent()) return false
-        const refused = handle
-        handle = undefined
-        resumeFailure = `session ${startupResumeSessionId} is archived or its archive state changed; unarchive it before opening`
-        await sessionRuntime.releaseUnpublishedOwner(refused)
-        return true
       }
       // The explicit-resume path is the ONLY pre-mount wait worth
       // explaining: deferred / sessionless starts have nothing to resume.
@@ -2028,21 +2014,27 @@ export function applyRunnerWithRuntime(
         // preset applies through `PresetCatalog.selectSessionPreset` while
         // the session is blank (M3-4 PR5 §3.5; the Host owns the
         // `agent-preset/locked` refusal for a started Session).
-        const archiveStaleBeforePreset = await refuseStaleArchiveResume()
-        const resumedDirectAgent = archiveStaleBeforePreset || handle === undefined
+        // SB-3 §2.7: the startup preset is a NEW write. Its admission is
+        // decided on THIS synchronous stack — a KNOWN-current root plus the
+        // open's own currentness read; an unknown root is NOT admitted here
+        // (the open's bounded proof covers the open, not a new write). No
+        // await separates this decision from the preset dispatch below.
+        const startupArchiveState = handle === undefined
+          ? undefined
+          : workspaceArchive.archiveState(String(startupResumeSessionId))
+        const presetArchiveAdmitted = handle !== undefined
+          && startupArchiveState === 'current'
+          && (handle.archiveCurrent === undefined || handle.archiveCurrent())
+        const resumedDirectAgent = handle === undefined
           ? undefined
           : handle.direct === undefined ? undefined : (handle.direct.agent as Agent | undefined)
         if (resumedDirectAgent !== undefined) {
           const recorded = sessionPresetOf(ctx, resumedDirectAgent.session)
-          diag.info('resume ok', {
-            session: startupResumeSessionId,
-            seq: Number(resumedDirectAgent.session.seq),
-            preset: recorded ?? 'default',
-          })
+          publishedPreset = recorded ?? 'default'
           // A launch-time preset may still apply while the session is blank;
           // the Host owns the blank check and refuses a started Session with
-          // `agent-preset/locked`.
-          if (launchPreset !== undefined && launchPreset !== recorded) {
+          // `agent-preset/locked`. An archive-refused preset dispatches nothing.
+          if (launchPreset !== undefined && launchPreset !== recorded && presetArchiveAdmitted) {
             try {
               await selectBlankSessionPreset(ctx, resumedDirectAgent, launchPreset)
             } catch (error) {
@@ -2067,7 +2059,8 @@ export function applyRunnerWithRuntime(
           // refusal; a started Session keeps its recorded preset and warns.
           const sessionIdText = String(startupResumeSessionId)
           const recorded = backend.sessionReader.sessionStatus(sessionIdText)?.preset
-          if (launchPreset !== undefined && launchPreset !== recorded) {
+          publishedPreset = recorded ?? 'default'
+          if (launchPreset !== undefined && launchPreset !== recorded && presetArchiveAdmitted) {
             const outcome = await backend.catalog.presets.selectSessionPreset(
               sessionIdText,
               launchPreset,
@@ -2159,11 +2152,19 @@ export function applyRunnerWithRuntime(
     // owner publication, after every startup preset write settled. A newer
     // archived fact refuses the publication; a preset write that already ran
     // keeps its real settlement and is never replayed.
+    let resumePublicationRefused = false
     if (handle !== undefined && handle.archiveCurrent !== undefined && !handle.archiveCurrent()) {
       const refused = handle
       handle = undefined
+      resumePublicationRefused = true
       resumeFailure = `session ${startupResumeSessionId} is archived or its archive state changed; unarchive it before opening`
       await sessionRuntime.releaseUnpublishedOwner(refused)
+      // The owner was never published: a lookup launch keeps its ONE manual
+      // Browser recovery entry (the same settlement as a failed open), while
+      // `-c` never retries another historical row.
+      if (sessionLaunch?.kind === 'lookup') {
+        startupSessionBrowserRequest = { initialQuery: sessionLaunch.query, directMatch: false }
+      }
     }
     // The startup-resume publication ORDER is fixed by `runResumeCommit`
     // (A2 plan §4D) inside the runtime: publish owner → completion → pre-mount
@@ -2186,6 +2187,12 @@ export function applyRunnerWithRuntime(
       signal: lifecycleController.signal,
     })
     if (resumeQuiesce !== undefined) await resumeQuiesce
+    if (!resumePublicationRefused && handle !== undefined) {
+      diag.info('resume ok', {
+        session: startupResumeSessionId,
+        preset: publishedPreset ?? 'default',
+      })
+    }
     // Surface catalog resolution BEFORE the TUI mounts (the ready barrier):
     // a resumed agent prefetches its effective catalog (a live read emits no
     // session events); the deferred start reads the cold HUMAN SKILL catalog

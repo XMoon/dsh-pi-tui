@@ -779,7 +779,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       if (this.archiveRevision === undefined) return true
       return this.archiveRevision() === boundedProof.revision
     }
-    const refuseArchiveNow = (openedOnce: boolean): OpenResult | undefined => {
+    const refuseArchiveBeforeRetain = (): OpenResult | undefined => {
       if (isAborted(request.signal)) return { ownership: 'current', outcome: { kind: 'cancelled' } }
       if (!Object.is(captured, this.generation.getSnapshot())) {
         return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
@@ -790,7 +790,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
         ownership: 'current',
         outcome: {
           kind: 'unavailable',
-          message: archiveOpenRefusal(request.sessionId, state === 'archived' ? 'archived' : 'unknown', openedOnce),
+          message: archiveOpenRefusal(request.sessionId, state === 'archived' ? 'archived' : 'unknown', false),
         },
       }
     }
@@ -811,7 +811,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // The SAME operation-local proof is consumed immediately before the
     // irreversible retain: a root fact observed while the bounded read was in
     // flight refuses with zero acquisition.
-    const refusedBeforeRetain = refuseArchiveNow(false)
+    const refusedBeforeRetain = refuseArchiveBeforeRetain()
     if (refusedBeforeRetain !== undefined) return refusedBeforeRetain
     // published acquisition IS `retain`: it materializes the exact generation
     // (and starts its initial history open) without moving any Client-global
@@ -918,11 +918,31 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       boundedProof = after.proof
     }
     // Final opened cut: consume the SAME proof after the last acquire await and
-    // before the opened result is handed to the caller's publication.
-    const refusedAfterReady = refuseArchiveNow(true)
-    if (refusedAfterReady !== undefined) {
+    // before the opened result is handed to the caller's publication. A lost
+    // generation/abort keeps the EXISTING opened-indeterminate classification
+    // (the official open may already have reached `open`); only an observed
+    // archive fact is a definite refusal.
+    if (isAborted(request.signal) || !Object.is(captured, this.generation.getSnapshot())) {
+      const stateAtLoss = owner.openState()
       owner.release()
-      return refusedAfterReady
+      if (stateAtLoss.openState === 'open') {
+        return {
+          ownership: 'superseded',
+          outcome: { kind: 'opened', handle: { session: { id: request.sessionId } } },
+        }
+      }
+      return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
+    }
+    if (!archiveCurrent()) {
+      owner.release()
+      const state = this.archiveEligibility(request.sessionId)
+      return {
+        ownership: 'current',
+        outcome: {
+          kind: 'unavailable',
+          message: archiveOpenRefusal(request.sessionId, state === 'archived' ? 'archived' : 'unknown', true),
+        },
+      }
     }
     const opened = owner.openState()
     if (opened.openState !== 'open') {

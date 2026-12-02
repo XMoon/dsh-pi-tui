@@ -835,15 +835,19 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
             && acquiredArchiveCurrent !== undefined
             && !acquiredArchiveCurrent()) {
             if (nextOwner !== oldOwner) {
-              preCommitRelease = deps.retirement.retire(nextOwner, 'transition').then(report => {
-                for (const failure of report.failures) {
+              // The backend-owned unpublished cleanup: Direct parks the
+              // claimed/resumed handle in its owner pool, Remote releases the
+              // exact retained reference once. Never the ordinary transition
+              // retirement (which would Stop/dispose a not-yet-current owner).
+              preCommitRelease = releaseUnpublishedOwner(nextHandle).then(
+                () => {},
+                (error) => {
                   deps.diag.error('archived target pre-commit release failed', {
                     session: nextHandle.session.id,
-                    phase: failure.phase,
-                    error: failure.error,
+                    error: safeErrorMessage(error),
                   })
-                }
-              })
+                },
+              )
             }
             throw new LifecycleError('unavailable', 'current',
               `session "${steps.target.id}" is archived or its archive state is unknown; it was not opened`,

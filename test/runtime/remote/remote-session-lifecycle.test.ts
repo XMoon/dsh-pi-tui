@@ -1290,11 +1290,12 @@ test('an unknown root keeps the bounded proof valid only on its own generation',
 test('a root archived fact observed during the bounded pre-proof refuses with ZERO retain', async () => {
   const h = harness()
   h.setCatalogued('session-a', true)
-  let calls = 0
-  // The pre-check sees the unproven root; the bounded read returns current, but
-  // the root observes the archived fact before the proof is consumed.
-  h.setArchiveState(() => (++calls === 1 ? 'unknown' : 'archived'))
+  h.setArchiveState(() => 'unknown')
+  // The controlled follow delivers its current baseline, then the root observes
+  // the archived fact before the proof is consumed (a real state change at the
+  // bounded-read completion, not a getter call-count switch).
   h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: [] } }])
+  h.setFollowHook(() => { h.setArchiveState(() => 'archived') })
   const result = await h.lifecycle.open({ sessionId: 'session-a' })
   assert.equal(result.outcome.kind, 'unavailable')
   assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
