@@ -2652,8 +2652,12 @@ try {
   if (at === 'acp-bound-before-ready' || at === 'acp-carrier-live') {
     const notedReceipt = await waitUntil(() => {
       const current = latestProcessReceipt(tmpBase, runId)
-      return processNote(current, 'process-probe-hold', at) !== undefined ? current : undefined
-    }, `${String(at)} terminal checkpoint note`, 30_000)
+      if (processNote(current, 'process-probe-hold', at) === undefined) return undefined
+      const events = (current.notes ?? []).map(entry => entry?.event)
+      if (!events.includes('acp-endpoint-reclaimed')) return undefined
+      if (at === 'acp-carrier-live' && !events.includes('acp-carriers-closed')) return undefined
+      return current
+    }, `${String(at)} terminal checkpoint and cleanup notes`, 30_000)
     const note = processNote(notedReceipt, 'process-probe-hold', at)
     const detail = note?.detail
     if (detail === undefined) fail(`${at}: the checkpoint detail disappeared from the terminal receipt`)
