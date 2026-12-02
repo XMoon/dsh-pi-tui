@@ -48,6 +48,9 @@ function harness() {
   const counts = new Map<string, number>()
   const blankBits = new Map<string, boolean>()
   let generation: { id: number } | undefined = { id: 1 }
+  // The root observation's accepted-view revision; a bounded archive proof is
+  // valid only while it is unchanged.
+  let archiveRevision = 0
   let createResult: string | undefined
   let createError: unknown
   let createHook: (() => void) | undefined
@@ -203,7 +206,7 @@ function harness() {
   const lifecycle = new RemoteSessionLifecycle(sessions, {
     getSnapshot: () => generation,
     subscribe: () => () => {},
-  }, workspace, sessionList, sessionId => archiveState(sessionId))
+  }, workspace, sessionList, sessionId => archiveState(sessionId), () => archiveRevision)
   return {
     lifecycle,
     calls,
@@ -236,7 +239,11 @@ function harness() {
     setWorkspaceCreateFailure: (error: unknown) => { workspaceCreateFailure = error },
     setWorkspaceCreateHook: (hook: () => void) => { workspaceCreateHook = hook },
     setFollowFrames: (frames: typeof followFrames) => { followFrames = frames },
-    setArchiveState: (next: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility) => { archiveState = next },
+    setArchiveState: (next: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility) => {
+      archiveState = next
+      archiveRevision += 1
+    },
+    bumpArchiveRevision: () => { archiveRevision += 1 },
     setFollowFailure: (error: unknown) => { followFailure = error },
     setFollowHook: (hook: () => void) => { followHook = hook },
     setSessionListRows: (rows: RemoteSessionListRowLike[]) => { sessionListRows = rows },
@@ -1278,4 +1285,33 @@ test('an unknown root keeps the bounded proof valid only on its own generation',
   assert.equal(handle!.archiveCurrent!(), true, 'the SAME generation bounded read stands')
   h.setGeneration(2)
   assert.equal(handle!.archiveCurrent!(), false, 'a replaced generation invalidates the proof')
+})
+
+test('a root archived fact observed during the bounded pre-proof refuses with ZERO retain', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  let calls = 0
+  // The pre-check sees the unproven root; the bounded read returns current, but
+  // the root observes the archived fact before the proof is consumed.
+  h.setArchiveState(() => (++calls === 1 ? 'unknown' : 'archived'))
+  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: [] } }])
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
+  assert.deepEqual(h.calls.retains, [], 'the irreversible acquire never ran')
+  assert.equal(h.calls.follows, 1, 'the same bounded read is reused')
+})
+
+test('a bounded proof invalidated by a newer root revision no longer authorises the opened cut', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: [] } }])
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'opened')
+  const handle = result.outcome.kind === 'opened' ? result.outcome.handle : undefined
+  assert.equal(handle!.archiveCurrent!(), true, 'the same-revision proof stands')
+  h.bumpArchiveRevision()
+  assert.equal(handle!.archiveCurrent!(), false,
+    'a newer root revision supersedes the historical bounded proof even on the same generation')
 })

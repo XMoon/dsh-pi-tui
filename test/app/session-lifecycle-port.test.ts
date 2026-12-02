@@ -750,3 +750,28 @@ test('a Direct opened handle answers the archive final cut from the same live fa
   state = 'unknown'
   assert.equal(handle?.archiveCurrent?.(), false, 'Direct cannot prove unknown from a bounded read')
 })
+
+test('a parked Direct owner refused by the final archive cut returns to the pool without a Stop or dispose', async () => {
+  const claims: string[] = []
+  const parks: string[] = []
+  let disposes = 0
+  const parked = {
+    agent: { session: { id: 'session-old' } },
+    dispose: async () => { disposes += 1 },
+  }
+  const ownerPool = {
+    claim: (sessionId: string) => { claims.push(sessionId); return parked },
+    park: (handle: unknown) => { parks.push(String((handle as typeof parked).agent.session.id)) },
+  } as unknown as import('../../src/runtime/direct/session-lifecycle-direct.ts').DirectOwnerPoolLike
+  const lifecycle = new DirectSessionLifecycle(host({
+    create: async () => { throw new Error('open never creates') },
+    resume: async () => { throw new Error('a claimed parked owner is never resumed') },
+  }), compose(), ownerPool, () => 'current')
+  const result = await lifecycle.open(openRequest)
+  assert.equal(result.outcome.kind, 'opened')
+  const handle = result.outcome.kind === 'opened' ? result.outcome.handle : undefined
+  await lifecycle.releaseUnpublished!(handle!)
+  assert.deepEqual(claims, ['session-old'])
+  assert.deepEqual(parks, ['session-old'], 'the claimed owner returns to its pool')
+  assert.equal(disposes, 0, 'an unpublished owner is never stopped/disposed')
+})

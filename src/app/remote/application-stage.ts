@@ -92,6 +92,8 @@ export async function composeRemoteApplicationStage(input: {
   readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
   /** SB-3: the ONE process-lifetime archive fact, forwarded unchanged. */
   readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+  /** SB-3: the root observation revision an open's bounded proof binds to. */
+  readonly archiveRevision?: () => number
   readonly onQualification?: (record: Record<string, unknown>) => void
 }): Promise<ComposedRemoteApplicationStage> {
   let backendRuntime: RemoteBackendRuntime | undefined
@@ -127,6 +129,7 @@ export async function composeRemoteApplicationStage(input: {
       ...(input.surfaceRevision === undefined ? {} : { surfaceRevision: input.surfaceRevision }),
       ...(input.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: input.sessionBrowserStatus }),
       ...(input.archiveEligibility === undefined ? {} : { archiveEligibility: input.archiveEligibility }),
+      ...(input.archiveRevision === undefined ? {} : { archiveRevision: input.archiveRevision }),
       ...(input.onQualification === undefined ? {} : { onQualification: input.onQualification }),
     })
     // ONE owner registry shared by owners + retirement (never constructed

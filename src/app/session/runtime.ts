@@ -1619,6 +1619,12 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           if (nextOwner === undefined) {
             throw new Error(`forked session "${handle.session.id}" has no owned Session generation after adoption open`)
           }
+          // SB-3: the adoption open's own final archive cut. The published
+          // child identity stays; this Client never acquires/publishes it.
+          if (commitHandle.archiveCurrent !== undefined && !commitHandle.archiveCurrent()) {
+            await releaseUnpublishedOwner(commitHandle)
+            return
+          }
           // Re-check the fence AFTER the await: the navigation (or the runner
           // lifecycle) may have moved while the adoption retain was in flight.
           // Release the NEW owner exactly once and keep OLD current; the child
@@ -1958,6 +1964,15 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * a sessionless (deferred) startup therefore gains no microtask yield here.
    */
   const releaseUnpublishedOwner = async (handle: SessionHandle): Promise<void> => {
+    // The backend owns its acquisition policy: Direct parks the handle in its
+    // owner pool (never a Stop/dispose of a not-yet-current owner), Remote
+    // releases its exact retained reference once. The ordinary transition
+    // retirement is NOT an unpublished-cleanup substitute.
+    const release = deps.lifecycle.releaseUnpublished
+    if (release !== undefined) {
+      await release.call(deps.lifecycle, handle)
+      return
+    }
     const owner = deps.owners.fromHandle(handle)
     if (owner === undefined) return
     const report = await deps.retirement.retire(owner, 'transition')

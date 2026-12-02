@@ -223,6 +223,15 @@ export interface SessionLifecycle {
   create(request: CreateSessionRequest): Promise<CreateResult>
   open(request: OpenSessionRequest): Promise<OpenResult>
   fork(request: ForkSessionRequest): Promise<ForkResult>
+  /**
+   * SB-3: dispose of ONE owner acquired by an open that will never be
+   * published (the open operation's own final archive cut refused it). The
+   * adapter owns the backend's real policy — Direct parks the handle back in
+   * its owner pool (never a Stop/dispose of a not-yet-current owner), Remote
+   * releases its exact retained reference once. ABSENT falls back to the
+   * ordinary retirement only for fixtures without an ownership policy.
+   */
+  releaseUnpublished?(handle: SessionHandle): Promise<void>
 }
 
 /**

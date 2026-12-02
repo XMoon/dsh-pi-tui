@@ -1976,6 +1976,22 @@ export function applyRunnerWithRuntime(
         settleSurfaceCancelled('archive admission')
         return
       }
+      /**
+       * SB-3: the canonical-startup archive admission. The OPEN OPERATION's own
+       * currentness read is consumed before the startup preset write and again
+       * immediately before the real owner publication. A newer archived fact
+       * refuses the resume with ZERO further dispatch, releases the acquired
+       * owner through the owner-specific path, and leaves the surface
+       * sessionless with the truthful failure.
+       */
+      const refuseStaleArchiveResume = async (): Promise<boolean> => {
+        if (handle === undefined || handle.archiveCurrent === undefined || handle.archiveCurrent()) return false
+        const refused = handle
+        handle = undefined
+        resumeFailure = `session ${startupResumeSessionId} is archived or its archive state changed; unarchive it before opening`
+        await sessionRuntime.releaseUnpublishedOwner(refused)
+        return true
+      }
       // The explicit-resume path is the ONLY pre-mount wait worth
       // explaining: deferred / sessionless starts have nothing to resume.
       startupStatus.show('Resuming session…')
@@ -1995,16 +2011,6 @@ export function applyRunnerWithRuntime(
           sessionId: String(startupResumeSessionId),
           signal: lifecycleController.signal,
         }))
-        // SB-3: the OPEN OPERATION's own archive currentness read is the final
-        // canonical-startup cut. A newer archived fact refuses the resume and
-        // releases the acquired owner exactly once; the surface then starts
-        // sessionless with the truthful resume failure.
-        if (handle.archiveCurrent !== undefined && !handle.archiveCurrent()) {
-          const refused = handle
-          handle = undefined
-          await sessionRuntime.releaseUnpublishedOwner(refused)
-          throw new Error(`session ${startupResumeSessionId} is archived or its archive state changed; unarchive it before opening`)
-        }
         resumeResolved = true
         // Suspend the pre-mount status before ANY ordinary log output
         // (uniform rule): the status owns the current terminal line, and
@@ -2022,7 +2028,10 @@ export function applyRunnerWithRuntime(
         // preset applies through `PresetCatalog.selectSessionPreset` while
         // the session is blank (M3-4 PR5 §3.5; the Host owns the
         // `agent-preset/locked` refusal for a started Session).
-        const resumedDirectAgent = handle.direct === undefined ? undefined : (handle.direct.agent as Agent | undefined)
+        const archiveStaleBeforePreset = await refuseStaleArchiveResume()
+        const resumedDirectAgent = archiveStaleBeforePreset || handle === undefined
+          ? undefined
+          : handle.direct === undefined ? undefined : (handle.direct.agent as Agent | undefined)
         if (resumedDirectAgent !== undefined) {
           const recorded = sessionPresetOf(ctx, resumedDirectAgent.session)
           diag.info('resume ok', {
@@ -2049,7 +2058,7 @@ export function applyRunnerWithRuntime(
               }
             }
           }
-        } else {
+        } else if (handle !== undefined) {
           // Remote resume (M3-4 PR5 §3.5): the official `agentPreset`
           // projection is the recorded-preset authority. The launch-preset
           // write is expressed through the SAME semantic
@@ -2145,6 +2154,16 @@ export function applyRunnerWithRuntime(
       // Deferred session creation: without --session the TUI opens with NO
       // session at all — zero agent, zero log, zero persistence — and the
       // first user message creates it (see ensureSession below).
+    }
+    // SB-3: the TRUE final canonical-startup cut — immediately before the
+    // owner publication, after every startup preset write settled. A newer
+    // archived fact refuses the publication; a preset write that already ran
+    // keeps its real settlement and is never replayed.
+    if (handle !== undefined && handle.archiveCurrent !== undefined && !handle.archiveCurrent()) {
+      const refused = handle
+      handle = undefined
+      resumeFailure = `session ${startupResumeSessionId} is archived or its archive state changed; unarchive it before opening`
+      await sessionRuntime.releaseUnpublishedOwner(refused)
     }
     // The startup-resume publication ORDER is fixed by `runResumeCommit`
     // (A2 plan §4D) inside the runtime: publish owner → completion → pre-mount

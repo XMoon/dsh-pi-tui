@@ -55,7 +55,7 @@ import type {
   WorkspaceSelectionIntent,
   WorkspaceNewConversationCapture,
 } from '../session-lifecycle-port.ts'
-import { WorkspaceSelectionError } from '../session-lifecycle-port.ts'
+import { clientOwnerOf, WorkspaceSelectionError } from '../session-lifecycle-port.ts'
 import type { SessionArchiveEligibility } from '../session-workspace-facts-port.ts'
 import { createDiag } from '../process/diagnostics.ts'
 import { runDetached } from '../process/tasks.ts'
@@ -318,6 +318,10 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
   /** SB-3: the Client-root archive fact. The split Client always supplies it;
    *  an omitted capability admits (no archive feature exists without it). */
   private readonly archiveEligibility: (sessionId: string) => SessionArchiveEligibility
+  /** The root observation's accepted-view revision, when the composition can
+   *  provide it. A bounded archive proof is valid only while this revision is
+   *  unchanged (a newer root fact or an invalidation supersedes it). */
+  private readonly archiveRevision: (() => number) | undefined
   private readonly diag = createDiag()
   private readonly workspaceNewProofs = new WeakMap<WorkspaceNewConversationCapture, WorkspaceNewConversationProof>()
 
@@ -327,12 +331,14 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     workspace: RemoteWorkspaceNamespaceLike,
     sessionList: RemoteSessionListSourceLike,
     archiveEligibility?: (sessionId: string) => SessionArchiveEligibility,
+    archiveRevision?: () => number,
   ) {
     this.sessions = sessions
     this.generation = generation
     this.workspace = workspace
     this.sessionList = sessionList
     this.archiveEligibility = archiveEligibility ?? (() => 'current')
+    this.archiveRevision = archiveRevision
   }
 
   captureWorkspaceNewConversation(): WorkspaceNewConversationCapture | undefined {
@@ -757,16 +763,36 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // baseline read on the captured generation (never retaining the target).
     // Archived/unknown targets are refused with zero retain.
     // The bounded read that proved this exact target current on the captured
-    // generation (only an UNKNOWN root view needs one).
-    let boundedProof = false
+    // generation (only an UNKNOWN root view needs one). The proof records the
+    // root revision it was made against: a newer root fact or an invalidation
+    // supersedes it, so a historical success is never re-authorised.
+    let boundedProof: { readonly revision: number | undefined } | undefined
     const archiveCurrent = (): boolean => {
       if (isAborted(request.signal) || !Object.is(captured, this.generation.getSnapshot())) return false
       const state = this.archiveEligibility(request.sessionId)
       if (state === 'current') return true
       if (state === 'archived') return false
       // A still-unknown root is admissible only on the SAME transport
-      // generation whose bounded read proved this exact target current.
-      return boundedProof
+      // generation whose bounded read proved this exact target current AND
+      // whose observed root revision has not moved since that proof.
+      if (boundedProof === undefined) return false
+      if (this.archiveRevision === undefined) return true
+      return this.archiveRevision() === boundedProof.revision
+    }
+    const refuseArchiveNow = (openedOnce: boolean): OpenResult | undefined => {
+      if (isAborted(request.signal)) return { ownership: 'current', outcome: { kind: 'cancelled' } }
+      if (!Object.is(captured, this.generation.getSnapshot())) {
+        return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
+      }
+      if (archiveCurrent()) return undefined
+      const state = this.archiveEligibility(request.sessionId)
+      return {
+        ownership: 'current',
+        outcome: {
+          kind: 'unavailable',
+          message: archiveOpenRefusal(request.sessionId, state === 'archived' ? 'archived' : 'unknown', openedOnce),
+        },
+      }
     }
     const knownBefore = this.archiveEligibility(request.sessionId)
     if (knownBefore !== 'unknown') {
@@ -780,8 +806,13 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       if (before.kind !== 'current') {
         return { ownership: 'current', outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, before.kind, false) } }
       }
-      boundedProof = true
+      boundedProof = before.proof
     }
+    // The SAME operation-local proof is consumed immediately before the
+    // irreversible retain: a root fact observed while the bounded read was in
+    // flight refuses with zero acquisition.
+    const refusedBeforeRetain = refuseArchiveNow(false)
+    if (refusedBeforeRetain !== undefined) return refusedBeforeRetain
     // published acquisition IS `retain`: it materializes the exact generation
     // (and starts its initial history open) without moving any Client-global
     // selection. An unknown identity throws instead of silently succeeding.
@@ -884,7 +915,14 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
         owner.release()
         return { ownership: 'current', outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, after.kind, true) } }
       }
-      boundedProof = true
+      boundedProof = after.proof
+    }
+    // Final opened cut: consume the SAME proof after the last acquire await and
+    // before the opened result is handed to the caller's publication.
+    const refusedAfterReady = refuseArchiveNow(true)
+    if (refusedAfterReady !== undefined) {
+      owner.release()
+      return refusedAfterReady
     }
     const opened = owner.openState()
     if (opened.openState !== 'open') {
@@ -918,13 +956,28 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     sessionId: string,
     signal: AbortSignal | undefined,
   ): Promise<
-    | { readonly kind: SessionArchiveEligibility }
+    | {
+      readonly kind: SessionArchiveEligibility
+      /** The root revision the bounded read proved against (present only for
+       *  an accepted current proof on a still-unknown root). */
+      readonly proof?: { readonly revision: number | undefined }
+    }
     | { readonly kind: 'cancelled' }
     | { readonly kind: 'superseded' }
   > {
+    const revisionAtStart = this.archiveRevision?.()
     try {
       const baseline = await this.readWorkspaceBaseline(captured, signal, undefined, true)
-      return { kind: baseline.archivedSessionIds.includes(sessionId) ? 'archived' : 'current' }
+      const read = baseline.archivedSessionIds.includes(sessionId) ? 'archived' : 'current'
+      // A root fact observed while the read was in flight WINS over the
+      // historical read; only a still-unknown root at the SAME revision lets
+      // the bounded result stand.
+      const observed = this.archiveEligibility(sessionId)
+      if (observed !== 'unknown') return { kind: observed }
+      if (this.archiveRevision !== undefined && this.archiveRevision() !== revisionAtStart) {
+        return { kind: 'unknown' }
+      }
+      return { kind: read, proof: { revision: revisionAtStart } }
     } catch {
       // The bounded read itself is the proof attempt. Its failure does not
       // decide cancellation/ownership: the official generation and the caller
@@ -933,6 +986,15 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       if (!Object.is(captured, this.generation.getSnapshot())) return { kind: 'superseded' }
       return { kind: 'unknown' }
     }
+  }
+
+  /**
+   * SB-3: release the EXACT retained reference of an open the application's
+   * final archive cut refused. The Host keeps the Session; this Client only
+   * drops its own reference, once.
+   */
+  async releaseUnpublished(handle: SessionHandle): Promise<void> {
+    clientOwnerOf(handle)?.release()
   }
 
   async fork(request: ForkSessionRequest): Promise<ForkResult> {

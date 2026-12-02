@@ -81,6 +81,8 @@ export interface SplitRemoteApplicationRuntimeOptions {
   readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
   /** SB-3: the ONE Client-root archive fact for the open admission. */
   readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+  /** SB-3: the root observation revision an open's bounded proof binds to. */
+  readonly archiveRevision?: () => number
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
 }
@@ -114,6 +116,7 @@ export async function createRemoteApplicationRuntimeFromClient(
     ...(options.surfaceRevision === undefined ? {} : { surfaceRevision: options.surfaceRevision }),
     ...(options.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: options.sessionBrowserStatus }),
     ...(options.archiveEligibility === undefined ? {} : { archiveEligibility: options.archiveEligibility }),
+    ...(options.archiveRevision === undefined ? {} : { archiveRevision: options.archiveRevision }),
     ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
   })
   let transportDisposed = false

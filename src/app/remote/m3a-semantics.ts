@@ -160,6 +160,8 @@ export interface RemoteM3ASemanticsOptions {
   /** SB-3: the Client-root archive fact for the open admission (late-bound by
    *  the Client composition; absent only in fixtures without an archive view). */
   readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+  /** SB-3: the root observation revision the open's bounded proof binds to. */
+  readonly archiveRevision?: () => number
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
 }
@@ -380,6 +382,7 @@ export function createRemoteM3ASemantics(
       remote.workspace,
       remote.session,
       options.archiveEligibility,
+      options.archiveRevision,
     ),
     subagent: new RemoteSubagentPort(remote.subagents, options.archiveEligibility),
     catalog: {

@@ -947,6 +947,7 @@ async function startSurfaceLocalClient(
       // revision's assembled backend right after this call. No open runs
       // before that assignment.
       archiveEligibility: (sessionId: string) => workspaceArchive?.archiveState(sessionId) ?? 'unknown',
+      archiveRevision: () => workspaceArchive?.revision() ?? 0,
       ...(composition.onQualification === undefined ? {} : { onQualification: composition.onQualification }),
       ...(signal === undefined ? {} : { signal }),
       ...(promptSerializer === undefined ? {} : { promptSerializer }),
