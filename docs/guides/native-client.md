@@ -78,6 +78,7 @@ unsubscribe = session.subscribe(result => {
       break
   }
 })
+let observedRequestId: string | undefined
 const accepted = await session.prompt({
   content: [
     { type: 'text', text: 'Inspect this image' },
@@ -85,8 +86,13 @@ const accepted = await session.prompt({
   ],
   mode: 'queue',
   signal,
+  onRequestId: requestId => {
+    // The official id is visible before dispatch; this is not an acceptance ACK.
+    observedRequestId = requestId
+  },
 })
 if (accepted.kind !== 'accepted') throw new Error(accepted.message)
+if (accepted.requestId !== observedRequestId) throw new Error('the official request id changed')
 await session.close()
 await client.close()
 ```
@@ -137,6 +143,31 @@ late result. Cancelling a read never cancels or stops the Agent.
 Host upload/receipt path inside the same authorized request; there is no public
 generic upload-receipt maker. Attachment reads accept only references from the
 current Host Session's native content.
+
+`prompt` also accepts an optional synchronous `onRequestId(requestId)` callback.
+It is called once after the official submission is minted and any staging has
+completed, immediately before the business prompt is dispatched. The id is the
+same official `requestId` carried by an `accepted` or `unknown` result, so a
+caller can correlate live events, later acknowledgement/unknown outcomes, and
+`client.resolvePrompt` without inventing an id. It is not an acceptance ACK and
+does not prove that a Turn started. If the callback throws, or a close,
+generation change or abort happens between mint and dispatch, the typed
+pre-dispatch result may still carry that `requestId` and the prompt is not sent.
+An async callback return value is not awaited and cannot gate dispatch; do not
+wait inside the callback for the close or any later settlement.
+
+Ordinary prompt files may be uploaded before `onRequestId` is called. A
+`not-dispatched` result means the business prompt was not sent; it does not mean
+that no Host staging IO happened. Unconsumed receipts and stored bytes follow the
+official Host Session/storage lifecycle, and this API makes no promise of
+immediate physical deletion.
+
+A known native child Session uses the official child text/image/cancel route.
+`prompt` refuses an input containing a file part for a known child before any
+upload or business dispatch (`NATIVE_PROMPT_SUBAGENT_FILE_UNSUPPORTED`). Child
+`resolvePrompt` stays unsupported while the ordinary resolver below is
+unchanged. `cancel()` remains an official admission only: it is not proof that a
+Turn stopped, and the SDK never starts, resumes or resends child work.
 
 `client.resolvePrompt(sessionId, requestId, { maxMessages?, pageLimit?, signal? })`
 is the read-only reconciliation path for an ordinary root Session. It does not

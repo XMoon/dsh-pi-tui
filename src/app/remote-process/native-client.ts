@@ -211,7 +211,7 @@ export type NativePromptFailure =
 export type NativePromptResult =
   | { readonly kind: 'accepted'; readonly requestId: string }
   | ({ readonly kind: 'unknown'; readonly requestId: string } & NativeFailure)
-  | NativePromptFailure
+  | (NativePromptFailure & { readonly requestId?: string })
 
 type NativeAdmissionFailure =
   | NativeNotDispatchedFailure
@@ -245,7 +245,7 @@ export type NativePromptResolution =
 export type NativePromptResolutionResult =
   | { readonly kind: 'accepted'; readonly requestId: string; readonly value: NativePromptResolution }
   | ({ readonly kind: 'unknown'; readonly requestId: string } & NativeFailure)
-  | Exclude<NativePromptResult, { readonly kind: 'accepted' | 'unknown' }>
+  | NativePromptFailure
 
 export interface NativeDarwinKernelIdentity {
   readonly platform: 'darwin'
@@ -605,6 +605,11 @@ export interface NativePromptInput {
   readonly content: readonly NativePromptPart[]
   readonly mode?: 'queue' | 'steer'
   readonly signal?: AbortSignal
+  /**
+   * Synchronous observation of the official request id after the submission is
+   * minted and before the business prompt is dispatched. Not an acceptance ACK.
+   */
+  readonly onRequestId?: (requestId: string) => void
 }
 
 export type NativeQueueAction =
@@ -2211,6 +2216,15 @@ class OwnedNativeSession implements NativeSession {
     return { signal: this.signal(signal), generation: currentGeneration(this.state) }
   }
 
+  /**
+   * The handle's opening address or the current official Session manager knows
+   * this Session as a native child. No Host query or mode guess is involved.
+   */
+  private isKnownNativeChild(): boolean {
+    return this.historyAddress.kind === 'subagent'
+      || this.state.sessions.subagentAddress(this.sessionId as SessionId) !== undefined
+  }
+
   private projection(key: string): unknown {
     return this.binding.session.projections.faceOf(key).getSnapshot()
   }
@@ -2352,10 +2366,21 @@ class OwnedNativeSession implements NativeSession {
     }
     const mode = input.mode ?? 'queue'
     if (mode !== 'queue' && mode !== 'steer') throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'prompt mode is invalid')
+    const onRequestId = input.onRequestId
+    if (onRequestId !== undefined && typeof onRequestId !== 'function') {
+      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'onRequestId must be a function')
+    }
     const admission = this.admission(input.signal)
     if ('kind' in admission) return asPromptFailure(admission)
     const signal = admission.signal
-    return await this.track((async (): Promise<NativePromptResult> => {
+    // Register the operation before the body runs: a synchronous callback may
+    // close this handle (or the whole root), and that close must be able to
+    // see and drain this operation. The microtask is ownership ordering, not a
+    // business terminal signal.
+    return await this.track(Promise.resolve().then(async (): Promise<NativePromptResult> => {
+      const interruptedAtStart = this.recheck(admission.generation)
+      if (interruptedAtStart !== undefined) return asPromptFailure(interruptedAtStart)
+      if (signal.aborted) return asPromptFailure(notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.'))
       const content: Array<
         | { readonly type: 'text'; readonly text: string }
         | { readonly type: 'image'; readonly mediaType: NativeImageAttachmentRef['mediaType']; readonly data: string; readonly name?: string }
@@ -2402,6 +2427,14 @@ class OwnedNativeSession implements NativeSession {
             default:
               throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'prompt part type is invalid')
           }
+        }
+        // A known native child has no official file delivery route. Refuse the
+        // whole ordered input before any staging or business dispatch.
+        if (this.isKnownNativeChild() && input.content.some(part => part.type === 'file')) {
+          return asPromptFailure(unsupportedResult(
+            'NATIVE_PROMPT_SUBAGENT_FILE_UNSUPPORTED',
+            'Native prompt file attachments are not supported for a native child Session.',
+          ))
         }
         for (const part of input.content) {
           switch (part.type) {
@@ -2462,6 +2495,24 @@ class OwnedNativeSession implements NativeSession {
       })
       let dispatched = false
       try {
+        let callbackFailed = false
+        try { onRequestId?.(submission.requestId) } catch { callbackFailed = true }
+        const interruptedAfterCallback = this.recheck(admission.generation)
+        if (interruptedAfterCallback !== undefined) {
+          return { ...interruptedAfterCallback, requestId: submission.requestId }
+        }
+        if (signal.aborted) {
+          return {
+            ...notDispatchedResult('NATIVE_OPERATION_CANCELLED', 'The operation was cancelled before dispatch.'),
+            requestId: submission.requestId,
+          }
+        }
+        if (callbackFailed) {
+          return {
+            ...notDispatchedResult('NATIVE_PROMPT_NOT_DISPATCHED', 'The prompt was not dispatched because onRequestId threw.'),
+            requestId: submission.requestId,
+          }
+        }
         dispatched = true
         const result = await this.binding.session.prompt(content, mode, signal, submission.requestId)
         if (accepted) return { kind: 'accepted', requestId: submission.requestId }
@@ -2474,7 +2525,12 @@ class OwnedNativeSession implements NativeSession {
         }
       } catch (error) {
         if (accepted) return { kind: 'accepted', requestId: submission.requestId }
-        if (!dispatched) return asPromptFailure(notDispatchedResult('NATIVE_PROMPT_NOT_DISPATCHED', 'The prompt was not dispatched.'))
+        if (!dispatched) {
+          return {
+            ...notDispatchedResult('NATIVE_PROMPT_NOT_DISPATCHED', 'The prompt was not dispatched.'),
+            requestId: submission.requestId,
+          }
+        }
         return {
           kind: 'unknown',
           ...failureOf(error, 'NATIVE_PROMPT_OUTCOME_UNKNOWN', 'The prompt outcome could not be determined.', false),
@@ -2483,7 +2539,7 @@ class OwnedNativeSession implements NativeSession {
       } finally {
         if (!dispatched) submission.abandon()
       }
-    })())
+    }))
   }
 
   async cancel(): Promise<NativeAdmissionResult<undefined>> {
