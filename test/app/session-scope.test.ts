@@ -261,7 +261,7 @@ test('a scope-bound WRITE refuses a stale scope before dispatching (never retarg
   assert.deepEqual(await facts.setSessionApprovalPolicy(scope!, 'never'),
     { ownership: 'superseded', outcome: undefined },
     'a stale write must refuse before dispatch, not target the replacement owner')
-  assert.deepEqual(await facts.applyPermissionPreset(scope!, 'danger-full-access'), { ownership: 'refused' },
+  assert.deepEqual(await facts.applyPermissionPreset(scope!, 'danger-full-access'), { ownership: 'refused', reason: 'stale' },
     'a stale async write must refuse BEFORE dispatching (nothing ran)')
 })
 

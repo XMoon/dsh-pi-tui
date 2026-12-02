@@ -110,7 +110,7 @@ test('an archived child or its real ancestor is rejected before the official pro
       { parentSessionId: 'parent-1', childSessionId: 'child-1', delivery: 'queue', content: [{ type: 'text', text: 'hello' }] },
       context(),
     )
-    assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'archived' } }, `${archived} archived`)
+    assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'archived', reason: 'archived' } }, `${archived} archived`)
     assert.deepEqual(h.promptCalls, [], 'nothing reaches the official child inbox')
   }
   const unknown = harness(() => 'unknown')
@@ -119,8 +119,8 @@ test('an archived child or its real ancestor is rejected before the official pro
       { parentSessionId: 'parent-1', childSessionId: 'child-1', delivery: 'queue', content: [{ type: 'text', text: 'hello' }] },
       context(),
     ),
-    { kind: 'rejected', reason: { kind: 'archived' } },
-    'an unprovable archive state fails closed too',
+    { kind: 'rejected', reason: { kind: 'archived', reason: 'unknown' } },
+    'an unprovable archive state fails closed too, carrying its REAL reason',
   )
   const current = harness(() => 'current')
   assert.equal((await current.port.prompt(

@@ -887,6 +887,47 @@ test('a Remote fork adopts the published child through exactly one open and rele
   assert.ok(h.events.includes(`init:${h.core.currentSessionId()!}`), 'the child surface init ran')
 })
 
+test('an archived/unknown fork source is refused BEFORE the epoch claim, source pin and Host fork', async () => {
+  let archive: 'current' | 'archived' | 'unknown' = 'archived'
+  const h = harness({ archive: () => archive })
+  h.publishRetained('session-a')
+  const epochBefore = h.core.navigationEpoch()
+  const originalPin = h.core.beginForkSourcePin
+  let pins = 0
+  // The REAL ownership core is observed (not replaced): a fork-source pin is
+  // the retirement-visible commitment this admission must not acquire.
+  h.core.beginForkSourcePin = (sessionId) => {
+    pins += 1
+    return originalPin.call(h.core, sessionId)
+  }
+  const archived = await h.runtime.forkSession('session-a')
+  assert.equal(archived.kind, 'error')
+  if (archived.kind === 'error') {
+    assert.equal(archived.reason, 'archive-refused')
+    assert.match(archived.text, /Session archived — resolve or unarchive/u)
+  }
+  assert.equal(h.calls.forks, 0, 'an archived source admits zero Host fork dispatch')
+  assert.equal(h.core.navigationEpoch(), epochBefore, 'no operation epoch was consumed')
+  assert.equal(pins, 0, 'no fork-source pin was acquired')
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the source stays current')
+  archive = 'unknown'
+  const unknown = await h.runtime.forkSession('session-a')
+  assert.equal(unknown.kind, 'error')
+  if (unknown.kind === 'error') {
+    assert.equal(unknown.reason, 'archive-refused')
+    assert.match(unknown.text, /archive state is unknown/u)
+  }
+  assert.equal(h.calls.forks, 0, 'an unprovable source admits zero Host fork dispatch')
+  assert.equal(h.core.navigationEpoch(), epochBefore, 'an unprovable source consumes no epoch')
+  assert.equal(pins, 0, 'an unprovable source acquires no pin')
+  archive = 'current'
+  const accepted = await h.runtime.forkSession('session-a')
+  assert.equal(accepted.kind, 'success', 'unarchive restores the ordinary fork path')
+  assert.equal(h.calls.forks, 1, 'the unarchived source forks exactly once')
+  assert.ok(h.core.navigationEpoch() > epochBefore, 'the admitted fork claims its epoch')
+  assert.equal(pins, 1, 'the admitted fork pins the source exactly once')
+})
+
 test('a THROWING drop seam fails the adoption pre-publication — source/draft stand', async () => {
   // The fork-adoption sibling of the ordinary-switch atomicity probe: the
   // drop rides the adoption's publication seam too, so a synchronous throw
