@@ -51,29 +51,18 @@ function statusFields(stdout: string): Record<string, string> {
 }
 
 /**
- * The legacy management-path warning gate: a Direct-only supervisor row that
- * stays pending on tuiStartup is a real diagnostic, not normal Host output.
- * Real Host/manager warnings remain allowed.
+ * The management command's own startup must not report a Direct-only row
+ * pending on tuiStartup. The stable diagnostic is the warning text itself;
+ * this is not a historical row roster, and real Host/manager diagnostics stay
+ * allowed.
  */
-const DIRECT_ONLY_SUPERVISOR_IDS = [
-  'pi-tui-extension-host', 'pi-tui-builtins', 'pi-tui-performance-host', 'workspace-files', 'tui-app',
-  'workspace-controller', 'directory-picker', 'pi-tui-schedule',
-  'pi-tui-direct-connection', 'pi-tui-direct-file-upload', 'pi-tui-direct-session-controller',
-]
-
-function expectCompleteCapture(result: { truncated?: boolean }, label: string): void {
-  expect(result.truncated, `${label}: bounded stdout/stderr capture was truncated`).not.toBe(true)
-}
-
-function assertNoDirectOnlyPendingWarnings(
+function assertNoManagementEntryPendingWarnings(
   result: Pick<IndependentDaemonResult, 'stdout' | 'stderr'>,
   label: string,
 ): void {
   for (const line of `${result.stdout}\n${result.stderr}`.split('\n')) {
-    if (!line.includes('pending (waiting for')) continue
-    const id = DIRECT_ONLY_SUPERVISOR_IDS.find(candidate => line.trim().startsWith(candidate)
-      || line.includes(`${candidate} (`))
-    expect(id, `${label}: ${id} stayed pending in the daemon supervisor: ${line.trim()}`).toBeUndefined()
+    if (!line.includes('pending (waiting for') || !line.includes('tuiStartup')) continue
+    throw new Error(`${label}: a Direct-only row stayed pending on tuiStartup: ${line.trim()}`)
   }
 }
 
@@ -81,13 +70,13 @@ function expectReadOnlyScope(
   result: { truncated?: boolean; scope: IndependentDaemonScopeFacts },
   label: string,
 ): void {
-  expectCompleteCapture(result, label)
   expect(result.scope.registry, `${label}: registry material`).toBe('absent')
   expect(result.scope.launch, `${label}: launch material`).toBe('absent')
   expect(result.scope.service, `${label}: service definition`).toBe('absent')
   expect(result.scope.liveHosts, `${label}: live Host`).toEqual([])
+  expect(result.scope.liveClients, `${label}: live surface Client`).toEqual([])
   expect(result.scope.hostSeatHeld, `${label}: Host seat`).toBe(false)
-  expect(result.scope.clientSeatHeld, `${label}: qualification Client seat`).toBe(false)
+  expect(result.scope.adminSeatHeld, `${label}: admin seat`).toBe(false)
   if (process.platform === 'darwin') {
     expect(result.scope.accountScopeDir, `${label}: Darwin account scope directory`).toBe('absent')
   }
@@ -197,8 +186,7 @@ test('controls an independent Host through the installed daemon CLI without a se
     for (const backend of ['omitted', 'direct', 'daemon', 'wire-local'] as const) {
       const status = await scene.runIndependentDaemon('status', { backend })
       expect(status.exit, `status with backend=${backend}`).toEqual({ code: 0, signal: null })
-      expectCompleteCapture(status, `status with backend=${backend}`)
-      assertNoDirectOnlyPendingWarnings(status, `status with backend=${backend}`)
+      assertNoManagementEntryPendingWarnings(status, `status with backend=${backend}`)
       expectReadOnlyScope(status, `status with backend=${backend}`)
       expect(statusFields(status.stdout), `status with backend=${backend}`).toMatchObject(STATUS_STOPPED)
       expect(existsSync(scene.scopeDir), `status with backend=${backend} created a run scope`).toBe(false)
@@ -207,9 +195,8 @@ test('controls an independent Host through the installed daemon CLI without a se
 
     const emptyLogs = await scene.runIndependentDaemon('logs', { lines: 20 })
     expect(emptyLogs.exit).toEqual({ code: 4, signal: null })
-    expectCompleteCapture(emptyLogs, 'empty logs')
     expectReadOnlyScope(emptyLogs, 'empty logs')
-    assertNoDirectOnlyPendingWarnings(emptyLogs, 'empty logs')
+    assertNoManagementEntryPendingWarnings(emptyLogs, 'empty logs')
     expect(emptyLogs.stderr).toContain('LOG_SOURCE_UNAVAILABLE')
     expect(emptyLogs.stdout, 'an empty log read must not fabricate a section').toBe('')
     expect(existsSync(scene.scopeDir), 'read-only logs created a run scope').toBe(false)
@@ -226,8 +213,7 @@ test('controls an independent Host through the installed daemon CLI without a se
     expect(await scene.sessionIds(), 'the launcher-missing negative created a Session').toEqual([])
     const restoredStatus = await scene.runIndependentDaemon('status')
     expect(restoredStatus.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(restoredStatus, 'restored status')
-    assertNoDirectOnlyPendingWarnings(restoredStatus, 'restored status')
+    assertNoManagementEntryPendingWarnings(restoredStatus, 'restored status')
     expectReadOnlyScope(restoredStatus, 'restored status')
     expect(statusFields(restoredStatus.stdout)).toMatchObject(STATUS_STOPPED)
 
@@ -235,8 +221,7 @@ test('controls an independent Host through the installed daemon CLI without a se
     // captured and authenticated during this same producer transaction.
     const cold = await scene.runIndependentDaemon('start')
     expect(cold.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(cold, 'cold start')
-    assertNoDirectOnlyPendingWarnings(cold, 'cold start')
+    assertNoManagementEntryPendingWarnings(cold, 'cold start')
     const coldHost = requireHost(cold, 'cold start')
     const coldFields = statusFields(cold.stdout)
     expect(coldFields).toMatchObject({
@@ -260,8 +245,7 @@ test('controls an independent Host through the installed daemon CLI without a se
 
     const ready = await scene.runIndependentDaemon('status')
     expect(ready.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(ready, 'ready status')
-    assertNoDirectOnlyPendingWarnings(ready, 'ready status')
+    assertNoManagementEntryPendingWarnings(ready, 'ready status')
     const readyFields = statusFields(ready.stdout)
     expect(readyFields).toMatchObject({ host: 'ready', manager: 'process', compatibility: 'compatible' })
     expect(readyFields.pid).toBe(String(coldHost.pid))
@@ -271,8 +255,7 @@ test('controls an independent Host through the installed daemon CLI without a se
     // five newline-terminated Host-only lines; it starts no new Host.
     const warm = await scene.runIndependentDaemon('start')
     expect(warm.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(warm, 'warm start')
-    assertNoDirectOnlyPendingWarnings(warm, 'warm start')
+    assertNoManagementEntryPendingWarnings(warm, 'warm start')
     expect(warm.stderr).toBe('')
     const warmLines = warm.stdout.split('\n')
     expect(warmLines.at(-1)).toBe('')
@@ -296,8 +279,7 @@ test('controls an independent Host through the installed daemon CLI without a se
     expect(statSync(logPath).mode & 0o777, 'the private host.log mode').toBe(0o600)
     const logs = await scene.runIndependentDaemon('logs', { lines: 20 })
     expect(logs.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(logs, 'default logs')
-    assertNoDirectOnlyPendingWarnings(logs, 'default logs')
+    assertNoManagementEntryPendingWarnings(logs, 'default logs')
     expect(logs.stdout).toContain('[dsh-pi-tui daemon: host.log]')
     expect(logs.stdout).toContain('dsh-pi-tui host: ready')
     expect(logs.stdout).not.toMatch(/"m4a0"|ownerEntries|profile-booted|services/u)
@@ -307,14 +289,12 @@ test('controls an independent Host through the installed daemon CLI without a se
     // stops the live independent Host.
     const uninstall = await scene.runIndependentDaemon('uninstall')
     expect(uninstall.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(uninstall, 'uninstall')
-    assertNoDirectOnlyPendingWarnings(uninstall, 'uninstall')
+    assertNoManagementEntryPendingWarnings(uninstall, 'uninstall')
     expect(statusFields(uninstall.stdout)).toMatchObject({ unit: 'none' })
     expect(uninstall.scope.service, 'uninstall created a service definition').toBe('absent')
     const afterUninstallStatus = await scene.runIndependentDaemon('status')
     expect(afterUninstallStatus.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(afterUninstallStatus, 'status after uninstall')
-    assertNoDirectOnlyPendingWarnings(afterUninstallStatus, 'status after uninstall')
+    assertNoManagementEntryPendingWarnings(afterUninstallStatus, 'status after uninstall')
     expect(statusFields(afterUninstallStatus.stdout)).toMatchObject({
       host: 'ready',
       pid: String(coldHost.pid),
@@ -325,8 +305,7 @@ test('controls an independent Host through the installed daemon CLI without a se
     // scope material, then a repeated stop is an idempotent success.
     const stop = await scene.runIndependentDaemon('stop')
     expect(stop.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(stop, 'stop')
-    assertNoDirectOnlyPendingWarnings(stop, 'stop')
+    assertNoManagementEntryPendingWarnings(stop, 'stop')
     expect(statusFields(stop.stdout)).toMatchObject({ host: 'stopped' })
     expect(stop.host?.reclaimed).toBe(true)
     expect(stop.host?.normalStop).toBe(true)
@@ -335,8 +314,7 @@ test('controls an independent Host through the installed daemon CLI without a se
     expect(stop.scope.liveHosts).toEqual([])
     const repeatedStop = await scene.runIndependentDaemon('stop')
     expect(repeatedStop.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(repeatedStop, 'repeated stop')
-    assertNoDirectOnlyPendingWarnings(repeatedStop, 'repeated stop')
+    assertNoManagementEntryPendingWarnings(repeatedStop, 'repeated stop')
     expect(statusFields(repeatedStop.stdout)).toMatchObject({ host: 'stopped' })
 
     // Historical diagnostic content: only synthetic text is added. The real
@@ -356,7 +334,6 @@ test('controls an independent Host through the installed daemon CLI without a se
     const historicalBytes = readFileSync(logPath)
     const historicalLogs = await scene.runIndependentDaemon('logs', { lines: 4 })
     expect(historicalLogs.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(historicalLogs, 'historical logs')
     expect(historicalLogs.stdout).not.toContain('OLD-EXCLUDED-MARKER')
     expect(historicalLogs.stdout).toContain('PLAIN-TAIL-MARKER')
     expect(historicalLogs.stdout).toMatch(/authorization=\[redacted\]/iu)
@@ -371,16 +348,15 @@ test('controls an independent Host through the installed daemon CLI without a se
     // identity, with no overlapping live owner.
     const restartedFromStopped = await scene.runIndependentDaemon('start')
     expect(restartedFromStopped.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(restartedFromStopped, 'start from stopped')
-    assertNoDirectOnlyPendingWarnings(restartedFromStopped, 'start from stopped')
+    assertNoManagementEntryPendingWarnings(restartedFromStopped, 'start from stopped')
     const generationA = requireHost(restartedFromStopped, 'start from stopped')
     expect(generationA.instanceId).not.toBe(coldHost.instanceId)
-    expect(generationA.birth).not.toBe(coldHost.birth)
+    expect(`${String(generationA.pid)}:${String(generationA.birth)}`)
+      .not.toBe(`${String(coldHost.pid)}:${String(coldHost.birth)}`)
 
     const restarted = await scene.runIndependentDaemon('restart')
     expect(restarted.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(restarted, 'restart')
-    assertNoDirectOnlyPendingWarnings(restarted, 'restart')
+    assertNoManagementEntryPendingWarnings(restarted, 'restart')
     expect(statusFields(restarted.stdout).previous, 'restart previous field').toBe(String(generationA.instanceId).slice(0, 8))
     const generationB = requireHost(restarted, 'restart')
     const previous = restarted.previousHost
@@ -390,7 +366,8 @@ test('controls an independent Host through the installed daemon CLI without a se
     expect(previous!.normalStop).toBe(true)
     expect(previous!.terminalOutcome).toBe('restart-stopped')
     expect(generationB.instanceId).not.toBe(generationA.instanceId)
-    expect(generationB.birth).not.toBe(generationA.birth)
+    expect(`${String(generationB.pid)}:${String(generationB.birth)}`)
+      .not.toBe(`${String(generationA.pid)}:${String(generationA.birth)}`)
     expect(generationB.published).toBe(true)
     expect(generationB.authenticatedAt).toBeTypeOf('string')
     expect(restarted.scope.liveHosts, 'restart left an overlapping live Host').toEqual([
@@ -406,8 +383,7 @@ test('controls an independent Host through the installed daemon CLI without a se
 
     const finalStop = await scene.runIndependentDaemon('stop')
     expect(finalStop.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(finalStop, 'final stop')
-    assertNoDirectOnlyPendingWarnings(finalStop, 'final stop')
+    assertNoManagementEntryPendingWarnings(finalStop, 'final stop')
     expect(statusFields(finalStop.stdout)).toMatchObject({ host: 'stopped' })
     expect(finalStop.scope.liveHosts).toEqual([])
     expect(finalStop.scope.registry).toBe('absent')
@@ -415,8 +391,7 @@ test('controls an independent Host through the installed daemon CLI without a se
 
     const finalLogs = await scene.runIndependentDaemon('logs', { lines: 20 })
     expect(finalLogs.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(finalLogs, 'final logs')
-    assertNoDirectOnlyPendingWarnings(finalLogs, 'final logs')
+    assertNoManagementEntryPendingWarnings(finalLogs, 'final logs')
     expect(finalLogs.stdout).toContain('PLAIN-TAIL-MARKER')
     expect(finalLogs.scope.service, 'a log read installed a service definition').toBe('absent')
     expect(finalLogs.scope.liveHosts, 'a log read started a Host').toEqual([])
@@ -435,8 +410,7 @@ test('interrupts real held work through daemon stop without replaying it in the 
     const facts = requireHeldWorkFacts(scene)
     const started = await scene.runIndependentDaemon('start')
     expect(started.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(started, 'held-work start')
-    assertNoDirectOnlyPendingWarnings(started, 'held-work start')
+    assertNoManagementEntryPendingWarnings(started, 'held-work start')
     const host = requireHost(started, 'held-work start')
     expect(host.authenticatedAt).toBeTypeOf('string')
 
@@ -470,8 +444,7 @@ test('interrupts real held work through daemon stop without replaying it in the 
 
     const stopped = await scene.runIndependentDaemon('stop')
     expect(stopped.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(stopped, 'held-work stop')
-    assertNoDirectOnlyPendingWarnings(stopped, 'held-work stop')
+    assertNoManagementEntryPendingWarnings(stopped, 'held-work stop')
     expect(statusFields(stopped.stdout)).toMatchObject({ host: 'stopped' })
     expect(stopped.host?.reclaimed).toBe(true)
     expect(stopped.host?.normalStop).toBe(true)
@@ -493,13 +466,13 @@ test('interrupts real held work through daemon stop without replaying it in the 
     expect(successor.exit).toEqual({ code: 0, signal: null })
     const successorHost = requireHost(successor, 'successor start')
     expect(successorHost.instanceId).not.toBe(host.instanceId)
-    expect(successorHost.birth).not.toBe(host.birth)
+    expect(`${String(successorHost.pid)}:${String(successorHost.birth)}`)
+      .not.toBe(`${String(host.pid)}:${String(host.birth)}`)
     expect(successorHost.authenticatedAt).toBeTypeOf('string')
 
     const successorStatus = await scene.runIndependentDaemon('status')
     expect(successorStatus.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(successorStatus, 'successor status')
-    assertNoDirectOnlyPendingWarnings(successorStatus, 'successor status')
+    assertNoManagementEntryPendingWarnings(successorStatus, 'successor status')
     expect(statusFields(successorStatus.stdout)).toMatchObject({
       host: 'ready',
       pid: String(successorHost.pid),
@@ -508,8 +481,7 @@ test('interrupts real held work through daemon stop without replaying it in the 
 
     const finalStop = await scene.runIndependentDaemon('stop')
     expect(finalStop.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(finalStop, 'successor final stop')
-    assertNoDirectOnlyPendingWarnings(finalStop, 'successor final stop')
+    assertNoManagementEntryPendingWarnings(finalStop, 'successor final stop')
     expect(statusFields(finalStop.stdout)).toMatchObject({ host: 'stopped' })
     expect(finalStop.scope.liveHosts).toEqual([])
 

@@ -590,10 +590,10 @@ export interface IndependentDaemonScopeFacts {
   manager: 'systemd' | 'launchd'
   unit: string | null
   liveHosts: Array<{ pid: number; birth: string }>
+  liveClients: Array<{ pid: number; birth: string; entry: 'local-client.mjs' }>
   hostSeatHeld: boolean
-  clientSeatHeld: boolean
-  accountScopeDir: 'present' | 'absent' | null
   adminSeatHeld: boolean
+  accountScopeDir: 'present' | 'absent' | null
   adminSeatAcquisitionPending: boolean
 }
 

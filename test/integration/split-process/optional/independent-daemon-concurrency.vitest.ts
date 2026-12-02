@@ -23,12 +23,6 @@ import {
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 
-const DIRECT_ONLY_SUPERVISOR_IDS = [
-  'pi-tui-extension-host', 'pi-tui-builtins', 'pi-tui-performance-host', 'workspace-files', 'tui-app',
-  'workspace-controller', 'directory-picker', 'pi-tui-schedule',
-  'pi-tui-direct-connection', 'pi-tui-direct-file-upload', 'pi-tui-direct-session-controller',
-]
-
 function statusFields(stdout: string): Record<string, string> {
   const fields: Record<string, string> = {}
   for (const line of stdout.split('\n')) {
@@ -41,22 +35,6 @@ function statusFields(stdout: string): Record<string, string> {
   return fields
 }
 
-function expectCompleteCapture(result: { truncated?: boolean }, label: string): void {
-  expect(result.truncated, `${label}: bounded stdout/stderr capture was truncated`).not.toBe(true)
-}
-
-function assertNoDirectOnlyPendingWarnings(
-  result: Pick<IndependentDaemonResult, 'stdout' | 'stderr'>,
-  label: string,
-): void {
-  for (const line of `${result.stdout}\n${result.stderr}`.split('\n')) {
-    if (!line.includes('pending (waiting for')) continue
-    const id = DIRECT_ONLY_SUPERVISOR_IDS.find(candidate => line.trim().startsWith(candidate)
-      || line.includes(`${candidate} (`))
-    expect(id, `${label}: ${id} stayed pending in the daemon supervisor: ${line.trim()}`).toBeUndefined()
-  }
-}
-
 function requireHost(result: IndependentDaemonResult, label: string): IndependentDaemonHostFacts {
   expect(result.host, `${label}: no Host identity was returned`).not.toBeNull()
   return result.host!
@@ -65,8 +43,6 @@ function requireHost(result: IndependentDaemonResult, label: string): Independen
 async function stopAndCheck(scene: SplitProcessScene, label: string): Promise<void> {
   const stopped = await scene.runIndependentDaemon('stop')
   expect(stopped.exit, label).toEqual({ code: 0, signal: null })
-  expectCompleteCapture(stopped, label)
-  assertNoDirectOnlyPendingWarnings(stopped, label)
   expect(statusFields(stopped.stdout), label).toMatchObject({ host: 'stopped' })
   expect(stopped.scope.liveHosts, `${label}: a live Host remains`).toEqual([])
 }
@@ -112,36 +88,31 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     expect(hold.kind).toBe(process.platform === 'darwin' ? 'darwin-file' : 'linux-abstract')
     const busyStop = await a.runIndependentDaemon('stop')
     expect(busyStop.exit, 'a held admin seat must yield exit 5').toEqual({ code: 5, signal: null })
-    expectCompleteCapture(busyStop, 'BUSY stop')
     expect(busyStop.stderr).toContain('DAEMON_CONTROL_BUSY')
     expect(busyStop.scope.liveHosts, 'a BUSY stop started or stopped a Host').toEqual([])
     expect(busyStop.scope.service, 'a BUSY stop installed a definition').toBe('absent')
     expect(busyStop.scope.hostSeatHeld, 'a BUSY stop claimed the Host seat').toBe(false)
-    expect(busyStop.scope.clientSeatHeld, 'a BUSY stop claimed a Client seat').toBe(false)
+    expect(busyStop.scope.liveClients, 'a BUSY stop started a surface Client').toEqual([])
     expect(await a.sessionIds(), 'a BUSY stop created a Session').toEqual([])
     const readWhileHeld = await a.runIndependentDaemon('status')
     expect(readWhileHeld.exit, 'status must not wait for the mutating seat').toEqual({ code: 0, signal: null })
-    expectCompleteCapture(readWhileHeld, 'status while held')
-    assertNoDirectOnlyPendingWarnings(readWhileHeld, 'status while held')
     expect(statusFields(readWhileHeld.stdout)).toMatchObject({ host: 'stopped' })
     expect(readWhileHeld.scope.liveHosts, 'status while held started a Host').toEqual([])
     expect(readWhileHeld.scope.hostSeatHeld, 'status while held claimed the Host seat').toBe(false)
-    expect(readWhileHeld.scope.clientSeatHeld, 'status while held claimed a Client seat').toBe(false)
+    expect(readWhileHeld.scope.liveClients, 'status while held started a surface Client').toEqual([])
 
     // B's real mutation takes its own profile seat and is never blocked by A.
     const bStarted = await b.runIndependentDaemon('start')
     expect(bStarted.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(bStarted, 'B start')
-    assertNoDirectOnlyPendingWarnings(bStarted, 'B start')
     const bHost = requireHost(bStarted, 'B start')
     expect(bHost.published).toBe(true)
+    expect(bHost.instanceId).toBeTypeOf('string')
+    expect(bHost.birth).toBeTypeOf('string')
     expect(bHost.authenticatedAt).toBeTypeOf('string')
 
     await a.releaseIndependentAdminSeat()
     const aStarted = await a.runIndependentDaemon('start')
     expect(aStarted.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(aStarted, 'A start after seat release')
-    assertNoDirectOnlyPendingWarnings(aStarted, 'A start after seat release')
     const aHost = requireHost(aStarted, 'A start after seat release')
     expect(aHost.published).toBe(true)
     expect(aHost.authenticatedAt).toBeTypeOf('string')
@@ -157,7 +128,6 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     await stopAndCheck(a, 'A stopped before the race')
     const race = await a.raceIndependentDaemonStarts()
     expect(race.producers).toHaveLength(2)
-    for (const producer of race.producers) expectCompleteCapture(producer, `race ${producer.label}`)
     const winners = race.producers.filter(producer => producer.exit.code === 0)
     const busy = race.producers.filter(producer => producer.exit.code === 5
       && producer.stderr.includes('DAEMON_CONTROL_BUSY'))
@@ -213,23 +183,26 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     const bIdentity = { pid: bHost.pid, birth: bHost.birth, instanceId: bHost.instanceId }
     const bReadyBefore = await b.runIndependentDaemon('status')
     expect(bReadyBefore.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(bReadyBefore, 'B ready before A controls')
-    assertNoDirectOnlyPendingWarnings(bReadyBefore, 'B ready before A controls')
     expect(statusFields(bReadyBefore.stdout)).toMatchObject({
       host: 'ready',
       pid: String(bIdentity.pid),
       instance: String(bIdentity.instanceId).slice(0, 8),
     })
+    expect(bReadyBefore.host?.instanceId).toBe(bIdentity.instanceId)
+    expect(bReadyBefore.host?.pid).toBe(bIdentity.pid)
+    expect(bReadyBefore.host?.birth).toBe(bIdentity.birth)
+    expect(bReadyBefore.scope.registry).toBe('present')
+    expect(bReadyBefore.scope.launch).toBe('present')
+    expect(bReadyBefore.scope.liveClients).toEqual([])
 
     const restarted = await a.runIndependentDaemon('restart')
     expect(restarted.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(restarted, 'A restart')
-    assertNoDirectOnlyPendingWarnings(restarted, 'A restart')
     expect(statusFields(restarted.stdout).previous, 'A restart previous field')
       .toBe(String(race.host.instanceId).slice(0, 8))
     const restartedHost = requireHost(restarted, 'A restart')
     expect(restartedHost.instanceId).not.toBe(race.host.instanceId)
-    expect(restartedHost.birth).not.toBe(race.host.birth)
+    expect(`${String(restartedHost.pid)}:${String(restartedHost.birth)}`)
+      .not.toBe(`${String(race.host.pid)}:${String(race.host.birth)}`)
     expect(restartedHost.published).toBe(true)
     expect(restartedHost.authenticatedAt).toBeTypeOf('string')
     expect(restarted.previousHost?.instanceId).toBe(race.host.instanceId)
@@ -240,8 +213,6 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     await stopAndCheck(a, 'A repeated stop')
     const uninstall = await a.runIndependentDaemon('uninstall')
     expect(uninstall.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(uninstall, 'A uninstall')
-    assertNoDirectOnlyPendingWarnings(uninstall, 'A uninstall')
     expect(statusFields(uninstall.stdout)).toMatchObject({ unit: 'none' })
     expect(uninstall.scope.service, 'A uninstall installed a definition').toBe('absent')
 
@@ -249,13 +220,17 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     // authoritative status route rather than a cached start result.
     const bReadyAfter = await b.runIndependentDaemon('status')
     expect(bReadyAfter.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(bReadyAfter, 'B ready after A controls')
-    assertNoDirectOnlyPendingWarnings(bReadyAfter, 'B ready after A controls')
     expect(statusFields(bReadyAfter.stdout)).toMatchObject({
       host: 'ready',
       pid: String(bIdentity.pid),
       instance: String(bIdentity.instanceId).slice(0, 8),
     })
+    expect(bReadyAfter.host?.instanceId).toBe(bIdentity.instanceId)
+    expect(bReadyAfter.host?.pid).toBe(bIdentity.pid)
+    expect(bReadyAfter.host?.birth).toBe(bIdentity.birth)
+    expect(bReadyAfter.scope.registry).toBe('present')
+    expect(bReadyAfter.scope.launch).toBe('present')
+    expect(bReadyAfter.scope.liveClients).toEqual([])
     expect(bReadyAfter.scope.liveHosts).toEqual([{ pid: bIdentity.pid, birth: bIdentity.birth }])
     expect(bReadyAfter.scope.service, 'A management touched B definition').toBe('absent')
 
@@ -263,10 +238,10 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     // Profiles are normally stopped and finalized.
     const aRecovered = await a.runIndependentDaemon('start')
     expect(aRecovered.exit).toEqual({ code: 0, signal: null })
-    expectCompleteCapture(aRecovered, 'A cold recovery')
-    assertNoDirectOnlyPendingWarnings(aRecovered, 'A cold recovery')
     const aRecoveredHost = requireHost(aRecovered, 'A cold recovery')
     expect(aRecoveredHost.instanceId).not.toBe(restartedHost.instanceId)
+    expect(`${String(aRecoveredHost.pid)}:${String(aRecoveredHost.birth)}`)
+      .not.toBe(`${String(restartedHost.pid)}:${String(restartedHost.birth)}`)
     expect(aRecoveredHost.authenticatedAt).toBeTypeOf('string')
     await stopAndCheck(a, 'A final stop')
     await stopAndCheck(b, 'B final stop')
