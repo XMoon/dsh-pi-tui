@@ -10,6 +10,8 @@
 
 import { existsSync } from 'node:fs'
 
+import * as acp from '@agentclientprotocol/sdk'
+
 import { expect, test } from 'vitest'
 
 import {
@@ -18,7 +20,6 @@ import {
   type AcpControlNegativesFacts,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
-import { AcpRawPeer } from '../../../support/split-acp-client.ts'
 
 function statusFields(stdout: string): Record<string, string> {
   const fields: Record<string, string> = {}
@@ -50,12 +51,16 @@ function expectNoSecretOutput(text: string): void {
   expect(text).not.toContain('acp-socket=')
 }
 
-async function openInitialized(scene: SplitProcessScene): Promise<{ carrier: AcpCarrier; peer: AcpRawPeer }> {
+async function openInitialized(scene: SplitProcessScene): Promise<{ carrier: AcpCarrier; connection: acp.ClientConnection }> {
   const carrier = await scene.openAcpStdio()
-  const peer = new AcpRawPeer(carrier)
-  const initialized = await peer.initialize()
-  expect(initialized.result?.protocolVersion, 'the public SDK initializes ACP v1').toBe(1)
-  return { carrier, peer }
+  const app = acp.client({ name: 'dsh-pi-tui-acp-cli' })
+  const connection = app.connect(acp.ndJsonStream(carrier.writable, carrier.readable))
+  const initialized = await connection.agent.request(acp.methods.agent.initialize, {
+    protocolVersion: acp.PROTOCOL_VERSION,
+    clientCapabilities: {},
+  })
+  expect(initialized.protocolVersion, 'the public SDK initializes ACP v1').toBe(1)
+  return { carrier, connection }
 }
 
 test('the real public daemon and ACP CLI expose strict status, control and stdio lifecycle', async () => {
@@ -165,7 +170,7 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     expect(disabled.stdout).toBe('acp=disabled\n')
     expect(disabled.stderr).toBe('')
     const terminal = await first.carrier.waitTerminal(60_000)
-    await first.peer.close()
+    first.connection.close()
     expect(terminal.kind).toBe('exit')
     expect(terminal.code).toBe(4)
     expect(terminal.signal).toBeNull()
@@ -200,7 +205,7 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     expect(freshTerminal.kind).toBe('exit')
     expect(freshTerminal.code).toBe(0)
     expect(freshTerminal.signal).toBeNull()
-    await fresh.peer.close()
+    fresh.connection.close()
 
     // Official stop: no Host, no endpoint, and the ACP CLI refuses again.
     const stoppedHost = await scene.runIndependentDaemon('stop')
