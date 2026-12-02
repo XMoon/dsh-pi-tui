@@ -11,9 +11,11 @@ import { afterEach, test } from 'node:test'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { Container, ScrollView, Text, TuiAltScreen } from '@xmoon76/pi-tui'
+import { type Component, Container, ScrollView, Text, TuiAltScreen } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { FocusLivePaddingComponent } from '../../src/tui/components/transcript-leaves.ts'
+import { VisualAssistantBody } from '../../src/tui/components/transcript/visual-assistant-body.ts'
+import { markdownTheme } from '../../src/tui/theme/runtime.ts'
 import { TranscriptFolder } from '../../src/transcript.ts'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -662,6 +664,151 @@ test('Focus live padding rows never add fake blank lines to a logical copy', asy
     vt.sendInput('\x1b[<0;20;4m')
     await vt.waitForRender()
     assert.deepEqual(copied, ['body text'])
+  } finally {
+    tui.stop()
+  }
+})
+
+test('fullscreen selection copies a legacy Context body instead of dropping it', async () => {
+  const vt = new VirtualTerminal(64, 28)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{ kind: 'system', turn: 0, text: 'legacy line one\nlegacy line two', context: true }])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('legacy line one')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  assert.deepEqual(copied, ['legacy line one\nlegacy line two'])
+})
+
+test('fullscreen selection copies search path results without the list indent', async () => {
+  const vt = new VirtualTerminal(64, 28)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    workspaceRoot: '/ws',
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+    present: {
+      call: () => undefined,
+      result: () => ({ card: 'search', shape: 'paths', paths: ['/ws/src/a.ts', '/ws/src/b.ts'], truncated: false, total: 2 }),
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{ kind: 'tool', turn: 0, name: 'grep', args: '{"pattern":"x"}', result: 'src/a.ts', status: 'ok' }])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('src/a.ts')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  assert.deepEqual(copied, ['src/a.ts\nsrc/b.ts'])
+})
+
+test('fullscreen selection keeps a PTC generic paragraph blank line', async () => {
+  const vt = new VirtualTerminal(72, 30)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+    present: {
+      call: name => name === 'plan'
+        ? { card: 'generic', title: 'plan', content: [{ type: 'text', text: 'para one\n\npara two' }] }
+        : undefined,
+      result: () => undefined,
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'run_code', args: '{}', result: 'ok', status: 'ok',
+    subCalls: [{
+      kind: 'tool', turn: 0, name: 'plan', args: '{}', result: '', status: 'ok',
+      subCallId: 's1', parentCallId: 'root-1', rootCallId: 'root-1',
+    }],
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('para one')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  const text = copied[0] ?? ''
+  assert.ok(text.includes('para one\n\npara two'), text)
+  assert.ok(!text.includes('  para one'), text)
+})
+
+test('fullscreen selection keeps a folded generic preview visible as a legacy row', async () => {
+  const vt = new VirtualTerminal(64, 28)
+  const copied: string[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  app.start()
+  started.add(app)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'apply_patch', args: '{}',
+    result: 'diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new', status: 'ok',
+  } as never])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('diff --git')), vt.getViewport().join('\n'))
+  await dragTranscript(vt)
+  assert.equal(copied.length, 1, vt.getViewport().join('\n'))
+  assert.ok((copied[0] ?? '').includes('diff --git'), copied[0])
+})
+
+test('an opaque VisualAssistant child keeps its visible text as a legacy row', async () => {
+  class RawBody implements Component {
+    invalidate(): void {}
+    render(): string[] {
+      return ['opaque visual text']
+    }
+  }
+  const body = new VisualAssistantBody({
+    pieces: [],
+    definitions: [],
+    blocks: [{} as never],
+    theme: markdownTheme,
+    markdownOptions: {},
+    paint: text => text,
+    requestRender: () => {},
+    figure: () => { throw new Error('no figure expected') },
+    nonText: () => new RawBody(),
+  })
+  const vt = new VirtualTerminal(40, 8)
+  const copied: string[] = []
+  const tui = new TuiAltScreen(vt, false, undefined, {
+    copySelection: async text => {
+      copied.push(text)
+      return true
+    },
+  })
+  try {
+    tui.setLayoutRoot(new ScrollView(body, { primary: true, selectionCopy: 'logical' }))
+    tui.start()
+    await vt.waitForRender()
+    vt.sendInput('\x1b[<0;1;1M')
+    vt.sendInput('\x1b[<32;30;1M')
+    vt.sendInput('\x1b[<0;30;1m')
+    await vt.waitForRender()
+    assert.deepEqual(copied, ['opaque visual text'])
   } finally {
     tui.stop()
   }

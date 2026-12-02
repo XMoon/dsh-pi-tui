@@ -22,8 +22,9 @@ export interface LongMessageDisclosureGeometry {
 export interface LongMessageDisclosureWindow {
   /** The rows to render, in order (head, marker, tail when compacted). */
   readonly rows: readonly string[]
-  /** Source body row index per rendered row; -1 identifies the marker row. */
-  readonly sourceIndices: readonly number[]
+  /** Source body row index per rendered row; -1 identifies the marker row.
+   * Absent means the identity mapping (no compacted window). */
+  readonly sourceIndices?: readonly number[]
   /** Whether the body exceeds the threshold at all. */
   readonly long: boolean
   /** The marker row index when compacted; undefined otherwise. */
@@ -46,23 +47,23 @@ export function longMessageDisclosureWindow(
 ): LongMessageDisclosureWindow {
   const length = bodyRows.length
   if (length <= geometry.thresholdRows) {
-    return { rows: bodyRows, sourceIndices: bodyRows.map((_row, index) => index), long: false, hiddenRows: 0 }
+    return { rows: bodyRows, long: false, hiddenRows: 0 }
   }
   if (options.expanded) {
-    return { rows: bodyRows, sourceIndices: bodyRows.map((_row, index) => index), long: true, hiddenRows: 0 }
+    return { rows: bodyRows, long: true, hiddenRows: 0 }
   }
   const head = Math.min(geometry.headRows, length)
   const tail = Math.min(geometry.tailRows, Math.max(0, length - head))
   if (head + tail >= length) {
-    return { rows: bodyRows, sourceIndices: bodyRows.map((_row, index) => index), long: true, hiddenRows: 0 }
+    return { rows: bodyRows, long: true, hiddenRows: 0 }
   }
   const hiddenRows = length - head - tail
   return {
     rows: [...bodyRows.slice(0, head), options.marker(hiddenRows), ...bodyRows.slice(length - tail)],
     sourceIndices: [
-      ...bodyRows.map((_row, index) => index).slice(0, head),
+      ...Array.from({ length: head }, (_row, index) => index),
       -1,
-      ...bodyRows.map((_row, index) => index).slice(length - tail),
+      ...Array.from({ length: tail }, (_row, index) => length - tail + index),
     ],
     long: true,
     markerRow: head,

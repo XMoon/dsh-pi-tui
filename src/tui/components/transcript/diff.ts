@@ -10,6 +10,7 @@
  * @module @xmoon76/dsh-pi-tui/tui/components/transcript/diff
  */
 
+import { visibleWidth } from '@xmoon76/pi-tui'
 import { color } from '../../theme/runtime.ts'
 import { sanitizedPhysicalLine } from '../../presentation/lines.ts'
 import { sanitizeDisplayText } from '../../presentation/terminal-text.ts'
@@ -185,7 +186,8 @@ export function renderDiffViewRows(diffs: readonly DiffInput[], cwd?: string, op
           truncated = true
           break outer
         }
-        push(formatDiffRow(line, anchored), 'content', (anchored ? 5 : 0) + 2)
+        const gutterWidth = anchored ? visibleWidth(`${String(line.lineNum).padStart(4)} `) : 0
+        push(formatDiffRow(line, anchored), 'content', gutterWidth + 2)
         body++
         if (line.kind !== 'context') shownChanges++
       }

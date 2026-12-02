@@ -86,7 +86,7 @@ function wrappedBodyRows(text: string, width: number, paint: (row: string) => st
   const rows: ContextBodyRow[] = []
   for (const logical of text.split(/\r\n|\r|\n/)) {
     const wrapped = wrapTextWithAnsiWithSelection(logical, safeWidth)
-    const blankLogical = !/\S/.test(logical)
+    const blankLogical = logical === ''
     for (let index = 0; index < wrapped.lines.length; index++) {
       const row = wrapped.lines[index]!
       const trace = wrapped.selection[index]!
@@ -266,7 +266,7 @@ export class RelayContextRow implements Component {
     const collapsed = window.markerRow !== undefined
     const header = headerRow(`${icon}${title}${collapsed ? expandAffordance(expandHint) : ''}`, width)
     const body: ContextBodyRow[] = window.rows.map((text, index) => {
-      const sourceIndex = window.sourceIndices[index]!
+      const sourceIndex = window.sourceIndices?.[index] ?? index
       if (sourceIndex < 0) return { text, kind: 'content', joinBefore: undefined }
       const source = bodyRows[sourceIndex]!
       // The tail is a hard row after the marker: it is not a new source

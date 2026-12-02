@@ -292,6 +292,22 @@ export interface TuiAltScreenOptions {
 }
 
 /** Alternate-screen TUI with a scrollable, application-owned viewport. */
+/** The OSC 8 destinations embedded in one rendered row. A repaint that keeps
+ * the visible label but changes the target is a different occurrence. */
+function hyperlinkSignature(text: string): string {
+	const links: string[] = [];
+	for (let index = 0; index < text.length;) {
+		const ansi = extractAnsiCode(text, index);
+		if (ansi) {
+			if (ansi.code.startsWith("\x1b]8;")) links.push(ansi.code);
+			index += ansi.length;
+			continue;
+		}
+		index += 1;
+	}
+	return links.join("");
+}
+
 export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	readonly mode = "fullscreen" as const;
 	readonly [VIEWPORT_TUI] = true as const;
@@ -594,6 +610,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.closeSearch();
 		this.stopSelectionAutoScroll();
 		this.selectionPressActive = false;
+		// The stopped screen's document is no longer the painted authority; a
+		// later restart must not read the old array. (X081.)
+		this.selectionLogicalOrigin = undefined;
 		// A stop ends the screen that painted the overlay frame, so an
 		// overlay-owned range names cells that are about to be replaced. Retire
 		// it whether the gesture was still in flight or already released; a
@@ -1170,6 +1189,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.selectionGranularity = "character";
 				this.selectionInitialRange = undefined;
 				this.overlaySelectionOrigin = undefined;
+				this.selectionLogicalOrigin = undefined;
 				if (hadNonEmptyActiveSelection) this.requestRender();
 			}
 			this.lastClick = undefined;
@@ -2114,11 +2134,18 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.selectionAnchor.scrollView === point.scrollView &&
 				this.selectionAnchor.row === point.row &&
 				this.selectionAnchor.col === point.col;
-			const clickedUrl = isClick ? this.pressedUrl : undefined;
+			// A zero-width press names no range, but it still names a painted
+			// occurrence: validate that occurrence before a same-cell URL/click
+			// can act on a repainted replacement. (X081.) The stale latch is
+			// still consumed below so the host's own click fence cannot retain
+			// it for a later, unrelated press.
+			const logicalStale = this.selectionLogicalOrigin !== undefined
+				&& this.selectionAnchor.scrollView?.selectionCopy === "logical"
+				&& !this.isLogicalSelectionCurrent({ start: this.selectionAnchor, end: this.selectionAnchor });
+			const clickedUrl = isClick && !logicalStale ? this.pressedUrl : undefined;
 			this.pressedUrl = undefined;
 			if (clickedUrl && this.openUrl) {
-				this.selectionAnchor = undefined;
-				this.selectionFocus = undefined;
+				this.clearTextSelection();
 				try {
 					this.openUrl(clickedUrl);
 				} catch {
@@ -2175,6 +2202,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				// the clipboard feedback so the host callback owns the click.
 				// (dsh-pi-tui divergence X018.)
 				this.onCellClick?.(event.x, event.y);
+				if (logicalStale) this.clearTextSelection();
+				else this.selectionLogicalOrigin = undefined;
+				this.requestRender();
+				return;
+			}
+			if (logicalStale) {
+				this.clearTextSelection();
 				this.requestRender();
 				return;
 			}
@@ -2311,21 +2345,24 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (!box?.scrollContentLines || box.rect.width !== origin.width) return false;
 		const current = box.scrollContentLines;
 		if (current === origin.document) return true;
+		if (selection.end.row >= origin.document.length || selection.end.row >= current.length) return false;
 		const originMetadata = getSelectionRowMetadata(origin.document);
 		const currentMetadata = getSelectionRowMetadata(current);
 		for (let row = selection.start.row; row <= selection.end.row; row++) {
-			const before = origin.document[row] ?? "";
-			const after = current[row] ?? "";
+			const before = origin.document[row];
+			const after = current[row];
+			if (before === undefined || after === undefined) return false;
 			if (stripTerminalSequences(before) !== stripTerminalSequences(after)) return false;
+			if (hyperlinkSignature(before) !== hyperlinkSignature(after)) return false;
 			const beforeMeta = originMetadata?.[row];
 			const afterMeta = currentMetadata?.[row];
-			if ((beforeMeta === undefined) !== (afterMeta === undefined)) return false;
-			if (beforeMeta === undefined || afterMeta === undefined) continue;
+			// Without provenance on a selected row the occurrence identity is not
+			// provable after a repaint; refuse rather than annex a new legacy row.
+			if (beforeMeta === undefined || afterMeta === undefined) return false;
 			if (
 				beforeMeta.kind !== afterMeta.kind ||
 				beforeMeta.owner !== afterMeta.owner ||
 				beforeMeta.row !== afterMeta.row ||
-				beforeMeta.part !== afterMeta.part ||
 				beforeMeta.joinBefore !== afterMeta.joinBefore ||
 				beforeMeta.spans.length !== afterMeta.spans.length
 			) {
@@ -2353,17 +2390,29 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		metadata: readonly import("./selection-row-metadata.ts").RowSelectionMeta[],
 	): string | undefined {
 		let text = "";
-		let hasContent = false;
+		let emitted = false;
+		let lastRow = -2;
+		let lastWasBlank = false;
+		let lastWasContent = false;
 		for (let row = selection.start.row; row <= selection.end.row; row++) {
 			const line = lines[row] ?? "";
 			const meta = metadata[row];
 			// A trusted SIXEL/Kitty anchor is a device command, never text: keep
 			// the historical skip/blank contract without parsing its cells.
 			if (this.isRenderableImageLine(line)) {
-				if (hasContent) text += "\n";
+				if (emitted) text += "\n";
+				lastRow = -2;
+				lastWasBlank = false;
 				continue;
 			}
-			if (meta !== undefined && meta.kind === "layout") continue;
+			if (meta !== undefined && meta.kind === "layout") {
+				// Layout rows never become text and break a soft join between the
+				// surrounding body rows.
+				lastRow = -2;
+				lastWasBlank = false;
+				lastWasContent = false;
+				continue;
+			}
 			if (meta === undefined || meta.kind === "legacy") {
 				const columns = this.getSelectionColumns(line, row, selection);
 				const sliced = stripTerminalSequences(
@@ -2371,16 +2420,27 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				).trimEnd();
 				const legacyText = columns.start === 0 ? sliced.replace(/^ {1,3}/, "") : sliced;
 				if (legacyText.length === 0) {
-					if (hasContent) text += "\n";
+					// A physical blank legacy row keeps its hard-line meaning; an
+					// unselected padding-only row does not create a separator.
+					if (emitted) text += "\n";
+					lastRow = row;
+					lastWasBlank = true;
+					lastWasContent = false;
 					continue;
 				}
-				if (hasContent) text += "\n";
+				if (emitted) text += "\n";
 				text += legacyText;
-				hasContent = true;
+				emitted = true;
+				lastRow = row;
+				lastWasBlank = false;
+				lastWasContent = false;
 				continue;
 			}
 			if (meta.kind === "blank") {
-				if (hasContent) text += "\n";
+				if (emitted) text += "\n";
+				lastRow = row;
+				lastWasBlank = true;
+				lastWasContent = false;
 				continue;
 			}
 			const columns = this.getSelectionColumns(line, row, selection);
@@ -2391,10 +2451,28 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				if (end <= start) continue;
 				rowText += stripTerminalSequences(sliceByColumn(line, start, end - start, true));
 			}
-			if (rowText.length === 0) continue;
-			if (hasContent) text += meta.joinBefore ?? "\n";
+			if (rowText.length === 0) {
+				// The selection only crossed excluded cells of a content row: no
+				// text and no newline, but the soft boundary is broken.
+				lastRow = -2;
+				lastWasBlank = false;
+				lastWasContent = false;
+				continue;
+			}
+			if (emitted) {
+				if (lastRow === row - 1 && lastWasContent && meta.joinBefore !== undefined) {
+					text += meta.joinBefore;
+				} else {
+					// A non-adjacent row (skipped layout/media) or a row after a
+					// blank always starts on a new hard line.
+					text += "\n";
+				}
+			}
 			text += rowText;
-			hasContent = true;
+			emitted = true;
+			lastRow = row;
+			lastWasBlank = false;
+			lastWasContent = true;
 		}
 		return text.length > 0 ? text : undefined;
 	}
@@ -2659,15 +2737,18 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			maxRow = Math.min(screen.length - 1, box.rect.y + box.rect.height - 1, box.clip.y + box.clip.height - 1);
 			minColumn = Math.max(0, box.rect.x, box.clip.x);
 			maxColumn = Math.min(this.terminal.columns, box.rect.x + box.rect.width, box.clip.x + box.clip.width);
+			const paintedTop = selection.start.scrollView.selectionCopy === "logical"
+				? (box.children[0]?.rect.y ?? box.rect.y)
+				: box.rect.y - selection.start.scrollView.scrollTop;
 			screenSelection = {
 				start: {
 					...selection.start,
-					row: box.rect.y + selection.start.row - selection.start.scrollView.scrollTop,
+					row: paintedTop + selection.start.row,
 					col: box.rect.x + selection.start.col,
 				},
 				end: {
 					...selection.end,
-					row: box.rect.y + selection.end.row - selection.start.scrollView.scrollTop,
+					row: paintedTop + selection.end.row,
 					col: box.rect.x + selection.end.col,
 				},
 			};

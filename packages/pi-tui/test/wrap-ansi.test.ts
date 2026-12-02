@@ -406,6 +406,38 @@ describe("wrapTextWithAnsiWithSelection", () => {
 		assert.equal(blank.selection[2]!.joinBefore, "\n");
 	});
 
+	it("drops a prefix cell from a soft-wrap join while keeping the copyable space", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const inherited: import("../src/selection-row-metadata.ts").RowSelectionMeta = {
+			kind: "content",
+			spans: [{ startCol: 2, endCol: 12 }],
+			joinBefore: undefined,
+			owner: {},
+			row: 0,
+		};
+		const wrapped = wrapTextWithAnsiWithSelection("[  alpha  beta", 4, [inherited]);
+		assert.deepEqual(wrapped.lines, ["[", "alph", "a", "beta"]);
+		assert.equal(wrapped.selection[1]!.joinBefore, " ");
+		assert.equal(wrapped.selection[3]!.joinBefore, "  ");
+	});
+
+	it("carries copyable trailing whitespace across a hard newline", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const wrapped = wrapTextWithAnsiWithSelection("abcdefghijk  \nxyz", 12);
+		assert.deepEqual(wrapped.lines, ["abcdefghijk", "xyz"]);
+		assert.deepEqual(wrapped.selection[0]!.spans, [{ startCol: 0, endCol: 11 }]);
+		assert.equal(wrapped.selection[1]!.joinBefore, "  \n");
+	});
+
+	it("keeps a whitespace-only logical row as copyable cells, not a blank", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const wrapped = wrapTextWithAnsiWithSelection("alpha\n   \nbeta", 10);
+		assert.deepEqual(wrapped.lines, ["alpha", "   ", "beta"]);
+		assert.deepEqual(wrapped.selection[1]!.spans, [{ startCol: 0, endCol: 3 }]);
+		assert.equal(wrapped.selection[1]!.kind, "content");
+		assert.equal(wrapped.selection[1]!.joinBefore, "\n");
+	});
+
 	it("tracks an inherited copyable range without treating the prefix as content", async () => {
 		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
 		const inherited: import("../src/selection-row-metadata.ts").RowSelectionMeta = {
@@ -419,6 +451,8 @@ describe("wrapTextWithAnsiWithSelection", () => {
 		assert.ok(wrapped.lines.length >= 2);
 		assert.deepEqual(wrapped.selection[0]!.spans, []);
 		assert.deepEqual(wrapped.selection[1]!.spans, [{ startCol: 0, endCol: 4 }]);
-		assert.equal(wrapped.selection[1]!.joinBefore, "  ");
+		// The first painted row carried no copyable cell (only the inherited
+		// prefix), so the dropped whitespace is not a leading join.
+		assert.equal(wrapped.selection[1]!.joinBefore, undefined);
 	});
 });

@@ -5205,6 +5205,112 @@ describe("TuiAltScreen logical transcript selection (X081)", () => {
 	});
 });
 describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
+	it("abandons an in-flight link on focus-out and opens it on a fresh click", async () => {
+		const terminal = new VirtualTerminal(30, 4);
+		const opened: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			openUrl: url => {
+				opened.push(url);
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text(hyperlink("link", "https://focus.example/"), 0, 0), {
+				primary: true,
+				selectionCopy: "logical",
+			}));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;2;1M");
+			terminal.sendInput("\x1b[O");
+			terminal.sendInput("\x1b[<0;2;1m");
+			await terminal.waitForRender();
+			assert.deepEqual(opened, []);
+			await new Promise(resolve => setTimeout(resolve, 650)); // Reason: leave the double-click window before the fresh click.
+			terminal.sendInput("\x1b[<0;2;1M");
+			terminal.sendInput("\x1b[<0;2;1m");
+			await terminal.waitForRender();
+			assert.deepEqual(opened, ["https://focus.example/"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("copies selected whitespace-only cells without turning them into a blank row", async () => {
+		const terminal = new VirtualTerminal(12, 6);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text("alpha\n   \nbeta", 0, 0), { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;2M");
+			terminal.sendInput("\x1b[<32;3;2M");
+			terminal.sendInput("\x1b[<0;3;2m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["   "]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("restores trailing copyable whitespace across a hard newline", async () => {
+		const terminal = new VirtualTerminal(12, 6);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text("abcdefghijk  \nxyz", 0, 0), { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;12;2M");
+			terminal.sendInput("\x1b[<0;12;2m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["abcdefghijk  \nxyz"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("refuses a same-cell link whose destination changed after the press", async () => {
+		const terminal = new VirtualTerminal(30, 4);
+		const opened: string[] = [];
+		const text = new Text(hyperlink("link", "https://a.example/"), 0, 0);
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			openUrl: url => {
+				opened.push(url);
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(text, { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;2;1M");
+			text.setText(hyperlink("link", "https://b.example/"));
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;2;1m");
+			await terminal.waitForRender();
+			assert.deepEqual(opened, []);
+			await new Promise(resolve => setTimeout(resolve, 650)); // Reason: leave the double-click window before the fresh click.
+			terminal.sendInput("\x1b[<0;2;1M");
+			terminal.sendInput("\x1b[<0;2;1m");
+			await terminal.waitForRender();
+			assert.deepEqual(opened, ["https://b.example/"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("copies an opted-in double-click word and triple-click physical line", async () => {
 		const terminal = new VirtualTerminal(20, 6);
 		const copied: string[] = [];

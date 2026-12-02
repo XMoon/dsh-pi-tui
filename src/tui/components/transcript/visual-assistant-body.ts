@@ -257,7 +257,7 @@ export class VisualAssistantBody implements Component {
         const row = childMetadata?.[index]
         metadata.push(
           row === undefined
-            ? { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: lines.length }
+            ? { kind: 'legacy', spans: [], joinBefore: undefined, owner: this, row: lines.length }
             : { ...row, owner: this, row: lines.length },
         )
         lines.push(childLines[index]!)

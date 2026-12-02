@@ -769,16 +769,10 @@ export class Container implements Component, Focusable {
 				const outputRow = lines.length;
 				let meta = segment.metadata?.[index] ?? legacySelectionRow(segment.component, index);
 				if (duplicate) meta = { ...meta, owner: this, row: outputRow };
-				if (index === 0) {
-					const previous = metadata.length > 0 ? metadata[metadata.length - 1] : undefined;
-					const continuesPrewrap =
-						previous !== undefined &&
-						previous.owner === meta.owner &&
-						previous.row + 1 === meta.row &&
-						(meta.part ?? 0) === 0;
-					if (!continuesPrewrap && meta.joinBefore !== undefined) {
-						meta = { ...meta, joinBefore: undefined };
-					}
+				if (index === 0 && meta.joinBefore !== undefined) {
+					// A child boundary is an independent occurrence: never inherit a
+					// soft join from the previous child's last row.
+					meta = { ...meta, joinBefore: undefined };
 				}
 				metadata.push(meta);
 				lines.push(segment.lines[index]!);

@@ -111,13 +111,10 @@ export class Text implements Component {
 			const trace = wrap.selection[index]!;
 			const sourceRow = this.selectionSourceRows?.[trace.sourceLine];
 			const row = this.paddingY + contentLines.length;
-			// A defined `part` marks an explicit prewrapped PTC fragment: only
-			// that producer keeps its input occurrence identity. Ordinary prefix
-			// declaration is re-owned to THIS Text and its final output row.
-			const preserveSourceIdentity = sourceRow !== undefined && sourceRow.part !== undefined;
-			const owner = preserveSourceIdentity ? sourceRow.owner : this;
-			const ownerRow = preserveSourceIdentity ? sourceRow.row : row;
-			const part = preserveSourceIdentity ? trace.part : undefined;
+			// Every ordinary Text output is owned by THIS Text and its final
+			// output row; the source row only supplies spans and the exact join.
+			const owner = this;
+			const ownerRow = row;
 			if (trace.kind === "content") {
 				const shifted = shiftSelectionRow(
 					{
@@ -126,7 +123,6 @@ export class Text implements Component {
 						joinBefore: trace.joinBefore,
 						owner,
 						row: ownerRow,
-						...(part === undefined ? {} : { part }),
 					},
 					paddingX,
 				);
@@ -138,7 +134,6 @@ export class Text implements Component {
 					joinBefore: trace.joinBefore,
 					owner,
 					row: ownerRow,
-					...(part === undefined ? {} : { part }),
 				});
 			}
 			// Add margins

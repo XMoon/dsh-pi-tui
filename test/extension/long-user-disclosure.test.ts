@@ -1273,7 +1273,7 @@ test('fullscreen: a copy across the folded long message keeps only the visible h
   assert.ok(text.includes('line19\nline20\nline21'), text)
   assert.ok(!text.includes('line5'), `hidden content was reconstructed:\n${text}`)
   assert.ok(!text.includes('line10'), `hidden content was reconstructed:\n${text}`)
-  assert.ok(!text.includes('rows compacted'), `the fold marker leaked into the payload:\n${text}`)
+  assert.ok(text.includes('rows compacted'), `the visible fold marker must survive:\n${text}`)
   app.stop()
 })
 

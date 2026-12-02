@@ -22737,12 +22737,16 @@ export class TuiApp {
       const text = expanded
         ? `${color.textMuted('§')} ${color.textDim(unwrapped)}`
         : color.textMuted(`§ ${truncateToWidth(preview(unwrapped, 2), Math.max(1, width - 22), '…')} (${this.expandHint(expandHint)} to expand)`)
-      return new Text(text, 0, 0, undefined, layoutSelectionRowsForText(text))
+      const rows = text.split('\n')
+      const prefixes = expanded
+        ? rows.map((_row, index) => (index === 0 ? 2 : 0))
+        : rows.map(() => 2)
+      return new Text(text, 0, 0, undefined, prefixedSelectionRows(rows, prefixes))
     }
     if (message.kind === 'summary') {
       // Windowing: turns older than the display window collapse to one line.
       const summaryText = color.textDim(sanitizeDisplayText(message.text))
-      return new Text(summaryText, 0, 0, undefined, layoutSelectionRowsForText(summaryText))
+      return new Text(summaryText, 0, 0)
     }
     if (message.kind === 'compaction') {
       // Compaction card (web CompactionItem parity): a title row with the
@@ -23066,8 +23070,8 @@ export class TuiApp {
         return card
       }
       const rows: string[] = []
-      const rowPrefixes: Array<{ prefix: number; kind: 'content' | 'layout' }> = []
-      const pushRow = (text: string, prefix = 0, kind: 'content' | 'layout' = 'content'): void => {
+      const rowPrefixes: Array<{ prefix: number; kind: 'content' | 'layout' | 'legacy' }> = []
+      const pushRow = (text: string, prefix = 0, kind: 'content' | 'layout' | 'legacy' = 'content'): void => {
         rows.push(text)
         rowPrefixes.push({ prefix, kind })
       }
@@ -23193,7 +23197,7 @@ export class TuiApp {
           pushRow(color.textDim(`  ${resultPreview}`), 2)
         }
       } else if (diffBody !== undefined && diffBody.length > 0) {
-        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'layout')
+        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'legacy')
         for (const diffRow of renderDiffViewRows(diffBody, this.workspaceRoot, {
           maxLines: FOLDED_DIFF_LINES,
           expandHint: `${this.expandHint(expandHint)} to expand`,
@@ -23205,14 +23209,14 @@ export class TuiApp {
           else pushRow(`  ${diffRow.line}`, 2 + diffRow.prefixWidth)
         }
       } else if (structuredEditDiff) {
-        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'layout')
+        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'legacy')
       } else {
-        pushRow(truncateToWidth(headWithPreview, width, '…'), 0, 'layout')
+        pushRow(truncateToWidth(headWithPreview, width, '…'), 0, 'legacy')
       }
       const foldedSelectionRows: RowSelectionMeta[] = rows.map((row, index) => {
         const meta = rowPrefixes[index]!
-        if (meta.kind === 'layout') {
-          return { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
+        if (meta.kind === 'layout' || meta.kind === 'legacy') {
+          return { kind: meta.kind, spans: [], joinBefore: undefined, owner: this, row: index }
         }
         const width = visibleWidth(row)
         // A folded diff/command source blank paints only its gutter/prefix.
@@ -23341,20 +23345,25 @@ export class TuiApp {
           const body = block.type === 'text' ? block.text : this.blockDisplayText(block)
           const bodyLines: string[] = []
           const bodyMetadata: RowSelectionMeta[] = []
-          const group = {}
           for (const line of sanitizeDisplayText(body).split('\n')) {
             const wrapped = wrapTextWithAnsiWithSelection(line, contentWidth)
             for (let wrappedIndex = 0; wrappedIndex < wrapped.lines.length; wrappedIndex++) {
               const trace = wrapped.selection[wrappedIndex]!
               const bodyRow = `${bodyPrefix}${color.textDim(wrapped.lines[wrappedIndex]!)}`
               bodyLines.push(bodyRow)
+              const bodyWidth = visibleWidth(bodyRow)
+              const prefixWidth = visibleWidth(bodyPrefix)
+              const kind = trace.kind === 'layout'
+                ? 'layout'
+                : trace.kind === 'blank' || bodyWidth <= prefixWidth
+                  ? 'blank'
+                  : 'content'
               bodyMetadata.push({
-                kind: 'content',
-                spans: [{ startCol: visibleWidth(bodyPrefix), endCol: visibleWidth(bodyRow) }],
+                kind,
+                spans: kind === 'content' ? [{ startCol: prefixWidth, endCol: bodyWidth }] : [],
                 joinBefore: trace.joinBefore,
-                owner: group,
+                owner: this,
                 row: bodyMetadata.length,
-                part: 0,
               })
               contentRows += 1
             }
@@ -24219,7 +24228,7 @@ export class TuiApp {
           } else {
             for (const path of resultView.paths) {
               const row = color.textDim(`  ${sanitizeDisplayText(relativizeToCwd(path, this.workspaceRoot))}`)
-              card.addChild(new Text(row, 0, 0, undefined, layoutSelectionRowsForText(row)))
+              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
             }
             if (resultView.truncated) {
               const row = color.textMuted(`  … truncated — ${resultView.total} total paths`)

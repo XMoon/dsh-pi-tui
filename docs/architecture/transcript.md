@@ -881,9 +881,12 @@ and renders only when the canonical preset is Focus.
 The Fullscreen transcript's application-owned text selection copies the logical
 displayed text of the selected rows, not their padded physical rows:
 
-- layout padding, `Spacer`/FocusLivePadding rows, role bullets and bubble
-  markers, card headers, read/search line-number gutters, shell prompts, diff
-  gutters and known continuation indents are not content;
+- layout padding, `FocusLivePadding` rows, role bullets/background, known
+  tool/read/search prefixes, read/search line-number and diff gutters, shell
+  prompts and known continuation indents are not content; message `Spacer`
+  rows stay paragraph blank lines, and visible activity headers and fold
+  markers remain their own hard rows (their displayed text is not hidden by a
+  neighboring body span);
 - soft-wrap rows join with the exact whitespace the renderer dropped; real
   newlines, blank logical lines, content indentation and interior/trailing
   content spaces survive;

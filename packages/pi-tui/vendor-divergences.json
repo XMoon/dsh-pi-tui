@@ -8302,11 +8302,11 @@
    ],
    "why": "A fullscreen transcript drag must copy the logical displayed text: layout padding and role/chrome prefixes are excluded, soft-wrap whitespace is restored exactly, real newlines and content indentation survive, and blank/folded/table structure keeps its visible boundaries. The physical render array alone cannot distinguish a soft wrap, a real newline or a dropped space, so a string-only clipboard wrapper cannot recover the logical text. The host needs a sparse, render-array-bound provenance sidecar plus one opt-in on the transcript ScrollView; no second document, selection owner or clipboard transport is introduced.",
    "changedSurface": [
-    "A module-local WeakMap binds immutable RowSelectionMeta sidecars to the exact render arrays (spans, kind, joinBefore, owner/local row, optional prewrapped part).",
+    "A module-local WeakMap binds immutable RowSelectionMeta sidecars to the exact render arrays (spans, kind, joinBefore, owner/local row).",
     "wrapTextWithAnsiWithSelection runs the SAME wrap traversal and records exact dropped-whitespace joins and copyable cell spans without changing emitted strings.",
-    "Text and Markdown attach provenance through padding/prefix composition and preserve it in their existing caches; Container composes child provenance with hard independent boundaries and only the proven PTC fragment chain keeps a cross-child soft join.",
+    "Text and Markdown attach provenance through padding/prefix composition and preserve it in their existing caches; Container composes child provenance only with hard independent boundaries.",
     "ScrollViewOptions.selectionCopy='logical' is the single opt-in; only the host fullscreen transcript view sets it.",
-    "TuiAltScreen keeps its existing selection range/highlight/clipboard owner, captures the committed opt-in document at press time, validates the selected occurrences before read/paint, resolves the document row from the committed layout, and extracts only intersected content spans.",
+    "TuiAltScreen keeps its existing selection range/highlight/clipboard owner, captures the committed opt-in document at press time, validates the selected occurrence (including a zero-width press and OSC 8 destination), resolves the document row from the committed layout, and extracts with a neighboring-fragment boundary reducer.",
     "X024/X074 remain the fallback for non-opt-in and unmarked/legacy/image rows; X068 overlay extraction is untouched."
    ],
    "dependencies": {
@@ -8350,7 +8350,7 @@
      "audited": true,
      "items": [
       "Same painted rows from a soft wrap and a hard newline copy their real separator; multiple dropped spaces are restored exactly.",
-      "Text padding, role bullets/markers, bubble background padding, layout rows and folded/ellipsis chrome are excluded while real leading/interior/trailing content cells and code indentation survive.",
+      "Text padding, role bullets/bubble background, known tool/read/search prefixes and gutters, layout rows and continuation indents are excluded; real leading/interior/trailing content cells, code indentation, visible activity headers and visible fold markers survive as their own hard rows.",
       "Markdown lists/quotes/code/tables keep their semantic markers and visible structure; hidden href/markup, hidden folded tails and media protocols are never invented.",
       "A logical selection is valid across pure scroll and appends outside the selected range; a resize, reflow, owner replacement, content rewrite or removed view refuses the stale range before read/paint.",
       "Non-opt-in ScrollViews, the X068 overlay selection, image/SIXEL rows and legacy/unmarked rows keep the historical physical-row contract."
@@ -8359,10 +8359,11 @@
     }
    },
    "tests": [
-    "packages/pi-tui/test/wrap-ansi.test.ts: X081 wrap provenance (soft hard multi-space long URL blank line inherited span)",
-    "packages/pi-tui/test/tui-alt-screen.test.ts: X081 logical transcript selection (soft wrap padding hard/blank indent stale range)",
-    "test/tui/fullscreen-transcript-selection.test.ts: real TuiApp fullscreen logical copy, user bubble, settled card body and stale resize",
-    "test/extension/long-user-disclosure.test.ts: updated logical payload and press-time painted-frame fence"
+    "packages/pi-tui/test/wrap-ansi.test.ts: X081 wrap provenance (soft/hard, multi-space, long URL, whitespace-only cells, prefix-filtered joins, blank line)",
+    "packages/pi-tui/test/tui-alt-screen.test.ts: X081 logical selection (word/line, padding, hard/blank, prefix-only endpoint, stale range, same-cell OSC8 replacement, focus-out, non-opt-in scope)",
+    "test/tui/fullscreen-transcript-selection.test.ts: real TuiApp logical copy across Markdown/user/tool/read/search/local-shell/diff/PTC/Context/Workflow/Thinking/visual/pending/presets/resize",
+    "test/extension/long-user-disclosure.test.ts: folded/expanded long-user logical payload and press-time painted-frame fence",
+    "test/tui/diff.test.ts: anchored diff gutter measured from the actual producer prefix"
    ],
    "upstream": {
     "equivalence": "NO",

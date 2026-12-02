@@ -446,12 +446,20 @@ export class UserBubbleComponent implements Component {
       return this.bg(prefix + line + pad)
     })
     if (childMetadata !== undefined) {
+      const markerIndex = (window.source?.indexOf(-1) ?? -1)
       const metadata: RowSelectionMeta[] = window.rows.map((line, index) => {
-        const sourceIndex = window.source[index]!
+        const sourceIndex = window.source?.[index] ?? index
         if (sourceIndex < 0) {
-          // The compact overflow marker is a disclosure control, not the
-          // hidden body: it never becomes copyable text.
-          return { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
+          // The compact overflow marker is a visible independent row. It is
+          // copyable text, but it is a hard boundary: it never joins the
+          // hidden body range or the tail after it.
+          return {
+            kind: 'content',
+            spans: [{ startCol: this.markerWidth, endCol: this.markerWidth + visibleWidth(line) }],
+            joinBefore: undefined,
+            owner: this,
+            row: index,
+          }
         }
         const source = childMetadata[sourceIndex]
         if (source === undefined) {
@@ -459,7 +467,6 @@ export class UserBubbleComponent implements Component {
         }
         // The tail is not a new source start: it is a hard row after the
         // marker, so it can never soft-join the hidden range.
-        const markerIndex = window.source.indexOf(-1)
         const joinBefore = markerIndex >= 0 && index === markerIndex + 1 ? undefined : source.joinBefore
         if (source.kind !== 'content') {
           return { kind: source.kind, spans: [], joinBefore, owner: this, row: index }
@@ -515,7 +522,7 @@ export class UserBubbleComponent implements Component {
     }
     this.lastCompactMarkerRow = window.markerRow
     if (window.markerRow === undefined) return identity()
-    return { rows: [...window.rows], source: [...window.sourceIndices] }
+    return { rows: [...window.rows], source: [...(window.sourceIndices ?? window.rows.map((_row, index) => index))] }
   }
 }
 

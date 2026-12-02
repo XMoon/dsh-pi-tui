@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DIFF_CONTEXT_LINES, MAX_DIFF_EDIT_LENGTH, summarizeDiffs, type AnchoredFileDiff } from '../../src/tui/transcript/diff-projection.ts'
-import { renderDiffView } from '../../src/tui/components/transcript/diff.ts'
+import { renderDiffView, renderDiffViewRows } from '../../src/tui/components/transcript/diff.ts'
 
 const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
 
@@ -274,4 +274,17 @@ test('anchored elision footers align with the gutter column', () => {
   const plain = renderDiffView([{ path: 'f.ts', oldText, newText }]).map(strip)
   assert.ok(plain.some(line => line.startsWith('… ') && line.includes('unchanged line')),
     `unanchored elision must start at column 0:\n${plain.join('\n')}`)
+})
+
+test('an anchored gutter wider than four digits is measured from its actual prefix', () => {
+  const rows = renderDiffViewRows(
+    [{ path: 'f.ts', oldText: 'a\nb', newText: 'a\nB', oldStart: 10_000, newStart: 10_000 } as AnchoredFileDiff],
+    '/ws',
+    { headerMode: 'none' },
+  )
+  const content = rows.filter(row => row.kind === 'content')
+  assert.ok(content.length >= 2)
+  for (const row of content) {
+    assert.ok(row.prefixWidth === 8, `10000-line gutter must be 7 cells plus the 2-cell sign: ${row.prefixWidth}`)
+  }
 })

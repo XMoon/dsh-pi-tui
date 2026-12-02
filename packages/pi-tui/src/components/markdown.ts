@@ -630,8 +630,6 @@ interface RenderedBlock {
 	width: number;
 	nextTokenType: string | undefined;
 	lines: string[];
-	/** Row selection sidecar for `lines`; cached with the same lifecycle as the rows. */
-	selection?: RowSelectionMeta[];
 	/** Highlighted lines of the block's code, keyed by language and source; they survive a resize or new spacing. */
 	highlightedCode: Map<string, string[]>;
 }
@@ -903,8 +901,9 @@ export class Markdown implements Component {
 				this.renderBlock(block, token, nextTokenType, width, contentWidth);
 			}
 			if (reuseBlocks || this.primingProofBlocks) blocks.set(key, block);
+			const blockSelection = getSelectionRowMetadata(block.lines);
 			for (let row = 0; row < block.lines.length; row++) {
-				const selectionRow = block.selection?.[row];
+				const selectionRow = blockSelection?.[row];
 				contentMetadata.push(
 					selectionRow === undefined
 						? { kind: "legacy", spans: [], joinBefore: undefined, owner: this, row: contentLines.length }
@@ -1470,7 +1469,6 @@ export class Markdown implements Component {
 		this.blockHighlightedCode = undefined;
 		flattenLines(lines);
 		block.lines = lines;
-		block.selection = metadata;
 		bindSelectionRowMetadata(lines, metadata);
 		block.width = width;
 		block.nextTokenType = nextTokenType;
