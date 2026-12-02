@@ -4999,21 +4999,6 @@ function runConfigDump(args, label) {
   }
 }
 
-/**
- * A local packed fixture must never fetch its declared peer from a registry:
- * the profile already provides @xmoon76/dsh-pi-tui. Auto-installed peers turn
- * an offline Scene install into a network wait.
- */
-function offlineInstallEnv() {
-  return {
-    ...scene.installation.env,
-    npm_config_auto_install_peers: 'false',
-    PNPM_CONFIG_AUTO_INSTALL_PEERS: 'false',
-    npm_config_offline: 'true',
-    PNPM_CONFIG_OFFLINE: 'true',
-  }
-}
-
 /** Parse the private JSONL log this Supervisor owns. */
 function readMcpFixtureRecords(logPath) {
   const text = readFileSync(logPath, 'utf8')
@@ -5211,7 +5196,7 @@ async function prepareMcpInheritedBundle(fixtures) {
   const tarball = join(packDir, files[0].filename)
   const install = await runTrackedOnce(scene.installation.dshInvocation,
     ['plugin', '--profile', 'pi-tui', 'add', tarball],
-    scene.installation.profileDir, offlineInstallEnv(),
+    scene.installation.profileDir, scene.installation.env,
     'install the private MCP inherited bundle', 300_000)
   if (install.terminal.exit.code !== 0 || install.terminal.exit.signal !== null) {
     throw new Error(`the private MCP inherited bundle installation failed: ${JSON.stringify(install.terminal.exit)}`)
@@ -5338,7 +5323,7 @@ async function handleInstallExtensionFixtures(message) {
     }
     const install = await runTrackedOnce(scene.installation.dshInvocation,
       ['plugin', '--profile', 'pi-tui', 'add', join(packDir, files[0].filename)],
-      scene.installation.profileDir, offlineInstallEnv(),
+      scene.installation.profileDir, scene.installation.env,
       `install the extension fixture ${name}`, 300_000)
     if (install.terminal.exit.code !== 0 || install.terminal.exit.signal !== null) {
       throw new Error(`the extension fixture ${name} installation failed: ${JSON.stringify(install.terminal.exit)}`)
