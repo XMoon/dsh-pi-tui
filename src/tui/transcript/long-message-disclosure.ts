@@ -22,6 +22,8 @@ export interface LongMessageDisclosureGeometry {
 export interface LongMessageDisclosureWindow {
   /** The rows to render, in order (head, marker, tail when compacted). */
   readonly rows: readonly string[]
+  /** Source body row index per rendered row; -1 identifies the marker row. */
+  readonly sourceIndices: readonly number[]
   /** Whether the body exceeds the threshold at all. */
   readonly long: boolean
   /** The marker row index when compacted; undefined otherwise. */
@@ -43,14 +45,25 @@ export function longMessageDisclosureWindow(
   options: { readonly expanded: boolean; readonly marker: (hiddenRows: number) => string },
 ): LongMessageDisclosureWindow {
   const length = bodyRows.length
-  if (length <= geometry.thresholdRows) return { rows: bodyRows, long: false, hiddenRows: 0 }
-  if (options.expanded) return { rows: bodyRows, long: true, hiddenRows: 0 }
+  if (length <= geometry.thresholdRows) {
+    return { rows: bodyRows, sourceIndices: bodyRows.map((_row, index) => index), long: false, hiddenRows: 0 }
+  }
+  if (options.expanded) {
+    return { rows: bodyRows, sourceIndices: bodyRows.map((_row, index) => index), long: true, hiddenRows: 0 }
+  }
   const head = Math.min(geometry.headRows, length)
   const tail = Math.min(geometry.tailRows, Math.max(0, length - head))
-  if (head + tail >= length) return { rows: bodyRows, long: true, hiddenRows: 0 }
+  if (head + tail >= length) {
+    return { rows: bodyRows, sourceIndices: bodyRows.map((_row, index) => index), long: true, hiddenRows: 0 }
+  }
   const hiddenRows = length - head - tail
   return {
     rows: [...bodyRows.slice(0, head), options.marker(hiddenRows), ...bodyRows.slice(length - tail)],
+    sourceIndices: [
+      ...bodyRows.map((_row, index) => index).slice(0, head),
+      -1,
+      ...bodyRows.map((_row, index) => index).slice(length - tail),
+    ],
     long: true,
     markerRow: head,
     hiddenRows,

@@ -8,7 +8,14 @@
  * @module @xmoon76/dsh-pi-tui/tui/components/transcript/compact-text-preview
  */
 
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from '@xmoon76/pi-tui'
+import {
+  bindSelectionRowMetadata,
+  type RowSelectionMeta,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsiWithSelection,
+  type Component,
+} from '@xmoon76/pi-tui'
 
 export interface CompactTextPreviewOptions {
   /** The text to preview. Newlines remain logical breaks during wrapping. */
@@ -87,30 +94,53 @@ export class CompactTextPreview implements Component {
     const prefix = indentWidth === requestedIndentWidth
       ? this.indent
       : truncateToWidth(this.indent, indentWidth, '')
+    const prefixWidth = visibleWidth(prefix)
     if (this.text === '') {
       // A blank content line survives only under preserveBlankLines: it
       // renders as the bare indent row (the paragraph break). The folded
       // compact mode omits it entirely.
       const blank: string[] = this.preserveBlankLines ? [prefix] : []
+      if (blank.length > 0) {
+        bindSelectionRowMetadata(blank, [
+          { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: 0 },
+        ])
+      }
       this.cached.set(safeWidth, blank)
       return blank
     }
-    const bodyWidth = Math.max(1, safeWidth - visibleWidth(prefix))
+    const bodyWidth = Math.max(1, safeWidth - prefixWidth)
     // Drop visually empty wrapped rows: a first grapheme wider than the body
     // width would otherwise emit a leading blank row at tiny terminal widths
     // — as plain text or as a row carrying only style codes. Expanded bodies
     // opt into preserveBlankLines, keeping genuine paragraph breaks.
-    const wrapped = wrapTextWithAnsi(this.text, bodyWidth).filter(row => {
-      if (visibleWidth(row) > 0) return true
-      return this.preserveBlankLines && row === ''
-    })
-    const truncated = wrapped.length > this.maxVisualRows
-    const shown = wrapped.slice(0, this.maxVisualRows)
+    const wrapped = wrapTextWithAnsiWithSelection(this.text, bodyWidth)
+    const kept: Array<{ text: string; joinBefore: string | undefined; blank: boolean }> = []
+    for (let index = 0; index < wrapped.lines.length; index++) {
+      const row = wrapped.lines[index]!
+      const trace = wrapped.selection[index]!
+      if (visibleWidth(row) === 0 && !(this.preserveBlankLines && row === '')) continue
+      kept.push({ text: row, joinBefore: trace.joinBefore, blank: trace.kind !== 'content' })
+    }
+    const truncated = kept.length > this.maxVisualRows
+    const shown = kept.slice(0, this.maxVisualRows)
     if (truncated && shown.length > 0) {
       const last = shown.length - 1
-      shown[last] = appendEllipsis(shown[last] ?? '', bodyWidth)
+      const row = shown[last]!
+      shown[last] = { ...row, text: appendEllipsis(row.text, bodyWidth), blank: false }
     }
-    const lines = shown.map(line => truncateToWidth(`${prefix}${line}`, safeWidth, '…'))
+    const lines = shown.map(row => truncateToWidth(`${prefix}${row.text}`, safeWidth, '…'))
+    const metadata: RowSelectionMeta[] = shown.map((row, index) => {
+      if (row.blank) return { kind: 'blank', spans: [], joinBefore: row.joinBefore, owner: this, row: index }
+      const width = visibleWidth(lines[index]!)
+      return {
+        kind: 'content',
+        spans: width > prefixWidth ? [{ startCol: prefixWidth, endCol: width }] : [],
+        joinBefore: row.joinBefore,
+        owner: this,
+        row: index,
+      }
+    })
+    bindSelectionRowMetadata(lines, metadata)
     this.cached.set(safeWidth, lines)
     return lines
   }

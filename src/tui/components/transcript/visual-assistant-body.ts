@@ -15,10 +15,13 @@
  * @module @xmoon76/dsh-pi-tui/tui/components/transcript/visual-assistant-body
  */
 
-import type {
-  Component,
-  MarkdownOptions,
-  MarkdownTheme,
+import {
+  bindSelectionRowMetadata,
+  getSelectionRowMetadata,
+  type Component,
+  type MarkdownOptions,
+  type MarkdownTheme,
+  type RowSelectionMeta,
 } from '@xmoon76/pi-tui'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type {
@@ -215,6 +218,8 @@ export class VisualAssistantBody implements Component {
 
   render(width: number): string[] {
     const lines: string[] = []
+    const metadata: RowSelectionMeta[] = []
+    let hasMetadata = false
     const entries: PaintedFigureEntry[] = []
     for (const child of this.children) {
       if (child instanceof VisualFigureComponent) {
@@ -232,12 +237,34 @@ export class VisualAssistantBody implements Component {
             actions: painted.actions,
           })
         }
-        lines.push(...childLines)
+        const figureMetadata = getSelectionRowMetadata(childLines)
+        if (figureMetadata !== undefined) hasMetadata = true
+        for (let index = 0; index < childLines.length; index++) {
+          const row = figureMetadata?.[index]
+          metadata.push(
+            row === undefined
+              ? { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: lines.length }
+              : { ...row, owner: this, row: lines.length },
+          )
+          lines.push(childLines[index]!)
+        }
         continue
       }
-      lines.push(...child.render(width))
+      const childLines = child.render(width)
+      const childMetadata = getSelectionRowMetadata(childLines)
+      if (childMetadata !== undefined) hasMetadata = true
+      for (let index = 0; index < childLines.length; index++) {
+        const row = childMetadata?.[index]
+        metadata.push(
+          row === undefined
+            ? { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: lines.length }
+            : { ...row, owner: this, row: lines.length },
+        )
+        lines.push(childLines[index]!)
+      }
     }
     this.paintedFigures = { width, entries }
+    if (hasMetadata) bindSelectionRowMetadata(lines, metadata)
     return lines
   }
 }

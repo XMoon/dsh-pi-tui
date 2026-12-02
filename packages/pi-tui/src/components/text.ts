@@ -1,5 +1,15 @@
+import {
+	bindSelectionRowMetadata,
+	type RowSelectionMeta,
+	shiftSelectionRow,
+} from "../selection-row-metadata.ts";
 import type { Component } from "../tui.ts";
-import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import {
+	applyBackgroundToLine,
+	flattenLines,
+	visibleWidth,
+	wrapTextWithAnsiWithSelection,
+} from "../utils.ts";
 
 /**
  * Text component - displays multi-line text with word wrapping
@@ -9,23 +19,39 @@ export class Text implements Component {
 	private paddingX: number; // Left/right padding
 	private paddingY: number; // Top/bottom padding
 	private customBgFn?: (text: string) => string;
+	/**
+	 * Optional prewrapped input-row copy metadata, one entry per logical line of
+	 * `text` (undefined means the whole input line is copyable content). Only a
+	 * producer that already knows the physical-row provenance (the PTC card's
+	 * prewrapped fragments) passes this. (dsh-pi-tui divergence X081.)
+	 */
+	private selectionSourceRows?: readonly (RowSelectionMeta | undefined)[];
 
 	// Cache for rendered output
 	private cachedText?: string;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
 
-	constructor(text: string = "", paddingX: number = 1, paddingY: number = 1, customBgFn?: (text: string) => string) {
+	constructor(
+		text: string = "",
+		paddingX: number = 1,
+		paddingY: number = 1,
+		customBgFn?: (text: string) => string,
+		selectionSourceRows?: readonly (RowSelectionMeta | undefined)[],
+	) {
 		this.text = text;
 		this.paddingX = paddingX;
 		this.paddingY = paddingY;
 		this.customBgFn = customBgFn;
+		this.selectionSourceRows = selectionSourceRows;
 	}
 
 	setText(text: string): void {
 		// Renderers often set the same text on every update; keep the wrapped lines then.
 		if (text === this.text) return;
 		this.text = text;
+		// Supplied physical-row provenance belongs to the old text.
+		this.selectionSourceRows = undefined;
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
@@ -72,14 +98,49 @@ export class Text implements Component {
 		const contentWidth = Math.max(1, width - paddingX * 2);
 
 		// Wrap text (this preserves ANSI codes but does NOT pad)
-		const wrappedLines = wrapTextWithAnsi(normalizedText, contentWidth);
+		const wrap = wrapTextWithAnsiWithSelection(normalizedText, contentWidth, this.selectionSourceRows);
 
 		// Add margins and background to each line
 		const leftMargin = " ".repeat(paddingX);
 		const rightMargin = " ".repeat(paddingX);
 		const contentLines: string[] = [];
+		const contentMetadata: RowSelectionMeta[] = [];
 
-		for (const line of wrappedLines) {
+		for (let index = 0; index < wrap.lines.length; index++) {
+			const line = wrap.lines[index]!;
+			const trace = wrap.selection[index]!;
+			const sourceRow = this.selectionSourceRows?.[trace.sourceLine];
+			const row = this.paddingY + contentLines.length;
+			// A defined `part` marks an explicit prewrapped PTC fragment: only
+			// that producer keeps its input occurrence identity. Ordinary prefix
+			// declaration is re-owned to THIS Text and its final output row.
+			const preserveSourceIdentity = sourceRow !== undefined && sourceRow.part !== undefined;
+			const owner = preserveSourceIdentity ? sourceRow.owner : this;
+			const ownerRow = preserveSourceIdentity ? sourceRow.row : row;
+			const part = preserveSourceIdentity ? trace.part : undefined;
+			if (trace.kind === "content") {
+				const shifted = shiftSelectionRow(
+					{
+						kind: "content",
+						spans: trace.spans,
+						joinBefore: trace.joinBefore,
+						owner,
+						row: ownerRow,
+						...(part === undefined ? {} : { part }),
+					},
+					paddingX,
+				);
+				contentMetadata.push(shifted);
+			} else {
+				contentMetadata.push({
+					kind: trace.kind,
+					spans: [],
+					joinBefore: trace.joinBefore,
+					owner,
+					row: ownerRow,
+					...(part === undefined ? {} : { part }),
+				});
+			}
 			// Add margins
 			const lineWithMargins = leftMargin + line + rightMargin;
 
@@ -103,7 +164,25 @@ export class Text implements Component {
 		}
 
 		const result = [...emptyLines, ...contentLines, ...emptyLines];
+		const metadata: RowSelectionMeta[] = [
+			...emptyLines.map((_line, index) => ({
+				kind: "layout" as const,
+				spans: [],
+				joinBefore: undefined,
+				owner: this,
+				row: index,
+			})),
+			...contentMetadata,
+			...emptyLines.map((_line, index) => ({
+				kind: "layout" as const,
+				spans: [],
+				joinBefore: undefined,
+				owner: this,
+				row: this.paddingY + contentLines.length + index,
+			})),
+		];
 		flattenLines(result);
+		bindSelectionRowMetadata(result, metadata);
 
 		// Update cache
 		this.cachedText = this.text;

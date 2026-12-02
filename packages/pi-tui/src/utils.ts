@@ -1,4 +1,5 @@
 import { eastAsianWidth } from "get-east-asian-width";
+import type { CellSpan, RowSelectionMeta } from "./selection-row-metadata.ts";
 
 // segmenters (shared instance)
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -1004,49 +1005,241 @@ export function flattenLines(lines: readonly string[]): void {
 	for (const line of lines) Number(line);
 }
 
+/**
+ * Copy provenance for one emitted wrap row (dsh-pi-tui divergence X081).
+ *
+ * `spans` are 0-based half-open terminal cells in the emitted row; `joinBefore`
+ * is the exact dropped copyable whitespace (or `"\n"` plus omitted indentation)
+ * between the previous row and this one, and is `undefined` for a hard boundary.
+ * `part` exists only when the caller supplied prewrapped input row metadata.
+ */
+export type WrapRowSelection = Readonly<{
+	kind: "content" | "blank" | "layout";
+	spans: readonly CellSpan[];
+	joinBefore: string | undefined;
+	part?: number;
+	/** Input logical line this output row came from; internal to the wrap producer. */
+	sourceLine: number;
+}>;
+
+type WrapTrace = Readonly<{
+	raw: string;
+	srcStart: number;
+	srcEnd: number;
+	joinBefore: string | undefined;
+	part: number | undefined;
+}>;
+
+type WrapCapture = {
+	sourceRow: RowSelectionMeta | undefined;
+	firstRowJoin: string | undefined;
+	inputIsBlank: boolean;
+	traces: WrapTrace[];
+	linePart: number;
+	lineIndex: number;
+};
+
+function buildWrapRowSelection(trace: WrapTrace, finalLine: string, capture: WrapCapture): WrapRowSelection {
+	// The final trimEnd() can only remove trailing whitespace; a source span is
+	// clipped by the same number of terminal cells.
+	const trimWidth = visibleWidth(trace.raw) - visibleWidth(finalLine);
+	const contentWidth = trace.srcStart >= 0 ? Math.max(0, visibleWidth(trace.raw) - trimWidth) : 0;
+	let kind: WrapRowSelection["kind"];
+	if (capture.sourceRow?.kind === "layout") {
+		kind = "layout";
+	} else if (capture.sourceRow?.kind === "blank") {
+		kind = "blank";
+	} else if (capture.inputIsBlank) {
+		kind = "blank";
+	} else if (contentWidth > 0) {
+		kind = "content";
+	} else {
+		kind = "layout";
+	}
+	let spans: readonly CellSpan[] = [];
+	if (kind === "content") {
+		if (capture.sourceRow !== undefined) {
+			const sourceEnd = Math.max(trace.srcStart, trace.srcEnd - trimWidth);
+			const inherited: CellSpan[] = [];
+			for (const span of capture.sourceRow.spans) {
+				const start = Math.max(span.startCol, trace.srcStart);
+				const end = Math.min(span.endCol, sourceEnd);
+				if (end > start) inherited.push({ startCol: start - trace.srcStart, endCol: end - trace.srcStart });
+			}
+			spans = inherited;
+		} else {
+			spans = [{ startCol: 0, endCol: contentWidth }];
+		}
+	}
+	return trace.part === undefined
+		? { kind, spans, joinBefore: trace.joinBefore, sourceLine: capture.lineIndex }
+		: { kind, spans, joinBefore: trace.joinBefore, part: trace.part, sourceLine: capture.lineIndex };
+}
+
 export function wrapTextWithAnsi(text: string, width: number): string[] {
+	return wrapTextWithAnsiInternal(text, width, undefined, false).lines;
+}
+
+/**
+ * Wrap text exactly like {@link wrapTextWithAnsi} and additionally capture the
+ * copyable row spans and the proven dropped-whitespace joins. The traversal is
+ * the same one; the capture never re-renders or matches source substrings.
+ *
+ * `sourceRows` optionally supplies the prewrapped input row metadata for each
+ * input logical line (coordinates in the un-padded input line). An undefined
+ * entry means the whole input line is copyable content.
+ */
+export function wrapTextWithAnsiWithSelection(
+	text: string,
+	width: number,
+	sourceRows?: readonly (RowSelectionMeta | undefined)[],
+): { lines: string[]; selection: readonly WrapRowSelection[] } {
+	return wrapTextWithAnsiInternal(text, width, sourceRows, true);
+}
+
+function wrapTextWithAnsiInternal(
+	text: string,
+	width: number,
+	sourceRows: readonly (RowSelectionMeta | undefined)[] | undefined,
+	captureSelection: boolean,
+): { lines: string[]; selection: readonly WrapRowSelection[] } {
 	if (!text) {
-		return [""];
+		const sourceRow = sourceRows?.[0];
+		return {
+			lines: [""],
+			selection:
+				captureSelection && sourceRow !== undefined
+					? [{ kind: "blank", spans: [], joinBefore: sourceRow.joinBefore, part: 0, sourceLine: 0 }]
+					: captureSelection
+						? [{ kind: "blank", spans: [], joinBefore: undefined, sourceLine: 0 }]
+						: [],
+		};
 	}
 
 	// Handle newlines by processing each line separately
 	// Track ANSI state across lines so styles carry over after literal newlines
 	const inputLines = text.split(/\r\n|\r|\n/);
 	const result: string[] = [];
+	const selection: WrapRowSelection[] = [];
 	const tracker = new AnsiCodeTracker();
 
-	for (const inputLine of inputLines) {
+	for (let lineIndex = 0; lineIndex < inputLines.length; lineIndex++) {
+		const inputLine = inputLines[lineIndex]!;
 		// Prepend active ANSI codes from previous lines (except for first line)
 		const prefix = result.length > 0 ? tracker.getActiveCodes() : "";
-		const wrappedLines = wrapSingleLine(prefix + inputLine, width);
-		for (const wrappedLine of wrappedLines) {
-			result.push(wrappedLine);
+		const sourceRow = captureSelection ? sourceRows?.[lineIndex] : undefined;
+		const capture: WrapCapture | undefined = captureSelection
+			? {
+					sourceRow,
+					firstRowJoin: sourceRow !== undefined ? sourceRow.joinBefore : lineIndex > 0 ? "\n" : undefined,
+					inputIsBlank: inputLine.trim().length === 0,
+					traces: [],
+					linePart: 0,
+					lineIndex,
+				}
+			: undefined;
+		const wrappedLines = wrapSingleLine(prefix + inputLine, width, capture);
+		for (let index = 0; index < wrappedLines.length; index++) {
+			const finalLine = wrappedLines[index]!;
+			result.push(finalLine);
+			if (capture !== undefined) {
+				selection.push(buildWrapRowSelection(capture.traces[index]!, finalLine, capture));
+			}
 		}
 		// Update tracker with codes from this line for next iteration
 		updateTrackerFromText(inputLine, tracker);
 	}
 
-	return result.length > 0 ? result : [""];
+	return {
+		lines: result.length > 0 ? result : [""],
+		selection:
+			!captureSelection
+				? []
+				: selection.length > 0
+					? selection
+					: [{ kind: "blank", spans: [], joinBefore: undefined, sourceLine: 0 }],
+	};
 }
 
-function wrapSingleLine(line: string, width: number): string[] {
+function wrapSingleLine(line: string, width: number, capture?: WrapCapture): string[] {
 	if (!line) {
+		capture?.traces.push({
+			raw: "",
+			srcStart: -1,
+			srcEnd: -1,
+			joinBefore: capture.firstRowJoin,
+			part: capture.sourceRow !== undefined ? capture.linePart++ : undefined,
+		});
 		return [""];
 	}
 
 	const visibleLength = visibleWidth(line);
 	if (visibleLength <= width) {
+		capture?.traces.push({
+			raw: line,
+			srcStart: 0,
+			srcEnd: visibleLength,
+			joinBefore: capture.firstRowJoin,
+			part: capture.sourceRow !== undefined ? capture.linePart++ : undefined,
+		});
 		return [line];
 	}
 
 	const wrapped: string[] = [];
 	const tracker = new AnsiCodeTracker();
 	const tokens = splitIntoTokensWithAnsi(line);
+	// The tokenizer preserves order and content, so a token's source column is
+	// the cumulative visible width of every preceding token. Only a participating
+	// producer pays for this map.
+	const tokenColumns: number[] = capture === undefined ? [] : new Array(tokens.length);
+	if (capture !== undefined) {
+		let nextTokenColumn = 0;
+		for (let index = 0; index < tokens.length; index++) {
+			tokenColumns[index] = nextTokenColumn;
+			nextTokenColumn += visibleWidth(tokens[index]!);
+		}
+	}
 
 	let currentLine = "";
 	let currentVisibleLength = 0;
+	let currentSrcStart = -1;
+	let currentSrcEnd = -1;
+	// Whitespace dropped since the last content row (trailing trim or a dropped
+	// whitespace token). This is the EXACT join for the next content row.
+	let pendingJoin = "";
+	let emittedContent = false;
 
-	for (const token of tokens) {
+	const appendToken = (srcStart: number, srcEnd: number): void => {
+		if (currentSrcStart < 0) currentSrcStart = srcStart;
+		currentSrcEnd = srcEnd;
+	};
+
+	// Consume the join accumulated since the previous emitted row. Only a row
+	// that actually carries content consumes it; an empty overflow artifact must
+	// not swallow the gap that belongs to the next real row.
+	const takeJoin = (): string | undefined => {
+		const join = emittedContent ? pendingJoin : capture?.firstRowJoin;
+		pendingJoin = "";
+		return join;
+	};
+	const emit = (text: string, joinBefore: string | undefined): void => {
+		const hasContent = currentSrcStart >= 0 && visibleWidth(text) > 0;
+		capture?.traces.push({
+			raw: text,
+			srcStart: currentSrcStart,
+			srcEnd: currentSrcEnd,
+			joinBefore: hasContent ? joinBefore : undefined,
+			part: capture.sourceRow !== undefined ? capture.linePart++ : undefined,
+		});
+		if (hasContent) emittedContent = true;
+		wrapped.push(text);
+		currentSrcStart = -1;
+		currentSrcEnd = -1;
+	};
+
+	for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex++) {
+		const token = tokens[tokenIndex]!;
+		const tokenColumn = capture === undefined ? 0 : tokenColumns[tokenIndex]!;
 		const tokenVisibleLength = visibleWidth(token);
 		const isWhitespace = isWhitespaceToken(token);
 
@@ -1054,24 +1247,40 @@ function wrapSingleLine(line: string, width: number): string[] {
 		if (tokenVisibleLength > width && !isWhitespace) {
 			if (currentLine) {
 				// Trim before adding the reset, which would otherwise block the final trimEnd()
-				currentLine = currentLine.trimEnd();
+				const trimmedLine = currentLine.trimEnd();
+				const joinBefore =
+					currentSrcStart >= 0 && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
+				const removed = currentLine.slice(trimmedLine.length);
+				pendingJoin += removed;
+				if (currentSrcEnd >= 0) currentSrcEnd -= visibleWidth(removed);
+				currentLine = trimmedLine;
 				// Add specific reset for underline only (preserves background)
 				const lineEndReset = tracker.getLineEndReset();
 				if (lineEndReset) {
 					currentLine += lineEndReset;
 				}
-				wrapped.push(currentLine);
+				emit(currentLine, joinBefore);
 				currentLine = "";
 				currentVisibleLength = 0;
 			}
 
 			// Break long token - breakLongWord handles its own resets
 			const broken = breakLongWord(token, width, tracker);
+			let brokenSourceColumn = tokenColumn;
+			let fragmentJoin = emittedContent ? pendingJoin : capture?.firstRowJoin;
+			pendingJoin = "";
 			for (let i = 0; i < broken.length - 1; i++) {
-				wrapped.push(broken[i]!);
+				const fragment = broken[i]!;
+				const fragmentWidth = visibleWidth(fragment);
+				appendToken(brokenSourceColumn, brokenSourceColumn + fragmentWidth);
+				emit(fragment, fragmentJoin);
+				fragmentJoin = "";
+				brokenSourceColumn += fragmentWidth;
 			}
-			currentLine = broken[broken.length - 1];
+			currentLine = broken[broken.length - 1]!;
 			currentVisibleLength = visibleWidth(currentLine);
+			currentSrcStart = brokenSourceColumn;
+			currentSrcEnd = brokenSourceColumn + currentVisibleLength;
 			continue;
 		}
 
@@ -1080,18 +1289,24 @@ function wrapSingleLine(line: string, width: number): string[] {
 
 		if (totalNeeded > width && currentVisibleLength > 0) {
 			// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
-			let lineToWrap = currentLine.trimEnd();
+			const trimmedLine = currentLine.trimEnd();
+			const joinBefore = currentSrcStart >= 0 && visibleWidth(trimmedLine) > 0 ? takeJoin() : undefined;
+			const removed = currentLine.slice(trimmedLine.length);
+			pendingJoin += removed;
+			if (currentSrcEnd >= 0) currentSrcEnd -= visibleWidth(removed);
+			let lineToWrap = trimmedLine;
 			if (isWhitespace) {
 				// The dropped space may carry codes (e.g. closing a styled word). Keep them on the wrapped line so
 				// the style ends there and is not re-opened on the next line.
 				lineToWrap += extractAnsiCodes(token);
 				updateTrackerFromText(token, tracker);
+				if (capture !== undefined) pendingJoin += stripTerminalSequences(token);
 			}
 			const lineEndReset = tracker.getLineEndReset();
 			if (lineEndReset) {
 				lineToWrap += lineEndReset;
 			}
-			wrapped.push(lineToWrap);
+			emit(lineToWrap, joinBefore);
 			if (isWhitespace) {
 				// Don't start new line with whitespace
 				currentLine = tracker.getActiveCodes();
@@ -1100,14 +1315,20 @@ function wrapSingleLine(line: string, width: number): string[] {
 			}
 			currentLine = tracker.getActiveCodes() + token;
 			currentVisibleLength = tokenVisibleLength;
+			currentSrcStart = tokenColumn;
+			currentSrcEnd = tokenColumn + tokenVisibleLength;
 		} else if (isWhitespace && totalNeeded > width && token.includes("\x1b")) {
 			// Whitespace wider than an empty line. Plain spaces are removed by the final trimEnd(), but codes after
 			// them (e.g. a trailing reset) would block that and leave the line wider than width. Keep only the codes.
 			currentLine += extractAnsiCodes(token);
+			// The token's visible whitespace is dropped. It is a join only when a
+			// previous content row exists; leading whitespace is never restored.
+			if (capture !== undefined) pendingJoin += stripTerminalSequences(token);
 		} else {
 			// Add to current line
 			currentLine += token;
 			currentVisibleLength += tokenVisibleLength;
+			appendToken(tokenColumn, tokenColumn + tokenVisibleLength);
 		}
 
 		updateTrackerFromText(token, tracker);
@@ -1118,11 +1339,12 @@ function wrapSingleLine(line: string, width: number): string[] {
 		// every emitted physical line is self-contained: content appended after
 		// the wrap (cell padding, table borders) cannot inherit the color.
 		// (dsh-pi-tui divergence X021.)
+		const joinBefore = currentSrcStart >= 0 && visibleWidth(currentLine) > 0 ? takeJoin() : undefined;
 		const lineEndReset = tracker.getLineEndReset();
 		if (lineEndReset) {
 			currentLine += lineEndReset;
 		}
-		wrapped.push(currentLine);
+		emit(currentLine, joinBefore);
 	}
 
 	// Trailing whitespace can cause lines to exceed the requested width

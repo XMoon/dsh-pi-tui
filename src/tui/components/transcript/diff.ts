@@ -96,7 +96,20 @@ export interface DiffViewOptions {
  * @param options - cap/hint/header-mode tuning.
  * @returns the colored render lines.
  */
+export interface DiffViewRow {
+  readonly line: string
+  /** Chrome rows (hunk header, elision, truncation footer) are not copyable body rows. */
+  readonly kind: 'content' | 'layout'
+  /** UI-only prefix of a body row: the anchored line-number gutter plus the two-cell diff sign. */
+  readonly prefixWidth: number
+}
+
 export function renderDiffView(diffs: readonly DiffInput[], cwd?: string, options: DiffViewOptions = {}): string[] {
+  return renderDiffViewRows(diffs, cwd, options).map(row => row.line)
+}
+
+/** The SAME diff formatter, returning each row's copy provenance (X081). */
+export function renderDiffViewRows(diffs: readonly DiffInput[], cwd?: string, options: DiffViewOptions = {}): DiffViewRow[] {
   const cap = options.maxLines !== undefined && options.maxLines >= 0
     ? options.maxLines
     : Number.POSITIVE_INFINITY
@@ -119,7 +132,10 @@ export function renderDiffView(diffs: readonly DiffInput[], cwd?: string, option
     return { hunk, anchored, locals, addedCount, removedCount }
   })
   const totalChanged = hunkViews.reduce((total, view) => total + view.addedCount + view.removedCount, 0)
-  const out: string[] = []
+  const out: DiffViewRow[] = []
+  const push = (line: string, kind: DiffViewRow['kind'] = 'content', prefixWidth = 0): void => {
+    out.push({ line, kind, prefixWidth })
+  }
   let body = 0
   let truncated = false
   let shownChanges = 0
@@ -136,7 +152,7 @@ export function renderDiffView(diffs: readonly DiffInput[], cwd?: string, option
     // A no-op hunk has no body rows to consume or hide, so it must not turn
     // an exactly-full budget into a false truncation marker.
     if (locals.length === 0) {
-      if (headerMode !== 'none') out.push(header)
+      if (headerMode !== 'none') push(header, 'layout')
       continue
     }
     // Keep later hunk headers from defeating the global folded body budget.
@@ -149,7 +165,7 @@ export function renderDiffView(diffs: readonly DiffInput[], cwd?: string, option
     const elideIndent = anchored ? '     ' : ''
     lastElideIndent = elideIndent
     sawHunk = true
-    if (headerMode !== 'none') out.push(header)
+    if (headerMode !== 'none') push(header, 'layout')
 
     for (const [index, local] of locals.entries()) {
       if (index > 0 && local.gapBefore > 0) {
@@ -158,7 +174,7 @@ export function renderDiffView(diffs: readonly DiffInput[], cwd?: string, option
           break outer
         }
         const gap = local.gapBefore
-        out.push(color.diffMeta(`${elideIndent}… ${gap} unchanged line${gap > 1 ? 's' : ''} …`))
+        push(color.diffMeta(`${elideIndent}… ${gap} unchanged line${gap > 1 ? 's' : ''} …`), 'layout')
         body++
       }
       // Emit rows one at a time; allow mid-hunk truncation so a single huge
@@ -169,7 +185,7 @@ export function renderDiffView(diffs: readonly DiffInput[], cwd?: string, option
           truncated = true
           break outer
         }
-        out.push(formatDiffRow(line, anchored))
+        push(formatDiffRow(line, anchored), 'content', (anchored ? 5 : 0) + 2)
         body++
         if (line.kind !== 'context') shownChanges++
       }
@@ -178,11 +194,11 @@ export function renderDiffView(diffs: readonly DiffInput[], cwd?: string, option
   if (truncated) {
     const hidden = totalChanged - shownChanges
     const hint = options.expandHint ?? 'click to expand'
-    out.push(color.diffMeta(
+    push(color.diffMeta(
       hidden > 0
         ? `${lastElideIndent}… ${hidden} more change${hidden > 1 ? 's' : ''} hidden (${hint})`
         : `${lastElideIndent}… more diff lines hidden (${hint})`,
-    ))
+    ), 'layout')
   }
   return out
 }

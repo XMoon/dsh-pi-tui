@@ -1237,8 +1237,11 @@ test('fullscreen: selecting the complete expanded message copies its real text',
   vt.sendInput(`\x1b[<0;40;${lastY + 1}m`)
   await vt.waitForRender()
 
-  const expected = ['❯ line1', ...Array.from({ length: 10 }, (_, index) => `line${index + 2}`)].join('\n')
-  assert.equal(copied.join('\n'), expected, 'the complete expanded text must copy verbatim (with its prompt prefix)')
+  // X081: the fullscreen transcript selection copies the LOGICAL message text.
+  // The `❯ ` role marker and the two-cell continuation indent are presentation
+  // chrome, not message content, so they are not in the payload.
+  const expected = ['line1', ...Array.from({ length: 10 }, (_, index) => `line${index + 2}`)].join('\n')
+  assert.equal(copied.join('\n'), expected, 'the complete expanded message must copy its logical text')
   app.setFullscreen(false)
   app.stop()
 })
@@ -1401,9 +1404,11 @@ test('fullscreen: a rebuild between press and release still copies the real pain
   assert.ok(copied.length >= 1, `expected a copy gesture:\n${rows.join('\n')}`)
   const text = copied.join('\n')
   assert.ok(!text.includes('Collapse'), `no collapse chrome may ever be copied:\n${text}`)
-  // No copy filter exists any more: the painted REAL row below the user tail is
-  // copied verbatim, never blanked.
-  assert.ok(text.includes(paintedBelow.trim()), `a real painted row was wrongly blanked:\n${text}`)
+  // No copy filter exists any more: the real message row below the user tail is
+  // copied, never blanked. X081 removes only the assistant bullet chrome from
+  // the logical payload (`🐋  a-1` paints as `a-1`).
+  const paintedContent = paintedBelow.trim().replace(/^\S+\s+/u, '')
+  assert.ok(text.includes(paintedContent), `a real painted row was wrongly blanked:\n${text}`)
   app.setFullscreen(false)
   app.stop()
 })

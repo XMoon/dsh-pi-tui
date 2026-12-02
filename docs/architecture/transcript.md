@@ -876,6 +876,28 @@ The canonical Footer item is `display-preset` and always shows the active
 preset; the historical `focus-mode` item remains for custom-layout compatibility
 and renders only when the canonical preset is Focus.
 
+## Fullscreen logical selection copy
+
+The Fullscreen transcript's application-owned text selection copies the logical
+displayed text of the selected rows, not their padded physical rows:
+
+- layout padding, `Spacer`/FocusLivePadding rows, role bullets and bubble
+  markers, card headers, read/search line-number gutters, shell prompts, diff
+  gutters and known continuation indents are not content;
+- soft-wrap rows join with the exact whitespace the renderer dropped; real
+  newlines, blank logical lines, content indentation and interior/trailing
+  content spaces survive;
+- Markdown keeps the displayed list/heading markers and table structure, code
+  keeps its code body without fences or outer indent, and hidden href/markup or
+  folded/truncated content is never reconstructed;
+- a row with no provenance (opaque plugin/component output) keeps the historical
+  physical-row copy and never soft-joins a known logical row.
+
+The selection range remains the existing character/word/physical-line range and
+the existing clipboard sink; copy truth is the displayed projection, never
+byte-exact Session/tool source. Regular/Main terminal-native selection, the X068
+overlay selection and every other independent view are unchanged.
+
 ## Direct and Remote parity
 
 Display semantics are Client-local and must not become a second wire protocol.

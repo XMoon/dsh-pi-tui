@@ -23,7 +23,14 @@
  * @module @xmoon76/dsh-pi-tui/tui/components/transcript/context-row
  */
 
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from '@xmoon76/pi-tui'
+import {
+  bindSelectionRowMetadata,
+  type RowSelectionMeta,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsiWithSelection,
+  type Component,
+} from '@xmoon76/pi-tui'
 import { iconPrefix } from '../../icons.ts'
 import type { IconStyle } from '../../../domain/display/icons.ts'
 import { longMessageDisclosureWindow, type LongMessageDisclosureGeometry } from '../../transcript/long-message-disclosure.ts'
@@ -43,6 +50,13 @@ type ContextSystemRow = Extract<TranscriptMessage, { kind: 'system' }>
  * expresses. */
 const BODY_INDENT = '  '
 
+/** One painted body row plus its copy provenance (X081). */
+interface ContextBodyRow {
+  readonly text: string
+  readonly kind: 'content' | 'blank'
+  readonly joinBefore: string | undefined
+}
+
 /** The body geometry of one standalone Context card at `width`: the shared
  * indent (EMPTY when the terminal cannot hold it beside at least one content
  * cell, so the lead never overflows a narrow framebuffer) and the content
@@ -57,53 +71,56 @@ function bodyGeometry(width: number): { indent: string; contentWidth: number } {
  * Never truncates to a single row: the caller's contract decides how many
  * rows are shown.
  *
- * Wide-grapheme artifact suppression (width contract): `wrapTextWithAnsi`
- * cannot split a wide grapheme, so a CONTENT-BEARING logical line can come
- * back as a zero-width physical row beside an over-wide one (a CJK/emoji
- * glyph at content width 1 yields `['', glyph]`). That zero-width row carries
- * no visible content — it is a wrapping artifact, and keeping it would add a
+ * Wide-grapheme artifact suppression (width contract): the wrapper cannot
+ * split a wide grapheme, so a CONTENT-BEARING logical line can come back as a
+ * zero-width physical row beside an over-wide one (a CJK/emoji glyph at
+ * content width 1 yields `['', glyph]`). That zero-width row carries no
+ * visible content — it is a wrapping artifact, and keeping it would add a
  * ghost physical row and shift the long-message window/threshold math.
  * Provenance is per LOGICAL LINE: a blank or whitespace-only line keeps its
- * established blank-row contract. A blanket `visibleWidth(row) === 0` filter
- * would delete genuinely blank source lines, so it is deliberately not used.
+ * established blank-row contract.
  */
-function wrappedRows(text: string, width: number, paint: (row: string) => string): string[] {
+function wrappedBodyRows(text: string, width: number, paint: (row: string) => string): ContextBodyRow[] {
   if (text === '') return []
   const safeWidth = Math.max(1, width)
-  const rows: string[] = []
+  const rows: ContextBodyRow[] = []
   for (const logical of text.split(/\r\n|\r|\n/)) {
-    const wrapped = wrapTextWithAnsi(logical, safeWidth)
-    // A blank/whitespace-only logical line is NOT an artifact question: its
-    // rows are kept exactly as the blank-line contract produces them.
-    if (!/\S/.test(logical)) {
-      for (const row of wrapped) rows.push(truncateToWidth(row, safeWidth, '…'))
-      continue
-    }
-    for (const row of wrapped) {
+    const wrapped = wrapTextWithAnsiWithSelection(logical, safeWidth)
+    const blankLogical = !/\S/.test(logical)
+    for (let index = 0; index < wrapped.lines.length; index++) {
+      const row = wrapped.lines[index]!
+      const trace = wrapped.selection[index]!
       const clipped = truncateToWidth(row, safeWidth, '…')
-      if (clipped !== '') rows.push(clipped)
+      // A blank/whitespace-only logical line is NOT an artifact question: its
+      // rows are kept exactly as the blank-line contract produces them.
+      if (!blankLogical && clipped === '') continue
+      rows.push({
+        text: paint(clipped),
+        kind: trace.kind === 'content' ? 'content' : 'blank',
+        joinBefore: trace.joinBefore,
+      })
     }
   }
-  return rows.map(paint)
+  return rows
 }
 
 /** The card BODY rows of one logical text: the text wraps/truncates at the
  * reduced body budget, then each physical row takes the shared indent INSIDE
  * the paint call — so the painted row and its indent stay one unit and
  * `visibleWidth(row) <= width` holds at every width. */
-function indentedWrappedRows(text: string, width: number, paint: (row: string) => string): string[] {
+function indentedWrappedRows(text: string, width: number, paint: (row: string) => string): ContextBodyRow[] {
   const { indent, contentWidth } = bodyGeometry(width)
-  return wrappedRows(text, contentWidth, row => paint(`${indent}${row}`))
+  return wrappedBodyRows(text, contentWidth, row => paint(`${indent}${row}`))
 }
 
 /** The existing Context body rules for an expanded payload (parsed skill /
  * system envelopes render their content, never raw XML); plain text keeps its
  * raw body. Every payload row is an indented card body row. */
-function payloadRows(text: string, width: number): string[] {
+function payloadRows(text: string, width: number): ContextBodyRow[] {
   const safe = sanitizeDisplayText(text)
   const body = systemContextBody(safe)
   const lines = body ?? safe.split('\n')
-  const rows: string[] = []
+  const rows: ContextBodyRow[] = []
   for (const line of lines) rows.push(...indentedWrappedRows(line, width, color.textDim))
   return rows
 }
@@ -135,6 +152,33 @@ function headerRow(text: string, width: number): string {
   return color.textMuted(truncateToWidth(text, Math.max(1, width), '…'))
 }
 
+/** Append the card's rows and bind their copy provenance. Headers and the
+ * overflow marker stay independent hard rows; body rows keep the two-cell
+ * lead excluded and their proven soft joins. */
+function bindContextRows(owner: object, width: number, header: string, body: readonly ContextBodyRow[]): string[] {
+  const rows = [header, ...body.map(row => row.text)]
+  const indentWidth = bodyGeometry(width).indent.length
+  const metadata: RowSelectionMeta[] = [
+    { kind: 'layout', spans: [], joinBefore: undefined, owner, row: 0 },
+  ]
+  for (let index = 0; index < body.length; index++) {
+    const row = body[index]!
+    if (row.kind === 'blank') {
+      metadata.push({ kind: 'blank', spans: [], joinBefore: row.joinBefore, owner, row: index + 1 })
+      continue
+    }
+    const rowWidth = visibleWidth(row.text)
+    metadata.push({
+      kind: 'content',
+      spans: rowWidth > indentWidth ? [{ startCol: indentWidth, endCol: rowWidth }] : [],
+      joinBefore: row.joinBefore,
+      owner,
+      row: index + 1,
+    })
+  }
+  return bindSelectionRowMetadata(rows, metadata)
+}
+
 /**
  * `form: 'notice'` — a standalone producer notice. Collapsed shows the
  * producer title plus the producer-authored summary at normal brightness
@@ -160,12 +204,13 @@ export class NoticeContextRow implements Component {
       ? agentContextHeader('settled', senderDisplayName)
       : message.label === undefined || message.label === '' ? 'Notice' : sanitizedPhysicalLine(message.label)
     const head = `${icon}${title}${expanded ? '' : expandAffordance(expandHint)}`
-    const rows = [headerRow(head, width)]
+    const header = headerRow(head, width)
+    const body: ContextBodyRow[] = []
     if (message.summary !== undefined && message.summary !== '') {
-      rows.push(...indentedWrappedRows(sanitizeDisplayText(message.summary), width, color.text))
+      body.push(...indentedWrappedRows(sanitizeDisplayText(message.summary), width, color.text))
     }
-    if (expanded) rows.push(...payloadRows(message.text, width))
-    return rows
+    if (expanded) body.push(...payloadRows(message.text, width))
+    return bindContextRows(this, width, header, body)
   }
 }
 
@@ -212,14 +257,26 @@ export class RelayContextRow implements Component {
     // takes the shared indent so its own disclosure marker (below) sits on
     // the SAME left edge — never a mixed boundary.
     const { indent, contentWidth } = bodyGeometry(width)
-    const bodyRows = wrappedRows(sanitizeDisplayText(message.text), contentWidth, row => color.text(`${indent}${row}`))
+    const bodyRows = wrappedBodyRows(sanitizeDisplayText(message.text), contentWidth, row => color.text(`${indent}${row}`))
     // The marker is chrome: clip it to the current width so every returned
     // element stays exactly one physical row even on a very narrow terminal.
-    const marker = color.textMuted(truncateToWidth(`${indent}…`, Math.max(1, width), '…'))
-    const window = longMessageDisclosureWindow(bodyRows, this.geometry, { expanded, marker: () => marker })
+    const markerText = truncateToWidth(`${indent}…`, Math.max(1, width), '…')
+    const marker = color.textMuted(markerText)
+    const window = longMessageDisclosureWindow(bodyRows.map(row => row.text), this.geometry, { expanded, marker: () => marker })
     const collapsed = window.markerRow !== undefined
-    const rows = [headerRow(`${icon}${title}${collapsed ? expandAffordance(expandHint) : ''}`, width)]
-    rows.push(...window.rows)
+    const header = headerRow(`${icon}${title}${collapsed ? expandAffordance(expandHint) : ''}`, width)
+    const body: ContextBodyRow[] = window.rows.map((text, index) => {
+      const sourceIndex = window.sourceIndices[index]!
+      if (sourceIndex < 0) return { text, kind: 'content', joinBefore: undefined }
+      const source = bodyRows[sourceIndex]!
+      // The tail is a hard row after the marker: it is not a new source
+      // start and can never soft-join the hidden range.
+      const joinBefore = collapsed && window.markerRow !== undefined && index === window.markerRow + 1
+        ? undefined
+        : source.joinBefore
+      return { text, kind: source.kind, joinBefore }
+    })
+    const rows = bindContextRows(this, width, header, body)
     this.cachedWidth = width
     this.cachedRows = rows
     return rows
@@ -246,8 +303,8 @@ export class RecallContextRow implements Component {
     const title = message.label === undefined || message.label === ''
       ? 'Session recall'
       : `Session recall · ${sanitizedPhysicalLine(message.label)}`
-    const rows = [headerRow(`${icon}${title}${expanded ? '' : expandAffordance(expandHint)}`, width)]
-    if (expanded) rows.push(...payloadRows(message.text, width))
-    return rows
+    const header = headerRow(`${icon}${title}${expanded ? '' : expandAffordance(expandHint)}`, width)
+    const body = expanded ? payloadRows(message.text, width) : []
+    return bindContextRows(this, width, header, body)
   }
 }

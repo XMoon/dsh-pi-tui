@@ -91,8 +91,8 @@
 
 ## Summary
 
-- Records: 81
-- Statuses: `ABSORBED_UPSTREAM`: 4, `ACTIVE`: 64, `MOVED_TO_HOST`: 3, `REMOVED_UNUSED`: 6, `SUPERSEDED`: 4
+- Records: 82
+- Statuses: `ABSORBED_UPSTREAM`: 4, `ACTIVE`: 65, `MOVED_TO_HOST`: 3, `REMOVED_UNUSED`: 6, `SUPERSEDED`: 4
 
 | ID | Status | Risk | Categories | Upstream equivalence |
 | --- | --- | --- | --- | --- |
@@ -177,6 +177,7 @@
 | X078 | ACTIVE | HIGH | BUGFIX_MISSING_UPSTREAM | NO |
 | X079 | ACTIVE | MEDIUM | BUGFIX_MISSING_UPSTREAM | NO |
 | X080 | ACTIVE | HIGH | BUGFIX_MISSING_UPSTREAM | NO |
+| X081 | ACTIVE | HIGH | LOCAL_UX | NO |
 
 ## Divergences
 
@@ -2114,12 +2115,13 @@ Declined editor replacement and seat handoffs need to install normalized text an
 
 #### Why it exists
 
-Fullscreen transcript lines reserve leading columns for a bullet/emoji. Copying a selection that begins at physical column zero should remove only that synthetic padding, while mid-line spaces and residual real indentation survive the bounded strip.
+Fullscreen transcript lines reserve leading columns for a bullet/emoji. The historical physical-row copy removes only that synthetic padding, while mid-line spaces and residual real indentation survive the bounded strip. Since X081, the host transcript fullscreen view opts into logical copy and no longer uses this heuristic; X024 remains the compatibility rule for every other ScrollView and for unmarked/legacy rows.
 
 #### Changed surface
 
 - copySelectionToClipboard receives selection start metadata
 - line-head-only removal of one to three synthetic spaces
+- the heuristic applies only to non-opt-in ScrollViews and unmarked/legacy rows; the X081 transcript view bypasses it
 
 #### Dependency map
 
@@ -2140,16 +2142,17 @@ Fullscreen transcript lines reserve leading columns for a bullet/emoji. Copying 
 - Audit note: The host cannot move this behavior to a string-only wrapper.
 
 **Behavioral coupling**
-- a single-row selection beginning at column zero strips synthetic padding
+- a single-row selection beginning at column zero strips synthetic padding in a non-opt-in view
 - a selection beginning mid-line keeps its first-row leading spaces
 - four or more real indentation spaces are not all stripped; residual indentation survives
-- Audit note: The implementation applies the column-zero strip per copied row; its bounded 1-to-3-space removal leaves residual indentation on four-plus-space lines. Multi-row selections beginning mid-line, ANSI, wide-grapheme, and scroll cases still need explicit coverage. A text-only host callback loses the selection metadata required for equivalence.
+- the host transcript fullscreen ScrollView opts into X081 and therefore bypasses this heuristic entirely
+- Audit note: X024 survives only as the legacy physical-row fallback. X081 owns the transcript view logical projection, so the old per-row trim/strip no longer mutates supported transcript content; multi-row ANSI/wide-grapheme coverage remains in X081 tests.
 
 #### Guarding tests
 
-- packages/pi-tui/test/tui-alt-screen.test.ts: line-head and mid-line selection copy cases
-- test/clipboard.test.ts and fullscreen clipboard integration
-- Missing dedicated multi-row mid-line/ANSI/wide-grapheme regression; add before retirement
+- packages/pi-tui/test/tui-alt-screen.test.ts: X024 line-head and mid-line selection copy cases (non-opt-in default view)
+- packages/pi-tui/test/tui-alt-screen.test.ts: X081 logical transcript selection cases (opt-in view bypasses X024)
+- test/tui/fullscreen-transcript-selection.test.ts: real product selection journey
 
 #### Upstream comparison
 
@@ -2164,8 +2167,8 @@ Fullscreen transcript lines reserve leading columns for a bullet/emoji. Copying 
 
 #### Retirement conditions
 
-- Expose selection metadata upstream or remove synthetic padding from selectable text, then map line-head, mid-line, and real-indentation behavior one-for-one.
-- Run the selection and clipboard compatibility tests.
+- Retire only when every remaining non-opt-in ScrollView consumer no longer needs the synthetic-padding rule (or the rule moves upstream), then remove the 1-3 cell strip and rerun the default-view selection cases.
+- X081 does not retire X024 by itself: the transcript path is only one consumer, and legacy/unmarked rows still execute this rule.
 
 #### Replacement mapping
 
@@ -6916,3 +6919,100 @@ The fork suppressed the process-wide iTerm2 image capability whenever AltScreen 
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
 - Notes: Audited against pinned upstream f9a26365568127461c47a07a37dcb42c140a3ac5, which contains the old iTerm2 suppression/save/restore behavior; X080 is therefore a real fork divergence. Root/fork tests pass, and the installed-tarball real-iTerm2 matrix passes for the Regular SVG thumbnail, the fullscreen OSC 1337 Preview at 100x30/44x20/30x10, Tab to Source, and CSI-u Escape back to the transcript. Physical qualification evidence is recorded outside repository docs.
+
+### X081 — Fullscreen transcript copy uses logical displayed text
+
+- Status: `ACTIVE`
+- Category: `LOCAL_UX`
+- Risk: `HIGH`
+- Files: `src/selection-row-metadata.ts`, `src/utils.ts`, `src/components/text.ts`, `src/components/markdown.ts`, `src/components/scroll-view.ts`, `src/tui.ts`, `src/tui-alt-screen.ts`, `src/index.ts`
+- Last audited: `2026-12-02`
+- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+
+#### Why it exists
+
+A fullscreen transcript drag must copy the logical displayed text: layout padding and role/chrome prefixes are excluded, soft-wrap whitespace is restored exactly, real newlines and content indentation survive, and blank/folded/table structure keeps its visible boundaries. The physical render array alone cannot distinguish a soft wrap, a real newline or a dropped space, so a string-only clipboard wrapper cannot recover the logical text. The host needs a sparse, render-array-bound provenance sidecar plus one opt-in on the transcript ScrollView; no second document, selection owner or clipboard transport is introduced.
+
+#### Changed surface
+
+- A module-local WeakMap binds immutable RowSelectionMeta sidecars to the exact render arrays (spans, kind, joinBefore, owner/local row, optional prewrapped part).
+- wrapTextWithAnsiWithSelection runs the SAME wrap traversal and records exact dropped-whitespace joins and copyable cell spans without changing emitted strings.
+- Text and Markdown attach provenance through padding/prefix composition and preserve it in their existing caches; Container composes child provenance with hard independent boundaries and only the proven PTC fragment chain keeps a cross-child soft join.
+- ScrollViewOptions.selectionCopy='logical' is the single opt-in; only the host fullscreen transcript view sets it.
+- TuiAltScreen keeps its existing selection range/highlight/clipboard owner, captures the committed opt-in document at press time, validates the selected occurrences before read/paint, resolves the document row from the committed layout, and extracts only intersected content spans.
+- X024/X074 remain the fallback for non-opt-in and unmarked/legacy/image rows; X068 overlay extraction is untouched.
+
+#### Dependency map
+
+**Vendor internal**
+- The sidecar is a WeakMap keyed by the exact render array; it has no strong map, timer, session cache or enumerable property.
+- wrapTextWithAnsi keeps its emitted strings and ANSI/X021 behavior unchanged; provenance is only computed for participating producers.
+- Text/Markdown render caches store the sidecar with the same lifecycle as their rows; proof renders never write the normal cache.
+- TuiAltScreen remains the only alt-screen selection/clipboard owner; the sidecar is read only through its existing extraction sink.
+- Audit note: The fork traversal, cache keys and selection state machine are not duplicated. X024 legacy extraction is retained for non-opt-in rows.
+
+**Inheritance / structural**
+- Component.render(width): string[] and the Component interface are unchanged; third-party components need no new method.
+- ScrollView inherits Container and only adds an internal read-only opt-in; TuiAltScreen selection subclasses keep the inherited range.
+- Audit note: No structural subclass or component contract was replaced.
+
+**Host**
+- src/tui-app.ts sets the single opt-in on this.fullscreenScroll and declares per-row prefixes for its known transcript producers (Markdown/bullet, user bubble, Thinking, Context, folded/expanded tool cards, shell/read/search/diff/PTC, workflow, chrome rows).
+- src/tui/components/transcript-leaves.ts forwards/shifts child provenance for the gutter, bullet, user bubble, spacer and focus padding.
+- src/tui/components/transcript/** carries provenance through context rows, shared-definition prefixes, visual-assistant composition, search highlighting, chart and compact previews.
+- src/client/clipboard/copy.ts is unchanged: the existing Client-local policy still receives the final string.
+- Audit note: The host transcript is the only intended consumer; other ScrollViews and the Regular/Main surface keep their existing copy semantics.
+
+**Public / extension**
+- The new metadata functions/types are exported only through the private fork entry for host composition; no root extension/SDK/public API is added.
+- Third-party components that return plain string[] stay legacy and are never forced to adopt the sidecar.
+- Audit note: No public extension contract changes.
+
+**Behavioral coupling**
+- Same painted rows from a soft wrap and a hard newline copy their real separator; multiple dropped spaces are restored exactly.
+- Text padding, role bullets/markers, bubble background padding, layout rows and folded/ellipsis chrome are excluded while real leading/interior/trailing content cells and code indentation survive.
+- Markdown lists/quotes/code/tables keep their semantic markers and visible structure; hidden href/markup, hidden folded tails and media protocols are never invented.
+- A logical selection is valid across pure scroll and appends outside the selected range; a resize, reflow, owner replacement, content rewrite or removed view refuses the stale range before read/paint.
+- Non-opt-in ScrollViews, the X068 overlay selection, image/SIXEL rows and legacy/unmarked rows keep the historical physical-row contract.
+- Audit note: Covered by the fork provenance/AltScreen tests and the real TuiApp fullscreen selection journey; real-terminal copy reception is a separate qualification item.
+
+#### Guarding tests
+
+- packages/pi-tui/test/wrap-ansi.test.ts: X081 wrap provenance (soft hard multi-space long URL blank line inherited span)
+- packages/pi-tui/test/tui-alt-screen.test.ts: X081 logical transcript selection (soft wrap padding hard/blank indent stale range)
+- test/tui/fullscreen-transcript-selection.test.ts: real TuiApp fullscreen logical copy, user bubble, settled card body and stale resize
+- test/extension/long-user-disclosure.test.ts: updated logical payload and press-time painted-frame fence
+
+#### Upstream comparison
+
+- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Semantic equivalence: `NO`
+- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Relevant upstream files:
+- packages/tui/src/tui-alt-screen.ts
+- packages/tui/src/utils.ts
+- packages/tui/src/components/text.ts
+- packages/tui/src/components/markdown.ts
+- Relevant issues/PRs:
+- https://github.com/earendil-works/pi/issues/8019
+- https://github.com/earendil-works/pi/pull/7721
+- https://github.com/earendil-works/pi/pull/8407
+- Remaining semantic delta: Pinned upstream copies flattened physical rows and has no logical row provenance, so a soft wrap, a hard newline and dropped whitespace are indistinguishable after rendering. Upstream proposals (sidecar/custom wrapping/APC markers) are unmerged. The fork adds an opt-in WeakMap sidecar consumed only by the host transcript ScrollView; upstream behavior is unchanged for every other consumer.
+
+#### Retirement conditions
+
+- Retire only if upstream ships an equivalent logical-row provenance contract that the host can consume without a custom wrapper and the complete transcript producer coverage can migrate one-for-one.
+- Retirement must rerun the fork provenance/AltScreen tests, the real TuiApp fullscreen selection journey, and the real-terminal copy reception qualification.
+
+#### Replacement mapping
+
+- None recorded.
+
+#### Retirement evidence
+
+- None recorded.
+
+#### Audit record
+
+- Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
+- Notes: Implemented against pinned upstream f9a26365568127461c47a07a37dcb42c140a3ac5. Emitted wrap/render strings and existing caches are unchanged; new behavior is opt-in at one host ScrollView and covered at both fork and real product levels.

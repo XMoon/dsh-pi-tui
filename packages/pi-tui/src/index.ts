@@ -194,6 +194,21 @@ export {
 	type ViewportTUI,
 } from "./tui.ts";
 export { dispatchMouseEvent, retargetMouseEvent } from "./tui.ts";
+// Sparse selection row metadata (dsh-pi-tui divergence X081). Exported for the
+// host transcript producers through this private fork entry only; it is not a
+// root extension or public API contract.
+export {
+	bindSelectionRowMetadata,
+	blankSelectionRow,
+	type CellSpan,
+	contentSelectionRow,
+	copySelectionRowMetadata,
+	getSelectionRowMetadata,
+	layoutSelectionRow,
+	legacySelectionRow,
+	type RowSelectionMeta,
+	shiftSelectionRow,
+} from "./selection-row-metadata.ts";
 export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
 export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";
 // Rendered transcript search matcher (dsh-pi-tui divergence X028): the host
@@ -215,5 +230,7 @@ export {
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
+	wrapTextWithAnsiWithSelection,
+	type WrapRowSelection,
 } from "./utils.ts";
 export type { WheelScrollLines } from "./wheel-scroll.ts";

@@ -19,6 +19,7 @@ import {
 	type ScrollbarGeometry,
 } from "./layout.ts";
 import { getLayoutNode } from "./layout-node.ts";
+import { getSelectionRowMetadata } from "./selection-row-metadata.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
@@ -318,6 +319,18 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private previousSixelRows: number[] = [];
 	private selectionAnchor?: SelectionPoint;
 	private selectionFocus?: SelectionPoint;
+	/**
+	 * The committed opt-in transcript document a logical selection gesture
+	 * started on, plus the width it was painted at. This is NOT a second
+	 * selection: it only proves that the rows the range names are still the
+	 * same displayed occurrences before a read/paint. (dsh-pi-tui divergence
+	 * X081.)
+	 */
+	private selectionLogicalOrigin?: {
+		document: readonly string[];
+		width: number;
+		scrollView: ScrollView;
+	};
 	private selectionGranularity: SelectionGranularity = "character";
 	private selectionInitialRange?: SelectionRange;
 	private lastClick?: ClickTarget;
@@ -554,6 +567,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.selectionGranularity = "character";
 		this.selectionInitialRange = undefined;
 		this.overlaySelectionOrigin = undefined;
+		this.selectionLogicalOrigin = undefined;
 		this.lastClick = undefined;
 		this.pressedUrl = undefined;
 		this.selectionDragged = false;
@@ -1432,6 +1446,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		// the modal barrier, focus-out, a stale region, the scrollbar or stop.
 		// (dsh-pi-tui divergence X068.)
 		this.overlaySelectionOrigin = undefined;
+		this.selectionLogicalOrigin = undefined;
 		this.pressedUrl = undefined;
 		this.selectionDragged = false;
 		// The press-time dispatch snapshot is dead once the selection
@@ -1829,6 +1844,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.selectionGranularity = "character";
 		this.selectionInitialRange = undefined;
 		this.overlaySelectionOrigin = undefined;
+		this.selectionLogicalOrigin = undefined;
 		this.lastClick = undefined;
 		this.pressedUrl = undefined;
 		this.selectionDragged = false;
@@ -1866,8 +1882,19 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (visibleBottom < visibleTop) return undefined;
 		const pointerRow = Math.max(visibleTop, Math.min(visibleBottom, y));
 		const maxContentRow = Math.max(0, (box.scrollContentLines?.length ?? 1) - 1);
+		// A logical-copy view resolves the document row from the COMMITTED layout:
+		// the pointer names a cell of the frame the user saw, and the content
+		// child's own translated top is that frame's scroll offset. Reading the
+		// live `scrollTop` here would mix a newer scroll state with an older
+		// painted frame. (dsh-pi-tui divergence X081.)
+		let documentRow: number;
+		if (scrollView.selectionCopy === "logical" && box.children[0] !== undefined) {
+			documentRow = pointerRow - box.children[0].rect.y;
+		} else {
+			documentRow = scrollView.scrollTop + pointerRow - box.rect.y;
+		}
 		return {
-			row: Math.max(0, Math.min(maxContentRow, scrollView.scrollTop + pointerRow - box.rect.y)),
+			row: Math.max(0, Math.min(maxContentRow, documentRow)),
 			col: Math.max(0, Math.min(box.rect.width - 1, x - box.rect.x)),
 			scrollView,
 		};
@@ -2195,6 +2222,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.selectionAnchor = range?.start ?? anchor;
 		this.selectionFocus = range?.end ?? anchor;
 		this.selectionDragged = false;
+		this.captureLogicalSelectionOrigin(this.selectionAnchor.scrollView);
 		// An overlay-owned selection never arms a hyperlink: the region's text is
 		// the modal's own content, not a transcript link under it.
 		// (dsh-pi-tui divergence X068.)
@@ -2245,6 +2273,132 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return { start: Math.max(minColumn, start), end: Math.min(maxColumn, end) };
 	}
 
+	/**
+	 * Capture the committed opt-in document a logical gesture starts on. The
+	 * range itself stays in the one existing selection owner; this latch only
+	 * records which painted occurrences the range named. (dsh-pi-tui divergence
+	 * X081.)
+	 */
+	private captureLogicalSelectionOrigin(scrollView: ScrollView | undefined): void {
+		this.selectionLogicalOrigin = undefined;
+		if (scrollView === undefined || scrollView.selectionCopy !== "logical" || this.currentLayout === undefined) {
+			return;
+		}
+		const box = getScrollViewBox(this.currentLayout, scrollView);
+		if (!box?.scrollContentLines) return;
+		this.selectionLogicalOrigin = {
+			document: box.scrollContentLines,
+			width: box.rect.width,
+			scrollView,
+		};
+	}
+
+	/**
+	 * Whether the rows the selection names are still the same displayed
+	 * occurrences in the committed layout. A same array is always current;
+	 * otherwise only the SELECTED rows are compared (text, semantic spans and
+	 * the actual owner/local occurrence), never SGR bytes. (X081.)
+	 */
+	private isLogicalSelectionCurrent(
+		selection: { start: SelectionPoint; end: SelectionPoint },
+		layout: LayoutFrame | undefined = this.currentLayout,
+	): boolean {
+		const origin = this.selectionLogicalOrigin;
+		if (origin === undefined) return false;
+		if (selection.start.scrollView !== origin.scrollView) return false;
+		if (layout === undefined) return false;
+		const box = getScrollViewBox(layout, origin.scrollView);
+		if (!box?.scrollContentLines || box.rect.width !== origin.width) return false;
+		const current = box.scrollContentLines;
+		if (current === origin.document) return true;
+		const originMetadata = getSelectionRowMetadata(origin.document);
+		const currentMetadata = getSelectionRowMetadata(current);
+		for (let row = selection.start.row; row <= selection.end.row; row++) {
+			const before = origin.document[row] ?? "";
+			const after = current[row] ?? "";
+			if (stripTerminalSequences(before) !== stripTerminalSequences(after)) return false;
+			const beforeMeta = originMetadata?.[row];
+			const afterMeta = currentMetadata?.[row];
+			if ((beforeMeta === undefined) !== (afterMeta === undefined)) return false;
+			if (beforeMeta === undefined || afterMeta === undefined) continue;
+			if (
+				beforeMeta.kind !== afterMeta.kind ||
+				beforeMeta.owner !== afterMeta.owner ||
+				beforeMeta.row !== afterMeta.row ||
+				beforeMeta.part !== afterMeta.part ||
+				beforeMeta.joinBefore !== afterMeta.joinBefore ||
+				beforeMeta.spans.length !== afterMeta.spans.length
+			) {
+				return false;
+			}
+			for (let index = 0; index < beforeMeta.spans.length; index++) {
+				const a = beforeMeta.spans[index]!;
+				const b = afterMeta.spans[index]!;
+				if (a.startCol !== b.startCol || a.endCol !== b.endCol) return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Read the logical payload of a selection from the row provenance sidecar.
+	 * Only intersect the existing grapheme-aligned selection columns with known
+	 * copyable spans; restore a join only for a crossed proven boundary. Layout
+	 * rows are skipped, blank rows keep their hard line semantics, and an
+	 * unmarked row keeps the historical physical-row extraction.
+	 */
+	private getLogicalSelectionText(
+		selection: { start: SelectionPoint; end: SelectionPoint },
+		lines: readonly string[],
+		metadata: readonly import("./selection-row-metadata.ts").RowSelectionMeta[],
+	): string | undefined {
+		let text = "";
+		let hasContent = false;
+		for (let row = selection.start.row; row <= selection.end.row; row++) {
+			const line = lines[row] ?? "";
+			const meta = metadata[row];
+			// A trusted SIXEL/Kitty anchor is a device command, never text: keep
+			// the historical skip/blank contract without parsing its cells.
+			if (this.isRenderableImageLine(line)) {
+				if (hasContent) text += "\n";
+				continue;
+			}
+			if (meta !== undefined && meta.kind === "layout") continue;
+			if (meta === undefined || meta.kind === "legacy") {
+				const columns = this.getSelectionColumns(line, row, selection);
+				const sliced = stripTerminalSequences(
+					sliceByColumn(line, columns.start, Math.max(0, columns.end - columns.start), true),
+				).trimEnd();
+				const legacyText = columns.start === 0 ? sliced.replace(/^ {1,3}/, "") : sliced;
+				if (legacyText.length === 0) {
+					if (hasContent) text += "\n";
+					continue;
+				}
+				if (hasContent) text += "\n";
+				text += legacyText;
+				hasContent = true;
+				continue;
+			}
+			if (meta.kind === "blank") {
+				if (hasContent) text += "\n";
+				continue;
+			}
+			const columns = this.getSelectionColumns(line, row, selection);
+			let rowText = "";
+			for (const span of meta.spans) {
+				const start = Math.max(span.startCol, columns.start);
+				const end = Math.min(span.endCol, columns.end);
+				if (end <= start) continue;
+				rowText += stripTerminalSequences(sliceByColumn(line, start, end - start, true));
+			}
+			if (rowText.length === 0) continue;
+			if (hasContent) text += meta.joinBefore ?? "\n";
+			text += rowText;
+			hasContent = true;
+		}
+		return text.length > 0 ? text : undefined;
+	}
+
 	private getActiveSelectionText(): string | undefined {
 		const selection = this.getSelectionBounds();
 		if (!selection) return undefined;
@@ -2266,11 +2420,26 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			return this.getOverlaySelectionText(selection, region);
 		}
 		let sourceLines: readonly string[] = this.previousScreen;
+		let logicalMetadata: readonly import("./selection-row-metadata.ts").RowSelectionMeta[] | undefined;
+		let logicalSelection = false;
 		if (selection.start.scrollView) {
 			if (!this.currentLayout) return undefined;
 			const box = getScrollViewBox(this.currentLayout, selection.start.scrollView);
 			if (!box?.scrollContentLines) return undefined;
 			sourceLines = box.scrollContentLines;
+			if (selection.start.scrollView.selectionCopy === "logical") {
+				logicalSelection = true;
+				// On invalid target provenance return no selection, not a legacy
+				// copy of a stale frame. (dsh-pi-tui divergence X081.)
+				if (!this.isLogicalSelectionCurrent(selection)) {
+					this.clearTextSelection();
+					return undefined;
+				}
+				logicalMetadata = getSelectionRowMetadata(sourceLines);
+			}
+		}
+		if (logicalSelection && logicalMetadata !== undefined) {
+			return this.getLogicalSelectionText(selection, sourceLines, logicalMetadata);
 		}
 		const lines: string[] = [];
 		for (let row = selection.start.row; row <= selection.end.row; row++) {
@@ -2453,6 +2622,18 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private applySelection(screen: string[], layout = this.currentLayout): string[] {
 		const selection = this.getSelectionBounds();
 		if (!selection) return screen;
+		// A logical selection is a range over displayed occurrences, not over
+		// whatever now occupies the same document rows: retire it before painting
+		// when the selected range is no longer the committed projection it named.
+		// (dsh-pi-tui divergence X081.)
+		if (
+			this.selectionLogicalOrigin !== undefined &&
+			selection.start.scrollView?.selectionCopy === "logical" &&
+			!this.isLogicalSelectionCurrent(selection, layout)
+		) {
+			this.clearTextSelection();
+			return screen;
+		}
 		let screenSelection = selection;
 		let minRow = 0;
 		let maxRow = screen.length - 1;

@@ -20,6 +20,11 @@ import { Text, truncateToWidth, visibleWidth, type Component } from '@xmoon76/pi
 import type { PublishedVisual } from '../../../domain/visual/publication.ts'
 import { svgDetailRows } from '../../../domain/visual/svg.ts'
 import type { SvgRasterLoader } from '../../../client/media/svg/raster-loader.ts'
+import {
+  bindSelectionRowMetadata,
+  getSelectionRowMetadata,
+  type RowSelectionMeta,
+} from '@xmoon76/pi-tui'
 import { ChartBody } from './chart-body.ts'
 import { effectiveImageProtocol } from '../../graphics/image-capability.ts'
 import { SvgThumbnail, type SvgThumbnailTheme } from '../media/svg-thumbnail.ts'
@@ -307,8 +312,25 @@ export class VisualFigureComponent implements Component {
       ...(thumbnailStartRow === undefined ? {} : { thumbnailStartRow }),
       ...(thumbnailMaxRows === undefined ? {} : { thumbnailMaxRows }),
     }
-    return actionRow === undefined
+    const rendered = actionRow === undefined
       ? [...lines, ...thumbnailRows]
       : [...lines, ...thumbnailRows, actionRow.painted]
+    const bodyMetadata = getSelectionRowMetadata(lines)
+    const metadata: RowSelectionMeta[] = []
+    for (let index = 0; index < lines.length; index++) {
+      const row = bodyMetadata?.[index]
+      metadata.push(
+        row === undefined
+          ? { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
+          : { ...row, owner: this, row: index },
+      )
+    }
+    // The thumbnail/raster and the action row are presentation chrome, never
+    // Assistant text.
+    for (let index = lines.length; index < rendered.length; index++) {
+      metadata.push({ kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index })
+    }
+    bindSelectionRowMetadata(rendered, metadata)
+    return rendered
   }
 }

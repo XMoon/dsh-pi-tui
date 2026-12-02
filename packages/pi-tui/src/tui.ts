@@ -4,6 +4,12 @@
 
 import { performance } from "node:perf_hooks";
 import { isKeyRelease, matchesKey } from "./keys.ts";
+import {
+	bindSelectionRowMetadata,
+	getSelectionRowMetadata,
+	legacySelectionRow,
+	type RowSelectionMeta,
+} from "./selection-row-metadata.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	parseOscColorResponse,
@@ -733,14 +739,52 @@ export class Container implements Component, Focusable {
 		width = Math.max(1, width);
 		const lines: string[] = [];
 		const mouseChildren: Array<{ component: Component; height: number }> = [];
+		const segments: Array<{ component: Component; lines: string[]; metadata: readonly RowSelectionMeta[] | undefined }> = [];
+		let hasMetadata = false;
 		for (const child of this.children) {
 			const childLines = child.render(width);
+			const childMetadata = getSelectionRowMetadata(childLines);
+			if (childMetadata !== undefined) hasMetadata = true;
+			segments.push({ component: child, lines: childLines, metadata: childMetadata });
 			mouseChildren.push({ component: child, height: childLines.length });
-			for (const line of childLines) {
-				lines.push(line);
-			}
 		}
 		this.mouseLayout = { width, children: mouseChildren };
+		if (!hasMetadata) {
+			for (const segment of segments) {
+				for (const line of segment.lines) lines.push(line);
+			}
+			return lines;
+		}
+		// Plain concatenation keeps each child's own occurrence identity. Only a
+		// repeated child instance, or an independently appended first row, needs
+		// re-owning: a duplicate occurrence is identified by the containing
+		// component and its output row, and every non-proven child boundary is a
+		// hard copy boundary. (dsh-pi-tui divergence X081.)
+		const metadata: RowSelectionMeta[] = [];
+		const seenChildren = new Set<Component>();
+		for (const segment of segments) {
+			const duplicate = seenChildren.has(segment.component);
+			seenChildren.add(segment.component);
+			for (let index = 0; index < segment.lines.length; index++) {
+				const outputRow = lines.length;
+				let meta = segment.metadata?.[index] ?? legacySelectionRow(segment.component, index);
+				if (duplicate) meta = { ...meta, owner: this, row: outputRow };
+				if (index === 0) {
+					const previous = metadata.length > 0 ? metadata[metadata.length - 1] : undefined;
+					const continuesPrewrap =
+						previous !== undefined &&
+						previous.owner === meta.owner &&
+						previous.row + 1 === meta.row &&
+						(meta.part ?? 0) === 0;
+					if (!continuesPrewrap && meta.joinBefore !== undefined) {
+						meta = { ...meta, joinBefore: undefined };
+					}
+				}
+				metadata.push(meta);
+				lines.push(segment.lines[index]!);
+			}
+		}
+		bindSelectionRowMetadata(lines, metadata);
 		return lines;
 	}
 }

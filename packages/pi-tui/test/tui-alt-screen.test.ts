@@ -5136,3 +5136,251 @@ describe("TuiAltScreen overlay text selection (X068)", () => {
 	});
 });
 });
+
+describe("TuiAltScreen logical transcript selection (X081)", () => {
+	async function logicalCopy(source: string, paddingX: number, drag: [number, number, number, number], columns = 16): Promise<string[]> {
+		const terminal = new VirtualTerminal(columns, 8);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text(source, paddingX, 0), { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			const [pressCol, pressRow, releaseCol, releaseRow] = drag;
+			terminal.sendInput(`\x1b[<0;${pressCol};${pressRow}M`);
+			terminal.sendInput(`\x1b[<32;${releaseCol};${releaseRow}M`);
+			terminal.sendInput(`\x1b[<0;${releaseCol};${releaseRow}m`);
+			await terminal.waitForRender();
+			return copied;
+		} finally {
+			tui.stop();
+		}
+	}
+
+	it("copies the logical paragraph and restores the soft-wrap whitespace instead of padding", async () => {
+		const copied = await logicalCopy("abcdefghijk  xyz", 0, [1, 1, 4, 2], 12);
+		assert.deepEqual(copied, ["abcdefghijk  xyz"]);
+	});
+
+	it("excludes Text padding and preserves real leading and trailing content spaces", async () => {
+		const copied = await logicalCopy("  indented  ", 2, [1, 1, 20, 1], 20);
+		assert.deepEqual(copied, ["  indented  "]);
+	});
+
+	it("keeps hard newlines and a real blank line distinct from a soft wrap", async () => {
+		const copied = await logicalCopy("alpha\n\nbeta", 0, [1, 1, 5, 3]);
+		assert.deepEqual(copied, ["alpha\n\nbeta"]);
+	});
+
+	it("rejects a stale logical range after its displayed occurrences are replaced", async () => {
+		const terminal = new VirtualTerminal(16, 8);
+		const copied: string[] = [];
+		const text = new Text("alpha\nbeta", 0, 0);
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async value => {
+				copied.push(value);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(text, { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;5;2M");
+			text.setText("gamma\ndelta");
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;5;2m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, []);
+		} finally {
+			tui.stop();
+		}
+	});
+});
+describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
+	it("copies an opted-in double-click word and triple-click physical line", async () => {
+		const terminal = new VirtualTerminal(20, 6);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text("alpha beta gamma", 0, 0), { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			const click = () => {
+				terminal.sendInput("\x1b[<0;7;1M");
+				terminal.sendInput("\x1b[<0;7;1m");
+			};
+			click();
+			await terminal.waitForRender();
+			click();
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["beta"]);
+			click();
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["beta", "alpha beta gamma"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("stays silent with copyOnSelect off and copies the logical payload explicitly", async () => {
+		const terminal = new VirtualTerminal(20, 6);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copyOnSelect: false,
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(new Text("alpha beta", 0, 0), { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;12;1M");
+			terminal.sendInput("\x1b[<0;12;1m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, []);
+			assert.equal(tui.hasActiveSelection(), true);
+			await tui.copyActiveSelectionToClipboard();
+			assert.deepEqual(copied, ["alpha beta"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("copies a composed Markdown answer with nested wrap, quote, fenced code and table", async () => {
+		const source = [
+			"Intro paragraph that wraps across the narrow transcript width and keeps its words.",
+			"",
+			"- first item that wraps onto a second display row",
+			"  - nested child",
+			"",
+			"> quoted text that also wraps across the narrow width",
+			"",
+			"```python",
+			"def f():",
+			"    return 1",
+			"```",
+			"",
+			"| a | b |",
+			"| - | - |",
+			"| 1 | 2 |",
+		].join("\n");
+		const terminal = new VirtualTerminal(40, 40);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			const { defaultMarkdownTheme } = await import("./test-themes.ts");
+			const { Markdown } = await import("../src/components/markdown.ts");
+			tui.setLayoutRoot(new ScrollView(new Markdown(source, 0, 0, defaultMarkdownTheme), {
+				primary: true,
+				selectionCopy: "logical",
+			}));
+			tui.start();
+			await terminal.waitForRender();
+			const viewport = terminal.getViewport();
+			let last = viewport.length - 1;
+			while (last > 0 && viewport[last]!.trim() === "") last--;
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput(`\x1b[<32;40;${last + 1}M`);
+			terminal.sendInput(`\x1b[<0;40;${last + 1}m`);
+			await terminal.waitForRender();
+			assert.equal(copied.length, 1, viewport.join("\n"));
+			const text = copied[0]!;
+			assert.ok(text.includes("Intro paragraph that wraps across the narrow transcript width and keeps its words."));
+			assert.ok(text.includes("first item that wraps onto a second display row"), text);
+			assert.match(text, /^ {4}[-•] nested child$/mu);
+			assert.ok(text.includes("quoted text that also wraps across the narrow width"), text);
+			assert.ok(!text.includes("│ quoted"), text);
+			assert.ok(!text.includes("```"), text);
+			assert.ok(text.includes("def f():\n    return 1"), text);
+			assert.ok(text.includes("┌") && text.includes("│ 1 │ 2 │"), text);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps a logical selection valid across pure scroll and appends outside it", async () => {
+		const terminal = new VirtualTerminal(14, 4);
+		const copied: string[] = [];
+		const text = new Text("line1\nline2\nline3\nline4\nline5\nline6\nline7", 0, 0);
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copyOnSelect: false,
+			copySelection: async value => {
+				copied.push(value);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(text, { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;6;2M");
+			terminal.sendInput("\x1b[<0;6;2m");
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<65;1;1M");
+			await terminal.waitForRender();
+			await tui.copyActiveSelectionToClipboard();
+			assert.deepEqual(copied, ["line1\nline2"]);
+			text.setText("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8");
+			tui.requestRender();
+			await terminal.waitForRender();
+			await tui.copyActiveSelectionToClipboard();
+			assert.deepEqual(copied, ["line1\nline2", "line1\nline2"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps an opt-in known row logical and an unmarked component row legacy without joining them", async () => {
+		class RawRows implements Component {
+			invalidate(): void {}
+			render(): string[] {
+				return ["raw one", "raw two"];
+			}
+		}
+		const terminal = new VirtualTerminal(20, 6);
+		const copied: string[] = [];
+		const root = new Container();
+		root.addChild(new Text("known  text", 0, 0));
+		root.addChild(new RawRows());
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async value => {
+				copied.push(value);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(new ScrollView(root, { primary: true, selectionCopy: "logical" }));
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;10;3M");
+			terminal.sendInput("\x1b[<0;10;3m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["known  text\nraw one\nraw two"]);
+		} finally {
+			tui.stop();
+		}
+	});
+});

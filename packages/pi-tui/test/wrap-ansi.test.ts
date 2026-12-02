@@ -376,3 +376,44 @@ describe("wrapTextWithAnsi with OSC 8 hyperlinks", () => {
 		assert.strictEqual(closeCount, 1);
 	});
 });
+
+describe("wrapTextWithAnsiWithSelection", () => {
+	it("restores the exact dropped spaces of a soft wrap and keeps a hard newline distinct", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const soft = wrapTextWithAnsiWithSelection("abcdefghijk  xyz", 12);
+		assert.deepEqual(soft.lines, ["abcdefghijk", "xyz"]);
+		assert.deepEqual(soft.selection.map(row => row.kind), ["content", "content"]);
+		assert.deepEqual(soft.selection[0]!.spans, [{ startCol: 0, endCol: 11 }]);
+		assert.equal(soft.selection[1]!.joinBefore, "  ");
+		assert.deepEqual(soft.selection[1]!.spans, [{ startCol: 0, endCol: 3 }]);
+
+		const hard = wrapTextWithAnsiWithSelection("abcdefghijk\nxyz", 12);
+		assert.deepEqual(hard.lines, soft.lines);
+		assert.equal(hard.selection[1]!.joinBefore, "\n");
+	});
+
+	it("keeps an empty join for a long URL split and keeps a real blank logical line", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const url = wrapTextWithAnsiWithSelection("https://example.com/a/very/long/path", 10);
+		assert.ok(url.lines.length > 1);
+		for (const row of url.selection.slice(1)) {
+			assert.equal(row.joinBefore, "");
+		}
+
+		const blank = wrapTextWithAnsiWithSelection("alpha\n\nbeta", 12);
+		assert.deepEqual(blank.lines, ["alpha", "", "beta"]);
+		assert.deepEqual(blank.selection.map(row => row.kind), ["content", "blank", "content"]);
+		assert.equal(blank.selection[2]!.joinBefore, "\n");
+	});
+
+	it("tracks an inherited copyable range without treating the prefix as content", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const { contentSelectionRow } = await import("../src/selection-row-metadata.ts");
+		const inherited = contentSelectionRow({}, 0, [{ startCol: 2, endCol: 8 }], undefined);
+		const wrapped = wrapTextWithAnsiWithSelection(">  body text", 6, [inherited]);
+		assert.ok(wrapped.lines.length >= 2);
+		assert.deepEqual(wrapped.selection[0]!.spans, []);
+		assert.deepEqual(wrapped.selection[1]!.spans, [{ startCol: 0, endCol: 4 }]);
+		assert.equal(wrapped.selection[1]!.joinBefore, "  ");
+	});
+});
