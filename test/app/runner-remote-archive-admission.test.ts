@@ -68,6 +68,7 @@ async function mountRunner(
   options: {
     readonly launchPresetId?: string
     readonly workspaceArchive?: unknown
+    readonly beforeMount?: (aggregate: RemoteAggregate) => void
   } = {},
 ): Promise<void> {
   const previousHome = process.env.DSH_HOME
@@ -83,6 +84,7 @@ async function mountRunner(
   })
   const ownership = ownTransportTeardown(aggregate.selected)
   life.defer(ownership.runFallback)
+  options.beforeMount?.(aggregate)
   // Observe the REAL retirement port the runner consumes: the archived detach
   // calls it only after its gate/barrier commit.
   const owners = aggregate.selected.owners
@@ -311,4 +313,62 @@ test('an archived fact accepted after the open cut is reconciled once the postur
   assert.equal(notices.length, 0, 'the archived empty owner detaches instead of painting a stale posture')
   assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined, 'the Host Session survives')
   assert.equal(apps.length, 1, 'the same mounted surface owns the publication and the detach')
+})
+
+test('an admitted held write keeps the owner restricted until its REAL settlement, then detaches once', async (t) => {
+  const life = testLifecycle(t)
+  const vt = new VirtualTerminal(110, 32)
+  life.defer(installVirtualProcessTerminal(vt))
+  const { apps, notices, retirements } = instrumentRunner(life)
+  const presetId = 'sb3-held-write-preset'
+  const host = await createRemoteApplicationHostFixture(life, presetId)
+  const sessionId = 'sb3-held-write-a'
+  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  let promptCalls = 0
+  let onAccepted: (() => void) | undefined
+  let releasePrompt!: (outcome: { kind: 'committed'; value: undefined }) => void
+  const heldPrompt = new Promise<{ kind: 'committed'; value: undefined }>(resolve => { releasePrompt = resolve })
+  await mountRunner(life, host, presetId, sessionId, apps, retirements, {
+    beforeMount: (aggregate) => {
+      const writer = aggregate.selected.backend.sessionWriter as unknown as {
+        prompt(...args: unknown[]): Promise<unknown>
+      }
+      writer.prompt = async (_sessionId: unknown, _message: unknown, _mode: unknown, options?: { onAccepted?: () => void }) => {
+        promptCalls += 1
+        onAccepted = options?.onAccepted
+        return heldPrompt
+      }
+    },
+  })
+  // Cleanup MUST settle the held write BEFORE the runner fiber teardown: a
+  // failed assertion here must never leave the runner awaiting an in-flight
+  // submission (the later-deferred cleanup runs first).
+  life.defer(() => {
+    onAccepted?.()
+    releasePrompt({ kind: 'committed', value: undefined })
+  })
+  const app = apps[0]!
+  app.setDraft('held write text')
+  app.submitDraft()
+  await waitFor('the admitted write reaches the held Host dispatch', () => promptCalls === 1, 20_000)
+  assert.equal(app.getDraft(), 'held write text',
+    'the unaccepted write keeps its draft: the Host has not accepted the submission yet')
+
+  const registry = host.ctx.get('workspaceRegistry') as {
+    archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
+  }
+  await registry.archiveSession(sessionId, { stopActivity: false })
+  await waitFor('the archived posture while the write is unsettled', () => notices.includes('Archived · resolve draft'), 20_000)
+  assert.equal(retirements.length, 0,
+    'the unsettled admitted write and its retained draft keep the exact current owner: no detach may overtake their settlement')
+
+  onAccepted?.()
+  releasePrompt({ kind: 'committed', value: undefined })
+  await waitFor('the accepted settlement clears the draft', () => app.getDraft() === '', 20_000)
+  await waitFor('the real settlement re-drives the SAME detach', () => retirements.length === 1, 20_000)
+  assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
+    'exactly ONE exact-reference release follows the admitted settlement')
+  assert.equal(notices.filter(text => text === 'Archived · resolve draft').length, 1,
+    'the posture is observed once, not re-painted per edge')
+  assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined, 'the Host Session survives the detach')
 })
