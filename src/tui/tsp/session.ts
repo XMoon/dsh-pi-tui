@@ -1005,8 +1005,12 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
    * edit OR a composer-port mutator) re-renders the controlled state in one
    * frame through the `onChanged` sink.
    */
+  const composerDraftListeners = new Set<() => void>()
   const composer: TspComposer = createTspComposer({
-    onChanged: () => render(),
+    onChanged: () => {
+      render()
+      for (const listener of [...composerDraftListeners]) listener()
+    },
     setSubmitPending: (detail) => {
       pendingSubmit = detail
       render()
@@ -6353,6 +6357,10 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
   // fact in the dock (no derived queue state).
   const composerPort: SubmissionComposerPort = {
     getDraft: () => composer.getDraft(),
+    onDraftChange: (listener) => {
+      composerDraftListeners.add(listener)
+      return () => { composerDraftListeners.delete(listener) }
+    },
     // PR2: a held document is frozen against programmatic writes too (the
     // accepted settlement clears through the composer directly, below).
     setDraft: (text) => { if (!composerHeld()) composer.setDraft(text) },

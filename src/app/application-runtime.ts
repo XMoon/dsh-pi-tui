@@ -334,6 +334,12 @@ export interface SplitClientInteractionDeliveryControl {
   /** Observe eligibility add/remove. A UI invalidation notification, never a
    *  Host event subscription: it never answers and never creates a request. */
   subscribeEligibility(listener: () => void): () => void
+  /** SB-3: bind the Client-root archive fact; the root delivery refuses to
+   *  PRESENT a forwarded request for an archived/unknown Session. Rebinding
+   *  wakes every held admission. */
+  bindArchiveEligibility(
+    eligibility: (sessionId: string) => import('../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility,
+  ): void
   /**
    * Bind the ONE committed-Session authority of the application hosting the
    * current surface revision. A replacement revision replaces the binding; the

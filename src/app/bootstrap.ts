@@ -136,6 +136,7 @@ import type { ModelSelectionDto } from '../runtime/catalog-port.ts'
 import { SupersededReadError } from '../runtime/read-error.ts'
 import { selectApplicationRuntime } from './bootstrap/runtime-selection.ts'
 import { WorkspaceArchiveObservation } from './session/workspace-archive-observation.ts'
+import { beginArchivePresentationHold } from './session/archive-presentation-hold.ts'
 import { SessionBrowserViewOwner } from './command/session-browser-view-owner.ts'
 import { SessionArchiveActionOwner } from './command/session-archive-action.ts'
 import { createPresentationBridge } from './bootstrap/presentation-bridge.ts'
@@ -4109,6 +4110,7 @@ export function applyRunnerWithRuntime(
       disposeArchiveHoldScope()
       releaseArchiveNavigationHold()
     }, { once: true })
+    interactionDelivery?.bindArchiveEligibility((sessionId) => workspaceArchive.archiveState(sessionId))
     workspaceArchive.subscribe(() => {
       if (cleanedUp || lifecycleController.signal.aborted) return
       const currentId = ownership.currentSessionId()
@@ -4117,6 +4119,9 @@ export function applyRunnerWithRuntime(
         archivePostureNotice = undefined
         return
       }
+      // Rebind on every archive revision: the delivery's admission check reads
+      // this function live and the rebind wakes an already-held forwarded form.
+      interactionDelivery?.bindArchiveEligibility((sessionId) => workspaceArchive.archiveState(sessionId))
       const archiveState = workspaceArchive.archiveState(currentId)
       if (archiveState === 'current') {
         releaseArchiveNavigationHold()
@@ -4131,21 +4136,23 @@ export function applyRunnerWithRuntime(
       // withdrawn forwarded form is still unresolved content and must never
       // authorise the Remote detach.
       const unresolved = hasUnresolvedCurrentContent(currentId)
-      const formPresented = surface.hasReloadBlockingInteraction()
-      if (interactionDelivery !== undefined && formPresented && archiveNavigationHold === undefined) {
+      // Only a LIVE forwarded presentation can be withdrawn; a continued form
+      // or refused wait is local state and must not acquire a root hold that no
+      // withdrawal consumes (the blocking-change edge re-drives those).
+      const formPresented = surface.hasLiveForwardedPresentation()
+      if (archiveNavigationHold === undefined && formPresented) {
         try {
-          archiveNavigationHold = interactionDelivery.beginNavigationHold()
-          archiveNavigationHoldSessionId = currentId
+          archiveNavigationHold = beginArchivePresentationHold({
+            delivery: interactionDelivery,
+            hasWithdrawablePresentation: formPresented,
+            withdraw: () => surface.withdrawPresentationForNavigation(),
+          })
+          if (archiveNavigationHold !== undefined) archiveNavigationHoldSessionId = currentId
         } catch {
           // An existing hold (the Alt+W navigation) already owns the root
           // admission; do not replace it or fabricate a second one.
           archiveNavigationHold = undefined
         }
-      }
-      if (archiveNavigationHold !== undefined && archiveNavigationHoldSessionId === currentId) {
-        // The hold is committed: this withdrawal settles only local seats and
-        // can never be forwarded as a human answer.
-        surface.withdrawPresentationForNavigation()
       }
       // SB-3 Remote: with no unresolved local content, no withdrawn forwarded
       // form and no unsettled admitted write, publish live→none through the
@@ -6095,12 +6102,12 @@ export function applyRunnerWithRuntime(
     // write settlement can re-prove the Remote detach.
     const disposeArchiveDraftEdge = surface.composer.onDraftChange?.(reDriveArchivedDetach)
     const disposeArchiveWriteEdge = submissionRuntime.onClientWriteSettled?.(reDriveArchivedDetach)
-    if (disposeArchiveDraftEdge !== undefined || disposeArchiveWriteEdge !== undefined) {
-      lifecycleController.signal.addEventListener('abort', () => {
-        disposeArchiveDraftEdge?.()
-        disposeArchiveWriteEdge?.()
-      }, { once: true })
-    }
+    const disposeArchiveInputEdge = surface.onReloadBlockingChanged(reDriveArchivedDetach)
+    lifecycleController.signal.addEventListener('abort', () => {
+      disposeArchiveDraftEdge?.()
+      disposeArchiveWriteEdge?.()
+      disposeArchiveInputEdge()
+    }, { once: true })
     // Split-Client only: the modal-safe Alt+W entry. It commits the root
     // presentation-only hold, withdraws the local modal seat, then opens the
     // EXISTING registered `/sessions` Browser through the SAME command action.

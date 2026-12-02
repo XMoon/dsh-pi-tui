@@ -113,6 +113,8 @@ export interface QuestionControllerDeps {
   ) => Promise<TuiQuestionAnswer[]>
   /** Non-blocking user-facing line. */
   readonly notify: (message: string, level: 'info' | 'error') => void
+  /** SB-3: a local Question form/draft state changed (reload-blocking edge). */
+  readonly onInputChanged?: () => void
   /** Best-effort repaint after a status/countdown mutation. */
   readonly repaint: () => void
   readonly currentSessionId: () => string | undefined
@@ -527,7 +529,15 @@ export class QuestionSurfaceController {
   }
 
   private notifyAttention(): void {
+    this.deps.onInputChanged?.()
     for (const listener of [...this.attentionListeners]) listener()
+  }
+
+  /** Whether a LIVE forwarded foreground presentation exists (withdrawable by
+   *  a navigation hold). Continued forms/refused waits are local state, not a
+   *  live forwarded seat. */
+  hasLivePresentations(): boolean {
+    return !this.disposed && this.livePresentations.size > 0
   }
 
   /**
@@ -895,7 +905,10 @@ export class QuestionSurfaceController {
       text: 'The Agent continued. Your answer will arrive as a new turn; Esc to answer later.',
       // Keep the user's progress live while they work, and restore it when this
       // is a reopen of the SAME call (§6).
-      onDraftChange: (draft) => { entry.draft = draft },
+      onDraftChange: (draft) => {
+        entry.draft = draft
+        this.deps.onInputChanged?.()
+      },
       ...entry.draft === undefined ? {} : { initialDraft: entry.draft },
       // SB-3: a human continued answer may only latch while the Session is
       // archive-eligible. A refusal keeps the form open; the answer is never

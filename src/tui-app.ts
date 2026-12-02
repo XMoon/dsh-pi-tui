@@ -200,6 +200,7 @@ import type {
   SessionBrowserSubject,
   SessionInspectorSelection,
 } from './app/command/session-browser-presentation.ts'
+import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from './app/command/session-archive-action.ts'
 import type { WorkspaceFactsFrame } from './runtime/session-workspace-facts-port.ts'
 import type { SessionMarkdownReadResult } from './runtime/session-markdown-port.ts'
 import type { ScheduleIntent, ScheduleWorkspaceSnapshot } from './app/schedule/presentation.ts'
@@ -3966,6 +3967,7 @@ export class TuiApp {
     cancelLeader: () => this.keybindings.cancelLeader(),
     projectActivity: () => this.projectActivity(),
     requestRender: () => this.requestRender(),
+    notify: (message, kind) => this.notify(message, kind),
     terminalSize: () => ({ columns: this.terminal.columns, rows: this.terminal.rows }),
     mountApprovalFrame: (pending) => this.mountApprovalSeat(pending),
     releaseApprovalFrame: (pending) => this.releaseApprovalSeat(pending),
@@ -31690,7 +31692,10 @@ export class TuiApp {
     // SB-3: a HUMAN answer must pass the invocation's commit admission in this
     // exact synchronous stack. A refusal is not a user settlement: nothing is
     // latched, nothing is answered, and the flow is left to its own lifetime.
-    if (answers !== undefined && state.status?.commit !== undefined && !state.status.commit()) return
+    if (answers !== undefined && state.status?.commit !== undefined && !state.status.commit()) {
+      this.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
+      return
+    }
     state.settled = true
     // The successor the LIVE queue yielded, recorded BEFORE the handover runs.
     let handover: QuestionState | undefined

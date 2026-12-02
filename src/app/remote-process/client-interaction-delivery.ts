@@ -327,7 +327,8 @@ export function createSplitClientInteractionDelivery(
     for (;;) {
       if (disposed) throw disposedReason()
       if (lifetime.aborted) throw abortReason(lifetime)
-      if (current !== undefined && navigationHold === undefined && isCommittedSubject(sessionId)) return
+      if (current !== undefined && navigationHold === undefined && isCommittedSubject(sessionId)
+        && (archiveEligibility?.(sessionId) ?? 'current') === 'current') return
       await waitForWake(lifetime)
     }
   }
@@ -512,6 +513,10 @@ export function createSplitClientInteractionDelivery(
   return {
     bindArchiveEligibility(eligibility): void {
       archiveEligibility = eligibility
+      // An archive fact change is a presentation-admission change: wake every
+      // held forwarded request so a newly-current Session can present and a
+      // newly-archived/unknown one keeps waiting (never presented answerless).
+      wakeWaiters()
     },
     attachSurface(revision, input): () => void {
       if (disposed) throw new Error('client interaction delivery: disposed')

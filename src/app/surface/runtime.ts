@@ -1360,6 +1360,20 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
    */
   hasReloadBlockingInteraction(): boolean
   /**
+   * SB-3: whether the interaction owner holds a LIVE forwarded Question/
+   * Approval presentation that a presentation-only navigation withdrawal
+   * actually removes. Continued forms/refused waits are NOT withdrawable: they
+   * keep their local state and must not install a root hold that no withdrawal
+   * consumes.
+   */
+  hasLiveForwardedPresentation(): boolean
+  /**
+   * SB-3: observe changes to {@link hasReloadBlockingInteraction} (a continued
+   * form parked/cleared, a refused wait released, a live form settled). The
+   * archived-current posture re-proves its Remote detach on this edge.
+   */
+  onReloadBlockingChanged(listener: () => void): () => void
+  /**
    * PR3-B B3 (external review P2-B): the SYNCHRONOUS publication-commit half of
    * the same currentness policy. The runner calls it from the commit section,
    * immediately after the new owner is published and BEFORE any post-commit
@@ -3730,6 +3744,12 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     },
     hasReloadBlockingInteraction() {
       return interaction.hasReloadBlockingInput()
+    },
+    hasLiveForwardedPresentation() {
+      return interaction.hasLiveForwardedPresentation()
+    },
+    onReloadBlockingChanged(listener) {
+      return interaction.onReloadBlockingChanged(listener)
     },
     withdrawReplacedPresentation() {
       interaction.withdrawReplacedPresentation()

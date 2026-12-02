@@ -438,12 +438,18 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   distinguishes the durable archive from the requested stop, and no outcome is
   reported as quiesced.
 - **An archived current Session keeps its exact owner until a proved exit.**
-  The same synchronous admission fence refuses new writes and answers, the
-  actionable presentation is withdrawn without cancelling an official request,
-  and the unchanged draft/media/recall facts paint `Archived · resolve draft`
-  (otherwise `Archived · resolve`). Direct keeps the exact restricted
-  owner/handle/generation and never auto-detaches; explicit Open/Exit/Stop/
-  Unarchive keep their existing paths. Remote may publish live→none only after
+  The same synchronous admission fence refuses new writes and answers. The
+  Split Client commits a presentation-only hold BEFORE withdrawing a LIVE
+  forwarded Question/Approval, so its local cancellation is never forwarded and
+  a re-offer after Unarchive keeps the official request; that held form paints
+  `Archived · unarchive to answer`. A continued form or refused admission wait
+  is local state, not a withdrawable forwarded seat, so it installs no root
+  hold. Direct has no root hold and preserves the official presentation; its
+  answer/approval commit gates refuse the human decision with an explicit
+  notice instead of fabricating a cancel. The unchanged draft/media/recall
+  facts paint `Archived · resolve draft` (otherwise `Archived · resolve`).
+  Direct keeps the exact restricted owner/handle/generation and never
+  auto-detaches; explicit Open/Exit/Stop/Unarchive keep their existing paths. Remote may publish live→none only after
   the archive fact is re-proved with no unresolved content and no unsettled
   admitted write, through the ordinary transition gate and commit order; it
   then releases this Client's exact reference once with zero Host stop. A stale

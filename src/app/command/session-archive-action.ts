@@ -58,6 +58,10 @@ export const SESSION_ARCHIVE_STOP_REQUESTED_NOTICE = 'Archived · Stop requested
 export const SESSION_UNARCHIVED_NOTICE = 'Session unarchived'
 export const SESSION_ARCHIVE_UNKNOWN_NOTICE = 'Archive outcome unknown'
 export const SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE = 'Archive unavailable — Session archive state is unknown'
+/** A human answer/approval reached its commit latch after the archive fact
+ *  changed. It is never sent and never settles the official request. */
+export const SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE =
+  'Answer not sent — the Session is archived or its archive state is unknown'
 export const SESSION_ARCHIVE_UNAVAILABLE_NOTICE = 'Archive unavailable'
 export const SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE = 'Archived · resolve draft'
 

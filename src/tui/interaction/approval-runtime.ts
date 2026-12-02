@@ -14,6 +14,7 @@
  * @module @xmoon76/dsh-pi-tui/tui/interaction/approval-runtime
  */
 
+import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from '../../app/command/session-archive-action.ts'
 import { matchesKey, type OverlayHandle, type TuiInputListenerResult } from '@xmoon76/pi-tui'
 import { runSyncDisposalSteps, runSyncDisposalStepsWithPrimary } from '../../runtime/process/disposal.ts'
 import {
@@ -41,6 +42,8 @@ export interface ApprovalRuntimeHost {
   projectActivity(): void
   /** Repaint the active surface after a sheet-local reading state change. */
   requestRender(): void
+  /** SB-3: state WHY a human decision was not sent (without settling it). */
+  notify(message: string, kind: 'info' | 'error'): void
   /** The live terminal dimensions the sheet frame budget derives from. */
   terminalSize(): { readonly columns: number; readonly rows: number }
   /**
@@ -472,7 +475,10 @@ export class ApprovalRuntime {
    */
   private decide(pending: PendingApproval, outcome: 'allowed-once' | 'rejected'): void {
     const commit = pending.request.commit
-    if (commit !== undefined && !commit.commit()) return
+    if (commit !== undefined && !commit.commit()) {
+      this.host.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
+      return
+    }
     this.settle(pending, outcome)
   }
 
