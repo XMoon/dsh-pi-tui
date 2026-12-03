@@ -40,6 +40,8 @@ function harness() {
     creates: [] as unknown[],
     /** Official Client catalogue refreshes. */
     refreshes: 0,
+    /** Provisional claims abandoned by the lifecycle. */
+    allocationAborts: 0,
     forks: [] as unknown[],
     retains: [] as RetainCall[],
     releases: [] as string[],
@@ -70,6 +72,9 @@ function harness() {
   let forkHook: (() => void) | undefined
   let retainError: unknown
   let retainHook: (() => void) | undefined
+  /** When set, the official retained reference's release throws (the exact
+   *  conservative-retention path). */
+  let referenceReleaseError: unknown
   /** The official initial-open settlement the fake reference exposes. `ready`
    *  is independent from the open state: the real Client RESOLVES ready even
    *  when `doOpen` records `openState: 'error'`. */
@@ -199,6 +204,7 @@ function harness() {
         ready,
         release: () => {
           if (!live) return
+          if (referenceReleaseError !== undefined) throw referenceReleaseError
           live = false
           calls.releases.push(target)
           const next = (counts.get(target) ?? 1) - 1
@@ -310,7 +316,7 @@ function harness() {
             release: () => reference.release(),
           }
         },
-        abort(): void {},
+        abort(): void { calls.allocationAborts += 1 },
         end(): void {},
       }
     },
@@ -349,6 +355,7 @@ function harness() {
     setForkError: (error: unknown) => { forkError = error },
     setForkHook: (hook: () => void) => { forkHook = hook },
     setRetainError: (error: unknown) => { retainError = error },
+    setReferenceReleaseError: (error: unknown) => { referenceReleaseError = error },
     setRetainHook: (hook: () => void) => { retainHook = hook },
     /** Hold the next reference's `ready` until resolved/rejected by the test. */
     setReadyHold: () => { readyMode = 'hold' },
@@ -1050,6 +1057,28 @@ test('an abort after the official open settled but before continuation is opened
   }, 'an official open that already reached open is not a proven non-execution')
   assert.equal(h.calls.releases.length, 1, 'the aborted-opened reference is released exactly once')
   assert.equal(h.bindingOf('session-a'), undefined)
+})
+
+test('open keeps the provisional claim when the retained reference release throws', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setOpenState('error', { code: 'session/format-unsupported', message: 'the history cannot be promoted' })
+  h.setReferenceReleaseError(new Error('official release failed'))
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.equal(h.calls.allocationAborts, 0,
+    'a throwing release is not proof of retirement: keep the provisional claim')
+})
+
+test('a superseded create keeps the provisional claim when the retained reference release throws', async () => {
+  const h = harness()
+  h.setReferenceReleaseError(new Error('official release failed'))
+  h.setRetainHook(() => h.setGeneration(2))
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  assert.equal(result.ownership, 'superseded')
+  assert.equal(result.outcome.kind, 'created')
+  assert.equal(h.calls.allocationAborts, 0,
+    'the exact claim survives a failed release instead of being removed locally')
 })
 
 test('fork refuses implicit migration and maps only source session plus the optional exact event cut', async () => {

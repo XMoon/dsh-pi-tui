@@ -100,6 +100,10 @@ export function createSessionAllocationClient(
   let disposed = false
   let everUsed = false
   let dirty = false
+  /** Monotonic local occupancy-mutation epoch. A sync may clear `dirty` only
+   *  when NO release/abort/gap/reconnect happened while its cut was in flight;
+   *  otherwise the coalesced follow-up cut must still dispatch. */
+  let mutationEpoch = 0
   let syncDeferred = false
   let syncQueued = false
   let syncing: Promise<void> | undefined
@@ -143,8 +147,15 @@ export function createSessionAllocationClient(
     claim.wrapper = undefined
     if (claim.state === 'handoff' || claim.state === 'gap') return
     claims.delete(claim.claimId)
-    dirty = true
+    markMutation()
     scheduleSync()
+  }
+
+  /** One real local occupancy change (or a reconnect reason) that must produce
+   *  a newer cut, including when one sync is already in flight. */
+  function markMutation(): void {
+    mutationEpoch += 1
+    dirty = true
   }
 
   const bind = (grant: SessionAllocationGrant, reference: MainSurfaceReference): MainSurfaceReference => {
@@ -195,10 +206,13 @@ export function createSessionAllocationClient(
       diag.debug('session allocation sync deferred: disconnected')
       return
     }
+    const epochAtSend = mutationEpoch
     const cut = buildCut()
     const result = await options.remote.sync(cut, lifetime.signal)
     if (!result.ok) throw result.error
-    dirty = false
+    // A release/abort/gap/reconnect that landed while this cut was in flight
+    // makes the sent cut stale: keep `dirty` so the coalesced next cut runs.
+    if (mutationEpoch === epochAtSend) dirty = false
   }
 
   const finishSync = (): void => {
@@ -310,7 +324,7 @@ export function createSessionAllocationClient(
         const claim = claims.get(grant.claimId)
         if (claim === undefined || claim.state !== 'pending') return
         claims.delete(claim.claimId)
-        dirty = true
+        markMutation()
         scheduleSync()
       },
       end: (): void => {
@@ -357,7 +371,7 @@ export function createSessionAllocationClient(
       removed = true
     }
     if (removed) {
-      dirty = true
+      markMutation()
       scheduleSync()
     }
   }
@@ -401,7 +415,7 @@ export function createSessionAllocationClient(
     if (reconnect && (everUsed || claims.size > 0)) {
       // Same-Host reconnect: sync the EXISTING held cut once. Never re-acquire
       // or create; a different Host instance is refused by the transport.
-      dirty = true
+      markMutation()
       scheduleSync()
     }
   })

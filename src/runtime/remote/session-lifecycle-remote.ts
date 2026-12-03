@@ -818,16 +818,14 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       }
     }
     if (ownership() === 'superseded') {
-      scope.abort(grant)
-      owner.release()
+      this.releaseThenAbort(owner, () => scope.abort(grant), 'published Session supersession')
       return { ownership: 'superseded', outcome: { kind: 'created', handle: { session: { id } } } }
     }
     let bound: MainSurfaceReference
     try {
       bound = scope.bind(grant, owner)
     } catch (error) {
-      scope.abort(grant)
-      owner.release()
+      this.releaseThenAbort(owner, () => scope.abort(grant), 'published Session binding')
       return {
         ownership: ownership(),
         outcome: {
@@ -838,6 +836,22 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       }
     }
     return { ownership: 'current', outcome: { kind: 'created', handle: { session: { id }, client: bound } } }
+  }
+
+  /** Release the retained reference FIRST; only a PROVEN release may abandon
+   *  the provisional Host claim. A throwing official release keeps the exact
+   *  claim conservatively (the reference is not proven retired), so occupancy
+   *  is never lost while the reference may still be live. */
+  private releaseThenAbort(owner: MainSurfaceReference, abort: () => void, label: string): void {
+    try {
+      owner.release()
+    } catch (error) {
+      this.diag.error(`${label}: retained reference release failed; provisional claim kept`, {
+        error: remoteFailureMessage(error),
+      })
+      return
+    }
+    abort()
   }
 
   /**
@@ -974,8 +988,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // subscribers, so a navigation cancelled from that notification is a real
     // post-acquisition supersession: never leak the new generation's ownership.
     if (!Object.is(captured, this.generation.getSnapshot()) || isAborted(request.signal)) {
-      abandonGrant()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open supersession')
       return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
     }
     // The official `Session.doOpen` records a failed initial history open as
@@ -994,8 +1007,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     try {
       await owner.ready
     } catch (error) {
-      abandonGrant()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open readiness')
       if (!Object.is(captured, this.generation.getSnapshot())) {
         return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
       }
@@ -1021,8 +1033,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       // `openState:'open'`, in which case the Host may have opened the target
       // and the operation is indeterminate, not a definite non-execution.
       const stateAtLoss = owner.openState()
-      abandonGrant()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open currentness loss')
       if (stateAtLoss.openState === 'open') {
         return {
           ownership: 'superseded',
@@ -1036,8 +1047,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // once and never publishes it.
     const knownAfter = this.archiveEligibility(request.sessionId)
     if (knownAfter !== 'current') {
-      abandonGrant()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open archive refusal')
       return {
         ownership: 'current',
         outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, knownAfter, true) },
@@ -1050,8 +1060,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // classification (the official open may already have reached `open`).
     if (isAborted(request.signal) || !Object.is(captured, this.generation.getSnapshot())) {
       const stateAtLoss = owner.openState()
-      abandonGrant()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open currentness loss')
       if (stateAtLoss.openState === 'open') {
         return {
           ownership: 'superseded',
@@ -1062,8 +1071,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     }
     const finalState = this.archiveEligibility(request.sessionId)
     if (finalState !== 'current') {
-      abandonGrant()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open final archive refusal')
       return {
         ownership: 'current',
         outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, finalState, true) },
@@ -1071,8 +1079,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     }
     const opened = owner.openState()
     if (opened.openState !== 'open') {
-      abandonGrant()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open history refusal')
       const reason = opened.openState === 'error'
         ? (opened.openError === undefined || opened.openError === null
             ? 'the official initial history open failed'
@@ -1089,8 +1096,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     try {
       bound = scope.bind(grant, owner)
     } catch (error) {
-      abandonGrant()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open ownership binding')
       return {
         ownership: 'current',
         outcome: {

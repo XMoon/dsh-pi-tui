@@ -38,6 +38,7 @@ import {
   type SessionAllocationRecord,
 } from '../../src/app/host/features/session-allocation.ts'
 import { createSessionAllocationClient } from '../../src/app/remote/session-allocation.ts'
+import type { MainSurfaceReference } from '../../src/runtime/remote/session-reference.ts'
 import { RemoteSessionLifecycle } from '../../src/runtime/remote/session-lifecycle-remote.ts'
 import { readKernelProcess, type KernelObservation, type KernelProcessIdentity } from '../../src/runtime/native-process/identity.ts'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
@@ -512,6 +513,75 @@ test('a reexec handoff transfers the exact parent claim to the real kernel child
   assert.equal(spoofedHandoff.outcome.kind, 'unavailable',
     'a claimed foreign ppid must not authorize the handoff transfer')
   childOpen.outcome.handle.client?.release()
+})
+
+test('an in-flight sync cannot swallow a release: the coalesced newer cut is dispatched', async t => {
+  const cuts: Array<{ readonly revision: number; readonly keep: readonly number[] }> = []
+  const pending: Array<(value: { readonly ok: true; readonly value: undefined }) => void> = []
+  let claimSeq = 0
+  const identity: KernelProcessIdentity = {
+    platform: 'linux', pid: 4242, startTicks: '100', ppid: 1, pgid: 0, sid: 0, state: 'S',
+  }
+  const remote = {
+    async allocate(request: { readonly revision: number; readonly kind: 'fresh' | 'workspace-new' }): Promise<{
+      readonly ok: true
+      readonly value: { readonly sessionId: string; readonly claimId: number }
+    }> {
+      claimSeq += 1
+      const sessionId = request.kind === 'fresh' ? 'session-coalesce-a' : 'session-coalesce-x'
+      return { ok: true, value: { sessionId, claimId: request.revision } }
+    },
+    async reserve(request: { readonly sessionId: string; readonly revision: number }): Promise<{
+      readonly ok: true
+      readonly value: { readonly sessionId: string; readonly claimId: number }
+    }> {
+      return { ok: true, value: { sessionId: request.sessionId, claimId: request.revision } }
+    },
+    sync(request: { readonly revision: number; readonly keep: readonly number[] }): Promise<{
+      readonly ok: true
+      readonly value: undefined
+    }> {
+      cuts.push({ revision: request.revision, keep: [...request.keep] })
+      return new Promise(resolve => { pending.push(resolve) })
+    },
+  }
+  const client = createSessionAllocationClient({
+    remote: remote as never,
+    generation: { getSnapshot: () => ({ id: 1 }), subscribe: () => () => {} },
+    identity,
+  })
+  const reference = (sessionId: string): MainSurfaceReference => ({
+    sessionId,
+    bindingIdentity: {},
+    ready: Promise.resolve(),
+    openState: () => ({ openState: 'open' }),
+    release: () => {},
+  })
+  const first = client.beginAcquisition()
+  const firstGrant = await first.allocate({ kind: 'fresh', workspaceId: 'ws-a', sessionId: 'session-coalesce-a' })
+  const firstWrapper = first.bind(firstGrant, reference('session-coalesce-a'))
+  first.end()
+  const second = client.beginAcquisition()
+  const secondGrant = await second.allocate({ kind: 'fresh', workspaceId: 'ws-a', sessionId: 'session-coalesce-b' })
+  const secondWrapper = second.bind(secondGrant, reference('session-coalesce-b'))
+  second.end()
+
+  firstWrapper.release()
+  await waitFor('the first coalesced sync is in flight', () => cuts.length === 1, 5_000)
+  assert.deepEqual(cuts[0]!.keep, [secondGrant.claimId], 'the first cut still holds the second claim')
+  // Release the second claim WHILE the first sync is awaiting its ACK.
+  secondWrapper.release()
+  pending[0]!({ ok: true, value: undefined })
+  await waitFor('the newer coalesced cut is dispatched', () => cuts.length === 2, 5_000)
+  assert.deepEqual(cuts[1]!.keep, [], 'the newer cut excludes the claim released during the in-flight sync')
+
+  // Settle the newer cut, then close: the root still dispatches one final held
+  // cut while the transport is legal.
+  for (const resolve of pending.splice(0)) resolve({ ok: true, value: undefined })
+  const disposal = client.dispose()
+  await waitFor('the final held cut is dispatched', () => cuts.length === 3, 5_000)
+  for (const resolve of pending.splice(0)) resolve({ ok: true, value: undefined })
+  await disposal
 })
 
 test('the real wire refuses a foreign process birth, a stale revision, an unheld keep token and an unprovable handoff', async t => {
