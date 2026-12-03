@@ -4685,14 +4685,22 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(staleFollow.value.kind).toBe('stale')
         const followAfterStale = await followIterator.next()
         expect(followAfterStale.done).toBe(true)
-        const postLossRows = await waitFor('same Job observer post-loss samples', () => rowsA.slice(rowsBeforeLoss),
-          entries => entries.some(result => result.kind === 'stale')
-            && entries.some(result => result.kind === 'ok'
-              && result.value.some(item => item.id === job.id && item.status === 'running')))
-        const sameObserverRecovery = defined(postLossRows.findLast(result => result.kind === 'ok'
+        const isCurrentRecovery = (result: NativeResultLike<readonly NativeJob[]>): boolean =>
+          result.kind === 'ok'
           && result.value.some(item => item.id === job.id && item.status === 'running')
           && result.value.some(item => item.id === unownedId && item.status === 'running')
-          && !result.value.some(item => item.id === jobB.id)), 'same Job observer recovery')
+          && !result.value.some(item => item.id === jobB.id)
+        const postLossRows = await waitFor('same Job observer stale then current replacement rows',
+          () => rowsA.slice(rowsBeforeLoss),
+          entries => {
+            const staleIndex = entries.findIndex(result => result.kind === 'stale')
+            return staleIndex >= 0 && entries.slice(staleIndex + 1).some(isCurrentRecovery)
+          })
+        const staleIndex = postLossRows.findIndex(result => result.kind === 'stale')
+        const sameObserverRecovery = defined(
+          postLossRows.slice(staleIndex + 1).find(isCurrentRecovery),
+          'same Job observer current recovery after stale',
+        )
         const recoveredFrame = defined(
           await waitFor(
             'actual replacement job/list rows frame',
@@ -5405,6 +5413,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
       let client: NativeClient | undefined
       let mux: NativeMuxControl | undefined
       let otherSession: NativeSession | undefined
+      let primary: unknown
       try {
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'image')
@@ -5499,37 +5508,39 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // bounded and conditional on the request actually starting, so a
         // dispatch/fetch failure cannot hang the block or skip cleanup.
         const gate = Promise.withResolvers<void>()
-        const observed = Promise.withResolvers<{ readonly response?: Response; readonly error?: unknown }>()
         let heldStarted = false
         let heldOutcome: { readonly response?: Response; readonly error?: unknown } | undefined
         let heldPayload: { readonly result?: { readonly ok?: boolean; readonly value?: { readonly data?: unknown } } } | undefined
+        let heldWork: Promise<Response> | undefined
         const heldFetch = globalThis.fetch
-        globalThis.fetch = async (input, init) => {
-          if (methodOf(init) !== 'session/attachment') return await heldFetch(input, init)
+        globalThis.fetch = (input, init) => {
+          if (methodOf(init) !== 'session/attachment') return heldFetch(input, init)
           heldStarted = true
-          let response: Response
-          try {
-            response = await heldFetch(input, init)
-          } catch (error) {
-            heldOutcome = { error }
-            observed.resolve(heldOutcome)
-            throw error
-          }
-          try {
-            heldPayload = await response.clone().json() as typeof heldPayload
-          } catch (error) {
-            heldOutcome = { error }
-            observed.resolve(heldOutcome)
-            throw error
-          }
-          heldOutcome = { response }
-          observed.resolve(heldOutcome)
-          await gate.promise
-          return response
+          const work = (async () => {
+            let response: Response
+            try {
+              response = await heldFetch(input, init)
+            } catch (error) {
+              heldOutcome = { error }
+              throw error
+            }
+            try {
+              heldPayload = await response.clone().json() as typeof heldPayload
+            } catch (error) {
+              heldOutcome = { error }
+              throw error
+            }
+            heldOutcome = { response }
+            await gate.promise
+            return response
+          })()
+          heldWork = work
+          return work
         }
         const cancel = new AbortController()
         const heldRead = client.readAttachment(sessionId, image, { signal: cancel.signal })
         let cancelledRead: Awaited<typeof heldRead> | undefined
+        let heldPrimary: unknown
         try {
           const held = defined(await waitFor('image read response held after real Host success', () => heldOutcome,
             value => value !== undefined, 20_000), 'held image response')
@@ -5538,11 +5549,26 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(typeof heldPayload?.result?.value?.data, 'the held response carries real attachment bytes').toBe('string')
           cancel.abort(new Error('qualification: caller aborted image read'))
           cancelledRead = await settleWithin(heldRead, 'image caller cancellation', 30_000)
+        } catch (error) {
+          heldPrimary = error
+          throw error
         } finally {
+          // Restore the process-global fetch before any potentially rejecting
+          // cleanup await, and release the gate synchronously.
           gate.resolve()
-          if (heldStarted) await settleWithin(observed.promise, 'image held request settlement', 30_000)
-          await heldRead.catch(() => {})
+          if (!cancel.signal.aborted) cancel.abort(new Error('qualification: image control cleanup'))
           globalThis.fetch = heldFetch
+          const heldCleanup: unknown[] = []
+          if (heldStarted && heldWork !== undefined) {
+            try { await settleWithin(heldWork, 'image held fetch settlement', 30_000) } catch (error) { heldCleanup.push(error) }
+          }
+          try { await settleWithin(heldRead, 'image held read settlement', 30_000) } catch (error) { heldCleanup.push(error) }
+          if (heldCleanup.length > 0) {
+            if (heldPrimary !== undefined) {
+              throw new AggregateError([heldPrimary, ...heldCleanup], 'held image control and cleanup failed')
+            }
+            throw heldCleanup[0]
+          }
         }
         expect(defined(cancelledRead, 'cancelled image read')).toMatchObject({
           kind: 'unavailable',
@@ -5592,6 +5618,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
           },
           terminal,
         })
+      } catch (error) {
+        primary = error
+        throw error
       } finally {
         const cleanupErrors: unknown[] = []
         try {
@@ -5614,8 +5643,11 @@ test('qualifies the installed Native Client business and interaction paths', { t
         } catch (error) {
           cleanupErrors.push(error)
         }
-        if (cleanupErrors.length === 1) throw cleanupErrors[0]
-        if (cleanupErrors.length > 1) {
+        if (cleanupErrors.length > 0) {
+          if (primary !== undefined) {
+            throw new AggregateError([primary, ...cleanupErrors], 'image qualification and cleanup both failed')
+          }
+          if (cleanupErrors.length === 1) throw cleanupErrors[0]
           throw new AggregateError(cleanupErrors, 'image qualification cleanup failed')
         }
       }
