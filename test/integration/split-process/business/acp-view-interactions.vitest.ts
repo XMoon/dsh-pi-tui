@@ -882,7 +882,7 @@ test('a TUI Turn and a queued ACP Turn keep their own origin and output', async 
   }
 })
 
-test('an idle or queued scoped cancel never touches the foreign TUI Turn', async () => {
+test('a scoped cancel never terminates the foreign TUI Turn', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
   let client: SplitProcessClient | undefined
@@ -905,11 +905,13 @@ test('an idle or queued scoped cancel never touches the foreign TUI Turn', async
     const idleHeld = await beginHeldTurn(scene, host, sessionId, 'scoped-idle', 'idle TUI Turn',
       () => client!.submit('scoped-idle'))
     await view.notify(acp.methods.agent.session.cancel, { sessionId })
-    // A no-op cancel has no durable producer event. The authoritative negative
-    // is the later real terminal: the same TUI Turn must complete normally and
-    // no aborted/interrupted turn/end may exist for it. The cancel frame is on
-    // the same FIFO connection before the release; any effective cancel would
-    // surface as the aborted terminal below.
+    // A no-op cancel has no durable producer event, so this case makes a
+    // deliberately narrowed claim: the cancel frame precedes the release and
+    // the SAME TUI Turn must still complete normally with its real terminal.
+    // Any effective cancel would surface as the aborted terminal below. The
+    // mid-turn receipt/classification of the no-op notification is
+    // NOT_VERIFIED here; the queued-cancel path below covers the real removal
+    // route with its durable splice.
     await finishHeldTurn(scene, host, sessionId, idleHeld, 'idle TUI Turn')
     const idleEnds = (scene.sessionEvents(sessionId) ?? []).slice(idleHeld.boundary)
       .filter(event => event.type === 'turn/end' && event.data?.turn === idleHeld.turn.turn)
@@ -1367,9 +1369,11 @@ test('approval ownership, late answers and the never policy stay with their owne
     expect(claimedTurn(scene.sessionEvents(sessionF) ?? [], steeredClaim, 'reverse-steer claim').turn,
       'the steered occurrence joined another Turn').toBe(held.turn.turn)
     await view.notify(acp.methods.agent.session.cancel, { sessionId: sessionF })
-    // The scoped cancel has no producer event on a TUI-owned Turn. Its
-    // authoritative negative is the completed TUI approval Turn below (an
-    // effective cancel would surface as the aborted terminal assertion).
+    // The scoped cancel has no producer event on a TUI-owned Turn. The claimed
+    // outcome is the final ownership only: the TUI decision and the completed
+    // terminal below (an effective cancel would surface as aborted). The
+    // mid-turn receipt/classification of this no-op notification is
+    // NOT_VERIFIED here.
     // The flight's own later settlement is not this case's subject: the TUI
     // keeps the approval ownership of its steered Turn. queueAcpPrompt already
     // attached the rejection consumer; the finally close settles any remainder.
