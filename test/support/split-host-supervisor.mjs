@@ -7681,7 +7681,6 @@ function carrierFacts(carrier) {
     relayPid: carrier.relay?.pid ?? null,
     relayBirth: carrier.relay?.birth ?? null,
     relayEntry: carrier.relay?.entry ?? null,
-    relayExec: carrier.relay?.exec === true,
     parentPid: carrier.child?.pid ?? null,
     parentBirth: carrier.helper?.birth ?? null,
   }
@@ -8414,10 +8413,10 @@ async function handleAcpCarrierRead(message) {
   const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_READ')
   const timeoutMs = Number.isInteger(message.timeoutMs) && message.timeoutMs > 0 ? message.timeoutMs : 120_000
   if (carrier.readWaiter !== undefined) throw new Error('ACP_CARRIER_READ: one outstanding read per carrier')
-  if (carrier.eof) return { data: '', eof: true, bytes: 0 }
   if (carrier.error !== undefined) {
     throw new Error(`${carrier.label}: ${carrier.error.code}: ${carrier.error.message}`)
   }
+  if (carrier.eof) return { data: '', eof: true, bytes: 0 }
   return await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       carrier.readWaiter = undefined
@@ -8569,9 +8568,6 @@ async function handleProbeAcpCarrierLive(message) {
   }
   const relay = tryCaptureAcpStdioRelay(stdio)
   if (relay === undefined) throw new Error(`${label}: the installed public relay identity is not captured`)
-  if (relay.exec === true) {
-    throw new Error(`${label}: the public command exec'd the installed relay in place; the distinct parent/relay window is unavailable`)
-  }
   if (relay.pid === stdio.child.pid) throw new Error(`${label}: the relay identity is not distinct from the public parent`)
   const relayObservation = readKernelProcess(relay.pid)
   if (relayObservation.kind !== 'alive'

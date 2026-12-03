@@ -825,7 +825,6 @@ export interface AcpCarrierFacts {
   readonly relayPid: number | null
   readonly relayBirth: string | null
   readonly relayEntry: string | null
-  readonly relayExec: boolean
   readonly parentPid: number | null
   readonly parentBirth: string | null
 }
