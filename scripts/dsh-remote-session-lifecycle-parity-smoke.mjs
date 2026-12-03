@@ -373,7 +373,47 @@ async function main() {
 
     const generation = connection.generation
     const workspaceFace = client.remote.workspace
-    const lifecycle = new RemoteSessionLifecycle(sessions, generation, workspaceFace, sessionRemoteFace)
+    // The parity smoke exercises the official lifecycle semantics; occupancy
+    // is not its subject. Keep the structural allocation port passthrough so
+    // no claim/sync side effects are introduced into this standalone fixture.
+    const passthroughAllocation = {
+      beginAcquisition() {
+        return {
+          async allocate(intent) {
+            // This standalone parity fixture has no Host allocation service;
+            // keep the old official Client create as its local allocation and
+            // return the ACTUAL catalogued identity the Host chose.
+            const requested = intent.kind === 'fresh' ? intent.sessionId : intent.candidateIds[0]
+            const actual = await sessions.create({
+              workspaceId: intent.workspaceId,
+              ...(requested === undefined ? {} : { sessionId: requested }),
+              ...(intent.agentPreset === undefined ? {} : { agentPreset: intent.agentPreset }),
+            })
+            return { sessionId: String(actual), claimId: 1 }
+          },
+          async reserve(sessionId) {
+            return { sessionId, claimId: 1 }
+          },
+          bind(_grant, reference) {
+            return {
+              sessionId: reference.sessionId,
+              get binding() { return reference.binding },
+              ready: reference.ready,
+              openState: () => reference.openState(),
+              release: () => { reference.release() },
+            }
+          },
+          abort() {},
+          end() {},
+        }
+      },
+      hasBoundClaim() { return true },
+      holdForHandoff() { return true },
+      beginRevisionGap() {},
+      endRevisionGap() {},
+      async dispose() {},
+    }
+    const lifecycle = new RemoteSessionLifecycle(sessions, generation, workspaceFace, sessionRemoteFace, passthroughAllocation)
     // WS-2: the ordinary create names an OFFICIAL Host WorkspaceId. The Client
     // launch directory is only the proposal the Host canonicalizes.
     const anchorWorkspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: anchorDir })
@@ -392,6 +432,7 @@ async function main() {
       const requested = 'lifecycle-ordinary'
       const result = await lifecycle.create({ sessionId: requested, workspaceId: anchorWorkspace.workspaceId })
       assert.equal(result.ownership, 'current', `Flow A ownership: ${result.ownership}/${result.outcome.kind}`)
+      if (result.outcome.kind !== 'created') console.error('FLOWA', JSON.stringify(result.outcome))
       assert.equal(result.outcome.kind, 'created', `Flow A create failed: ${result.ownership}/${result.outcome.kind}`)
       const handle = result.outcome.handle
       assert.equal(handle.session.id, requested)
