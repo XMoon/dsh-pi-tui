@@ -2549,6 +2549,14 @@ test('the only-known empty archived view states No archived sessions and never f
   await waitUntil('the tree layout paints the exact Only empty state',
     () => props(pane).layout === 'tree' && props(pane).empty === 'No archived sessions')
   assert.deepEqual(items(pane), [], 'no empty Folder item can hide the Only empty state')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'the Only known-empty footer never paints the hidden Folder New')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'the Only known-empty footer never paints Resume')
+  assert.equal(pickerActionByBase(pane, 'unarchive', BROWSER), undefined,
+    'the Only known-empty footer never paints Unarchive')
+  assert.ok(pickerActionByBase(pane, 'actions', BROWSER),
+    'the legal no-target Actions page stays reachable')
 
   // An UNKNOWN archive view is not an empty archived result.
   m.publishSnapshot({

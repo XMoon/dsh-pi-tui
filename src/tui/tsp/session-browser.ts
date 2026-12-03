@@ -436,9 +436,23 @@ function folderPrimary(panel: SessionBrowserPanel): 'use-directory' | 'new-sessi
   return undefined
 }
 
+/** The ONE known-empty Only predicate shared by the picker selection, footer
+ *  primary and dispatch: a ready, proven archived-only corpus with no eligible
+ *  row. A collapsed non-empty Folder never satisfies it; unknown never does. */
+function knownOnlyEmpty(panel: SessionBrowserPanel): boolean {
+  return !panel.directoryEntry
+    && !queryMode(panel)
+    && panel.snapshot.archiveFilter === 'only'
+    && panel.snapshot.listState === 'ready'
+    && panel.snapshot.workspace?.state === 'ready'
+    && panel.snapshot.workspace.baselineProven
+    && eligibleBrowseRows(panel).length === 0
+}
+
 /** The ONE applicable Browse primary. A current Session, a Show-more row or no
  *  target has NO primary; a disabled Resume placeholder is never painted. */
 function browsePrimary(panel: SessionBrowserPanel): FooterBase | undefined {
+  if (knownOnlyEmpty(panel)) return undefined
   if (panel.page !== 'browse' || panel.directoryEntry) return undefined
   if (panel.snapshot.resumePending || panel.unarchivePending) return undefined
   const row = selectedSessionRow(panel)
@@ -926,12 +940,7 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   // Folder (a non-current Workspace without needs/working/unread). Only the
   // complete filtered corpus decides the archived-only empty state; otherwise
   // the real Folder/selection/expansion stays intact and expandable.
-  const onlyEmpty = !pathEntry && !searching
-    && panel.snapshot.archiveFilter === 'only'
-    && panel.snapshot.listState === 'ready'
-    && panel.snapshot.workspace?.state === 'ready'
-    && panel.snapshot.workspace.baselineProven
-    && eligibleBrowseRows(panel).length === 0
+  const onlyEmpty = knownOnlyEmpty(panel)
   const visibleItems: readonly PickerItem[] = onlyEmpty ? [] : rows
   const selected = pathEntry || onlyEmpty
     ? undefined
