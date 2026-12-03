@@ -390,20 +390,23 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
     // the settle logic stays in onResult and the cancellation/failure
     // semantics stay per-task (runOwned — AGENTS.md).
     runOwned('user shell', async () => {
-      // SB-3: an archived (or unprovable) Session cannot start a Host shell
-      // command. The card settles with the truthful refusal and NOTHING runs.
-      const archive = deps.archiveEligibility?.(scope.sessionId) ?? 'current'
-      if (archive !== 'current') {
-        releaseController()
-        settle(
-          archive === 'archived'
-            ? 'Session archived — resolve or unarchive'
-            : 'Session archive state is unknown — reopen the Session to continue',
-          'error',
-          false,
-        )
-        shellTerminalAck('host user-shell refused by archive admission')
-        return
+      // SB-3: an archived (or unprovable) Session cannot start a `!` Host
+      // command that becomes a Session write. `!!` is Session-excluded and
+      // keeps its original execution/ensure semantics.
+      if (includeInContext) {
+        const archive = deps.archiveEligibility?.(scope.sessionId) ?? 'current'
+        if (archive !== 'current') {
+          releaseController()
+          settle(
+            archive === 'archived'
+              ? 'Session archived — resolve or unarchive'
+              : 'Session archive state is unknown — reopen the Session to continue',
+            'error',
+            false,
+          )
+          shellTerminalAck('host user-shell refused by archive admission')
+          return
+        }
       }
       const outcome = await deps.shell.execute({
         sessionId: scope.sessionId,

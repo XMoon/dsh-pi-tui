@@ -1439,7 +1439,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // session; a resolution that resolves undefined (sessionless)
         // persists a row without a sessionId.
         const resolveSession = async (): Promise<string | undefined> => {
-          if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) return undefined
+          if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
+            // The submitted Session A was replaced/cleared before this run
+            // reached ensureSession: use the ORIGINAL stale restore/ack path,
+            // never continue as a sessionless write under a successor.
+            activationSuperseded = true
+            return undefined
+          }
           if (capturedActivation !== undefined) {
             const settled: FirstSessionActivationSettlement = await capturedActivation.promise
             if (deps.isCleanedUp()) return undefined
@@ -2608,6 +2614,11 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       const shellPlacement = deps.shell.capturePlacement()
       const shellActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
         ?? (deps.liveAgent() === undefined ? deps.session.activateFirstSession?.('input') : undefined)
+      // The exact live subject/scope accepted at THIS gesture. The
+      // non-activation shell path re-checks it after ensureSession and never
+      // executes in a successor Session or persists history under it.
+      const submittedShellAgent = deps.liveAgent()
+      const submittedShellScope = deps.scope.captureLive()
       // An owned workflow: the session creation failure restores the draft
       // (failSubmission) — runOwned (AGENTS.md), never a bare void. The
       // history row is written AFTER the session exists (the
@@ -2648,7 +2659,19 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           return
         }
         await deps.session.ensureSession()
-        persistHistory(deps.liveAgent()?.session.id)
+        if (submittedShellAgent !== undefined
+          && (deps.liveAgent() !== submittedShellAgent
+            || submittedShellScope === undefined
+            || !deps.scope.isCurrent(submittedShellScope))) {
+          endShellWrite()
+          if (lifetimeOwnsSurface()) {
+            deps.app().setEditorText(mergeDraft(deps.app().getDraft(), text))
+            settleLocalSubmitAck('user shell stale', { token: shellAckToken, terminal: true })
+            deps.app().notify('the session changed before running the shell command — try again', 'error')
+          }
+          return
+        }
+        persistHistory(submittedShellAgent?.session.id ?? deps.liveAgent()?.session.id)
         deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
       }, {
         diag: deps.diag,
