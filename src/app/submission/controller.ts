@@ -1471,6 +1471,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           }
           await deps.session.ensureSession()
           if (deps.isCleanedUp()) return undefined
+          if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
+            // The submitted exact A was archived/cleared while ensureSession
+            // was in flight: take the SAME stale restore/ack exit instead of
+            // settling the attempt as an ordinary sessionless end.
+            activationSuperseded = true
+            return undefined
+          }
           return deps.liveAgent()?.session.id
         }
         const sessionId = await resolveSession()
@@ -2608,10 +2615,26 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       const shellActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
         ?? (deps.liveAgent() === undefined ? deps.session.activateFirstSession?.('input') : undefined)
       // The exact live subject/scope accepted at THIS gesture. The
-      // non-activation shell path re-checks it after ensureSession and never
-      // executes in a successor Session or persists history under it.
+      // non-activation shell path re-checks it BEFORE and AFTER ensureSession:
+      // a captured A that already left must never create a successor, and one
+      // that leaves during the deferred create takes the same stale restore.
       const submittedShellAgent = deps.liveAgent()
       const submittedShellScope = deps.scope.captureLive()
+      const shellSubjectCurrent = (): boolean => {
+        const live = deps.liveAgent()
+        return submittedShellScope !== undefined
+          ? deps.scope.isCurrent(submittedShellScope)
+            && live !== undefined
+            && live.session.id === submittedShellScope.sessionId
+          : live === submittedShellAgent
+      }
+      const settleStaleShell = (): void => {
+        endShellWrite()
+        if (!lifetimeOwnsSurface()) return
+        deps.app().setEditorText(mergeDraft(deps.app().getDraft(), text))
+        settleLocalSubmitAck('user shell stale', { token: shellAckToken, terminal: true })
+        deps.app().notify('the session changed before running the shell command — try again', 'error')
+      }
       // An owned workflow: the session creation failure restores the draft
       // (failSubmission) — runOwned (AGENTS.md), never a bare void. The
       // history row is written AFTER the session exists (the
@@ -2651,27 +2674,19 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
           return
         }
-        // The accepted shell runs inside the existing deferred-start gate:
-        // ensureSession first (a no-op for a live owner, the create for a true
-        // sessionless gesture), then the submit-time exact subject/scope check.
-        // A replaced/cleared owner takes the existing stale restore path.
+        // The accepted shell runs inside the existing deferred-start gate.
+        // The captured subject must still hold BEFORE the deferred create can
+        // run (a stale A never creates a successor), and again after
+        // ensureSession for the await itself. Only a genuinely sessionless
+        // gesture (no captured subject) may create.
+        if (submittedShellAgent !== undefined && !shellSubjectCurrent()) {
+          settleStaleShell()
+          return
+        }
         await deps.session.ensureSession()
-        if (submittedShellAgent !== undefined) {
-          const liveShellAgent = deps.liveAgent()
-          const shellSubjectCurrent = submittedShellScope !== undefined
-            ? deps.scope.isCurrent(submittedShellScope)
-              && liveShellAgent !== undefined
-              && liveShellAgent.session.id === submittedShellScope.sessionId
-            : liveShellAgent === submittedShellAgent
-          if (!shellSubjectCurrent) {
-            endShellWrite()
-            if (lifetimeOwnsSurface()) {
-              deps.app().setEditorText(mergeDraft(deps.app().getDraft(), text))
-              settleLocalSubmitAck('user shell stale', { token: shellAckToken, terminal: true })
-              deps.app().notify('the session changed before running the shell command — try again', 'error')
-            }
-            return
-          }
+        if (submittedShellAgent !== undefined && !shellSubjectCurrent()) {
+          settleStaleShell()
+          return
         }
         persistHistory(submittedShellAgent?.session.id ?? deps.liveAgent()?.session.id)
         deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)

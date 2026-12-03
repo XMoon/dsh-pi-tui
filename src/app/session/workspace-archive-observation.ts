@@ -76,7 +76,7 @@ export class WorkspaceArchiveObservation {
   private readonly sessionId: (() => string | undefined) | undefined
   private readonly listeners = new Set<() => void>()
   /** Consumers that must not admit an open before the first proof settled. */
-  private readyWaiters: Array<() => void> = []
+  private readyWaiters: Array<{ resolve(): void; onAbort(): void }> = []
   private view: WorkspaceArchiveView = EMPTY_VIEW
   private itemsById = new Map<string, SessionWorkspaceFact>()
   private order: string[] = []
@@ -128,12 +128,36 @@ export class WorkspaceArchiveObservation {
    * Resolve after the first proof settles: a READY baseline, an invalidated
    * view, a terminal failure or disposal. A startup admission awaits this so a
    * synchronous Direct baseline is never raced by the first guarded open; an
-   * unknown result is still actionable (the Remote adapter then takes its ONE
-   * bounded baseline proof).
+   * unknown result is still actionable. The optional signal cancels the wait
+   * and removes its waiter (a bounded startup admission must not leave one
+   * registered past its own deadline).
    */
-  whenReady(): Promise<void> {
-    if (this.view.state === 'ready' || this.terminal || this.disposed) return Promise.resolve()
-    return new Promise<void>(resolve => { this.readyWaiters.push(resolve) })
+  whenReady(signal?: AbortSignal): Promise<void> {
+    if (this.view.state === 'ready' || this.terminal || this.disposed || signal?.aborted === true) {
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      let onAbort = (): void => {}
+      const settle = (): void => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }
+      onAbort = (): void => {
+        const at = this.readyWaiters.indexOf(waiter)
+        if (at >= 0) this.readyWaiters.splice(at, 1)
+        resolve()
+      }
+      const waiter = { resolve: settle, onAbort }
+      this.readyWaiters.push(waiter)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  /** Whether the ONE follow is terminally unavailable (or disposed) right
+   *  now: a caller waiting for a proof must stop waiting. A later Connection
+   *  generation may reopen the SAME observation. */
+  isTerminal(): boolean {
+    return this.terminal || this.disposed
   }
 
   /** The current accepted view. Callers must treat `state:'unknown'` as
@@ -345,7 +369,7 @@ export class WorkspaceArchiveObservation {
     if (this.readyWaiters.length === 0) return
     const waiters = this.readyWaiters
     this.readyWaiters = []
-    for (const resolve of waiters) resolve()
+    for (const waiter of waiters) waiter.resolve()
   }
 
   private itemsOf(): readonly SessionWorkspaceFact[] {

@@ -66,6 +66,9 @@ export interface RemoteBackendRuntimeOptions {
   readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** SB-3: the ONE root observation change subscription for an unknown open. */
   readonly archiveSubscribe?: (listener: () => void) => () => void
+  /** SB-3: whether the ONE root follow is terminally unavailable (an unknown
+   *  open must settle instead of waiting for a proof that cannot arrive). */
+  readonly archiveTerminal?: () => boolean
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
   /** The ONE shared Client runtime source every adapter consumes: the M3-1
@@ -160,6 +163,7 @@ export async function createRemoteBackendRuntime(
       ...(options.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: options.sessionBrowserStatus }),
       ...(options.archiveEligibility === undefined ? {} : { archiveEligibility: options.archiveEligibility }),
       ...(options.archiveSubscribe === undefined ? {} : { archiveSubscribe: options.archiveSubscribe }),
+      ...(options.archiveTerminal === undefined ? {} : { archiveTerminal: options.archiveTerminal }),
       ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
     })
     unwind.push(() => semantics.dispose())

@@ -96,6 +96,9 @@ interface OpenArm {
 
 function harness(options: {
   retirement?: Partial<SessionOwnerRetirement>
+  /** A probe run at the START of every retirement call, before the backend
+   *  retirement runs: the gate-workflow membership proof. */
+  onRetire?: (gateBusy: boolean) => void
   /** SB-3: the Client-root archive fact for the open admission. */
   archive?: (sessionId: string) => import('../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
 } = {}) {
@@ -336,9 +339,17 @@ function harness(options: {
     },
   })
   const controller = new AbortController()
+  const retirement: SessionOwnerRetirement = { ...services.retirement, ...options.retirement }
+  if (options.onRetire !== undefined) {
+    const retire = retirement.retire.bind(retirement)
+    retirement.retire = async (owner, mode) => {
+      options.onRetire!(core.gate.busy)
+      return retire(owner, mode)
+    }
+  }
   const runtime = bindSessionRuntime(core, {
     owners: countingOwners.owners,
-    retirement: { ...services.retirement, ...options.retirement },
+    retirement,
     lifecycle,
     lifecycleSignal: controller.signal,
     surface,
@@ -2385,7 +2396,11 @@ test('a stop-and-quiesce switch refuses an unprovable archive state before any o
 })
 
 test('an archived current owner with no unresolved content publishes live→none and releases one exact reference', async () => {
-  const h = harness({ archive: () => 'archived' })
+  let gateBusyAtRelease: boolean | undefined
+  const h = harness({
+    archive: () => 'archived',
+    onRetire: (busy) => { gateBusyAtRelease = busy },
+  })
   h.publishRetained('session-a')
   const binding = h.bindingOf('session-a')!
   const cancelBefore = binding.cancelCalls()
@@ -2398,11 +2413,59 @@ test('an archived current owner with no unresolved content publishes live→none
   assert.equal(h.countRefs('session-a'), 0, 'the exact Client reference is released once')
   assert.ok(h.events.includes('release:session-a@current=(none)'),
     'the reference release happens AFTER live→none is published')
+  assert.equal(gateBusyAtRelease, true,
+    'the exact reference release is joined inside the SAME gate workflow')
   assert.ok(h.events.includes('inputHistoryScope:undefined'), 'the editor recall scope is unbound')
   assert.ok(h.events.includes('completion:undefined'), 'the completion owner is cleared')
   assert.ok(h.events.includes('withdrawReplacedPresentation'), 'the actionable presentation is withdrawn')
   assert.equal(binding.cancelCalls(), cancelBefore, 'a Client detach dispatches no Host stop')
   assert.equal(h.isLive('session-a'), false)
+})
+
+test('a post-publication renderer seam never strands the archived reference or the committed recall', async () => {
+  let gateBusyAtRelease: boolean | undefined
+  const h = harness({
+    archive: () => 'archived',
+    onRetire: (busy) => { gateBusyAtRelease = busy },
+  })
+  h.publishRetained('session-a')
+  const recallLog: string[] = []
+  h.queueRecalls.deferQueueRecall({
+    commit: () => recallLog.push('commit'),
+    abort: () => recallLog.push('abort'),
+  })
+  const drop = h.failNextDropWithSideEffect()
+  await assert.rejects(h.runtime.detachArchivedCurrent('session-a'), /drop seam exploded/u)
+  assert.equal(drop.droppedBeforeThrow(), true, 'the renderer seam really threw after the publication')
+  assert.equal(h.core.currentSessionId(), undefined, 'the committed none publication is not rolled back')
+  assert.equal(h.countRefs('session-a'), 0, 'the exact reference is released once despite the seam failure')
+  assert.ok(h.events.includes('release:session-a@current=(none)'))
+  assert.deepEqual(recallLog, ['commit'], 'the publication commits the deferred recall even when the seam throws')
+  assert.equal(gateBusyAtRelease, true, 'the release still joins inside the SAME gate workflow')
+  assert.ok(h.diagnostics.some(entry => entry.message === 'archive detach commit seam failed after publication'),
+    'the contained post-publication failure is reported without rolling none back')
+})
+
+test('the archived-current clear drains an admitted writer before publishing none', async () => {
+  let archived = false
+  const h = harness({ archive: () => (archived ? 'archived' : 'current') })
+  h.publishRetained('session-a')
+  const authority = installScope(h)
+  const scope = authority.captureLive()
+  assert.ok(scope !== undefined, 'the fixture publishes a live scope')
+  let releaseWriter!: () => void
+  const writer = h.runtime.withWriter(scope, () => new Promise<void>((resolve) => { releaseWriter = resolve }))
+  assert.equal(h.core.barrier.activeWriters, 1, 'the admitted writer owns the barrier')
+  archived = true
+  const detaching = h.runtime.detachArchivedCurrent('session-a')
+  for (let step = 0; step < 50 && !h.core.barrier.inTransition; step += 1) await Promise.resolve()
+  assert.equal(h.core.barrier.inTransition, true, 'the clear reached the barrier and is draining the writer')
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the writer keeps the none publication blocked')
+  assert.equal(h.countRefs('session-a'), 1, 'no reference is released before the admitted writer settles')
+  releaseWriter()
+  await writer
+  assert.deepEqual(await detaching, { kind: 'detached', sessionId: 'session-a' })
+  assert.equal(h.countRefs('session-a'), 0, 'the exact reference is released once after the writer settles')
 })
 
 test('archive detach is skipped when the exact current archive fact is not archived', async () => {

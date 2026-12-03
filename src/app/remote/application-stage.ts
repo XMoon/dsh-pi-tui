@@ -94,6 +94,8 @@ export async function composeRemoteApplicationStage(input: {
   readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** SB-3: the ONE root observation change subscription for an unknown open. */
   readonly archiveSubscribe?: (listener: () => void) => () => void
+  /** SB-3: whether the ONE root follow is terminally unavailable. */
+  readonly archiveTerminal?: () => boolean
   readonly onQualification?: (record: Record<string, unknown>) => void
 }): Promise<ComposedRemoteApplicationStage> {
   let backendRuntime: RemoteBackendRuntime | undefined
@@ -129,7 +131,8 @@ export async function composeRemoteApplicationStage(input: {
       ...(input.surfaceRevision === undefined ? {} : { surfaceRevision: input.surfaceRevision }),
       ...(input.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: input.sessionBrowserStatus }),
       ...(input.archiveEligibility === undefined ? {} : { archiveEligibility: input.archiveEligibility }),
-    ...(input.archiveSubscribe === undefined ? {} : { archiveSubscribe: input.archiveSubscribe }),
+      ...(input.archiveSubscribe === undefined ? {} : { archiveSubscribe: input.archiveSubscribe }),
+      ...(input.archiveTerminal === undefined ? {} : { archiveTerminal: input.archiveTerminal }),
       ...(input.onQualification === undefined ? {} : { onQualification: input.onQualification }),
     })
     // ONE owner registry shared by owners + retirement (never constructed

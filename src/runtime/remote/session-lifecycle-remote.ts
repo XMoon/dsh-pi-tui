@@ -324,6 +324,10 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
   /** The ONE root observation change subscription for an UNKNOWN archive
    *  view. The open admission waits on this SAME root, never a second follow. */
   private readonly archiveSubscribe: ((listener: () => void) => () => void) | undefined
+  /** Whether the ONE root follow is terminally unavailable right now: an open
+   *  waiting on an unknown view settles immediately instead of burning the
+   *  admission budget on a follow that will not produce a proof. */
+  private readonly archiveTerminal: (() => boolean) | undefined
   private readonly diag = createDiag()
   private readonly workspaceNewProofs = new WeakMap<WorkspaceNewConversationCapture, WorkspaceNewConversationProof>()
 
@@ -334,6 +338,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     sessionList: RemoteSessionListSourceLike,
     archiveEligibility?: (sessionId: string) => SessionArchiveEligibility,
     archiveSubscribe?: (listener: () => void) => () => void,
+    archiveTerminal?: () => boolean,
   ) {
     this.sessions = sessions
     this.generation = generation
@@ -341,6 +346,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     this.sessionList = sessionList
     this.archiveEligibility = archiveEligibility ?? (() => 'current')
     this.archiveSubscribe = archiveSubscribe
+    this.archiveTerminal = archiveTerminal
   }
 
   captureWorkspaceNewConversation(): WorkspaceNewConversationCapture | undefined {
@@ -934,8 +940,9 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
 
   /** The single root-readiness wait for an UNKNOWN archive view: subscribe to
    *  the SAME Client-root observation, re-read immediately, and resolve on the
-   *  next known state or the one bounded deadline. No second follow, no frame
-   *  count, no retry. */
+   *  next known state, the SAME captured generation disappearing, a terminal
+   *  failure, an abort, or the one bounded deadline. No second follow, no
+   *  frame count, no retry. */
   private async waitForArchiveState(
     captured: NonNullable<ReturnType<RemoteConnectionGenerationSource['getSnapshot']>>,
     sessionId: string,
@@ -944,11 +951,12 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     if (isAborted(signal)) return 'cancelled'
     const subscribe = this.archiveSubscribe
     if (subscribe === undefined) return 'unknown'
-    const state = await new Promise<SessionArchiveEligibility | 'cancelled'>(resolve => {
+    if (this.archiveTerminal?.() === true) return 'unknown'
+    const state = await new Promise<SessionArchiveEligibility | 'cancelled' | 'superseded'>((resolve) => {
       let settled = false
       let off = (): void => {}
       let timer: ReturnType<typeof setTimeout> | undefined
-      const finish = (next: SessionArchiveEligibility | 'cancelled'): void => {
+      const finish = (next: SessionArchiveEligibility | 'cancelled' | 'superseded'): void => {
         if (settled) return
         settled = true
         off()
@@ -958,15 +966,22 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       }
       const onAbort = (): void => finish('cancelled')
       off = subscribe(() => {
+        // A Connection rollover during the wait is a supersession: the SAME
+        // captured generation can no longer authorize the open.
+        if (!Object.is(captured, this.generation.getSnapshot())) {
+          finish('superseded')
+          return
+        }
         const next = this.archiveEligibility(sessionId)
         if (next !== 'unknown') finish(next)
+        else if (this.archiveTerminal?.() === true) finish('unknown')
       })
       timer = setTimeout(() => finish('unknown'), ARCHIVE_READY_TIMEOUT_MS)
       signal?.addEventListener('abort', onAbort, { once: true })
       const now = this.archiveEligibility(sessionId)
       if (now !== 'unknown') finish(now)
     })
-    if (state === 'cancelled') return 'cancelled'
+    if (state === 'cancelled' || state === 'superseded') return state
     if (!Object.is(captured, this.generation.getSnapshot())) return 'superseded'
     return state
   }

@@ -203,13 +203,14 @@ function harness() {
     },
   }
   let archiveState: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility = () => 'current'
+  let archiveTerminal = false
   const lifecycle = new RemoteSessionLifecycle(sessions, {
     getSnapshot: () => generation,
     subscribe: () => () => {},
   }, workspace, sessionList, sessionId => archiveState(sessionId), listener => {
     archiveListeners.add(listener)
     return () => { archiveListeners.delete(listener) }
-  })
+  }, () => archiveTerminal)
   return {
     lifecycle,
     calls,
@@ -246,6 +247,8 @@ function harness() {
       archiveState = next
       for (const listener of [...archiveListeners]) listener()
     },
+    setArchiveTerminal: (terminal: boolean) => { archiveTerminal = terminal },
+    notifyArchive: () => { for (const listener of [...archiveListeners]) listener() },
     setFollowFailure: (error: unknown) => { followFailure = error },
     setFollowHook: (hook: () => void) => { followHook = hook },
     setSessionListRows: (rows: RemoteSessionListRowLike[]) => { sessionListRows = rows },
@@ -1304,6 +1307,19 @@ test('an unknown root that never becomes ready refuses after the one admission d
   } finally {
     mock.timers.reset()
   }
+})
+
+test('a terminal root follow refuses an unknown archive target immediately without retaining', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  const pending = h.lifecycle.open({ sessionId: 'session-a' })
+  h.setArchiveTerminal(true)
+  h.notifyArchive()
+  const result = await pending
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /unknown/u)
+  assert.deepEqual(h.calls.retains, [], 'a terminal root never acquires the target')
 })
 
 test('a generation replacement during the unknown-root wait supersedes without retaining', async () => {

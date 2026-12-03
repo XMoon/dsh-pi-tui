@@ -267,20 +267,22 @@ test('the admission fences use the ownership subject; only the param-agent fence
     1,
     'the composition root must inject the ownership-subject compare exactly once',
   )
-  // 2. The three submission admission checks — the deferred-start resolve, the
-  //    deferred-start persist, and the stale-after-wait branch — each re-check
-  //    the subject.
+  // 2. The submission admission checks — the deferred-start resolve, the
+  //    post-ensureSession re-check, the deferred-start persist, and the
+  //    stale-after-wait branch — each re-check the subject.
   assert.equal(
     lineCount(submissionControllerSource, 'if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) return'),
     1,
     'the deferred-start persist admission must keep its subject re-check exactly once',
   )
-  // The deferred-start resolve and the stale-after-wait branch both use the
-  // same opening line; the resolve branch now carries the stale flag/return.
+  // The deferred-start resolve, the post-ensureSession re-check and the
+  // stale-after-wait branch all use the same opening line; the resolve branch
+  // carries the stale flag/return, and the post-ensure check closes the
+  // await window before the owner's live read.
   assert.equal(
     lineCount(submissionControllerSource, 'if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {'),
-    2,
-    'both block-shaped admission fences must keep their subject re-check exactly once',
+    3,
+    'all three block-shaped admission fences must keep their subject re-check exactly once',
   )
   // 3. The two owner-token callbacks — the busy/steer delivery and the queue
   //    pull-back recall — resolve the captured token through the subject compare.

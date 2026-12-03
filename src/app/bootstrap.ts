@@ -90,7 +90,7 @@ import type { TuiApp } from '../tui-app.ts'
 import { PI_TUI_EXTENSIONS_SERVICE, type PiTuiExtensionService } from '../extensions.ts'
 import { type CommandRegistryLike, type TuiCommandRunner } from '../commands.ts'
 import { diagFromEnv, dshHome, type Diag } from '../runtime/process/diagnostics.ts'
-import { runDetached, runOwned } from '../runtime/process/tasks.ts'
+import { observeSettled, runDetached, runOwned } from '../runtime/process/tasks.ts'
 import { captureScheduleSessionSwitch, openScheduleWorkspace } from './schedule/runtime.ts'
 import { FileHistorySearchSource } from '../client/history/search.ts'
 import { createHerdrReporter } from '../client/herdr/reporter.ts'
@@ -1958,22 +1958,22 @@ export function applyRunnerWithRuntime(
     /** The recorded preset of the Session the publication actually committed. */
     let publishedPreset: string | undefined
     if (startupResumeSessionId !== undefined) {
-      // SB-3: never race the first guarded open against the archive proof.
-      // A Direct baseline is already synchronously queued in the root
-      // observation; this yields until it is applied. The wait is BOUNDED: a
-      // follow that never proves a baseline must not hang startup forever; the
-      // lifecycle open then takes the existing truthful unknown/failure path.
-      const archiveProofDeadline = 5_000
-      let archiveProofTimer: ReturnType<typeof setTimeout> | undefined
-      try {
-        await Promise.race([
-          workspaceArchive.whenReady(),
-          new Promise<void>((resolve) => {
-            archiveProofTimer = setTimeout(resolve, archiveProofDeadline)
-          }),
-        ])
-      } finally {
-        if (archiveProofTimer !== undefined) clearTimeout(archiveProofTimer)
+      // SB-3: a Direct baseline is already synchronously queued in the root
+      // observation; this yields until it is applied before the first guarded
+      // open reads the archive fact. The wait is BOUNDED and cancellable: a
+      // follow that never proves a baseline must not hang startup forever or
+      // leave a stray waiter behind. The Remote branch has no pre-wait here:
+      // its ONE lifecycle open owns the single absolute 5 s admission budget
+      // below, so startup can never spend two consecutive proofs.
+      if (remoteSources === undefined) {
+        const archiveProofDeadline = 5_000
+        const proofWait = new AbortController()
+        const archiveProofTimer = setTimeout(() => proofWait.abort(), archiveProofDeadline)
+        try {
+          await workspaceArchive.whenReady(proofWait.signal)
+        } finally {
+          clearTimeout(archiveProofTimer)
+        }
       }
       if (lifecycleController.signal.aborted) {
         diag.dispose()
@@ -2435,7 +2435,36 @@ export function applyRunnerWithRuntime(
         },
       }),
     })
-    commitSessionlessPresentation = () => { presentation.commitSessionlessPresentation() }
+    commitSessionlessPresentation = () => {
+      presentation.commitSessionlessPresentation()
+      // The replaced Remote live surface must stop owning the presentation
+      // before the first editable none frame: its ingress, progress watch,
+      // init retry and recall seed all address the retired A.
+      disposeRemoteLiveSurface()
+      // Revoke A's scoped command claims and re-read the standing catalog once
+      // through the SAME coordinator/target the sessionless startup path uses.
+      // The begin-of-refresh transition runs synchronously inside runOwned's
+      // factory, so the old scoped claims are withdrawn before the first
+      // editable none frame; a confirmed Workspace is required for the Host
+      // read, and its existing incomplete/selection projection stays local
+      // otherwise (never a Client-cwd guess).
+      runOwned('sessionless standing catalog refresh after archive', () => command.runner().refreshStandingCatalog(
+        command.runner().effectivePresetId,
+        'invalidation',
+      ), {
+        diag,
+        sessionId: () => ownership.currentSessionId(),
+        onResult: (outcome) => {
+          if (outcome.kind === 'applied' && outcome.notice !== undefined
+            && workspaceNextIntent.snapshot().intent?.kind === 'workspace-id') {
+            surface.display.notify(outcome.notice, 'error')
+          }
+        },
+        onError: (error) => {
+          diag.warn('sessionless standing catalog refresh failed', { error: safeErrorMessage(error) })
+        },
+      })
+    }
     mainFolderForBridge = () => presentation.mainFolder()
 
     /**
@@ -4138,33 +4167,78 @@ export function applyRunnerWithRuntime(
      *  owner. The runtime captures the exact scope, drains the existing
      *  barrier and publishes the ordinary none commit; Direct never
      *  auto-detaches and keeps its exact restricted owner. */
+    /** The ONE Remote live->none attempt of an exact owner generation.
+     *  Repeated root frames of the SAME fact must not queue a second clear;
+     *  a new owner generation is a new attempt. */
+    let archiveDetachAttempt: {
+      readonly sessionId: string
+      readonly generation: number
+      readonly promise: Promise<void>
+    } | undefined
+    /** The last observed archive posture of the current owner. Only a REAL
+     *  archived transition (or the initial observation) starts one attempt
+     *  or paints the one Direct notice; a repeated fact frame does neither. */
+    let observedArchivePosture: {
+      readonly sessionId: string
+      readonly generation: number
+      readonly archived: boolean
+    } | undefined
     const maybeDetachArchived = (currentId: string): boolean => {
-      if (remoteSources === undefined || workspaceArchive.archiveState(currentId) !== 'archived') return false
-      runDetached('session archive detach', async () => {
-        const outcome = await sessionRuntime.detachArchivedCurrent(currentId)
-        if (outcome.kind === 'released-with-failures') {
-          for (const failure of outcome.failures) {
-            diag.warn('archived Session reference release failed', {
-              session: outcome.sessionId,
-              phase: failure.phase,
-              error: failure.error,
-            })
+      if (remoteSources === undefined) return false
+      const generation = ownership.generation()
+      const existing = archiveDetachAttempt
+      if (existing !== undefined
+        && existing.sessionId === currentId
+        && existing.generation === generation) return true
+      // A scope invalidation microtask may still carry the publishing
+      // transition's AsyncLocalStorage store. Exit it explicitly: the clear is
+      // an EXTERNAL task admission, never a re-entrant gate call.
+      ownership.gate.runOutside(() => {
+        const promise = (async () => {
+          const outcome = await sessionRuntime.detachArchivedCurrent(currentId)
+          if (outcome.kind === 'released-with-failures') {
+            for (const failure of outcome.failures) {
+              diag.warn('archived Session reference release failed', {
+                session: outcome.sessionId,
+                phase: failure.phase,
+                error: failure.error,
+              })
+            }
           }
-        }
-      }, { diag, sessionId: () => ownership.currentSessionId() })
+        })()
+        archiveDetachAttempt = { sessionId: currentId, generation, promise }
+        runDetached('session archive detach', () => promise, { diag, sessionId: () => ownership.currentSessionId() })
+        observeSettled(promise, () => {
+          if (archiveDetachAttempt?.promise === promise) archiveDetachAttempt = undefined
+        })
+      })
       return true
     }
-    interactionDelivery?.bindArchiveEligibility((sessionId) => workspaceArchive.archiveState(sessionId))
     /** SB-3 archive/current posture reconciliation: the SAME body the archive
      *  subscription runs. A confirmed archived Remote current owner publishes
      *  the ordinary none commit; Direct keeps its exact owner and states one
      *  truthful posture notice. No hold, draft/aggregate wait or re-drive. */
     const reconcileArchivePosture = (): void => {
       if (cleanedUp || lifecycleController.signal.aborted) return
-      const currentId = ownership.currentSessionId()
-      if (currentId === undefined) return
+      // The root archive fact is the delivery admission authority. Bind and
+      // wake it on EVERY fact change, including a sessionless surface: a held
+      // forwarded request must re-evaluate when the fact or scope recovers.
       interactionDelivery?.bindArchiveEligibility((sessionId) => workspaceArchive.archiveState(sessionId))
-      if (workspaceArchive.archiveState(currentId) !== 'archived') return
+      const currentId = ownership.currentSessionId()
+      if (currentId === undefined) {
+        observedArchivePosture = undefined
+        return
+      }
+      const generation = ownership.generation()
+      const archived = workspaceArchive.archiveState(currentId) === 'archived'
+      const previous = observedArchivePosture
+      observedArchivePosture = { sessionId: currentId, generation, archived }
+      if (!archived) return
+      // A repeated frame of the SAME fact is not a new observation.
+      if (previous !== undefined
+        && previous.sessionId === currentId
+        && previous.generation === generation
+        && previous.archived) return
       if (maybeDetachArchived(currentId)) return
       surface.display.notify(hasUnresolvedCurrentContent(currentId)
         ? 'Archived · resolve draft'

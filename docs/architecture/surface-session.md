@@ -438,25 +438,27 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   distinguishes the durable archive from the requested stop, and no outcome is
   reported as quiesced.
 - **An archived current Session keeps its exact owner until a proved exit.**
-  The same synchronous admission fence refuses new writes and answers. A
-  confirmed Stop-and-Archive is a FINAL admission: it re-reads the exact
-  current target at the later dispatch, so the earlier danger page's registry
-  revision alone can never authorize a stale stop. Committed Question/Approval
-  decisions refuse the human answer through the existing commit gates with an
-  explicit notice; the official invocation is never settled as cancelled.
-  Direct keeps the exact restricted owner/handle/generation and never
-  auto-detaches, and its ACTUAL current-Session Archive action is unavailable
-  with the truthful `Leave the current session before archiving (Direct mode)`
-  notice; an external archive paints one posture notice
-  (`Archived · resolve draft` otherwise `Archived · resolve`). Remote publishes
-  the ordinary live→none immediately from the confirmed archive fact through
-  the existing transition gate and commit order; it does not wait for drafts,
-  forwarded forms, pending queue state or admitted writes. The ordinary commit
-  drops the outgoing renderer draft, commits an empty sessionless
-  presentation (PiTUI main draft retained; TSP committed clear) and releases
-  this Client's exact reference once with zero Host stop. A stale owner or
-  newer generation is never touched, and Unarchive affects only the
-  still-exact same owner.
+  The same synchronous admission fence refuses NEW writes and answers before
+  the human commit. A committed Question/Approval decision is never refused
+  afterwards: its real outcome is preserved, and the official invocation is
+  never settled as cancelled. A confirmed Stop-and-Archive is a FINAL
+  admission: it re-reads the exact current target at the later dispatch, so
+  the earlier danger page's registry revision alone can never authorize a
+  stale stop. Direct keeps the exact restricted owner/handle/generation and
+  never auto-detaches, and its ACTUAL current-Session Archive action is
+  unavailable with the truthful
+  `Leave the current session before archiving (Direct mode)` notice; an
+  external archive paints one posture notice (`Archived · resolve draft`
+  otherwise `Archived · resolve`). Remote publishes the ordinary live→none
+  from the confirmed archive fact through the existing transition gate and
+  commit order: it freezes NEW writers and drains the writers already admitted
+  through the barrier, but does not wait for drafts, forwarded forms, pending
+  queue state or an outer submission aggregate. The ordinary commit drops the
+  outgoing renderer draft, commits an empty sessionless presentation (PiTUI
+  main draft retained; TSP committed clear), retires the replaced live surface
+  and its scoped catalog claims, and releases this Client's exact reference
+  once with zero Host stop. A stale owner or newer generation is never
+  touched, and Unarchive affects only the still-exact same owner.
 - **The Inspector is ONE read-only reading of the SAME admitted target.** The
   wide/mid right pane is a PASSIVE compact Overview of the same selected id;
   `F2` (the painted `Inspect [F2]` verb) opens the SAME id's full-width complete

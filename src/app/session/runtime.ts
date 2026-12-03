@@ -345,7 +345,7 @@ export type SessionSwitchOutcome =
 export type ArchiveDetachOutcome =
   | { readonly kind: 'detached'; readonly sessionId: string }
   /** The preconditions were not (or no longer) true; nothing was published. */
-  | { readonly kind: 'skipped'; readonly reason: 'unsupported' | 'no-owner' | 'not-current' | 'not-archived' | 'unresolved' | 'superseded' | 'disposed' }
+  | { readonly kind: 'skipped'; readonly reason: 'unsupported' | 'no-owner' | 'not-current' | 'not-archived' | 'superseded' | 'disposed' }
   /** The live→none publication committed but releasing its exact reference
    *  reported contained failures. */
   | { readonly kind: 'released-with-failures'; readonly sessionId: string; readonly failures: readonly SessionRetirementFailure[] }
@@ -3121,9 +3121,15 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     let outcome: ArchiveDetachOutcome = { kind: 'skipped', reason: 'no-owner' }
     let retiredOwner: SessionOwnerRef | undefined
     let retiredSessionId: string | undefined
+    /** The synchronous none publication committed: from here the exact owner
+     *  release is an OBLIGATION that must survive any throwing renderer seam. */
+    let publicationCommitted = false
     let commitError: unknown
+    let releaseReport: SessionRetirementReport | undefined
+    let releaseError: unknown
     try {
       await core.gate.run(async () => {
+      try {
       // The CHEAP exact-capture cut at the gate head: a task that already lost
       // its owner/generation must never freeze the barrier or wait on a newer
       // owner's admitted writers.
@@ -3133,7 +3139,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         outcome = { kind: 'skipped', reason: 'superseded' }
         return
       }
-      return core.barrier.runTransition(async () => {
+      await core.barrier.runTransition(async () => {
       if (deps.surface.isSurfaceDisposed()) {
         outcome = { kind: 'skipped', reason: 'disposed' }
         return
@@ -3170,48 +3176,113 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         outcome = { kind: 'skipped', reason: 'superseded' }
         return
       }
-      runOrdinaryCommit({
-        isSurfaceDisposed: deps.surface.isSurfaceDisposed,
-        settlePendingQueueRecalls: deps.surface.settlePendingQueueRecalls,
-        settleLocalSubmitAck: deps.surface.settleLocalSubmitAck,
-        resetSubmitLatency: deps.surface.resetSubmitLatency,
-        bumpGeneration: core.bumpGeneration,
-        publishOwner: () => {
-          core.setCurrentOwner(undefined, undefined)
-          deps.surface.dropOutgoingActiveDraft()
-          // The publication point is the release obligation: a synchronous
-          // seam throwing below must not strand the exact old reference.
-          retiredOwner = owner
-          retiredSessionId = sessionId
-          deps.surface.bindInputRecallScope(undefined)
-          deps.surface.beginInputHistoryScope(undefined)
-          deps.surface.retireStaleHistorySeat()
-          deps.surface.retireStaleModelPicker()
-          return undefined
-        },
-        setCompletionOwner: deps.surface.setCompletionOwner,
-      }, undefined)
+      try {
+        runOrdinaryCommit({
+          isSurfaceDisposed: deps.surface.isSurfaceDisposed,
+          settlePendingQueueRecalls: deps.surface.settlePendingQueueRecalls,
+          settleLocalSubmitAck: deps.surface.settleLocalSubmitAck,
+          resetSubmitLatency: deps.surface.resetSubmitLatency,
+          bumpGeneration: core.bumpGeneration,
+          publishOwner: () => {
+            core.setCurrentOwner(undefined, undefined)
+            // The publication point IS the release obligation: record it
+            // before any renderer seam that may throw.
+            publicationCommitted = true
+            retiredOwner = owner
+            retiredSessionId = sessionId
+            deps.surface.dropOutgoingActiveDraft()
+            deps.surface.bindInputRecallScope(undefined)
+            deps.surface.beginInputHistoryScope(undefined)
+            deps.surface.retireStaleHistorySeat()
+            deps.surface.retireStaleModelPicker()
+            return undefined
+          },
+          setCompletionOwner: deps.surface.setCompletionOwner,
+        }, undefined)
+      } catch (error) {
+        // A PRE-publication seam leaves A exactly as it was. A POST-publication
+        // seam does not roll the committed none back: contain it, settle the
+        // recalls as committed (the splice is idempotent on the normal path),
+        // and keep the release obligation recorded above.
+        if (!publicationCommitted) throw error
+        commitError = error
+        deps.surface.settlePendingQueueRecalls(true)
+        deps.diag.error('archive detach commit seam failed after publication', {
+          session: sessionId,
+          error: safeErrorMessage(error),
+        })
+      }
+      if (!publicationCommitted) return
       // The publication is synchronous and committed; withdrawing the
-      // presentation is still inside the same state-only commit section.
-      deps.surface.withdrawReplacedPresentation()
-      deps.surface.commitSessionlessPresentation?.()
+      // presentation and committing the empty sessionless projection stay in
+      // the same state-only section. Each failure is contained: the none
+      // publication already stands and the exact release below still runs.
+      try {
+        deps.surface.withdrawReplacedPresentation()
+      } catch (error) {
+        commitError ??= error
+        deps.diag.error('archive detach presentation withdrawal failed after publication', {
+          session: sessionId,
+          error: safeErrorMessage(error),
+        })
+      }
+      try {
+        deps.surface.commitSessionlessPresentation?.()
+      } catch (error) {
+        commitError ??= error
+        deps.diag.error('archive detach sessionless presentation failed after publication', {
+          session: sessionId,
+          error: safeErrorMessage(error),
+        })
+      }
       outcome = { kind: 'detached', sessionId }
       })
+      } finally {
+        // The transaction-finally owns the ordinary recall settlement and the
+        // exact A release, INSIDE the same gate workflow: a queued transition
+        // never starts between the none commit and its reference release.
+        if (!publicationCommitted) deps.surface.settlePendingQueueRecalls(false)
+        if (publicationCommitted && retiredOwner !== undefined && retiredSessionId !== undefined) {
+          try {
+            releaseReport = await deps.retirement.retire(retiredOwner, 'transition')
+          } catch (error) {
+            releaseError = error
+          }
+        }
+      }
       })
     } catch (error) {
-      // A post-publication synchronous seam may have thrown AFTER the old
-      // owner left the current slot. Keep the release obligation; never
-      // roll back and never touch a new owner.
+      // A pre-publication/superseded exit (or a throwing gate/barrier seam):
+      // keep the original failure. The finally above already settled recalls
+      // aborted and released nothing.
       commitError = error
     }
-    if (retiredOwner === undefined || retiredSessionId === undefined) {
+    if (!publicationCommitted) {
       if (commitError !== undefined) throw commitError
       return outcome
     }
-    const report = await deps.retirement.retire(retiredOwner, 'transition')
-    if (commitError !== undefined) throw commitError
-    if (report.failures.length === 0) return outcome
-    return { kind: 'released-with-failures', sessionId: retiredSessionId, failures: report.failures }
+    // The exact owner release was joined in the gate finally above. Report a
+    // commit failure and the release outcome together; never roll none back.
+    if (commitError !== undefined) {
+      for (const failure of releaseReport?.failures ?? []) {
+        deps.diag.error('archived Session reference release failed (none committed)', {
+          session: retiredSessionId,
+          phase: failure.phase,
+          error: failure.error,
+        })
+      }
+      if (releaseError !== undefined) {
+        deps.diag.error('archived Session reference release threw (none committed)', {
+          session: retiredSessionId,
+          error: safeErrorMessage(releaseError),
+        })
+      }
+      throw commitError
+    }
+    if (releaseError !== undefined) throw releaseError
+    if (retiredSessionId === undefined) throw new Error('archive detach committed none without a captured owner')
+    if (releaseReport === undefined || releaseReport.failures.length === 0) return outcome
+    return { kind: 'released-with-failures', sessionId: retiredSessionId, failures: releaseReport.failures }
   }
 
   return {

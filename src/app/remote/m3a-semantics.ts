@@ -162,6 +162,8 @@ export interface RemoteM3ASemanticsOptions {
   readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** SB-3: the ONE root observation change subscription for an unknown open. */
   readonly archiveSubscribe?: (listener: () => void) => () => void
+  /** SB-3: whether the ONE root follow is terminally unavailable. */
+  readonly archiveTerminal?: () => boolean
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
 }
@@ -383,6 +385,7 @@ export function createRemoteM3ASemantics(
       remote.session,
       options.archiveEligibility,
       options.archiveSubscribe,
+      options.archiveTerminal,
     ),
     subagent: new RemoteSubagentPort(remote.subagents, options.archiveEligibility),
     catalog: {

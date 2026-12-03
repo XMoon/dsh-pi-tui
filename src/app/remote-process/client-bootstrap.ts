@@ -948,6 +948,7 @@ async function startSurfaceLocalClient(
       // before that assignment.
       archiveEligibility: (sessionId: string) => workspaceArchive?.archiveState(sessionId) ?? 'unknown',
       archiveSubscribe: listener => workspaceArchive?.subscribe(listener) ?? (() => {}),
+      archiveTerminal: () => workspaceArchive?.isTerminal() ?? true,
       ...(composition.onQualification === undefined ? {} : { onQualification: composition.onQualification }),
       ...(signal === undefined ? {} : { signal }),
       ...(promptSerializer === undefined ? {} : { promptSerializer }),

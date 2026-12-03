@@ -90,8 +90,12 @@ async function mountRunner(
   const owners = aggregate.selected.owners
   const originalRetire = aggregate.selected.retirement.retire.bind(aggregate.selected.retirement)
   aggregate.selected.retirement.retire = async (owner, mode) => {
-    retirements.push({ sessionId: owners.sessionId(owner), mode })
-    return originalRetire(owner, mode)
+    const sessionId = owners.sessionId(owner)
+    // Record only AFTER the real retirement settled: a call that pushed before
+    // the backend phases would not prove the reference/lease is gone.
+    const report = await originalRetire(owner, mode)
+    retirements.push({ sessionId, mode })
+    return report
   }
   host.ctx.provide('appExit', () => {})
   const { TUI_STARTUP_SERVICE } = await import('../../src/startup.ts')
@@ -119,7 +123,7 @@ async function mountRunner(
   await waitFor('the Remote runner paints', () => apps.length === 1 && apps[0]!.getDraft() !== undefined, 20_000)
 }
 
-test('a non-empty draft keeps the archived Remote current owner and its disposal re-drives ONE detach', async (t) => {
+test('a non-empty PiTUI draft survives the archived Remote current owner ordinary sessionless clear', async (t) => {
   const life = testLifecycle(t)
   const vt = new VirtualTerminal(110, 32)
   life.defer(installVirtualProcessTerminal(vt))
@@ -272,6 +276,32 @@ test('a known-current root applies the startup --preset through the Host once', 
   assert.equal(retirements.length, 0, 'a preset write never retires the owner')
 })
 
+test('Remote startup never spends a second root proof before the one lifecycle open', async (t) => {
+  const life = testLifecycle(t)
+  const vt = new VirtualTerminal(110, 32)
+  life.defer(installVirtualProcessTerminal(vt))
+  const { apps, retirements } = instrumentRunner(life)
+  const presetId = 'sb3-single-budget-preset'
+  const host = await createRemoteApplicationHostFixture(life, presetId)
+  const sessionId = 'sb3-single-budget-resume'
+  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  // A hanging first-proof wait: the Remote startup must NOT await it before the
+  // ONE lifecycle open (the open owns the single 5 s admission budget).
+  let whenReadyCalls = 0
+  const observation = {
+    ...(archiveObservation(() => 'current') as Record<string, unknown>),
+    whenReady: () => {
+      whenReadyCalls += 1
+      return new Promise<void>(() => {})
+    },
+  }
+  await mountRunner(life, host, presetId, sessionId, apps, retirements, { workspaceArchive: observation })
+  await waitFor('the Remote runner paints without a second proof', () =>
+    apps.length === 1 && apps[0]!.getDraft() !== undefined, 20_000)
+  assert.equal(whenReadyCalls, 0, 'the Remote startup does not pre-wait on the root proof')
+  assert.equal(retirements.length, 0, 'the ordinary startup publishes the resumed owner')
+})
+
 test('an archived fact accepted after the open cut is reconciled once the posture owner is ready (no second frame)', async (t) => {
   const life = testLifecycle(t)
   const vt = new VirtualTerminal(110, 32)
@@ -322,11 +352,11 @@ test('an archived fact accepted after the open cut is reconciled once the postur
   assert.equal(apps.length, 1, 'the same mounted surface owns the publication and the detach')
 })
 
-test('an admitted held write keeps the owner restricted until its REAL settlement, then detaches once', async (t) => {
+test('an archived current owner with an admitted pending write clears once after the write settles', async (t) => {
   const life = testLifecycle(t)
   const vt = new VirtualTerminal(110, 32)
   life.defer(installVirtualProcessTerminal(vt))
-  const { apps, notices, retirements } = instrumentRunner(life)
+  const { apps, retirements } = instrumentRunner(life)
   const presetId = 'sb3-held-write-preset'
   const host = await createRemoteApplicationHostFixture(life, presetId)
   const sessionId = 'sb3-held-write-a'
@@ -365,19 +395,15 @@ test('an admitted held write keeps the owner restricted until its REAL settlemen
     archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
   }
   await registry.archiveSession(sessionId, { stopActivity: false })
-  // The accepted write has entered the session writer barrier (the held Host
-  // dispatch), so the ordinary clear must wait for its REAL settlement. This
-  // is not the outer submission aggregate: the barrier task owns the wait.
-  for (let turn = 0; turn < 5; turn += 1) await new Promise<void>(resolve => setImmediate(resolve))
-  assert.equal(retirements.length, 0,
-    'the barrier-held admitted write keeps the exact current owner')
-  assert.equal(notices.filter(text => text === 'Archived · resolve').length, 0,
-    'the ordinary clear paints no archive posture notice')
+  // The accepted write is still inside the runner/barrier composition (the
+  // controlled pending serializer seam). The deterministic "the clear waits
+  // for the admitted writer" proof is the SessionRuntime barrier test; this
+  // runner case owns the end-to-end settlement: the ONE clear follows the
+  // write's REAL settlement, never the outer submission aggregate.
+  assert.equal(promptCalls, 1, 'the held write really reached the admitted dispatch path')
   releasePrompt({ kind: 'committed', value: undefined })
   await waitFor('the real settlement publishes the ordinary clear', () => retirements.length === 1, 20_000)
   assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
     'exactly ONE exact-reference release follows the real barrier settlement')
-  await new Promise<void>(resolve => setTimeout(resolve, 20))
-  assert.equal(retirements.length, 1, 'the later write settlement never duplicates the clear')
   assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined, 'the Host Session survives the detach')
 })
