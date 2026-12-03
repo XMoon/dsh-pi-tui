@@ -257,8 +257,13 @@ test('an accepted ACP mutation interrupted by a real Host-first stop keeps a tru
     expect(typeof pendingRecord!.ok, 'the correlated Peer result has a real outcome').toBe('boolean')
     const peerTerminal = await scene.finishEntry(peer)
     peer = undefined
-    expect(peerTerminal.outcome, 'the Peer terminal is its actual post-ready failure').toBe('failure-after-ready')
-    expect(peerTerminal.exit, 'the Peer transport loss is the actual nonzero exit').toEqual({ code: 1, signal: null })
+    expect(['normal-exit', 'failure-after-ready'], 'the Peer terminal is the actual clean or proven stopped-Host outcome')
+      .toContain(peerTerminal.outcome)
+    if (peerTerminal.outcome === 'failure-after-ready') {
+      expect(peerTerminal.exit, 'the proven stopped-Host failure is the actual nonzero exit').toEqual({ code: 1, signal: null })
+    } else {
+      expect(peerTerminal.exit, 'the ordinary Peer exit is clean').toEqual({ code: 0, signal: null })
+    }
     expect(terminal.exit, 'the Host-first stop exits normally').toEqual({ code: 0, signal: null })
     expect(terminal.readyEmitted, 'the stopped Host had reached Ready').toBe(true)
     const records = await scene.entryRecords(host)

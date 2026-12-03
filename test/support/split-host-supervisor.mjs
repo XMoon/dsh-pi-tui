@@ -8444,6 +8444,16 @@ async function handleReplaceAcpPath(message) {
   try {
     writeFileSync(endpoint, ACP_FOREIGN_FILE_BYTES, { mode: 0o600, flag: 'wx' })
   } catch (error) {
+    const savedNow = acpPathFacts(saved)
+    const destination = acpPathFacts(endpoint)
+    const safeRollback = savedNow.isSocket && savedNow.dev === facts.dev && savedNow.ino === facts.ino
+      && destination.present === false
+    if (!safeRollback) {
+      // The destination is not authoritatively absent or the saved socket is not
+      // the captured one. Keep the registered transaction; never overwrite an
+      // unknown occupant during compensation.
+      throw new Error(`${label}: the sentinel could not be created and rollback is not authorized: ${boundedError(error)}`)
+    }
     try {
       renameSync(saved, endpoint)
       acpPathReplacement = undefined
@@ -8459,18 +8469,8 @@ async function handleReplaceAcpPath(message) {
   const savedFacts = acpPathFacts(saved)
   if (!sentinel.isFile || sentinel.isSymbolicLink || !savedFacts.isSocket
     || savedFacts.dev !== facts.dev || savedFacts.ino !== facts.ino) {
-    try {
-      // Only the sentinel actually created above may be removed; an unknown
-      // pathname is retained with the transaction for diagnosis.
-      if (sentinel.isFile && !sentinel.isSymbolicLink) unlinkSync(endpoint)
-      renameSync(saved, endpoint)
-      acpPathReplacement = undefined
-    } catch (rollbackError) {
-      throw new AggregateError([
-        new Error(`${label}: the replaced path does not carry the exact saved socket/sentinel identity`),
-        new Error(`${label}: the saved socket rollback failed: ${boundedError(rollbackError)}`),
-      ], `${label}: identity and rollback both failed`)
-    }
+    // Do not unlink or rename through an unproven destination. The transaction
+    // stays registered for the exact restore path or NOT_QUIESCED evidence.
     throw new Error(`${label}: the replaced path does not carry the exact saved socket/sentinel identity`)
   }
   acpPathReplacement = {
@@ -17811,12 +17811,17 @@ async function validateQualificationClientTerminal(handle, exit) {
     return { outcome: 'normal-exit', readyEmitted: true, generationId: ready.generationId ?? null }
   }
   if (QUALIFICATION_SUCCESS_MODES.has(mode)) {
-    const stoppedHost = hosts.find(candidate => candidate.hostId === handle.expectedHostId)
-    const launchAbsent = processScope !== undefined && !acpPathFacts(join(processScope.dir, 'launch.json')).present
+    const stoppedHost = mode === 'peer-acp'
+      ? hosts.find(candidate => candidate.hostId === handle.expectedHostId)
+      : undefined
+    const hostTerminalOk = stoppedHost?.finished === true
+      && stoppedHost.terminal?.exit?.code === 0 && stoppedHost.terminal?.exit?.signal === null
+    const launchAbsent = mode === 'peer-acp' && processScope !== undefined
+      && !acpPathFacts(join(processScope.dir, 'launch.json')).present
     const exactStoppedPeer = mode === 'peer-acp'
       && stoppedHost !== undefined
       && stoppedHost.signalIntent === 'SIGTERM'
-      && (stoppedHost.exited === true || stoppedHost.finished === true)
+      && hostTerminalOk
       && ready !== undefined && ready.phase === 'peer-ready'
       && ready.hostPid === stoppedHost.child.pid
       && ready.hostInstanceId === stoppedHost.ready?.localHost?.instanceId
