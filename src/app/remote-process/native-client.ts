@@ -3314,6 +3314,10 @@ function captureContributionOptions(options: NativeOpenSessionOptions | undefine
 interface NativeContributionHold {
   readonly ready: Promise<void>
   readonly terminal: Promise<void>
+  /** The real consume task has not terminated: the synchronous publication fact. */
+  isLive(): boolean
+  /** The real consume terminal, invoked synchronously at its exact end. */
+  onTerminal(listener: () => void): () => void
   dispose(): Promise<void>
 }
 
@@ -3372,9 +3376,11 @@ function startNativeContributionHold(
   const cancel = new AbortController()
   const handle = open(AbortSignal.any([callerSignal, cancel.signal]))
   const ready = Promise.withResolvers<void>()
+  const terminal = Promise.withResolvers<void>()
+  const terminalListeners = new Set<() => void>()
   let opened = false
   let readySettled = false
-  const terminal = Promise.withResolvers<void>()
+  let live = true
   const consume = (async () => {
     try {
       for await (const item of handle) {
@@ -3404,12 +3410,35 @@ function startNativeContributionHold(
         ready.reject(new NativeContributionAcquireError(classifyContributionOpenFailure(state, error, sessionId)))
       }
     } finally {
+      // This is the actual consume terminal: commit the local fact and notify
+      // the owning acquisition/handle synchronously, before any promise
+      // continuation can publish a half-live group.
+      live = false
       terminal.resolve()
+      for (const listener of [...terminalListeners]) {
+        try {
+          listener()
+        } catch (error) {
+          state.diag.error('native-client: scoped contribution terminal listener failed', {
+            error: safeErrorMessage(error),
+          })
+        }
+      }
+      terminalListeners.clear()
     }
   })()
   return {
     ready: ready.promise,
     terminal: terminal.promise,
+    isLive: () => live,
+    onTerminal(listener) {
+      if (!live) {
+        listener()
+        return () => {}
+      }
+      terminalListeners.add(listener)
+      return () => { terminalListeners.delete(listener) }
+    },
     async dispose() {
       // Abort the caller signal FIRST: the Host `cancellableStream` awaits the
       // generator's own `finally` (the exact S disposer / M retirement intent)
@@ -3466,6 +3495,10 @@ async function acquireNativeContributions(
     }
     if (state.sessions.binding(sessionId as SessionId) !== binding) {
       abortScope('native-client: the owned Session binding was replaced')
+      return
+    }
+    if (!holds.every(hold => hold.isLive())) {
+      abortScope('native-client: a held scoped contribution ended before publication')
     }
   }
   const onRootAbort = (): void => { abortScope('native-client: the Client root closed') }
@@ -3473,7 +3506,7 @@ async function acquireNativeContributions(
   offs.push(() => state.lifetime.signal.removeEventListener('abort', onRootAbort))
   offs.push(state.generation.subscribe(check))
   const watch = (hold: NativeContributionHold): void => {
-    observeSettled(hold.terminal, () => {
+    hold.onTerminal(() => {
       if (!settled) abortScope('native-client: a held scoped contribution ended')
     })
   }
@@ -3558,10 +3591,10 @@ class OwnedNativeSession implements NativeSession {
     this.historyAddress = historyAddress
     this.contributionScope = contributionScope
     for (const hold of contributionScope?.holds ?? []) {
-      // The hold's real end after ready is a handle-local loss. The callback
-      // never awaits this handle's settlement (the consume task must not join
-      // its own teardown).
-      observeSettled(hold.terminal, () => { this.onContributionEnded() })
+      // The hold's real consume end is a handle-local loss. The callback runs
+      // synchronously from that terminal before any later publication or query
+      // can observe this handle as current; it never awaits its own teardown.
+      hold.onTerminal(() => { this.onContributionEnded() })
     }
   }
 
@@ -4498,6 +4531,9 @@ class OwnedNativeSession implements NativeSession {
     this.lifetime.abort(new Error(kind === 'closed'
       ? 'native-client: Session closed'
       : 'native-client: scoped contribution ended'))
+    // Interaction waiters must re-run their eligibility immediately, before
+    // the asynchronous local settlement joins hold consumers.
+    this.state.notifyHandles()
     runOwned(kind === 'closed' ? 'native-client: Session close' : 'native-client: Session contribution settlement', async () => {
       await this.settleOwnedSession()
     }, {
@@ -4633,7 +4669,7 @@ function createNativeInteractionReceivers(
     captured: Generation,
   ): Promise<OwnedNativeSession> => {
     const find = (): OwnedNativeSession | undefined => [...(state.handlesBySession.get(sessionId) ?? [])]
-      .find(handle => !handle.isClosed && handle.matchesSession(session))
+      .find(handle => handle.isCurrentBinding() && handle.matchesSession(session))
     const current = find()
     if (current !== undefined && Object.is(captured, currentGeneration(state))) return current
     return await new Promise<OwnedNativeSession>((resolve, reject) => {
@@ -4694,9 +4730,8 @@ function createNativeInteractionReceivers(
     try {
       const handle = await waitForHandle(sessionId, session, request.signal, captured)
       const lifetime = request.signal === undefined ? handle.lifetimeSignal() : AbortSignal.any([request.signal, handle.lifetimeSignal()])
-      if (disposed || state.closed || handle.isClosed || lifetime.aborted
-        || !Object.is(captured, currentGeneration(state))
-        || !handle.matchesSession(state.sessions.sessionOf(this))) {
+      if (disposed || state.closed || !handle.isCurrentBinding() || lifetime.aborted
+        || !Object.is(captured, currentGeneration(state))) {
         throw nativeError('NATIVE_INTERACTION_STALE', 'the interaction answer is no longer current')
       }
       const answer = await abortable(options.onQuestion({
@@ -4706,9 +4741,8 @@ function createNativeInteractionReceivers(
         questions: questionItemsOf(request.questions),
         signal: lifetime,
       }), lifetime)
-      if (disposed || state.closed || handle.isClosed || lifetime.aborted
-        || !Object.is(captured, currentGeneration(state))
-        || !handle.matchesSession(state.sessions.sessionOf(this))) {
+      if (disposed || state.closed || !handle.isCurrentBinding() || lifetime.aborted
+        || !Object.is(captured, currentGeneration(state))) {
         throw nativeError('NATIVE_INTERACTION_STALE', 'the interaction answer is no longer current')
       }
       return { answers: officialQuestionAnswers(answer) }
@@ -4734,9 +4768,8 @@ function createNativeInteractionReceivers(
     try {
       const handle = await waitForHandle(sessionId, session, request.signal, captured)
       const lifetime = request.signal === undefined ? handle.lifetimeSignal() : AbortSignal.any([request.signal, handle.lifetimeSignal()])
-      if (disposed || state.closed || handle.isClosed || lifetime.aborted
-        || !Object.is(captured, currentGeneration(state))
-        || !handle.matchesSession(state.sessions.sessionOf(this))) {
+      if (disposed || state.closed || !handle.isCurrentBinding() || lifetime.aborted
+        || !Object.is(captured, currentGeneration(state))) {
         throw nativeError('NATIVE_INTERACTION_STALE', 'the approval answer is no longer current')
       }
       const outcome = await abortable(options.onApproval({
@@ -4747,9 +4780,8 @@ function createNativeInteractionReceivers(
         ...request.displayReason === undefined ? {} : { displayReason: request.displayReason },
         signal: lifetime,
       }), lifetime)
-      if (disposed || state.closed || handle.isClosed || lifetime.aborted
-        || !Object.is(captured, currentGeneration(state))
-        || !handle.matchesSession(state.sessions.sessionOf(this))) {
+      if (disposed || state.closed || !handle.isCurrentBinding() || lifetime.aborted
+        || !Object.is(captured, currentGeneration(state))) {
         throw nativeError('NATIVE_INTERACTION_STALE', 'the approval answer is no longer current')
       }
       if (outcome !== 'allowed-once' && outcome !== 'rejected' && outcome !== 'cancelled' && outcome !== 'unavailable') {
@@ -5220,7 +5252,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           acquisition = undefined
           // The ONE publication sink: the last synchronous currentness check
           // before returning ok. No later await may turn ok into stale.
-          if (activeState.closed || handle.isClosed
+          if (activeState.closed || handle.isClosed || !handle.isCurrentBinding()
             || !Object.is(captured, currentGeneration(activeState))
             || !isInitialGenerationCurrent(activeState)
             || activeState.sessions.binding(sessionId as SessionId) !== binding) {

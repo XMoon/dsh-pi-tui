@@ -51,7 +51,11 @@ if (process.env.B0_BOOT_FAIL === '1') {
   process.exit(23)
 }
 
-record('server-start', { argv: ['scoped-mcp-b0-server.mjs'], cwd: process.cwd() })
+record('server-start', {
+  argv: ['scoped-mcp-b0-server.mjs'],
+  cwd: process.cwd(),
+  envSentinel: process.env.B0_ENV_SENTINEL,
+})
 const hangStartup = process.env.B0_HANG_STARTUP === '1'
 if (hangStartup) record('startup-hang')
 chmodSync(proofPath, 0o600)

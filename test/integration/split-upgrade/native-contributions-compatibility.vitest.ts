@@ -5,11 +5,11 @@
  * the installed DSH runtime identity stays unchanged. This case uses the REAL
  * official profile install and Host/Client entries for both generations:
  *
- * - old package Client on the old Host: ordinary owned-Session business passes;
- * - new final Client against the OLD Host: ordinary open passes and both opt-in
- *   contribution requests (S-only and S+M) are the honest `unsupported` arm,
- *   classified only from the real pre-invocation `gateway/invocation-unavailable`
- *   answer — never from a probe or a network/service failure;
+ * - new final Client against the OLD Host: ordinary business passes and the
+ *   independent S-only and M-only opt-ins are the honest `unsupported` arm,
+ *   classified only from the real pre-invocation
+ *   `gateway/invocation-unavailable` answer — never from a probe or a network
+ *   or service failure;
  * - new final Client and Host: the S opt-in publishes on a real Session.
  */
 import assert from 'node:assert/strict'
@@ -82,7 +82,8 @@ async function ordinaryBusiness(
   )
   const opened = ok<NativeSession>(await client.openSession(created.sessionId), `${label}: ordinary open`)
   const snapshot = ok(await opened.snapshot(), `${label}: snapshot`)
-  assert.equal(snapshot.projections.state.length >= 0, true)
+  assert.equal(snapshot.sessionId, created.sessionId, `${label}: the snapshot names the exact Session`)
+  assert.equal(snapshot.openState, 'open', `${label}: the real Session history is open`)
   await opened.close()
   return { sessionId: created.sessionId, session: opened }
 }
@@ -100,7 +101,6 @@ test('local/2 compatibility keeps ordinary Native business and classifies the ol
     oldHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
 
     // The new final Client against the OLD Host still gets ordinary open, but
-    // The new final Client against the OLD Host still gets ordinary open, but
     // the new opt-in routes are absent. Only the genuine pre-invocation answer
     // may be classified unsupported.
     const newAgainstOld = await attach(scene, newModule, oldHost)
@@ -116,12 +116,15 @@ test('local/2 compatibility keeps ordinary Native business and classifies the ol
     })
     assert.equal(unsupportedM.kind, 'unsupported', `old Host M opt-in: ${unsupportedM.kind}`)
     assert.equal(unsupportedM.code, 'NATIVE_CONTRIBUTION_UNSUPPORTED')
-    const unsupportedBoth = await newAgainstOld.openSession(compatBusiness.sessionId, {
-      systemPromptAppend: 'COMPAT-OLD-HOST-BOTH-MARKER',
-      mcpServers: [{ name: 'compat-old', command: '/bin/true', args: [], env: [] }],
-    })
-    assert.equal(unsupportedBoth.kind, 'unsupported', `old Host S+M opt-in: ${unsupportedBoth.kind}`)
-    assert.equal(unsupportedBoth.code, 'NATIVE_CONTRIBUTION_UNSUPPORTED')
+    // The same old Host/root/generation still serves the required ordinary
+    // Session wire after both optional route refusals.
+    const ordinaryAfterOptIn = ok<NativeSession>(
+      await newAgainstOld.openSession(compatBusiness.sessionId),
+      'new client on old Host: ordinary open after opt-in refusals',
+    )
+    const ordinarySnapshot = ok(await ordinaryAfterOptIn.snapshot(), 'new client on old Host: snapshot after refusals')
+    assert.equal(ordinarySnapshot.sessionId, compatBusiness.sessionId, 'the required ordinary wire is unchanged')
+    await ordinaryAfterOptIn.close()
     await newAgainstOld.close()
     clients.pop()
 

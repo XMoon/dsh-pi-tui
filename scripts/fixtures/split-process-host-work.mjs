@@ -549,7 +549,7 @@ function acpSystemPromptRequestFacts(options, sessionId) {
 /** The Native S qualification markers the B1 model witness counts. */
 const NATIVE_S_A_MARKER = 'NATIVE_S_A_MARKER'
 const NATIVE_S_B_MARKER = 'NATIVE_S_B_MARKER'
-const NATIVE_S_LITERAL = 'NATIVE_S_LITERAL_MARKER'
+const NATIVE_S_LITERAL = 'NATIVE_S_{{literal}}_MARKER'
 
 /** Sanitized Native-append facts of ONE real B1 model request. */
 function nativeAppendRequestFacts(options) {
@@ -1360,6 +1360,30 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
   let globalDispose
   let timer
   let current
+  // Capture the EXACT official AgentHandle returned by the real factory-backed
+  // registry. The controller still creates the Agent through its normal path;
+  // the wrapper only records the handle and returns the same value/receiver.
+  const capturedAgentHandles = new Map()
+  const rawAgents = ctx.agents[symbols.original] ?? ctx.agents
+  const originalCreateAgent = rawAgents.create
+  const originalResumeAgent = rawAgents.resume
+  const captureAgentHandle = async (original, receiver, args) => {
+    const agentHandle = await original.apply(receiver, args)
+    capturedAgentHandles.set(agentHandle.agent.id, agentHandle)
+    return agentHandle
+  }
+  const createAgentCapture = function (...args) {
+    return captureAgentHandle(originalCreateAgent, this, args)
+  }
+  const resumeAgentCapture = function (...args) {
+    return captureAgentHandle(originalResumeAgent, this, args)
+  }
+  rawAgents.create = createAgentCapture
+  rawAgents.resume = resumeAgentCapture
+  ctx.effect(() => () => {
+    rawAgents.create = originalCreateAgent
+    rawAgents.resume = originalResumeAgent
+  }, 'b1-official-agent-handle-capture')
   const fact = (actionId, action, fields = {}) => {
     record('b1-fact', { actionId, action, hostPid: process.pid, ...fields })
   }
@@ -1438,32 +1462,43 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
       return
     }
     if (request.action === 'agent-dispose') {
-      const agent = ctx.agents.get(request.sessionId)
-      if (agent === undefined) throw new Error(`m4-c1-host-work: no live Agent for ${String(request.sessionId)}`)
-      const fiberUidBefore = agent.ctx.fiber.uid ?? null
-      agent.cancel({ kind: 'disposed' }, { keepInbox: true })
-      await agent.ctx.fiber.dispose()
-      // The public Host surface has no client-triggerable Agent close. Remove
-      // the exact entry through the registry's own detach path so the real
-      // `agent/disposed` emission is exercised, not simulated in the test.
-      const store = ctx.agents.store
-      const entry = store instanceof Map ? store.get(request.sessionId) : undefined
-      const announced = entry?.announced === true
-      if (entry !== undefined) ctx.agents.detachEntered(entry)
-      // A factory Agent is normally announced already; keep the terminal edge
-      // explicit for the qualification regardless of that internal flag.
-      if (entry !== undefined && !announced) ctx.agents.emitDisposed(entry)
+      const captured = capturedAgentHandles.get(request.sessionId)
+      if (captured === undefined) {
+        throw new Error(`m4-c1-host-work: no captured official AgentHandle for ${String(request.sessionId)}`)
+      }
+      const agentId = captured.agent.id
+      await captured.dispose()
       fact(request.actionId, 'agent-dispose', {
         ok: true,
+        officialHandle: true,
         sessionId: request.sessionId,
-        agentId: agent.id,
-        fiberUidBefore,
-        fiberUidAfter: agent.ctx.fiber.uid ?? null,
-        fiberTerminal: agent.ctx.fiber.uid === null,
-        detached: entry !== undefined,
-        announced,
-        liveAfter: ctx.agents.get(request.sessionId) === agent,
+        agentId,
+        liveAfter: ctx.agents.get(request.sessionId) !== undefined,
         hostPid: process.pid,
+      })
+      return
+    }
+    if (request.action === 'prompt-sections') {
+      const agent = request.sessionId === undefined ? undefined : ctx.agents.get(request.sessionId)
+      if (agent === undefined) {
+        fact(request.actionId, 'prompt-sections', { ok: true, sessionId: request.sessionId, agentPresent: false, sections: [] })
+        return
+      }
+      const systemPrompt = ctx.reflect.get('systemPrompt')
+      if (systemPrompt === undefined) throw new Error('m4-c1-host-work: the official systemPrompt service is unavailable')
+      const assembly = await systemPrompt.assemble({ scope: agent })
+      const sections = assembly.sections.map(section => ({
+        name: section.name,
+        text: typeof section.text === 'string' ? section.text : '',
+      }))
+      fact(request.actionId, 'prompt-sections', {
+        ok: true,
+        sessionId: request.sessionId,
+        agentPresent: true,
+        names: sections.map(section => section.name),
+        hasA: sections.some(section => section.text.includes('NATIVE_S_A_MARKER')),
+        hasB: sections.some(section => section.text.includes('NATIVE_S_B_MARKER')),
+        hasLiteral: sections.some(section => section.text.includes('NATIVE_S_{{literal}}_MARKER')),
       })
       return
     }

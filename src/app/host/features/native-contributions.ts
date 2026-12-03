@@ -235,7 +235,7 @@ export class NativeContributionsHostService extends TypertRemoteService {
             : 'NATIVE_CONTRIBUTION_START_FAILED')
         return
       }
-      if (signal.aborted) return
+      if (signal.aborted || !this.isExactLive(agent, agent.session)) return
       // Register the terminal observation BEFORE the ready yield: the consumer
       // may receive the frame and the real terminal in the same scheduler turn.
       const terminal = this.waitTerminal(agent, signal)

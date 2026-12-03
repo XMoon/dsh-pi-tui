@@ -1,10 +1,9 @@
 /**
- * Same-SemVer local/2 compatibility — old package Client on the old Host.
+ * Same-SemVer local/2 compatibility — the old package Client on the NEW Host.
  *
  * Kept in its OWN test file so the old installed Native entry is the only
- * Native Client module graph loaded in this realm; mixing the old and new
- * Native entries in one process would exercise an unsupported dual-module
- * composition rather than the real compatibility contract.
+ * Native Client module graph loaded in this realm; the reverse direction (new
+ * Client on the old Host) lives in its own file/project.
  */
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync } from 'node:fs'
@@ -53,14 +52,19 @@ function committed<T>(result: { readonly kind: string; readonly code?: string; r
   return result.value as T
 }
 
-test('the old package Native Client owns an ordinary Session on the old Host across the same-SemVer pair', { timeout: 900_000 }, async () => {
+test('the old package Native Client owns an ordinary Session on the new Host across the same-SemVer pair', { timeout: 900_000 }, async () => {
   const scene = await createUpgradeScene({ policy: 'compatibility' })
   let host: OpaqueHostHandle | undefined
   let client: NativeClient | undefined
   try {
     setSceneEnvironment(scene)
-    const module = await importNative(scene.initialOldProfile.packageRoot)
+    await scene.installNewSideBySide()
+    const oldHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
+    const oldExit = await scene.stopHost(oldHost)
+    assert.equal(oldExit.code, 0, `the old Host did not stop before activation: ${JSON.stringify(oldExit)}`)
+    await scene.activateNewProfileAfterOldStopped()
     host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
+    const module = await importNative(scene.initialOldProfile.packageRoot)
     client = await attach(scene, module, host)
     const cwd = join(scene.workRoot, 'native-old-client-workspace')
     mkdirSync(cwd, { recursive: true, mode: 0o700 })
@@ -74,14 +78,16 @@ test('the old package Native Client owns an ordinary Session on the old Host acr
     )
     const session = ok<NativeSession>(await client.openSession(created.sessionId), 'old client: openSession')
     const snapshot = ok(await session.snapshot(), 'old client: snapshot')
-    assert.equal(snapshot.projections.state.length >= 0, true)
-    assert.equal(ok(await session.history({ maxMessages: 10 }), 'old client: history').records.length >= 0, true)
+    assert.equal(snapshot.sessionId, created.sessionId, 'the old Client read the exact returned Session')
+    assert.equal(snapshot.openState, 'open', 'the old Client opened the real Session history')
+    assert.ok(Array.isArray(ok(await session.history({ maxMessages: 10 }), 'old client: history').records),
+      'the old Client received a real history page')
     await session.close()
     await client.close()
     client = undefined
     const exit = await scene.stopHost(host)
     host = undefined
-    assert.equal(exit.code, 0, `the old Host did not stop cleanly: ${JSON.stringify(exit)}`)
+    assert.equal(exit.code, 0, `the new Host did not stop cleanly: ${JSON.stringify(exit)}`)
   } finally {
     try { await client?.close() } catch { /* already closed */ }
     if (host !== undefined) {

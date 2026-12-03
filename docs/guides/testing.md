@@ -569,8 +569,10 @@ Linux CI lane. Its L0 input/opt-in guard is
 ### Split-process Vitest E2E
 
 `mise exec -- pnpm test:split:upgrade` selects only the `split-upgrade` project.
-It requires `SPLIT_VITEST_TMP_BASE` plus two absolute, single-hard-link `.tgz`
-artifacts from genuinely different builds: `SPLIT_VITEST_UPGRADE_OLD_TGZ` and
+The same-SemVer local/2 pair is the explicit `split-upgrade-compatibility`
+project, kept out of the default different-version admission. It requires
+`SPLIT_VITEST_TMP_BASE` plus two absolute, single-hard-link `.tgz` artifacts
+from genuinely different builds: `SPLIT_VITEST_UPGRADE_OLD_TGZ` and
 `SPLIT_VITEST_UPGRADE_NEW_TGZ`. Both packages must name
 `@xmoon76/dsh-pi-tui`, declare a readable SemVer version and the same exact
 `@deepseek-ai/dsh-agent` development pin as this checkout; the default project
