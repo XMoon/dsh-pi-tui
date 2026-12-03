@@ -8351,6 +8351,13 @@ function cleanupAcpEndpointReservation(reason) {
       unlinkSync(scope.endpoint)
     }
     if (privateSocketFacts.present) throw new Error(`${reason}: the private ACP bind socket has no captured owner`)
+    appendNote('acp-endpoint-reclaimed', {
+      scopeId: scope.scopeId,
+      dev: scope.ownedEndpoint?.dev ?? null,
+      ino: scope.ownedEndpoint?.ino ?? null,
+      reason,
+    })
+    writeReceipt({})
     return
   }
   const rootFacts = acpPathFacts(scope.root)
