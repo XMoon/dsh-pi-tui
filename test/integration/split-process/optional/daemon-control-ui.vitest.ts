@@ -135,22 +135,33 @@ async function selectRow(
   label: string,
   limit = 24,
 ): Promise<string> {
-  const started = Date.now()
   let frame = await client.text()
   if (predicate(frame)) return frame
   // The initial selection is not assumed: walk to the top, then down through
-  // the live candidates. Every key is preceded by a read of the current frame.
+  // the live candidates. A key that does not repaint is a clamped/inert move,
+  // so the search switches direction instead of pressing into the same clamp.
   for (const direction of ['Up', 'Down'] as const) {
     for (let step = 0; step < limit; step += 1) {
-      if (Date.now() - started >= NAVIGATION_TIMEOUT_MS) break
+      const before = frame
       await client.press(direction)
-      await sleep(50)
-      frame = await client.text()
-      if (predicate(frame)) return frame
+      let changed = false
+      const deadline = Date.now() + 2_000
+      for (;;) {
+        frame = await client.text()
+        if (predicate(frame)) return frame
+        if (frame !== before) {
+          changed = true
+          break
+        }
+        if (Date.now() >= deadline) break
+        await sleep(50)
+      }
+      if (!changed) break
     }
   }
   const markers = frame.split('\n').filter(line => line.includes('> ')).slice(0, 40)
-  throw new Error(`${label}: target never selected; markers=${JSON.stringify(markers)}; tail=${JSON.stringify(frame.slice(-2000))}`)
+  const rows = frame.split('\n').filter(line => line.includes('Backend')).slice(0, 10)
+  throw new Error(`${label}: target never selected; markers=${JSON.stringify(markers)}; backend=${JSON.stringify(rows)}; tail=${JSON.stringify(frame.slice(-2000))}`)
 }
 
 async function openSettings(client: SplitProcessClient, label: string): Promise<void> {
