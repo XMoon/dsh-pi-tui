@@ -2658,18 +2658,19 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'acp-po3b') {
-      // The latest queue-probe user input avoids matching an earlier Turn's
-      // marker in the assembled history. Hold before the second step's tool
-      // activation so the smoke can cancel B after it joined TUI Turn A.
-      const queueInput = (options.messages ?? [])
+      // Legacy: the latest queue-probe user input avoids matching an earlier
+      // Turn's marker in the assembled history. The ACP-B interaction selector
+      // instead reads the CURRENT authored prompt, so a historical marker can
+      // never drive a later steered Turn; legacy behavior stays byte-identical.
+      const interaction = process.env.C1_ACP_VIEW_INTERACTION === '1'
+      const legacyQueueInput = (options.messages ?? [])
         .filter(message => message?.role === 'user')
         .flatMap(message => (message.content ?? []).filter(part => part?.type === 'text').map(part => part.text))
         .findLast(text => typeof text === 'string' && /^po3b-(?:tui|acp)-q/u.test(text))
-      // The ACP-B interaction selector decides approval/failflow/never from the
-      // CURRENT authored prompt only, so an earlier Turn's marker in the
-      // assembled history can never drive a later TUI Turn. Legacy scenarios
-      // keep their historical whole-history selection untouched.
-      const interaction = process.env.C1_ACP_VIEW_INTERACTION === '1'
+      const queueInput = interaction
+        ? (/^po3b-(?:tui|acp)-q/u.test(phaseText) ? phaseText : undefined)
+        : legacyQueueInput
+      // Approval/never markers also read the CURRENT authored prompt only.
       const interactionText = interaction ? phaseText : userText
       if (queueInput === 'po3b-acp-qsteer') {
         const key = `reverse-steer:${sessionId}`
@@ -2791,15 +2792,28 @@ class C1Model extends LlmAdapter {
         const markerKey = `${sessionId}:${matches.at(-1)}`
         if (!this.toolIssued.has(markerKey)) {
           this.toolIssued.add(markerKey)
-          const marker = join(this.root, `po3b-${suffix}-${sessionId}.marker`)
-          const command = `printf 'po3b-${suffix}' > ${shellQuote(marker)}`
+          // The interaction selector gives every authored ask its own real
+          // call id and marker path so a cancelled grant and a later legal
+          // grant can never share a side effect. Legacy bytes stay unchanged.
+          const proofSlug = interaction
+            ? matches.at(-1).replace(/^po3b-/u, '')
+            : undefined
+          const marker = interaction
+            ? join(this.root, `po3b-${proofSlug}-${sessionId}.marker`)
+            : join(this.root, `po3b-${suffix}-${sessionId}.marker`)
+          const command = interaction
+            ? `printf 'po3b-${suffix}-${proofSlug}' > ${shellQuote(marker)}`
+            : `printf 'po3b-${suffix}' > ${shellQuote(marker)}`
+          const callId = interaction
+            ? `c1-po3b-${proofSlug}-${suffix}-${sessionId}`
+            : `c1-po3b-${suffix}-${sessionId}`
           yield { type: 'block-start', index: 0, blockType: 'tool-call' }
           yield {
             type: 'block-end',
             index: 0,
             block: {
               type: 'tool-call',
-              id: `c1-po3b-${suffix}-${sessionId}`,
+              id: callId,
               name: 'bash',
               arguments: JSON.stringify({
                 command,

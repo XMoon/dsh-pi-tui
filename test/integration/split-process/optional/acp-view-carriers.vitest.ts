@@ -10,13 +10,12 @@
 
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 import * as acp from '@agentclientprotocol/sdk'
 import { expect, test } from 'vitest'
 
-import { makeProjectRoot } from '../../../support/split-process-skills-ui.ts'
+import { makeProjectRoot, waitForFrame } from '../../../support/split-process-skills-ui.ts'
 import {
   createSplitProcessScene,
   type AcpCarrier,
@@ -59,18 +58,6 @@ function clientDirectories(scene: SplitProcessScene, label: string): { home: str
   mkdirSync(home, { recursive: true, mode: 0o700 })
   mkdirSync(cwd, { recursive: true, mode: 0o700 })
   return { home, cwd }
-}
-
-async function waitFrame(client: SplitProcessClient, text: string, label: string, timeoutMs = 120_000): Promise<string> {
-  const started = Date.now()
-  for (;;) {
-    const frame = await client.text()
-    if (frame.includes(text)) return frame
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: ${JSON.stringify(text)} was not painted; frame=${JSON.stringify(frame.slice(-2000))}`)
-    }
-    await sleep(25)
-  }
 }
 
 async function waitForWork(
@@ -275,7 +262,7 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
     const host = await scene.startHost({ scenario: 'acp-interaction' })
     const hostIdentity = { ...host.ready.localHost }
     tuiA = await scene.startClient({ label: 'multi-tui-a', ...clientDirectories(scene, 'multi-tui-a') })
-    await waitFrame(tuiA, '❯', 'TUI A composer')
+    await waitForFrame(tuiA, frame => frame.includes('❯'), 'TUI A composer')
     const beforeA = new Set(await scene.sessionIds())
     await tuiA.submit('c1-scene-seed')
     const sessionA = await scene.waitForNewSessionId(beforeA, 'multi Session A')
@@ -307,7 +294,7 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
       sessionId: sessionB,
     })
     expect(tuiB.ready.openSessionId, 'TUI B attached to Session B').toBe(sessionB)
-    await waitFrame(tuiB, '❯', 'TUI B composer')
+    await waitForFrame(tuiB, frame => frame.includes('❯'), 'TUI B composer')
 
     // ── Exact per-request route: each real request header names its own
     //    Session's model; the Host identity below stays one instance. ───────
@@ -343,11 +330,23 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
       event => event.type === 'model/selection' && event.data?.model === MODEL_PRO,
       'Session B model/selection')
     expect(selection.data?.provider, 'Session B selected provider').toBe(MODEL_PROVIDER)
-    await p.view.waitForUpdate(sessionB,
+    const configUpdate = await p.view.waitForUpdate(sessionB,
       update => update.update?.sessionUpdate === 'config_option_update',
       'Session B config_option_update')
+    const updatedOptions = Array.isArray(configUpdate.update?.configOptions)
+      ? configUpdate.update.configOptions
+      : []
+    const updatedModel = updatedOptions.find((option: Record<string, any>) => option.id === 'model')
+    expect(updatedModel?.currentValue, 'the full B config carries the selected model').toBe(modelValue(MODEL_PRO))
     expect(p.view.updates(sessionA).filter(update => update.update?.sessionUpdate === 'config_option_update'),
       'Session A received Session B config update').toHaveLength(0)
+    const rawSessionsAtConfig = new Set(p.view.updates().map(update => update.sessionId))
+    for (const sessionId of rawSessionsAtConfig) {
+      expect([sessionA, sessionB].includes(sessionId), `unknown Session ${sessionId} received an update`).toBe(true)
+    }
+    for (const request of p.view.permissionRequests()) {
+      expect([sessionA, sessionB].includes(request.sessionId), `unknown Session ${request.sessionId} received a reverse request`).toBe(true)
+    }
 
     const proTurn = await beginHeldTurn(scene, host, sessionB, 'multi-pro-turn', 'B pro Turn',
       () => p.view.request(acp.methods.agent.session.prompt, {
@@ -380,7 +379,10 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
       request => !request.settled, 'B reverse approval')
     const bCall = await scene.waitForSessionEvent(sessionB, bApprovalBoundary,
       event => event.type === 'tool/call' && event.data?.name === 'bash', 'B approval tool/call')
-    expect(bPermission.toolCallId, 'B reverse approval carries the exact call id').toBe(String(bCall.data?.callId))
+    const bCallId = String(bCall.data?.callId)
+    expect(bPermission.toolCallId, 'B reverse approval carries the exact call id').toBe(bCallId)
+    const bAsked = await scene.waitForSessionEvent(sessionB, bApprovalBoundary,
+      event => event.type === 'approval/asked', 'B approval/asked')
 
     const aApprovalBoundary = scene.sessionEvents(sessionA)?.length ?? 0
     const aApproval = p.view.request(acp.methods.agent.session.prompt, {
@@ -394,9 +396,10 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
       request => !request.settled, 'A reverse approval')
     const aCall = await scene.waitForSessionEvent(sessionA, aApprovalBoundary,
       event => event.type === 'tool/call' && event.data?.name === 'bash', 'A approval tool/call')
-    expect(aPermission.toolCallId, 'A reverse approval carries the exact call id').toBe(String(aCall.data?.callId))
+    const aCallId = String(aCall.data?.callId)
+    expect(aPermission.toolCallId, 'A reverse approval carries the exact call id').toBe(aCallId)
+    expect(aCallId, 'A and B shared one approval call id').not.toBe(bCallId)
     expect((await tuiA.text()).includes('[y] Allow once'), 'the ACP-owned A approval reached the TUI').toBe(false)
-    expect(bPermission.settled, 'B approval settled before its own decision').toBe(false)
     aPermission.settle('allow-once')
     const aSettled = await aApproval
     expect(aSettled.ok && aSettled.value.stopReason, 'A allowed approval Turn completes').toBe('end_turn')
@@ -404,8 +407,21 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
       event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === String(aCall.data?.callId),
       'A allowed tool/result')
     expect(Boolean(aResult.data?.message?.isError), 'A allow produced a successful tool').toBe(false)
-    await waitForTurnEnd(scene, sessionA, aApprovalBoundary, undefined, 'A approval Turn end')
-    expect(bPermission.settled, 'B approval was settled by A').toBe(false)
+    const aTurnEnd = await waitForTurnEnd(scene, sessionA, aApprovalBoundary, undefined, 'A approval Turn end')
+    expect(aTurnEnd.data?.reason?.kind, 'A approval Turn completed').toBe('completed')
+    const aAsked = await scene.waitForSessionEvent(sessionA, aApprovalBoundary,
+      event => event.type === 'approval/asked', 'A approval/asked')
+    const aDecided = await scene.waitForSessionEvent(sessionA, aApprovalBoundary,
+      event => event.type === 'approval/decided' && event.data?.id === aAsked.data?.id,
+      'A approval/decided')
+    expect(aDecided.data?.outcome, 'A decision is allowed-once').toBe('allowed-once')
+    const bEventsBeforeSettle = (scene.sessionEvents(sessionB) ?? []).slice(bApprovalBoundary)
+    expect(bEventsBeforeSettle.some(event => event.type === 'tool/result'
+      && String(event.data?.message?.toolCallId) === bCallId), 'B settled its tool before its own decision').toBe(false)
+    expect(bEventsBeforeSettle.some(event => event.type === 'approval/decided'
+      && event.data?.id === bAsked.data?.id), 'B received a decision before its answer').toBe(false)
+    expect(bEventsBeforeSettle.some(event => event.type === 'turn/end'
+      && event.data?.turn === bCall.data?.turn), 'B Turn ended before its answer').toBe(false)
     bPermission.settle('reject-once')
     const bSettled = await bApproval
     expect(bSettled.ok && bSettled.value.stopReason, 'B rejected approval Turn completes').toBe('end_turn')
@@ -413,7 +429,12 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
       event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === String(bCall.data?.callId),
       'B rejected tool/result')
     expect(Boolean(bResult.data?.message?.isError), 'B reject produced a tool error').toBe(true)
-    await waitForTurnEnd(scene, sessionB, bApprovalBoundary, undefined, 'B approval Turn end')
+    const bDecided = await scene.waitForSessionEvent(sessionB, bApprovalBoundary,
+      event => event.type === 'approval/decided' && event.data?.id === bAsked.data?.id,
+      'B approval/decided')
+    expect(bDecided.data?.outcome, 'B decision is rejected').toBe('rejected')
+    const bTurnEnd = await waitForTurnEnd(scene, sessionB, bApprovalBoundary, undefined, 'B approval Turn end')
+    expect(bTurnEnd.data?.reason?.kind, 'B approval Turn completed').toBe('completed')
     const aAnswer = await scene.waitForSessionEvent(sessionA, aApprovalBoundary,
       event => event.type === 'assistant/message'
         && assistantText(event).includes(`po3b answer acp-po3b-${sessionA}`),
@@ -457,7 +478,7 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
     const tuiAfterCancel = await beginHeldTurn(scene, host, sessionA, 'multi-tui-after-b-cancel', 'TUI A after B cancel',
       () => tuiA!.submit('multi-tui-after-b-cancel'))
     await finishHeldTurn(scene, host, sessionA, tuiAfterCancel, 'TUI A after B cancel', false)
-    await waitFrame(tuiA, 'po3b answer 3', 'TUI A painted its own Turn after the B cancel')
+    await waitForFrame(tuiA, frame => frame.includes('po3b answer 3'), 'TUI A painted its own Turn after the B cancel')
 
     // ── Close A releases only its View; B keeps working; ownership is exact. ─
     const q = await openView(scene, host, 'multi-q')
@@ -500,8 +521,8 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
     const status = await scene.hostStatus(host)
     expect(status.localHost.hostPid, 'Off replaced the Host').toBe(hostIdentity.hostPid)
     expect(scene.sessionEvents(sessionB), 'Off mutated the durable Session B').toEqual(bDurableBeforeOff)
-    await waitFrame(tuiA, '❯', 'TUI A survived the runtime Off')
-    await waitFrame(tuiB, '❯', 'TUI B survived the runtime Off')
+    await waitForFrame(tuiA, frame => frame.includes('❯'), 'TUI A survived the runtime Off')
+    await waitForFrame(tuiB, frame => frame.includes('❯'), 'TUI B survived the runtime Off')
 
     // ── On again: a fresh SDK connection resumes A/B and really prompts B. ──
     expect(await scene.acpAccess(peer, true), 'runtime On').toMatchObject({ ok: true, status: 'enabled' })
@@ -572,7 +593,7 @@ test('the public stdio bridge serves shared Views, cancellation and an orderly r
     const hostIdentity = { ...host.ready.localHost }
     peer = await enableAcp(scene)
     tuiA = await scene.startClient({ label: 'stdio-tui-a', ...clientDirectories(scene, 'stdio-tui-a') })
-    await waitFrame(tuiA, '❯', 'TUI A composer')
+    await waitForFrame(tuiA, frame => frame.includes('❯'), 'TUI A composer')
     const beforeA = new Set(await scene.sessionIds())
     await tuiA.submit('c1-scene-seed')
     const sessionA = await scene.waitForNewSessionId(beforeA, 'stdio Session A')
@@ -629,12 +650,14 @@ test('the public stdio bridge serves shared Views, cancellation and an orderly r
       event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === String(call.data?.callId),
       'stdio A approval tool/result')
     expect(Boolean(result.data?.message?.isError), 'the allowed tool succeeded').toBe(false)
+    const callArguments = String(call.data?.arguments ?? '')
+    expect(callArguments, 'the approval command targets the exact marker').toContain(`po3b-ask-${sessionA}.marker`)
     await scene.waitForSessionEvent(sessionA, approvalBoundary,
       event => event.type === 'turn/end', 'stdio A approval Turn end')
-    expect(existsSync(join(host.workloadRoot!, `po3b-allow-${sessionA}.marker`)),
+    expect(existsSync(join(host.workloadRoot!, `po3b-ask-${sessionA}.marker`)),
       'the allowed harmless command was executed once').toBe(true)
-    const ordered = view.updates(sessionA)
-    expect(ordered.every(update => update.sessionId === sessionA), 'every public update belongs to Session A').toBe(true)
+    const ordered = view.updates()
+    expect(ordered.every(update => update.sessionId === sessionA), 'every public update at this cut belongs to Session A').toBe(true)
     expect(ordered.filter(update => update.update?.sessionUpdate === 'agent_message_chunk').length,
       'the public bridge delivered the answer as standard chunks').toBeGreaterThan(0)
 
@@ -644,7 +667,7 @@ test('the public stdio bridge serves shared Views, cancellation and an orderly r
     const tuiTurn = await beginHeldTurn(scene, host, sessionA, 'stdio-tui-after-close', 'TUI after public close',
       () => tuiA!.submit('stdio-tui-after-close'))
     await finishHeldTurn(scene, host, sessionA, tuiTurn, 'TUI after public close', false)
-    await waitFrame(tuiA, 'po3b answer 1', 'TUI painted its answer after the public View close')
+    await waitForFrame(tuiA, frame => frame.includes('po3b answer 1'), 'TUI painted its answer after the public View close')
 
     // ── The same public connection creates Session B in another Workspace,
     //    and a real TUI mounts that exact id. ───────────────────────────────
@@ -659,7 +682,7 @@ test('the public stdio bridge serves shared Views, cancellation and an orderly r
       sessionId: sessionB,
     })
     expect(tuiB.ready.openSessionId, 'TUI B mounted the public-created Session').toBe(sessionB)
-    await waitFrame(tuiB, '❯', 'TUI B composer')
+    await waitForFrame(tuiB, frame => frame.includes('❯'), 'TUI B composer')
 
     // ── A fresh held prompt on B, cancelled through the real stdin, reaches
     //    the exact user-aborted terminal over the same public connection. ───
@@ -706,8 +729,8 @@ test('the public stdio bridge serves shared Views, cancellation and an orderly r
     const finalTurn = await beginHeldTurn(scene, host, sessionA, 'stdio-final-tui', 'final TUI work',
       () => tuiA!.submit('stdio-final-tui'))
     await finishHeldTurn(scene, host, sessionA, finalTurn, 'final TUI work', false)
-    await waitFrame(tuiA, 'po3b answer 2', 'the TUI painted its final answer')
-    await waitFrame(tuiB, '❯', 'TUI B survived the public terminal')
+    await waitForFrame(tuiA, frame => frame.includes('po3b answer 2'), 'the TUI painted its final answer')
+    await waitForFrame(tuiB, frame => frame.includes('❯'), 'TUI B survived the public terminal')
     await exitClient(tuiB, 'stdio TUI B')
     tuiB = undefined
     await exitClient(tuiA, 'stdio TUI A')

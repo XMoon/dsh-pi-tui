@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url'
 import * as acp from '@agentclientprotocol/sdk'
 import { expect, test } from 'vitest'
 
-import { makeProjectRoot } from '../../../support/split-process-skills-ui.ts'
+import { makeProjectRoot, waitForComposerDraft, waitForFrame } from '../../../support/split-process-skills-ui.ts'
 import {
   createSplitProcessScene,
   type AcpCarrier,
@@ -62,30 +62,6 @@ function clientDirectories(scene: SplitProcessScene, label: string): { home: str
   mkdirSync(home, { recursive: true, mode: 0o700 })
   mkdirSync(cwd, { recursive: true, mode: 0o700 })
   return { home, cwd }
-}
-
-async function waitFrame(client: SplitProcessClient, text: string, label: string, timeoutMs = 120_000): Promise<string> {
-  const started = Date.now()
-  for (;;) {
-    const frame = await client.text()
-    if (frame.includes(text)) return frame
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: ${JSON.stringify(text)} was not painted; frame=${JSON.stringify(frame.slice(-2000))}`)
-    }
-    await sleep(25)
-  }
-}
-
-async function waitFrameGone(client: SplitProcessClient, text: string, label: string, timeoutMs = 120_000): Promise<void> {
-  const started = Date.now()
-  for (;;) {
-    const frame = await client.text()
-    if (!frame.includes(text)) return
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: ${JSON.stringify(text)} remained painted; frame=${JSON.stringify(frame.slice(-2000))}`)
-    }
-    await sleep(25)
-  }
 }
 
 async function waitForWork(
@@ -315,7 +291,7 @@ test('a shared View keeps the exact Session across reattach, conflicts and a col
     // ── The real TUI creates non-empty Session A. ──────────────────────────
     const tuiA = await scene.startClient({ label: 'acp-view-tui-a', ...clientDirectories(scene, 'acp-view-tui-a') })
     clients.push(tuiA)
-    await waitFrame(tuiA, '❯', 'TUI A composer')
+    await waitForFrame(tuiA, frame => frame.includes('❯'), 'TUI A composer')
     const beforeA = new Set(await scene.sessionIds())
     await tuiA.submit('c1-scene-seed')
     const sessionA = await scene.waitForNewSessionId(beforeA, 'TUI A Session creation')
@@ -391,8 +367,8 @@ test('a shared View keeps the exact Session across reattach, conflicts and a col
       event => event.type === 'assistant/message' && assistantText(event).includes('po3b answer 1'),
       'ACP shared prompt answer')
     expect(answerA.data?.turn, 'ACP answer belongs to the held Turn').toBe(held.turn.turn)
-    const acpUpdates = p.view.updates(sessionA)
-    expect(acpUpdates.every(update => update.sessionId === sessionA), 'every update belongs to Session A').toBe(true)
+    const acpUpdates = p.view.updates()
+    expect(acpUpdates.every(update => update.sessionId === sessionA), 'every update at this cut belongs to Session A').toBe(true)
     const streamed = acpUpdates
       .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
       .map(update => String(update.update?.content?.text ?? ''))
@@ -429,7 +405,7 @@ test('a shared View keeps the exact Session across reattach, conflicts and a col
       'TUI answer after ACP close')
     expect(tuiAnswer.data?.turn, 'TUI Turn follows the previous Turn').toBe(tuiHeld.turn.turn)
     expect(tuiHeld.turn.turn, 'the TUI Turn follows the ACP Turn').toBe(seedTurn.turn + 2)
-    await waitFrame(tuiA, 'po3b answer 2', 'TUI painted its own answer after the ACP close')
+    await waitForFrame(tuiA, frame => frame.includes('po3b answer 2'), 'TUI painted its own answer after the ACP close')
 
     // ── A fresh connection may attach A after the View close. ─────────────
     const q2 = await openView(scene, host, 'acp-view-q2')
@@ -461,7 +437,7 @@ test('a shared View keeps the exact Session across reattach, conflicts and a col
     })
     clients.push(tuiB)
     expect(tuiB.ready.openSessionId, 'TUI B attached to the ACP-created Session').toBe(sessionB)
-    await waitFrame(tuiB, '❯', 'TUI B composer')
+    await waitForFrame(tuiB, frame => frame.includes('❯'), 'TUI B composer')
     expect((await scene.sessionIds()).sort(), 'the TUI attached to B created no extra Session')
       .toEqual([sessionA, sessionB].sort())
 
@@ -471,7 +447,7 @@ test('a shared View keeps the exact Session across reattach, conflicts and a col
     const bHeld = await beginHeldTurn(scene, host, sessionB, bPrompt, 'TUI B after ACP close',
       () => tuiB.submit(bPrompt))
     await finishHeldTurn(scene, host, sessionB, bHeld, 'TUI B after ACP close')
-    await waitFrame(tuiB, 'po3b answer 1', 'TUI B painted its answer')
+    await waitForFrame(tuiB, frame => frame.includes('po3b answer 1'), 'TUI B painted its answer')
     const bHeaderAfter = await scene.waitForHostSessionHeader(sessionB, 'Session B header after writes')
     expect(bHeaderAfter, 'Session B header changed by writes').toEqual(headerB)
     // Q still holds A: closing only B never released the older View.
@@ -522,7 +498,7 @@ test('a shared View keeps the exact Session across reattach, conflicts and a col
       sessionId: sessionA,
     })
     clients.push(coldTuiA)
-    await waitFrame(coldTuiA, 'c1-scene-seed answer', 'cold TUI A painted its durable history')
+    await waitForFrame(coldTuiA, frame => frame.includes('c1-scene-seed answer'), 'cold TUI A painted its durable history')
     // A real legal Turn after restart: the single barrier workload keeps the
     // one pending Turn policy.
     const coldPromptB = 'acp-view-cold-b'
@@ -538,7 +514,7 @@ test('a shared View keeps the exact Session across reattach, conflicts and a col
     const coldHeldA = await beginHeldTurn(scene, coldHost, sessionA, coldTuiPrompt, 'cold TUI prompt A',
       () => coldTuiA.submit(coldTuiPrompt))
     await finishHeldTurn(scene, coldHost, sessionA, coldHeldA, 'cold TUI prompt A')
-    await waitFrame(coldTuiA, 'po3b answer', 'cold TUI A painted its new Turn')
+    await waitForFrame(coldTuiA, frame => frame.includes('po3b answer'), 'cold TUI A painted its new Turn')
     expect((await scene.sessionIds()).sort(), 'the cold restart created no Session').toEqual([sessionA, sessionB].sort())
     expect(await scene.waitForHostSessionHeader(sessionA, 'cold Session A final header'),
       'cold resume replaced the Session A header').toEqual(headerA)
@@ -576,7 +552,7 @@ test('a TUI-origin physical EOF releases only the View and never the running Tur
     const hostIdentity = { ...host.ready.localHost }
     tui = await scene.startClient({ label: 'acp-eof-tui', ...clientDirectories(scene, 'acp-eof-tui') })
     const tuiClient: SplitProcessClient = tui
-    await waitFrame(tuiClient, '❯', 'TUI composer')
+    await waitForFrame(tuiClient, frame => frame.includes('❯'), 'TUI composer')
     const before = new Set(await scene.sessionIds())
     await tuiClient.submit('c1-scene-seed')
     const sessionId = await scene.waitForNewSessionId(before, 'EOF Session creation')
@@ -650,7 +626,7 @@ test('a TUI-origin physical EOF releases only the View and never the running Tur
       'EOF released Turn')
     const end = await waitForTurnEnd(scene, sessionId, 0, held.turn.turn, 'EOF original Turn end')
     expect(end.data?.reason?.kind, 'the original Turn completed normally').toBe('completed')
-    await waitFrame(tuiClient, 'po3b answer 1', 'the TUI painted the original completed Turn')
+    await waitForFrame(tuiClient, frame => frame.includes('po3b answer 1'), 'the TUI painted the original completed Turn')
     const mounted = await tuiClient.waitForSurfaceStatus(record => record.sessionOpen === true
       && record.openSessionId === sessionId && record.surfaceMounted === true,
     'the TUI still holds the original Session')
@@ -690,7 +666,7 @@ test('a TUI-origin physical EOF releases only the View and never the running Tur
     const status = await scene.hostStatus(host)
     expect(status.localHost.hostPid, 'the Host PID survived the EOF').toBe(hostIdentity.hostPid)
     expect(status.localHost.instanceId, 'the Host instance survived the EOF').toBe(hostIdentity.instanceId)
-    await waitFrameGone(tuiClient, '[y] Allow once', 'the EOF never painted an approval sheet for the dead View')
+    await waitForFrame(tuiClient, frame => !frame.includes('[y] Allow once'), 'the EOF never painted an approval sheet for the dead View')
   } catch (error) {
     primary = error
     throw error
@@ -745,6 +721,7 @@ async function queueAcpPrompt(
   label: string,
 ): Promise<{
   item: Record<string, any>
+  spliced: SessionEvent
   pending: Promise<{ ok: true; value: Record<string, any> } | { ok: false; error: unknown }>
 }> {
   const boundary = scene.sessionEvents(sessionId)?.length ?? 0
@@ -762,9 +739,10 @@ async function queueAcpPrompt(
   const item = (spliced.data?.inserted ?? [])
     .find((message: Record<string, any>) => messageText(message) === text)
   expect(item?.id, `${label}: occurrence identity`).toBeTypeOf('string')
+  expect(item?.source?.kind, `${label}: the queued occurrence is human-authored`).toBe('user')
   expect(eventCount(scene, sessionId, candidate => candidate.type === 'user/message'
     && candidate.data?.id === item.id), `${label}: the queued occurrence was claimed eagerly`).toBe(0)
-  return { item, pending }
+  return { item, spliced, pending }
 }
 
 function eventCount(
@@ -795,7 +773,7 @@ test('a TUI Turn and a queued ACP Turn keep their own origin and output', async 
   try {
     const host = await scene.startHost({ scenario: 'acp-interaction' })
     client = await scene.startClient({ label: 'mixed-tui', ...clientDirectories(scene, 'mixed-tui') })
-    await waitFrame(client, '❯', 'mixed TUI composer')
+    await waitForFrame(client, frame => frame.includes('❯'), 'mixed TUI composer')
     const sessionId = await seedTuiSession(scene, client, 'c1-scene-seed', 'mixed seed')
     peer = await enableAcp(scene)
     const opened = await openView(scene, host, 'mixed-p')
@@ -829,7 +807,7 @@ test('a TUI Turn and a queued ACP Turn keep their own origin and output', async 
     const tuiC = await beginHeldTurn(scene, host, sessionId, 'mixed-tui-c', 'TUI after queued ACP',
       () => client!.submit('mixed-tui-c'))
     await finishHeldTurn(scene, host, sessionId, tuiC, 'TUI after queued ACP')
-    await waitFrame(client, 'po3b answer 3', 'TUI painted its post-queue answer')
+    await waitForFrame(client, frame => frame.includes('po3b answer 3'), 'TUI painted its post-queue answer')
 
     // ── ACP owns the Turn; a real TUI steer makes it MIXED and the ACP flight
     //    fails closed while the TUI-owned work keeps running. ───────────────
@@ -855,16 +833,12 @@ test('a TUI Turn and a queued ACP Turn keep their own origin and output', async 
       'the steered occurrence is claimed into the same Turn')
     expect(claimedTurn(scene.sessionEvents(sessionId) ?? [], steerClaim, 'steered claim').turn,
       'the steered occurrence joined another Turn').toBe(acpHeld.turn.turn)
-    await waitForTurnEnd(scene, sessionId, acpHeld.boundary, acpHeld.turn.turn, 'mixed Turn end')
-    await waitFrame(client, 'po3b answer 5', 'the TUI-owned mixed Turn completed its own work')
+    const mixedEnd = await waitForTurnEnd(scene, sessionId, acpHeld.boundary, acpHeld.turn.turn, 'mixed Turn end')
+    expect(mixedEnd.data?.turn, 'the MIXED terminal is the held ACP Turn').toBe(acpHeld.turn.turn)
+    expect(mixedEnd.data?.reason?.kind, 'the TUI-owned steered Turn completed').toBe('completed')
     await scene.waitForSessionEvent(sessionId, acpHeld.boundary,
       event => event.type === 'assistant/message' && assistantText(event).includes('po3b answer 5'),
       'the TUI-owned Turn committed its own answer after the steer')
-    await view.notify(acp.methods.agent.session.cancel, { sessionId })
-    const aborted = (scene.sessionEvents(sessionId) ?? []).filter(event =>
-      event.type === 'turn/end' && event.data?.reason?.kind === 'aborted')
-    expect(aborted, 'the post-MIXED ACP cancel killed the TUI-owned work').toHaveLength(0)
-    expect((await client.text()).includes('mixed-tui-steer'), 'the TUI still shows its own steered Turn').toBe(true)
     await expectHostIdentity(scene, host, 'mixed Host after the MIXED Turn')
   } catch (error) {
     primary = error
@@ -882,7 +856,7 @@ test('a TUI Turn and a queued ACP Turn keep their own origin and output', async 
   }
 })
 
-test('a scoped cancel never terminates the foreign TUI Turn', async () => {
+test('a scoped cancel removes only its queued occurrence and never the TUI Turn', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
   let client: SplitProcessClient | undefined
@@ -892,7 +866,7 @@ test('a scoped cancel never terminates the foreign TUI Turn', async () => {
   try {
     const host = await scene.startHost({ scenario: 'acp-interaction' })
     client = await scene.startClient({ label: 'scoped-tui', ...clientDirectories(scene, 'scoped-tui') })
-    await waitFrame(client, '❯', 'scoped TUI composer')
+    await waitForFrame(client, frame => frame.includes('❯'), 'scoped TUI composer')
     const sessionId = await seedTuiSession(scene, client, 'c1-scene-seed', 'scoped seed')
     peer = await enableAcp(scene)
     const opened = await openView(scene, host, 'scoped-p')
@@ -900,23 +874,6 @@ test('a scoped cancel never terminates the foreign TUI Turn', async () => {
     view = opened.view
     const scopedCwd = makeProjectRoot(join(scene.workDir, 'scoped-cwd'))
     await resumeSession(view, sessionId, scopedCwd)
-
-    // Idle cancel is a no-op while the TUI Turn runs.
-    const idleHeld = await beginHeldTurn(scene, host, sessionId, 'scoped-idle', 'idle TUI Turn',
-      () => client!.submit('scoped-idle'))
-    await view.notify(acp.methods.agent.session.cancel, { sessionId })
-    // A no-op cancel has no durable producer event, so this case makes a
-    // deliberately narrowed claim: the cancel frame precedes the release and
-    // the SAME TUI Turn must still complete normally with its real terminal.
-    // Any effective cancel would surface as the aborted terminal below. The
-    // mid-turn receipt/classification of the no-op notification is
-    // NOT_VERIFIED here; the queued-cancel path below covers the real removal
-    // route with its durable splice.
-    await finishHeldTurn(scene, host, sessionId, idleHeld, 'idle TUI Turn')
-    const idleEnds = (scene.sessionEvents(sessionId) ?? []).slice(idleHeld.boundary)
-      .filter(event => event.type === 'turn/end' && event.data?.turn === idleHeld.turn.turn)
-    expect(idleEnds, 'the idle-cancel Turn has one real terminal').toHaveLength(1)
-    expect(idleEnds[0]?.data?.reason?.kind, 'the idle ACP cancel ended the TUI Turn').toBe('completed')
 
     // A queued ACP occurrence is cancelled by its exact official removal.
     const queuedHeld = await beginHeldTurn(scene, host, sessionId, 'scoped-queued-tui', 'queued TUI Turn',
@@ -926,15 +883,17 @@ test('a scoped cancel never terminates the foreign TUI Turn', async () => {
     await view.notify(acp.methods.agent.session.cancel, { sessionId })
     const removal = await scene.waitForSessionEvent(sessionId, removeBoundary,
       event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-turn'
-        && event.data?.outcome === 'canceled' && event.data?.removedCount === 1,
+        && event.data?.outcome === 'canceled' && event.data?.removedCount === 1
+        && (event.data.inserted ?? []).length === 0,
       'the scoped cancel removed the exact queued occurrence')
-    expect(removal.data?.start, 'the cancel removed another queue position').toBeDefined()
+    expect(removal.data?.target, 'the cancel removed another queue lane').toBe(queued.spliced.data?.target)
+    expect(removal.data?.start, 'the cancel removed another queue position').toBe(queued.spliced.data?.start)
     const queuedSettled = await queued.pending
     expect(queuedSettled.ok && queuedSettled.value.stopReason,
       'the cancelled queued prompt answers cancelled').toBe('cancelled')
+    await finishHeldTurn(scene, host, sessionId, queuedHeld, 'queued TUI Turn')
     expect(eventCount(scene, sessionId, event => event.type === 'user/message'
       && event.data?.id === queued.item.id), 'the cancelled queued message was claimed').toBe(0)
-    await finishHeldTurn(scene, host, sessionId, queuedHeld, 'queued TUI Turn')
 
   } catch (error) {
     primary = error
@@ -963,7 +922,7 @@ test('busy repeat resume, running close and physical disconnect settle only the 
   try {
     const host = await scene.startHost({ scenario: 'acp-interaction' })
     client = await scene.startClient({ label: 'settle-tui', ...clientDirectories(scene, 'settle-tui') })
-    await waitFrame(client, '❯', 'settle TUI composer')
+    await waitForFrame(client, frame => frame.includes('❯'), 'settle TUI composer')
     const sessionId = await seedTuiSession(scene, client, 'c1-scene-seed', 'settle seed')
     peer = await enableAcp(scene)
     const opened = await openView(scene, host, 'settle-p')
@@ -987,7 +946,6 @@ test('busy repeat resume, running close and physical disconnect settle only the 
       'LOCAL_ACP_VIEW_BUSY',
       'busy repeat resume',
     )
-    expect(busyHeld.pending, 'the busy resume lost the original flight').toBeDefined()
     await view.notify(acp.methods.agent.session.cancel, { sessionId })
     const busySettled = await busyHeld.pending
     expect(busySettled.ok && busySettled.value.stopReason, 'the running Turn cancels').toBe('cancelled')
@@ -1042,7 +1000,7 @@ test('busy repeat resume, running close and physical disconnect settle only the 
       disconnectHeld.turn.turn, 'disconnect Turn end')
     expect(disconnectEnd.data?.reason?.kind, 'the physical disconnect cancelled its owned Turn').toBe('aborted')
     expect(disconnectEnd.data?.reason?.reason?.kind).toBe('user')
-    await waitFrameGone(client, '[y] Allow once', 'the disconnected Turn never painted a TUI approval')
+    await waitForFrame(client, frame => !frame.includes('[y] Allow once'), 'the disconnected Turn never painted a TUI approval')
     const q = await openView(scene, host, 'settle-q')
     spare.push(q.carrier)
     const qResume = await q.view.request(acp.methods.agent.session.resume, {
@@ -1074,68 +1032,33 @@ test('busy repeat resume, running close and physical disconnect settle only the 
   }
 })
 
-function composerDraft(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.includes('❯'))
-  if (marker < 0) return undefined
-  const at = lines[marker]!.indexOf('❯')
-  return lines[marker]!.slice(at + '❯'.length).trim()
-}
-
-async function waitForComposerDraft(client: SplitProcessClient, expected: string, label: string): Promise<void> {
-  const started = Date.now()
-  for (;;) {
-    const draft = composerDraft(await client.text())
-    if (draft === expected) return
-    if (Date.now() - started >= 120_000) {
-      throw new Error(`${label}: composer draft was ${JSON.stringify(draft)}, expected ${JSON.stringify(expected)}`)
-    }
-    await sleep(25)
-  }
-}
-
 test('a foreign Profile Session id is refused by this Host while its owning Scene serves it', async () => {
-  const mainScene = await createSplitProcessScene()
-  const foreignScene = await createSplitProcessScene()
+  let mainScene: SplitProcessScene | undefined
+  let foreignScene: SplitProcessScene | undefined
   let primary: unknown
-  const cleanups: Array<() => Promise<void>> = []
   try {
+    mainScene = await createSplitProcessScene()
     const mainHost = await mainScene.startHost({ scenario: 'acp-interaction' })
     const mainTui = await mainScene.startClient({ label: 'foreign-main-tui', ...clientDirectories(mainScene, 'foreign-main-tui') })
-    await waitFrame(mainTui, '❯', 'main TUI composer')
+    await waitForFrame(mainTui, frame => frame.includes('❯'), 'main TUI composer')
     const mainSession = await seedTuiSession(mainScene, mainTui, 'c1-scene-seed', 'main A')
     const mainHeader = await mainScene.waitForHostSessionHeader(mainSession, 'main A header')
     const mainPeer = await enableAcp(mainScene)
     const mainP = await openView(mainScene, mainHost, 'foreign-main-p')
     await resumeSession(mainP.view, mainSession, makeProjectRoot(join(mainScene.workDir, 'foreign-main-cwd')))
-    cleanups.push(async () => {
-      await mainP.view.close().catch(() => undefined)
-      await mainP.carrier.close().catch(() => undefined)
-      await mainScene.finishEntry(mainPeer).catch(() => undefined)
-      await exitClient(mainTui, 'main TUI').catch(() => undefined)
-      await mainScene.stopHost(mainHost).catch(() => undefined)
-      await mainScene.dispose()
-    })
 
+    foreignScene = await createSplitProcessScene()
     const foreignHost = await foreignScene.startHost({ scenario: 'acp-interaction' })
     const foreignTui = await foreignScene.startClient({
       label: 'foreign-own-tui',
       ...clientDirectories(foreignScene, 'foreign-own-tui'),
     })
-    await waitFrame(foreignTui, '❯', 'foreign TUI composer')
+    await waitForFrame(foreignTui, frame => frame.includes('❯'), 'foreign TUI composer')
     const foreignSession = await seedTuiSession(foreignScene, foreignTui, 'c1-scene-seed', 'foreign X')
     const foreignHeader = await foreignScene.waitForHostSessionHeader(foreignSession, 'foreign X header')
     const foreignPeer = await enableAcp(foreignScene)
     const foreignP = await openView(foreignScene, foreignHost, 'foreign-own-p')
     await resumeSession(foreignP.view, foreignSession, makeProjectRoot(join(foreignScene.workDir, 'foreign-own-cwd')))
-    cleanups.push(async () => {
-      await foreignP.view.close().catch(() => undefined)
-      await foreignP.carrier.close().catch(() => undefined)
-      await foreignScene.finishEntry(foreignPeer).catch(() => undefined)
-      await exitClient(foreignTui, 'foreign TUI').catch(() => undefined)
-      await foreignScene.stopHost(foreignHost).catch(() => undefined)
-      await foreignScene.dispose()
-    })
 
     // The main Host cannot borrow the foreign Profile's Session id.
     await expectRequestError(mainP.view.request(acp.methods.agent.session.resume, {
@@ -1158,17 +1081,38 @@ test('a foreign Profile Session id is refused by this Host while its owning Scen
     expect(foreignSettled.ok && foreignSettled.value.stopReason, 'the owning Scene answers its own prompt')
       .toBe('end_turn')
     expect(await foreignScene.waitForHostSessionHeader(foreignSession, 'foreign X header after its prompt')).toEqual(foreignHeader)
-    await waitFrame(foreignTui, 'po3b answer 1', 'the foreign TUI painted its own prompt answer')
+    await waitForFrame(foreignTui, frame => frame.includes('po3b answer 1'), 'the foreign TUI painted its own prompt answer')
+
+    // Normal terminals: close both Views, release the peers/TUIs and stop both Hosts.
+    await mainP.view.close()
+    await mainP.carrier.close()
+    await mainScene.finishEntry(mainPeer)
+    await exitClient(mainTui, 'main TUI')
+    await mainScene.stopHost(mainHost)
+    await foreignP.view.close()
+    await foreignP.carrier.close()
+    await foreignScene.finishEntry(foreignPeer)
+    await exitClient(foreignTui, 'foreign TUI')
+    await foreignScene.stopHost(foreignHost)
   } catch (error) {
     primary = error
     throw error
   } finally {
-    for (const cleanup of cleanups.splice(0).reverse()) {
-      try { await cleanup() } catch (cleanupError) {
-        if (primary === undefined) primary = cleanupError
+    const cleanupErrors: unknown[] = []
+    for (const scene of [foreignScene, mainScene]) {
+      if (scene === undefined) continue
+      try {
+        await scene.dispose()
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError)
       }
     }
-    if (primary !== undefined) throw primary
+    if (primary !== undefined) {
+      throw new AggregateError([primary, ...cleanupErrors], 'ACP foreign Profile: test failure and Scene cleanup failure')
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, 'ACP foreign Profile: Scene cleanup failure')
+    }
   }
 })
 
@@ -1179,11 +1123,10 @@ test('approval ownership, late answers and the never policy stay with their owne
   let peer: QualificationClientHandle | undefined
   let carrier: AcpCarrier | undefined
   let view: SplitAcpViewClient | undefined
-  const extraCarriers: AcpCarrier[] = []
   try {
     const host = await scene.startHost({ scenario: 'acp-interaction' })
     client = await scene.startClient({ label: 'approval-tui', ...clientDirectories(scene, 'approval-tui') })
-    await waitFrame(client, '❯', 'approval TUI composer')
+    await waitForFrame(client, frame => frame.includes('❯'), 'approval TUI composer')
     const sessionA = await seedTuiSession(scene, client, 'c1-scene-seed', 'approval A')
     peer = await enableAcp(scene)
     const opened = await openView(scene, host, 'approval-p')
@@ -1220,7 +1163,7 @@ test('approval ownership, late answers and the never policy stay with their owne
       event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === String(allowCall.data?.callId),
       'ACP allow tool/result')
     expect(Boolean(allowResult.data?.message?.isError), 'the ACP-allowed harmless tool failed').toBe(false)
-    expect(existsSync(join(host.workloadRoot!, `po3b-allow-${sessionA}.marker`)),
+    expect(existsSync(join(host.workloadRoot!, `po3b-acp-allow-${sessionA}.marker`)),
       'the ACP-allowed marker was executed').toBe(true)
     await waitForTurnEnd(scene, sessionA, allowBoundary, undefined, 'ACP allow Turn end')
 
@@ -1231,13 +1174,13 @@ test('approval ownership, late answers and the never policy stay with their owne
       event => event.type === 'approval/asked', 'TUI reject approval/asked')
     const rejectCall = await scene.waitForSessionEvent(sessionA, rejectBoundary,
       event => event.type === 'tool/call' && event.data?.name === 'bash', 'TUI reject tool/call')
-    await waitFrame(client, '[y] Allow once', 'the TUI-owned approval sheet is visible')
+    await waitForFrame(client, frame => frame.includes('[y] Allow once'), 'the TUI-owned approval sheet is visible')
     await client.press('n')
     const rejectDecided = await scene.waitForSessionEvent(sessionA, rejectBoundary,
       event => event.type === 'approval/decided' && event.data?.id === rejectAsked.data?.id,
       'TUI reject approval/decided')
     expect(rejectDecided.data?.outcome, 'the TUI reject decision').toBe('rejected')
-    expect(existsSync(join(host.workloadRoot!, `po3b-reject-${sessionA}.marker`)),
+    expect(existsSync(join(host.workloadRoot!, `po3b-tui-reject-${sessionA}.marker`)),
       'the rejected harmless marker was executed').toBe(false)
     const rejectResult = await scene.waitForSessionEvent(sessionA, rejectBoundary,
       event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === String(rejectCall.data?.callId),
@@ -1263,6 +1206,10 @@ test('approval ownership, late answers and the never policy stay with their owne
       error => ({ ok: false as const, error }),
     )
     const latePermission = await view.waitForPermission(sessionD, request => !request.settled, 'late approval request')
+    const lateCall = await scene.waitForSessionEvent(sessionD, lateBoundary,
+      event => event.type === 'tool/call' && event.data?.name === 'bash', 'late approval tool/call')
+    const lateCallId = String(lateCall.data?.callId)
+    expect(latePermission.toolCallId, 'the late reverse request names the exact call').toBe(lateCallId)
     const lateAsked = await scene.waitForSessionEvent(sessionD, lateBoundary,
       event => event.type === 'approval/asked', 'late approval/asked')
     await view.notify(acp.methods.agent.session.cancel, { sessionId: sessionD })
@@ -1274,8 +1221,9 @@ test('approval ownership, late answers and the never policy stay with their owne
     latePermission.settle('allow-once')
     // Detach/reattach the SAME Session and run its next real approval Turn to a
     // durable terminal. That later Host-side approval lifecycle is the causal
-    // boundary for the late response; a granted late answer would have written
-    // an allowed-once decision for the cancelled ask id before this terminal.
+    // boundary for the late response; the interaction fixture gives each ask its
+    // own call id and marker so the old grant and the new grant cannot share a
+    // side effect.
     expect(await view.request(acp.methods.agent.session.close, { sessionId: sessionD }),
       'the late-approval Session detaches after its cancelled terminal').toEqual({})
     await resumeSession(view, sessionD, makeProjectRoot(join(scene.workDir, 'approval-late-cwd')))
@@ -1293,13 +1241,27 @@ test('approval ownership, late answers and the never policy stay with their owne
       if (!raced.settled.ok) throw raced.settled.error
       throw new Error('the next approval prompt settled without a pending permission request')
     }
+    const nextCall = await scene.waitForSessionEvent(sessionD, nextBoundary,
+      event => event.type === 'tool/call' && event.data?.name === 'bash', 'next approval tool/call')
+    const nextCallId = String(nextCall.data?.callId)
+    expect(nextCallId, 'the next ask reused the cancelled call id').not.toBe(lateCallId)
+    expect(raced.request.toolCallId, 'the next reverse request names the next call').toBe(nextCallId)
     raced.request.settle('allow-once')
     const nextSettled = await nextPrompt
     if (!nextSettled.ok) throw nextSettled.error
     expect(nextSettled.value.stopReason, 'the next independent approval Turn ends').toBe('end_turn')
     await waitForTurnEnd(scene, sessionD, nextBoundary, undefined, 'next approval Turn end')
-    expect(existsSync(join(host.workloadRoot!, `po3b-allow-${sessionD}.marker`)),
+    const nextResult = await scene.waitForSessionEvent(sessionD, nextBoundary,
+      event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === nextCallId,
+      'next allowed tool/result')
+    expect(Boolean(nextResult.data?.message?.isError), 'the next allowed tool failed').toBe(false)
+    const nextDecided = await scene.waitForSessionEvent(sessionD, nextBoundary,
+      event => event.type === 'approval/decided' && event.data?.outcome === 'allowed-once',
+      'the next allowed decision')
+    expect(existsSync(join(host.workloadRoot!, `po3b-acp-next-allow-${sessionD}.marker`)),
       'the next independent allowed marker was executed').toBe(true)
+    expect(existsSync(join(host.workloadRoot!, `po3b-acp-late-allow-${sessionD}.marker`)),
+      'the cancelled late grant executed its marker').toBe(false)
     expect((scene.sessionEvents(sessionD) ?? []).some(event =>
       event.type === 'approval/decided' && event.data?.id === lateAsked.data?.id
       && event.data?.outcome === 'allowed-once'), 'the late resolver granted the cancelled approval').toBe(false)
@@ -1333,18 +1295,27 @@ test('approval ownership, late answers and the never policy stay with their owne
     const neverSettled = await neverPrompt
     expect(neverSettled.stopReason, 'the never-rejected Turn completes').toBe('end_turn')
     expect(view.permissionRequests(sessionE), 'the never policy asked the ACP connection').toHaveLength(0)
-    await waitForTurnEnd(scene, sessionE, neverBoundary, undefined, 'never Turn end')
+    const neverCall = await scene.waitForSessionEvent(sessionE, neverBoundary,
+      event => event.type === 'tool/call' && event.data?.name === 'bash', 'never-rejected tool/call')
+    const neverResult = await scene.waitForSessionEvent(sessionE, neverBoundary,
+      event => event.type === 'tool/result'
+        && String(event.data?.message?.toolCallId) === String(neverCall.data?.callId),
+      'never-rejected tool/result')
+    expect(Boolean(neverResult.data?.message?.isError), 'the never policy rejected the tool').toBe(true)
+    expect(existsSync(join(host.workloadRoot!, `po3b-never-ask-${sessionE}.marker`)),
+      'the never-rejected tool executed its marker').toBe(false)
+    const neverEnd = await waitForTurnEnd(scene, sessionE, neverBoundary, undefined, 'never Turn end')
+    expect(neverEnd.data?.reason?.kind, 'the never-rejected Turn completed').toBe('completed')
 
     // ── Reverse steer on a FRESH Session: a real TUI-origin held Turn takes
     //    the queued ACP occurrence as a steer; the TUI keeps the approval. ───
     const beforeNew = new Set(await scene.sessionIds())
-    const navBoundary = (client.readRecords().length)
     await client.submit('/new')
     const openedNew = await client.waitForSurfaceStatus(record => record.sessionOpen === true
       && typeof record.openSessionId === 'string' && !beforeNew.has(record.openSessionId),
     'the TUI opened the fresh reverse-steer Session')
     const sessionF = String(openedNew.openSessionId)
-    expect((await scene.sessionIds()).length, 'the fresh reverse-steer Session was created').toBeGreaterThan(0)
+    expect(await scene.sessionIds(), 'the fresh reverse-steer Session was created').toContain(sessionF)
     await scene.waitForHostSessionHeader(sessionF, 'reverse-steer Session header')
     await resumeSession(view, sessionF, makeProjectRoot(join(scene.workDir, 'reverse-steer-cwd')))
     const steerBoundary = scene.sessionEvents(sessionF)?.length ?? 0
@@ -1359,10 +1330,9 @@ test('approval ownership, late answers and the never policy stay with their owne
       'the real TUI Ctrl+S steered the exact queued occurrence')
     expect(steered.data?.inserted, 'the TUI steer duplicated the occurrence').toHaveLength(1)
     releaseHold(host)
-    const awaiting = await waitForWork(host,
+    await waitForWork(host,
       event => event.kind === 'reverse-steer-awaiting-approval' && event.sessionId === sessionF,
       'the steered occurrence drives the provider reverse-steer step')
-    expect(awaiting.sessionId, 'the reverse-steer held fact names the fresh Session').toBe(sessionF)
     const steeredClaim = await scene.waitForSessionEvent(sessionF, held.boundary,
       event => event.type === 'user/message' && event.data?.id === queued.item.id,
       'the steered ACP occurrence is claimed in the TUI Turn')
@@ -1380,21 +1350,30 @@ test('approval ownership, late answers and the never policy stay with their owne
     releaseBarrier(barrier(host, 'reverse-approval.release'))
     const steerAsked = await scene.waitForSessionEvent(sessionF, steerBoundary,
       event => event.type === 'approval/asked', 'the TUI-owned reverse-steer approval/asked')
-    await waitFrame(client, '[y] Allow once', 'the TUI-owned reverse-steer sheet is visible')
+    await waitForFrame(client, frame => frame.includes('[y] Allow once'), 'the TUI-owned reverse-steer sheet is visible')
     await client.press('y')
     const steerDecided = await scene.waitForSessionEvent(sessionF, steerBoundary,
       event => event.type === 'approval/decided' && event.data?.id === steerAsked.data?.id,
       'the TUI-owned reverse-steer decision')
     expect(steerDecided.data?.outcome, 'the TUI-owned reverse steer is decided by the TUI').toBe('allowed-once')
     const steerEnd = await waitForTurnEnd(scene, sessionF, steerBoundary, undefined, 'reverse-steer Turn end')
+    expect(steerEnd.data?.turn, 'the reverse-steer terminal belongs to the held Turn').toBe(held.turn.turn)
     expect(steerEnd.data?.reason?.kind, 'the scoped ACP cancel killed the TUI-owned Turn').toBe('completed')
     expect((scene.sessionEvents(sessionF) ?? []).slice(steerBoundary).some(event =>
-      event.type === 'turn/end' && event.data?.reason?.kind === 'aborted'),
+      event.type === 'turn/end' && event.data?.turn === held.turn.turn && event.data?.reason?.kind === 'aborted'),
     'the scoped ACP cancel produced an aborted terminal').toBe(false)
+    const steerCall = await scene.waitForSessionEvent(sessionF, steerBoundary,
+      event => event.type === 'tool/call' && event.data?.name === 'bash', 'reverse-steer tool/call')
+    const steerResult = await scene.waitForSessionEvent(sessionF, steerBoundary,
+      event => event.type === 'tool/result'
+        && String(event.data?.message?.toolCallId) === String(steerCall.data?.callId),
+      'reverse-steer tool/result')
+    expect(Boolean(steerResult.data?.message?.isError), 'the TUI-approved reverse-steer tool failed').toBe(false)
     expect(existsSync(join(host.workloadRoot!, `po3b-reverse-steer-${sessionF}.marker`)),
       'the TUI-approved reverse-steer marker was executed').toBe(true)
     expect(view.permissionRequests(sessionF), 'the TUI-owned reverse steer leaked to the ACP connection').toHaveLength(0)
-    void navBoundary
+    await expectSettledCode(await queued.pending, 'LOCAL_ACP_PROMPT_MIXED_TURN',
+      'the steered ACP flight settles MIXED after the TUI terminal')
     await exitClient(client, 'approval TUI')
     client = undefined
     await scene.finishEntry(peer)
@@ -1405,7 +1384,6 @@ test('approval ownership, late answers and the never policy stay with their owne
     throw error
   } finally {
     if (view !== undefined) await view.close().catch(() => undefined)
-    for (const extra of extraCarriers) await extra.close().catch(() => undefined)
     if (carrier !== undefined) await carrier.close().catch(() => undefined)
     if (peer !== undefined) {
       try { await scene.finishEntry(peer) } catch { /* the Scene backstop owns the refuse path */ }

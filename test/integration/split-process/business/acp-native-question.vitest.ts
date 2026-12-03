@@ -37,6 +37,11 @@ function questionReplies(scene: SplitProcessScene, sessionId: string): SessionEv
     .filter(event => event.data?.source?.kind === 'user-question-reply')
 }
 
+function repliesForCall(scene: SplitProcessScene, sessionId: string, callId: string): SessionEvent[] {
+  return questionReplies(scene, sessionId)
+    .filter(event => event.data?.source?.callId === callId && event.data?.source?.outcome === 'answered')
+}
+
 function toolResultObject(event: SessionEvent | undefined): Record<string, any> | undefined {
   const text = (event?.data?.message?.content ?? [])
     .map((block: Record<string, any>) => block?.type === 'text' && typeof block.text === 'string' ? block.text : '')
@@ -191,19 +196,21 @@ test('the native Question Form lifecycle keeps blocking, timed, decline and load
     const foregroundEnd = await waitForTurnEnd(scene, timed.sessionId, timedBoundary, undefined,
       'timed foreground Turn end')
     expect(foregroundEnd.data?.reason?.kind, 'the foreground Turn completed').toBe('completed')
+    expect(questionReplies(scene, timed.sessionId), 'the timed foreground already committed a continued reply').toHaveLength(0)
     timedForm.settle({ action: 'accept', content: { q0: 'Cancel' } })
     const reply = await scene.waitForSessionEvent(timed.sessionId, timedBoundary,
-      event => event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply',
-      'the continued official reply')
-    expect(reply.data?.source?.kind, 'the continued reply source').toBe('user-question-reply')
-    expect(questionReplies(scene, timed.sessionId), 'the timed Session committed more than one continued reply')
-      .toHaveLength(1)
+      event => event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply'
+        && event.data?.source?.callId === timedCallId && event.data?.source?.outcome === 'answered',
+      'the continued official reply for the exact call')
     const timedEvents = scene.sessionEvents(timed.sessionId) ?? []
     const replyIndex = timedEvents.findIndex(candidate => candidate.seq === reply.seq)
     expect(replyIndex, 'the continued reply is absent from the durable cut').toBeGreaterThanOrEqual(0)
     const replyEnd = await waitForTurnEnd(scene, timed.sessionId, replyIndex + 1, undefined,
       'the continued reply Turn end')
     expect(replyEnd.data?.turn, 'the continued reply reused the foreground Turn').not.toBe(foregroundEnd.data?.turn)
+    expect(replyEnd.data?.reason?.kind, 'the continued reply Turn completed').toBe('completed')
+    expect(repliesForCall(scene, timed.sessionId, timedCallId), 'the timed reply was not committed exactly once')
+      .toHaveLength(1)
     expect((scene.sessionEvents(timed.sessionId) ?? []).filter(event => event.type === 'tool/call'
       && event.data?.name === 'ask_user_question'), 'the timed Session asked a second original Question')
       .toHaveLength(1)
@@ -243,13 +250,18 @@ test('the native Question Form lifecycle keeps blocking, timed, decline and load
       event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
       'load-continued Question tool/call')
     const continuedCallId = String(continuedCall.data?.callId)
-    const oldForm = await first.view.waitForForm(continued.sessionId,
+    await first.view.waitForForm(continued.sessionId,
       form => form.toolCallId === continuedCallId, 'load-continued original Form')
     const continuedSettled = await continuedPrompt
     expect(continuedSettled.stopReason, 'the load-continued foreground Turn reaches end_turn').toBe('end_turn')
-    await scene.waitForSessionEvent(continued.sessionId, continuedBoundary,
+    const continuedPending = await scene.waitForSessionEvent(continued.sessionId, continuedBoundary,
       event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === continuedCallId,
       'load-continued foreground pending result')
+    expect(toolResultObject(continuedPending)?.pending, 'the load-continued foreground result reports pending').toBe(true)
+    expect(toolResultObject(continuedPending)?.callId, 'the load-continued pending result names the call')
+      .toBe(continuedCallId)
+    expect(questionReplies(scene, continued.sessionId), 'the load-continued foreground already committed a reply')
+      .toHaveLength(0)
     expect(await first.view.request(acp.methods.agent.session.close, { sessionId: continued.sessionId }),
       'the original View closes the continued Session').toEqual({})
     const originalCarrier = carriers.pop()!
@@ -274,25 +286,22 @@ test('the native Question Form lifecycle keeps blocking, timed, decline and load
     const newForm = await second.view.waitForForm(continued.sessionId,
       form => form.toolCallId === continuedCallId, 'load-continued takeover Form')
     expectStandardForm(newForm, continued.sessionId, continuedCallId, 'load-continued Form')
-    oldForm.settle({ action: 'accept', content: { q0: 'Proceed' } })
-    const repliesBefore = questionReplies(scene, continued.sessionId).length
-    // The old View's carrier already reached its real socket terminal and its
-    // SDK connection is closed: no frame can reach the Host, so the settle
-    // cannot grant the current call. The later exactly-one-reply assertion is
-    // the positive control.
-    expect(questionReplies(scene, continued.sessionId), 'the detached resolver granted the continued answer')
-      .toHaveLength(repliesBefore)
+    // The original View's carrier already reached its real socket terminal;
+    // the persisted late-write fence is owned by the existing QU-05 Headless
+    // test. The takeover only claims the current Form answer.
     newForm.settle({ action: 'accept', content: { q0: 'Cancel' } })
     const continuedReply = await scene.waitForSessionEvent(continued.sessionId, 0,
-      event => event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply',
-      'the loaded continued reply')
-    expect(continuedReply.data?.source?.kind, 'the loaded reply source').toBe('user-question-reply')
-    expect(questionReplies(scene, continued.sessionId), 'the loaded Session committed more than one reply')
-      .toHaveLength(1)
+      event => event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply'
+        && event.data?.source?.callId === continuedCallId && event.data?.source?.outcome === 'answered',
+      'the loaded continued reply for the exact call')
     const loadedEvents = scene.sessionEvents(continued.sessionId) ?? []
     const loadedReplyIndex = loadedEvents.findIndex(candidate => candidate.seq === continuedReply.seq)
     expect(loadedReplyIndex, 'the loaded reply is absent from the durable cut').toBeGreaterThanOrEqual(0)
-    await waitForTurnEnd(scene, continued.sessionId, loadedReplyIndex + 1, undefined, 'the loaded reply Turn end')
+    const loadedEnd = await waitForTurnEnd(scene, continued.sessionId, loadedReplyIndex + 1, undefined,
+      'the loaded reply Turn end')
+    expect(loadedEnd.data?.reason?.kind, 'the loaded reply Turn completed').toBe('completed')
+    expect(repliesForCall(scene, continued.sessionId, continuedCallId), 'the loaded reply was not committed exactly once')
+      .toHaveLength(1)
     expect((scene.sessionEvents(continued.sessionId) ?? []).filter(event => event.type === 'tool/call'
       && event.data?.name === 'ask_user_question'), 'the loaded View asked a second original Question')
       .toHaveLength(1)

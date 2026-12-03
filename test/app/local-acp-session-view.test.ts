@@ -3746,7 +3746,7 @@ test('F1: a disconnect while the turn is running cancels the exact owned turn th
   assert.deepEqual(await attempt, { stopReason: 'cancelled' })
 })
 
-test('F2: a close after an early flight failure keeps the retired-turn approval fence (no TUI leak)', async () => {
+test('a close after an early flight failure keeps the retired-turn approval fence without a TUI leak', async () => {
   const view = promptView()
   await view.attach()
   const attempt = view.start()
