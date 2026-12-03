@@ -571,9 +571,9 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
     pane.input.type('\r')
     await waitFor('the retained draft dispatches one real turn on the same current Agent', () =>
       fixture.modelCalls() === 3)
-    await waitForAsync('the post-pin turn is durable on A', async () => {
+    await waitForAsync('the post-pin turn/end is durable on A', async () => {
       const events = await readEvents(sessionA)
-      return events.length > pinRoundEvents && events.some(event => event.type === 'turn/end')
+      return events.slice(pinRoundEvents).some(event => event.type === 'turn/end')
     })
     assert.equal(mutationAcquire, 0, 'the post-pin turn reuses the Agent without any acquire/stop')
     assert.deepEqual(agents.list().map(agent => agent.session.id), [sessionA],

@@ -1275,10 +1275,14 @@ export class SessionWorkspacePanel implements Component {
     // instead of painting the old verb as still legal. The selection survives;
     // a pending request keeps its page until its own settlement.
     const stalePin = this.actionsPage
-    if (stalePin !== undefined && this.stalePinPage(view, stalePin)) {
+    // Scope this SB-4A rule to the ACTUAL Actions seat. A danger confirmation
+    // is a different owner with its own lifetime and pending stop settlement;
+    // an unrelated pin/Workspace revision must never retire it. The same
+    // normalization runs when Cancel returns to the parent Actions page.
+    if (this.focus === 'actions' && this.confirmPage === undefined
+      && stalePin !== undefined && this.stalePinPage(view, stalePin)) {
       this.actionsPage = undefined
-      this.confirmPage = undefined
-      if (this.focus === 'actions' || this.focus === 'confirm') this.focus = stalePin.returnFocus
+      this.focus = stalePin.returnFocus
     }
     const actionsPage = this.actionsPage
     if (actionsPage !== undefined
@@ -2000,6 +2004,10 @@ export class SessionWorkspacePanel implements Component {
     if (page === undefined) return
     this.confirmPage = undefined
     this.focus = this.actionsPage === undefined ? page.returnFocus : 'actions'
+    // Cancel returns to the parent Actions page; apply the existing stale-page
+    // normalization BEFORE painting the old pin offer. If the captured pin
+    // page is stale it is retired to the original legal Browse/Search context.
+    this.ensureSelection()
     this.host.requestRender()
   }
 

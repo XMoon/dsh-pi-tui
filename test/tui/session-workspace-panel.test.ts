@@ -7091,6 +7091,98 @@ test('a typed active refusal opens the danger confirmation; Cancel writes nothin
   h.dispose()
 })
 
+test('an unrelated pin revision never retires the danger confirmation; Cancel drops the stale pin page and a pending stop settles', async () => {
+  const pins: string[] = []
+  const unpins: string[] = []
+  const stops: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  let resolveStop!: (outcome: import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome) => void
+  const stopPending = new Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>(resolve => {
+    resolveStop = resolve
+  })
+  const h = harness({
+    onPinSession: async (sessionId) => {
+      pins.push(sessionId)
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onUnpinSession: async (sessionId) => {
+      unpins.push(sessionId)
+      return { kind: 'unpinned', notice: 'Session unpinned' }
+    },
+    onArchiveSession: async () => ({ kind: 'needs-confirmation', activity: [{ kind: 'turn' }] }),
+    onConfirmArchiveStop: async (sessionId, revision) => {
+      stops.push({ sessionId, revision })
+      return stopPending
+    },
+  })
+  const workspace = (revision: number, pinned: readonly string[] = []) => ({
+    revision, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: pinned, baselineProven: true,
+    answerEligibility: undefined,
+  })
+  const rows = [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })]
+  h.handle.setSnapshot(snapshot({ rows, workspace: workspace(7) }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Pin session [P]'), 'the unpinned target has a pin offer behind the archive page')
+  assert.ok(/^> +Archive session/m.test(h.view()), 'Archive is the initial safe action without Copy')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Stop and archive?'), 'the active refusal owns the danger confirmation')
+
+  // An unrelated current-Session pin advances the Workspace revision while
+  // Confirm owns the seat. The confirmation must not be retired by the pin
+  // page's stale rule; the target is still present and the stop is not refused.
+  h.handle.setSnapshot(snapshot({ rows, workspace: workspace(8, [CURRENT]) }))
+  await h.paint()
+  assert.ok(h.view().includes('Stop and archive?'), 'the confirmation survives the unrelated pin revision')
+  assert.deepEqual(pins, [], 'a hidden pin offer never dispatches while Confirm owns the seat')
+  assert.deepEqual(unpins, [])
+  assert.deepEqual(stops, [], 'the confirmation remains a deliberate decision')
+
+  // Cancel returns to the parent Actions page only through the SAME stale-page
+  // normalization; because the parent pin page belongs to revision 7 it is
+  // retired to Browse instead of painting a stale Pin.
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(stops, [], 'Cancel still dispatches no stop/archive')
+  assert.ok(!h.view().includes('Session Actions'), 'Cancel does not resurrect the stale pin page')
+  assert.ok(!h.view().includes('Pin session [P]'), 'the stale pin verb is withdrawn')
+  assert.ok(h.view().includes('Sessions · 2'), 'the original legal Browse context is restored')
+  assert.deepEqual(pins, [])
+  assert.deepEqual(unpins, [])
+
+  // The same fixture now exercises the admitted Stop path: while the stop
+  // request is pending, another unrelated pin revision must not cancel or
+  // duplicate it; its own settlement remains authoritative.
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(/^> +Archive session/m.test(h.view()), 'the fresh page still starts on Archive')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Stop and archive?'), 'the fresh revision offers the danger confirmation again')
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Requesting stop and archive…'), 'the explicit Stop is pending')
+  h.handle.setSnapshot(snapshot({ rows, workspace: workspace(9, [CURRENT]) }))
+  await h.paint()
+  assert.ok(h.view().includes('Requesting stop and archive…'), 'a pending stop is not cancelled by an unrelated pin revision')
+  assert.deepEqual(stops, [{ sessionId: OTHER, revision: 8 }], 'the pending stop keeps its captured revision and dispatches once')
+  resolveStop({ kind: 'archived', stopRequested: true, notice: 'Archived · Stop requested' })
+  await h.paint()
+  assert.ok(h.view().includes('Archived · Stop requested'), 'the admitted stop settles with its real outcome')
+  assert.deepEqual(pins, [])
+  assert.deepEqual(unpins, [])
+  h.dispose()
+})
+
 test('an archived row Actions page offers Unarchive (never Archive) and dispatches the same typed target', async () => {
   const unarchives: Array<{ readonly sessionId: string; readonly revision: number }> = []
   const h = harness({
