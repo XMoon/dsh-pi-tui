@@ -2686,6 +2686,84 @@ test('the only-known empty archived view states No archived sessions and never f
   assert.equal(m.fatals.length, 0)
 })
 
+test('an open Folder Actions page retires when Only turns known-empty', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const newSessions: string[] = []
+  const usedDirectories: string[] = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onUseDirectory: (workspaceId) => { usedDirectories.push(workspaceId) },
+      onWorkspaceNewSession: (workspaceId) => { newSessions.push(workspaceId) },
+      sessionBrowserView: view,
+    }, null)
+  const { pane } = m
+  const workspace = {
+    revision: 2,
+    state: 'ready' as const,
+    facts: [{
+      workspaceId: ARCHIVE_WORKSPACE,
+      path: '/srv/archive',
+      title: 'Archive',
+      sessionIds: ['session-archived'],
+    }],
+    archivedSessionIds: new Set(['session-archived']),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [{ ...row('session-archived'), archive: 'archived' as const }],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+    archiveFilter: 'only',
+    workspace,
+  })
+  await waitUntil('the sessionless Only tree lists the real Folder',
+    () => items(pane).some((item) => item.id === `workspace:${ARCHIVE_WORKSPACE}`))
+  sendSelect(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
+  await waitUntil('the legal Folder New primary is painted',
+    () => pickerActionByBase(pane, 'new-session', BROWSER) !== undefined)
+  sendPickerAction(pane, 'actions', BROWSER)
+  await waitUntil('the Folder Actions page opens', () => props(pane).title === 'Folder Actions')
+  assert.ok(items(pane).some((item) => item.id === 'action:use-directory'),
+    'the captured sessionless Folder offers its legal Use directory secondary')
+
+  // The last archived row disappears from the SAME root facts (external
+  // Unarchive): Only becomes known-empty. The already-open Folder page must
+  // retire to Browse and the captured target must never dispatch.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [{ ...row('session-archived'), archive: 'current' as const }],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 3,
+    archiveFilter: 'only',
+    workspace: { ...workspace, revision: 3, archivedSessionIds: new Set<string>() },
+  })
+  await waitUntil('the stale Folder Actions page retires to Browse',
+    () => props(pane).title === 'Sessions')
+  assert.deepEqual(items(pane), [], 'the Only known-empty Browse exposes no hidden target')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'the retired Folder page exposes no New target')
+  assert.equal(pickerActionByBase(pane, 'use-directory', BROWSER), undefined,
+    'the retired Folder page exposes no Use directory target')
+  assert.ok(pickerActionByBase(pane, 'actions', BROWSER),
+    'the legal no-target Actions entry stays reachable')
+  assert.deepEqual(newSessions, [], 'no captured New target dispatched after the transition')
+  assert.deepEqual(usedDirectories, [], 'no captured Use directory target dispatched after the transition')
+  assert.equal(m.fatals.length, 0)
+})
+
 test('an archived row keeps the Archived prefix and offers no Resume/Archive', async (t) => {
   const view = new SessionBrowserViewOwner()
   view.setFilter('show')

@@ -106,8 +106,19 @@ interface Scripted {
 function scriptedFacts(): Scripted {
   const queue: WorkspaceFactsFrame[] = []
   let resolveNext: ((result: IteratorResult<WorkspaceFactsFrame>) => void) | undefined
+  let ended = false
+  let disposed = false
+  const end = (): void => {
+    if (ended) return
+    ended = true
+    queue.length = 0
+    const resolve = resolveNext
+    resolveNext = undefined
+    resolve?.({ done: true, value: undefined })
+  }
   const handle: WorkspaceFactsHandle & { push(frame: WorkspaceFactsFrame): void } = {
     push: (frame) => {
+      if (ended) return
       const resolve = resolveNext
       if (resolve !== undefined) {
         // A waiting consumer receives this frame exactly once; it must not
@@ -118,17 +129,21 @@ function scriptedFacts(): Scripted {
       }
       queue.push(frame)
     },
-    isCurrent: () => true,
-    dispose: () => {},
+    isCurrent: () => !ended && !disposed,
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      end()
+    },
     async *[Symbol.asyncIterator](): AsyncIterator<WorkspaceFactsFrame> {
-      for (;;) {
+      while (!ended) {
         const queued = queue.shift()
         if (queued !== undefined) {
           yield queued
           continue
         }
         const next = await new Promise<IteratorResult<WorkspaceFactsFrame>>((resolve) => { resolveNext = resolve })
-        if (next.done === true) return
+        if (ended || next.done === true) return
         yield next.value
       }
     },

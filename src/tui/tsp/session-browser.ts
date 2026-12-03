@@ -672,7 +672,36 @@ function selectFirstVisibleSession(panel: SessionBrowserPanel): void {
   panel.selectedItem = next === undefined ? undefined : `session:${next}`
 }
 
+/** The ONE current visible-Folder decision shared by the Actions-page
+ *  reconciliation and the New/Use dispatch. A captured Folder target is valid
+ *  only while the current accepted Browse corpus still exposes that official
+ *  Workspace and the view is not a known Only-empty. */
+function folderTargetVisible(panel: SessionBrowserPanel, workspaceId: string | undefined): boolean {
+  if (workspaceId === undefined || knownOnlyEmpty(panel) || queryMode(panel) || panel.directoryEntry) return false
+  return panel.snapshot.workspace?.state === 'ready'
+    && panel.snapshot.workspace.facts.some(fact => fact.workspaceId === workspaceId)
+}
+
 function normalize(panel: SessionBrowserPanel): void {
+  if (panel.page === 'actions'
+    && panel.actionsPage !== undefined
+    && panel.actionsPage.target.folderWorkspaceId !== undefined
+    && !folderTargetVisible(panel, panel.actionsPage.target.folderWorkspaceId)) {
+    // The captured Folder page is a snapshot of an earlier Browse corpus. If
+    // that exact target left the current visible corpus, retire the page to
+    // the existing Browse state with no retained target; never auto-retarget
+    // another Folder's secondary. An already-dispatched operation keeps its
+    // own settlement.
+    panel.page = 'browse'
+    panel.actionsPage = undefined
+    panel.viewPage = undefined
+    panel.confirmPage = undefined
+    panel.zone = 'list'
+    panel.footerFocus = 'close'
+    panel.pageVisit += 1
+    panel.selected = undefined
+    panel.selectedItem = undefined
+  }
   if (panel.page === 'details') {
     if (rowFor(panel, panel.selected) === undefined) {
       // A Details target that left the accepted roster/search state exits its
@@ -1742,7 +1771,7 @@ export class TspSessionBrowser {
   }
 
   private useDirectory(panel: SessionBrowserPanel, workspaceId: string | undefined): void {
-    if (workspaceId === undefined) return
+    if (workspaceId === undefined || !folderTargetVisible(panel, workspaceId)) return
     const workspace = panel.snapshot.workspace?.facts.find(fact => fact.workspaceId === workspaceId)
     if (workspace === undefined) return
     panel.request.onUseDirectory?.(workspaceId, workspace.path)
@@ -1750,7 +1779,7 @@ export class TspSessionBrowser {
   }
 
   private newSession(panel: SessionBrowserPanel, workspaceId: string | undefined): void {
-    if (workspaceId === undefined) return
+    if (workspaceId === undefined || !folderTargetVisible(panel, workspaceId)) return
     panel.request.onNewSession?.(workspaceId)
   }
 
