@@ -795,7 +795,7 @@ test('archives a sibling Session through the real Actions page, shows it only un
   }
 })
 
-test('an external archive keeps a current draft restricted, then clears and detaches to sessionless', async () => {
+test('an external archive publishes the ordinary clear for a current draft and keeps the PiTUI draft', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
   try {
@@ -817,25 +817,23 @@ test('an external archive keeps a current draft restricted, then clears and deta
     await clientB.press('Enter')
     await waitFrame(clientB, 'Session archived', 'B archives A\'s current Session', 60_000)
 
-    // The archived current owner stays A while its draft is unresolved.
-    const restricted = await clientA.text()
-    expect(restricted.includes('keep this draft'), 'the unresolved draft stays in the editor').toBe(true)
-    expect(lastSurfaceStatus(clientA)?.openSessionId,
-      'the archived current owner is still the exact restricted A').toBe(sessionY)
-    const restrictedCut = durableEvents(scene, sessionY).length
-    await clientA.press('Enter')
-    await waitFrame(clientA, 'Session archived', 'a restricted write states the archive fact')
-    expect(durableEvents(scene, sessionY).slice(restrictedCut).some(event => event.type === 'user/message'),
-      'no message reached the archived Session').toBe(false)
-    expect((await clientA.text()).includes('keep this draft'),
-      'the refused submission keeps the exact draft').toBe(true)
-    expect(lastSurfaceStatus(clientA)?.openSessionId,
-      'a refused write never detaches the restricted owner').toBe(sessionY)
-
-    // Clearing the draft is the content-disposition edge that re-proves live→none.
-    await clientA.press('Ctrl+U')
+    // The ordinary Remote clear publishes none immediately for A's archived
+    // current Session. It does not wait for the PiTUI main draft, and the
+    // draft stays editable in the sessionless composer; no restricted
+    // owner/hold is retained and nothing is auto-submitted to A.
     await clientA.waitForSurfaceStatus(record => record.sessionOpen === false,
-      'A detaches to sessionless after the draft is cleared', 60_000)
+      'A publishes the ordinary sessionless clear', 60_000)
+    expect((await clientA.text()).includes('keep this draft'),
+      'the PiTUI main draft stays editable in sessionless state').toBe(true)
+    expect(lastSurfaceStatus(clientA)?.openSessionId,
+      'the archived current owner is no longer retained').toBeUndefined()
+    expect(durableEvents(scene, sessionY).some(event => event.type === 'user/message'),
+      'the seed is the only A message; no draft was auto-submitted').toBe(true)
+    const clearCut = durableEvents(scene, sessionY).length
+    await clientA.press('Ctrl+U')
+    await sleep(250)
+    expect(durableEvents(scene, sessionY).slice(clearCut).some(event => event.type === 'user/message'),
+      'clearing the sessionless draft writes nothing to the archived Session').toBe(false)
     await clientB.press('Backspace')
     await waitFrame(clientB, 'Search all workspaces', 'B returns to the search editor', 30_000)
     await clientB.press('Shift+Tab')
