@@ -1169,7 +1169,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           // The no-location create sends neither field and takes the official
           // Host process default cwd, witnessed by the Host itself.
           const hostCwdProof = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
-            event => event.kind === 'native-pr3-host-cwd',
+            event => event.kind === 'native-host-cwd',
             'Host process cwd proof')
           expect(hostCwdProof.pid).toBe(host.ready.localHost.hostPid)
           const defaultCwdBodies: Array<Record<string, any>> = []
@@ -1398,10 +1398,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // pin command produces a non-empty pin set; the SDK archive keeps the
         // Workspace membership, drops the pin and does not physically delete.
         {
-          const pinned = await sibling.command({ line: '/native-pr3-pin' })
+          const pinned = await sibling.command({ line: '/native-archive-test-pin' })
           expect(pinned.kind, resultSummary(pinned)).toBe('completed')
           const pinProof = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
-            event => event.kind === 'native-pr3-pin' && event.sessionId === created.sessionId,
+            event => event.kind === 'native-archive-test-pin' && event.sessionId === created.sessionId,
             'native PR3 pin registry proof')
           expect(pinProof.pinnedSessionIds).toContain(created.sessionId)
           const baselineWithPin = ok(await first.listWorkspaces(), 'Workspace baseline with real pin')
@@ -6159,7 +6159,23 @@ test('qualifies the installed Native Client business and interaction paths', { t
             allowedModels: [],
           })
           expect(fabricated, resultSummary(fabricated)).toMatchObject({ kind: 'rejected', code: 'NATIVE_SETTINGS_EXPECTED_FOREIGN' })
-          expect(invalidSettingsMutates, 'invalid or fabricated input dispatches no mutate').toBe(0)
+          // A genuine capture exposes neither its class constructor nor the
+          // internal inspector through the prototype chain.
+          expect(Object.getPrototypeOf(settingsA.expected),
+            'the original-read capture must not expose its class prototype').toBeNull()
+          expect((settingsA.expected as unknown as Record<string, unknown>).constructor,
+            'the original-read capture must not expose its constructor').toBeUndefined()
+          // A slot-less lookalike is not a capture: it must refuse through the
+          // typed foreign result before dispatch instead of throwing while
+          // private fields are unpacked.
+          const lookalike = Object.create(Object.getPrototypeOf(settingsA.expected)) as never
+          const lookalikeResult = await client.setSubagentModelSettings({
+            expected: lookalike,
+            enabled: false,
+            allowedModels: [],
+          })
+          expect(lookalikeResult, resultSummary(lookalikeResult)).toMatchObject({ kind: 'rejected', code: 'NATIVE_SETTINGS_EXPECTED_FOREIGN' })
+          expect(invalidSettingsMutates, 'invalid, fabricated or slot-less capture input dispatches no mutate').toBe(0)
         } finally {
           globalThis.fetch = invalidSettingsFetch
         }

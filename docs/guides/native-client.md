@@ -323,7 +323,8 @@ official idempotent no-op for an already unarchived id. An unknown id is
 `subagent-model-selection-settings` namespace once and projects typed
 `effective`/`inherited`, `writable`, the display-only `revision` and an opaque
 `expected` capture. That capture is bound to the actual Client root and
-Connection generation of the read. A write keeps it and sends one two-field CAS
+Connection generation of the read; it is local writer provenance, not an
+authorization credential. A write keeps it and sends one two-field CAS
 mutation:
 
 ```ts
@@ -338,10 +339,12 @@ if (written.kind === 'confirmed') console.log(written.value.revision)
 else if (written.kind === 'accepted-unverified') console.log(written.code)
 ```
 
-Only the original capture may authorize the write; a numeric `revision` is
-never a writer credential, a capture from another Client root is
-`NATIVE_SETTINGS_EXPECTED_FOREIGN`, an old generation of the same root is
-`stale` and a read-only provider is `NATIVE_SETTINGS_READ_ONLY`. `confirmed`
+Only the original capture proves the writer's original-read provenance; a
+numeric `revision` is not accepted as a substitute. A capture from another
+Client root is `NATIVE_SETTINGS_EXPECTED_FOREIGN`, an old generation of the
+same root is `stale` and a read-only provider is `NATIVE_SETTINGS_READ_ONLY`.
+The numeric `revision` is scoped to the live official Settings-provider
+lifetime; it is not a globally unique durable version. `confirmed`
 means the official ACK plus one fresh same-authority readback matching both
 typed fields; `accepted-unverified` means the ACK was real but the readback
 could not confirm it; `settings/conflict` is the Host's stale-revision refusal;

@@ -790,7 +790,8 @@ export interface NativeSubagentModelSettingsExpected {
 
 /**
  * One current typed subagent model-selection read. `revision` is display and
- * diagnostic only; only `expected` may authorize a write.
+ * diagnostic only; only `expected` proves the writer's original-read
+ * provenance.
  */
 export interface NativeSubagentModelSettings {
   readonly effective: NativeSubagentModelSelection
@@ -2232,7 +2233,12 @@ interface NativeSettingsCapture {
 /**
  * The opaque original-read capture. Consumers only ever see the branded
  * structural interface; this class is module-private, cannot be constructed
- * outside this module and is validated by identity plus private fields.
+ * outside this module and is validated by its private brand.
+ *
+ * The instance prototype is severed before freezing so a caller holding a
+ * genuine capture cannot reach the class constructor or this module's
+ * inspector through the ordinary prototype chain. Frozen non-extensible objects
+ * cannot have a prototype restored afterwards.
  */
 class NativeSettingsExpected implements NativeSubagentModelSettingsExpected {
   declare readonly [nativeSettingsExpectedBrand]: true
@@ -2246,12 +2252,14 @@ class NativeSettingsExpected implements NativeSubagentModelSettingsExpected {
     this.#generation = generation
     this.#revision = revision
     this.#writable = writable
+    Object.setPrototypeOf(this, null)
     Object.freeze(this)
   }
 
   static inspect(value: unknown): NativeSettingsCapture | undefined {
-    if (!(value instanceof NativeSettingsExpected)) return undefined
-    return { owner: value.#owner, generation: value.#generation, revision: value.#revision, writable: value.#writable }
+    if (typeof value !== 'object' || value === null || !(#owner in value)) return undefined
+    const capture = value as NativeSettingsExpected
+    return { owner: capture.#owner, generation: capture.#generation, revision: capture.#revision, writable: capture.#writable }
   }
 }
 

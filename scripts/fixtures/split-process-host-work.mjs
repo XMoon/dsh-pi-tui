@@ -4741,23 +4741,23 @@ export async function apply(ctx) {
     // Native PR3 default-cwd proof: the Host's own creation default is this
     // process directory. The proof names the real Host PID so the Client's
     // unrelated process cwd can never substitute for it.
-    record('native-pr3-host-cwd', { cwd: process.cwd(), hostPid: process.pid })
+    record('native-host-cwd', { cwd: process.cwd(), hostPid: process.pid })
     // Native PR3 archive proof needs a real non-empty pin set. The command is
     // test-only, targets only its own invoking Session and delegates the whole
     // mutation to the official registry; it registers no product surface.
     ctx.effect(() => ctx.commands.register({
-      name: 'native-pr3-pin',
+      name: 'native-archive-test-pin',
       description: 'Pin the exact invoking Session through the official registry.',
       input: { hint: '<none>' },
       handler: async invocation => {
         const registry = ctx.get('workspaceRegistry')
         if (registry === undefined) {
-          throw new Error('m4-c1-host-work: native-pr3-pin requires the official workspaceRegistry service')
+          throw new Error('m4-c1-host-work: native-archive-test-pin requires the official workspaceRegistry service')
         }
         const sessionId = String(invocation.agent.id)
         await registry.pinSession(sessionId)
-        record('native-pr3-pin', { sessionId, pinnedSessionIds: [...registry.pinnedSessionIds] })
-        return { kind: 'success', text: 'native-pr3-pin completed' }
+        record('native-archive-test-pin', { sessionId, pinnedSessionIds: [...registry.pinnedSessionIds] })
+        return { kind: 'success', text: 'native-archive-test-pin completed' }
       },
     }))
     ctx.effect(() => ctx.tools.register(defineTool({
