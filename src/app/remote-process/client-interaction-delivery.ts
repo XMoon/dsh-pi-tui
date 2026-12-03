@@ -280,7 +280,6 @@ export function createSplitClientInteractionDelivery(
       // An admitted human disposition keeps its ONE invocation record until
       // that invocation really returns/aborts: a lost generation withdraws
       // the DISPLAY token, never the admitted settlement responsibility.
-      if (entry.committed) continue
       if (generation !== undefined
         && Object.is(entry.generation, generation)
         && entry.signal?.aborted !== true) continue
@@ -529,12 +528,6 @@ export function createSplitClientInteractionDelivery(
   owned.push(options.remote.$on('approval/request', deliverApproval))
 
   return {
-    hasCommittedPending(sessionId): boolean {
-      for (const entry of eligibleRequests.values()) {
-        if (entry.committed && entry.token.sessionId === sessionId) return true
-      }
-      return false
-    },
     bindArchiveEligibility(eligibility): void {
       archiveEligibility = eligibility
       // An archive fact change is a presentation-admission change: wake every

@@ -136,7 +136,6 @@ export interface SplitClientInteractionDelivery {
    * Session whose official invocation has not returned/aborted yet. This is
    * admitted settlement responsibility, not a presentation token.
    */
-  hasCommittedPending(sessionId: string): boolean
   /** Observe eligibility add/remove; the read view itself never answers. */
   subscribeEligibility(listener: () => void): () => void
   /**

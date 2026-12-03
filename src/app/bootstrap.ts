@@ -136,7 +136,6 @@ import type { ModelSelectionDto } from '../runtime/catalog-port.ts'
 import { SupersededReadError } from '../runtime/read-error.ts'
 import { selectApplicationRuntime } from './bootstrap/runtime-selection.ts'
 import { WorkspaceArchiveObservation } from './session/workspace-archive-observation.ts'
-import { beginArchivePresentationHold } from './session/archive-presentation-hold.ts'
 import { SessionBrowserViewOwner } from './command/session-browser-view-owner.ts'
 import { SessionArchiveActionOwner } from './command/session-archive-action.ts'
 import { createPresentationBridge } from './bootstrap/presentation-bridge.ts'
@@ -682,7 +681,7 @@ export function applyRunnerWithRuntime(
     /** SB-3: the submission controller's aggregate accepted-write read (its
      *  FIFO/prepare/hold responsibility OR the runtime writer). Late-bound: the
      *  controller is created after the archive posture subscription. */
-    let submissionAggregateUnsettled: (() => boolean) | undefined
+    let commitSessionlessPresentation: (() => void) | undefined
     /** The synchronous live-scope capture for a site whose owner is already
      *  known (its `agentNow()` guard ran) — a missing owner is an invariant
      *  break, never a silent no-op. */
@@ -1525,6 +1524,9 @@ export function applyRunnerWithRuntime(
         clearUnpinnedDrafts: () => {
           draftImages.clearUnpinned()
           draftFiles.clearUnpinned()
+        },
+        commitSessionlessPresentation: () => {
+          commitSessionlessPresentation?.()
         },
         withdrawReplacedPresentation: () => {
           // PR3-B B3 (external review P2-B): the SAME synchronous publication
@@ -2433,6 +2435,7 @@ export function applyRunnerWithRuntime(
         },
       }),
     })
+    commitSessionlessPresentation = () => { presentation.commitSessionlessPresentation() }
     mainFolderForBridge = () => presentation.mainFolder()
 
     /**
@@ -4131,44 +4134,14 @@ export function applyRunnerWithRuntime(
      * actionable presentations are restricted; Unarchive lifts the restriction
      * for the SAME owner.
      */
-    let archivePostureNotice: string | undefined
-    /**
-     * The Split Client's presentation-only hold for an archived current owner.
-     * It is committed BEFORE the local seat is withdrawn, so the local
-     * cancellation is stale to the root delivery and the official Question/
-     * Approval keeps its lifetime until Unarchive releases the hold. Direct
-     * has no root delivery hold: it never withdraws the official presentation
-     * (a Direct withdrawal would settle the Host request as cancelled); its
-     * answer gates refuse the human answer instead.
-     */
-    let archiveNavigationHold: { release(): void } | undefined
-    let archiveNavigationHoldSessionId: string | undefined
-    const releaseArchiveNavigationHold = (): void => {
-      const hold = archiveNavigationHold
-      archiveNavigationHold = undefined
-      archiveNavigationHoldSessionId = undefined
-      hold?.release()
-    }
-    /** The accepted-write read the archive detach uses: the submission
-     *  controller's aggregate (outer FIFO/prepare/hold OR the runtime writer),
-     *  falling back to the runtime while the controller is not built yet. */
-    const hasUnsettledClientWork = (): boolean =>
-      submissionAggregateUnsettled?.() ?? submissionRuntime.hasUnsettledClientWrite()
-    /** The ONE Remote detach attempt. It re-reads the CURRENT facts before the
-     *  gate/barrier commit; a still-unresolved draft, a withdrawn forwarded
-     *  form (hold), or an unsettled admitted write keeps the restricted owner
-     *  and the later content/settlement edge retries this same proof. */
+    /** The ONE Remote live->none attempt for an externally archived current
+     *  owner. The runtime captures the exact scope, drains the existing
+     *  barrier and publishes the ordinary none commit; Direct never
+     *  auto-detaches and keeps its exact restricted owner. */
     const maybeDetachArchived = (currentId: string): boolean => {
       if (remoteSources === undefined || workspaceArchive.archiveState(currentId) !== 'archived') return false
-      if (hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
-        || hasUnsettledClientWork()
-        || interactionDelivery?.hasCommittedPending(currentId) === true) return false
-      archivePostureNotice = undefined
       runDetached('session archive detach', async () => {
-        const outcome = await sessionRuntime.detachArchivedCurrent(currentId, () =>
-          hasUnresolvedCurrentContent(currentId) || archiveNavigationHold !== undefined
-            || hasUnsettledClientWork()
-            || interactionDelivery?.hasCommittedPending(currentId) === true)
+        const outcome = await sessionRuntime.detachArchivedCurrent(currentId)
         if (outcome.kind === 'released-with-failures') {
           for (const failure of outcome.failures) {
             diag.warn('archived Session reference release failed', {
@@ -4181,85 +4154,21 @@ export function applyRunnerWithRuntime(
       }, { diag, sessionId: () => ownership.currentSessionId() })
       return true
     }
-    const disposeArchiveHoldScope = ownership.subscribeScopeInvalidation(() => {
-      if (archiveNavigationHoldSessionId !== undefined
-        && ownership.currentSessionId() !== archiveNavigationHoldSessionId) {
-        releaseArchiveNavigationHold()
-      }
-    })
-    lifecycleController.signal.addEventListener('abort', () => {
-      disposeArchiveHoldScope()
-      releaseArchiveNavigationHold()
-    }, { once: true })
     interactionDelivery?.bindArchiveEligibility((sessionId) => workspaceArchive.archiveState(sessionId))
-    /**
-     * SB-3 archive/current posture reconciliation. This is the SAME body the
-     * archive subscription runs — NOT a second owner: it consumes the latest
-     * accepted root snapshot for the CURRENT exact owner. It is installed only
-     * after the composer, submission, presentation and interaction owners are
-     * ready (see the post-mount edges below), so a fact accepted during the
-     * startup publication window can never be read through a half-constructed
-     * composer.
-     */
+    /** SB-3 archive/current posture reconciliation: the SAME body the archive
+     *  subscription runs. A confirmed archived Remote current owner publishes
+     *  the ordinary none commit; Direct keeps its exact owner and states one
+     *  truthful posture notice. No hold, draft/aggregate wait or re-drive. */
     const reconcileArchivePosture = (): void => {
       if (cleanedUp || lifecycleController.signal.aborted) return
       const currentId = ownership.currentSessionId()
-      if (currentId === undefined) {
-        releaseArchiveNavigationHold()
-        archivePostureNotice = undefined
-        return
-      }
-      // Rebind on every archive revision: the delivery's admission check reads
-      // this function live and the rebind wakes an already-held forwarded form.
+      if (currentId === undefined) return
       interactionDelivery?.bindArchiveEligibility((sessionId) => workspaceArchive.archiveState(sessionId))
-      const archiveState = workspaceArchive.archiveState(currentId)
-      if (archiveState === 'current') {
-        releaseArchiveNavigationHold()
-        archivePostureNotice = undefined
-        return
-      }
-      // A transient unprovable view is NOT an archived fact: it refuses new
-      // admission through the live gates, but must not withdraw an already
-      // presented official Question/Approval or state a false archive posture.
-      if (archiveState === 'unknown') return
-      // Read the unresolved-content fact BEFORE the presentation changes: a
-      // withdrawn forwarded form is still unresolved content and must never
-      // authorise the Remote detach.
-      const unresolved = hasUnresolvedCurrentContent(currentId)
-      // Only a LIVE forwarded presentation can be withdrawn; a continued form
-      // or refused wait is local state and must not acquire a root hold that no
-      // withdrawal consumes (the blocking-change edge re-drives those).
-      const formPresented = surface.hasLiveForwardedPresentation()
-      if (archiveNavigationHold === undefined && formPresented) {
-        try {
-          archiveNavigationHold = beginArchivePresentationHold({
-            delivery: interactionDelivery,
-            hasWithdrawablePresentation: formPresented,
-            withdraw: () => surface.withdrawPresentationForNavigation(),
-          })
-          if (archiveNavigationHold !== undefined) archiveNavigationHoldSessionId = currentId
-        } catch {
-          // An existing hold (the Alt+W navigation) already owns the root
-          // admission; do not replace it or fabricate a second one.
-          archiveNavigationHold = undefined
-        }
-      }
-      // SB-3 Remote: with no unresolved local content, no withdrawn forwarded
-      // form and no unsettled admitted write, publish live→none through the
-      // session runtime's gate/barrier. The exact Client reference is released
-      // after the commit; the Host is never stopped. Direct keeps its
-      // restricted owner (never auto-detaches).
+      if (workspaceArchive.archiveState(currentId) !== 'archived') return
       if (maybeDetachArchived(currentId)) return
-      const notice = archiveNavigationHold !== undefined
-        ? 'Archived · unarchive to answer'
-        : unresolved ? 'Archived · resolve draft' : 'Archived · resolve'
-      if (archivePostureNotice === notice) return
-      archivePostureNotice = notice
-      surface.display.notify(notice, 'info')
-    }
-    const reDriveArchivedDetach = (): void => {
-      const currentId = ownership.currentSessionId()
-      if (currentId !== undefined) maybeDetachArchived(currentId)
+      surface.display.notify(hasUnresolvedCurrentContent(currentId)
+        ? 'Archived · resolve draft'
+        : 'Archived · resolve', 'info')
     }
 
     // PR3-A acquisition stage: the SDK renderer's tty lifetime STARTS when the
@@ -4847,11 +4756,6 @@ export function applyRunnerWithRuntime(
       isPlanActive: (agent) => projectedPlanActive(ctx.get('sessionProjections') as PlanProjectionLike | undefined, (agent as Agent).session) === true,
     })
 
-    submissionAggregateUnsettled = () => submission.hasUnsettledClientWrite()
-    if (submission.onClientWriteSettled !== undefined) {
-      const settledEdge = submission.onClientWriteSettled(() => { reDriveArchivedDetach() })
-      lifecycleController.signal.addEventListener('abort', settledEdge, { once: true })
-    }
 
     // A5b-3c: the client-local artifact-save workflow (`/export` +
     // `/transcript`), including its in-flight dedupe set and save-location
@@ -6193,49 +6097,16 @@ export function applyRunnerWithRuntime(
       })
     }
     tasksBrowserAvailableOwner = () => command.tasksBrowserUiAvailable()
-    // SB-3 archived-current re-drive edges: the composer is mounted and the
-    // submission runtime is bound here, so draft disposal and real admitted
-    // write settlement can re-prove the Remote detach.
-    const disposeArchiveDraftEdge = surface.composer.onDraftChange?.(reDriveArchivedDetach)
-    const disposeArchiveWriteEdge = submissionRuntime.onClientWriteSettled?.(reDriveArchivedDetach)
-    const disposeArchiveInputEdge = surface.onReloadBlockingChanged(reDriveArchivedDetach)
-    // The archive subscription and its interaction-settlement edge are
-    // installed ONLY now that the composer/submission/presentation owners
-    // exist and the re-drive edges above are bound. `WorkspaceArchiveObservation`
-    // keeps the accepted root fact itself; it does not replay snapshots, so the
-    // SAME reconciliation runs once immediately against the latest accepted
-    // fact. Without this, a Session archived between the startup publication
-    // and the subscription install would never receive its initial
-    // notice/hold/detach (no further frame would arrive).
+    // The ONE archive subscription and the ONE scope-invalidation edge. The
+    // accepted root fact itself is the only change source; there is no
+    // archive-specific draft/write/input/eligibility re-drive. The immediate
+    // call covers a fact accepted between startup publication and this install.
     const disposeArchiveSubscription = workspaceArchive.subscribe(reconcileArchivePosture)
-    // The held official Question/Approval can end while the Session stays
-    // archived (timed out, aborted or stopped). Its delivery entry is the
-    // settlement edge: once the held Session has no live invocation, release
-    // the presentation hold and re-prove the detach from the CURRENT archive/
-    // content/write facts (never from the empty eligibility list alone).
-    const disposeArchiveEligibilityEdge = interactionDelivery?.subscribeEligibility(() => {
-      const held = archiveNavigationHoldSessionId
-      if (held !== undefined
-        && !interactionDelivery.currentEligibleRequests().some(request => request.sessionId === held)) {
-        releaseArchiveNavigationHold()
-      }
-      // Any official invocation lifecycle change is a settlement edge for an
-      // archived current owner; the detach proof re-reads the live facts.
-      reDriveArchivedDetach()
-    })
-    // A real owner replacement invalidates the stale posture/hold: reconcile
-    // the KNOWN state of the new exact owner instead of leaving the old
-    // notice to describe it. Scope invalidation is the ONE existing edge.
     const disposeArchiveScopeEdge = ownership.subscribeScopeInvalidation(() => {
-      archivePostureNotice = undefined
       reconcileArchivePosture()
     })
     lifecycleController.signal.addEventListener('abort', () => {
-      disposeArchiveDraftEdge?.()
-      disposeArchiveWriteEdge?.()
-      disposeArchiveInputEdge()
       disposeArchiveSubscription()
-      disposeArchiveEligibilityEdge?.()
       disposeArchiveScopeEdge()
     }, { once: true })
     reconcileArchivePosture()

@@ -2391,7 +2391,7 @@ test('an archived current owner with no unresolved content publishes live→none
   const cancelBefore = binding.cancelCalls()
   h.events.length = 0
   const generation = h.core.generation()
-  const outcome = await h.runtime.detachArchivedCurrent('session-a', () => false)
+  const outcome = await h.runtime.detachArchivedCurrent('session-a')
   assert.deepEqual(outcome, { kind: 'detached', sessionId: 'session-a' })
   assert.equal(h.core.currentSessionId(), undefined, 'the owner publication is sessionless')
   assert.ok(h.core.generation() > generation, 'the generation reset ran in the same commit')
@@ -2405,23 +2405,14 @@ test('an archived current owner with no unresolved content publishes live→none
   assert.equal(h.isLive('session-a'), false)
 })
 
-test('archive detach stays restricted while unresolved content or a foreign archive fact exists', async () => {
-  const h = harness({ archive: () => 'archived' })
-  h.publishRetained('session-a')
-  const before = h.core.generation()
-  assert.deepEqual(await h.runtime.detachArchivedCurrent('session-a', () => true), {
-    kind: 'skipped', reason: 'unresolved',
-  })
-  assert.equal(h.core.currentSessionId(), 'session-a', 'unresolved content keeps the exact restricted owner')
-  assert.equal(h.countRefs('session-a'), 1)
-  assert.equal(h.core.generation(), before, 'a refused precondition never bumps the generation')
-
+test('archive detach is skipped when the exact current archive fact is not archived', async () => {
   const current = harness({ archive: () => 'current' })
   current.publishRetained('session-a')
-  assert.deepEqual(await current.runtime.detachArchivedCurrent('session-a', () => false), {
+  assert.deepEqual(await current.runtime.detachArchivedCurrent('session-a'), {
     kind: 'skipped', reason: 'not-archived',
   })
-  assert.equal(current.core.currentSessionId(), 'session-a')
+  assert.equal(current.core.currentSessionId(), 'session-a', 'a non-archived owner is never detached')
+  assert.equal(current.countRefs('session-a'), 1)
 })
 
 test('only a detach-client backend may publish archive live→none', async () => {
@@ -2430,7 +2421,7 @@ test('only a detach-client backend may publish archive live→none', async () =>
     retirement: { navigationKind: 'stop-and-quiesce' },
   })
   h.publishRetained('session-a')
-  assert.deepEqual(await h.runtime.detachArchivedCurrent('session-a', () => false), {
+  assert.deepEqual(await h.runtime.detachArchivedCurrent('session-a'), {
     kind: 'skipped', reason: 'unsupported',
   })
   assert.equal(h.core.currentSessionId(), 'session-a', 'a Direct-shaped owner is never auto-detached')
@@ -3067,7 +3058,7 @@ test('RBS-2 F3/F4: disconnected admission never late-captures a reconnect, and r
 test('an archive detach for A never re-targets a later current B', async () => {
   const h = harness({ archive: () => 'archived' })
   h.publishRetained('session-a')
-  const outcome = await h.runtime.detachArchivedCurrent('session-b', () => false)
+  const outcome = await h.runtime.detachArchivedCurrent('session-b')
   assert.deepEqual(outcome, { kind: 'skipped', reason: 'not-current' })
   assert.equal(h.core.currentSessionId(), 'session-a', 'the mismatched task touches no owner')
   assert.equal(h.countRefs('session-a'), 1)
@@ -3078,7 +3069,7 @@ test('a post-publication cleanup throw still releases the exact retired referenc
   h.publishRetained('session-a')
   h.failNextCompletionOwnerAfterPublication()
   await assert.rejects(
-    h.runtime.detachArchivedCurrent('session-a', () => false),
+    h.runtime.detachArchivedCurrent('session-a'),
     /completion seam exploded after publication/u,
   )
   assert.equal(h.core.currentSessionId(), undefined, 'the publication happened and is never rolled back')
@@ -3177,7 +3168,7 @@ test('a held navigation gate never lets a stale archive detach re-target the new
   await opening
   // The switch owns the gate/barrier and is waiting inside its open. The
   // archive task for A is queued behind it.
-  const detaching = h.runtime.detachArchivedCurrent('session-a', () => false)
+  const detaching = h.runtime.detachArchivedCurrent('session-a')
   releaseOpen()
   assert.equal((await switching).kind, 'committed')
   assert.deepEqual(await detaching, { kind: 'skipped', reason: 'superseded' },

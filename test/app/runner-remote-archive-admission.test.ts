@@ -138,17 +138,14 @@ test('a non-empty draft keeps the archived Remote current owner and its disposal
     archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
   }
   await registry.archiveSession(sessionId, { stopActivity: false })
-  await waitFor('the archived draft posture', () => notices.includes('Archived · resolve draft'), 20_000)
-  assert.equal(retirements.length, 0,
-    'the exact current owner is retained while the real composer still carries the draft')
-  assert.equal(app.getDraft(), 'keep this draft', 'the draft is untouched by the archived posture')
-
-  // The REAL draft-disposal edge re-proves the detach: no second archive frame
-  // is injected.
-  app.setDraft('')
-  await waitFor('the exact archived detach', () => retirements.length === 1, 20_000)
+  // The ordinary Remote clear does NOT wait for the PiTUI main draft. The
+  // draft stays editable in the sessionless composer; no archive posture
+  // notice/hold is painted.
+  await waitFor('the ordinary archived clear', () => retirements.length === 1, 20_000)
   assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
     'the ONE release names the exact captured Session through the detach-client retirement')
+  assert.equal(app.getDraft(), 'keep this draft', 'the PiTUI main draft remains editable in sessionless state')
+  assert.ok(!notices.includes('Archived · resolve draft'), 'the ordinary clear paints no archive posture notice')
   // The Host keeps the Session and its Agent: a Client detach never stops it.
   assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined,
     'the Host Session survives the Client detach')
@@ -361,9 +358,6 @@ test('an admitted held write keeps the owner restricted until its REAL settlemen
   app.setDraft('held write text')
   app.submitDraft()
   await waitFor('the admitted write reaches the held Host dispatch', () => promptCalls === 1, 20_000)
-  // Accept the write through the real Host-acceptance callback, then keep its
-  // settlement held: the draft is now empty, so ONLY the unsettled accepted
-  // write can keep the owner restricted.
   onAccepted?.()
   await waitFor('the accepted submission clears the draft', () => app.getDraft() === '', 20_000)
 
@@ -371,15 +365,19 @@ test('an admitted held write keeps the owner restricted until its REAL settlemen
     archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
   }
   await registry.archiveSession(sessionId, { stopActivity: false })
-  await waitFor('the archived posture while only the write is unsettled', () => notices.includes('Archived · resolve'), 20_000)
+  // The accepted write has entered the session writer barrier (the held Host
+  // dispatch), so the ordinary clear must wait for its REAL settlement. This
+  // is not the outer submission aggregate: the barrier task owns the wait.
+  for (let turn = 0; turn < 5; turn += 1) await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(retirements.length, 0,
-    'the accepted-but-unsettled write alone keeps the exact current owner: no detach may overtake its settlement')
-
+    'the barrier-held admitted write keeps the exact current owner')
+  assert.equal(notices.filter(text => text === 'Archived · resolve').length, 0,
+    'the ordinary clear paints no archive posture notice')
   releasePrompt({ kind: 'committed', value: undefined })
-  await waitFor('the real settlement re-drives the SAME detach', () => retirements.length === 1, 20_000)
+  await waitFor('the real settlement publishes the ordinary clear', () => retirements.length === 1, 20_000)
   assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
-    'exactly ONE exact-reference release follows the admitted settlement')
-  assert.equal(notices.filter(text => text === 'Archived · resolve').length, 1,
-    'the posture is observed once, not re-painted per edge')
+    'exactly ONE exact-reference release follows the real barrier settlement')
+  await new Promise<void>(resolve => setTimeout(resolve, 20))
+  assert.equal(retirements.length, 1, 'the later write settlement never duplicates the clear')
   assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined, 'the Host Session survives the detach')
 })

@@ -794,24 +794,16 @@ test('a committed human answer never escapes after its official generation is re
   let settled = false
   void pending.then(() => { settled = true }, () => { settled = true })
   await tick()
-  assert.equal(delivery.hasCommittedPending('session-1'), true,
-    'the committed invocation is admitted settlement responsibility')
   // The display eligibility may be pruned, but the admitted responsibility
   // must NOT leave the ledger at that point.
   setGeneration(2)
-  assert.equal(delivery.hasCommittedPending('session-1'), true,
-    'an eligibility prune does not retire the admitted settlement responsibility')
   answer.resolve(PROCEED)
   await tick()
   await tick()
   assert.equal(settled, false, 'the stale local answer is never forwarded')
-  assert.equal(delivery.hasCommittedPending('session-1'), true,
-    'only the official invocation termination may retire the responsibility')
   lifetime.abort(new Error('the official invocation ended with the replaced generation'))
   await assert.rejects(pending, /replaced generation/u,
     'the official termination is the truthful settlement of the withheld invocation')
   await tick()
-  assert.equal(delivery.hasCommittedPending('session-1'), false,
-    'the real invocation termination retires the responsibility')
   delivery.dispose()
 })

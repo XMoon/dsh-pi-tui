@@ -470,7 +470,6 @@ export interface SubmissionController {
    * posture re-proves its Remote detach on this edge; it is not a second
    * tracker.
    */
-  onClientWriteSettled?(listener: () => void): () => void
   /**
    * M4 PR4: begin ONE accepted Client-local semantic-work lifetime for an
    * owner OUTSIDE the submission FIFO — the command coordinator's detached
@@ -937,10 +936,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
    * composition.
    */
   let unsettledClientWrites = 0
-  const clientWriteSettledListeners = new Set<() => void>()
-  const notifyClientWriteSettled = (): void => {
-    for (const listener of [...clientWriteSettledListeners]) listener()
-  }
   const beginUnsettledClientWrite = (): (() => void) => {
     unsettledClientWrites += 1
     let released = false
@@ -948,7 +943,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       if (released) return
       released = true
       unsettledClientWrites -= 1
-      notifyClientWriteSettled()
     }
   }
 
@@ -1016,8 +1010,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         businessReleased = true
         if (countsClientWrite) {
           unsettledClientWrites -= 1
-          notifyClientWriteSettled()
-        }
+            }
         // Only the original owner may close the window it opened.
         if (officialCompactSettlement?.owner === turn) {
           const settled = officialCompactSettlement
@@ -3418,10 +3411,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     markDispatch: (sessionId) => { submitLatencyTracker.mark(sessionId, 'dispatch') },
     prepareMessage,
     hasUnsettledClientWrite: () => unsettledClientWrites > 0 || deps.submissionRuntime.hasUnsettledClientWrite(),
-    onClientWriteSettled: (listener) => {
-      clientWriteSettledListeners.add(listener)
-      return () => { clientWriteSettledListeners.delete(listener) }
-    },
     beginClientWrite: () => beginUnsettledClientWrite(),
   }
 }

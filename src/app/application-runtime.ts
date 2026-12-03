@@ -333,7 +333,6 @@ export interface SplitClientInteractionDeliveryControl {
   currentEligibleRequests(): readonly SessionBrowserAnswerEligibility[]
   /** SB-3: a committed human disposition for the Session whose official
    *  invocation has not returned yet (admitted settlement responsibility). */
-  hasCommittedPending(sessionId: string): boolean
   /** Observe eligibility add/remove. A UI invalidation notification, never a
    *  Host event subscription: it never answers and never creates a request. */
   subscribeEligibility(listener: () => void): () => void

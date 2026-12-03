@@ -107,6 +107,8 @@ export interface SessionRuntimeSurface {
    * post-commit await.
    */
   withdrawReplacedPresentation(): void
+  /** Commit the empty sessionless presentation after a live->none publication. */
+  commitSessionlessPresentation?(): void
   /**
    * Bind the Split Client's ONE recall root to the owner this commit section is
    * publishing (or creating), together with the authenticated carrier identity.
@@ -388,10 +390,7 @@ export interface SessionRuntime {
    * it. The exact owner reference is released once AFTER the commit, never
    * with a Host stop.
    */
-  detachArchivedCurrent(
-    targetSessionId: string,
-    hasUnresolvedContent: () => boolean,
-  ): Promise<ArchiveDetachOutcome>
+  detachArchivedCurrent(targetSessionId: string): Promise<ArchiveDetachOutcome>
   /** Run one ordinary session transition/switch (plan §4A). */
   transitionTo<T>(steps: TransitionSteps<T>): Promise<TransitionOutcome<T>>
   /**
@@ -3103,7 +3102,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    */
   const detachArchivedCurrent = async (
     targetSessionId: string,
-    hasUnresolvedContent: () => boolean,
   ): Promise<ArchiveDetachOutcome> => {
     if (deps.retirement.navigationKind !== 'detach-client') {
       return { kind: 'skipped', reason: 'unsupported' }
@@ -3161,10 +3159,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         outcome = { kind: 'skipped', reason: 'not-archived' }
         return
       }
-      if (hasUnresolvedContent()) {
-        outcome = { kind: 'skipped', reason: 'unresolved' }
-        return
-      }
       // The commit point re-proves every captured fact in the SAME synchronous
       // stack (no await after the barrier admission): a switch, a newer
       // generation or a revoked archive fact refuses before any publication.
@@ -3172,8 +3166,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         || core.currentSessionId() !== sessionId
         || deps.captureScope().sessionId !== sessionId
         || !deps.isScopeCurrent(scope)
-        || deps.archiveEligibility(sessionId) !== 'archived'
-        || hasUnresolvedContent()) {
+        || deps.archiveEligibility(sessionId) !== 'archived') {
         outcome = { kind: 'skipped', reason: 'superseded' }
         return
       }
@@ -3185,6 +3178,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         bumpGeneration: core.bumpGeneration,
         publishOwner: () => {
           core.setCurrentOwner(undefined, undefined)
+          deps.surface.dropOutgoingActiveDraft()
           // The publication point is the release obligation: a synchronous
           // seam throwing below must not strand the exact old reference.
           retiredOwner = owner
@@ -3200,6 +3194,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       // The publication is synchronous and committed; withdrawing the
       // presentation is still inside the same state-only commit section.
       deps.surface.withdrawReplacedPresentation()
+      deps.surface.commitSessionlessPresentation?.()
       outcome = { kind: 'detached', sessionId }
       })
       })
