@@ -629,7 +629,7 @@ test('every mutating verb requires a reservation and a strict owner-verified sta
     inspection: ownedInspection(facts, { file: 'foreign' }),
     verifiedAt: '2026-11-23T00:00:00.000Z',
   })
-  for (const verb of ['install', 'start', 'restart', 'stop', 'uninstall']) {
+  for (const verb of ['install', 'start', 'restart', 'stop', 'uninstall', 'enable', 'disable']) {
     assert.equal(allowNativeMutation({ reservation: facts, observation: unknown, verb }).allowed, false, `${verb} on unverifiable`)
     assert.equal(allowNativeMutation({ reservation: facts, observation: unknown, verb }).reason, 'NATIVE_SERVICE_UNVERIFIABLE')
   }
@@ -641,9 +641,18 @@ test('every mutating verb requires a reservation and a strict owner-verified sta
   assert.equal(allowNativeMutation({ reservation: facts, observation: inactive, verb: 'uninstall' }).allowed, true)
   assert.equal(allowNativeMutation({ reservation: facts, observation: active, verb: 'stop' }).allowed, true)
   assert.equal(allowNativeMutation({ reservation: facts, observation: active, verb: 'status' }).allowed, true)
+  // The bounded source read is a pure observation: it needs no installed unit
+  // and no admission at all.
+  assert.equal(allowNativeMutation({ reservation: facts, observation: reserved, verb: 'logs' }).allowed, true)
+  assert.equal(allowNativeMutation({ reservation: facts, observation: unknown, verb: 'logs' }).allowed, true)
+  // Native enablement mutates only an already installed owned unit.
+  assert.equal(allowNativeMutation({ reservation: facts, observation: inactive, verb: 'enable' }).allowed, true)
+  assert.equal(allowNativeMutation({ reservation: facts, observation: active, verb: 'disable' }).allowed, true)
+  assert.equal(allowNativeMutation({ reservation: facts, observation: reserved, verb: 'enable' }).reason, 'NATIVE_SERVICE_NOT_INSTALLED')
+  assert.equal(allowNativeMutation({ reservation: facts, observation: removed, verb: 'disable' }).reason, 'NATIVE_SERVICE_NOT_INSTALLED')
   assert.equal(allowNativeMutation({ reservation: facts, observation: inactive, verb: 'status', cliBusy: true }).reason, 'NATIVE_CLI_BUSY')
   assert.equal(allowNativeMutation({ reservation: facts, observation: inactive, verb: 'install', cliBusy: true }).allowed, false)
-  expectContractError(() => allowNativeMutation({ reservation: facts, observation: inactive, verb: 'logs' }), 'NATIVE_DAEMON_VERB_INVALID')
+  expectContractError(() => allowNativeMutation({ reservation: facts, observation: inactive, verb: 'reload' }), 'NATIVE_DAEMON_VERB_INVALID')
   expectContractError(() => allowNativeMutation({ observation: inactive, verb: 'install' }), 'NATIVE_CONTRACT_INVALID')
 })
 
@@ -1102,6 +1111,26 @@ test('the fixed daemon CLI child receives the exact argv and the verified enviro
   assert.deepEqual(hooks[2], ['exited', 0, null])
 })
 
+test('the bounded logs verb receives the fixed line bound and no caller argv', async () => {
+  const calls = []
+  const child = fakeChild()
+  const result = await runFixedDaemonVerb({
+    installation: INSTALLATION,
+    verb: 'logs',
+    spawnImpl: (executable, argv, options) => {
+      calls.push({ executable, argv, options })
+      process.nextTick(child.emitOutput)
+      return child
+    },
+  })
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].argv, [
+    '/tmp/harness/node_modules/@deepseek-ai/dsh/lib/bin.js',
+    '--profile', 'pi-tui', 'daemon', 'logs', '--lines', '20',
+  ])
+  assert.deepEqual(result, { exitCode: 0, stdout: '', stderr: '' })
+})
+
 test('a stale inherited DBus address is removed when no real bus socket was proven', () => {
   const env = buildNativeDaemonEnvironment({
     baseEnv: { HOME: '/tmp/home', DSH_HOME: '/tmp/dsh-home', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/stale' },
@@ -1244,7 +1273,7 @@ test('an already-cancelled request spawns nothing and an unknown verb never pars
     spawnImpl: () => { spawned += 1; return fakeChild() },
   }), error => error?.code === 'NATIVE_DAEMON_CANCELLED')
   assert.equal(spawned, 0)
-  expectContractError(() => requireManagedDaemonVerb('logs'), 'NATIVE_DAEMON_VERB_INVALID')
+  expectContractError(() => requireManagedDaemonVerb('reload'), 'NATIVE_DAEMON_VERB_INVALID')
 })
 
 test('the daemon status key=value block is parsed without inventing readiness', () => {

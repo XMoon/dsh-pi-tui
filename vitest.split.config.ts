@@ -61,6 +61,20 @@ export default defineConfig({
       },
       {
         test: {
+          name: 'split-process-systemd',
+          include: ['test/integration/split-process/systemd/**/*.vitest.ts'],
+          environment: 'node',
+          pool: 'forks',
+          maxWorkers: 1,
+          fileParallelism: false,
+          retry: 0,
+          testTimeout: 900_000,
+          hookTimeout: 120_000,
+          teardownTimeout: 60_000,
+        },
+      },
+      {
+        test: {
           name: 'split-upgrade',
           include: [
             'test/integration/split-upgrade/client-reload.vitest.ts',

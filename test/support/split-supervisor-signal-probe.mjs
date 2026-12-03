@@ -16,7 +16,7 @@
  *   --mode upgrade-worker-kill --at old-host-ready|between-host-generations|new-host-spawned-before-ack|side-build-install|bootstrap-install|reload-child-active|reload-child-started-before-report|qualification-client-active|qualification-pre-spawn
  *
  * Process business Scene modes (this file is still the only external owner):
- *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready|independent-daemon-host-captured|herdr-host-carrier-gap-held
+ *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready|managed-host-client-attached|independent-daemon-host-captured|herdr-host-carrier-gap-held
  *   --mode process-main-signal --signal SIGINT|SIGTERM
  *
  * Required env:
@@ -44,6 +44,7 @@ const PROCESS_ATS = [
   'terminal-owner-client-opened-before-ack',
   'clients-ready',
   'fallback-host-ready',
+  'managed-host-client-attached',
   'host-contenders-spawned',
   'qualification-client-spawned',
   'host-artifact-absent-started',
@@ -153,6 +154,12 @@ const PROCESS_CASE_TARGETS = new Map([
     at: 'qualification-client-spawned',
     file: 'test/integration/split-process/business/detached-turn-recovery.vitest.ts',
     title: 'ignores a stale authenticated question peer result',
+  }],
+  ['systemd-managed-client', {
+    at: 'managed-host-client-attached',
+    file: 'test/integration/split-process/systemd/managed-host-lifecycle.vitest.ts',
+    title: 'starts and recovers an installed systemd Host through the public daemon entry',
+    project: 'split-process-systemd',
   }],
 ])
 const VITEST_ENTRY = 'node_modules/vitest/vitest.mjs'
@@ -823,6 +830,7 @@ function checkProcessReceiptResources(receipt, kernel, options = {}) {
       problems.push(`public daemon launch ${String(launch.label)} Client parent birth is not the CLI`)
     }
     if (launch.host !== null && launch.host !== undefined
+      && launch.host.native !== true
       && launch.host.parentBirthAtCapture !== launch.client?.birth) {
       problems.push(`public daemon launch ${String(launch.label)} Host parent birth is not the Client`)
     }
@@ -953,6 +961,41 @@ function checkProcessReceiptResources(receipt, kernel, options = {}) {
  * possible detached candidate is terminal, and a fresh all-PID observation
  * finds no live alias Host candidate with the alias DSH_HOME.
  */
+/**
+ * The managed-Host Worker-loss terminal proof. The native cleanup must have
+ * removed the run-owned unit through the official path, the manager must no
+ * longer load it, and every recorded managed Host generation must be terminal.
+ */
+function verifyManagedHostProbeTerminal(receipt, kernel) {
+  const native = receipt.native
+  if (native === null || native === undefined) {
+    fail('managed-host-client-attached: the terminal receipt carries no native record')
+  }
+  if (native.lifecycle !== 'removed') {
+    fail(`managed-host-client-attached: the native lifecycle is ${String(native.lifecycle)}`)
+  }
+  if (native.observed?.state !== 'removed' || native.observed?.file !== 'absent') {
+    fail(`managed-host-client-attached: the run-owned unit was not observed removed (${String(native.observed?.state)})`)
+  }
+  if (native.cleanup?.attempted !== true) fail('managed-host-client-attached: the native cleanup was not attempted')
+  if (native.cleanup?.reason !== undefined) {
+    fail(`managed-host-client-attached: the native cleanup did not complete (${String(native.cleanup.reason)})`)
+  }
+  const reservation = native.reservation
+  if (reservation === null || typeof reservation !== 'object' || typeof reservation.unitPath !== 'string') {
+    fail('managed-host-client-attached: the terminal record carries no run-owned unit path')
+  }
+  exactPathAbsent(reservation.unitPath, 'managed-host-client-attached: the run-owned unit after cleanup')
+  const wantsLink = join(dirname(reservation.unitPath), 'default.target.wants', String(reservation.unitName))
+  exactPathAbsent(wantsLink, 'managed-host-client-attached: the run-owned enablement registration after cleanup')
+  for (const identity of native.hostIdentities ?? []) {
+    const state = identityLiveness(kernel, identity.pid, identity.kernelIdentity)
+    if (state !== 'gone' && state !== 'foreign') {
+      fail(`managed-host-client-attached: managed Host PID ${String(identity.pid)} is ${state}`)
+    }
+  }
+}
+
 function probeStartFacts(identity) {
   if (identity?.platform === 'linux') return { platform: 'linux', ticks: String(identity.startTicks) }
   if (identity?.platform === 'darwin') {
@@ -1642,6 +1685,50 @@ try {
           }
           return current
         }, `${String(at)} live Browser producer`, 900_000, 10)
+      } else if (at === 'managed-host-client-attached') {
+        // One real managed Host (authenticated, manager MainPID) with the first
+        // public Client attached. The Host is never a Client child on this path.
+        receipt = await waitUntil(() => {
+          const current = latestProcessReceipt(tmpBase, runId)
+          if (current?.phase === 'NOT_QUIESCED') {
+            fail(`managed-host-client-attached: the Supervisor failed before the checkpoint (${String(current.errorName ?? 'unknown')})`)
+          }
+          const note = processNote(current, 'process-probe-hold', at)
+          if (note === undefined) return undefined
+          const launch = (current.publicLaunches ?? []).find(value => value.launchId === note.detail?.launchId)
+          if (launch === undefined || launch.readyAt === undefined
+            || launch.host === null || launch.host === undefined) return undefined
+          const native = current.native
+          if (native?.reservation === undefined || native?.observed === undefined) return undefined
+          if (native.observed.state !== 'managed-active') return undefined
+          if (native.observed.authenticatedHostReady !== true) {
+            fail('managed-host-client-attached: the managed Host is not authenticated Ready')
+          }
+          if (native.observed.mainPid !== launch.host.pid) {
+            fail('managed-host-client-attached: the manager MainPID is not the captured Host')
+          }
+          if (launch.host.native !== true) {
+            fail('managed-host-client-attached: the captured Host is not the manager-owned Host')
+          }
+          if (note.detail?.hostPid !== launch.host.pid
+            || note.detail?.unitName !== native.reservation.unitName
+            || note.detail?.authenticated !== true
+            || note.detail?.ackOutstanding !== true) {
+            fail('managed-host-client-attached: the checkpoint note does not carry the managed Host facts')
+          }
+          if (launch.cli === null || launch.cli === undefined
+            || identityLiveness(kernel, launch.cli.pid, launch.cli.birth) !== 'live') {
+            fail('managed-host-client-attached: the captured public CLI is not the live kernel process')
+          }
+          if (launch.client === null || launch.client === undefined
+            || identityLiveness(kernel, launch.client.pid, launch.client.birth) !== 'live') {
+            fail('managed-host-client-attached: the captured public Client is not the live kernel process')
+          }
+          if (identityLiveness(kernel, launch.host.pid, launch.host.birth) !== 'live') {
+            fail('managed-host-client-attached: the managed Host is not the live kernel process')
+          }
+          return current
+        }, 'a managed Host with the first public Client attached', 900_000)
       } else if (at === 'independent-daemon-host-captured') {
         receipt = await waitUntil(() => {
           const current = latestProcessReceipt(tmpBase, runId)
@@ -2066,6 +2153,33 @@ try {
           fail('bootstrap-install: the install window closed before the probe SIGKILL')
         }
         receipt = current
+      }
+      if (processMode && at === 'managed-host-client-attached') {
+        // Re-prove the managed Host + public Client at the signal cut itself.
+        const note = processNote(receipt, 'process-probe-hold', at)
+        const launch = (receipt.publicLaunches ?? []).find(value => value.launchId === note?.detail?.launchId)
+        if (launch === undefined || launch.host === null || launch.host === undefined) {
+          fail('managed-host-client-attached: no public launch Host at the signal trigger')
+        }
+        const native = receipt.native
+        if (native?.observed?.state !== 'managed-active' || native.observed.mainPid !== launch.host.pid) {
+          fail('managed-host-client-attached: the manager state is not the captured managed Host at the trigger')
+        }
+        if (identityLiveness(kernel, launch.host.pid, launch.host.birth) !== 'live') {
+          fail('managed-host-client-attached: the managed Host died before the Worker SIGKILL')
+        }
+        if (launch.cli === null || launch.cli === undefined
+          || identityLiveness(kernel, launch.cli.pid, launch.cli.birth) !== 'live') {
+          fail('managed-host-client-attached: the public CLI died before the Worker SIGKILL')
+        }
+        if (launch.client === null || launch.client === undefined
+          || identityLiveness(kernel, launch.client.pid, launch.client.birth) !== 'live') {
+          fail('managed-host-client-attached: the public Client died before the Worker SIGKILL')
+        }
+        const unitPath = note?.detail?.unitPath
+        if (typeof unitPath !== 'string' || !existsSync(unitPath)) {
+          fail('managed-host-client-attached: the run-owned unit file is absent at the trigger')
+        }
       }
       killedWorkerPid = workerKillTarget(receipt, at, vitestPid)
       // Tight, immediately-preceding identity check: the Worker birth, the
@@ -2599,6 +2713,9 @@ try {
           : undefined
       }, 'public ownership refusal compensation terminal', Math.max(1, deadline - Date.now()))
       : waitProcessTerminal(tmpBase, runId, Math.max(1, deadline - Date.now())))
+  if (at === 'managed-host-client-attached') {
+    verifyManagedHostProbeTerminal(receipt, kernel)
+  }
   if (at === 'account-browser-launch-pending' || at === 'account-browser-request-active') {
     const facts = receipt.accountBrowser
     const platform = receipt.accountPlatform

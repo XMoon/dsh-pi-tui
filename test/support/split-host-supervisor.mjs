@@ -155,6 +155,12 @@ let publicSignalAttempts = 0
 let processCandidate
 /** The read-only installed scope of a process Scene, proved before any Host. */
 let processScope
+/** The fixed work-load intent of a native process Scene, if one was declared. */
+let nativeProcessWorkloadMode
+/** The real private work-load facts a native process Scene prepared. */
+let nativeProcessWorkload
+/** Whether the one external managed-attached kill checkpoint was delivered. */
+let nativeAttachedProbeDelivered = false
 let processClientSequence = 0
 /**
  * Native terminal operations in flight, keyed by one unique operation id. The
@@ -187,6 +193,8 @@ let createSplitSmokeProfile
 let prepareInstallCache
 let installCacheEnvironment
 let writeC1WorkFixture
+let parseYaml
+let stringifyYaml
 let createTestTempDir
 let inspectSplitUpgradePair
 let assertSplitUpgradePairStillQualified
@@ -409,13 +417,16 @@ const modulesReady = Promise.all([
   import('./split-process-client.ts'),
   import('./split-process-authentication.ts'),
   import('@microsoft/tui-test'),
-]).then(([profile, installCache, fixtures, tempLifecycle, pair, upgradeSupport, smokeHarness, nativeIdentity, nativeDarwin, publicObservation, localScope, processClient, authentication, tuiTest]) => {
+  import('yaml'),
+]).then(([profile, installCache, fixtures, tempLifecycle, pair, upgradeSupport, smokeHarness, nativeIdentity, nativeDarwin, publicObservation, localScope, processClient, authentication, tuiTest, yaml]) => {
   inspectImmutableSplitCandidate = profile.inspectImmutableSplitCandidate
   assertImmutableSplitCandidateUnchanged = profile.assertImmutableSplitCandidateUnchanged
   createSplitSmokeProfile = profile.createSplitSmokeProfile
   prepareInstallCache = installCache.prepareInstallCache
   installCacheEnvironment = installCache.installCacheEnvironment
   writeC1WorkFixture = fixtures.writeC1WorkFixture
+  parseYaml = yaml.parse
+  stringifyYaml = yaml.stringify
   createTestTempDir = tempLifecycle.createTestTempDir
   inspectSplitUpgradePair = pair.inspectSplitUpgradePair
   assertSplitUpgradePairStillQualified = pair.assertSplitUpgradePairStillQualified
@@ -3439,14 +3450,15 @@ async function cleanup(reason, options = {}) {
 // The Supervisor owns every persistent native fact; the shared contract module
 // owns the classification decisions. These helpers only feed it real inputs.
 
-/** Whether this Scene is the native upgrade Scene. */
+/** Whether this Scene uses the native managed-service bridge. */
 function isNativeScene() {
-  return scene?.kind === 'upgrade' && scene.pair?.policy === 'native'
+  if (scene?.kind === 'upgrade') return scene.pair?.policy === 'native'
+  return scene?.kind === 'process' && scene.native === true
 }
 
 function requireNativeScene(label) {
   if (!isNativeScene() || nativeRuntime === undefined) {
-    throw new Error(`${label}: this is not a native upgrade Scene`)
+    throw new Error(`${label}: this is not a native Scene`)
   }
   return nativeRuntime
 }
@@ -3900,6 +3912,46 @@ async function runNativeCli(verb, { mutating = true, abortSignal, recordOperatio
 }
 
 /**
+ * The Process Scene's status-derived authenticated identity. The official
+ * management command performs the product's own authenticated handshake; the
+ * Supervisor re-proves the answer belongs to THIS reservation's manager
+ * MainPID and the published registry/kernel material. An Upgrade Scene keeps
+ * its existing official Client-record proof unchanged.
+ */
+function statusNativeHostIdentity(status, reservation, inspection) {
+  if (scene?.kind !== 'process') return null
+  if (status.host !== 'ready' || status.manager !== reservation.manager
+    || status.unit !== reservation.unitName || !Number.isInteger(status.pid)) return null
+  if (inspection.mainPid !== status.pid) return null
+  let files
+  try {
+    files = readScopeFiles(scene.installation.dshHome, reservation.scopeId)
+  } catch {
+    return null
+  }
+  if (files.registry.hostPid !== status.pid
+    || files.registry.scopeId !== reservation.scopeId
+    || files.registry.buildId !== scene.scope.buildId) {
+    return null
+  }
+  try {
+    assertPublishedHostMatchesKernel(files.registry, 'native status Host')
+  } catch {
+    return null
+  }
+  const kernel = readKernelProcess(status.pid)
+  if (kernel.kind !== 'alive') return null
+  return {
+    pid: status.pid,
+    scopeId: reservation.scopeId,
+    instanceId: files.registry.instanceId,
+    kernelIdentity: serializeKernelIdentity(kernel.identity),
+    buildId: scene.scope.buildId,
+    source: 'official-registry-and-kernel-verified',
+  }
+}
+
+/**
  * Read the real manager/profile/Host facts and fold them into the ONE native
  * receipt. A status query is only attempted when the raw observation is safe to
  * query; helper unverifiability never authorizes a manager mutation.
@@ -3930,6 +3982,7 @@ async function observeNativeService({ runStatus = true, lifecycle } = {}) {
     && status.unit === reservation.unitName
     && Number.isInteger(status.pid)) {
     identity = findNativeHostIdentity(status.pid, reservation)
+    if (identity === null) identity = statusNativeHostIdentity(status, reservation, inspection)
   }
   const authenticatedHost = identity === null
     ? null
@@ -4265,6 +4318,20 @@ async function handleBootstrapProcess(message) {
   if (message.browser !== undefined && message.browser !== true) {
     throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS browser intent must be omitted or true')
   }
+  if (message.native !== undefined && message.native !== 'systemd') {
+    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS native intent must be systemd')
+  }
+  const nativeIntent = message.native === 'systemd'
+  if (nativeIntent && (message.browser === true || message.independentDaemon !== undefined)) {
+    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS native and browser/independentDaemon intents are mutually exclusive')
+  }
+  if (message.workload !== undefined) {
+    if (message.workload !== 'held-work' && message.workload !== 'host-default-environment') {
+      throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS workload must be held-work or host-default-environment')
+    }
+    if (!nativeIntent) throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS workload requires the native intent')
+  }
+  nativeProcessWorkloadMode = message.workload
   processBrowserIntent = message.browser === true
   if (processBrowserIntent) {
     accountBrowserModule = await import(pathToFileURL(join(SUPERVISOR_DIR, 'split-process-account-browser.mjs')).href)
@@ -4277,6 +4344,19 @@ async function handleBootstrapProcess(message) {
   // historical validators keep resolving aliases for their other consumers.
   if (tmpBase !== message.tmpBase) {
     throw new Error(`INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS requires a canonical tmpBase, not a symlink alias: ${message.tmpBase} -> ${tmpBase}`)
+  }
+  // Native admission and platform-helper loading happen BEFORE the Scene root,
+  // Profile install or any manager IO. The explicit opt-in is part of the
+  // admission: without it the real current-user manager is never touched.
+  let nativeAdmission
+  let nativeAdapter
+  if (nativeIntent) {
+    if (process.env.SPLIT_PROCESS_MANAGED_HOST_ISOLATED !== '1') {
+      throw new Error('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: set SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1 to consent to scoped current-user manager operations')
+    }
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+    nativeAdmission = nativeBootstrapAdmission({ policy: 'native', manager: 'systemd', platform: process.platform, uid })
+    nativeAdapter = await loadNativeManagerAdapter(nativeAdmission.manager)
   }
   initReceipt(tmpBase, { pid: message.workerPid, ppid: message.workerPpid }, {
     kind: 'process',
@@ -4363,7 +4443,28 @@ async function handleBootstrapProcess(message) {
     }
     processScope = scope
     initializeAcpScopeReservation(scope)
-    scene = { kind: 'process', workDir: root, installation, installFacts, scope }
+    scene = { kind: 'process', workDir: root, installation, installFacts, scope, native: nativeIntent }
+    if (nativeIntent) {
+      // One single-candidate Scene: the reservation's build fact is the real
+      // installed build, never a fabricated old/new pair.
+      nativeRuntime = {
+        manager: nativeAdmission.manager,
+        adapter: nativeAdapter,
+        reservation: undefined,
+        record: undefined,
+        currentProfile: { role: 'single', installGeneration: 1, ...installFacts },
+        cliPending: undefined,
+        cliFence: undefined,
+        mutationPending: undefined,
+        cleanupStarted: false,
+        abortController: new AbortController(),
+      }
+      if (nativeProcessWorkloadMode === 'held-work') {
+        nativeProcessWorkload = { mode: 'held-work', ...prepareIndependentDaemonHeldWork(root, installation) }
+      } else if (nativeProcessWorkloadMode === 'host-default-environment') {
+        nativeProcessWorkload = prepareHostDefaultEnvironmentWorkload(root, installation)
+      }
+    }
     if (independentDaemonSceneMode === 'held-work') {
       independentDaemonFixtureFacts = prepareIndependentDaemonHeldWork(root, installation)
     }
@@ -4388,6 +4489,8 @@ async function handleBootstrapProcess(message) {
     })
   } catch (error) {
     installInProgress = false
+    nativeRuntime = undefined
+    nativeProcessWorkload = undefined
     let cleanupError
     if (root !== undefined) {
       try {
@@ -4434,6 +4537,8 @@ async function handleBootstrapProcess(message) {
         ...(independentDaemonFixtureFacts ?? {}),
       },
     }),
+    ...(nativeIntent ? { native: { manager: nativeAdmission.manager } } : {}),
+    ...(nativeProcessWorkload === undefined ? {} : { nativeWorkload: nativeProcessWorkerWorkload(nativeProcessWorkload) }),
   }
 }
 
@@ -4813,36 +4918,62 @@ async function handleNativeReserveManagedService() {
   if (runtime.reservation !== undefined) {
     throw new Error('NATIVE_RESERVE_MANAGED_SERVICE: the managed service is already reserved')
   }
-  const seed = hosts[0]
-  const scopeId = seed?.ready?.localHost?.scopeId
-  if (typeof scopeId !== 'string' || scopeId === '') {
-    throw new Error('NATIVE_RESERVE_MANAGED_SERVICE: the seed Host published no official scope identity')
+  const nativeProcess = scene.kind === 'process'
+  // A Process Scene has no seed Host: the canonical installed scope and build
+  // were already proved by bootstrap. An Upgrade Scene keeps its real seed
+  // exit/pair obligations unchanged.
+  let scopeId
+  if (nativeProcess) {
+    if (processScope === undefined) throw new Error('NATIVE_RESERVE_MANAGED_SERVICE: the process scope is not recorded')
+    scopeId = processScope.scopeId
+    if (hosts.length !== 0) {
+      throw new Error('NATIVE_RESERVE_MANAGED_SERVICE: a single-candidate Process Scene records no Host generation')
+    }
+  } else {
+    const seed = hosts[0]
+    scopeId = seed?.ready?.localHost?.scopeId
+    if (typeof scopeId !== 'string' || scopeId === '') {
+      throw new Error('NATIVE_RESERVE_MANAGED_SERVICE: the seed Host published no official scope identity')
+    }
+    for (const handle of hosts) await assertHostGroupGone(handle, 'NATIVE_RESERVE_MANAGED_SERVICE')
   }
-  for (const handle of hosts) await assertHostGroupGone(handle, 'NATIVE_RESERVE_MANAGED_SERVICE')
   await assertSceneHostSeatFree('NATIVE_RESERVE_MANAGED_SERVICE')
   const current = runtime.currentProfile
   if (current === undefined) throw new Error('NATIVE_RESERVE_MANAGED_SERVICE: the current Profile install is not recorded')
+  const targetDshVersion = nativeProcess ? processCandidate.targetDshVersion : scene.pair.targetDshVersion
   const packageRoot = realpathSync(scene.installation.profilePackage)
-  const installedBuildId = productionBuildId(packageRoot, scene.pair.targetDshVersion)
+  const installedBuildId = productionBuildId(packageRoot, targetDshVersion)
   const installedPayload = installedPayloadHash(packageRoot)
   const profileBuildIdMatch = installedBuildId === current.buildId && installedPayload === current.payloadHash
-  const sceneFacts = {
-    kind: scene.kind,
-    policy: scene.pair.policy,
-    manager: runtime.manager,
-    selectedManager: runtime.manager,
-    activeHost: activeHost !== undefined,
-    hosts: hosts.map(handle => ({
+  if (nativeProcess) {
+    // Real Process admission only: no active Host and the installed Profile
+    // build/payload must match the bootstrap receipt. The seat is already read
+    // by assertSceneHostSeatFree above; no synthetic scene projection.
+    if (activeHost !== undefined) {
+      throw new Error('NATIVE_HOST_STILL_ACTIVE: a Host is still active before the Process native reservation')
+    }
+    if (!profileBuildIdMatch) {
+      throw new Error('NATIVE_INSTALLED_BUILD_UNVERIFIED: the installed Profile build does not match this run receipt')
+    }
+  } else {
+    const hostFacts = hosts.map(handle => ({
       generation: handle.generation,
       exited: handle.exited,
       exitCode: handle.exitResult?.code ?? null,
       exitSignal: handle.exitResult?.signal ?? null,
       groupGone: !processGroupAlive(hostPgid(handle)),
-    })),
-    seatFree: true,
-    profileBuildIdMatch,
+    }))
+    assertManagedReservationScene({
+      kind: scene.kind,
+      policy: scene.pair.policy,
+      manager: runtime.manager,
+      selectedManager: runtime.manager,
+      activeHost: activeHost !== undefined,
+      hosts: hostFacts,
+      seatFree: true,
+      profileBuildIdMatch,
+    })
   }
-  assertManagedReservationScene(sceneFacts)
   // The shared transaction asks the helper, classifies the raw facts and then
   // durably writes the single receipt BEFORE the Worker is acknowledged.
   const result = await executeNativeServiceReservation({
@@ -4879,9 +5010,13 @@ async function handleNativeVerifyManagedService() {
 async function handleNativeRunProfileDaemon(message) {
   const runtime = requireNativeRuntime('NATIVE_RUN_PROFILE_DAEMON')
   const verb = message.verb
-  if (!['status', 'install', 'start', 'restart', 'stop', 'uninstall'].includes(verb)) {
+  if (!['status', 'install', 'start', 'restart', 'stop', 'uninstall', 'enable', 'disable', 'logs'].includes(verb)) {
     throw new Error(`NATIVE_RUN_PROFILE_DAEMON: unsupported daemon verb ${String(verb)}`)
   }
+  if (message.expectExitFailure !== undefined && message.expectExitFailure !== true) {
+    throw new Error('INPUT_UNQUALIFIED: NATIVE_RUN_PROFILE_DAEMON expectExitFailure must be omitted or true')
+  }
+  const expectExitFailure = message.expectExitFailure === true
   if (runtime.cliPending !== undefined) {
     throw new Error(`NATIVE_CLI_BUSY: daemon ${String(runtime.cliPending.verb)} is still in flight`)
   }
@@ -4889,7 +5024,9 @@ async function handleNativeRunProfileDaemon(message) {
   if (previousFence.state !== 'clear') {
     throw new Error(`NATIVE_CLI_NOT_QUIESCED: a previous daemon child is not proven reaped (${previousFence.state}, pid ${String(previousFence.pid)})`)
   }
-  if (verb !== 'status') {
+  const nativeProcess = scene.kind === 'process'
+  const readOnly = verb === 'status' || verb === 'logs'
+  if (!readOnly) {
     const verified = await observeNativeService({ runStatus: false })
     const decision = allowNativeMutation({
       reservation: runtime.reservation,
@@ -4903,14 +5040,29 @@ async function handleNativeRunProfileDaemon(message) {
   }
   let result
   try {
-    result = await runNativeCli(verb, { mutating: verb !== 'status' })
+    result = await runNativeCli(verb, { mutating: !readOnly })
     // Every successful official mutation is verified against the real manager
-    // before the Worker receives the exit facts; `status` already ran.
-    await observeNativeService({ runStatus: verb !== 'status' })
+    // before the Worker receives the exit facts; a pure read already is its own
+    // observation.
+    if (!readOnly) await observeNativeService({ runStatus: true })
+    // Restore the original Upgrade status -> raw receipt observation. The new
+    // Process status and the bounded logs read do not take this extra step.
+    else if (verb === 'status' && !nativeProcess) await observeNativeService({ runStatus: false })
     return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr }
   } catch (error) {
     const unquiesced = isNativeDaemonUnquiesced(error)
     const topCode = unquiesced !== null ? 'NOT_QUIESCED' : error?.code
+    // The ONE explicit negative-control path: the official child really exited
+    // nonzero. Only the real terminal facts are returned; timeout, signalled,
+    // spawn failure, an unsettled child or a manager fence never qualifies.
+    const exitedNonzero = expectExitFailure
+      && unquiesced === null
+      && error?.code === 'NATIVE_DAEMON_FAILED'
+      && Number.isInteger(error?.exitCode)
+      && error.exitCode !== 0
+      && error?.signal === null
+      && typeof error?.stdout === 'string'
+      && typeof error?.stderr === 'string'
     const terminalPhase = topCode === 'NATIVE_DAEMON_CANCELLED' && error?.issued !== false
       ? 'CANCELLED'
       : topCode === 'NATIVE_DAEMON_TIMEOUT' || topCode === 'NOT_QUIESCED'
@@ -4932,6 +5084,20 @@ async function handleNativeRunProfileDaemon(message) {
         await observeNativeService({ runStatus: false })
       } catch (readError) {
         observeError = readError
+      }
+      if (exitedNonzero && observeError === undefined) {
+        if (verb === 'start' || verb === 'restart') {
+          const fallback = livePublicHostPids()
+          if (fallback.length > 0) {
+            throw new Error(`NATIVE_DAEMON_FAILED: daemon ${verb} exited nonzero but a detached fallback Host is live: ${JSON.stringify(fallback)}`)
+          }
+        }
+        return {
+          exitCode: error.exitCode,
+          stdout: error.stdout,
+          stderr: error.stderr,
+          expectedFailure: true,
+        }
       }
       const combined = combineNativeFailures(error, observeError)
       throw combined === error ? error : combined
@@ -12044,6 +12210,7 @@ function publicDaemonHostFacts(host) {
   return {
     pid: host.pid,
     birth: host.birth,
+    native: host.native === true,
     instanceId: host.instanceId,
     scopeId: host.scopeId,
     buildId: host.buildId,
@@ -12679,6 +12846,13 @@ async function waitForPublicHostAuthentication(handle, registry, launch, timeout
 function applyPublicProfileLlmPatch() {
   if (publicProfileLlmPatch !== undefined) return
   const patchPath = join(scene.installation.profileDir, 'cordis.patch.yml')
+  // The packaged PATH workload already installs the REAL C1 provider route as
+  // ordinary profile configuration. Appending the ordinary surface stub would
+  // overwrite its agent-default-model row; the explicit workload keeps its own.
+  if (nativeProcessWorkloadMode === 'host-default-environment') {
+    publicProfileLlmPatch = { path: patchPath, previous: undefined, appended: false }
+    return
+  }
   const stub = readFileSync(scene.installation.surfaceLlm.patchPath, 'utf8')
   const previous = existsSync(patchPath)
     ? { bytes: readFileSync(patchPath), mode: statSync(patchPath).mode & 0o777 }
@@ -13289,12 +13463,302 @@ async function handleStartPublicDaemonColdPair(message) {
   }
 }
 
+/**
+ * The native public producer route, decided from REAL manager and material
+ * facts only. A live detached public Host already registered by this Scene
+ * always wins (the product authenticates and reuses it before manager work);
+ * otherwise a native Process Scene with this run's reservation is either a
+ * managed-active attach or a cold start through this run's installed inactive
+ * unit. A reserved-but-absent service keeps the ordinary detached branch.
+ */
+async function probeNativePublicRoute() {
+  if (publicHosts.some(host => host.winner === true && host.reclaimed !== true)) {
+    return { mode: 'detached' }
+  }
+  if (!isNativeScene() || nativeRuntime?.reservation === undefined) return { mode: undefined }
+  const runtime = nativeRuntime
+  if (runtime.record === undefined) throw new Error('START_PUBLIC_DAEMON: the native reservation record is missing')
+  const inspection = await runtime.adapter.inspectManagedService(runtime.reservation)
+  const observation = classifyManagedInspection({
+    reservation: runtime.reservation,
+    history: { everObservedInstalled: runtime.record.everObservedInstalled === true },
+    inspection,
+    kernel: inspection.mainPid === null ? null : nativeKernelFacts(inspection.mainPid),
+    verifiedAt: now(),
+  })
+  if (observation.state === 'reserved-but-absent') return { mode: 'detached' }
+  if (observation.state === 'installed-inactive') return { mode: 'cold' }
+  if (observation.state !== 'managed-active' || observation.mainPid === null) {
+    throw new Error(`START_PUBLIC_DAEMON: the native managed service is not a usable public route (${observation.state}: ${String(observation.reason)})`)
+  }
+  const kernel = readKernelProcess(observation.mainPid)
+  if (kernel.kind !== 'alive') {
+    throw new Error('START_PUBLIC_DAEMON: the managed Host MainPID is not the live kernel process')
+  }
+  const files = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
+  if (files.registryMode !== 0o600 || files.launchMode !== 0o600) {
+    throw new Error('START_PUBLIC_DAEMON: the managed Host material is not 0600')
+  }
+  if (files.registry.hostPid !== observation.mainPid
+    || files.registry.scopeId !== processScope.scopeId
+    || files.registry.buildId !== processScope.buildId) {
+    throw new Error('START_PUBLIC_DAEMON: the managed Host material does not name this run scope/build')
+  }
+  assertPublishedHostMatchesKernel(files.registry, 'START_PUBLIC_DAEMON native Host')
+  const identity = kernel.identity
+  const host = {
+    pid: observation.mainPid,
+    birth: serializeKernelIdentity(identity),
+    native: true,
+    instanceId: files.registry.instanceId,
+    scopeId: processScope.scopeId,
+    buildId: processScope.buildId,
+    origin: files.registry.origin,
+    protocol: files.registry.protocol,
+    bundleVersion: files.registry.bundleVersion,
+    dshVersion: files.registry.dshVersion,
+    schema: files.registry.schema,
+    pgid: identity.pgid,
+    sid: identity.sid,
+    ppidAtCapture: identity.ppid,
+    parentBirthAtCapture: null,
+    officialProfile: processEnvironmentValue(observation.mainPid, 'SPLIT_PROCESS_PROFILE') ?? null,
+    officialAnchor: processEnvironmentValue(observation.mainPid, 'SPLIT_PROCESS_DSH_ANCHOR') ?? null,
+    reservedProfile: 'pi-tui',
+    registryPath: files.registryPath,
+    launchPath: files.launchPath,
+    registeredAt: now(),
+    published: false,
+    winner: false,
+    settled: false,
+    reclaimed: false,
+    normalStop: false,
+    edge: 'native-manager-main-pid',
+  }
+  return { mode: 'warm', host }
+}
+
+/** The one native cold-start admission: the run-owned inactive unit may start. */
+async function assertNativePublicColdAdmission(label) {
+  await assertSceneHostSeatFree(`${label}: native cold Host seat`)
+  await assertClientSeatFree(scene.installation, processScope.scopeId, `${label}: native cold qualification seat`)
+  for (const name of ['instance.json', 'launch.json']) {
+    if (publicPathPresence(join(processScope.dir, name), `${label}: native cold material`) !== 'absent') {
+      throw new Error(`${label}: a native cold start found existing/unknown public Host material ${name}`)
+    }
+  }
+  if (publicHosts.some(host => host.reclaimed !== true)) {
+    throw new Error(`${label}: a native cold start found another registered public Host row`)
+  }
+  const liveHosts = livePublicHostPids()
+  if (liveHosts.length > 0) {
+    throw new Error(`${label}: a native cold start found a live Host for this scope: ${JSON.stringify(liveHosts)}`)
+  }
+  appendNote('native-public-cold-unit', {
+    unitName: nativeRuntime?.reservation?.unitName ?? null,
+    unitPath: nativeRuntime?.reservation?.unitPath ?? null,
+  })
+}
+
+/**
+ * The unexpected-detached-child guard: a native cold public start must be
+ * performed by the manager, never by a Client fallback. A real detached child
+ * is captured in the ledger and fails the start.
+ */
+function assertNoDetachedNativeFallback(handle, label) {
+  if (handle.client === undefined) return
+  const scan = scanPublicProcessTree(handle.client.pid, 'local-host.mjs', `${label} native fallback scan`, {
+    expectedEntry: publicInstalledEntry('local-host.mjs'),
+    receiptEntry: 'local-host.mjs',
+    profile: handle.profile,
+    parentPid: handle.client.pid,
+    parentBirth: handle.client.birth,
+    tty: { kind: 'detached' },
+    groupLeader: true,
+    forbidEnv: ['DSH_PI_TUI_BACKEND'],
+  })
+  if (scan.kind === 'found') {
+    registerPublicHostCandidate(scan.process, handle, 'unexpected-native-detached-child')
+    throw new Error(`${label}: the native public start spawned an unexpected detached Host child (PID ${String(scan.process.pid)})`)
+  }
+}
+
+/**
+ * Wait for the real manager to run this run's unit and publish the
+ * authenticated identity. The Host is never expected as a Client child and no
+ * detached `publicHosts` winner is written; the one authoritative fact is the
+ * manager's MainPID plus the fresh authenticated registry/kernel identity.
+ */
+async function waitForNativePublicHost(handle, label, timeoutMs = 180_000) {
+  const runtime = requireNativeRuntime(label)
+  const started = Date.now()
+  let lastState = 'not-observed'
+  let lastReason = null
+  for (;;) {
+    assertPublicAdmissionOpen(label)
+    assertNoDetachedNativeFallback(handle, label)
+    const inspection = await runtime.adapter.inspectManagedService(runtime.reservation)
+    const observation = classifyManagedInspection({
+      reservation: runtime.reservation,
+      history: { everObservedInstalled: runtime.record?.everObservedInstalled === true },
+      inspection,
+      kernel: inspection.mainPid === null ? null : nativeKernelFacts(inspection.mainPid),
+      verifiedAt: now(),
+    })
+    lastState = observation.state
+    lastReason = observation.reason
+    if (observation.state === 'managed-active' && observation.mainPid !== null) {
+      const kernel = readKernelProcess(observation.mainPid)
+      if (kernel.kind === 'alive') {
+        handle.host = {
+          pid: observation.mainPid,
+          birth: serializeKernelIdentity(kernel.identity),
+          native: true,
+          instanceId: undefined,
+          scopeId: processScope.scopeId,
+          buildId: processScope.buildId,
+          pgid: kernel.identity.pgid,
+          sid: kernel.identity.sid,
+          ppidAtCapture: kernel.identity.ppid,
+          parentBirthAtCapture: null,
+          officialProfile: processEnvironmentValue(observation.mainPid, 'SPLIT_PROCESS_PROFILE') ?? null,
+          officialAnchor: processEnvironmentValue(observation.mainPid, 'SPLIT_PROCESS_DSH_ANCHOR') ?? null,
+          reservedProfile: handle.profile,
+          registeredAt: now(),
+          published: false,
+          winner: false,
+          settled: false,
+          reclaimed: false,
+          normalStop: false,
+          edge: 'native-manager-main-pid',
+        }
+        return handle.host
+      }
+    }
+    const state = await withProcessNativeOperation('public-daemon-native-state', handle.launchId,
+      () => handle.terminal.state()).catch(() => undefined)
+    if (state !== undefined && state.exited !== null) {
+      throw new Error(`${label}: the public CLI exited before the managed Host became active (exit=${JSON.stringify(state.exited)})`)
+    }
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: the managed Host never became active within ${String(timeoutMs)}ms (${lastState}: ${String(lastReason)})`)
+    }
+    await sleep(50)
+  }
+}
+
+/**
+ * Bind the already-captured native Host row to the real published registry and
+ * authenticated identity, then re-prove the manager still runs that same PID.
+ */
+async function completeNativePublicHost(handle, label) {
+  const host = handle.host
+  if (host === undefined) throw new Error(`${label}: the native Host row was not bound before its material`)
+  const material = await waitForPublicHostRegistry(handle)
+  const authentication = await waitForPublicHostAuthentication(handle, material.registry, material.launch)
+  host.instanceId = material.registry.instanceId
+  host.origin = material.registry.origin
+  host.protocol = material.registry.protocol
+  host.bundleVersion = material.registry.bundleVersion
+  host.dshVersion = material.registry.dshVersion
+  host.schema = material.registry.schema
+  host.registryPath = material.registryPath
+  host.launchPath = material.launchPath
+  host.authenticatedAt = authentication.authenticatedAt
+  host.identity = authentication.identity
+  // Fold the authenticated Host into the ONE native record through the same
+  // status-derived identity path every later observation uses. This is also the
+  // durable fact an external probe reads at the managed-attached checkpoint.
+  const verified = await observeNativeService({ runStatus: true })
+  if (verified.observation.state !== 'managed-active'
+    || verified.observation.mainPid !== host.pid
+    || verified.observation.authenticatedHostReady !== true) {
+    throw new Error(`${label}: the manager observation does not match the authenticated native Host (${verified.observation.state}/${String(verified.observation.reason)})`)
+  }
+  appendNote('native-public-host-authenticated', {
+    launchId: handle.launchId,
+    hostPid: host.pid,
+    hostBirth: host.birth,
+    instanceId: host.instanceId,
+    unitName: verified.reservation.unitName,
+    mainPid: verified.observation.mainPid,
+  })
+  return { material, authentication, observation: verified.observation }
+}
+
+/**
+ * The warm native attach: the managed Host already exists, so the Client must
+ * reach a usable surface without starting a Host. A real Client/CLI exit is a
+ * product refusal result (the caller returns it as facts); an unexpected new
+ * detached child is a real failure.
+ */
+async function waitForNativeReuseSurfaceOrExit(handle, label, surface, timeoutMs = 180_000) {
+  const started = Date.now()
+  for (;;) {
+    assertPublicAdmissionOpen(label)
+    assertNoDetachedNativeFallback(handle, label)
+    const state = await withProcessNativeOperation('public-daemon-native-reuse-state', handle.launchId,
+      () => handle.terminal.state()).catch(() => undefined)
+    if (state !== undefined && state.exited !== null) {
+      const text = await withProcessNativeOperation('public-daemon-native-reuse-text', handle.launchId,
+        () => handle.terminal.text({ full: true })).catch(() => '')
+      return { kind: 'exit', exit: { code: state.exited, signal: state.exit_signal ?? null }, text }
+    }
+    const frame = await withProcessNativeOperation('public-daemon-native-reuse-frame', handle.launchId,
+      () => handle.terminal.text({ full: false })).catch(() => '')
+    if (surface === 'workspace') {
+      if (frame.includes('Choose workspace') || frame.includes('Sessions')) {
+        return { kind: 'surface', surface: { marker: 'workspace', typed: false, cleared: true, frame } }
+      }
+    } else if (publicComposerVisible(frame)) {
+      return { kind: 'surface', surface: await waitForPublicUsableSurface(handle, `${label} reused native surface`) }
+    }
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: the warm native Client neither reached a usable surface nor exited within ${String(timeoutMs)}ms; last=${JSON.stringify(frame.slice(-1200))}`)
+    }
+    await sleep(50)
+  }
+}
+
+/** The one external managed-attached kill checkpoint. */
+async function nativeAttachedCheckpoint(handle, label) {
+  if (nativeAttachedProbeDelivered) return
+  if (process.env.SPLIT_VITEST_PROCESS_PROBE_POINT !== 'managed-host-client-attached') return
+  nativeAttachedProbeDelivered = true
+  await processProbeHold('managed-host-client-attached', {
+    launchId: handle.launchId,
+    label,
+    cliPid: handle.cli?.pid ?? null,
+    cliBirth: handle.cli?.birth ?? null,
+    clientPid: handle.client?.pid ?? null,
+    clientBirth: handle.client?.birth ?? null,
+    hostPid: handle.host?.pid ?? null,
+    hostBirth: handle.host?.birth ?? null,
+    hostInstanceId: handle.host?.instanceId ?? null,
+    scopeId: processScope.scopeId,
+    unitName: nativeRuntime?.reservation?.unitName ?? null,
+    unitPath: nativeRuntime?.reservation?.unitPath ?? null,
+    registryPublished: true,
+    authenticated: true,
+    ackOutstanding: true,
+  })
+}
+
 async function startPublicLaunch(message, pair) {
   assertNoIndependentDaemonMode('START_PUBLIC_DAEMON')
   requireProcessScene('START_PUBLIC_DAEMON')
   assertLifecycleOpen('START_PUBLIC_DAEMON')
   requirePublicObservation('START_PUBLIC_DAEMON')
   const { label, profile, alias, cols, rows, surface, ownWorkspace } = assertPublicLaunchInputs(message)
+  const pathEnvironment = message.pathEnvironment
+  if (pathEnvironment !== undefined) {
+    if (pathEnvironment !== 'host' && pathEnvironment !== 'peer') {
+      throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON pathEnvironment must be host or peer')
+    }
+    if (!isNativeScene() || nativeProcessWorkloadMode !== 'host-default-environment' || nativeProcessWorkload === undefined) {
+      throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON pathEnvironment requires the native host-default-environment workload')
+    }
+  }
   if (processScope === undefined) throw new Error('START_PUBLIC_DAEMON: the process scope is not recorded')
   const sequence = ++publicLaunchSequence
   const launchDir = join(scene.workDir, 'public-launches', `${label}-${String(sequence)}`)
@@ -13402,8 +13866,14 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
     program = scene.installation.dshInvocation[0]
     argv = [...scene.installation.dshInvocation.slice(1), ...built.argv]
   }
+  const pathEnv = pathEnvironment === 'host'
+    ? (backend === 'direct' ? nativeProcessWorkload.directEnvironment : nativeProcessWorkload.detachedEnvironment)
+    : pathEnvironment === 'peer'
+      ? nativeProcessWorkload.peerClientEnvironment
+      : {}
   const env = {
     ...scene.installation.env,
+    ...pathEnv,
     ...(backend === undefined ? {} : { DSH_PI_TUI_BACKEND: backend }),
     ...(loaderDumpPath === undefined ? {} : { M62A_LOADER_DUMP: loaderDumpPath }),
     ...(herdr === undefined ? {} : herdr.env),
@@ -13421,14 +13891,31 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
   handle.loaderDumpPath = loaderDumpPath
   handle.herdr = herdr
   syncPublicLaunchReceipt()
-    const cold = !publicHosts.some(host => host.winner === true && host.reclaimed !== true)
-      && !publicLaunches.some(candidate => candidate.host !== undefined && candidate.host.reclaimed !== true)
+    // The native route is a real manager fact, never inferred from the Scene
+    // intent: a live detached Host wins, then a managed-active attach, then a
+    // cold start through this run's installed inactive unit.
+    const nativeRoute = isNativeScene() && nativeRuntime?.reservation !== undefined
+      ? await probeNativePublicRoute()
+      : { mode: undefined }
     let warmHost
-    if (cold) {
-      if (pair === undefined) await assertPublicColdStartOwnership(label, profileName)
+    let nativeStart
+    if (nativeRoute.mode === 'warm') {
+      if (pair !== undefined) throw new Error(`${label}: a cold-pair launch found a live managed Host`)
+      warmHost = nativeRoute.host
+      nativeStart = 'warm'
+    } else if (nativeRoute.mode === 'cold') {
+      if (pair !== undefined) throw new Error(`${label}: a cold-pair launch cannot start through a managed unit`)
+      nativeStart = 'cold'
+      await assertNativePublicColdAdmission(label)
     } else {
-      if (pair !== undefined) throw new Error(`${label}: a cold-pair launch found a warm/live public Host`)
-      warmHost = await findWarmPublicHost(label)
+      const cold = !publicHosts.some(host => host.winner === true && host.reclaimed !== true)
+        && !publicLaunches.some(candidate => candidate.host !== undefined && candidate.host.reclaimed !== true)
+      if (cold) {
+        if (pair === undefined) await assertPublicColdStartOwnership(label, profileName)
+      } else {
+        if (pair !== undefined) throw new Error(`${label}: a cold-pair launch found a warm/live public Host`)
+        warmHost = await findWarmPublicHost(label)
+      }
     }
     handle.pair = pair
     assertPublicAdmissionOpen(`${label} public startup after discovery`)
@@ -13575,6 +14062,31 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
       clientBirth: handle.client.birth,
     })
     writeReceipt({})
+    if (nativeStart !== undefined) {
+      if (nativeStart === 'warm') {
+        handle.host = warmHost
+        const outcome = await waitForNativeReuseSurfaceOrExit(handle, label, surface)
+        if (outcome.kind === 'exit') return finishPublicRefusal(handle, outcome)
+        handle.surfaceProbe = outcome.surface
+        await completeNativePublicHost(handle, label)
+        handle.readyAt = now()
+        syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_READY' })
+        await nativeAttachedCheckpoint(handle, label)
+        return publicLaunchReturnFacts(handle)
+      }
+      // Cold native start: the manager runs the installed inactive unit. The
+      // Host is proved by both the manager MainPID and the fresh authenticated
+      // registry/kernel identity, never by a detached Client child.
+      await waitForNativePublicHost(handle, label)
+      await completeNativePublicHost(handle, label)
+      handle.surfaceProbe = surface === 'workspace'
+        ? await waitForPublicWorkspaceSurface(handle, `${label} native managed workspace surface`)
+        : await waitForPublicUsableSurface(handle, `${label} native managed surface`)
+      handle.readyAt = now()
+      syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_READY' })
+      await nativeAttachedCheckpoint(handle, label)
+      return publicLaunchReturnFacts(handle)
+    }
     const reusable = warmHost
     let hostChild
     let reusedSurface
@@ -14185,6 +14697,158 @@ export function apply(ctx, config) {
   ].join('\n')
   atomicReplaceFile(patchPath, Buffer.from(patch), 0o600, 'independent daemon held-work profile patch')
   return { fixturePath, proofPath, markerPath, sessionId }
+}
+
+/**
+ * The fixed harmless raw-shell control the real system shell runs without any
+ * Host bootstrap. The probe names and markers are the existing PATH workload's
+ * public fixture contract; this PR reuses them, never renames them.
+ */
+const HOST_PATH_RAW_SHELL_CONTROL = [
+  'for p in dsh-pr1-user-probe dsh-pr1-mise-probe dsh-pr1-cargo-probe dsh-pr1-pnpm-probe dsh-pr1-client-only-probe; do',
+  'if command -v "$p" >/dev/null 2>&1; then printf "PR1_RAW_PRESENT=%s\\n" "$p"; else printf "PR1_ABSENT=%s\\n" "$p"; fi;',
+  'done;',
+  'dsh-pr1-shadow-probe;',
+  'printf "PR1_RAW_SHELL=%s\\n" "${DSH_SHELL:-unset}"',
+].join(' ')
+
+/** One run-owned executable probe under the synthetic HOME/work root. */
+function writeHostPathProbe(path, line) {
+  writeFileSync(path, `#!/bin/sh\nprintf '%s\\n' '${line}'\n`, { mode: 0o700 })
+  chmodSync(path, 0o700)
+}
+
+/**
+ * The legacy PATH probe layout: default user/shims directories under one
+ * synthetic HOME plus an explicit directory that shadows one same-name probe
+ * and a Client-only directory the Host must never discover.
+ */
+function createHostPathProbes(root, hostHome, nonce) {
+  const localBin = join(hostHome, '.local', 'bin')
+  const miseShims = join(hostHome, '.local', 'share', 'mise', 'shims')
+  const cargoBin = join(hostHome, '.cargo', 'bin')
+  const pnpmDir = join(hostHome, '.local', 'share', 'pnpm')
+  const explicitBin = join(root, 'explicit bin')
+  const clientOnlyBin = join(root, 'client-only bin')
+  for (const dir of [localBin, miseShims, cargoBin, pnpmDir, explicitBin, clientOnlyBin]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+  }
+  writeHostPathProbe(join(localBin, 'dsh-pr1-user-probe'), `PR1_USER=default:${nonce}`)
+  writeHostPathProbe(join(miseShims, 'dsh-pr1-mise-probe'), `PR1_MISE=${nonce}`)
+  writeHostPathProbe(join(cargoBin, 'dsh-pr1-cargo-probe'), `PR1_CARGO=${nonce}`)
+  writeHostPathProbe(join(pnpmDir, 'dsh-pr1-pnpm-probe'), `PR1_PNPM=${nonce}`)
+  writeHostPathProbe(join(localBin, 'dsh-pr1-shadow-probe'), `PR1_SHADOW=DEFAULT_SHADOWED:${nonce}`)
+  writeHostPathProbe(join(explicitBin, 'dsh-pr1-shadow-probe'), `PR1_SHADOW=EXPLICIT_FIRST:${nonce}`)
+  writeHostPathProbe(join(clientOnlyBin, 'dsh-pr1-client-only-probe'), `PR1_CLIENT_ONLY=${nonce}`)
+  return { localBin, miseShims, cargoBin, pnpmDir, explicitBin, clientOnlyBin }
+}
+
+/** Merge the run-owned C1 workload rows into the disposable Profile patch. */
+function mountHostPathWorkRows(installation, patchPath) {
+  const userPatch = join(installation.profileDir, 'cordis.patch.yml')
+  const existing = existsSync(userPatch) ? (parseYaml(readFileSync(userPatch, 'utf8')) ?? []) : []
+  const rows = parseYaml(readFileSync(patchPath, 'utf8'))
+  if (!Array.isArray(existing) || !Array.isArray(rows)) {
+    throw new Error('the PATH workload Profile patch or its C1 rows are not a YAML array')
+  }
+  atomicReplaceFile(userPatch, Buffer.from(stringifyYaml([...existing, ...rows])), 0o600,
+    'host-default-environment profile patch')
+}
+
+/**
+ * The Worker-facing workload facts. Supervisor-internal launch environments and
+ * private path construction inputs stay in the Supervisor process.
+ */
+function nativeProcessWorkerWorkload(workload) {
+  if (workload === undefined) return undefined
+  if (workload.mode === 'held-work') return workload
+  return {
+    mode: workload.mode,
+    nonce: workload.nonce,
+    sentinel: workload.sentinel,
+    hostHome: workload.hostHome,
+    hostWorkRoot: workload.hostWorkRoot,
+    explicitBin: workload.explicitBin,
+    rawEnvironment: workload.rawEnvironment,
+    managedEnvironment: workload.managedEnvironment,
+    markers: workload.markers,
+    probeCommands: workload.probeCommands,
+    rawShellControl: workload.rawShellControl,
+  }
+}
+
+/**
+ * Prepare the REAL PATH workload for ONE native Process Scene: the legacy C1
+ * scenario (fixed per-Session foreground/background/subprocess markers) plus
+ * the private synthetic HOME, explicit/client-only probe bins and work roots.
+ * The Supervisor owns these inputs; the Worker selects only the fixed
+ * `host`/`peer` environment and never supplies a path or variable.
+ */
+function prepareHostDefaultEnvironmentWorkload(root, installation) {
+  const nonce = randomUUID().slice(0, 10)
+  const sentinel = `pr1-fake-api-key-${nonce}`
+  const hostHome = join(root, 'pr1-host-home')
+  const clientHomeB = join(root, 'pr1-client-home-b')
+  const hostWorkRoot = join(root, 'pr1-host-work')
+  const directWorkRoot = join(root, 'pr1-direct-work')
+  for (const dir of [hostHome, clientHomeB, hostWorkRoot, directWorkRoot]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+  }
+  const probes = createHostPathProbes(root, hostHome, nonce)
+  const fixture = writeC1WorkFixture(installation.profileDir, root)
+  mountHostPathWorkRows(installation, fixture.patchPath)
+  const rawEnvironment = { HOME: hostHome, PATH: `${probes.explicitBin}:/usr/bin:/bin` }
+  const detachedEnvironment = {
+    ...rawEnvironment,
+    C1_SCENARIO: 'host-default-environment',
+    C1_WORK_ROOT: hostWorkRoot,
+    PR1_API_KEY: sentinel,
+  }
+  const directEnvironment = { ...detachedEnvironment, C1_WORK_ROOT: directWorkRoot }
+  const peerClientEnvironment = { HOME: clientHomeB, PATH: `${probes.clientOnlyBin}:/usr/bin:/bin` }
+  // Every tool override is pinned at the run-owned service boundary, so a
+  // manager environment cannot change which candidate this Scene exercises.
+  const managedEnvironment = {
+    ...detachedEnvironment,
+    XDG_DATA_HOME: join(hostHome, '.local', 'share'),
+    MISE_SHIMS_DIR: probes.miseShims,
+    CARGO_HOME: join(hostHome, '.cargo'),
+    PNPM_HOME: probes.pnpmDir,
+  }
+  return {
+    mode: 'host-default-environment',
+    nonce,
+    sentinel,
+    hostHome,
+    clientHomeB,
+    hostWorkRoot,
+    directWorkRoot,
+    explicitBin: probes.explicitBin,
+    clientOnlyBin: probes.clientOnlyBin,
+    rawEnvironment,
+    detachedEnvironment,
+    directEnvironment,
+    peerClientEnvironment,
+    managedEnvironment,
+    markers: {
+      user: `PR1_USER=default:${nonce}`,
+      mise: `PR1_MISE=${nonce}`,
+      cargo: `PR1_CARGO=${nonce}`,
+      pnpm: `PR1_PNPM=${nonce}`,
+      explicitShadow: `PR1_SHADOW=EXPLICIT_FIRST:${nonce}`,
+    },
+    probeCommands: {
+      user: 'dsh-pr1-user-probe',
+      mise: 'dsh-pr1-mise-probe',
+      cargo: 'dsh-pr1-cargo-probe',
+      pnpm: 'dsh-pr1-pnpm-probe',
+      shadow: 'dsh-pr1-shadow-probe',
+      clientOnly: 'dsh-pr1-client-only-probe',
+    },
+    rawShellControl: HOST_PATH_RAW_SHELL_CONTROL,
+  }
 }
 
 /** The receipt projection of the headless producers and their admin hold. */
@@ -15560,6 +16224,19 @@ async function handlePublicDaemonStop(message) {
   }
   const host = handle.host
   if (host === undefined) throw new Error('PUBLIC_DAEMON_STOP: this public launch owns no Host')
+  // This route stops ONE independent Host. In a native Scene it is admitted only
+  // while the run-owned service definition is either absent or a strictly owned
+  // inactive definition with no MainPID: a managed Host is stopped through the
+  // official daemon CLI, never through the detached-host route.
+  if (isNativeScene() && nativeRuntime?.reservation !== undefined) {
+    const verified = await observeNativeService({ runStatus: false })
+    const state = verified.observation.state
+    const detachedPrecondition = state === 'reserved-but-absent'
+      || (state === 'installed-inactive' && verified.observation.mainPid === null)
+    if (!detachedPrecondition) {
+      throw new Error(`PUBLIC_DAEMON_STOP: the native managed service is not a detached-Host precondition (${state})`)
+    }
+  }
   if (host.published !== true || host.winner !== true) {
     throw new Error('PUBLIC_DAEMON_STOP: this Host is not the unique published/authenticated winner')
   }
@@ -16081,6 +16758,23 @@ async function reconcilePublicLateProducers(handle, reason) {
     }
   }
   const knownHosts = new Set(publicHosts.map(host => `${String(host.pid)}:${host.birth}`))
+  // A native Scene's manager-owned Host is legitimately NOT a detached
+  // `publicHosts` row. Only THIS Scene's recorded authenticated managed Host
+  // identities and the current manager MainPID are exempt; any other live
+  // public Host is still an uncaptured producer.
+  if (isNativeScene()) {
+    for (const identity of nativeRuntime?.record?.hostIdentities ?? []) {
+      knownHosts.add(`${String(identity.pid)}:${identity.kernelIdentity}`)
+    }
+    if (handle.host?.native === true) knownHosts.add(`${String(handle.host.pid)}:${handle.host.birth}`)
+    const managedMainPid = nativeRuntime?.record?.observed?.mainPid
+    if (Number.isInteger(managedMainPid)) {
+      const kernel = nativeCliKernelFacts(managedMainPid)
+      if (kernel.status === 'alive' && typeof kernel.birth === 'string') {
+        knownHosts.add(`${String(managedMainPid)}:${kernel.birth}`)
+      }
+    }
+  }
   const uncaptured = livePublicHostPids()
     .filter(host => !knownHosts.has(`${String(host.pid)}:${host.birth}`))
   if (uncaptured.length > 0) {

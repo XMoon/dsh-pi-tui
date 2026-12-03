@@ -898,7 +898,9 @@ test('resumes a durable public Session through --session and -c without another 
       surface: 'workspace',
     })
     launches.push(browserTarget)
-    await waitForFrame(browserTarget, 'Workspace & dates', 'the Session Browser painted the workspace result')
+    // The current Session Browser paints interactive results with this footer;
+    // the retired internal "Workspace & dates" panel title is not a contract.
+    await waitForFrame(browserTarget, 'Results [Enter]', 'the Session Browser painted interactive results')
     await browserTarget.press('Enter')
     await waitForFrame(browserTarget, 'Open [Enter]', 'the Session Browser selected the exact result')
     await browserTarget.press('Enter')
