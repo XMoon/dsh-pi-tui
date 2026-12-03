@@ -5803,7 +5803,7 @@ async function handleStartHost(message) {
       'scenario', 'browser', 'crashSignal', 'shellCompletionLocality', 'holdTool', 'holdChild',
       'questionEligibility', 'timedQuestion', 'cancelAgent', 'imageProbe', 'imageSha256',
       'commandCancel', 'reasoningEffort', 'webUi', 'webFault', 'enableSessionSearch',
-      'extensionFixtures', 'herdr', 'extraEnv',
+      'extensionFixtures', 'herdr', 'acpMutationBarrier', 'extraEnv',
     ].filter(name => message[name] !== undefined)
     if (conflicting.length > 0) {
       throw new Error(`INPUT_UNQUALIFIED: START_HOST daemonUiControl excludes other startup options (${conflicting.join(', ')})`)
