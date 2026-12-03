@@ -19,7 +19,7 @@ import { symbols } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createDirectTspFixture, directSettle, waitFor, waitForInputDelivery, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
 import { SessionOperationBarrier } from '../../src/app/session/operation-barrier.ts'
-import { pickerNode, pickerProps, sendAction, sendActivate, sendSelect, wireNodes } from '../support/tsp-picker-wire.ts'
+import { pickerNode, pickerProps, sendAction, sendActivate, sendSelect, surfaceNodes, wireNodes } from '../support/tsp-picker-wire.ts'
 
 // ── wire helpers ────────────────────────────────────────────────────────────
 
@@ -615,6 +615,154 @@ test('/copy reports the shared policy failure when BOTH legs fail', async (t) =>
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
+    await fixture.settle()
+  }
+})
+
+test('native transcript copy emits each current message\'s authoritative text without submitting the draft', async (t) => {
+  // The shared policy attempts the native/platform helper on macOS and Windows
+  // UNCONDITIONALLY (pbcopy/clip), so driving the real copy for both native
+  // actions on those platforms would write the synthetic text into the
+  // developer's clipboard: the case is skipped there instead.
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    t.skip('the native clipboard helper is attempted unconditionally on this platform')
+    return
+  }
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+  const userText = '用户  🧪 copy-source'
+  const answerText = '回答  🧪\n第二行'
+  const fixture = await createDirectTspFixture(life, {
+    deltas: [answerText],
+    tuiConfig: { displayPreset: 'full' },
+  })
+  const writes: Array<{
+    readonly sessionId: string
+    readonly outcome: { readonly kind: string }
+    readonly sessionEvents: () => readonly { readonly type: string; readonly data?: unknown }[]
+  }> = []
+  const recorder = fixture.recordPrompts(call => {
+    writes.push({ sessionId: call.sessionId, outcome: call.outcome, sessionEvents: call.sessionEvents })
+  })
+  const clipboardEnvKeys = ['TMUX', 'DISPLAY', 'WAYLAND_DISPLAY'] as const
+  const savedClipboardEnv = clipboardEnvKeys.map(key => [key, process.env[key]] as const)
+  const encoded = (text: string): string => Buffer.from(text, 'utf8').toString('base64')
+  const payloadsAfter = (offset: number): string[] =>
+    [...fixture.pane.output.text().slice(offset).matchAll(/\x1b\]52;c;([A-Za-z0-9+/=]*)\x07/g)]
+      .map(match => match[1]!)
+  const textOfBlocks = (content: unknown): string => {
+    if (!Array.isArray(content)) return ''
+    return content.map(block => block !== null && typeof block === 'object'
+      && (block as { readonly type?: unknown }).type === 'text'
+      ? String((block as { readonly text?: unknown }).text ?? '')
+      : '').join('')
+  }
+  /** The ONE active inline surface and its current committed transcript nodes. */
+  const currentCopyNodes = (): {
+    readonly sf: string
+    readonly user: { readonly id: string }
+    readonly assistant: { readonly id: string }
+  } => {
+    const closed = new Set(fixture.pane.closedSurfaceIds())
+    const active = fixture.pane.openSurfaces().filter(surface => !closed.has(surface.id) && surface.mode === 'inline')
+    assert.equal(active.length, 1, 'exactly one active inline surface owns the transcript')
+    const sf = active[0]!.id
+    const nodes = surfaceNodes(fixture.pane, sf)
+    const users = nodes.filter(node => node.k === 'message' && node.p['role'] === 'dsh.transcript.user'
+      && Array.isArray(node.p['actions']) && node.p['actions'].some(action => action !== null && typeof action === 'object'
+        && (action as { readonly act?: unknown }).act === 'dsh-transcript-copy'))
+    const buttons = nodes.filter(node => node.k === 'button' && node.p['role'] === 'dsh.transcript.copy'
+      && (node.p['actions'] as { readonly click?: unknown } | undefined)?.click === 'dsh-transcript-copy')
+    assert.equal(users.length, 1, 'the current Main carries ONE native User Copy action')
+    assert.equal(buttons.length, 1, 'the current Main carries ONE native Assistant Copy button')
+    return { sf, user: users[0]!, assistant: buttons[0]! }
+  }
+  try {
+    await waitForInputDelivery(fixture.pane)
+    const sessionId = await seedTurn(fixture, userText)
+    // The settled writer record is the REAL Host-accepted submission; its own
+    // session reads the durable log so the business baseline is authoritative.
+    await waitFor('the turn terminal boundary in the settled writer record', () => {
+      const record = writes[0]
+      return record !== undefined && record.sessionEvents().some(event => event.type === 'turn/end')
+    }, 25_000)
+    assert.equal(writes.length, 1, 'the prompt produced exactly ONE settled writer record')
+    assert.equal(writes[0]!.sessionId, sessionId, 'the settled write belongs to the turn\'s Session')
+    assert.equal(writes[0]!.outcome.kind, 'committed', 'the Host committed the prompt')
+    assert.equal(fixture.modelCalls(), 1, 'the turn ran exactly one model call')
+    const events = writes[0]!.sessionEvents()
+    const userMessages = events.filter(event => event.type === 'user/message')
+    const assistantMessages = events.filter(event => event.type === 'assistant/message')
+    const turnEnds = events.filter(event => event.type === 'turn/end')
+    assert.equal(userMessages.length, 1, 'one durable user/message')
+    assert.equal(assistantMessages.length, 1, 'one durable assistant/message')
+    assert.equal(turnEnds.length, 1, 'one durable turn/end')
+    const userEvent = userMessages[0] as { readonly data?: { readonly content?: unknown } }
+    const assistantEvent = assistantMessages[0] as {
+      readonly data?: { readonly message?: { readonly content?: unknown } }
+    }
+    // The durable text blocks are their own authority: the expected payload is
+    // never derived from the production copy projection.
+    assert.equal(textOfBlocks(userEvent.data?.content), userText,
+      'the durable User text is the exact gesture text')
+    assert.equal(textOfBlocks(assistantEvent.data?.message?.content), answerText,
+      'the durable Assistant text is the exact scripted answer')
+    assert.equal(composerText(fixture), '', 'the accepted prompt cleared the composer')
+
+    const draft = 'draft  keep'
+    fixture.pane.input.type(draft)
+    await waitFor('the composer to hold the unsubmitted draft', () => composerText(fixture) === draft)
+    // Native helper gates closed for this gesture: only the real OSC 52 leg may
+    // run, and no synthetic text can reach a real tmux buffer or clipboard.
+    for (const key of clipboardEnvKeys) delete process.env[key]
+    const firstCopy = currentCopyNodes()
+    const outputStart = fixture.pane.output.text().length
+    const userNoticeBefore = lastNoticeSeq(fixture)
+    fixture.pane.event({ ev: 'action', sf: firstCopy.sf, id: firstCopy.user.id, act: 'dsh-transcript-copy' })
+    await waitFor('the User copy success notice', () =>
+      lastNoticeSeq(fixture) > userNoticeBefore
+      && dockNotices(fixture).some(text => text.includes('Copied message')), 25_000)
+    assert.deepEqual(payloadsAfter(outputStart), [encoded(userText)],
+      'the User action emitted exactly ONE OSC52 payload of its own authoritative text')
+    assert.equal(composerText(fixture), draft, 'the User copy did not submit or clear the draft')
+
+    const assistantCopy = currentCopyNodes()
+    const assistantNoticeBefore = lastNoticeSeq(fixture)
+    const assistantOutputStart = fixture.pane.output.text().length
+    fixture.pane.event({ ev: 'action', sf: assistantCopy.sf, id: assistantCopy.assistant.id, act: 'dsh-transcript-copy' })
+    await waitFor('the Assistant copy success notice', () =>
+      lastNoticeSeq(fixture) > assistantNoticeBefore
+      && dockNotices(fixture).some(text => text.includes('Copied message')), 25_000)
+    assert.deepEqual(payloadsAfter(assistantOutputStart), [encoded(answerText)],
+      'the Assistant action emitted exactly ONE OSC52 payload of its own authoritative text')
+
+    // Both gestures together: exactly two complete payloads, in gesture order,
+    // with no failure settlement and no extra copy.
+    assert.deepEqual(payloadsAfter(outputStart), [encoded(userText), encoded(answerText)],
+      'two native Copy actions produce exactly their two authoritative payloads')
+    assert.deepEqual(dockNotices(fixture).filter(text => text.includes('Failed to copy message')), [],
+      'neither copy reported a failed settlement')
+    assert.equal(writes.length, 1, 'neither copy gesture ran a prompt write')
+    assert.equal(fixture.modelCalls(), 1, 'neither copy gesture started a model turn')
+
+    // The same SDK input route is still alive after both raw OSC52 writes: one
+    // ASCII character reaches the mounted composer without being submitted.
+    fixture.pane.input.type('!')
+    await waitFor('the composer to accept a later character', () => composerText(fixture) === `${draft}!`)
+    const eventsAfter = writes[0]!.sessionEvents()
+    const countOf = (type: string): number => eventsAfter.filter(event => event.type === type).length
+    assert.equal(countOf('user/message'), userMessages.length, 'no copy or later character added a durable user message')
+    assert.equal(countOf('assistant/message'), assistantMessages.length, 'no copy or later character added a durable assistant message')
+    assert.equal(countOf('turn/end'), turnEnds.length, 'no copy or later character added a turn boundary')
+    assert.deepEqual((await sessionHeaders(fixture)).map(row => row.id), [sessionId],
+      'the copy gestures and the later character created no Session')
+    assert.deepEqual(payloadsAfter(outputStart), [encoded(userText), encoded(answerText)],
+      'the later character wrote no clipboard payload')
+  } finally {
+    for (const [key, value] of savedClipboardEnv) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    recorder.detach()
     await fixture.settle()
   }
 })
