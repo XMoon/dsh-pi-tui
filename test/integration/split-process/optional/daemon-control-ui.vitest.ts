@@ -57,7 +57,9 @@ function escapeRegExp(value: string): string {
 }
 
 function selected(frame: string, label: string): boolean {
-  return new RegExp(`^\\s*> ${escapeRegExp(label)}(?:\\s|$)`, 'mu').test(frame)
+  // A selected row/candidate/option lives in its own column or overlay box:
+  // its cursor is NOT necessarily the first non-space cell of the line.
+  return new RegExp(`^.*> ${escapeRegExp(label)}(?:\\s|$)`, 'mu').test(frame)
 }
 
 function clientDirectories(scene: SplitProcessScene, label: string): { cwd: string; home: string } {
