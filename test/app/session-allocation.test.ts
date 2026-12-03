@@ -75,7 +75,8 @@ async function startHelper(life: TestLifecycle): Promise<HelperProcess> {
 function corruptedBirth(identity: KernelProcessIdentity): KernelProcessIdentity {
   if (identity.platform === 'linux') return { ...identity, startTicks: '18446744073709551615' }
   if (identity.platform === 'darwin') return { ...identity, startSec: identity.startSec + 1 }
-  return identity
+  const filetime = BigInt(identity.creationFiletime)
+  return { ...identity, creationFiletime: (filetime > 0n ? filetime - 1n : filetime + 1n).toString() }
 }
 
 /** The same real birth with a CLAIMED foreign parent (the wire fields the Host
