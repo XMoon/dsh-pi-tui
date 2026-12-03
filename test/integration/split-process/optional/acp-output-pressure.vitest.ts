@@ -412,8 +412,6 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
     await victim.view.connection.closed.catch(() => undefined)
     const victimOutcome = await victimStart.pending
     expect(victimOutcome.ok, 'the stopped reader never gets a fabricated success stop').toBe(false)
-    await victim.view.close().catch(() => undefined)
-    await victim.carrier.close().catch(() => undefined)
     await scene.waitForSessionEvent(sessionV, victimStart.start, event => event.type === 'turn/end'
       && event.data?.turn === victimStart.turn, 'slow reader original turn terminal')
     const vRecovery = await openView(scene, host, 'acp-pressure-v-recovery')
