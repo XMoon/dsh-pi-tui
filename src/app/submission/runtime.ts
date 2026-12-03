@@ -324,51 +324,54 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
   const withWriter = <T>(scope: LiveSessionScope, task: () => Promise<T> | T): Promise<T> =>
     surface.withWriter(scope, task)
 
-  /** Restore the submission and settle its gesture as stale (the ORIGINAL branch). */
-  const settleStaleSubmission = (submission: PromptSubmission, attempt?: PromptAttemptSettlement): void => {
-    // PR3-B §7.3 (F2): a STALE restore may be suppressed — ONLY when the
-    // owner the submission pinned was genuinely replaced AND the renderer
-    // drops drafts at committed switches (the implementation decides). The
-    // notice then reflects the REAL restore outcome, never a fabricated
-    // "cleared by the switch" for a same-owner invalidation.
-    // PR2: a HELD submission's draft never left the live editor — the restore
-    // is a no-op (merging would duplicate the text), and the notice reflects
-    // that the original draft is still the editable document.
+  type SubmissionRefusalOutcome = 'held' | 'delayed-dropped' | 'delayed' | 'merged-verbatim' | 'merged' | 'dropped'
+
+  /** ONE owner-aware refusal settlement for the stale and archive classes:
+   *  the exact-hold/restore/ack/attempt branches are shared; only the ack
+   *  reason and the truthful notice differ. */
+  const settleRefusedSubmission = (
+    submission: PromptSubmission,
+    attempt: PromptAttemptSettlement | undefined,
+    ackReason: string,
+    noticeFor: (outcome: SubmissionRefusalOutcome) => string,
+  ): void => {
     if (surface.ownsComposerHold?.(submission.requestId) === true) {
       surface.settleLocalSubmission(submission.requestId)
-      surface.settleSubmitAck('submit stale', { token: submission.ackToken, terminal: true })
-      surface.notify('the session changed while sending — the draft was kept in the editor', 'error')
-      // F5: the stale attempt MUST reach an explicit terminal state — the
-      // exact owner/generation policy above decided the restore, never this
-      // settlement's release right.
+      surface.settleSubmitAck(ackReason, { token: submission.ackToken, terminal: true })
+      surface.notify(noticeFor('held'), 'error')
       attempt?.rejected()
       return
     }
     if (surface.composerHoldActive?.() === true) {
-      // F3/R6-1A: ANOTHER attempt owns the editor. This IS the stale-restore
-      // class, so it goes through the SAME stale-policy authority with the
-      // ORIGINATING subject — never the plain restore (which would queue the
-      // receiver's current owner and could reseed a successor's document on a
-      // switch-dropping renderer).
       const restored = surface.restoreStaleDraftIntoEditor(submission.text, submission.staleSubject, submission.requestId)
       surface.settleLocalSubmission(submission.requestId)
-      surface.settleSubmitAck('submit stale', { token: submission.ackToken, terminal: true })
-      surface.notify(restored === 'dropped'
-        ? STALE_DROPPED_NOTICE
-        : 'the session changed while sending — the draft will be restored after the current send settles', 'error')
-      // F5: settle THIS attempt; the exact-hold hook cannot release another
-      // attempt's composer hold.
+      surface.settleSubmitAck(ackReason, { token: submission.ackToken, terminal: true })
+      surface.notify(restored === 'dropped' ? noticeFor('delayed-dropped') : noticeFor('delayed'), 'error')
       attempt?.rejected()
       return
     }
     const restored = surface.restoreStaleDraftIntoEditor(submission.text, submission.staleSubject, submission.requestId)
     surface.settleLocalSubmission(submission.requestId)
-    surface.settleSubmitAck('submit stale', { token: submission.ackToken, terminal: true })
-    surface.notify(restored === 'merged-verbatim' ? STALE_NOTICE
-      : restored === 'merged' ? STALE_MERGED_NOTICE
-        : STALE_DROPPED_NOTICE, 'error')
-    // F5: explicit terminal state — the attempt must never stay 'sending'.
+    surface.settleSubmitAck(ackReason, { token: submission.ackToken, terminal: true })
+    surface.notify(
+      restored === 'merged-verbatim' ? noticeFor('merged-verbatim')
+        : restored === 'merged' ? noticeFor('merged')
+          : noticeFor('dropped'),
+      'error',
+    )
     attempt?.rejected()
+  }
+
+  /** Restore the submission and settle its gesture as stale (the ORIGINAL branch). */
+  const settleStaleSubmission = (submission: PromptSubmission, attempt?: PromptAttemptSettlement): void => {
+    settleRefusedSubmission(submission, attempt, 'submit stale', outcome => {
+      if (outcome === 'held') return 'the session changed while sending — the draft was kept in the editor'
+      if (outcome === 'delayed-dropped') return STALE_DROPPED_NOTICE
+      if (outcome === 'delayed') return 'the session changed while sending — the draft will be restored after the current send settles'
+      if (outcome === 'merged-verbatim') return STALE_NOTICE
+      if (outcome === 'merged') return STALE_MERGED_NOTICE
+      return STALE_DROPPED_NOTICE
+    })
   }
 
   /**
@@ -381,32 +384,13 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
     attempt: PromptAttemptSettlement | undefined,
     notice: string,
   ): void => {
-    if (surface.ownsComposerHold?.(submission.requestId) === true) {
-      surface.settleLocalSubmission(submission.requestId)
-      surface.settleSubmitAck('submit refused by archive admission', { token: submission.ackToken, terminal: true })
-      surface.notify(`${notice} — the draft was kept in the editor`, 'error')
-      attempt?.rejected()
-      return
-    }
-    if (surface.composerHoldActive?.() === true) {
-      const restored = surface.restoreStaleDraftIntoEditor(submission.text, submission.staleSubject, submission.requestId)
-      surface.settleLocalSubmission(submission.requestId)
-      surface.settleSubmitAck('submit refused by archive admission', { token: submission.ackToken, terminal: true })
-      surface.notify(restored === 'dropped'
-        ? `${notice} — the draft could not be restored`
-        : `${notice} — the draft will be restored after the current send settles`, 'error')
-      attempt?.rejected()
-      return
-    }
-    const restored = surface.restoreStaleDraftIntoEditor(submission.text, submission.staleSubject, submission.requestId)
-    surface.settleLocalSubmission(submission.requestId)
-    surface.settleSubmitAck('submit refused by archive admission', { token: submission.ackToken, terminal: true })
-    surface.notify(restored === 'dropped'
-      ? `${notice} — the draft could not be restored`
-      : restored === 'merged'
-        ? `${notice} — the draft was appended to the editor`
-        : notice, 'error')
-    attempt?.rejected()
+    settleRefusedSubmission(submission, attempt, 'submit refused by archive admission', outcome => {
+      if (outcome === 'held') return `${notice} — the draft was kept in the editor`
+      if (outcome === 'delayed-dropped' || outcome === 'dropped') return `${notice} — the draft could not be restored`
+      if (outcome === 'delayed') return `${notice} — the draft will be restored after the current send settles`
+      if (outcome === 'merged') return `${notice} — the draft was appended to the editor`
+      return notice
+    })
   }
 
   /** PR2/F3: the owner-aware restore used by every runtime site. */
