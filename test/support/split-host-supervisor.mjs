@@ -11809,7 +11809,14 @@ async function handleObserveUiStoppedHost(message) {
   }
   host.uiStoppedFacts = facts
   host.uiStoppedActor = actor.clientId
-  actor.hostStopObserved = true
+  // The observed terminal is a per-HOST fact: every Client that was attached
+  // to THIS Host (the normal actor and the unsolicited sibling) may now close
+  // under its own declared terminal. The sibling never performed the stop; it
+  // observed the same old Host terminal, so this does not relax its own
+  // failure/owner checks.
+  for (const client of processClients) {
+    if (client.hostId === host.hostId) client.hostStopObserved = true
+  }
   syncHostReceipt({ phase: 'UI_STOPPED_HOST_OBSERVED' })
   return facts
 }
