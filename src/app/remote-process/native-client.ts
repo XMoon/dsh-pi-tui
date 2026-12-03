@@ -5,7 +5,7 @@ import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
-import type { JobListFrame } from '@deepseek-ai/dsh-api-job-controller/types'
+import type { JobFollowFrame, JobListFrame } from '@deepseek-ai/dsh-api-job-controller/types'
 import type {
   ISessions,
   SessionBinding,
@@ -756,6 +756,7 @@ export interface NativeFileReadInput {
   readonly path: string
   readonly baseFile?: string
   readonly range?: { readonly offset?: number; readonly length?: number }
+  readonly signal?: AbortSignal
 }
 
 export interface NativeFileBytes {
@@ -782,6 +783,32 @@ export interface NativeJob {
   readonly startedAt: number
   readonly finishedAt?: number
 }
+
+/** One chunk of a job's retained output ring at its absolute UTF-8 byte offset. */
+export interface NativeJobChunk {
+  readonly at: number
+  readonly text: string
+  readonly channel?: 'stdout' | 'stderr' | 'log'
+  readonly gapBefore?: true
+}
+
+/** One frame of the non-consuming single-generation job observation stream. */
+export type NativeJobFollowFrame =
+  | {
+    readonly type: 'opened'
+    readonly job: NativeJob & { readonly output: { readonly earliest: number; readonly total: number } }
+    readonly from: number
+  }
+  | {
+    readonly type: 'output'
+    readonly chunks: readonly NativeJobChunk[]
+    readonly next: number
+    readonly lossy?: true
+  }
+  | {
+    readonly type: 'status'
+    readonly job: NativeJob & { readonly output: { readonly earliest: number; readonly total: number } }
+  }
 
 export type NativeSubagentEntry =
   | {
@@ -824,9 +851,6 @@ export interface NativeSession {
   commands(): Promise<NativeReadResult<readonly NativeCommandDescriptor[]>>
   skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
   command(input: NativeCommandInput): Promise<NativeCommandOutcome>
-  readFile(input: NativeFileReadInput): Promise<NativeReadResult<NativeFileBytes>>
-  readAttachment(attachment: NativeImageAttachmentRef): Promise<NativeReadResult<NativeStoredImage>>
-  observeJobs(listener: (result: NativeReadResult<readonly NativeJob[]>) => void): () => void
   observeSubagents(listener: (result: NativeReadResult<NativeSubagentSnapshot>) => void): () => void
   close(): Promise<void>
 }
@@ -841,6 +865,25 @@ export interface NativeClient {
   waitSession(sessionId: string, options?: NativeWaitOptions): Promise<NativeCancellableReadResult<NativeSessionWaitResult>>
   listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<NativeHistoryPage>>
+  readFile(sessionId: string, input: NativeFileReadInput): Promise<NativeCancellableReadResult<NativeFileBytes>>
+  readAttachment(
+    sessionId: string,
+    attachment: NativeImageAttachmentRef,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<NativeCancellableReadResult<NativeStoredImage>>
+  observeJobs(
+    sessionId: string,
+    listener: (result: NativeReadResult<readonly NativeJob[]>) => void,
+  ): () => void
+  followJob(
+    sessionId: string,
+    jobId: string,
+    options?: { readonly from?: number; readonly signal?: AbortSignal },
+  ): AsyncIterable<NativeCancellableReadResult<NativeJobFollowFrame>>
+  stopJob(
+    sessionId: string,
+    jobId: string,
+  ): Promise<NativeAdmissionResult<{ readonly outcome: 'requested' | 'already-finished' }>>
   resolvePrompt(
     sessionId: string,
     requestId: string,
@@ -910,6 +953,8 @@ interface NativeClientState {
   readonly statusSubscriptions: Array<() => void>
   readonly lifetime: AbortController
   readonly operations: Set<Promise<unknown>>
+  /** Current root-owned long-lived resource stream releases, joined by root close. */
+  readonly rootStreamReleases: Set<() => Promise<void>>
   closed: boolean
   closePromise?: Promise<void>
   /** Proven only by a fully successful Client-owned cleanup settlement. */
@@ -1181,6 +1226,25 @@ function trackClientOperation<T>(state: NativeClientState, operation: Promise<T>
   return operation
 }
 
+/**
+ * Register one current root-owned resource stream release. The entry is
+ * removed only after a successful release, so a failed teardown stays visible
+ * to the root close that must join it. The memoized release is the single
+ * owner of the underlying transport object.
+ */
+function rootStreamRelease(state: NativeClientState, release: () => Promise<void>): () => Promise<void> {
+  let settled: Promise<void> | undefined
+  const entry = (): Promise<void> => {
+    settled ??= release().then(
+      () => { state.rootStreamReleases.delete(entry) },
+      (error: unknown) => { throw error },
+    )
+    return settled
+  }
+  state.rootStreamReleases.add(entry)
+  return entry
+}
+
 async function settleRead<T, U>(
   call: () => Promise<RemoteResult<T>>,
   captured: Generation,
@@ -1345,6 +1409,29 @@ function classifyPreInvocationWriteFailure(error: unknown): RemoteWriteFailure {
   return GATEWAY_PRE_INVOCATION_CODES.has(failure.error.code)
     ? failure
     : { kind: 'indeterminate', error: failure.error }
+}
+
+/**
+ * The Job kill owner proves a definite refusal only for its own not-found code
+ * and the pinned pre-invocation Gateway set. Any other domain code may follow
+ * a real registry mutation, so it stays indeterminate.
+ */
+function classifyJobStopFailure(error: unknown): RemoteWriteFailure {
+  const failure = classifyRemoteWriteFailure(error)
+  if (failure.kind === 'cancelled') return failure
+  if (failure.error.code === 'gateway/bad-request') return { kind: 'rejected', error: failure.error }
+  if (failure.kind !== 'rejected') return failure
+  return failure.error.code === 'job/not-found' || GATEWAY_PRE_INVOCATION_CODES.has(failure.error.code)
+    ? failure
+    : { kind: 'indeterminate', error: failure.error }
+}
+
+function jobStopValueOf(value: unknown): { readonly outcome: 'requested' | 'already-finished' } {
+  const record = recordOf(value, 'job kill receipt')
+  if (record.outcome !== 'requested' && record.outcome !== 'already-finished') {
+    throw new TypeError('job kill receipt: invalid outcome')
+  }
+  return { outcome: record.outcome }
 }
 
 function classifyConfigurationCommandFailure(error: unknown): RemoteWriteFailure {
@@ -1523,6 +1610,17 @@ function rootSessionAddress(state: NativeClientState, sessionId: string): { read
   return { address: known === undefined ? ordinaryAddress(sessionId) : knownSubagentAddress(known) }
 }
 
+/**
+ * Resource reads are addressed by the real Session id, not a history address.
+ * A known child therefore needs no direct-parent address, but an expired known
+ * child is still terminal stale: it never falls back to an ordinary target.
+ */
+function rootResourceTarget(state: NativeClientState, sessionId: string): NativeReadFailure | undefined {
+  const known = state.sessions.subagentAddress(sessionId as SessionId) !== undefined
+    || state.sessions.list.getSnapshot().byId[sessionId as SessionId]?.origin === 'subagent'
+  return known && !isInitialGenerationCurrent(state) ? staleResult() : undefined
+}
+
 async function readRootHistory(
   state: NativeClientState,
   sessionId: string,
@@ -1543,6 +1641,138 @@ async function readRootHistory(
       () => state.remote.session.page(historyRequest(target.address, options), admission.signal),
     )
     return finalizeRootRead(state, admission, rootReadCandidate(outcome, historyPageOf))
+  } finally {
+    admission.release()
+  }
+}
+
+/** Validate and detach one caller image reference before the first await. */
+function captureImageRef(value: NativeImageAttachmentRef): NativeImageAttachmentRef {
+  if (typeof value.attachmentId !== 'string' || value.attachmentId === ''
+    || !Number.isSafeInteger(value.bytes) || value.bytes < 0
+    || !Number.isSafeInteger(value.width) || value.width < 0
+    || !Number.isSafeInteger(value.height) || value.height < 0
+    || (value.mediaType !== 'image/png' && value.mediaType !== 'image/jpeg'
+      && value.mediaType !== 'image/webp' && value.mediaType !== 'image/gif')
+    || (value.name !== undefined && typeof value.name !== 'string')) {
+    throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'attachment reference is invalid')
+  }
+  const original = value.originalDimensions
+  if (original !== undefined) {
+    if (typeof original !== 'object' || original === null
+      || !Number.isSafeInteger(original.width) || original.width < 0
+      || !Number.isSafeInteger(original.height) || original.height < 0) {
+      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'attachment reference is invalid')
+    }
+  }
+  return {
+    attachmentId: value.attachmentId,
+    mediaType: value.mediaType,
+    bytes: value.bytes,
+    width: value.width,
+    height: value.height,
+    ...value.name === undefined ? {} : { name: value.name },
+    ...original === undefined ? {} : { originalDimensions: { width: original.width, height: original.height } },
+  }
+}
+
+function fileBytesOf(value: {
+  readonly absolutePath: string
+  readonly version: string
+  readonly bytes?: number
+  readonly offset: number
+  readonly data: Uint8Array
+  readonly eof: boolean
+}): NativeFileBytes {
+  return {
+    absolutePath: value.absolutePath,
+    version: value.version,
+    ...value.bytes === undefined ? {} : { bytes: value.bytes },
+    offset: value.offset,
+    data: value.data,
+    eof: value.eof,
+  }
+}
+
+/** One root file read over the official Host workspace byte service. */
+async function readRootFile(
+  state: NativeClientState,
+  sessionId: string,
+  input: NativeFileReadInput,
+): Promise<NativeCancellableReadResult<NativeFileBytes>> {
+  requireNonEmpty(sessionId, 'sessionId')
+  requireNonEmpty(input.path, 'path')
+  if (input.range !== undefined) {
+    for (const value of [input.range.offset, input.range.length]) {
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+        throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'file range is invalid')
+      }
+    }
+  }
+  const path = input.path
+  const baseFile = input.baseFile
+  const range = input.range === undefined ? undefined : {
+    ...input.range.offset === undefined ? {} : { offset: input.range.offset },
+    ...input.range.length === undefined ? {} : { length: input.range.length },
+  }
+  const admission = admitRootRead(state, input.signal)
+  if ('kind' in admission) return admission
+  const target = rootResourceTarget(state, sessionId)
+  if (target !== undefined) {
+    admission.release()
+    return target
+  }
+  try {
+    const outcome = await awaitRootRead(
+      admission,
+      () => state.remote.workspaceFiles.readBytes(sessionId as SessionId, path, {
+        ...baseFile === undefined ? {} : { baseFile },
+        ...range === undefined ? {} : { range },
+      }, admission.signal),
+    )
+    return finalizeRootRead(state, admission, rootReadCandidate(outcome, fileBytesOf))
+  } finally {
+    admission.release()
+  }
+}
+
+/** One root image read over the official Host attachment service. */
+async function readRootAttachment(
+  state: NativeClientState,
+  sessionId: string,
+  attachment: NativeImageAttachmentRef,
+  options: { readonly signal?: AbortSignal } | undefined,
+): Promise<NativeCancellableReadResult<NativeStoredImage>> {
+  requireNonEmpty(sessionId, 'sessionId')
+  const captured = captureImageRef(attachment)
+  const officialAttachment: ImageAttachmentRef = {
+    ...captured,
+    attachmentId: captured.attachmentId as ImageAttachmentRef['attachmentId'],
+  }
+  const admission = admitRootRead(state, options?.signal)
+  if ('kind' in admission) return admission
+  const target = rootResourceTarget(state, sessionId)
+  if (target !== undefined) {
+    admission.release()
+    return target
+  }
+  try {
+    const outcome = await awaitRootRead(
+      admission,
+      () => abortable(state.remote.session.attachment({
+        sessionId: sessionId as SessionId,
+        attachment: officialAttachment,
+      }), admission.signal),
+    )
+    return finalizeRootRead(state, admission, rootReadCandidate(outcome, value => {
+      const ref = imageRefOf(value.attachment)
+      if (ref === undefined || !sameImage(ref, captured) || typeof value.data !== 'string') {
+        throw new TypeError('attachment readback mismatch')
+      }
+      const data = Uint8Array.from(atob(value.data), char => char.charCodeAt(0))
+      if (data.byteLength !== ref.bytes) throw new TypeError('attachment byte length mismatch')
+      return { attachment: ref, data }
+    }))
   } finally {
     admission.release()
   }
@@ -2056,6 +2286,58 @@ function jobOf(value: unknown): NativeJob {
   }
 }
 
+type NativeJobWithOutput = NativeJob & { readonly output: { readonly earliest: number; readonly total: number } }
+
+function jobOutputOf(value: unknown): NativeJobWithOutput {
+  const record = recordOf(value, 'job row')
+  const output = recordOf(record.output, 'job output')
+  if (!Number.isSafeInteger(output.earliest) || (output.earliest as number) < 0
+    || !Number.isSafeInteger(output.total) || (output.total as number) < 0) {
+    throw new TypeError('job output: invalid coordinates')
+  }
+  return {
+    ...jobOf(value),
+    output: { earliest: output.earliest as number, total: output.total as number },
+  }
+}
+
+function jobChunkOf(value: unknown): NativeJobChunk {
+  const chunk = recordOf(value, 'job chunk')
+  if (!Number.isSafeInteger(chunk.at) || (chunk.at as number) < 0 || typeof chunk.text !== 'string'
+    || (chunk.channel !== undefined && chunk.channel !== 'stdout' && chunk.channel !== 'stderr' && chunk.channel !== 'log')
+    || (chunk.gapBefore !== undefined && chunk.gapBefore !== true)) {
+    throw new TypeError('job chunk: invalid fields')
+  }
+  return {
+    at: chunk.at as number,
+    text: chunk.text,
+    ...chunk.channel === undefined ? {} : { channel: chunk.channel },
+    ...chunk.gapBefore === undefined ? {} : { gapBefore: true as const },
+  }
+}
+
+function jobFollowFrameOf(value: JobFollowFrame): NativeJobFollowFrame {
+  const frame = value as unknown as Record<string, unknown>
+  if (frame.type === 'opened') {
+    if (!Number.isSafeInteger(frame.from) || (frame.from as number) < 0) throw new TypeError('job follow opened: invalid from')
+    return { type: 'opened', job: jobOutputOf(frame.job), from: frame.from as number }
+  }
+  if (frame.type === 'output') {
+    if (!Array.isArray(frame.chunks) || !Number.isSafeInteger(frame.next) || (frame.next as number) < 0
+      || (frame.lossy !== undefined && frame.lossy !== true)) {
+      throw new TypeError('job follow output: invalid fields')
+    }
+    return {
+      type: 'output',
+      chunks: frame.chunks.map(jobChunkOf),
+      next: frame.next as number,
+      ...frame.lossy === true ? { lossy: true as const } : {},
+    }
+  }
+  if (frame.type === 'status') return { type: 'status', job: jobOutputOf(frame.job) }
+  throw new TypeError('job follow: invalid frame type')
+}
+
 function subagentSnapshotOf(value: unknown): NativeSubagentSnapshot {
   const snapshot = recordOf(value, 'subagent snapshot')
   if (typeof snapshot.parentSessionId !== 'string' || typeof snapshot.parentAvailable !== 'boolean'
@@ -2095,6 +2377,403 @@ function subagentSnapshotOf(value: unknown): NativeSubagentSnapshot {
       }
     }),
   }
+}
+
+type NativeJobFollowResult = NativeCancellableReadResult<NativeJobFollowFrame>
+type NativeJobFollowFailure = Exclude<NativeJobFollowResult, { readonly kind: 'ok' }>
+type JobWireId = Parameters<NativeRemote['job']['follow']>[0]['jobId']
+
+/**
+ * One lazy single-consumer job observation. The public iterable opens no
+ * stream until its first `next()`; the generated handle's iterator is the ONE
+ * wire consumer, and root close / caller abort / explicit return release that
+ * handle directly instead of waiting for the consumer to resume its generator.
+ */
+class NativeJobFollow implements AsyncIterable<NativeJobFollowResult> {
+  readonly #state: NativeClientState
+  readonly #sessionId: string
+  readonly #jobId: string
+  readonly #from: number | undefined
+  readonly #callerSignal: AbortSignal | undefined
+  #consumed = false
+  #explicitReturn = false
+  #done = false
+  #retired = false
+  #started = false
+  #opened = false
+  #admission: RootReadAdmission | undefined
+  #handle: ReturnType<NativeRemote['job']['follow']> | undefined
+  #iterator: AsyncIterator<JobFollowFrame> | undefined
+  #releaseEntry: (() => Promise<void>) | undefined
+  #releasePromise: Promise<void> | undefined
+
+  constructor(
+    state: NativeClientState,
+    sessionId: string,
+    jobId: string,
+    options: { readonly from?: number; readonly signal?: AbortSignal } | undefined,
+  ) {
+    this.#state = state
+    this.#sessionId = sessionId
+    this.#jobId = jobId
+    this.#from = options?.from
+    this.#callerSignal = options?.signal
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<NativeJobFollowResult> {
+    if (this.#consumed) {
+      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'a job follow iterable supports exactly one consumer')
+    }
+    this.#consumed = true
+    const generator = this.#run()
+    return {
+      next: () => generator.next(),
+      return: async (value?: unknown) => {
+        this.#explicitReturn = true
+        this.#done = true
+        const release = this.#release()
+        try {
+          await generator.return(value as never)
+        } finally {
+          await release
+        }
+        return { done: true, value: undefined }
+      },
+      throw: async (error?: unknown) => {
+        this.#explicitReturn = true
+        this.#done = true
+        const release = this.#release()
+        try {
+          return await generator.throw(error)
+        } finally {
+          await release
+        }
+      },
+    }
+  }
+
+  async *#run(): AsyncGenerator<NativeJobFollowResult> {
+    const incomplete = (): NativeReadFailure =>
+      unavailableResult('NATIVE_JOB_FOLLOW_INCOMPLETE', 'The job observation ended before a terminal status.')
+    const invalid = (message: string): NativeReadFailure =>
+      unavailableResult('NATIVE_INVALID_RESPONSE', message)
+    try {
+      for (;;) {
+        if (this.#explicitReturn || this.#done) return
+        let candidate: NativeJobFollowResult | undefined
+        let failure: NativeJobFollowFailure | undefined
+        let terminal = false
+        if (!this.#started) {
+          const started = this.#start()
+          if (started !== undefined) {
+            failure = started
+            terminal = true
+          }
+        }
+        if (!terminal) {
+          if (this.#retired) {
+            failure = this.#interruption() ?? incomplete()
+            terminal = true
+          } else {
+            const iterator = this.#iterator
+            if (iterator === undefined) {
+              failure = this.#interruption() ?? incomplete()
+              terminal = true
+            } else {
+              let next: IteratorResult<JobFollowFrame> | undefined
+              try {
+                next = await iterator.next()
+              } catch (error) {
+                if (this.#explicitReturn) {
+                  this.#done = true
+                  await this.#release()
+                  return
+                }
+                failure = this.#interruption() ?? readFailure(error, false)
+                terminal = true
+              }
+              if (!terminal) {
+                const value = next!
+                if (this.#explicitReturn) {
+                  this.#done = true
+                  await this.#release()
+                  return
+                }
+                const interrupted = this.#interruption()
+                if (interrupted !== undefined) {
+                  failure = interrupted
+                  terminal = true
+                } else if (value.done === true) {
+                  failure = incomplete()
+                  terminal = true
+                } else {
+                  let frame: NativeJobFollowFrame | undefined
+                  try {
+                    frame = jobFollowFrameOf(value.value)
+                  } catch {
+                    frame = undefined
+                  }
+                  if (frame === undefined) {
+                    failure = invalid('The official job observation returned an unusable frame.')
+                    terminal = true
+                  } else if (!this.#opened) {
+                    if (frame.type !== 'opened' || frame.job.id !== this.#jobId) {
+                      failure = invalid('The official job observation did not open the requested job.')
+                      terminal = true
+                    } else {
+                      this.#opened = true
+                      candidate = { kind: 'ok', value: frame }
+                    }
+                  } else if (frame.type === 'opened') {
+                    failure = invalid('The official job observation emitted a second opening frame.')
+                    terminal = true
+                  } else if (frame.type === 'output') {
+                    candidate = { kind: 'ok', value: frame }
+                  } else if (frame.job.id !== this.#jobId
+                    || (frame.job.status !== 'completed' && frame.job.status !== 'killed' && frame.job.status !== 'failed')) {
+                    failure = invalid('The official job observation returned an invalid terminal projection.')
+                    terminal = true
+                  } else {
+                    let eof: IteratorResult<JobFollowFrame> | undefined
+                    try {
+                      eof = await iterator.next()
+                    } catch (error) {
+                      failure = this.#interruption() ?? readFailure(error, false)
+                      terminal = true
+                    }
+                    if (!terminal) {
+                      if (eof!.done !== true) {
+                        failure = invalid('The official job observation continued after its terminal status.')
+                        terminal = true
+                      } else {
+                        candidate = { kind: 'ok', value: frame }
+                        terminal = true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (terminal) {
+          this.#done = true
+          await this.#release()
+          if (this.#explicitReturn) return
+          yield this.#interruption() ?? failure ?? candidate ?? incomplete()
+          return
+        }
+        yield candidate!
+      }
+    } finally {
+      await this.#release()
+    }
+  }
+
+  #start(): NativeJobFollowFailure | undefined {
+    this.#started = true
+    const admission = admitRootRead(this.#state, this.#callerSignal)
+    if ('kind' in admission) return admission
+    this.#admission = admission
+    const target = rootResourceTarget(this.#state, this.#sessionId)
+    if (target !== undefined) {
+      admission.release()
+      this.#admission = undefined
+      return target
+    }
+    this.#releaseEntry = rootStreamRelease(this.#state, () => this.#performRelease())
+    let handle: ReturnType<NativeRemote['job']['follow']>
+    try {
+      handle = this.#state.remote.job.follow({
+        sessionId: this.#sessionId as SessionId,
+        jobId: this.#jobId as JobWireId,
+        ...this.#from === undefined ? {} : { from: this.#from },
+      }, admission.signal)
+    } catch (error) {
+      return this.#interruption() ?? readFailure(error, false)
+    }
+    this.#handle = handle
+    this.#iterator = handle[Symbol.asyncIterator]()
+    admission.signal.addEventListener('abort', this.#onAbort, { once: true })
+    return undefined
+  }
+
+  readonly #onAbort = (): void => {
+    if (this.#explicitReturn || this.#done) return
+    const release = this.#release()
+    runDetached('native-client: Job follow abort', () => release, { diag: this.#state.diag })
+  }
+
+  #interruption(): NativeReadFailure | undefined {
+    return this.#admission === undefined
+      ? (this.#state.closed ? closedResult() : undefined)
+      : rootReadInterruption(this.#state, this.#admission)
+  }
+
+  #release(): Promise<void> {
+    if (this.#releaseEntry !== undefined) return this.#releaseEntry()
+    return this.#performRelease()
+  }
+
+  #performRelease(): Promise<void> {
+    if (this.#releasePromise !== undefined) return this.#releasePromise
+    this.#retired = true
+    const admission = this.#admission
+    const handle = this.#handle
+    const iterator = this.#iterator
+    this.#handle = undefined
+    this.#iterator = undefined
+    admission?.signal.removeEventListener('abort', this.#onAbort)
+    admission?.release()
+    this.#releasePromise = (async () => {
+      handle?.dispose()
+      if (iterator !== undefined) await iterator.return?.()
+    })()
+    return this.#releasePromise
+  }
+}
+
+/**
+ * One root Job roster observation over the official reconnecting `job.list`
+ * logical stream. The whole-set rows replace the previous visible set; a
+ * carrier gap publishes stale and lets the official stream recover, while a
+ * known child whose first generation expired is terminal stale.
+ */
+function observeRootJobs(
+  state: NativeClientState,
+  sessionId: string,
+  listener: (result: NativeReadResult<readonly NativeJob[]>) => void,
+): () => void {
+  requireNonEmpty(sessionId, 'sessionId')
+  const notifying = (result: NativeReadResult<readonly NativeJob[]>): void => {
+    try { listener(result) } catch (error) {
+      state.diag.error('native-client: Job listener failed', { error: safeErrorMessage(error) })
+    }
+  }
+  if (state.closed) {
+    notifying(closedResult())
+    return () => {}
+  }
+  const knownChild = state.sessions.subagentAddress(sessionId as SessionId) !== undefined
+    || state.sessions.list.getSnapshot().byId[sessionId as SessionId]?.origin === 'subagent'
+  const target = rootResourceTarget(state, sessionId)
+  if (target !== undefined) {
+    notifying(target)
+    return () => {}
+  }
+  const carrierError = state.carrierError
+  if (carrierError === undefined) {
+    notifying(unavailableResult('NATIVE_JOBS_UNAVAILABLE', 'The official Job stream authority is unavailable.'))
+    return () => {}
+  }
+  let released = false
+  let terminalNotified = false
+  let openedGeneration: Generation
+  let observedGeneration: Generation = currentGeneration(state)
+  let disposePromise: Promise<void> | undefined
+  let offGeneration: (() => void) | undefined
+  let releaseEntry: (() => Promise<void>) | undefined
+  const retire = (): void => {
+    if (released || releaseEntry === undefined) return
+    runDetached('native-client: Job roster dispose', () => releaseEntry!(), {
+      diag: state.diag,
+      sessionId: () => sessionId,
+    })
+  }
+  const publish = (result: NativeReadResult<readonly NativeJob[]>): void => {
+    if (released || state.closed) return
+    try {
+      listener(result)
+    } catch (error) {
+      state.diag.error('native-client: Job listener failed', { error: safeErrorMessage(error) })
+      retire()
+    }
+  }
+  const terminal = (result: NativeReadFailure): void => {
+    if (terminalNotified || state.closed) return
+    terminalNotified = true
+    retire()
+    if (state.closed) return
+    try {
+      listener(result)
+    } catch (error) {
+      state.diag.error('native-client: Job listener failed', { error: safeErrorMessage(error) })
+    }
+  }
+  const stream = state.remote.$stream<JobListFrame>({
+    name: 'native-client: Job roster observation',
+    open: signal => {
+      if (released || state.closed) throw new Error('native-client: the Job roster observer is closed')
+      openedGeneration = currentGeneration(state)
+      if (openedGeneration === undefined) {
+        throw new carrierError('native-client: the Job roster open is waiting for an authenticated generation')
+      }
+      return state.remote.job.list({ sessionId: sessionId as SessionId }, signal)
+    },
+    ended: accepted => accepted
+      ? new carrierError('native-client: the Job roster stream ended after an accepted frame')
+      : new Error('native-client: the Job roster stream ended before its opening frame'),
+    carrierFailed: () => { publish(staleResult()) },
+  })
+  offGeneration = state.generation.subscribe(() => {
+    const generation = currentGeneration(state)
+    if (Object.is(generation, observedGeneration)) return
+    observedGeneration = generation
+    if (released || state.closed) return
+    if (knownChild) {
+      terminal(staleResult())
+      return
+    }
+    if (generation !== undefined) stream.restart()
+    publish(staleResult())
+  })
+  releaseEntry = rootStreamRelease(state, () => {
+    if (disposePromise !== undefined) return disposePromise
+    released = true
+    offGeneration?.()
+    disposePromise = stream.dispose()
+    return disposePromise
+  })
+  runDetached('native-client: Job roster observation', async () => {
+    try {
+      for await (const item of stream) {
+        if (released || state.closed) return
+        if (knownChild && !isInitialGenerationCurrent(state)) {
+          terminal(staleResult())
+          return
+        }
+        const current = currentGeneration(state)
+        if (current === undefined || item.signal.aborted) {
+          publish(staleResult())
+          continue
+        }
+        if (!Object.is(openedGeneration, current)) {
+          publish(staleResult())
+          continue
+        }
+        if (item.value.type !== 'rows') continue
+        let value: readonly NativeJob[]
+        try {
+          value = item.value.jobs.map(jobOf)
+        } catch {
+          terminal(unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Job roster row is unusable.'))
+          return
+        }
+        item.accept()
+        publish({ kind: 'ok', value })
+      }
+      if (!released && !state.closed) {
+        terminal(unavailableResult('NATIVE_JOBS_UNAVAILABLE', 'The official Job roster stream ended.'))
+      }
+    } catch (error) {
+      if (released || state.closed) return
+      terminal(unavailableResult(remoteFailureCode(error) ?? 'NATIVE_JOBS_UNAVAILABLE', 'The official Job roster stream is unavailable.'))
+    }
+  }, {
+    diag: state.diag,
+    sessionId: () => sessionId,
+  })
+  return () => { retire() }
 }
 
 function validateHistoryOptions(options: NativeHistoryOptions | undefined): void {
@@ -2200,32 +2879,6 @@ function imageRefOf(value: unknown): NativeImageAttachmentRef | undefined {
     height: ref.height,
     ...name === undefined ? {} : { name },
   }
-}
-
-function contentHasImage(content: unknown, expected: NativeImageAttachmentRef): boolean {
-  if (!Array.isArray(content)) return false
-  return content.some(part => {
-    if (typeof part !== 'object' || part === null) return false
-    const record = part as Record<string, unknown>
-    if (record.type !== 'image') return false
-    const ref = imageRefOf(record.attachment)
-    return ref !== undefined && sameImage(ref, expected)
-  })
-}
-
-function eventHasImage(entry: NativeSessionEventEntry, expected: NativeImageAttachmentRef): boolean {
-  if (entry.type !== 'event') return false
-  const data = entry.event.data
-  if (typeof data !== 'object' || data === null || Array.isArray(data)) return false
-  const record = data as Record<string, NativeJsonValue>
-  if (contentHasImage(record.content, expected)) return true
-  if (entry.event.type === 'agent/inbox/spliced' && Array.isArray(record.inserted)) {
-    return record.inserted.some(message => {
-      if (typeof message !== 'object' || message === null || Array.isArray(message)) return false
-      return contentHasImage((message as Record<string, NativeJsonValue>).content, expected)
-    })
-  }
-  return false
 }
 
 class OwnedNativeSession implements NativeSession {
@@ -2989,214 +3642,6 @@ class OwnedNativeSession implements NativeSession {
     return await this.track(operation)
   }
 
-  async readFile(input: NativeFileReadInput): Promise<NativeReadResult<NativeFileBytes>> {
-    requireNonEmpty(input.path, 'path')
-    if (input.range !== undefined) {
-      for (const value of [input.range.offset, input.range.length]) {
-        if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
-          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'file range is invalid')
-        }
-      }
-    }
-    const admission = this.admission()
-    if ('kind' in admission) return admission
-    const range = input.range === undefined ? undefined : {
-      ...input.range.offset === undefined ? {} : { offset: input.range.offset },
-      ...input.range.length === undefined ? {} : { length: input.range.length },
-    }
-    return await this.track(settleRead(
-      () => this.state.remote.workspaceFiles.readBytes(this.sessionId as SessionId, input.path, {
-        ...input.baseFile === undefined ? {} : { baseFile: input.baseFile },
-        ...range === undefined ? {} : { range },
-      }, admission.signal),
-      admission.generation,
-      this.state.generation,
-      value => ({
-        absolutePath: value.absolutePath,
-        version: value.version,
-        ...value.bytes === undefined ? {} : { bytes: value.bytes },
-        offset: value.offset,
-        data: value.data,
-        eof: value.eof,
-      }),
-    ))
-  }
-
-  async readAttachment(attachment: NativeImageAttachmentRef): Promise<NativeReadResult<NativeStoredImage>> {
-    if (attachment.attachmentId === '' || !Number.isSafeInteger(attachment.bytes) || attachment.bytes < 0
-      || !Number.isSafeInteger(attachment.width) || attachment.width < 0
-      || !Number.isSafeInteger(attachment.height) || attachment.height < 0
-      || (attachment.mediaType !== 'image/png' && attachment.mediaType !== 'image/jpeg'
-        && attachment.mediaType !== 'image/webp' && attachment.mediaType !== 'image/gif')) {
-      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'attachment reference is invalid')
-    }
-    const officialAttachment: ImageAttachmentRef = {
-      ...attachment,
-      attachmentId: attachment.attachmentId as ImageAttachmentRef['attachmentId'],
-    }
-    const admission = this.admission()
-    if ('kind' in admission) return admission
-    const operation = (async (): Promise<NativeReadResult<NativeStoredImage>> => {
-      let beforeSeq: number | undefined
-      while (true) {
-        const interrupted = this.recheck(admission.generation)
-        if (interrupted !== undefined) return interrupted
-        const historyOptions = { maxMessages: 50, ...beforeSeq === undefined ? {} : { beforeSeq } }
-        validateHistoryOptions(historyOptions)
-        const page = await readHistory(this.state, historyRequest(ordinaryAddress(this.sessionId), historyOptions), admission.signal)
-        if (page.kind !== 'ok') return page
-        if (page.value.records.some(entry => eventHasImage(entry, attachment))) break
-        const first = page.value.records[0]
-        if (!page.value.hasMore || first === undefined || first.type !== 'event' || first.event.seq === 0) {
-          return rejectedResult({ code: 'NATIVE_ATTACHMENT_NOT_IN_SESSION', message: 'The image reference is not present in this Session canonical history.' })
-        }
-        const next = first.event.seq
-        if (next === beforeSeq) return rejectedResult({ code: 'NATIVE_ATTACHMENT_HISTORY_STALLED', message: 'The canonical history did not advance.' })
-        beforeSeq = next
-      }
-      const interrupted = this.recheck(admission.generation)
-      if (interrupted !== undefined) return interrupted
-      const result = await settleRead(
-        () => abortable(this.binding.session.readAttachment(officialAttachment), admission.signal),
-        admission.generation,
-        this.state.generation,
-        value => {
-          const ref = imageRefOf(value.attachment)
-          if (ref === undefined || !sameImage(ref, attachment)) throw new TypeError('attachment readback mismatch')
-          return { attachment: ref, data: value.data }
-        },
-      )
-      return result
-    })()
-    return await this.track(operation)
-  }
-
-  observeJobs(listener: (result: NativeReadResult<readonly NativeJob[]>) => void): () => void {
-    if (this.closed || this.state.closed) {
-      listener(this.closed ? closedSessionResult() : closedResult())
-      return () => {}
-    }
-    if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
-      try { listener(staleResult()) } catch (error) {
-        this.state.diag.error('native-client: Job listener failed', { error: safeErrorMessage(error) })
-      }
-      return () => {}
-    }
-    const carrierError = this.state.carrierError
-    if (carrierError === undefined) {
-      listener(unavailableResult('NATIVE_JOBS_UNAVAILABLE', 'The official Job stream authority is unavailable.'))
-      return () => {}
-    }
-    let released = false
-    let bindingInvalidated = false
-    let observedGeneration: Generation = currentGeneration(this.state)
-    let openedGeneration: Generation
-    let release: () => void
-    const publish = (result: NativeReadResult<readonly NativeJob[]>): void => {
-      if (released || this.closed || this.state.closed) return
-      try {
-        listener(result)
-      } catch (error) {
-        this.state.diag.error('native-client: Job listener failed', { error: safeErrorMessage(error) })
-        release()
-      }
-    }
-    const invalidateBinding = (): void => {
-      if (bindingInvalidated) return
-      bindingInvalidated = true
-      publish(staleResult())
-      release()
-    }
-    const stream = this.state.remote.$stream<JobListFrame>({
-      name: 'native-client: Job roster observation',
-      open: signal => {
-        if (released || this.closed || this.state.closed) throw new Error('native-client: the Job roster observer is closed')
-        openedGeneration = currentGeneration(this.state)
-        if (openedGeneration === undefined) {
-          throw new carrierError('native-client: the Job roster open is waiting for an authenticated generation')
-        }
-        if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
-          throw nativeError('NATIVE_BINDING_STALE', 'The owned Session binding is not current for a Job roster open.')
-        }
-        return this.state.remote.job.list({ sessionId: this.sessionId as SessionId }, signal)
-      },
-      ended: accepted => accepted
-        ? new carrierError('native-client: the Job roster stream ended after an accepted frame')
-        : new Error('native-client: the Job roster stream ended before its opening frame'),
-      carrierFailed: () => { publish(staleResult()) },
-    })
-    const offGeneration = this.state.generation.subscribe(() => {
-      const generation = currentGeneration(this.state)
-      if (Object.is(generation, observedGeneration)) return
-      observedGeneration = generation
-      if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
-        invalidateBinding()
-        return
-      }
-      if (generation !== undefined) stream.restart()
-      publish(staleResult())
-    })
-    release = (): void => {
-      if (released) return
-      released = true
-      offGeneration()
-      this.subscriptions.delete(release)
-      const disposal = stream.dispose()
-      this.operations.add(disposal)
-      observeSettled(disposal, () => { this.operations.delete(disposal) })
-      runDetached('native-client: Job roster dispose', () => disposal, {
-        diag: this.state.diag,
-        sessionId: () => this.sessionId,
-      })
-    }
-    this.subscriptions.add(release)
-    runDetached('native-client: Job roster observation', async () => {
-      try {
-        for await (const item of stream) {
-          if (released || this.closed || this.state.closed) return
-          const current = currentGeneration(this.state)
-          if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
-            invalidateBinding()
-            return
-          }
-          if (current === undefined || item.signal.aborted) {
-            publish(staleResult())
-            continue
-          }
-          if (!Object.is(openedGeneration, current)) {
-            publish(staleResult())
-            continue
-          }
-          if (item.value.type !== 'rows') continue
-          let value: readonly NativeJob[]
-          try {
-            value = item.value.jobs.map(jobOf)
-          } catch {
-            publish(unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Job roster row is unusable.'))
-            release()
-            return
-          }
-          item.accept()
-          publish({ kind: 'ok', value })
-        }
-      } catch (error) {
-        const cause = error instanceof Error ? error.cause : undefined
-        if (remoteFailureCode(error) === 'NATIVE_BINDING_STALE'
-          || remoteFailureCode(cause) === 'NATIVE_BINDING_STALE') {
-          invalidateBinding()
-        } else {
-          publish(unavailableResult(remoteFailureCode(error) ?? 'NATIVE_JOBS_UNAVAILABLE', 'The official Job roster stream is unavailable.'))
-        }
-      } finally {
-        release()
-      }
-    }, {
-      diag: this.state.diag,
-      sessionId: () => this.sessionId,
-    })
-    return release
-  }
-
   observeSubagents(listener: (result: NativeReadResult<NativeSubagentSnapshot>) => void): () => void {
     if (this.closed || this.state.closed) {
       listener(this.closed ? closedSessionResult() : closedResult())
@@ -3661,6 +4106,9 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         }
         state.lifetime.abort(new Error('native-client: closed'))
         state.notifyHandles()
+        for (const release of [...state.rootStreamReleases]) {
+          try { await release() } catch (error) { errors.push(error) }
+        }
         await Promise.allSettled([...state.operations])
         for (const handle of [...state.handles]) {
           try { await handle.close() } catch (error) { errors.push(error) }
@@ -3816,6 +4264,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       statusSubscriptions,
       lifetime: new AbortController(),
       operations: new Set(),
+      rootStreamReleases: new Set(),
       closed: false,
       closeCompleted: false,
       fatalError: undefined,
@@ -3882,6 +4331,39 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         isClosed: () => activeState.closed,
       }, error => readFailure(error, false))),
       readSession: (sessionId, options) => trackClientOperation(activeState, readRootHistory(activeState, sessionId, options)),
+      readFile: (sessionId, input) => trackClientOperation(activeState, readRootFile(activeState, sessionId, input)),
+      readAttachment: (sessionId, attachment, options) => trackClientOperation(
+        activeState,
+        readRootAttachment(activeState, sessionId, attachment, options),
+      ),
+      observeJobs: (sessionId, listener) => observeRootJobs(activeState, sessionId, listener),
+      followJob: (sessionId, jobId, options) => {
+        requireNonEmpty(sessionId, 'sessionId')
+        requireNonEmpty(jobId, 'jobId')
+        if (options?.from !== undefined && (!Number.isSafeInteger(options.from) || options.from < 0)) {
+          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'job follow offset is invalid')
+        }
+        return new NativeJobFollow(activeState, sessionId, jobId, options)
+      },
+      stopJob: (sessionId, jobId) => trackClientOperation(activeState, (async () => {
+        requireNonEmpty(sessionId, 'sessionId')
+        requireNonEmpty(jobId, 'jobId')
+        if (activeState.closed) return closedResult()
+        if (currentGeneration(activeState) === undefined) {
+          return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
+        }
+        const target = rootResourceTarget(activeState, sessionId)
+        if (target !== undefined) return target
+        return await settleWrite(
+          () => abortable(activeState.remote.job.kill({
+            sessionId: sessionId as SessionId,
+            jobId: jobId as JobWireId,
+          }), activeState.lifetime.signal),
+          'accepted',
+          jobStopValueOf,
+          classifyJobStopFailure,
+        )
+      })()),
       resolvePrompt: (sessionId, requestId, options) => trackClientOperation(
         activeState,
         resolveRootPrompt(activeState, sessionId, requestId, options),
