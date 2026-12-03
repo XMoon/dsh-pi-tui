@@ -340,13 +340,6 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
     expect(updatedModel?.currentValue, 'the full B config carries the selected model').toBe(modelValue(MODEL_PRO))
     expect(p.view.updates(sessionA).filter(update => update.update?.sessionUpdate === 'config_option_update'),
       'Session A received Session B config update').toHaveLength(0)
-    const rawSessionsAtConfig = new Set(p.view.updates().map(update => update.sessionId))
-    for (const sessionId of rawSessionsAtConfig) {
-      expect([sessionA, sessionB].includes(sessionId), `unknown Session ${sessionId} received an update`).toBe(true)
-    }
-    for (const request of p.view.permissionRequests()) {
-      expect([sessionA, sessionB].includes(request.sessionId), `unknown Session ${request.sessionId} received a reverse request`).toBe(true)
-    }
 
     const proTurn = await beginHeldTurn(scene, host, sessionB, 'multi-pro-turn', 'B pro Turn',
       () => p.view.request(acp.methods.agent.session.prompt, {
@@ -457,6 +450,18 @@ test('one raw ACP connection keeps two Session Views model, approval and cancel 
     expect(aChunks, 'A updates leaked B output').not.toContain(sessionB)
     expect(bChunks, 'B updates carry B output').toContain(`po3b answer acp-po3b-${sessionB}`)
     expect(bChunks, 'B updates leaked A output').not.toContain(sessionA)
+    // Cumulative installed routing after config, both actual approvals and both
+    // outputs: the raw update and reverse-request sets may contain only A/B.
+    const rawUpdateSessions = new Set(p.view.updates().map(update => update.sessionId))
+    for (const sessionId of rawUpdateSessions) {
+      expect([sessionA, sessionB].includes(sessionId), `unknown Session ${sessionId} received an update`).toBe(true)
+    }
+    expect(rawUpdateSessions, 'the raw update stream lost one real View').toEqual(new Set([sessionA, sessionB]))
+    const rawPermissionSessions = new Set(p.view.permissionRequests().map(request => request.sessionId))
+    for (const sessionId of rawPermissionSessions) {
+      expect([sessionA, sessionB].includes(sessionId), `unknown Session ${sessionId} received a reverse request`).toBe(true)
+    }
+    expect(rawPermissionSessions, 'the reverse-request stream lost one real View').toEqual(new Set([sessionA, sessionB]))
 
     // ── B running cancel is scoped: A's durable facts are untouched and the
     //    real TUI A still runs a full Turn afterwards. ──────────────────────
