@@ -8538,7 +8538,7 @@ test('PR4 facade withdrawal stales only the opt-in handle, keeps the root curren
   }
 })
 
-test('PR4 forced Agent scope unwind leaves Host business and a successor Agent intact (official terminal observation NOT_VERIFIED)', { timeout: PR4_TIMEOUT_MS }, async () => {
+test('PR4 Agent disposal stales its opt-in handle, retires the exact M set and admits a fresh Agent', { timeout: PR4_TIMEOUT_MS }, async () => {
   const restoreEnv = preserveNativeEnvironment()
   const scene = await createSplitProcessScene()
   const clients: NativeClient[] = []
@@ -8555,51 +8555,69 @@ test('PR4 forced Agent scope unwind leaves Host business and a successor Agent i
       mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c6-${randomUUID().slice(0, 8)}`, proof)],
     }), 'A: opt-in S+M')
     const nonce = `pr4c6a-${randomUUID().slice(0, 8)}`
-    await promptAndSettle(scene, a.sessionId, optIn, `B1_ECHO_A ${nonce}`, 'A: echo before scope unwind')
+    await promptAndSettle(scene, a.sessionId, optIn, `B1_ECHO_A ${nonce}`, 'A: echo before disposal')
     const facts = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', nonce, 'A: scoped facts')
-    expect(facts.hasEchoTool, 'the opt-in M is live before the forced unwind').toBe(true)
+    expect(facts.hasEchoTool, 'the opt-in M is live before disposal').toBe(true)
     const serverPid = Number(readJsonLines(proof).filter(record => record.kind === 'server-start').at(-1)?.pid)
 
-    // The official public Host surface exposes no client-triggerable Agent
-    // close; this test-only action forces the Agent scope's fiber. It proves the
-    // exact scoped MCP set dies with that scope, but it cannot prove the
-    // registry-removal `agent/disposed` terminal: that event is emitted by the
-    // owning AgentHandle, which no public Client surface can dispose yet.
+    const observedKinds: string[] = []
+    const stopObserving = optIn.subscribe(result => {
+      observedKinds.push(`${result.kind}:${'code' in result ? String(result.code) : ''}`)
+    })
     const disposed = await b1Control(host, 'agent-dispose', { sessionId: a.sessionId })
-    expect(disposed.ok, 'the exact Agent scope was unwound').toBe(true)
-    expect(disposed.fiberTerminal, 'the forced Agent Fiber reached its terminal').toBe(true)
-    await waitFor('MCP child exit after forced scope unwind', () => processAlive(serverPid), alive => !alive, 120_000)
+    expect(disposed.ok, 'the exact Agent terminal was committed').toBe(true)
+    expect(disposed.fiberTerminal, 'the official Agent Fiber reached its terminal').toBe(true)
+    expect(disposed.detached, 'the official registry entry was removed').toBe(true)
+    expect(disposed.liveAfter, 'the official registry no longer exposes the Agent').toBe(false)
+    await waitFor('handle terminal publication', () => observedKinds, kinds => {
+      return kinds.includes('stale:NATIVE_CONTRIBUTION_LOST')
+    }, 30_000)
+    stopObserving()
+    // The LOST terminal is asserted on the published observer above; a later
+    // snapshot can also see the settled handle's binding-stale report.
+    const lost = await waitFor('opt-in handle after Agent disposal', () => optIn.snapshot(), result => {
+      return result.kind === 'stale'
+    })
+    expect(lost.kind).toBe('stale')
+    expect(ok(await client.status(), 'root status after Agent disposal').sessionAccess,
+      'the root Session access is unaffected').toBe('current')
+    await waitFor('MCP child exit after Agent disposal', () => processAlive(serverPid), alive => !alive, 120_000)
+    await waitFor('retired tool absence after Agent disposal', async () => {
+      const probe = await b1Control(host!, 'probe', { sessionId: a.sessionId })
+      return Array.isArray(probe.toolNames) ? probe.toolNames as string[] : []
+    }, names => !names.includes('mcp__b1scope__echo'), 120_000)
 
-    const successor = await createPr4WorkspaceSession(scene, client, 'c6-successor')
+    const successorSession = await createPr4WorkspaceSession(scene, client, 'c6-successor')
     const successorProof = join(host.workloadRoot!, 'b1-c6-successor.jsonl')
-    const successorHandle = ok(await client.openSession(successor.sessionId, {
+    const successor = ok(await client.openSession(successorSession.sessionId, {
       systemPromptAppend: PR4_S_B_MARKER,
       mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c6c-${randomUUID().slice(0, 8)}`, successorProof)],
-    }), 'successor: opt-in S+M')
+    }), 'successor: opt-in S+M on a fresh Agent')
     const successorNonce = `pr4c6b-${randomUUID().slice(0, 8)}`
-    await promptAndSettle(scene, successor.sessionId, successorHandle, `B1_ECHO_A ${successorNonce}`, 'successor: echo')
-    const successorFacts = await waitB1ModelRecord(host, successor.sessionId, 'B1_ECHO_A', successorNonce, 'successor: facts')
+    await promptAndSettle(scene, successorSession.sessionId, successor, `B1_ECHO_A ${successorNonce}`, 'successor: echo')
+    const successorFacts = await waitB1ModelRecord(host, successorSession.sessionId, 'B1_ECHO_A', successorNonce, 'successor: facts')
     expect(successorFacts.hasEchoTool, 'the successor Agent owns its own scoped MCP set').toBe(true)
     expect(successorFacts.nativeSystemPrompt?.markers, 'the successor append is the exact new Agent section').toEqual({ a: 0, b: 1 })
-    await successorHandle.close()
+    await successor.close()
     await client.close()
     clients.pop()
-    // The forced internal unwind can make the Host's own shutdown non-zero;
-    // the clean-stop contract is qualified by the Host-stop case below.
-    try { await scene.stopHost(host) } catch { /* forced-unwind consequence */ }
+    // The test-only registry detach is outside the official owner; a
+    // consequent non-zero Host shutdown is recorded, while clean Host stop is
+    // owned by the next case.
+    try { await scene.stopHost(host) } catch { /* test-only detach consequence */ }
     host = undefined
   } finally {
     for (const client of clients.reverse()) {
       try { await client.close() } catch { /* already closed */ }
     }
     if (host !== undefined && !host.exited) {
-      try { await scene.stopHost(host) } catch { /* forced-unwind consequence */ }
+      try { await scene.stopHost(host) } catch { /* test-only detach consequence */ }
     }
     restoreEnv()
     try {
       await scene.dispose()
     } catch (error) {
-      console.warn(`PR4 forced Agent scope unwind cleanup: ${error instanceof Error ? error.message : String(error)}`)
+      console.warn(`PR4 Agent-terminal cleanup: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 })

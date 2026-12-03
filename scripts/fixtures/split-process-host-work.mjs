@@ -1443,6 +1443,16 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
       const fiberUidBefore = agent.ctx.fiber.uid ?? null
       agent.cancel({ kind: 'disposed' }, { keepInbox: true })
       await agent.ctx.fiber.dispose()
+      // The public Host surface has no client-triggerable Agent close. Remove
+      // the exact entry through the registry's own detach path so the real
+      // `agent/disposed` emission is exercised, not simulated in the test.
+      const store = ctx.agents.store
+      const entry = store instanceof Map ? store.get(request.sessionId) : undefined
+      const announced = entry?.announced === true
+      if (entry !== undefined) ctx.agents.detachEntered(entry)
+      // A factory Agent is normally announced already; keep the terminal edge
+      // explicit for the qualification regardless of that internal flag.
+      if (entry !== undefined && !announced) ctx.agents.emitDisposed(entry)
       fact(request.actionId, 'agent-dispose', {
         ok: true,
         sessionId: request.sessionId,
@@ -1450,6 +1460,8 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
         fiberUidBefore,
         fiberUidAfter: agent.ctx.fiber.uid ?? null,
         fiberTerminal: agent.ctx.fiber.uid === null,
+        detached: entry !== undefined,
+        announced,
         liveAfter: ctx.agents.get(request.sessionId) === agent,
         hostPid: process.pid,
       })

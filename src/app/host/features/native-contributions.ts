@@ -182,7 +182,10 @@ export class NativeContributionsHostService extends TypertRemoteService {
         resolve()
       }
       const removeDisposedRegistration = this.ctx.on('agent/disposed', payload => {
-        if (payload.agent === agent) finish()
+        // A traceable service proxy need not be the same JS object as the event
+        // payload while designating the same exact Agent lifetime.
+        const disposed = payload.agent as { readonly id?: unknown; readonly session?: { readonly id?: unknown } }
+        if (disposed.id === agent.id && disposed.session?.id === agent.session.id) finish()
       }, { global: true })
       removeDisposed = () => { removeDisposedRegistration() }
       if (signal.aborted) {
@@ -299,7 +302,7 @@ export class NativeContributionsHostService extends TypertRemoteService {
       }
       // Register the terminal observation BEFORE the ready yield so an Agent
       // disposal in the ready frame's wake-up window is never lost.
-      const terminal = this.waitTerminal(agent, signal)
+      const terminal = Promise.race([this.waitTerminal(agent, signal), reservation.retired])
       yield { kind: 'ready' }
       await terminal
     } finally {

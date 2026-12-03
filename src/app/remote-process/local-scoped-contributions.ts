@@ -435,6 +435,32 @@ export class ScopedContributionsOwner {
   private startRetireAttempt(record: ReservationRecord): void {
     if (record.terminalConfirmed || record.retireAttempt !== undefined || record.lease === undefined) return
     const lease = record.lease
+    if (record.disposedAgent) {
+      // The Agent's own Fiber is already terminal. A maintenance-based retire
+      // would wait on a dead Agent forever; the official closure/tool-absence
+      // facts are the only remaining proof and need no maintenance window.
+      record.retireAttempt = (async () => {
+        let lastError: unknown
+        // The registry event can precede the final tool-name absence
+        // propagation by a few ticks; re-prove the SAME exact closure/absence
+        // facts without ever starting a maintenance task on the dead Agent.
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          if (record.terminalConfirmed) return
+          try {
+            await this.verifyKernel(lease)
+            this.confirmRecord(record)
+            return
+          } catch (error) {
+            lastError = error
+            await new Promise<void>(resolve => { setTimeout(resolve, 50) })
+          }
+        }
+        this.deps.diag?.warn('local scoped contributions: disposed-Agent MCP terminal unconfirmed', {
+          code: mcpFailureCode(lastError),
+        })
+      })()
+      return
+    }
     const attempt = (async () => {
       try {
         await (this.deps.retire ?? retireAcpScopedMcp)(lease)
