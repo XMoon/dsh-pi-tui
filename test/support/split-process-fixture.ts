@@ -92,6 +92,89 @@ export interface SplitProcessScopeFacts {
   hostSeat: { kind: string; name?: string; path?: string }
 }
 
+/** The one native manager this Process project owns. */
+export type ProcessNativeManager = 'systemd'
+/** The two fixed Process work loads the native project may declare. */
+export type ProcessNativeWorkloadMode = 'held-work' | 'host-default-environment'
+
+/** One raw supervisor-normalized native service observation. */
+export interface ProcessNativeObservation {
+  state: 'reserved-but-absent' | 'installed-inactive' | 'managed-active' | 'removed' | 'unverifiable'
+  file: 'absent' | 'owned' | 'foreign' | 'unverifiable'
+  managerState: 'not-loaded' | 'inactive' | 'active' | 'unknown'
+  ownerVerified: boolean
+  managerObserved: boolean
+  unitName: string
+  unitPath: string
+  fragmentPath: string | null
+  mainPid: number | null
+  loadState: string | null
+  activeState: string | null
+  unitFileState: string | null
+  authenticatedHostReady: boolean
+  authenticatedHostPid: number | null
+  verifiedAt: string
+  reason: string | null
+}
+
+/** The immutable run-owned reservation of one native service. */
+export interface ProcessNativeReservationFacts {
+  manager: ProcessNativeManager
+  uid: number
+  accountHome: string
+  profile: 'pi-tui'
+  profileRealpath: string
+  dshHome: string
+  scopeId: string
+  unitName: string
+  unitPath: string
+  parentRunId: string | null
+  sceneId: string
+  oldBuildId: string
+}
+
+export interface ProcessNativeServiceSnapshot {
+  reservation: Readonly<ProcessNativeReservationFacts>
+  observation: ProcessNativeObservation
+}
+
+/** The fixed native work-load inputs the Supervisor prepared for this Scene. */
+export interface ProcessNativeWorkloadFacts {
+  mode: ProcessNativeWorkloadMode
+  fixturePath?: string
+  proofPath?: string
+  markerPath?: string
+  sessionId?: string
+  nonce?: string
+  sentinel?: string
+  hostHome?: string
+  clientHomeA?: string
+  clientHomeB?: string
+  workspace?: string
+  hostWorkRoot?: string
+  directWorkRoot?: string
+  explicitBin?: string
+  clientOnlyBin?: string
+  rawEnvironment?: Record<string, string>
+  detachedEnvironment?: Record<string, string>
+  directEnvironment?: Record<string, string>
+  peerClientEnvironment?: Record<string, string>
+  managedEnvironment?: Record<string, string>
+  markers?: Record<string, string>
+  probeCommands?: Record<string, string>
+  rawShellControl?: string
+}
+
+/** The exact official daemon verbs the native Process bridge may execute. */
+export type ProcessManagedDaemonVerb =
+  | 'status' | 'install' | 'start' | 'restart' | 'stop' | 'uninstall'
+  | 'enable' | 'disable' | 'logs'
+
+export interface ProcessManagedDaemonOptions {
+  /** Request the ONE explicit real-product nonzero result path. */
+  expectExitFailure?: true
+}
+
 export type ProcessHostScenario =
   | 'long-turn' | 'job' | 'question' | 'approval-allow' | 'approval-reject'
   | 'foreground-tool' | 'child' | 'unowned-job' | 'goal-round'
@@ -437,6 +520,8 @@ export interface PublicProcessIdentity {
 export interface PublicDaemonHostFacts {
   pid: number
   birth: string
+  /** True only for the manager-owned Host; such a Host has no Client parent edge. */
+  native?: boolean
   instanceId?: string
   scopeId: string
   buildId: string
@@ -497,6 +582,8 @@ export interface PublicDaemonLaunchFacts {
   ready: boolean
   refused: boolean
   exit: { code: number | null; signal: string | null } | null
+  /** The captured full surface text of a real product refusal. */
+  text?: string
   surface: PublicDaemonSurfaceFacts | null
   loaderRows: Array<{ id: string; disabled: boolean; state: unknown }> | null
   herdr: PublicDaemonHerdrFacts | null
@@ -518,6 +605,11 @@ export interface StartPublicDaemonOptions {
   replayCommand?: string[]
   /** Use one Supervisor-allocated private directory as the native launch cwd. */
   ownWorkspace?: true
+  /**
+   * Opt-in fixed environment for the native host-default-environment workload:
+   * the synthetic host env (cold/detached/Direct) or the peer Client-only env.
+   */
+  pathEnvironment?: 'host' | 'peer'
 }
 
 export interface PublicDaemonState {
@@ -577,6 +669,8 @@ export interface PublicDaemonLaunch {
   readonly registryAbsentAfter: boolean
   readonly ready: boolean
   readonly refused: boolean
+  /** The captured full surface text of a real product refusal. */
+  readonly exitText: string
   readonly surface: PublicDaemonSurfaceFacts | null
   readonly loaderRows: Array<{ id: string; disabled: boolean; state: unknown }> | null
   readonly herdr: PublicDaemonHerdrFacts | null
@@ -1155,6 +1249,19 @@ export interface SplitProcessScene {
   readonly scopeDir: string
   /** The private external run base this Scene was created under. */
   readonly tmpBase: string
+  /** The fixed native work-load facts when this Scene declared one. */
+  readonly nativeWorkload?: ProcessNativeWorkloadFacts
+  /** Reserve THIS run's one systemd user unit before any native install/start. */
+  reserveManagedService(): Promise<ProcessNativeServiceSnapshot>
+  /** Read the real manager/Profile/Host facts into the one observation. */
+  verifyManagedService(): Promise<ProcessNativeServiceSnapshot>
+  /** Run ONE fixed official daemon verb against the reserved unit. */
+  runProfileDaemon(verb: ProcessManagedDaemonVerb, options?: ProcessManagedDaemonOptions): Promise<{
+    exitCode: number
+    stdout: string
+    stderr: string
+    expectedFailure?: true
+  }>
   /** Await the ONE Supervisor process exit (for an intentional failed FINALIZE). */
   waitSupervisorExit(timeoutMs?: number): Promise<{ code: number | null; signal: NodeJS.Signals | null }>
   /** The durable receipt, readable after the Supervisor exits (including failure). */
@@ -1859,6 +1966,7 @@ class PublicDaemon implements PublicDaemonLaunch {
   readonly surface: PublicDaemonSurfaceFacts | null
   readonly loaderRows: Array<{ id: string; disabled: boolean; state: unknown }> | null
   readonly herdr: PublicDaemonHerdrFacts | null
+  readonly exitText: string
   readonly #scene: ProcessScene
   #closed = false
   #exitFacts: { code: number | null; signal: string | null } | undefined
@@ -1886,6 +1994,7 @@ class PublicDaemon implements PublicDaemonLaunch {
     this.surface = payload.surface ?? null
     this.loaderRows = payload.loaderRows ?? null
     this.herdr = payload.herdr ?? null
+    this.exitText = typeof payload.text === 'string' ? payload.text : ''
     if (payload.exit !== null && payload.exit !== undefined) {
       this.#exitFacts = { code: payload.exit.code ?? null, signal: payload.exit.signal ?? null }
     }
@@ -2082,6 +2191,7 @@ class ProcessScene implements SplitProcessScene {
   readonly scope: SplitProcessScopeFacts
   readonly scopeDir: string
   readonly independentDaemon: IndependentDaemonSceneFacts | undefined
+  readonly nativeWorkload: ProcessNativeWorkloadFacts | undefined
   readonly #supervisor: SupervisorClient
   readonly #tmpBase: string
   readonly #clients: ProcessClient[] = []
@@ -2103,6 +2213,7 @@ class ProcessScene implements SplitProcessScene {
     this.scope = facts.scope as SplitProcessScopeFacts
     this.scopeDir = join(this.installation.dshHome, 'run', 'dsh-pi-tui', this.scope.scopeId)
     this.independentDaemon = facts.independentDaemon as IndependentDaemonSceneFacts | undefined
+    this.nativeWorkload = facts.nativeWorkload as ProcessNativeWorkloadFacts | undefined
     this.#supervisor = supervisor
     this.#tmpBase = tmpBase
   }
@@ -2134,6 +2245,29 @@ class ProcessScene implements SplitProcessScene {
 
   async clientRequest(clientId: string, type: string, payload: Record<string, unknown>): Promise<Record<string, any>> {
     return await this.request(type, { clientId, ...payload }, type === 'CLOSE_PROCESS_CLIENT' ? 240_000 : 120_000)
+  }
+
+  async reserveManagedService(): Promise<ProcessNativeServiceSnapshot> {
+    return await this.request('NATIVE_RESERVE_MANAGED_SERVICE', {}, 240_000) as ProcessNativeServiceSnapshot
+  }
+
+  async verifyManagedService(): Promise<ProcessNativeServiceSnapshot> {
+    return await this.request('NATIVE_VERIFY_MANAGED_SERVICE', {}, 240_000) as ProcessNativeServiceSnapshot
+  }
+
+  async runProfileDaemon(
+    verb: ProcessManagedDaemonVerb,
+    options: ProcessManagedDaemonOptions = {},
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; expectedFailure?: true }> {
+    return await this.request('NATIVE_RUN_PROFILE_DAEMON', {
+      verb,
+      ...(options.expectExitFailure === undefined ? {} : { expectExitFailure: options.expectExitFailure }),
+    }, verb === 'install' || verb === 'start' || verb === 'restart' ? 420_000 : 240_000) as {
+      exitCode: number
+      stdout: string
+      stderr: string
+      expectedFailure?: true
+    }
   }
 
   async startHost(options: StartProcessHostOptions = {}): Promise<SplitProcessHostHandle> {
@@ -2794,6 +2928,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
       ...(options.replayCommand === undefined ? {} : { replayCommand: options.replayCommand }),
       ...(options.ownWorkspace === undefined ? {} : { ownWorkspace: options.ownWorkspace }),
+      ...(options.pathEnvironment === undefined ? {} : { pathEnvironment: options.pathEnvironment }),
     }, 600_000)
     const launch = new PublicDaemon(this, payload)
     this.#publicLaunches.push(launch)
@@ -2997,7 +3132,12 @@ class ProcessScene implements SplitProcessScene {
   }
 }
 
-async function createScene(options: { browser?: true; independentDaemon?: 'plain' | 'held-work' } = {}): Promise<ProcessScene> {
+async function createScene(options: {
+  browser?: true
+  independentDaemon?: 'plain' | 'held-work'
+  native?: ProcessNativeManager
+  workload?: ProcessNativeWorkloadMode
+} = {}): Promise<ProcessScene> {
   const tmpBase = requireAbsoluteDirectory('SPLIT_VITEST_TMP_BASE')
   const tarball = requireCandidateTarball()
   const candidate = profileModule.inspectImmutableSplitCandidate(tarball)
@@ -3005,6 +3145,15 @@ async function createScene(options: { browser?: true; independentDaemon?: 'plain
   if (options.browser === true) accountBrowserModule.assertAccountBrowserInput()
   if (options.browser === true && options.independentDaemon !== undefined) {
     throw new Error('createSplitProcessScene: browser and independentDaemon are mutually exclusive')
+  }
+  if (options.native !== undefined && options.native !== 'systemd') {
+    throw new Error('createSplitProcessScene: native must be systemd')
+  }
+  if (options.native !== undefined && (options.browser === true || options.independentDaemon !== undefined)) {
+    throw new Error('createSplitProcessScene: native and browser/independentDaemon intents are mutually exclusive')
+  }
+  if (options.workload !== undefined && options.native === undefined) {
+    throw new Error('createSplitProcessScene: a workload requires the native intent')
   }
   const runId = `split-process-${randomUUID()}`
   const supervisor = new SupervisorClient({ runId })
@@ -3015,6 +3164,8 @@ async function createScene(options: { browser?: true; independentDaemon?: 'plain
       tmpBase,
       ...(options.browser === undefined ? {} : { browser: options.browser }),
       ...(options.independentDaemon === undefined ? {} : { independentDaemon: options.independentDaemon }),
+      ...(options.native === undefined ? {} : { native: options.native }),
+      ...(options.workload === undefined ? {} : { workload: options.workload }),
       workerPid: process.pid,
       workerPpid: process.ppid,
       sceneId: runId,
@@ -3042,6 +3193,8 @@ async function createScene(options: { browser?: true; independentDaemon?: 'plain
 export async function createSplitProcessScene(options: {
   browser?: true
   independentDaemon?: 'plain' | 'held-work'
+  native?: ProcessNativeManager
+  workload?: ProcessNativeWorkloadMode
 } = {}): Promise<SplitProcessScene> {
   return await createScene(options)
 }

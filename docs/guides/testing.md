@@ -614,6 +614,14 @@ fails rather than skipping or downloading when that tool is absent. The
 the same external probe entry point; ordinary business scenes do not require a
 browser.
 
+`mise exec -- pnpm test:split:process:systemd` selects only the
+`split-process-systemd` Vitest project
+(`test/integration/split-process/systemd/**/*.vitest.ts`). It is the Linux-native
+single-candidate entry and requires a real non-root uid, a usable
+`systemctl --user` channel and the explicit
+`SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1` opt-in. A missing prerequisite is a
+nonzero `NOT_VERIFIED`, never a skipped pass.
+
 The bounded `readAuthority` probe includes directory browsing with typed,
 Supervisor-owned Host targets and caller/carrier interruption on the fixture
 target. See the [fixture contract](../../test/support/split-process-fixture.ts)

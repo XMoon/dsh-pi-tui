@@ -32,7 +32,17 @@ const SUPPORT_DIR = fileURLToPath(new URL('.', import.meta.url))
 /** The two supported native manager kinds. */
 export const NATIVE_MANAGER_KINDS = Object.freeze(['systemd', 'launchd'])
 /** The exact public daemon verbs this bridge may execute. */
-export const MANAGED_DAEMON_VERBS = Object.freeze(['status', 'install', 'start', 'restart', 'stop', 'uninstall'])
+export const MANAGED_DAEMON_VERBS = Object.freeze([
+  'status', 'install', 'start', 'restart', 'stop', 'uninstall', 'enable', 'disable', 'logs',
+])
+/**
+ * The fixed extra argv of a verb that needs one. `logs` is the one read-only
+ * bounded historical source read; no caller supplies a path, line count or
+ * arbitrary option.
+ */
+const MANAGED_DAEMON_FIXED_ARGS = Object.freeze({
+  logs: Object.freeze(['--lines', '20']),
+})
 /** The fixed platform helper file names the platform PRs create. */
 export const NATIVE_MANAGER_HELPER_FILES = Object.freeze({
   systemd: 'split-upgrade-systemd-manager.mjs',
@@ -46,6 +56,9 @@ export const MANAGED_DAEMON_DEADLINES = Object.freeze({
   stop: 180_000,
   uninstall: 180_000,
   restart: 240_000,
+  enable: 60_000,
+  disable: 60_000,
+  logs: 60_000,
 })
 /** The shared stdout/stderr byte cap of ONE daemon CLI child. */
 export const MANAGED_DAEMON_OUTPUT_LIMIT_BYTES = 32 * 1024
@@ -291,8 +304,9 @@ export function nativeUnitTarget(manager, accountHome, scopeId) {
 
 /**
  * Build ONE immutable native reservation from Supervisor-owned authoritative
- * inputs. `scopeId` comes from the officially stopped seed Host; `oldBuildId`
- * comes from this run's own old Profile install receipt.
+ * inputs. `scopeId` comes from the Process Scene's installed scope or the
+ * Upgrade Scene's officially stopped seed Host; `oldBuildId` is this run's own
+ * installed Profile build id (the actual build for a single-candidate Scene).
  */
 export function buildReservationFacts(input) {
   const source = requireObject(input, 'reservation input')
@@ -542,6 +556,8 @@ export function isAcceptedCustomizedObservation(observation) {
  * The ONE admission/terminal decision for one daemon verb. Every mutating verb
  * requires a reservation and a strict, owner-verified observation; unknown,
  * foreign or unverifiable service state never authorizes a manager mutation.
+ * `status` and the bounded `logs` source read are pure observations and need no
+ * admission; `enable`/`disable` mutate only an already installed owned unit.
  */
 export function allowNativeMutation({ reservation, observation, verb, cliBusy = false } = {}) {
   validateReservationFacts(reservation)
@@ -551,13 +567,39 @@ export function allowNativeMutation({ reservation, observation, verb, cliBusy = 
   const denied = reason => Object.freeze({ allowed: false, reason })
   const allowed = Object.freeze({ allowed: true, reason: null })
   if (cliBusy) return denied('NATIVE_CLI_BUSY')
-  if (action === 'status') return allowed
+  if (action === 'status' || action === 'logs') return allowed
   if (observed.state === 'unverifiable') return denied('NATIVE_SERVICE_UNVERIFIABLE')
   if (observed.state === 'reserved-but-absent' || observed.state === 'removed') {
     return action === 'install' ? allowed : denied('NATIVE_SERVICE_NOT_INSTALLED')
   }
   // installed-inactive or managed-active: an owned, verified definition exists.
   return allowed
+}
+
+/**
+ * The Supervisor-side admission for a single-candidate Process Scene, which has
+ * no seed Host and no old/new pair. It proves the same preconditions the
+ * Upgrade assertion checks where they actually apply: this run's installed
+ * scope/build, an empty Host ledger, a free seat and the selected manager.
+ */
+export function assertProcessNativeReservationScene(sceneFacts) {
+  const source = requireObject(sceneFacts, 'process reservation scene facts', 'NATIVE_RESERVATION_SCENE_INVALID')
+  if (source.kind !== 'process') fail('NATIVE_RESERVATION_SCENE_INVALID', 'this admission is the Process native scene')
+  if (source.policy !== 'single-candidate') {
+    fail('NATIVE_RESERVATION_SCENE_INVALID', 'a Process native reservation requires the single-candidate policy')
+  }
+  if (source.manager !== source.selectedManager) {
+    fail('NATIVE_RESERVATION_SCENE_INVALID', 'the reservation manager must match the selected manager')
+  }
+  if (source.activeHost !== false) fail('NATIVE_HOST_STILL_ACTIVE', 'a Host is still active')
+  if (!Array.isArray(source.hosts) || source.hosts.length !== 0) {
+    fail('NATIVE_SEED_HOST_UNEXPECTED', 'a single-candidate Process Scene records no Host generation')
+  }
+  if (source.seatFree !== true) fail('NATIVE_HOST_SEAT_STILL_HELD', 'the Host seat is still held')
+  if (source.profileBuildIdMatch !== true) {
+    fail('NATIVE_INSTALLED_BUILD_UNVERIFIED', 'the installed Profile build does not match this run receipt')
+  }
+  return Object.freeze({ kind: 'process' })
 }
 
 /**
@@ -1418,7 +1460,8 @@ export async function runFixedDaemonVerb({ installation, verb, abortSignal = nul
     error.issued = false
     throw error
   }
-  const argv = [...source.dshInvocation.slice(1), '--profile', NATIVE_PROFILE, 'daemon', action]
+  const argv = [...source.dshInvocation.slice(1), '--profile', NATIVE_PROFILE, 'daemon', action,
+    ...(MANAGED_DAEMON_FIXED_ARGS[action] ?? [])]
   await hooks.onIssued?.({ verb: action, at: new Date().toISOString() })
 
   let child
@@ -1599,7 +1642,17 @@ export async function runFixedDaemonVerb({ installation, verb, abortSignal = nul
     throw contractError('NATIVE_DAEMON_SIGNALLED', `daemon ${action} exited on signal ${String(exit.signal)}`)
   }
   if (exit.code !== 0) {
-    throw contractError('NATIVE_DAEMON_FAILED', `daemon ${action} exited with code ${String(exit.code)}`)
+    const failed = contractError('NATIVE_DAEMON_FAILED', `daemon ${action} exited with code ${String(exit.code)}`)
+    // The child really exited. Carry its exact terminal facts so the ONE
+    // explicit negative-control path can return the product's own nonzero
+    // result instead of inventing one; no other failure gains these fields.
+    Object.assign(failed, {
+      exitCode: exit.code,
+      signal: null,
+      stdout: sanitizeDaemonOutput(stdout),
+      stderr: sanitizeDaemonOutput(stderr),
+    })
+    throw failed
   }
   return Object.freeze({
     exitCode: exit.code,

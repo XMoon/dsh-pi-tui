@@ -20,6 +20,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import { expect, test } from 'vitest'
 
+import { readWorkProof, waitForWorkProofEvent } from '../../../support/split-work-proof.ts'
 import {
   createSplitProcessScene,
   type IndependentDaemonHostFacts,
@@ -99,58 +100,6 @@ async function waitForHostLog(scene: SplitProcessScene, marker: string, label: s
 function requireHost(result: IndependentDaemonResult, label: string): IndependentDaemonHostFacts {
   expect(result.host, `${label}: no Host identity was returned`).not.toBeNull()
   return result.host!
-}
-
-/**
- * Read the append-only proof file. A live read may see one incomplete final
- * row (the writer appends one JSON line at a time); a settled read must not.
- * Every complete row is validated, never silently discarded.
- */
-function proofEvents(
-  path: string,
-  label: string,
-  options: { allowIncompleteTail?: boolean } = {},
-): Array<Record<string, any>> {
-  if (!existsSync(path)) return []
-  const rows = readFileSync(path, 'utf8').split('\n')
-  const trailing = rows.pop() ?? ''
-  const events: Array<Record<string, any>> = []
-  for (const [index, line] of rows.entries()) {
-    if (line === '') continue
-    try {
-      events.push(JSON.parse(line) as Record<string, any>)
-    } catch {
-      throw new Error(`${label}: malformed complete proof row ${String(index + 1)}: ${line.slice(0, 200)}`)
-    }
-  }
-  if (trailing !== '') {
-    try {
-      events.push(JSON.parse(trailing) as Record<string, any>)
-    } catch {
-      if (options.allowIncompleteTail !== true) {
-        throw new Error(`${label}: incomplete final proof row`)
-      }
-    }
-  }
-  return events
-}
-
-async function waitForProofEvent(
-  path: string,
-  kind: string,
-  label: string,
-  timeoutMs = 120_000,
-): Promise<Record<string, any>> {
-  const started = Date.now()
-  for (;;) {
-    const events = proofEvents(path, `${label} live proof`, { allowIncompleteTail: true })
-    const event = events.find(candidate => candidate.kind === kind)
-    if (event !== undefined) return event
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: no ${kind} proof event appeared within ${String(timeoutMs)}ms (${JSON.stringify(events.map(candidate => candidate.kind))})`)
-    }
-    await sleep(100)
-  }
 }
 
 function requireHeldWorkFacts(scene: SplitProcessScene): IndependentDaemonSceneFacts {
@@ -414,11 +363,11 @@ test('interrupts real held work through daemon stop without replaying it in the 
     const host = requireHost(started, 'held-work start')
     expect(host.authenticatedAt).toBeTypeOf('string')
 
-    const turnStart = await waitForProofEvent(facts.proofPath!, 'turn-start', 'the fixture in-flight turn')
+    const turnStart = await waitForWorkProofEvent(facts.proofPath!, 'turn-start', 'the fixture in-flight turn')
     expect(turnStart.pid, 'the fixture turn did not run inside the authenticated Host').toBe(host.pid)
-    const sessionCreated = await waitForProofEvent(facts.proofPath!, 'session-created', 'the fixture Session')
+    const sessionCreated = await waitForWorkProofEvent(facts.proofPath!, 'session-created', 'the fixture Session')
     expect(sessionCreated.pid, 'the fixture Session did not run inside the authenticated Host').toBe(host.pid)
-    const turnSubmitted = await waitForProofEvent(facts.proofPath!, 'turn-submitted', 'the fixture submitted turn')
+    const turnSubmitted = await waitForWorkProofEvent(facts.proofPath!, 'turn-submitted', 'the fixture submitted turn')
     expect(turnSubmitted.pid, 'the fixture turn was submitted outside the authenticated Host').toBe(host.pid)
     expect(turnSubmitted.sessionId).toBe(sessionCreated.sessionId)
     const sessionId = String(sessionCreated.sessionId)
@@ -452,7 +401,7 @@ test('interrupts real held work through daemon stop without replaying it in the 
     expect(stopped.scope.launch).toBe('absent')
     expect(stopped.scope.liveHosts).toEqual([])
 
-    const turnAborted = await waitForProofEvent(facts.proofPath!, 'turn-aborted', 'the Host-observed turn abort')
+    const turnAborted = await waitForWorkProofEvent(facts.proofPath!, 'turn-aborted', 'the Host-observed turn abort')
     expect(turnAborted.pid, 'the aborted turn did not belong to the stopped Host').toBe(host.pid)
     const eventsAfterStop = scene.sessionEvents(sessionId) ?? []
     const userMessages = eventsAfterStop.filter(event => event.type === 'user/message'
@@ -488,7 +437,7 @@ test('interrupts real held work through daemon stop without replaying it in the 
     // The successor has reached its settled terminal cut. The proof file is
     // complete; every row is validated, and the exact durable Session must show
     // one submission/abort with no replay or fabricated completion.
-    const settledProof = proofEvents(facts.proofPath!, 'held-work settled proof')
+    const settledProof = readWorkProof(facts.proofPath!, 'held-work settled proof')
     expect(settledProof.filter(event => event.kind === 'session-created')).toHaveLength(1)
     expect(settledProof.filter(event => event.kind === 'turn-submitted')).toHaveLength(1)
     expect(settledProof.filter(event => event.kind === 'turn-start')).toHaveLength(1)
