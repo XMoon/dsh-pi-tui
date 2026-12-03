@@ -243,6 +243,9 @@ test(TEST_TITLE, async () => {
     if (inheritedJob === 'not-loaded' || inheritedJob === 'unknown') throw new Error('the inherit PATH job is not loaded')
     expect(inheritedJob.environment.DSH_PI_TUI_HOST_PATH_MODE).toBe('inherit')
     expect(inheritedJob.environment.PATH).toBe(facts!.managedEnvironment!.PATH)
+    expect(plistSnapshot(reservation.unitPath).bytes.equals(inheritSnapshot.bytes),
+      'the inherit start rewrote the owned plist').toBe(true)
+    expect(plistSnapshot(reservation.unitPath).mode).toBe(inheritSnapshot.mode)
     const inheritClient = await scene.startPublicDaemon({ label: 'path-inherit', backend: 'daemon', pathEnvironment: 'peer' })
     launches.push(inheritClient)
     expect(inheritClient.host!.pid, 'the inherit PATH Client attached to another Host').toBe(inheritedPid)

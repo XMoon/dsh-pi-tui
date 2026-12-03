@@ -23,7 +23,7 @@ import { join } from 'node:path'
 
 import { expect, test } from 'vitest'
 
-import { createSplitProcessScene, type PublicDaemonLaunch, type SplitProcessScene } from '../../../support/split-process-fixture.ts'
+import { createSplitProcessScene, type PublicDaemonLaunch } from '../../../support/split-process-fixture.ts'
 import { parseStatusFields, requireStatusFields } from '../../../support/split-native-process-qualification.ts'
 import {
   decodePlist,
@@ -77,6 +77,7 @@ test(TEST_TITLE, async () => {
     expect(cold.host, 'the public cold launch captured no Host').not.toBeNull()
     expect(cold.host!.native, 'the independent Host was mislabelled as manager-owned').toBe(false)
     const firstHost = cold.host!
+    expect(firstHost.instanceId, 'the first independent Host published no instance identity').toBeTruthy()
     expect(firstHost.scopeId).toBe(scene.scope.scopeId)
     expect(firstHost.buildId).toBe(scene.scope.buildId)
     const coldStatus = requireStatusFields(await scene.runProfileDaemon('status'), {
@@ -191,6 +192,7 @@ test(TEST_TITLE, async () => {
     expect(recold.host, 'the second detached cold launch captured no Host').not.toBeNull()
     expect(recold.host!.native, 'the second independent Host was mislabelled as managed').toBe(false)
     const secondHost = recold.host!
+    expect(secondHost.instanceId, 'the second independent Host published no instance identity').toBeTruthy()
     expect(secondHost.pid).not.toBe(firstHost.pid)
     expect(secondHost.instanceId).not.toBe(firstHost.instanceId)
     expect(kernelState(secondHost.pid, secondHost.birth)).toBe('alive')
