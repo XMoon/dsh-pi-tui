@@ -2039,9 +2039,12 @@ test('TSP PR2: inspector-only data never invalidates a painted native action', a
   assert.equal(detailBody(pane)?.id, body.id, 'the open reading keeps the SAME body identity')
   assert.equal(back()?.id, backId, 'the open reading keeps the SAME Back identity')
 
+  const scrollsBefore = scrollOps(pane).length
   pane.key('\u001b[B')
-  await waitUntil('the body scroll addresses the SAME body after the refresh', () =>
-    scrollOps(pane).at(-1)?.id === body.id)
+  await waitUntil('the key-driven scroll addresses the SAME body after the refresh', () =>
+    scrollOps(pane).length === scrollsBefore + 1)
+  assert.deepEqual(scrollOps(pane).at(-1), { id: body.id, to: 'line-down' },
+    'the key-driven scroll still names the same painted body')
   pane.key('\u001b')
   await waitUntil('Back returns to the same Picker', () => details(pane) === undefined && picker(pane) !== undefined)
   assert.equal(props(pane).selected, selectedBefore, 'the selection survives the reading and its refresh')
