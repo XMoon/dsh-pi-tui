@@ -128,6 +128,39 @@ test('the shared owner refuses a second exact-Agent MCP reservation until the fi
   owner.dispose()
 })
 
+test('a pending mount that fails before owning a Fiber releases its exact-Agent reservation', async () => {
+  const agent = makeAgent('OWN4')
+  const live = new Map([[agent.id, agent]])
+  const mountGate = deferred<AcpScopedMcpLease>()
+  let mounts = 0
+  let retireAttempts = 0
+  const { owner, servers } = harness(live, {
+    mount: async () => {
+      mounts += 1
+      if (mounts === 1) return await mountGate.promise
+      return makeLease(agent)
+    },
+    retire: async () => { retireAttempts += 1 },
+  })
+  const pending = owner.reserveMcp({
+    agent, session: agent.session, servers,
+    stillCurrent: () => 'current',
+  })
+  // The root close / caller cancel wins while the kernel mount is pending.
+  pending.retire()
+  mountGate.reject(new AcpScopedMcpError('START_FAILED', 'the pending mount failed before owning a Fiber'))
+  await assert.rejects(pending.ready)
+  // The settled mount task owns no lease: there is no residual to fence, so
+  // the pending abort must release the record instead of keeping CONFLICT.
+  await pending.retired
+  assert.equal(retireAttempts, 0, 'a mount without a lease starts no retirement attempt')
+  const successor = owner.reserveMcp({ agent, session: agent.session, servers, stillCurrent: () => 'current' })
+  await successor.ready
+  successor.retire()
+  await successor.retired
+  owner.dispose()
+})
+
 test('an unconfirmed retirement keeps the record fenced until the real closure/absence recheck confirms', async () => {
   const agent = makeAgent('OWN2')
   const live = new Map([[agent.id, agent]])

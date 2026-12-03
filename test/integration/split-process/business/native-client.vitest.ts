@@ -8301,6 +8301,20 @@ test('PR4 scoped M pending startup is exclusive, aborts honestly on root close a
     await waitFor('hung MCP child exit after root close', () => processAlive(hangPid), alive => !alive, 120_000)
     const probeAfterHang = await b1Control(host, 'probe', { sessionId: a.sessionId })
     expect(probeAfterHang.toolNames ?? [], 'the hung child never publishes a tool').not.toContain('mcp__b1scope__echo')
+    // The aborted pending mount owned no Fiber; its reservation must be gone,
+    // not fenced forever, for the SAME exact Agent.
+    const successor = await attachInstalled(scene, host, attach)
+    clients.push(successor)
+    const successorProof = join(host.workloadRoot!, 'b1-c3-successor.jsonl')
+    const successorHandle = ok(await successor.openSession(a.sessionId, {
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c3i-${randomUUID().slice(0, 8)}`, successorProof)],
+    }), 'A: successor M after the aborted pending mount')
+    const successorNonce = `pr4c3j-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, successorHandle, `B1_ECHO_A ${successorNonce}`, 'A: successor echo')
+    const successorFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', successorNonce, 'A: successor facts')
+    expect(successorFacts.hasEchoTool, 'the same exact Agent admits a fresh M set').toBe(true)
+    await successorHandle.close()
+    await successor.close()
   } finally {
     try { await acp?.close() } catch { /* carrier already gone */ }
     for (const client of clients.reverse()) {
@@ -8337,6 +8351,11 @@ test('PR4 scoped partial mount rolls back its own S and keeps the existing ACP M
     const client = await attachInstalled(scene, host, attach)
     clients.push(client)
     a = await createPr4WorkspaceSession(scene, client, 'c3b')
+    await expect(client.openSession(a.sessionId, { systemPromptAppend: 42 as never }))
+      .rejects.toMatchObject({ code: 'NATIVE_CLIENT_INVALID_INPUT' })
+    await expect(client.openSession(a.sessionId, {
+      mcpServers: [{ name: 'invalid', command: '/bin/true', args: [], env: [], extra: true } as never],
+    })).rejects.toMatchObject({ code: 'NATIVE_CLIENT_INVALID_INPUT' })
 
     const goodProof = join(host.workloadRoot!, 'b1-partial-good.jsonl')
     const failProof = join(host.workloadRoot!, 'b1-partial-fail.jsonl')

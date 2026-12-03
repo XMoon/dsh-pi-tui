@@ -3294,7 +3294,14 @@ function captureContributionOptions(options: NativeOpenSessionOptions | undefine
       throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'mcpServers must be an array')
     }
     if (options.mcpServers.length > 0) {
-      mcpServers = parseNativeScopedMcpServers(options.mcpServers)
+      try {
+        mcpServers = parseNativeScopedMcpServers(options.mcpServers)
+      } catch (error) {
+        throw nativeError(
+          'NATIVE_CLIENT_INVALID_INPUT',
+          error instanceof Error ? error.message : 'mcpServers contains an invalid server declaration',
+        )
+      }
     }
   }
   return {

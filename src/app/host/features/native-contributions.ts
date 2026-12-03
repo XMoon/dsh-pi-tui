@@ -229,9 +229,12 @@ export class NativeContributionsHostService extends TypertRemoteService {
         return
       }
       if (signal.aborted) return
+      // Register the terminal observation BEFORE the ready yield: the consumer
+      // may receive the frame and the real terminal in the same scheduler turn.
+      const terminal = this.waitTerminal(agent, signal)
       visible = true
       yield { kind: 'ready' }
-      await this.waitTerminal(agent, signal)
+      await terminal
     } finally {
       visible = false
       try {
@@ -294,8 +297,11 @@ export class NativeContributionsHostService extends TypertRemoteService {
         yield refused('NATIVE_CONTRIBUTION_STALE')
         return
       }
+      // Register the terminal observation BEFORE the ready yield so an Agent
+      // disposal in the ready frame's wake-up window is never lost.
+      const terminal = this.waitTerminal(agent, signal)
       yield { kind: 'ready' }
-      await this.waitTerminal(agent, signal)
+      await terminal
     } finally {
       reservation?.retire()
     }

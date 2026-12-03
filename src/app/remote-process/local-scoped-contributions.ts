@@ -400,12 +400,15 @@ export class ScopedContributionsOwner {
         const lease = error instanceof ScopedMcpError ? error.lease : undefined
         if (lease !== undefined) record.lease = lease
         record.rejectReady(error)
-        if (lease !== undefined || record.retireIntent || this.shuttingDown) {
+        if (lease !== undefined) {
           // A failed mount may still own a real residual (unconfirmed rollback):
           // keep the record and let the SAME attempt/terminal facts settle it.
           this.startRetireAttempt(record)
           return
         }
+        // The kernel rejected without a lease: it owns no Fiber, so the mount
+        // task itself is the clean no-residual proof even after a pending
+        // retire/root abort. Releasing here prevents a permanent CONFLICT.
         this.confirmRecord(record)
       }
     })()
