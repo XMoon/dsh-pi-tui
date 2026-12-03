@@ -7924,7 +7924,6 @@ function rememberAcpEndpointReservation(scopeId, endpoint, facts, label = 'ACP e
       throw new Error(`${label}: a prior ACP carrier has no proven terminal`)
     }
   }
-  acpScopeReservation.observed = true
   acpScopeReservation.ownedEndpoint = { dev: facts.dev, ino: facts.ino }
   return acpScopeReservation
 }
