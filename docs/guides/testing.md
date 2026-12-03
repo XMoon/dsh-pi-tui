@@ -622,6 +622,16 @@ single-candidate entry and requires a real non-root uid, a usable
 `SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1` opt-in. A missing prerequisite is a
 nonzero `NOT_VERIFIED`, never a skipped pass.
 
+`mise exec -- pnpm test:split:process:launchd` selects only the
+`split-process-launchd` Vitest project
+(`test/integration/split-process/launchd/**/*.vitest.ts`). It is the macOS-native
+single-candidate entry and requires the current ordinary user's real
+`gui/<uid>` launchd domain, a non-root uid, the explicit
+`SPLIT_VITEST_LAUNCHD_ISOLATED=1` opt-in and the same private
+`SPLIT_VITEST_TMP_BASE` / `SPLIT_VITEST_CANDIDATE_TGZ` inputs. It is opt-in and
+is not part of `mise run test`, `mise run check` or `verify:release`. A missing
+prerequisite is a nonzero `NOT_VERIFIED`, never a skipped pass.
+
 The bounded `readAuthority` probe includes directory browsing with typed,
 Supervisor-owned Host targets and caller/carrier interruption on the fixture
 target. See the [fixture contract](../../test/support/split-process-fixture.ts)
@@ -802,6 +812,8 @@ case-specific selection must use its declared mode/window pairing; for example:
 ```sh
 mise exec -- node test/support/split-supervisor-signal-probe.mjs \
   --mode process-worker-kill --at qualification-client-spawned --case cross-home-seat-refusal
+mise exec -- node test/support/split-supervisor-signal-probe.mjs \
+  --mode process-worker-kill --at managed-host-client-attached --case launchd-managed-client
 ```
 
 A Worker-kill proof requires an independently observed real live checkpoint

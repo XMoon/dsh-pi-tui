@@ -93,8 +93,8 @@ export interface SplitProcessScopeFacts {
   hostSeat: { kind: string; name?: string; path?: string }
 }
 
-/** The one native manager this Process project owns. */
-export type ProcessNativeManager = 'systemd'
+/** The two native managers the Process native project owns. */
+export type ProcessNativeManager = 'systemd' | 'launchd'
 /** The two fixed Process work loads the native project may declare. */
 export type ProcessNativeWorkloadMode = 'held-work' | 'host-default-environment'
 
@@ -128,6 +128,8 @@ export type ProcessManagedDaemonVerb =
 export interface ProcessManagedDaemonOptions {
   /** Request the ONE explicit real-product nonzero result path. */
   expectExitFailure?: true
+  /** Install a fresh launchd definition with the explicit startup opt-in. */
+  autostart?: true
 }
 
 export type ProcessHostScenario =
@@ -2218,6 +2220,7 @@ class ProcessScene implements SplitProcessScene {
     return await this.request('NATIVE_RUN_PROFILE_DAEMON', {
       verb,
       ...(options.expectExitFailure === undefined ? {} : { expectExitFailure: options.expectExitFailure }),
+      ...(options.autostart === undefined ? {} : { autostart: options.autostart }),
     }, verb === 'install' || verb === 'start' || verb === 'restart' ? 420_000 : 240_000) as {
       exitCode: number
       stdout: string
@@ -3102,8 +3105,8 @@ async function createScene(options: {
   if (options.browser === true && options.independentDaemon !== undefined) {
     throw new Error('createSplitProcessScene: browser and independentDaemon are mutually exclusive')
   }
-  if (options.native !== undefined && options.native !== 'systemd') {
-    throw new Error('createSplitProcessScene: native must be systemd')
+  if (options.native !== undefined && options.native !== 'systemd' && options.native !== 'launchd') {
+    throw new Error('createSplitProcessScene: native must be systemd or launchd')
   }
   if (options.native !== undefined && (options.browser === true || options.independentDaemon !== undefined)) {
     throw new Error('createSplitProcessScene: native and browser/independentDaemon intents are mutually exclusive')

@@ -57,6 +57,7 @@ import {
   loadNativeManagerAdapter,
   mergeHostIdentityLedger,
   nativeIdentityRecordMatches,
+  nativeManagerHelperPath,
   nativeObservationCommitAllowed,
   runOwnedNativeCli,
   nativeBootstrapAdmission,
@@ -300,6 +301,10 @@ let hostStatusSequence = 0
 let processReadAuthoritySequence = 0
 /** The ONE native managed-service bridge state, or undefined for process scenes. */
 let nativeRuntime
+/** The real OS account home admitted by the native preflight (never a guess). */
+let nativeAccountHome
+/** The real non-root uid admitted by the native preflight. */
+let nativeAdmittedUid
 /** The one-shot native cleanup of this run (idempotent across FINALIZE/disconnect). */
 let nativeCleanupPromise
 
@@ -3878,11 +3883,12 @@ function nativeCliHooks(verb, { mutating = true, recordOperation = true } = {}) 
 }
 
 /** Execute ONE fixed daemon verb through the scene-level cancellation scope. */
-async function executeNativeDaemonVerb(verb, { mutating = true, abortSignal, recordOperation = true } = {}) {
+async function executeNativeDaemonVerb(verb, { mutating = true, abortSignal, recordOperation = true, autostart } = {}) {
   const runtime = requireNativeRuntime(`daemon ${verb}`)
   return await runFixedDaemonVerb({
     installation: nativeDaemonInstallation(),
     verb,
+    ...(autostart === true ? { autostart: true } : {}),
     // Business commands share the Scene cancellation scope; the dedicated
     // cleanup sequence owns its own scope so an earlier abort cannot silently
     // skip the official stop/uninstall.
@@ -3898,7 +3904,7 @@ async function executeNativeDaemonVerb(verb, { mutating = true, abortSignal, rec
  * cleanup verbs may pass `allowClosed` because the cleanup itself is the owner
  * of the closing lifecycle.
  */
-async function runNativeCli(verb, { mutating = true, abortSignal, recordOperation = true, allowClosed = false } = {}) {
+async function runNativeCli(verb, { mutating = true, abortSignal, recordOperation = true, allowClosed = false, autostart } = {}) {
   const runtime = requireNativeRuntime(`daemon ${verb}`)
   return await runOwnedNativeCli({
     slot: runtime,
@@ -3907,7 +3913,7 @@ async function runNativeCli(verb, { mutating = true, abortSignal, recordOperatio
     lifecycleClosed,
     refreshFence: () => refreshNativeCliFence(),
     setFence: (failedVerb, error) => setNativeCliFence(failedVerb, error, runtime.cliPending),
-    execute: async action => await executeNativeDaemonVerb(action, { mutating, abortSignal, recordOperation }),
+    execute: async action => await executeNativeDaemonVerb(action, { mutating, abortSignal, recordOperation, autostart }),
   })
 }
 
@@ -4318,10 +4324,10 @@ async function handleBootstrapProcess(message) {
   if (message.browser !== undefined && message.browser !== true) {
     throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS browser intent must be omitted or true')
   }
-  if (message.native !== undefined && message.native !== 'systemd') {
-    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS native intent must be systemd')
+  if (message.native !== undefined && message.native !== 'systemd' && message.native !== 'launchd') {
+    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS native intent must be systemd or launchd')
   }
-  const nativeIntent = message.native === 'systemd'
+  const nativeIntent = message.native === 'systemd' || message.native === 'launchd'
   if (nativeIntent && (message.browser === true || message.independentDaemon !== undefined)) {
     throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS native and browser/independentDaemon intents are mutually exclusive')
   }
@@ -4347,15 +4353,25 @@ async function handleBootstrapProcess(message) {
   }
   // Native admission and platform-helper loading happen BEFORE the Scene root,
   // Profile install or any manager IO. The explicit opt-in is part of the
-  // admission: without it the real current-user manager is never touched.
+  // admission: without it the real current-user manager is never touched. The
+  // Darwin branch runs the EXISTING fixed U4 preflight and uses the account
+  // home it proved; the Worker never performs a second manager check.
   let nativeAdmission
   let nativeAdapter
+  nativeAccountHome = undefined
+  nativeAdmittedUid = undefined
   if (nativeIntent) {
-    if (process.env.SPLIT_PROCESS_MANAGED_HOST_ISOLATED !== '1') {
+    if (message.native === 'systemd' && process.env.SPLIT_PROCESS_MANAGED_HOST_ISOLATED !== '1') {
       throw new Error('NATIVE_SYSTEMD_USER_ENV_UNAVAILABLE: set SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1 to consent to scoped current-user manager operations')
     }
     const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-    nativeAdmission = nativeBootstrapAdmission({ policy: 'native', manager: 'systemd', platform: process.platform, uid })
+    nativeAdmission = nativeBootstrapAdmission({ policy: 'native', manager: message.native, platform: process.platform, uid })
+    if (nativeAdmission.manager === 'launchd') {
+      const helper = await import(pathToFileURL(nativeManagerHelperPath('launchd')).href)
+      const admitted = await helper.preflightLaunchdTestEnvironment()
+      nativeAccountHome = admitted.accountHome
+      nativeAdmittedUid = admitted.uid
+    }
     nativeAdapter = await loadNativeManagerAdapter(nativeAdmission.manager)
   }
   initReceipt(tmpBase, { pid: message.workerPid, ppid: message.workerPpid }, {
@@ -4979,8 +4995,8 @@ async function handleNativeReserveManagedService() {
   const result = await executeNativeServiceReservation({
     reservationInput: {
       manager: runtime.manager,
-      uid: typeof process.getuid === 'function' ? process.getuid() : undefined,
-      accountHome: realpathSync(userInfo().homedir),
+      uid: nativeAdmittedUid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined),
+      accountHome: nativeAccountHome ?? realpathSync(userInfo().homedir),
       profileRealpath: realpathSync(scene.installation.profileDir),
       dshHome: realpathSync(scene.installation.dshHome),
       scopeId,
@@ -5016,6 +5032,16 @@ async function handleNativeRunProfileDaemon(message) {
   if (message.expectExitFailure !== undefined && message.expectExitFailure !== true) {
     throw new Error('INPUT_UNQUALIFIED: NATIVE_RUN_PROFILE_DAEMON expectExitFailure must be omitted or true')
   }
+  if (message.autostart !== undefined && message.autostart !== true) {
+    throw new Error('INPUT_UNQUALIFIED: NATIVE_RUN_PROFILE_DAEMON autostart must be omitted or true')
+  }
+  const autostart = message.autostart === true
+  if (autostart && verb !== 'install') {
+    throw new Error('INPUT_UNQUALIFIED: NATIVE_RUN_PROFILE_DAEMON autostart is admitted only for install')
+  }
+  if (autostart && (scene.kind !== 'process' || runtime.manager !== 'launchd')) {
+    throw new Error('INPUT_UNQUALIFIED: NATIVE_RUN_PROFILE_DAEMON autostart requires a native Process launchd Scene')
+  }
   const expectExitFailure = message.expectExitFailure === true
   if (runtime.cliPending !== undefined) {
     throw new Error(`NATIVE_CLI_BUSY: daemon ${String(runtime.cliPending.verb)} is still in flight`)
@@ -5040,7 +5066,7 @@ async function handleNativeRunProfileDaemon(message) {
   }
   let result
   try {
-    result = await runNativeCli(verb, { mutating: !readOnly })
+    result = await runNativeCli(verb, { mutating: !readOnly, autostart })
     // Every successful official mutation is verified against the real manager
     // before the Worker receives the exit facts; a pure read already is its own
     // observation.
@@ -13486,7 +13512,7 @@ async function probeNativePublicRoute() {
     kernel: inspection.mainPid === null ? null : nativeKernelFacts(inspection.mainPid),
     verifiedAt: now(),
   })
-  if (observation.state === 'reserved-but-absent') return { mode: 'detached' }
+  if (observation.state === 'reserved-but-absent' || observation.state === 'removed') return { mode: 'detached' }
   if (observation.state === 'installed-inactive') return { mode: 'cold' }
   if (observation.state !== 'managed-active' || observation.mainPid === null) {
     throw new Error(`START_PUBLIC_DAEMON: the native managed service is not a usable public route (${observation.state}: ${String(observation.reason)})`)
@@ -14727,7 +14753,11 @@ function createHostPathProbes(root, hostHome, nonce) {
   const localBin = join(hostHome, '.local', 'bin')
   const miseShims = join(hostHome, '.local', 'share', 'mise', 'shims')
   const cargoBin = join(hostHome, '.cargo', 'bin')
-  const pnpmDir = join(hostHome, '.local', 'share', 'pnpm')
+  // The real per-OS pnpm default both Host startup paths resolve:
+  // Darwin uses `$HOME/Library/pnpm`, Linux `$HOME/.local/share/pnpm`.
+  const pnpmDir = process.platform === 'darwin'
+    ? join(hostHome, 'Library', 'pnpm')
+    : join(hostHome, '.local', 'share', 'pnpm')
   const explicitBin = join(root, 'explicit bin')
   const clientOnlyBin = join(root, 'client-only bin')
   for (const dir of [localBin, miseShims, cargoBin, pnpmDir, explicitBin, clientOnlyBin]) {
@@ -16225,13 +16255,16 @@ async function handlePublicDaemonStop(message) {
   const host = handle.host
   if (host === undefined) throw new Error('PUBLIC_DAEMON_STOP: this public launch owns no Host')
   // This route stops ONE independent Host. In a native Scene it is admitted only
-  // while the run-owned service definition is either absent or a strictly owned
-  // inactive definition with no MainPID: a managed Host is stopped through the
-  // official daemon CLI, never through the detached-host route.
+  // while the run-owned service definition is absent (never installed or since
+  // removed) or a strictly owned inactive definition with no MainPID: a managed
+  // Host is stopped through the official daemon CLI, never through the
+  // detached-host route. The classifier already guarantees that both absent
+  // states mean file=absent + managerObserved + not-loaded with no PID.
   if (isNativeScene() && nativeRuntime?.reservation !== undefined) {
     const verified = await observeNativeService({ runStatus: false })
     const state = verified.observation.state
     const detachedPrecondition = state === 'reserved-but-absent'
+      || state === 'removed'
       || (state === 'installed-inactive' && verified.observation.mainPid === null)
     if (!detachedPrecondition) {
       throw new Error(`PUBLIC_DAEMON_STOP: the native managed service is not a detached-Host precondition (${state})`)

@@ -1387,18 +1387,30 @@ export function combineNativeFailures(primary, cleanup) {
  * The exact official daemon CLI child. `onIssued` is the commit point: the
  * Supervisor persists `phase=ISSUED` BEFORE the spawn. Only this exact child is
  * ever signalled on timeout/abort; a timeout never escalates to a service PID.
+ *
+ * `autostart` is the ONE optional real product install parameter: only a fresh
+ * Darwin `install` may carry it, and it is appended as the fixed
+ * `--autostart` flag. Any other combination is refused before the spawn, so
+ * this primitive never becomes an arbitrary argv channel.
  */
-export async function runFixedDaemonVerb({ installation, verb, abortSignal = null, hooks = {}, spawnImpl = spawn, timing } = {}) {
+export async function runFixedDaemonVerb({ installation, verb, autostart, abortSignal = null, hooks = {}, spawnImpl = spawn, timing } = {}) {
   const action = requireManagedDaemonVerb(verb)
   const source = requireObject(installation, 'installation', 'NATIVE_DAEMON_INSTALLATION_INVALID')
   if (!Array.isArray(source.dshInvocation) || source.dshInvocation.length < 2
     || source.dshInvocation.some(value => typeof value !== 'string' || value === '')) {
     fail('NATIVE_DAEMON_INSTALLATION_INVALID', 'installation.dshInvocation must be the executable plus its entry')
   }
+  if (autostart !== undefined && autostart !== false && autostart !== true) {
+    fail('NATIVE_DAEMON_AUTOSTART_INVALID', 'autostart must be omitted, true or false')
+  }
+  const platform = source.platform ?? process.platform
+  if (autostart === true && (action !== 'install' || platform !== 'darwin')) {
+    fail('NATIVE_DAEMON_AUTOSTART_INVALID', 'autostart is admitted only for the Darwin install verb')
+  }
   const profileDir = requireAbsolutePath(source.profileDir, 'installation.profileDir', 'NATIVE_DAEMON_INSTALLATION_INVALID')
   const env = buildNativeDaemonEnvironment({
     baseEnv: source.env,
-    platform: source.platform ?? process.platform,
+    platform,
     runtimeDir: source.runtimeDir ?? null,
     busPath: source.busPath ?? null,
   })
@@ -1435,7 +1447,8 @@ export async function runFixedDaemonVerb({ installation, verb, abortSignal = nul
     throw error
   }
   const argv = [...source.dshInvocation.slice(1), '--profile', NATIVE_PROFILE, 'daemon', action,
-    ...(MANAGED_DAEMON_FIXED_ARGS[action] ?? [])]
+    ...(MANAGED_DAEMON_FIXED_ARGS[action] ?? []),
+    ...(autostart === true ? ['--autostart'] : [])]
   await hooks.onIssued?.({ verb: action, at: new Date().toISOString() })
 
   let child
