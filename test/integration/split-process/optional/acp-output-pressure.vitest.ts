@@ -63,6 +63,24 @@ const DERIVED_FRAME_BUDGET = Math.max(
 )
 const CAPTURE_BOUND_BYTES = 1024 * 1024
 
+interface PressureDecodedRecord {
+  method?: string
+  sessionId?: string
+  sessionUpdate?: string
+  contentType?: string
+}
+
+function pressureDecodedRecord(message: Record<string, any>): PressureDecodedRecord {
+  return {
+    ...(typeof message.method === 'string' ? { method: message.method } : {}),
+    ...(typeof message.params?.sessionId === 'string' ? { sessionId: message.params.sessionId } : {}),
+    ...(typeof message.params?.update?.sessionUpdate === 'string'
+      ? { sessionUpdate: message.params.update.sessionUpdate } : {}),
+    ...(typeof message.params?.update?.content?.type === 'string'
+      ? { contentType: message.params.update.content.type } : {}),
+  }
+}
+
 function hash(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
@@ -134,9 +152,19 @@ async function openView(
 ): Promise<{ carrier: AcpCarrier; view: SplitAcpViewClient }> {
   const carrier = await scene.openAcpRaw(host)
   const view = new SplitAcpViewClient(carrier, { name: label, ...options })
-  const initialized = await view.initialize()
-  expect(initialized.protocolVersion, `${label}: ACP v1`).toBe(1)
-  return { carrier, view }
+  try {
+    const initialized = await view.initialize()
+    expect(initialized.protocolVersion, `${label}: ACP v1`).toBe(1)
+    return { carrier, view }
+  } catch (error) {
+    const cleanupErrors: Error[] = []
+    try { await view.close() } catch (cleanupError) { cleanupErrors.push(cleanupError as Error) }
+    try { await carrier.close() } catch (cleanupError) { cleanupErrors.push(cleanupError as Error) }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([error, ...cleanupErrors], `${label}: ACP initialization and local cleanup failed`)
+    }
+    throw error
+  }
 }
 
 interface Flight {
@@ -171,6 +199,9 @@ async function startPrompt(
   const durable = await scene.waitForSessionEvent(sessionId, start,
     event => event.type === 'user/message' && event.data?.source?.rpcId === admitted.source.rpcId,
     `${label}: durable user/message`)
+  expect(durable.data?.id, `${label}: the committed message is the exact inserted occurrence`).toBe(admitted.id)
+  expect(durable.data?.source?.kind, `${label}: the committed source is the authored user`).toBe('user')
+  expect(durable.data?.source?.rpcId, `${label}: the committed rpc id is the inserted rpc id`).toBe(admitted.source.rpcId)
   const events = scene.sessionEvents(sessionId) ?? []
   const userIndex = events.findIndex((event, index) => index >= start
     && event.type === 'user/message' && event.data?.id === admitted.id)
@@ -222,7 +253,10 @@ function assertCleanTextFlight(
   committed: string,
   label: string,
 ): void {
-  const updates = contentUpdatesFrom(view, sessionId, from)
+  const fullWindow = view.updates().slice(from)
+  expect(fullWindow.every(update => update.sessionId === sessionId),
+    `${label}: every update in the fresh window belongs to the exact Session`).toBe(true)
+  const updates = fullWindow.filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate)))
   expect(updates.length, `${label}: at least one content update`).toBeGreaterThan(0)
   for (const update of updates) {
     expect(update.update.sessionUpdate, `${label}: only agent message chunks`).toBe('agent_message_chunk')
@@ -385,8 +419,8 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
     const vRecovery = await openView(scene, host, 'acp-pressure-v-recovery')
     carriers.push(vRecovery.carrier)
     views.push(vRecovery.view)
-    await resumeBounded(vRecovery.view, sessionV, ensureWorkspace(scene, 'acp-pressure-v'), 'slow reader recovery')
     const vFrom = vRecovery.view.updates().length
+    await resumeBounded(vRecovery.view, sessionV, ensureWorkspace(scene, 'acp-pressure-v'), 'slow reader recovery')
     const vHealth = await startPrompt(scene, vRecovery.view, sessionV, healthyMarker, 'slow reader clean health')
     const vEnd = await waitForTurnEnd(scene, sessionV, vHealth, 'slow reader clean health')
     expect(vEnd.data?.reason?.kind, 'slow reader recovery completes').toBe('completed')
@@ -397,6 +431,14 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
       && update.update.content?.type === 'image'), 'the recovery View never sees the old image').toBe(false)
     assertCleanTextFlight(vRecovery.view, sessionV, vFrom,
       assistantTextOf(scene.sessionEvents(sessionV) ?? [], vHealth.turn), 'slow reader clean health')
+    const vClose = await vRecovery.view.request(acp.methods.agent.session.close, { sessionId: sessionV })
+    expect(vClose, 'the recovered slow-reader View detaches normally').toEqual({})
+    await vRecovery.view.close()
+    await vRecovery.carrier.close()
+    const vTerminal = await vRecovery.carrier.waitTerminal(120_000)
+    expect(vTerminal.kind, 'the recovered slow-reader carrier reaches its real terminal').toBe('socket-close')
+    views.splice(views.indexOf(vRecovery.view), 1)
+    carriers.splice(carriers.indexOf(vRecovery.carrier), 1)
 
     // ── P2: a physical EOF during an official Store read keeps the claim ────
     const q = await openView(scene, host, 'acp-pressure-late-read')
@@ -444,8 +486,8 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
     const lateEnd = await scene.waitForSessionEvent(tuiSession, lateStart.start, event => event.type === 'turn/end'
       && event.data?.turn === lateStart.turn, 'late read original turn terminal')
     expect(lateEnd.data?.reason?.kind, 'the original turn reaches its real terminal').toBe('completed')
-    await resumeBounded(r.view, tuiSession, tuiCwd, 'late read claim recovery')
     const rFrom = r.view.updates().length
+    await resumeBounded(r.view, tuiSession, tuiCwd, 'late read claim recovery')
     const rHealth = await startPrompt(scene, r.view, tuiSession, healthyMarker, 'late read fresh health')
     const rEnd = await waitForTurnEnd(scene, tuiSession, rHealth, 'late read fresh health')
     expect(rEnd.data?.reason?.kind, 'the fresh View completes its own turn').toBe('completed')
@@ -462,16 +504,19 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
       'the TUI keeps its original Session')
     // Join the P2 recovery View before P3, so the overflow case does not add a
     // second live ACP connection.
-    await r.view.close().catch(() => undefined)
-    await r.carrier.close().catch(() => undefined)
+    const rClose = await r.view.request(acp.methods.agent.session.close, { sessionId: tuiSession })
+    expect(rClose, 'the late-read recovery View detaches normally').toEqual({})
+    await r.view.close()
+    await r.carrier.close()
+    const rTerminal = await r.carrier.waitTerminal(120_000)
+    expect(rTerminal.kind, 'the late-read recovery carrier reaches its real terminal').toBe('socket-close')
     views.splice(views.indexOf(r.view), 1)
     carriers.splice(carriers.indexOf(r.carrier), 1)
 
     // ── P3: one over-budget tool frame fails before any result byte ─────────
-    const wIncoming: Record<string, any>[] = []
+    const wIncoming: PressureDecodedRecord[] = []
     const w = await openView(scene, host, 'acp-pressure-overflow', {
-      observeFrameBytes: () => undefined,
-      observeIncoming: message => wIncoming.push(message),
+      observeIncoming: message => wIncoming.push(pressureDecodedRecord(message)),
     })
     carriers.push(w.carrier)
     views.push(w.view)
@@ -487,7 +532,16 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
       .filter(block => block?.type === 'image')
       .map(block => block.attachment)
     expect(overflowRefs, 'two independently stored result images').toHaveLength(2)
-    expect(overflowRefs[0]!.attachmentId, 'first overflow ref is independent').not.toBe(overflowRefs[1]!.attachmentId)
+    expect(overflowRefs[0]!.attachmentId, 'first overflow ref is the exact stored mixed image')
+      .toBe(mixedStored.attachmentId)
+    expect(Number(overflowRefs[0]!.bytes), 'first overflow ref keeps the stored byte size')
+      .toBe(Number(mixedStored.bytes))
+    expect(overflowRefs[1]!.attachmentId, 'second overflow ref is the exact stored tool image')
+      .toBe(toolStored.attachmentId)
+    expect(Number(overflowRefs[1]!.bytes), 'second overflow ref keeps the stored byte size')
+      .toBe(Number(toolStored.bytes))
+    expect(overflowRefs[0]!.attachmentId, 'first overflow ref is independent')
+      .not.toBe(overflowRefs[1]!.attachmentId)
     const encodedTotal = overflowRefs.reduce((total: number, ref: Record<string, any>) =>
       total + 4 * Math.ceil(Number(ref.bytes) / 3), 0)
     expect(encodedTotal, 'the committed two-image result exceeds the derived allowance')
@@ -501,28 +555,27 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
     await w.view.connection.closed.catch(() => undefined)
     const wOutcome = await overflow.pending
     expect(wOutcome.ok, 'the overflow connection is never given a successful StopReason').toBe(false)
-    const wContent = contentUpdatesFrom(w.view, sessionW, overflow.fromUpdates)
+    const wFullWindow = w.view.updates().slice(overflow.fromUpdates)
+    expect(wFullWindow.every(update => update.sessionId === sessionW),
+      'every typed overflow update belongs to the exact victim Session').toBe(true)
+    const wContent = wFullWindow.filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate)))
     for (const update of wContent) {
       expect(update.update.sessionUpdate, 'only the already-delivered tool start or a read-only projection is allowed')
         .toBe('tool_call')
     }
-    expect(JSON.stringify(wContent).includes('"type":"image"'), 'the over-budget frame delivers no image').toBe(false)
-    const decodedUpdates = wIncoming
-      .filter(message => typeof message.method === 'string')
-      .map(message => {
-        expect(message.method, 'no unexpected reverse/private method crossed the overflow connection')
-          .toBe(acp.methods.client.session.update)
-        return message.params as Record<string, any>
-      })
-    expect(decodedUpdates.every(params => params.sessionId === sessionW),
+    expect(wContent.some(update => update.update.content?.type === 'image'),
+      'the over-budget frame delivers no image').toBe(false)
+    const decodedUpdates = wIncoming.filter(record => typeof record.method === 'string')
+    expect(decodedUpdates.every(record => record.method === acp.methods.client.session.update),
+      'no unexpected reverse/private method crossed the overflow connection').toBe(true)
+    expect(decodedUpdates.every(record => record.sessionId === sessionW),
       'every decoded overflow update belongs to the exact victim Session').toBe(true)
-    expect(decodedUpdates.some(params => params.update?.sessionUpdate === 'tool_call_update'),
+    expect(decodedUpdates.some(record => record.sessionUpdate === 'tool_call_update'),
       'no result update crossed the overflow connection').toBe(false)
-    expect(JSON.stringify(decodedUpdates).includes('"type":"image"'), 'no decoded image crossed the overflow connection')
-      .toBe(false)
-    for (const params of decodedUpdates) {
-      expect(params.update?.sessionUpdate === 'tool_call'
-        || READ_ONLY_PROJECTION_KINDS.has(String(params.update?.sessionUpdate)),
+    expect(decodedUpdates.some(record => record.contentType === 'image'),
+      'no decoded image crossed the overflow connection').toBe(false)
+    for (const record of decodedUpdates) {
+      expect(record.sessionUpdate === 'tool_call' || READ_ONLY_PROJECTION_KINDS.has(String(record.sessionUpdate)),
       'the raw decoded overflow window carries only the delivered tool start and read-only projections').toBe(true)
     }
     const wireFacts = await w.carrier.facts()

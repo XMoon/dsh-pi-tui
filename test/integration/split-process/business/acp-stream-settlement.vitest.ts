@@ -40,7 +40,21 @@ const fixtureHelpers = await import(
 }
 
 const CONTENT_UPDATE_KINDS = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'user_message_chunk'])
-const CONTENT_KINDS = new Set(['agent_message_chunk', 'agent_thought_chunk'])
+
+interface StreamDecodedRecord {
+  method?: string
+  sessionId?: string
+  sessionUpdate?: string
+}
+
+function streamDecodedRecord(message: Record<string, any>): StreamDecodedRecord {
+  return {
+    ...(typeof message.method === 'string' ? { method: message.method } : {}),
+    ...(typeof message.params?.sessionId === 'string' ? { sessionId: message.params.sessionId } : {}),
+    ...(typeof message.params?.update?.sessionUpdate === 'string'
+      ? { sessionUpdate: message.params.update.sessionUpdate } : {}),
+  }
+}
 
 function contentText(content: unknown): string {
   if (!Array.isArray(content)) return ''
@@ -78,9 +92,19 @@ async function openView(
 ): Promise<{ carrier: AcpCarrier; view: SplitAcpViewClient }> {
   const carrier = await scene.openAcpRaw(host)
   const view = new SplitAcpViewClient(carrier, { name: label, ...options })
-  const initialized = await view.initialize()
-  expect(initialized.protocolVersion, `${label}: ACP v1`).toBe(1)
-  return { carrier, view }
+  try {
+    const initialized = await view.initialize()
+    expect(initialized.protocolVersion, `${label}: ACP v1`).toBe(1)
+    return { carrier, view }
+  } catch (error) {
+    const cleanupErrors: Error[] = []
+    try { await view.close() } catch (cleanupError) { cleanupErrors.push(cleanupError as Error) }
+    try { await carrier.close() } catch (cleanupError) { cleanupErrors.push(cleanupError as Error) }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([error, ...cleanupErrors], `${label}: ACP initialization and local cleanup failed`)
+    }
+    throw error
+  }
 }
 
 interface ClaimedPrompt {
@@ -113,6 +137,9 @@ async function startPrompt(
   const durable = await scene.waitForSessionEvent(sessionId, start,
     event => event.type === 'user/message' && event.data?.source?.rpcId === admitted.source.rpcId,
     `${label}: durable user/message`)
+  expect(durable.data?.id, `${label}: the committed message is the exact inserted occurrence`).toBe(admitted.id)
+  expect(durable.data?.source?.kind, `${label}: the committed source is the authored user`).toBe('user')
+  expect(durable.data?.source?.rpcId, `${label}: the committed rpc id is the inserted rpc id`).toBe(admitted.source.rpcId)
   const events = scene.sessionEvents(sessionId) ?? []
   const userIndex = events.findIndex((event, index) => index >= start
     && event.type === 'user/message' && event.data?.id === admitted.id)
@@ -128,9 +155,12 @@ async function startPrompt(
 }
 
 function chunkTexts(view: SplitAcpViewClient, sessionId: string, from = 0): string[] {
-  return view.updates(sessionId).slice(from)
+  const chunks = view.updates(sessionId).slice(from)
     .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
-    .map(update => (update.update.content?.type === 'text' ? String(update.update.content.text) : ''))
+  for (const chunk of chunks) {
+    expect(chunk.update.content?.type, 'streamed chunk is standard text content').toBe('text')
+  }
+  return chunks.map(update => String(update.update.content.text))
 }
 
 function contentUpdates(view: SplitAcpViewClient, sessionId?: string): readonly { sessionId: string; update: Record<string, any> }[] {
@@ -145,6 +175,7 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
   let carrierB: AcpCarrier | undefined
   let viewA: SplitAcpViewClient | undefined
   let viewB: SplitAcpViewClient | undefined
+  let releasePath: string | undefined
   try {
     const workspaceA = join(scene.workDir, 'acp-stream-workspace-a')
     const workspaceB = join(scene.workDir, 'acp-stream-workspace-b')
@@ -154,16 +185,20 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
     const hostIdentity = { ...host.ready.localHost }
     const hostPid = Number(hostIdentity.hostPid)
     expect(host.workloadRoot, 'the Host publishes its workload root').toBeTypeOf('string')
-    const releasePath = join(host.workloadRoot!, 'stream.release')
+    releasePath = join(host.workloadRoot!, 'stream.release')
     rmSync(releasePath, { force: true })
     peer = await enableAcp(scene)
 
-    const incomingA: Record<string, any>[] = []
-    const incomingB: Record<string, any>[] = []
-    const a = await openView(scene, host, 'acp-stream-a', { observeIncoming: message => incomingA.push(message) })
+    const incomingA: StreamDecodedRecord[] = []
+    const incomingB: StreamDecodedRecord[] = []
+    const a = await openView(scene, host, 'acp-stream-a', {
+      observeIncoming: message => incomingA.push(streamDecodedRecord(message)),
+    })
     carrierA = a.carrier
     viewA = a.view
-    const b = await openView(scene, host, 'acp-stream-b', { observeIncoming: message => incomingB.push(message) })
+    const b = await openView(scene, host, 'acp-stream-b', {
+      observeIncoming: message => incomingB.push(streamDecodedRecord(message)),
+    })
     carrierB = b.carrier
     viewB = b.view
     const sessionA = String((await viewA.request(acp.methods.agent.session.new, {
@@ -183,6 +218,8 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
     // ── S1: the first delta really precedes the durable commit ──────────────
     const streamText = 'ts-consistent stream'
     const flight = await startPrompt(scene, viewA, sessionA, streamText, 'streamed prompt')
+    let flightSettled = false
+    void flight.pending.then(() => { flightSettled = true }, () => { flightSettled = true })
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'acp-transient-held'
       && event.sessionId === sessionA, 'provider held between deltas')
     expect((await scene.sessionEvents(sessionA) ?? []).some(event => event.type === 'assistant/message'
@@ -191,19 +228,26 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
       'first transient chunk')
     expect(firstChunks.length, 'the first delta was delivered').toBeGreaterThan(0)
     expect(firstChunks.join(''), 'the first delta is the provider text').toContain('acp-transient first ')
-    const attemptIds = new Set(viewA.updates(sessionA)
-      .filter(update => CONTENT_KINDS.has(String(update.update?.sessionUpdate)))
-      .map(update => update.update.messageId))
-    expect(attemptIds.size, 'one attempt uses one ACP message id').toBe(1)
+    await Promise.resolve()
+    expect(flightSettled, 'the owned prompt is not settled at the real held cut').toBe(false)
+    const heldChunkUpdates = viewA.updates(sessionA)
+      .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
+    for (const update of heldChunkUpdates) {
+      expect(update.update.content?.type, 'held attempt emits standard text content').toBe('text')
+      expect(typeof update.update.messageId, 'held attempt message id is a string').toBe('string')
+      expect(String(update.update.messageId).length, 'held attempt message id is nonempty').toBeGreaterThan(0)
+    }
+    const attemptIds = new Set(heldChunkUpdates.map(update => update.update.messageId))
+    expect(attemptIds.size, 'the held attempt uses one ACP message id').toBe(1)
     const attemptId = String([...attemptIds][0])
     expect(attemptId.length, 'non-empty attempt message id').toBeGreaterThan(0)
     expect(contentUpdates(viewB, sessionA), 'the sibling connection never sees Session A content').toHaveLength(0)
     expect(viewB.permissionRequests(), 'no reverse request reached the sibling').toHaveLength(0)
-    expect(incomingA.filter(message => typeof message.method === 'string')
-      .every(message => message.method === acp.methods.client.session.update),
+    expect(incomingA.filter(record => typeof record.method === 'string')
+      .every(record => record.method === acp.methods.client.session.update),
     'the raw decoded A stream carries only standard session updates').toBe(true)
-    expect(incomingB.filter(message => typeof message.method === 'string')
-      .every(message => message.method === acp.methods.client.session.update),
+    expect(incomingB.filter(record => typeof record.method === 'string')
+      .every(record => record.method === acp.methods.client.session.update),
     'the raw decoded B stream carries only standard session updates').toBe(true)
     expect(contentUpdates(viewB), 'the sibling connection has no content at this cut').toHaveLength(0)
     expect(chunkTexts(viewA, sessionA).join(''), 'no byte before the hold belongs to another attempt')
@@ -222,15 +266,20 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
     if (!settled.ok) throw settled.error
     expect(settled.value.stopReason, 'SDK end_turn').toBe('end_turn')
     const committed = assistantText(scene.sessionEvents(sessionA) ?? [], flight.turn)
-    const delivered = chunkTexts(viewA, sessionA)
+    const settledChunks = viewA.updates(sessionA)
+      .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
+    for (const update of settledChunks) {
+      expect(update.update.content?.type, 'settled attempt emits standard text content').toBe('text')
+      expect(update.update.messageId, 'settled attempt keeps one string message id').toBe(attemptId)
+    }
+    const delivered = settledChunks.map(update => String(update.update.content.text))
     expect(delivered.join(''), 'delivered text equals the committed bytes exactly').toBe(committed)
     expect(delivered.join(''), 'both provider deltas keep their order')
       .toContain('acp-transient first ')
     expect(delivered.join(''), 'the second delta is present').toContain('acp-transient second ')
-    const settledChunkCount = chunkTexts(viewA, sessionA).length
-    const settledAttemptId = String(viewA.updates(sessionA)
-      .filter(update => update.update?.sessionUpdate === 'agent_message_chunk').at(0)!.update.messageId)
-    expect(settledAttemptId, 'the committed attempt keeps its stable message id').toBe(attemptId)
+    const settledChunkCount = settledChunks.length
+    expect(viewA.updates(sessionA).filter(update => update.update?.sessionUpdate === 'agent_message_chunk'
+      && update.update.messageId !== attemptId), 'no chunk of the settled attempt switched message id').toHaveLength(0)
 
     // ── S3: a provider rewrite fails closed on the real Host terminal ───────
     const inconsistentText = 'ts-inconsistent please'
@@ -253,13 +302,18 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
       .toContain('acp-transient committed')
     const divergentChunks = chunkTexts(viewA, sessionA).slice(settledChunkCount)
     expect(divergentChunks.length, 'the provisional delta was delivered before the failure').toBeGreaterThan(0)
-    expect(divergentChunks.join(''), 'the provisional attempt streams its own bytes')
-      .toContain('acp-transient provisional')
-    expect(divergentChunks.join(''), 'the rewritten committed bytes are never appended as a chunk')
+    const divergentDurable = assistantText(inconsistentEvents, inconsistent.turn)
+    expect(divergentDurable, 'the controlled provider actually committed the rewritten block')
+      .toContain('acp-transient committed ')
+    const expectedProvisional = divergentDurable.replace('acp-transient committed ', 'acp-transient provisional ')
+    expect(divergentChunks.join(''), 'the complete provisional bytes match the only known prefix substitution')
+      .toBe(expectedProvisional)
+    expect(divergentChunks.join(''), 'the rewritten bytes are never appended as a chunk')
       .not.toContain('acp-transient committed')
 
     // ── S4: the authored marker recovers; each sibling sees only itself ─────
     const recoveryText = 'ts-consistent recovery'
+    const recoveryFrom = viewA.updates(sessionA).length
     const recovery = await startPrompt(scene, viewA, sessionA, recoveryText, 'recovery prompt')
     const [recoveryEnd, recoverySettled] = await Promise.all([
       scene.waitForSessionEvent(sessionA, recovery.start, event => event.type === 'turn/end'
@@ -269,12 +323,23 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
     expect(recoveryEnd.data?.reason?.kind, 'recovery turn completes').toBe('completed')
     if (!recoverySettled.ok) throw recoverySettled.error
     expect(recoverySettled.value.stopReason, 'recovery stop reason').toBe('end_turn')
-    expect(assistantText(scene.sessionEvents(sessionA) ?? [], recovery.turn), 'recovered canonical bytes')
-      .toContain('acp-transient first ')
-    expect(assistantText(scene.sessionEvents(sessionA) ?? [], recovery.turn), 'no stale rewrite in recovery')
-      .not.toContain('committed')
+    const recoveredDurable = assistantText(scene.sessionEvents(sessionA) ?? [], recovery.turn)
+    expect(recoveredDurable, 'recovered canonical bytes').toContain('acp-transient first ')
+    expect(recoveredDurable, 'no stale rewrite in recovery').not.toContain('committed')
+    const recoveredChunks = viewA.updates(sessionA).slice(recoveryFrom)
+      .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
+    for (const update of recoveredChunks) {
+      expect(update.update.content?.type, 'recovery emits standard text content').toBe('text')
+      expect(typeof update.update.messageId, 'recovery keeps a string message id').toBe('string')
+      expect(String(update.update.messageId).length, 'recovery message id is nonempty').toBeGreaterThan(0)
+    }
+    expect(new Set(recoveredChunks.map(update => update.update.messageId)).size,
+      'recovery owns one stable attempt message id').toBe(1)
+    expect(recoveredChunks.map(update => String(update.update.content.text)).join(''),
+      'recovery SDK text equals its own durable bytes').toBe(recoveredDurable)
 
     const siblingText = 'ts-consistent sibling'
+    const siblingFrom = viewB.updates(sessionB).length
     const sibling = await startPrompt(scene, viewB, sessionB, siblingText, 'sibling prompt')
     const [siblingEnd, siblingSettled] = await Promise.all([
       scene.waitForSessionEvent(sessionB, sibling.start, event => event.type === 'turn/end'
@@ -284,20 +349,35 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
     expect(siblingEnd.data?.reason?.kind, 'sibling turn completes').toBe('completed')
     if (!siblingSettled.ok) throw siblingSettled.error
     expect(siblingSettled.value.stopReason, 'sibling stop reason').toBe('end_turn')
+    const siblingDurable = assistantText(scene.sessionEvents(sessionB) ?? [], sibling.turn)
+    expect(siblingDurable, 'the sibling turn committed its own canonical bytes').toContain('acp-transient first ')
+    const siblingChunks = viewB.updates(sessionB).slice(siblingFrom)
+      .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
+    for (const update of siblingChunks) {
+      expect(update.update.content?.type, 'sibling emits standard text content').toBe('text')
+      expect(typeof update.update.messageId, 'sibling keeps a string message id').toBe('string')
+      expect(String(update.update.messageId).length, 'sibling message id is nonempty').toBeGreaterThan(0)
+    }
+    expect(new Set(siblingChunks.map(update => update.update.messageId)).size,
+      'sibling owns one stable attempt message id').toBe(1)
+    expect(siblingChunks.map(update => String(update.update.content.text)).join(''),
+      'sibling SDK text equals its own durable bytes').toBe(siblingDurable)
     expect(viewA.updates(sessionB), 'connection A never receives Session B content').toHaveLength(0)
     expect(viewB.updates(sessionA), 'connection B never receives Session A content').toHaveLength(0)
     expect(viewA.permissionRequests(), 'no reverse request reached connection A').toHaveLength(0)
     expect(viewB.permissionRequests(), 'no reverse request reached connection B').toHaveLength(0)
-    const rawAUpdates = incomingA.filter(message => message.method === acp.methods.client.session.update)
-      .map(message => message.params as Record<string, any>)
-    const rawBUpdates = incomingB.filter(message => message.method === acp.methods.client.session.update)
-      .map(message => message.params as Record<string, any>)
-    expect(rawAUpdates.every(params => params.sessionId === sessionA),
+    const rawAUpdates = incomingA.filter(record => record.method === acp.methods.client.session.update)
+    const rawBUpdates = incomingB.filter(record => record.method === acp.methods.client.session.update)
+    expect(rawAUpdates.every(record => record.sessionId === sessionA),
       'every raw decoded A update belongs to Session A').toBe(true)
-    expect(rawBUpdates.every(params => params.sessionId === sessionB),
+    expect(rawBUpdates.every(record => record.sessionId === sessionB),
       'every raw decoded B update belongs to Session B').toBe(true)
+    expect(incomingA.every(record => record.method === undefined || record.method === acp.methods.client.session.update),
+      'the complete raw A observation carries only standard update methods').toBe(true)
+    expect(incomingB.every(record => record.method === undefined || record.method === acp.methods.client.session.update),
+      'the complete raw B observation carries only standard update methods').toBe(true)
     expect(viewA.updates(sessionA).filter(update => update.update?.sessionUpdate === 'agent_message_chunk'
-      && update.update.messageId === settledAttemptId).length,
+      && update.update.messageId === attemptId).length,
     'the settled committed attempt was never re-sent after its response').toBe(settledChunkCount)
     const finalStatus = await scene.hostStatus(host)
     expect(finalStatus.localHost?.hostPid, 'the Host process is unchanged').toBe(hostPid)
@@ -314,6 +394,13 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
         await action()
       } catch (error) {
         cleanupErrors.push(new Error(`${cleanupLabel}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
+      }
+    }
+    if (releasePath !== undefined) {
+      try {
+        writeFileSync(releasePath, 'release\n', { mode: 0o600 })
+      } catch (error) {
+        cleanupErrors.push(new Error(`stream provider release: ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
       }
     }
     const currentA = viewA

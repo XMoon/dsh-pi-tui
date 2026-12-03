@@ -52,6 +52,35 @@ const PO4B_PRIVATE = 'PO4B PRIVATE FILE MUST NOT BE READ\n'
 const PO4E_MARKER = 'po4e:file-input:v1'
 const CONTENT_UPDATE_KINDS = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'user_message_chunk'])
 
+interface InputDecodedRecord {
+  method?: string
+  sessionId?: string
+  sessionUpdate?: string
+  leaksReportBody: boolean
+  leaksPrivateBody: boolean
+}
+
+/** Check decoded string values, never a JSON-escaped representation. */
+function containsDecodedString(value: unknown, needle: string): boolean {
+  if (typeof value === 'string') return value.includes(needle)
+  if (Array.isArray(value)) return value.some(item => containsDecodedString(item, needle))
+  if (value !== null && typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>).some(item => containsDecodedString(item, needle))
+  }
+  return false
+}
+
+function inputDecodedRecord(message: Record<string, any>): InputDecodedRecord {
+  return {
+    ...(typeof message.method === 'string' ? { method: message.method } : {}),
+    ...(typeof message.params?.sessionId === 'string' ? { sessionId: message.params.sessionId } : {}),
+    ...(typeof message.params?.update?.sessionUpdate === 'string'
+      ? { sessionUpdate: message.params.update.sessionUpdate } : {}),
+    leaksReportBody: containsDecodedString(message, PO4B_REPORT),
+    leaksPrivateBody: containsDecodedString(message, PO4B_PRIVATE),
+  }
+}
+
 function hash(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
@@ -128,9 +157,19 @@ async function openView(
 ): Promise<{ carrier: AcpCarrier; view: SplitAcpViewClient; initialized: Record<string, any> }> {
   const carrier = await scene.openAcpRaw(host)
   const view = new SplitAcpViewClient(carrier, { name: label, ...options })
-  const initialized = await view.initialize()
-  expect(initialized.protocolVersion, `${label}: ACP v1`).toBe(1)
-  return { carrier, view, initialized }
+  try {
+    const initialized = await view.initialize()
+    expect(initialized.protocolVersion, `${label}: ACP v1`).toBe(1)
+    return { carrier, view, initialized }
+  } catch (error) {
+    const cleanupErrors: Error[] = []
+    try { await view.close() } catch (cleanupError) { cleanupErrors.push(cleanupError as Error) }
+    try { await carrier.close() } catch (cleanupError) { cleanupErrors.push(cleanupError as Error) }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([error, ...cleanupErrors], `${label}: ACP initialization and local cleanup failed`)
+    }
+    throw error
+  }
 }
 
 interface StartedPrompt {
@@ -163,13 +202,18 @@ function startRawPrompt(
   }
 }
 
+interface InsertionFact {
+  readonly admitted: Record<string, any>
+  readonly event: SessionEvent
+}
+
 async function waitForInsertion(
   scene: SplitProcessScene,
   sessionId: string,
   start: number,
   match: (message: Record<string, any>) => boolean,
   label: string,
-): Promise<Record<string, any>> {
+): Promise<InsertionFact> {
   const inserted = await scene.waitForSessionEvent(sessionId, start, event => {
     if (event.type !== 'agent/inbox/spliced') return false
     const messages = event.data?.inserted
@@ -180,7 +224,7 @@ async function waitForInsertion(
     .find(message => message.source?.kind === 'user' && match(message))!
   expect(typeof admitted.source?.rpcId, `${label}: official source.rpcId`).toBe('string')
   expect(String(admitted.source.rpcId).length, `${label}: non-empty source.rpcId`).toBeGreaterThan(0)
-  return admitted
+  return { admitted, event: inserted }
 }
 
 async function startCommittedPrompt(
@@ -192,10 +236,14 @@ async function startCommittedPrompt(
   label: string,
 ): Promise<StartedPrompt> {
   const raw = startRawPrompt(view, scene, sessionId, prompt)
-  const admitted = await waitForInsertion(scene, sessionId, raw.start, match, label)
+  const insertion = await waitForInsertion(scene, sessionId, raw.start, match, label)
+  const admitted = insertion.admitted
   const durable = await scene.waitForSessionEvent(sessionId, raw.start,
     event => event.type === 'user/message' && event.data?.source?.rpcId === admitted.source.rpcId,
     `${label}: durable user/message`)
+  expect(durable.data?.id, `${label}: the committed message is the exact inserted occurrence`).toBe(admitted.id)
+  expect(durable.data?.source?.kind, `${label}: the committed source is the authored user`).toBe('user')
+  expect(durable.data?.source?.rpcId, `${label}: the committed rpc id is the inserted rpc id`).toBe(admitted.source.rpcId)
   return { start: raw.start, fromUpdates: raw.fromUpdates, requestId: String(admitted.source.rpcId), admitted, durable: durable.data!, pending: raw.pending }
 }
 
@@ -238,6 +286,26 @@ function contentUpdatesFrom(view: SplitAcpViewClient, sessionId: string, from: n
 
 function turnEventsOf(scene: SplitProcessScene, sessionId: string, turn: number): SessionEvent[] {
   return (scene.sessionEvents(sessionId) ?? []).filter(event => event.data?.turn === turn)
+}
+
+interface ResourceOccurrence {
+  readonly update: Record<string, any>
+  readonly content: Record<string, any>
+}
+
+/** Flatten resource blocks including entries inside a tool result update. */
+function resourceOccurrencesOf(updates: readonly { update: Record<string, any> }[]): ResourceOccurrence[] {
+  const occurrences: ResourceOccurrence[] = []
+  for (const entry of updates) {
+    const update = entry.update
+    if (update.content?.type === 'resource') occurrences.push({ update, content: update.content })
+    if (Array.isArray(update.content)) {
+      for (const block of update.content) {
+        if (block?.content?.type === 'resource') occurrences.push({ update, content: block.content })
+      }
+    }
+  }
+  return occurrences
 }
 
 interface ImageProbe {
@@ -306,8 +374,7 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
   try {
     const workspace = makeProjectRoot(join(scene.workDir, 'acp-input-workspace'))
     const clientLocal = join(scene.workDir, 'acp-input-client-local')
-    const imageDir = join(scene.workDir, 'acp-input-images')
-    for (const dir of [clientLocal, imageDir]) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    mkdirSync(clientLocal, { recursive: true, mode: 0o700 })
     const smallPng = await sharp({ create: { width: 1, height: 1, channels: 3, background: '#20a040' } }).png().toBuffer()
     const latePng = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#4020d0' } }).png().toBuffer()
     const largePixels = Buffer.alloc(640 * 640 * 3)
@@ -329,9 +396,6 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     const overPng = await sharp(overPixels, { raw: { width: 1100, height: 1100, channels: 3 } })
       .png({ compressionLevel: 1 }).toBuffer()
     expect(overPng.byteLength, 'over-limit control exceeds the Store ceiling').toBeGreaterThan(2 * 1024 * 1024)
-    writeFileSync(join(imageDir, 'large.png'), largePng, { mode: 0o600 })
-    writeFileSync(join(imageDir, 'small.png'), smallPng, { mode: 0o600 })
-    writeFileSync(join(imageDir, 'over.png'), overPng, { mode: 0o600 })
 
     const host = await scene.startHost({ scenario: 'acp-content-input' })
     const hostIdentity = { ...host.ready.localHost }
@@ -366,8 +430,10 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     await tui.waitForSurfaceStatus(record => record.sessionOpen === true && record.openSessionId === sessionId
       && record.surfaceMounted === true && record.transport === 'connected', 'input TUI mounted the Session')
 
-    const incoming: Record<string, any>[] = []
-    const opened = await openView(scene, host, 'acp-input-view', { observeIncoming: message => incoming.push(message) })
+    const decoded: InputDecodedRecord[] = []
+    const opened = await openView(scene, host, 'acp-input-view', {
+      observeIncoming: message => decoded.push(inputDecodedRecord(message)),
+    })
     carrier = opened.carrier
     view = opened.view
     const capabilities = opened.initialized.agentCapabilities
@@ -426,7 +492,7 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     const mixedContent = mixed.durable.content as Record<string, any>[]
     expect(mixedContent.map(block => block.type), 'mixed committed block order').toEqual(['text', 'image', 'text'])
     expect(mixedContent[0]!.text, 'leading literal text').toBe(mixedText)
-    expect(mixedContent[1]!.attachment?.attachmentId, 'mixed image durable digest').toBe(`sha256:${hash(smallPng)}`)
+    assertDurableImage(mixedContent[1]!, smallPng, 'mixed input')
     expect(mixedContent[2]!.text, 'resource link literal is the exact JSON-escaped text')
       .toBe(`\n[resource_link name=${JSON.stringify(linkName)} uri=${JSON.stringify(linkUri)}]\n${mixedAfter}`)
     const mixedProbe = await waitForImageProbe(probePath!,
@@ -436,7 +502,7 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     expect(mixedProbe.bytes, 'mixed probe bytes').toBe(smallPng.byteLength)
 
     // ── I2: real Markdown bytes and Host workspace locality ─────────────────
-    const incomingFrom = incoming.length
+    const incomingFrom = decoded.length
     const markdown = await startCommittedPrompt(scene, view, sessionId, [{ type: 'text', text: PO4B_MARKER }],
       message => messageText(message) === PO4B_MARKER, 'Markdown input')
     const markdownTurn = claimedTurn(scene, sessionId, markdown.start, String(markdown.durable.id), 'Markdown input')
@@ -459,11 +525,12 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     expect(String(markdownChunks[0]!.update.messageId).length, 'non-empty attempt message id').toBeGreaterThan(0)
     expect(markdownChunks.map(update => String(update.update.content.text)).join(''), 'canonical Markdown bytes')
       .toBe(`${PO4B_BLOCK_1}${PO4B_BLOCK_2}`)
-    const markdownMethods = incoming.slice(incomingFrom)
-      .map(message => message.method)
-      .filter((method): method is string => typeof method === 'string')
-    expect(new Set(markdownMethods), 'no private/artifact/file RPC crossed the Markdown window')
-      .toEqual(new Set([acp.methods.client.session.update]))
+    const markdownDecoded = decoded.slice(incomingFrom)
+    expect(markdownDecoded.filter(record => typeof record.method === 'string')
+      .every(record => record.method === acp.methods.client.session.update),
+    'no private/artifact/file RPC crossed the Markdown window').toBe(true)
+    expect(markdownDecoded.some(record => record.leaksReportBody || record.leaksPrivateBody),
+      'no decoded Markdown notification carries the Host report or private file body').toBe(false)
     const fileProof = await fixtureHelpers.waitForC1WorkEvent(workRoot, event => event.kind === 'po4b-host-file-proof'
       && event.sessionId === sessionId && event.pid === hostPid, 'real Host workspace file proof')
     expect(fileProof.workspaceMatched, 'the official workingDirectory is the expected Host workspace').toBe(true)
@@ -479,9 +546,6 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
       localMissing = (error as NodeJS.ErrnoException).code === 'ENOENT'
     }
     expect(localMissing, 'the Client-local root is independent of the Host workspace').toBe(true)
-    const markdownWire = JSON.stringify(incoming.slice(incomingFrom))
-    expect(markdownWire.includes(PO4B_REPORT), 'the wire carries no Host report bytes').toBe(false)
-    expect(markdownWire.includes(PO4B_PRIVATE), 'the wire carries no private file bytes').toBe(false)
 
     // ── I3: one actual embedded file use and its exact returned receipt ─────
     const fileBytes = deterministicFileBytes(941, 4096 + 7)
@@ -589,19 +653,23 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
       event => event.sessionId === sessionId && event.receiptIds?.includes(a4Upload.receiptId),
       'A4 cleanup-only receipt retirement')
     expect(a4Retire.liveAfter, 'the exact returned receipt is dead after cleanup').toEqual([false])
-    expect(scene.sessionEvents(sessionId)!.slice(negativeStart)
-      .filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user'), 'negatives write no authored message')
-      .toHaveLength(0)
 
     const healthText = `input-health-${String(process.pid)}`
     const health = await startCommittedPrompt(scene, view, sessionId, [{ type: 'text', text: healthText }],
       message => messageText(message) === healthText, 'input health fence')
     const healthTurn = claimedTurn(scene, sessionId, health.start, String(health.durable.id), 'input health fence')
     await finishCompletedPrompt(scene, sessionId, health, healthTurn, 'input health fence')
-    const negativeAuthored = scene.sessionEvents(sessionId)!.slice(negativeStart)
+    const negativeEvents = scene.sessionEvents(sessionId)!.slice(negativeStart)
+    const negativeAuthored = negativeEvents
       .filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
     expect(negativeAuthored.map(event => userText(event)), 'only the health fence is authored in the negative interval')
       .toEqual([healthText])
+    const negativeInserted = negativeEvents.flatMap(event => event.type === 'agent/inbox/spliced'
+      && Array.isArray(event.data?.inserted) ? event.data.inserted as Record<string, any>[] : [])
+      .filter(message => message?.source?.kind === 'user')
+    expect(negativeInserted.map(message => contentText(message.content)),
+      'no negative request left a hidden inserted user occurrence').toEqual([healthText])
+    expect(negativeInserted[0]?.id, 'the only insertion is the exact health fence').toBe(health.durable.id)
 
     // ── I5: two different resource windows inside one real held TUI Turn ────
     rmSync(tuiHold, { force: true })
@@ -622,28 +690,33 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
       { type: 'text', text: 'po4e:a6-queued' },
       { type: 'resource', resource: { uri: 'file:///queued/queued.bin', blob: queuedBytes.toString('base64') } },
     ])
-    const queuedAdmitted = await waitForInsertion(scene, sessionId, queuedRaw.start, queuedMatch, 'queued file prompt')
+    const queuedInsertion = await waitForInsertion(scene, sessionId, queuedRaw.start, queuedMatch, 'queued file prompt')
+    const queuedAdmitted = queuedInsertion.admitted
     const queuedRequestId = String(queuedAdmitted.source.rpcId)
     const queuedUpload = await waitForUploadEvent(workRoot, 'po4e-upload-returned',
       event => event.sessionId === sessionId && event.name === 'queued.bin', 'queued file upload receipt')
     const queuedBind = await waitForUploadEvent(workRoot, 'po4e-bind',
       event => event.sessionId === sessionId && event.requestId === queuedRequestId, 'queued file receipt binding')
-    expect(queuedBind.receiptIds, 'queued prompt bound its exact receipt').toContain(queuedUpload.receiptId)
+    expect(queuedBind.receiptIds, 'queued prompt bound its exact single receipt').toEqual([queuedUpload.receiptId])
     await view.notify(acp.methods.agent.session.cancel, { sessionId })
     const queuedRetire = await waitForUploadEvent(workRoot, 'po4e-retire',
       event => event.sessionId === sessionId && event.requestId === queuedRequestId
         && event.receiptIds?.includes(queuedUpload.receiptId), 'queued removal retirement')
     expect(queuedRetire.liveAfter, 'queued removal retires the receipt').toEqual([false])
+    expect(queuedRetire.receiptIds, 'queued removal retires the exact single receipt').toEqual([queuedUpload.receiptId])
     const queuedCanceled = await scene.waitForSessionEvent(sessionId, queuedRaw.start, event => event.type === 'agent/inbox/spliced'
-      && event.data?.outcome === 'canceled' && event.data?.removedCount >= 1, 'queued official canceled splice')
+      && event.data?.outcome === 'canceled'
+      && event.data?.removedCount === 1
+      && Array.isArray(event.data?.inserted) && event.data.inserted.length === 0
+      && event.data?.start === queuedInsertion.event.data?.start
+      && JSON.stringify(event.data?.target) === JSON.stringify(queuedInsertion.event.data?.target),
+    'queued official canceled splice')
     expect(queuedCanceled.data?.outcome, 'official queue outcome').toBe('canceled')
     const queuedDiscard = await fixtureHelpers.waitForC1WorkEvent(workRoot, event => event.kind === 'po4a-inbox-discarded'
       && event.sessionId === sessionId && event.rpcId === queuedRequestId, 'queued inbox discard')
     expect(queuedDiscard.messageId, 'the discarded message is the exact inserted occurrence').toBe(String(queuedAdmitted.id))
     const queuedOutcome = await queuedRaw.pending
     expect(queuedOutcome.ok && queuedOutcome.value.stopReason, 'queued removal reports the clean cancelled terminal').toBe('cancelled')
-    expect(scene.sessionEvents(sessionId)!.some(event => event.type === 'user/message'
-      && event.data?.source?.rpcId === queuedRequestId), 'the removed queued message never becomes durable').toBe(false)
 
     writeFileSync(admissionArm, '', { mode: 0o600 })
     const lateText = `po4a-image-late-${String(process.pid)}`
@@ -665,19 +738,24 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
       event => event.kind === 'po4a-image-admission-released' && event.imageCount === 1,
       'late real Store admission completion')
     expect(lateAdmission.imageCount, 'the held saveImages call completed').toBe(1)
-    const lateAdmitted = await waitForInsertion(scene, sessionId, lateRaw.start, lateMatch, 'late image prompt')
+    const lateInsertion = await waitForInsertion(scene, sessionId, lateRaw.start, lateMatch, 'late image prompt')
+    const lateAdmitted = lateInsertion.admitted
     const lateRequestId = String(lateAdmitted.source.rpcId)
     const lateImage = (lateAdmitted.content as Record<string, any>[]).find(block => block?.type === 'image')!
-    expect(lateImage.attachment?.attachmentId, 'the late inserted occurrence carries the stored image').toBe(`sha256:${hash(latePng)}`)
-    expect(lateImage.attachment?.bytes, 'the late stored image byte length').toBe(latePng.byteLength)
+    assertDurableImage(lateImage, latePng, 'late inserted image')
+    const lateCanceled = await scene.waitForSessionEvent(sessionId, lateRaw.start, event => event.type === 'agent/inbox/spliced'
+      && event.data?.outcome === 'canceled'
+      && event.data?.removedCount === 1
+      && Array.isArray(event.data?.inserted) && event.data.inserted.length === 0
+      && event.data?.start === lateInsertion.event.data?.start
+      && JSON.stringify(event.data?.target) === JSON.stringify(lateInsertion.event.data?.target),
+    'late image official canceled splice')
+    expect(lateCanceled.data?.outcome, 'late image queue outcome').toBe('canceled')
     const lateDiscard = await fixtureHelpers.waitForC1WorkEvent(workRoot, event => event.kind === 'po4a-inbox-discarded'
       && event.sessionId === sessionId && event.rpcId === lateRequestId, 'late image inbox discard')
     expect(lateDiscard.messageId, 'the late inserted occurrence is the exact canceled message').toBe(String(lateAdmitted.id))
     const lateOutcome = await lateRaw.pending
     expect(lateOutcome.ok && lateOutcome.value.stopReason, 'the late image prompt reports the cancelled terminal').toBe('cancelled')
-    expect(scene.sessionEvents(sessionId)!.some(event => event.type === 'user/message'
-      && (event.data?.source?.rpcId === lateRequestId || event.data?.source?.rpcId === queuedRequestId)),
-    'neither canceled occurrence was ever claimed into user/message').toBe(false)
 
     releaseBarrier(tuiHold)
     await fixtureHelpers.waitForC1WorkEvent(workRoot, event => event.kind === 'po4a-tui-turn-released'
@@ -699,36 +777,45 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     const heldUpload = await waitForUploadEvent(workRoot, 'po4e-upload-held',
       event => event.sessionId === sessionId, 'held real upload')
     let closeResolved = false
-    const closeAttempt = view.request(acp.methods.agent.session.close, { sessionId }).then(value => {
-      closeResolved = true
-      return value
-    }, error => {
-      closeResolved = true
-      throw error
-    })
+    const closeAttempt = view.request(acp.methods.agent.session.close, { sessionId }).then(
+      value => ({ ok: true as const, value }),
+      error => {
+        closeResolved = true
+        return { ok: false as const, error }
+      },
+    )
     const closeList = await view.request(acp.methods.agent.session.list, {})
     expect(closeList, 'the close handler was entered before the later list response').toBeTypeOf('object')
     expect(closeResolved, 'the close still waits for the held original upload').toBe(false)
     releaseBarrier(uploadHold)
-    const closeA = await closeAttempt
-    expect(closeA, 'session/close is the standard empty object').toEqual({})
+    const closeSettled = await closeAttempt
+    expect(closeSettled.ok, 'session/close settles successfully after the held upload returns').toBe(true)
+    if (!closeSettled.ok) throw closeSettled.error
+    expect(closeSettled.value, 'session/close is the standard empty object').toEqual({})
     const heldOutcome = await heldRaw.pending
     expect(heldOutcome.ok && heldOutcome.value.stopReason, 'the closed held prompt reports the cancelled terminal').toBe('cancelled')
     const heldRetire = await waitForUploadEvent(workRoot, 'po4e-retire',
       event => event.sessionId === sessionId && event.receiptIds?.includes(heldUpload.receiptId),
       'late receipt cleanup after close')
     expect(heldRetire.liveAfter, 'the late receipt is retired by exact id').toEqual([false])
+    expect(heldRetire.receiptIds, 'the late receipt retirement names the exact returned receipt')
+      .toEqual([heldUpload.receiptId])
 
     const loadFrom = view.updates().length
     const loaded = await view.request(acp.methods.agent.session.load, { sessionId, cwd: workspace, mcpServers: [] })
     expect(loaded, 'session/load returns a real attach object').not.toBeNull()
     expect(Array.isArray(loaded), 'session/load is never an array').toBe(false)
     const loadUpdates = view.updates().slice(loadFrom)
-      .filter(update => update.sessionId === sessionId)
-    const loadedFile = loadUpdates.filter(update => update.update.sessionUpdate === 'user_message_chunk'
-      && update.update.messageId === filePrompt.durable.id && update.update.content?.type === 'resource')
-    expect(loadedFile, 'the ACP-authored user file replays under its durable message id exactly once').toHaveLength(1)
-    const loadedContent = loadedFile[0]!.update.content
+    expect(loadUpdates.every(update => update.sessionId === sessionId),
+      'every load replay update belongs to the exact Session').toBe(true)
+    const loadResources = resourceOccurrencesOf(loadUpdates)
+    expect(loadResources, 'load replays exactly the one ACP-authored user file').toHaveLength(1)
+    const loadedResource = loadResources[0]!
+    expect(loadedResource.update.sessionUpdate, 'the loaded file is a standard user message chunk')
+      .toBe('user_message_chunk')
+    expect(loadedResource.update.messageId, 'the loaded file uses the exact durable message id')
+      .toBe(filePrompt.durable.id)
+    const loadedContent = loadedResource.content
     expect(loadedContent.resource.uri, 'canonical opaque attachment URI')
       .toBe(`dsh-attachment://sha256/${hash(fileBytes)}/${encodeURIComponent('报告 1 (file).bin')}`)
     expect(Object.hasOwn(loadedContent.resource, 'mimeType'), 'no guessed generic-file MIME').toBe(false)
@@ -742,12 +829,47 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
       message => messageText(message) === fenceText, 'post-load fence')
     const fenceTurn = claimedTurn(scene, sessionId, fence.start, String(fence.durable.id), 'post-load fence')
     await finishCompletedPrompt(scene, sessionId, fence, fenceTurn, 'post-load fence')
-    const i6Authored = scene.sessionEvents(sessionId)!.slice(i6Start)
+    const i6Events = scene.sessionEvents(sessionId)!.slice(i6Start)
+    const i6Authored = i6Events
       .filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
     expect(i6Authored.map(event => userText(event)), 'the held/closed prompt left no durable authored insertion')
       .toEqual([fenceText])
+    const i6Inserted = i6Events.flatMap(event => event.type === 'agent/inbox/spliced'
+      && Array.isArray(event.data?.inserted) ? event.data.inserted as Record<string, any>[] : [])
+      .filter(message => message?.source?.kind === 'user')
+    expect(i6Inserted.map(message => contentText(message.content)),
+      'the closed held prompt left no hidden user insertion').toEqual([fenceText])
+    const allEvents = scene.sessionEvents(sessionId) ?? []
+    for (const [rpcId, canceled] of [
+      [queuedRequestId, queuedCanceled],
+      [lateRequestId, lateCanceled],
+    ] as const) {
+      expect(allEvents.some(event => event.type === 'user/message' && event.data?.source?.rpcId === rpcId),
+        `the canceled occurrence ${rpcId} was never committed as user/message after the real terminal`).toBe(false)
+      const insertIndex = allEvents.findIndex(event => event.type === 'agent/inbox/spliced'
+        && Array.isArray(event.data?.inserted)
+        && event.data.inserted.some((message: Record<string, any>) => message?.source?.rpcId === rpcId))
+      expect(insertIndex, `the observed insertion for ${rpcId} is durable`).toBeGreaterThanOrEqual(0)
+      const canceledIndex = allEvents.findIndex((event, index) => index > insertIndex
+        && event.type === 'agent/inbox/spliced'
+        && event.data?.outcome === 'canceled'
+        && event.data?.start === canceled.data?.start
+        && JSON.stringify(event.data?.target) === JSON.stringify(canceled.data?.target))
+      expect(canceledIndex, `the exact canceled splice for ${rpcId} is durable`).toBeGreaterThanOrEqual(0)
+      expect(allEvents.slice(canceledIndex + 1).some(event => event.type === 'agent/inbox/spliced'
+        && Array.isArray(event.data?.inserted)
+        && event.data.inserted.some((message: Record<string, any>) => message?.source?.rpcId === rpcId)),
+      `the canceled occurrence ${rpcId} was never reinserted after its cancellation`).toBe(false)
+    }
     await tui.waitForSurfaceStatus(record => record.sessionOpen === true && record.openSessionId === sessionId
       && record.surfaceMounted === true && record.transport === 'connected', 'the original TUI Session is unchanged')
+    expect(decoded.every(record => record.method === undefined
+      || record.method === acp.methods.client.session.update),
+    'the complete raw input observation carries only standard session updates').toBe(true)
+    expect(decoded.filter(record => record.sessionId !== undefined).every(record => record.sessionId === sessionId),
+      'every raw input notification belongs to the exact Session').toBe(true)
+    expect(decoded.some(record => record.leaksReportBody || record.leaksPrivateBody),
+      'no decoded input notification carried the Host report or private file body').toBe(false)
     const finalStatus = await scene.hostStatus(host)
     expect(finalStatus.localHost?.hostPid, 'the Host process is unchanged').toBe(hostPid)
     expect(finalStatus.localHost?.instanceId, 'the Host instance is unchanged').toBe(hostIdentity.instanceId)
