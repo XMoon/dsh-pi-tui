@@ -254,9 +254,11 @@ production default; TSP keeps the experimental opt-in described in
   (`· Current` only on the proved hidden-current Workspace) or `Use directory`,
   and no primary for the current row or no target. A disabled Resume
   placeholder is never painted. A missing or unprovable archive fact never
-  offers Resume. The client may render a disabled primary as `primary off`; its
-  label can be unreadable while hovered (Owner-accepted external limitation, no
-  styling change authorized).
+  offers Resume. A Direct actual-current Session paints no Archive action
+  (the shared action owner refuses with `Leave the current session before
+  archiving (Direct mode)`); Unarchive stays available. A known-ready Only
+  empty corpus paints no hidden Folder New; only Close and the legal no-target
+  Actions remain.
 - Details, Copy Session ID, Archive/Unarchive, the applicable Folder secondary,
   View Options and Add directory live in a same-layer Actions Picker. Pointer
   `select` only highlights; the explicit `Select` or the row's real activation
@@ -264,7 +266,10 @@ production default; TSP keeps the experimental opt-in described in
   action owner, shared clipboard policy or Client-local view owner. Archived
   rows keep the `Archived · ` label and never offer Resume or Archive;
   `Unarchive` is their only recovery action. The applicable actions are omitted,
-  not painted disabled, for the current/no-target states.
+  not painted disabled, for the current/no-target states. The danger confirmation
+  paints real native buttons with explicit action ids; Cancel is the initial
+  focus, Stop & Archive is withheld once its exact target is no longer painted,
+  and a stale/closed/replaced surface dispatches nothing.
 - The same-layer View page applies Archived sessions Hide/Show/Only immediately
   through the Client-root view owner and returns to the SAME Browse query,
   selection and expansion. A non-default filter is named in the subtitle; a
