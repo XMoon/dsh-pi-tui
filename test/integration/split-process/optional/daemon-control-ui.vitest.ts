@@ -509,7 +509,8 @@ test.skipIf(process.platform !== 'linux')(
 
       await exitThroughHostStopConfirm(clientA, 'leave', 'Case A A')
       const aExit = await clientA.waitForExit(EXIT_TIMEOUT_MS)
-      expect(aExit, 'Case A A native exit').toEqual({ code: 0, signal: null })
+      expect(aExit.code, 'Case A A native exit').toBe(0)
+      expect(aExit.signal, 'Case A A native exit signal').toBeNull()
       const aClosed = await clientA.close({ observeExitHint: true })
       expect(aClosed.exitHint, 'Case A A post-exit hint').toBe('left-running')
       assertNoClientFailureRecords(clientA, 'Case A A')
@@ -544,7 +545,8 @@ test.skipIf(process.platform !== 'linux')(
 
       await exitThroughHostStopConfirm(clientA2, 'stop', 'Case A A2')
       const a2Exit = await clientA2.waitForExit(EXIT_TIMEOUT_MS)
-      expect(a2Exit, 'Case A A2 native exit').toEqual({ code: 0, signal: null })
+      expect(a2Exit.code, 'Case A A2 native exit').toBe(0)
+      expect(a2Exit.signal, 'Case A A2 native exit signal').toBeNull()
       const a2Closed = await clientA2.close({ observeExitHint: true })
       expect(a2Closed.exitHint, 'Case A A2 post-exit hint').toBe('stopped')
       assertNoClientFailureRecords(clientA2, 'Case A A2')
@@ -566,7 +568,8 @@ test.skipIf(process.platform !== 'linux')(
       // B is the unsolicited sibling: the Host disappearance is a REAL failure,
       // never a confirmed Stop.
       const bExit = await clientB.waitForExit(90_000)
-      expect(bExit, 'Case A B native exit').toEqual({ code: 1, signal: null })
+      expect(bExit.code, 'Case A B native exit').toBe(1)
+      expect(bExit.signal, 'Case A B native exit signal').toBeNull()
       const bClosed = await clientB.close()
       expect(bClosed.code, 'Case A B close').toBe(1)
       expect(bClosed.signal, 'Case A B close signal').toBeNull()
@@ -674,7 +677,8 @@ test.skipIf(process.platform !== 'linux')(
 
       await clientA.submit('/exit')
       const aExit = await clientA.waitForExit(EXIT_TIMEOUT_MS)
-      expect(aExit, 'Case B A refused-Stop native exit').toEqual({ code: 0, signal: null })
+      expect(aExit.code, 'Case B A refused-Stop native exit').toBe(0)
+      expect(aExit.signal, 'Case B A refused-Stop native exit signal').toBeNull()
       const aClosed = await clientA.close({ observeExitHint: true })
       expect(aClosed.exitHint, 'Case B A post-exit hint').toBe('left-running')
       assertNoClientFailureRecords(clientA, 'Case B A')
@@ -735,7 +739,8 @@ test.skipIf(process.platform !== 'linux')(
       await clientA2.press('Enter')
 
       const a2Exit = await clientA2.waitForExit(EXIT_TIMEOUT_MS)
-      expect(a2Exit, 'Case B A2 refused-Stop native exit').toEqual({ code: 0, signal: null })
+      expect(a2Exit.code, 'Case B A2 refused-Stop native exit').toBe(0)
+      expect(a2Exit.signal, 'Case B A2 refused-Stop native exit signal').toBeNull()
       const a2Closed = await clientA2.close({ observeExitHint: true })
       expect(a2Closed.exitHint, 'Case B A2 post-exit hint').toBe('left-running')
       assertNoClientFailureRecords(clientA2, 'Case B A2')
