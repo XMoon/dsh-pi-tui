@@ -132,21 +132,25 @@ async function waitForComposer(client: SplitProcessClient, label: string): Promi
 async function selectRow(
   client: SplitProcessClient,
   predicate: (frame: string) => boolean,
-  direction: 'Down' | 'Up',
   label: string,
   limit = 24,
 ): Promise<string> {
   const started = Date.now()
-  for (let step = 0; step <= limit; step += 1) {
-    const frame = await client.text()
-    if (predicate(frame)) return frame
-    if (Date.now() - started >= NAVIGATION_TIMEOUT_MS) break
-    await client.press(direction)
-    await sleep(50)
-  }
-  const frame = await client.text()
+  let frame = await client.text()
   if (predicate(frame)) return frame
-  throw new Error(`${label}: target never selected; tail=${JSON.stringify(frame.slice(-2000))}`)
+  // The initial selection is not assumed: walk to the top, then down through
+  // the live candidates. Every key is preceded by a read of the current frame.
+  for (const direction of ['Up', 'Down'] as const) {
+    for (let step = 0; step < limit; step += 1) {
+      if (Date.now() - started >= NAVIGATION_TIMEOUT_MS) break
+      await client.press(direction)
+      await sleep(50)
+      frame = await client.text()
+      if (predicate(frame)) return frame
+    }
+  }
+  const markers = frame.split('\n').filter(line => line.includes('> ')).slice(0, 40)
+  throw new Error(`${label}: target never selected; markers=${JSON.stringify(markers)}; tail=${JSON.stringify(frame.slice(-2000))}`)
 }
 
 async function openSettings(client: SplitProcessClient, label: string): Promise<void> {
@@ -156,13 +160,13 @@ async function openSettings(client: SplitProcessClient, label: string): Promise<
 }
 
 async function openHostCategory(client: SplitProcessClient, label: string): Promise<void> {
-  await selectRow(client, frame => selected(frame, 'Host'), 'Down', `${label}: Host category`)
+  await selectRow(client, frame => selected(frame, 'Host'), `${label}: Host category`)
   await client.press('Enter')
   await waitForText(client, 'Settings · Host · Rows', `${label}: Host rows`)
 }
 
 async function openBackendDetail(client: SplitProcessClient, label: string): Promise<string> {
-  await selectRow(client, frame => selected(frame, 'Backend'), 'Down', `${label}: Backend row`)
+  await selectRow(client, frame => selected(frame, 'Backend'), `${label}: Backend row`)
   await client.press('Enter')
   return await waitForText(client, 'Which backend a new launch runs', `${label}: Backend detail`)
 }
