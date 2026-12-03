@@ -2229,6 +2229,7 @@ export interface SessionWorkspaceOpenOptions {
   /** SB-3: the ONE archive action owner behind the same-lease Actions page. */
   readonly onArchiveSession?: SessionWorkspacePanelHost['onArchiveSession']
   /** SB-3: the explicitly confirmed Stop-and-Archive follow-up. */
+  readonly archiveCurrentSupported?: SessionWorkspacePanelHost['archiveCurrentSupported']
   readonly onConfirmArchiveStop?: SessionWorkspacePanelHost['onConfirmArchiveStop']
   /** SB-3: restore one proven archived Session. */
   readonly onUnarchiveSession?: SessionWorkspacePanelHost['onUnarchiveSession']
@@ -29524,6 +29525,7 @@ export class TuiApp {
           return options.onArchiveSession!(sessionId, viewRevision)
         },
       }),
+      ...(options.archiveCurrentSupported === undefined ? {} : { archiveCurrentSupported: options.archiveCurrentSupported }),
       ...(options.onConfirmArchiveStop === undefined ? {} : {
         onConfirmArchiveStop: (sessionId: string, viewRevision: number) => {
           if (this.disposed || this.workspaceLease !== record) {

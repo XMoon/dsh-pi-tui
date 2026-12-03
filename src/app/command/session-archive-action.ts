@@ -57,6 +57,9 @@ export const SESSION_ARCHIVED_NOTICE = 'Session archived'
 export const SESSION_ARCHIVE_STOP_REQUESTED_NOTICE = 'Archived · Stop requested'
 export const SESSION_UNARCHIVED_NOTICE = 'Session unarchived'
 export const SESSION_ARCHIVE_UNKNOWN_NOTICE = 'Archive outcome unknown'
+/** Direct's fixed capability limit: the actual current Session must be left
+ *  explicitly; no second retirement or mutation path is created for it. */
+export const SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE = 'Leave the current session before archiving (Direct mode)'
 export const SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE = 'Archive unavailable — Session archive state is unknown'
 /** A human answer/approval reached its commit latch after the archive fact
  *  changed. It is never sent and never settles the official request. */
@@ -88,6 +91,11 @@ export class SessionArchiveActionOwner {
     this.deps = deps
   }
 
+  /** Whether this composition can archive the ACTUAL current Session. */
+  get archiveCurrentSupported(): boolean {
+    return this.deps.mutation?.archiveCurrentSupported === true
+  }
+
   /** Archive the exact painted target. A typed active refusal returns the
    *  danger-confirmation offer instead of retrying. */
   async archive(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
@@ -97,6 +105,9 @@ export class SessionArchiveActionOwner {
     const state = this.deps.observation.archiveState(target.sessionId)
     if (state === 'unknown') return { kind: 'unavailable', notice: SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE }
     if (state === 'archived') return { kind: 'stale' }
+    if (!mutation.archiveCurrentSupported && this.deps.currentSessionId() === target.sessionId) {
+      return { kind: 'refused', notice: SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE }
+    }
     if (this.deps.currentSessionId() === target.sessionId && this.deps.hasUnresolvedContent(target.sessionId)) {
       return { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE }
     }
@@ -110,6 +121,9 @@ export class SessionArchiveActionOwner {
     if (mutation === undefined) return { kind: 'unavailable', notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE }
     if (this.stale(target)) return { kind: 'stale' }
     if (this.deps.observation.archiveState(target.sessionId) !== 'current') return { kind: 'stale' }
+    if (!mutation.archiveCurrentSupported && this.deps.currentSessionId() === target.sessionId) {
+      return { kind: 'refused', notice: SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE }
+    }
     // The confirmation is the FINAL admission, not a registry-revision-only
     // authorization: the same current-A unresolved-content precheck used by
     // normal archive still holds at this later synchronous dispatch.

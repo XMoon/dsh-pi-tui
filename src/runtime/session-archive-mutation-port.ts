@@ -82,6 +82,10 @@ export interface SessionArchiveOptions {
 
 /** The ONE archive mutation seam both backends serve. */
 export interface SessionArchiveMutationPort {
+  /** Whether this backend supports archiving its ACTUAL current Session.
+   *  Direct fixes this to false (leave the current Session first); Remote
+   *  keeps the ordinary current-Session archive. */
+  readonly archiveCurrentSupported: boolean
   /** Archive one Session. Callers dispatch this ONCE per gesture; a typed
    *  `active-refusal` is the only path that may lead to a deliberate second
    *  call with `stopActivity: true`. */

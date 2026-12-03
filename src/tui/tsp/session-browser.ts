@@ -564,7 +564,9 @@ function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget):
     if (panel.request.onCopySessionId !== undefined) items.push('copy')
     if (target.archive === 'archived') {
       if (panel.request.onUnarchiveSession !== undefined) items.push('unarchive')
-    } else if (target.archive === 'current' && panel.request.onArchiveSession !== undefined) {
+    } else if (target.archive === 'current' && panel.request.onArchiveSession !== undefined
+      && (panel.request.archiveCurrentSupported !== false
+        || target.sessionId !== panel.request.subject.currentSessionId)) {
       // An unprovable archive fact offers neither write: only Details/Copy.
       items.push('archive')
     }

@@ -232,6 +232,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     SessionBrowserReadOwnerOptions,
     'onAddDirectory' | 'onUseDirectory' | 'onWorkspaceNewSession'
     | 'onArchiveSession' | 'onConfirmArchiveStop' | 'onUnarchiveSession' | 'onCopySessionId' | 'sessionBrowserView'
+    | 'archiveCurrentSupported'
   > = {},
   currentSessionId: string | null = 'session-current',
   nextCreateWorkspaceId?: string,
@@ -2256,6 +2257,34 @@ function archiveReader(): SessionReader {
     }),
   })
 }
+
+test('a Direct current Session paints no Archive action while a sibling keeps it', async (t) => {
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, archiveWorkspaceFacts(), {
+    onAddDirectory: () => {},
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    archiveCurrentSupported: false,
+  })
+  const { pane } = m
+  await waitUntil('the current row is listed', () => items(pane).some((item) => item.id === 'session:session-current'))
+  sendSelect(pane, 'session:session-current', picker(pane)!.id)
+  await waitUntil('the current row is selected', () => props(pane).selected === 'session:session-current')
+  assert.ok(footerBases(pane).includes('actions'), `current footer bases: ${JSON.stringify(footerBases(pane))}`)
+  pane.key('\x1bOR')
+  await waitUntil('the Direct current Actions page opens',
+    () => String(pickerProps(pane, BROWSER).title ?? '').endsWith('Actions'))
+  assert.equal(items(pane).some((item) => item.id === 'action:archive'), false,
+    'Direct current paints no Archive session action')
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to Browse', () => props(pane).title === 'Sessions')
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the sibling is selected', () => props(pane).selected === 'session:session-other')
+  pane.key('\x1bOR')
+  await waitUntil('the sibling Actions page opens',
+    () => String(pickerProps(pane, BROWSER).title ?? '').endsWith('Actions'))
+  assert.ok(items(pane).some((item) => item.id === 'action:archive'),
+    'a non-current sibling keeps the ordinary Archive action')
+  assert.equal(m.fatals.length, 0)
+})
 
 test('the compact footer keeps ONE shape across advertised pane widths', async (t) => {
   const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true, cols: 50 },

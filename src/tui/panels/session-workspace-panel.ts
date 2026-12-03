@@ -160,6 +160,8 @@ export interface SessionWorkspacePanelHost {
   /** SB-3: the ONE archive action owner. Absent = this composition cannot
    *  mutate, so the Actions page never paints that item. */
   readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** Whether this backend supports archiving the ACTUAL current Session. */
+  readonly archiveCurrentSupported?: boolean
   /** SB-3: the explicitly confirmed `stopActivity:true` follow-up. */
   readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
   /** SB-3: restore one proven archived Session. */
@@ -1604,7 +1606,9 @@ export class SessionWorkspacePanel implements Component {
     if (this.host.onCopySessionId !== undefined) items.push('copy')
     // An unprovable archive fact is not permission to write either way: only
     // the read-only Copy remains.
-    if (page.archive === 'current' && this.host.onArchiveSession !== undefined) items.push('archive')
+    if (page.archive === 'current' && this.host.onArchiveSession !== undefined
+      && (this.host.archiveCurrentSupported !== false
+        || page.sessionId !== this.options.currentSessionId)) items.push('archive')
     return items
   }
 

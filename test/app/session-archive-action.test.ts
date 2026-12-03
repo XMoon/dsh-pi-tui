@@ -21,7 +21,8 @@ import {
   SESSION_UNARCHIVED_NOTICE,
   SessionArchiveActionOwner,
 } from '../../src/app/command/session-archive-action.ts'
-import type { SessionArchiveMutationPort } from '../../src/runtime/session-archive-mutation-port.ts'
+import type { SessionArchiveMutationPort, SessionArchiveMutationResult } from '../../src/runtime/session-archive-mutation-port.ts'
+import { SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE } from '../../src/app/command/session-archive-action.ts'
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type {
@@ -115,6 +116,7 @@ function harness(options: {
   })
   const calls: Harness['calls'] = []
   const mutation: SessionArchiveMutationPort | undefined = options.mutation ?? {
+    archiveCurrentSupported: true,
     archive: async (sessionId, archiveOptions) => {
       calls.push({ op: 'archive', sessionId, stopActivity: archiveOptions?.stopActivity === true })
       return { kind: 'archived', stopRequested: archiveOptions?.stopActivity === true }
@@ -174,6 +176,37 @@ test('a non-current target keeps its archive right even when the current Session
   assert.equal(h.calls.length, 1)
 })
 
+test('Direct refuses the actual current archive and stop; a sibling still archives and Unarchive stays free', async () => {
+  const calls: Array<{ readonly op: string; readonly sessionId: string; readonly stopActivity: boolean }> = []
+  const directMutation: SessionArchiveMutationPort = {
+    archiveCurrentSupported: false,
+    archive: async (sessionId, archiveOptions): Promise<SessionArchiveMutationResult> => {
+      calls.push({ op: 'archive', sessionId, stopActivity: archiveOptions?.stopActivity === true })
+      return { kind: 'archived', stopRequested: archiveOptions?.stopActivity === true }
+    },
+    unarchive: async (sessionId): Promise<SessionArchiveMutationResult> => {
+      calls.push({ op: 'unarchive', sessionId, stopActivity: false })
+      return { kind: 'unarchived' }
+    },
+  }
+  const h = harness({ mutation: directMutation, current: () => CURRENT })
+  await h.publish([])
+  const archive = await h.owner.archive({ sessionId: CURRENT, viewRevision: h.revision() })
+  assert.deepEqual(archive, { kind: 'refused', notice: SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE })
+  const stop = await h.owner.confirmStop({ sessionId: CURRENT, viewRevision: h.revision() })
+  assert.deepEqual(stop, { kind: 'refused', notice: SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE })
+  assert.deepEqual(calls, [], 'Direct current archive and its confirmed stop write nothing')
+
+  const sibling = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.equal(sibling.kind, 'archived', 'a non-current sibling keeps its archive right')
+  assert.deepEqual(calls, [{ op: 'archive', sessionId: TARGET, stopActivity: false }])
+
+  await h.publish([CURRENT])
+  const unarchive = await h.owner.unarchive({ sessionId: CURRENT, viewRevision: h.revision() })
+  assert.equal(unarchive.kind, 'unarchived', 'Unarchive is not restricted by the Direct current capability')
+  assert.deepEqual(calls.at(-1), { op: 'unarchive', sessionId: CURRENT, stopActivity: false })
+})
+
 test('a stale painted revision and an unprovable archive view dispatch nothing', async () => {
   const h = harness()
   await h.publish([])
@@ -191,6 +224,7 @@ test('a typed active refusal offers the confirmation and the confirmed call is O
   const dispatches: Array<{ readonly sessionId: string; readonly stopActivity: boolean }> = []
   const h = harness({
     mutation: {
+      archiveCurrentSupported: true,
       archive: async (sessionId, archiveOptions) => {
         dispatches.push({ sessionId, stopActivity: archiveOptions?.stopActivity === true })
         return archiveOptions?.stopActivity === true
@@ -240,6 +274,7 @@ test('unarchive requires a proven archived target and reports the unarchive noti
 test('refused and indeterminate settlements keep operation-scoped truthful notices', async () => {
   const refused = harness({
     mutation: {
+      archiveCurrentSupported: true,
       archive: async () => ({ kind: 'refused' as const, code: 'session/not-found', message: 'gone' }),
       unarchive: async () => ({ kind: 'refused' as const, code: 'session/not-found', message: 'gone' }),
     },
@@ -252,6 +287,7 @@ test('refused and indeterminate settlements keep operation-scoped truthful notic
 
   const unarchiveRefused = harness({
     mutation: {
+      archiveCurrentSupported: true,
       archive: async () => ({ kind: 'archived' as const, stopRequested: false }),
       unarchive: async () => ({ kind: 'refused' as const, code: 'session/not-found', message: 'gone' }),
     },
@@ -264,6 +300,7 @@ test('refused and indeterminate settlements keep operation-scoped truthful notic
 
   const unknown = harness({
     mutation: {
+      archiveCurrentSupported: true,
       archive: async () => ({ kind: 'indeterminate' as const, message: 'transport lost' }),
       unarchive: async () => ({ kind: 'indeterminate' as const, message: 'transport lost' }),
     },
@@ -303,6 +340,7 @@ test('the confirmed stop re-reads the exact current target and unresolved conten
     current: () => TARGET,
     unresolved: sessionId => sessionId === TARGET && unresolved,
     mutation: {
+      archiveCurrentSupported: true,
       archive: async (_sessionId, archiveOptions) => {
         if (archiveOptions?.stopActivity !== true) {
           return { kind: 'active-refusal' as const, activity: [{ kind: 'turn' }] }

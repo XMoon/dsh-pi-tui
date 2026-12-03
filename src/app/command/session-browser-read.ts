@@ -234,6 +234,8 @@ export interface SessionBrowserReadOwnerOptions {
   /** SB-3: the ONE archive action owner. Forwarded to the presentation; the
    *  read owner never dispatches, settles or retries a mutation. */
   readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  /** The backend capability for the ACTUAL current Session archive. */
+  readonly archiveCurrentSupported?: boolean
   readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
   /** SB-3: the ONE shared Client clipboard policy, forwarded verbatim. */
@@ -1518,6 +1520,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           // SB-3: the ONE archive/clipboard/view owners cross ONLY when this
           // composition really installed them; a missing owner paints no action.
           ...(options.onArchiveSession === undefined ? {} : { onArchiveSession: options.onArchiveSession }),
+          ...(options.archiveCurrentSupported === undefined ? {} : { archiveCurrentSupported: options.archiveCurrentSupported }),
           ...(options.onConfirmArchiveStop === undefined ? {} : { onConfirmArchiveStop: options.onConfirmArchiveStop }),
           ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
           ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),

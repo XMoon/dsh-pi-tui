@@ -65,6 +65,9 @@ function archiveFailureOf(error: unknown): SessionArchiveMutationResult {
 
 /** The Direct archive mutation adapter. */
 export class DirectSessionArchiveMutation implements SessionArchiveMutationPort {
+  /** Direct cannot archive the ACTUAL current Session: leaving it is the
+   *  existing explicit navigation, not a second retirement path. */
+  readonly archiveCurrentSupported = false
   private readonly ctx: DirectArchiveMutationContextLike
 
   constructor(ctx: DirectArchiveMutationContextLike) {

@@ -372,6 +372,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         ...(runner.sessionArchiveAction === undefined ? {} : {
           onArchiveSession: (sessionId: string, viewRevision: number) =>
             runner.sessionArchiveAction!.archive({ sessionId, viewRevision }),
+          archiveCurrentSupported: runner.sessionArchiveAction!.archiveCurrentSupported,
           onConfirmArchiveStop: (sessionId: string, viewRevision: number) =>
             runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
           onUnarchiveSession: (sessionId: string, viewRevision: number) =>
@@ -481,6 +482,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       ...(runner.sessionArchiveAction === undefined ? {} : {
         onArchiveSession: (sessionId: string, viewRevision: number) =>
           runner.sessionArchiveAction!.archive({ sessionId, viewRevision }),
+        archiveCurrentSupported: runner.sessionArchiveAction!.archiveCurrentSupported,
         onConfirmArchiveStop: (sessionId: string, viewRevision: number) =>
           runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
         onUnarchiveSession: (sessionId: string, viewRevision: number) =>

@@ -71,6 +71,9 @@ export function remoteArchiveFailureOf(error: unknown): SessionArchiveMutationRe
 
 /** The Remote archive mutation adapter. */
 export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort {
+  /** Remote keeps the ordinary current-Session archive; the archive fact can
+   *  never stop or dispose the Host owner. */
+  readonly archiveCurrentSupported = true
   private readonly workspace: RemoteWorkspaceArchiveNamespaceLike
   private readonly generation: RemoteConnectionGenerationSource
 

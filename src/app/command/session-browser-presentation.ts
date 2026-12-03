@@ -314,6 +314,10 @@ export interface SessionBrowserPanelRequest {
   /** SB-3: the ONE archive action owner of this composition. Absent = the
    *  presenter paints no archive/unarchive action and dispatches nothing. */
   readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** Whether the backend supports archiving the ACTUAL current Session.
+   *  Direct is false, so its current Archive entry is not painted; Remote is
+   *  true. Absent keeps the ordinary availability rule. */
+  readonly archiveCurrentSupported?: boolean
   /** SB-3: the explicitly confirmed `stopActivity:true` follow-up for the
    *  SAME painted target/view revision. */
   readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
