@@ -440,24 +440,14 @@ export class ScopedContributionsOwner {
       // would wait on a dead Agent forever; the official closure/tool-absence
       // facts are the only remaining proof and need no maintenance window.
       record.retireAttempt = (async () => {
-        let lastError: unknown
-        // The registry event can precede the final tool-name absence
-        // propagation by a few ticks; re-prove the SAME exact closure/absence
-        // facts without ever starting a maintenance task on the dead Agent.
-        for (let attempt = 0; attempt < 100; attempt += 1) {
-          if (record.terminalConfirmed) return
-          try {
-            await this.verifyKernel(lease)
-            this.confirmRecord(record)
-            return
-          } catch (error) {
-            lastError = error
-            await new Promise<void>(resolve => { setTimeout(resolve, 50) })
-          }
+        try {
+          await this.verifyKernel(lease)
+          this.confirmRecord(record)
+        } catch (error) {
+          this.deps.diag?.warn('local scoped contributions: disposed-Agent MCP terminal unconfirmed', {
+            code: mcpFailureCode(error),
+          })
         }
-        this.deps.diag?.warn('local scoped contributions: disposed-Agent MCP terminal unconfirmed', {
-          code: mcpFailureCode(lastError),
-        })
       })()
       return
     }
@@ -482,10 +472,11 @@ export class ScopedContributionsOwner {
     if (record === undefined) {
       // A traceable service proxy need not be the same JS object as the event
       // payload while designating the same exact Agent lifetime.
-      const id = (agent as { readonly id?: unknown }).id
+      const eventAgent = agent as { readonly id?: unknown; readonly session?: unknown }
+      const id = eventAgent.id
       if (typeof id === 'string') {
         for (const candidate of this.records.values()) {
-          if (candidate.agent.id === id) {
+          if (candidate.agent.id === id && candidate.session === eventAgent.session) {
             record = candidate
             break
           }

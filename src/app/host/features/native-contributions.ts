@@ -24,7 +24,7 @@
  * @module @xmoon76/dsh-pi-tui/app/host/features/native-contributions
  */
 
-import type { Context } from '@deepseek-ai/cordis'
+import { symbols, type Context } from '@deepseek-ai/cordis'
 import { TypertRemoteService, type RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import {
   PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE,
@@ -181,11 +181,15 @@ export class NativeContributionsHostService extends TypertRemoteService {
         removeDisposed()
         resolve()
       }
+      const unwrap = <T>(value: T): T => (value as { readonly [symbols.original]?: T })[symbols.original] ?? value
+      const exactAgent = unwrap(agent)
       const removeDisposedRegistration = this.ctx.on('agent/disposed', payload => {
         // A traceable service proxy need not be the same JS object as the event
-        // payload while designating the same exact Agent lifetime.
-        const disposed = payload.agent as { readonly id?: unknown; readonly session?: { readonly id?: unknown } }
-        if (disposed.id === agent.id && disposed.session?.id === agent.session.id) finish()
+        // payload. The Agent's own Session object identifies one exact
+        // lifetime; a replacement Agent with the same id gets a new Session.
+        const disposed = unwrap(payload.agent as { readonly id?: unknown; readonly session?: unknown })
+        if (disposed === exactAgent
+          || (disposed.id === exactAgent.id && unwrap(disposed.session) === unwrap(exactAgent.session))) finish()
       }, { global: true })
       removeDisposed = () => { removeDisposedRegistration() }
       if (signal.aborted) {
