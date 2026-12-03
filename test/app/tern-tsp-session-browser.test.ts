@@ -2764,6 +2764,202 @@ test('an open Folder Actions page retires when Only turns known-empty', async (t
   assert.equal(m.fatals.length, 0)
 })
 
+test('an open Session Actions page retires when its captured Session leaves the visible set', async (t) => {
+  const m = await mounted(t)
+  const { pane } = m
+  await waitUntil('the Session rows are listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the non-current Session is selected', () => props(pane).selected === 'session:session-other')
+  await openActions(pane)
+  assert.equal(props(pane).title, 'Session Actions')
+
+  // The captured A disappears from the accepted roster; the ordinary Browse
+  // selection re-anchors on the surviving current Session.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [row('session-current', { live: true })],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+  })
+  await waitUntil('the captured Session page retires to Browse', () => props(pane).title === 'Sessions')
+  assert.equal(props(pane).selected, 'session:session-current', 'Browse re-anchors on the survivor')
+
+  // A returns later. The stale page must not come back and open Details for
+  // the replacement selection B.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [row('session-current', { live: true }), row('session-other')],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 3,
+  })
+  await waitUntil('the restored A is listed again', () => items(pane).some((item) => item.id === 'session:session-other'))
+  assert.equal(props(pane).title, 'Sessions', 'the retired page never reopens on A reappearance')
+  assert.equal(props(pane).selected, 'session:session-current', 'the replacement selection B stayed selected')
+  assert.equal(details(pane), undefined, 'no implicit Details reading of B was opened')
+})
+
+test('a pending Unarchive refuses the menu re-entry and releases only at settlement', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const calls: string[] = []
+  const pending: Array<(outcome: import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome) => void> = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onUnarchiveSession: (sessionId) => {
+        calls.push(sessionId)
+        return new Promise(resolve => { pending.push(resolve) })
+      },
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  await waitUntil('the archived row is visible under Only', () =>
+    items(pane).some((item) => item.id === 'session:session-archived'))
+  sendSelect(pane, 'session:session-archived', picker(pane)!.id)
+  await waitUntil('the archived row is selected', () => props(pane).selected === 'session:session-archived')
+  assert.deepEqual(footerBases(pane), ['close', 'actions', 'unarchive'])
+  // Walk the real footer ring to Unarchive and activate it by keyboard.
+  pane.key('\t')
+  pane.key('\u001b[C')
+  pane.key('\u001b[C')
+  pane.key('\r')
+  await waitUntil('the primary Unarchive is the ONE dispatch', () => calls.length === 1
+    && pickerActionByBase(pane, 'unarchive', BROWSER) === undefined)
+
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Unarchive')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 1, 'the menu cannot dispatch while the primary is pending')
+  assert.equal(props(pane).title, 'Session Actions', 'the pending operation keeps its page')
+
+  pending[0]!({ kind: 'unarchived', notice: 'Session unarchived' })
+  await waitUntil('the settlement is stated truthfully', () => sheetText(pane, 'dock').includes('Session unarchived'))
+  pane.key('\x1b')
+  await waitUntil('the settled page closes normally', () => props(pane).title === 'Sessions')
+  await waitUntil('the settled primary is legal again', () => pickerActionByBase(pane, 'unarchive', BROWSER) !== undefined)
+
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Unarchive')
+  await waitUntil('the legal follow-up dispatches once', () => calls.length === 2)
+  pane.key('\x1b')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(props(pane).title, 'Session Actions', 'Back/Esc cannot clear a busy page')
+  pending[1]!({ kind: 'unarchived', notice: 'Session unarchived' })
+  await waitUntil('the second settlement closes the page', () => props(pane).title === 'Sessions')
+})
+
+test('a retired Actions page still delivers the in-flight archive terminal notice once', async (t) => {
+  const pending: Array<(outcome: import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome) => void> = []
+  const m = await mounted(t, undefined, false, 'ready', {}, { sessionBrowser: true }, undefined, {
+    onArchiveSession: async () => new Promise(resolve => { pending.push(resolve) }),
+  })
+  const { pane } = m
+  const selectOther = async (): Promise<void> => {
+    await waitUntil('the sibling Session is listed', () => items(pane).some(item => item.id === 'session:session-other'))
+    sendSelect(pane, 'session:session-other', picker(pane)!.id)
+    await waitUntil('the sibling Session is selected', () => props(pane).selected === 'session:session-other')
+  }
+  const openArchive = async (): Promise<void> => {
+    const expected = pending.length + 1
+    await openActions(pane)
+    await chooseMenuItem(pane, 'Archive session')
+    await waitUntil('the archive is in flight', () => pending.length === expected)
+  }
+  const removeOther = async (listRevision: number): Promise<void> => {
+    m.publishSnapshot({
+      listState: 'ready',
+      rows: [row('session-current', { live: true })],
+      query: '',
+      resumePending: false,
+      searchState: 'idle',
+      searchResults: [],
+      hasMore: false,
+      listRevision,
+    })
+    await waitUntil('the captured page retires and Browse re-anchors', () =>
+      props(pane).title === 'Sessions' && props(pane).selected === 'session:session-current')
+  }
+
+  await selectOther()
+  await openArchive()
+  await removeOther(2)
+  pending[0]!({ kind: 'archived', stopRequested: false, notice: 'Session archived' })
+  await waitUntil('the terminal success result is still stated', () => sheetText(pane, 'dock').includes('Session archived'))
+  assert.equal(props(pane).title, 'Sessions', 'the terminal notice never reopens the retired page')
+  assert.equal(props(pane).selected, 'session:session-current', 'the successor selection stays untouched')
+
+  // A typed active refusal after the page retired must not reopen the danger
+  // confirmation for the gone target.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [row('session-current', { live: true }), row('session-other')],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 3,
+  })
+  await selectOther()
+  await openArchive()
+  await removeOther(4)
+  const stopNoticeBefore = sheetText(pane, 'dock')
+  pending[1]!({ kind: 'needs-confirmation', activity: [{ kind: 'turn' }] })
+  await waitUntil('the terminal refusal is stated once', () =>
+    sheetText(pane, 'dock').includes('Not archived · Session is still active'))
+  assert.equal(confirmOverlay(pane), undefined, 'a retired page never reopens the danger confirmation')
+  assert.equal(props(pane).title, 'Sessions')
+  assert.notEqual(sheetText(pane, 'dock'), stopNoticeBefore)
+})
+
+test('an archived actual-current TSP row keeps Unarchive and never closes as Return', async (t) => {
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onUnarchiveSession: async () => ({ kind: 'stale' }),
+    })
+  const { pane } = m
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [{ ...row('session-current'), archive: 'archived' as const }],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+    archiveFilter: 'only',
+    workspace: {
+      revision: 2,
+      state: 'ready',
+      facts: [{ workspaceId: ARCHIVE_WORKSPACE, path: '/srv/archive', title: 'Archive', sessionIds: ['session-current'] }],
+      archivedSessionIds: new Set(['session-current']),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  })
+  await waitUntil('the archived current row is listed', () =>
+    items(pane).some((item) => item.id === 'session:session-current'))
+  sendSelect(pane, 'session:session-current', picker(pane)!.id)
+  await waitUntil('the archived current row is selected', () => props(pane).selected === 'session:session-current')
+  assert.deepEqual(footerBases(pane), ['close', 'actions', 'unarchive'],
+    'the archived current row keeps the existing Unarchive primary, never a Return primary')
+  sendActivate(pane, 'session:session-current', picker(pane)!.id)
+  await waitUntil('the archived current activation states the archive refusal', () =>
+    sheetText(pane, 'dock').includes('Session archived — resolve or unarchive'))
+  assert.ok(picker(pane) !== undefined, 'the Browser stays open; it never closes as a current Return')
+  assert.deepEqual(m.resumeIntents, [], 'no Resume intent is emitted for the archived current row')
+})
+
 test('an archived row keeps the Archived prefix and offers no Resume/Archive', async (t) => {
   const view = new SessionBrowserViewOwner()
   view.setFilter('show')
@@ -2926,8 +3122,37 @@ test('the danger confirmation defaults to Cancel, dispatches ONE stop and withho
   pane.event({ ev: 'action', sf: pane.frames().at(-1)!.sf, id: stopNode!.id, act: 'session-browser-confirm-stop' })
   await new Promise<void>((resolve) => setImmediate(resolve))
   assert.equal(stopCalls.length, 1, 'an unpainted commit control can never dispatch')
+
+  // A returns before Cancel through the SAME accepted snapshot input. The
+  // parent Actions target was retired when A left; A's reappearance must not
+  // revive the old Stop or Actions page.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: archiveRows(),
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 3,
+    archiveFilter: 'show',
+    workspace: {
+      revision: 1, state: 'ready',
+      facts: [{ workspaceId: ARCHIVE_WORKSPACE, path: '/srv/archive', title: 'Archive', sessionIds: ['session-current', 'session-other', 'session-archived'] }],
+      archivedSessionIds: new Set(['session-archived']), pinnedSessionIds: [], baselineProven: true, answerEligibility: undefined,
+    },
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(confirmStopNode(pane), undefined, 'the old Stop never reappears after A returns')
+  pane.event({ ev: 'action', sf: pane.frames().at(-1)!.sf, id: stopNode!.id, act: 'session-browser-confirm-stop' })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(stopCalls.length, 1, 'the stale Stop click stays inert after A returns')
   pane.key('\x1b')
-  await waitUntil('Cancel remains the safe exit', () => props(pane).title === 'Session Actions')
+  await waitUntil('Cancel leaves the retired parent absent and returns to Browse',
+    () => props(pane).title === 'Sessions')
+  assert.equal(props(pane).selected, 'session:session-current', 'the replacement selection B is unchanged')
+  assert.ok(items(pane).some((item) => item.id === 'session:session-other'), 'A is listed again in Browse')
+  assert.equal(details(pane), undefined, 'the old Actions page cannot open Details for B')
   assert.equal(m.fatals.length, 0)
 })
 

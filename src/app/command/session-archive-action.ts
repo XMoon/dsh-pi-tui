@@ -50,6 +50,9 @@ export type SessionArchiveActionOutcome =
   | { readonly kind: 'refused'; readonly notice: string }
   /** The mutation was dispatched but its durable result is unprovable. */
   | { readonly kind: 'indeterminate'; readonly notice: string }
+  /** This Session already has an archive-family mutation in flight. The
+   *  second entry dispatches nothing and joins no operation. */
+  | { readonly kind: 'busy'; readonly notice: string }
 
 /** The notices the ONE notice sink receives. These are operation results, not
  *  registry facts. */
@@ -66,6 +69,7 @@ export const SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE = 'Archive unavailable — Ses
 export const SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE =
   'Answer not sent — the Session is archived or its archive state is unknown'
 export const SESSION_ARCHIVE_UNAVAILABLE_NOTICE = 'Archive unavailable'
+export const SESSION_ARCHIVE_BUSY_NOTICE = 'Archive operation already in progress'
 export const SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE = 'Archived · resolve draft'
 
 /** The narrow dependencies of the action owner (no Browser/TUI coupling). */
@@ -86,6 +90,12 @@ export interface SessionArchiveActionDeps {
 /** The ONE archive action owner. */
 export class SessionArchiveActionOwner {
   private readonly deps: SessionArchiveActionDeps
+  /** One operation-lifetime admission per Session. A renderer's local pending
+   *  flag is presentation; THIS set is the write admission shared by every
+   *  entry (primary, menu, confirmation, TSP and PiTUI). It is cleared on the
+   *  real settlement/rejection, so a legal follow-up after settlement still
+   *  dispatches. */
+  private readonly inFlight = new Set<string>()
 
   constructor(deps: SessionArchiveActionDeps) {
     this.deps = deps
@@ -101,6 +111,7 @@ export class SessionArchiveActionOwner {
   async archive(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
     const mutation = this.deps.mutation
     if (mutation === undefined) return { kind: 'unavailable', notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE }
+    if (this.busy(target)) return { kind: 'busy', notice: SESSION_ARCHIVE_BUSY_NOTICE }
     if (this.stale(target)) return { kind: 'stale' }
     const state = this.deps.observation.archiveState(target.sessionId)
     if (state === 'unknown') return { kind: 'unavailable', notice: SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE }
@@ -111,7 +122,7 @@ export class SessionArchiveActionOwner {
     if (this.deps.currentSessionId() === target.sessionId && this.deps.hasUnresolvedContent(target.sessionId)) {
       return { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE }
     }
-    return this.settle(await mutation.archive(target.sessionId), 'archive')
+    return this.dispatch(target, 'archive', () => mutation.archive(target.sessionId))
   }
 
   /** The explicitly confirmed Stop-and-Archive: ONE `stopActivity: true`
@@ -119,6 +130,7 @@ export class SessionArchiveActionOwner {
   async confirmStop(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
     const mutation = this.deps.mutation
     if (mutation === undefined) return { kind: 'unavailable', notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE }
+    if (this.busy(target)) return { kind: 'busy', notice: SESSION_ARCHIVE_BUSY_NOTICE }
     if (this.stale(target)) return { kind: 'stale' }
     if (this.deps.observation.archiveState(target.sessionId) !== 'current') return { kind: 'stale' }
     if (!mutation.archiveCurrentSupported && this.deps.currentSessionId() === target.sessionId) {
@@ -130,16 +142,34 @@ export class SessionArchiveActionOwner {
     if (this.deps.currentSessionId() === target.sessionId && this.deps.hasUnresolvedContent(target.sessionId)) {
       return { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE }
     }
-    return this.settle(await mutation.archive(target.sessionId, { stopActivity: true }), 'archive')
+    return this.dispatch(target, 'archive', () => mutation.archive(target.sessionId, { stopActivity: true }))
   }
 
   /** Restore one proven archived Session. */
   async unarchive(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
     const mutation = this.deps.mutation
     if (mutation === undefined) return { kind: 'unavailable', notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE }
+    if (this.busy(target)) return { kind: 'busy', notice: SESSION_ARCHIVE_BUSY_NOTICE }
     if (this.stale(target)) return { kind: 'stale' }
     if (this.deps.observation.archiveState(target.sessionId) !== 'archived') return { kind: 'stale' }
-    return this.settle(await mutation.unarchive(target.sessionId), 'unarchive')
+    return this.dispatch(target, 'unarchive', () => mutation.unarchive(target.sessionId))
+  }
+
+  private busy(target: SessionArchiveTarget): boolean {
+    return this.inFlight.has(target.sessionId)
+  }
+
+  private async dispatch(
+    target: SessionArchiveTarget,
+    operation: 'archive' | 'unarchive',
+    run: () => Promise<SessionArchiveMutationResult>,
+  ): Promise<SessionArchiveActionOutcome> {
+    this.inFlight.add(target.sessionId)
+    try {
+      return this.settle(await run(), operation)
+    } finally {
+      this.inFlight.delete(target.sessionId)
+    }
   }
 
   private stale(target: SessionArchiveTarget): boolean {

@@ -465,12 +465,6 @@ export interface SubmissionController {
    */
   hasUnsettledClientWrite(): boolean
   /**
-   * SB-3: observe the REAL terminal settlement of an accepted gesture (the
-   * same counter `hasUnsettledClientWrite` reads). The archived-current
-   * posture re-proves its Remote detach on this edge; it is not a second
-   * tracker.
-   */
-  /**
    * M4 PR4: begin ONE accepted Client-local semantic-work lifetime for an
    * owner OUTSIDE the submission FIFO — the command coordinator's detached
    * skill delivery and the rewind picker selection. Registration is

@@ -383,12 +383,11 @@ export interface SessionRuntime {
   interrupt(scope: LiveSessionScope): Promise<WriteOutcome<undefined>>
   /**
    * SB-3 Remote archive detach: when the current owner's archive fact is
-   * `archived`, no unresolved local content remains and the admitted writers
-   * have settled, publish live→none through the SAME transition gate/barrier
-   * and the fixed ordinary-commit order. Only a `detach-client` backend may
-   * do this (Remote); Direct keeps its exact restricted owner and never calls
-   * it. The exact owner reference is released once AFTER the commit, never
-   * with a Host stop.
+   * `archived`, publish live→none through the SAME transition gate/barrier and
+   * the fixed ordinary-commit order. Only a `detach-client` backend may do
+   * this (Remote); Direct keeps its exact restricted owner and never calls it.
+   * The exact owner reference is released once AFTER the commit, never with a
+   * Host stop; the PiTUI draft stays in the sessionless composer.
    */
   detachArchivedCurrent(targetSessionId: string): Promise<ArchiveDetachOutcome>
   /** Run one ordinary session transition/switch (plan §4A). */

@@ -1785,10 +1785,7 @@ workspace/question/approval store and keeps no cross-session cache.
   bounded resume window fails truthfully instead of waiting forever; a terminal
   (non-carrier) failure ends the handle and is never retried on the same
   generation — only a NEW Connection generation may open ONE new logical
-  handle. The root observation is installed before the first guarded open; a
-  Browser open only subscribes to its snapshot, and the observation rebinds when
-  a real generation arrives; a duplicate opening baseline inside one physical
-  generation is a protocol error. The handle is disposed exactly once with the
+  handle. A duplicate opening baseline inside one physical generation is a protocol error. The handle is disposed exactly once with the
   Client root and its asynchronous SDK quiescence is observed, never left
   floating. Workspace
   identity/path/title/membership are the Host's values; the Client cwd, HOME or

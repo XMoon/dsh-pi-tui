@@ -2395,7 +2395,7 @@ test('a stop-and-quiesce switch refuses an unprovable archive state before any o
   assert.equal(h.core.currentSessionId(), 'session-a')
 })
 
-test('an archived current owner with no unresolved content publishes live→none and releases one exact reference', async () => {
+test('an archived current owner publishes live→none and releases one exact reference', async () => {
   let gateBusyAtRelease: boolean | undefined
   const h = harness({
     archive: () => 'archived',

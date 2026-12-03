@@ -209,15 +209,17 @@ production default; TSP keeps the experimental opt-in described in
   toggles only that Workspace; Left/Right collapse/expand it. `Show more` is a
   selectable action row whose Enter/activate reveals the next five ordinary
   history rows. None of those folder actions can fall through to Resume of a
-  previously selected Session. A listed Current Session row's keyboard Enter or
-  native activate closes the Browser and returns to that same Session, with no
-  Resume intent and no Session switch; native `select` only selects, the Current
-  row has no Resume primary in the compact footer, and the Details Reader's
+  previously selected Session. A listed current, unarchived Session row's
+  keyboard Enter or native activate closes the Browser and returns to that same
+  Session, with no Resume intent and no Session switch; native `select` only
+  selects, the current unarchived row has no Resume primary in the compact
+  footer (an archived current row keeps Unarchive), and the Details Reader's
   Enter stays Back. A hidden quiet current blank paints no item
   and no `current` array entry; its only Current device is the existing New
   action of the SAME proved official Folder, and the existing subtitle may keep
-  naming the captured current id. A valid non-current Session row enables the
-  primary Resume action; Details stays read-only.
+  naming the captured current id. A valid unarchived non-current Session row
+  enables the primary Resume action; an archived row uses explicit Unarchive
+  and an unknown row never opens; Details stays read-only.
 
 ## Commands and Resume
 
@@ -245,14 +247,14 @@ production default; TSP keeps the experimental opt-in described in
   `src/tui/panels/session-workspace-panel.ts`), so the main-only corpus, matcher
   and query precedence are the rule on every renderer; the PiTUI side owns only
   its physical screen and Client-local presentation, never a second Reader or
-  query owner. On both renderers the Current row's Enter/activate returns
+  query owner. On both renderers the current, unarchived row's Enter/activate returns
   (closes the Browser) while every other listed row is the pre-existing guarded
-  Resume; the read-owner admission and settlement contract above is unchanged.
+  Resume; an archived current row uses Unarchive and an unknown one never opens; the read-owner admission and settlement contract above is unchanged.
 - The native footer is ONE compact shape at every supported width: `Close`,
   `Actions` and the ONE applicable primary — `Resume` for a normal non-current
   Session row, `Unarchive` for an archived row, the Folder's `New session`
   (`· Current` only on the proved hidden-current Workspace) or `Use directory`,
-  and no primary for the current row or no target. A disabled Resume
+  and no primary for the current unarchived row (an archived current row keeps Unarchive) or no target. A disabled Resume
   placeholder is never painted. A missing or unprovable archive fact never
   offers Resume. A Direct actual-current Session paints no Archive action
   (the shared action owner refuses with `Leave the current session before
