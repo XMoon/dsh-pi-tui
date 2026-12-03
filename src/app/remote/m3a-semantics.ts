@@ -35,6 +35,8 @@ import type { RemotePendingSessionsSource } from '../../runtime/remote/pending-i
 import type { RemoteWriteSessionsSource } from '../../runtime/remote/session-writer-remote.ts'
 import type { RemoteSerializerSessionsSource } from '../../runtime/remote/prompt-serializer-remote.ts'
 import type { RemoteLifecycleSessions, RemoteWorkspaceNamespaceLike } from '../../runtime/remote/session-lifecycle-remote.ts'
+import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
+import type { PiTuiSessionAllocationNamespace } from '../../runtime/remote/pi-tui-session-allocation-contract.ts'
 import type { RemoteSubagentSource } from '../../runtime/remote/subagent-remote.ts'
 import type { RemotePresetRemotes } from '../../runtime/remote/preset-remote.ts'
 import type { RemoteSkillRemotes } from '../../runtime/remote/skill-remote.ts'
@@ -166,6 +168,24 @@ export interface RemoteM3ASemanticsOptions {
   readonly archiveTerminal?: () => boolean
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
+  /** The ONE Client-root process occupancy port (Daemon surface root). A
+   *  composition without it fails closed on the first create/open; it is never
+   *  a silent shared-create fallback. */
+  readonly allocation?: SessionAllocationClientPort
+}
+
+/** Fail-closed default: a Remote composition that never received the Daemon
+ *  Client-root occupancy port refuses every acquisition instead of degrading
+ *  to a shared `ClientSessions.create`. */
+const UNAVAILABLE_ALLOCATION: SessionAllocationClientPort = {
+  beginAcquisition(): never {
+    throw new Error('session allocation: this Remote composition has no Daemon Client-root occupancy port')
+  },
+  hasBoundClaim: () => false,
+  holdForHandoff: () => false,
+  beginRevisionGap: () => {},
+  endRevisionGap: () => {},
+  dispose: async () => {},
 }
 
 /** The ONE shared Client sessions service: the intersection of every
@@ -221,6 +241,9 @@ export interface RemoteM3ARuntimeSource {
      *  The SAME mounted contribution publishes it; the Remote model catalog is
      *  its only consumer. */
     readonly piTuiDefaultModel: PiTuiDefaultModelNamespace
+    /** The PRIVATE `piTuiSessionAllocation` namespace (RBS blank allocation):
+     *  the ONE Host-owned atomic allocation/reservation authority. */
+    readonly piTuiSessionAllocation: PiTuiSessionAllocationNamespace
     /** The PRIVATE `piTuiWebAccess` namespace (M5-W PR-C): the Split-Client
      *  Web frontend control (`/web`). The SAME mounted contribution publishes
      *  it; `/web` is its only consumer. */
@@ -383,6 +406,7 @@ export function createRemoteM3ASemantics(
       generation,
       remote.workspace,
       remote.session,
+      options.allocation ?? UNAVAILABLE_ALLOCATION,
       options.archiveEligibility,
       options.archiveSubscribe,
       options.archiveTerminal,

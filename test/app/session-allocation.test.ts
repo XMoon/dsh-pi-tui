@@ -1,0 +1,615 @@
+/**
+ * RBS daemon blank allocation: real Host + real generated private wire
+ * occupancy evidence.
+ *
+ * The Host fixture is the real rc.2 composition (official Session controller,
+ * workspace registry, gateway, built-in Host Runtime with the private
+ * contribution). Each simulated Daemon TUI window is a real official Client
+ * context over the in-process carrier with its OWN real kernel process identity
+ * (a test-owned helper process). That is the production occupancy key: two
+ * independent windows are two real OS processes, so the Host's kernel
+ * liveness/reclaim path runs for real — no fake allocator and no fake kernel.
+ *
+ * What this suite pins:
+ *
+ * - A1: two overlapping automatic allocations over one blank reuse it for the
+ *   first window only; the second (whose raw proof predates the claim) creates
+ *   a DIFFERENT actual Session, and both actual references open.
+ * - A2/A4: an explicit share does not become an automatic candidate for any
+ *   window; an unclaimed blank is still reused.
+ * - A5: real process death is the lazy reclaim path; a live window's claim is
+ *   never reclaimed.
+ * - Refusals: a foreign/gone kernel identity is refused, and the real wire
+ *   protocol refuses a stale revision, an unacquired keep token and an
+ *   unprovable handoff parent without creating anything.
+ *
+ * @module @xmoon76/dsh-pi-tui/app/session-allocation.test
+ */
+
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
+import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import {
+  classifyAllocationRecord,
+  isTerminalKernelObservation,
+  type SessionAllocationRecord,
+} from '../../src/app/host/features/session-allocation.ts'
+import { createSessionAllocationClient } from '../../src/app/remote/session-allocation.ts'
+import { RemoteSessionLifecycle } from '../../src/runtime/remote/session-lifecycle-remote.ts'
+import { readKernelProcess, type KernelObservation, type KernelProcessIdentity } from '../../src/runtime/native-process/identity.ts'
+import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
+import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
+import { createRemoteApplicationHostFixture, waitFor } from '../support/remote-application-fixture.ts'
+import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
+
+interface HelperProcess {
+  readonly child: ChildProcess
+  readonly identity: KernelProcessIdentity
+}
+
+/** One real, owned helper process whose kernel identity stands in for one
+ *  Daemon TUI Client process (the production occupancy key). */
+async function startHelper(life: TestLifecycle): Promise<HelperProcess> {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  const pid = child.pid
+  if (pid === undefined) throw new Error('the helper process did not start')
+  life.defer(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return
+    child.kill('SIGKILL')
+    await once(child, 'exit')
+  })
+  await waitFor('the helper process is alive', () => readKernelProcess(pid).kind === 'alive', 10_000)
+  const observation = readKernelProcess(pid)
+  if (observation.kind !== 'alive') throw new Error('the helper process identity is unavailable')
+  return { child, identity: observation.identity }
+}
+
+function identityFor(identity: KernelProcessIdentity, pid: number): KernelProcessIdentity {
+  return { ...identity, pid }
+}
+
+/** The same real birth with a CLAIMED foreign parent (the wire fields the Host
+ *  must never trust for the handoff relationship). */
+function claimedParentIdentity(
+  identity: KernelProcessIdentity,
+  parent: KernelProcessIdentity,
+): KernelProcessIdentity {
+  if (identity.platform === 'linux') return { ...identity, ppid: parent.pid }
+  if (identity.platform === 'darwin' && parent.platform === 'darwin') {
+    return { ...identity, ppid: parent.pid, parentUniqueId: parent.uniqueId }
+  }
+  return identity
+}
+
+interface Window {
+  readonly client: Awaited<ReturnType<typeof createRemoteClientRuntime>>
+  readonly lifecycle: RemoteSessionLifecycle
+  readonly allocation: ReturnType<typeof createSessionAllocationClient>
+}
+
+async function mountWindow(
+  life: TestLifecycle,
+  carrier: Parameters<typeof createRemoteClientRuntime>[0]['carrier'],
+  identity: KernelProcessIdentity,
+): Promise<Window> {
+  const client = await createRemoteClientRuntime({ carrier })
+  life.defer(() => client.dispose())
+  const allocation = createSessionAllocationClient({
+    remote: client.remote.piTuiSessionAllocation,
+    generation: client.connection.generation,
+    identity,
+  })
+  life.defer(() => allocation.dispose())
+  const lifecycle = new RemoteSessionLifecycle(
+    client.sessions,
+    client.connection.generation,
+    client.remote.workspace,
+    client.remote.session,
+    allocation,
+  )
+  return { client, lifecycle, allocation }
+}
+
+async function seedWorkspace(
+  host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>,
+): Promise<string> {
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ readonly id: unknown }>
+  }
+  return String((await registry.create(host.anchorDir)).id)
+}
+
+async function seedBlank(
+  host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>,
+  workspaceId: string,
+  sessionId: string,
+): Promise<void> {
+  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke-model' } as never, { cwd: host.anchorDir })
+  const workspaces = host.ctx.get('workspaceRegistry') as unknown as {
+    list(): readonly { readonly id?: unknown; attachSession(id: unknown): Promise<void> }[]
+  }
+  const workspace = workspaces.list().find(item => String(item.id) === workspaceId)
+  if (workspace === undefined) throw new Error('the seeded Host Workspace disappeared')
+  await workspace.attachSession(SessionId(sessionId))
+}
+
+/** The raw official list row is blank before any turn. */
+async function assertBlankListed(window: Window, sessionId: string): Promise<void> {
+  const rows = await window.client.remote.session.list({}, new AbortController().signal)
+  if (!rows.ok) throw new Error('the official raw Session list is unavailable')
+  const row = rows.value.items.find(item => String(item.sessionId) === sessionId)
+  assert.ok(row !== undefined, `the seeded Session "${sessionId}" is listed`)
+  assert.equal(row.blank, true, `the seeded Session "${sessionId}" is an official blank`)
+}
+
+/** Hold ONE official Host create at the exact allocator→controller boundary. */
+function holdFirstHostCreate(
+  host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>,
+): {
+  readonly entered: Promise<void>
+  readonly release: () => void
+  readonly requests: unknown[]
+} {
+  const controller = host.ctx.get('sessionController') as unknown as {
+    create(request: unknown): Promise<{ readonly sessionId: string }>
+  }
+  const original = controller.create
+  const requests: unknown[] = []
+  let releaseEntered!: () => void
+  const entered = new Promise<void>(resolve => { releaseEntered = resolve })
+  let releaseGate!: () => void
+  const gate = new Promise<void>(resolve => { releaseGate = resolve })
+  let armed = true
+  controller.create = async function heldCreate(this: unknown, request: unknown) {
+    requests.push(request)
+    if (armed) {
+      armed = false
+      releaseEntered()
+      await gate
+    }
+    return await original.call(this, request)
+  }
+  return {
+    entered,
+    release: () => { releaseGate() },
+    requests,
+  }
+}
+
+test('two overlapping automatic allocations reuse one blank for the first window only', async t => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-allocate-preset')
+  // Witness B's real wire request arriving while A's official create is held.
+  // Installed BEFORE the Host connection service is composed: the in-process
+  // carrier captures its shared fetch handler at that moment.
+  let allocateRequests = 0
+  let secondArrived!: () => void
+  const bArrived = new Promise<void>(resolve => { secondArrived = resolve })
+  const originalHandler = HostConnectionService.prototype.createSharedFetchHandler
+  HostConnectionService.prototype.createSharedFetchHandler = function patched(this: unknown, channel: '/api') {
+    const shared = originalHandler.call(this as never, channel)
+    return {
+      ...shared,
+      async fetch(request: Request, peer: never): Promise<Response> {
+        if (new URL(request.url).pathname.endsWith('/piTuiSessionAllocation/allocate')) {
+          allocateRequests += 1
+          if (allocateRequests === 2) secondArrived()
+        }
+        return await shared.fetch(request, peer)
+      },
+    }
+  }
+  life.defer(() => { HostConnectionService.prototype.createSharedFetchHandler = originalHandler })
+
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const workspaceId = await seedWorkspace(host)
+  const blankId = 'session-rbs-overlap-blank'
+  await seedBlank(host, workspaceId, blankId)
+
+  const helperA = await startHelper(life)
+  const helperB = await startHelper(life)
+  const windowA = await mountWindow(life, hostRuntime.carrier, helperA.identity)
+  const windowB = await mountWindow(life, hostRuntime.carrier, helperB.identity)
+  await assertBlankListed(windowA, blankId)
+
+  // Both windows capture the SAME raw proof (the blank is unclaimed for both).
+  const captureA = windowA.lifecycle.captureWorkspaceNewConversation()
+  const captureB = windowB.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(captureA !== undefined && captureB !== undefined)
+  assert.equal((await windowA.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, captureA)).workspaceId, workspaceId)
+  assert.equal((await windowB.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, captureB)).workspaceId, workspaceId)
+
+  const held = holdFirstHostCreate(host)
+
+  const createA = windowA.lifecycle.create({ workspaceId, capture: captureA })
+  await held.entered
+  const createB = windowB.lifecycle.create({ workspaceId, capture: captureB })
+  await bArrived
+  // A's official create is provably still held when B's request reached the
+  // Host; the deterministic overlap is real, not Promise.all luck.
+  let aSettled = false
+  void createA.then(() => { aSettled = true })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(aSettled, false, 'the first official create must still be unsettled when the second request arrives')
+  held.release()
+  const [resultA, resultB] = await Promise.all([createA, createB])
+  assert.equal(resultA.outcome.kind, 'created', `window A create: ${resultA.ownership}/${resultA.outcome.kind}`)
+  assert.equal(resultB.outcome.kind, 'created', `window B create: ${resultB.ownership}/${resultB.outcome.kind}`)
+  if (resultA.outcome.kind !== 'created' || resultB.outcome.kind !== 'created') return
+  const idA = resultA.outcome.handle.session.id
+  const idB = resultB.outcome.handle.session.id
+  assert.equal(idA, blankId, 'the first allocation reuses the eligible blank')
+  assert.notEqual(idB, idA, 'the second allocation may not take the blank the first window claimed')
+  assert.equal(held.requests.length, 2, 'exactly one official Host create per allocation')
+  assert.deepEqual(held.requests[0], { workspaceId, sessionId: blankId })
+  assert.deepEqual(held.requests[1], { workspaceId },
+    'the second allocation skipped the claimed blank and created without a candidate')
+  // The Host committed each actual identity to the CALLING process, not the
+  // requested candidate: B's record never inherits A's blank claim.
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
+  }
+  const claimsOf = (pid: number): string[] => [...(allocationService.recordOf(pid)?.claims.values() ?? [])]
+  assert.deepEqual(claimsOf(helperA.identity.pid), [idA], 'window A claims only its actual Session')
+  assert.deepEqual(claimsOf(helperB.identity.pid), [idB], 'window B claims only its own actual Session')
+
+  // Both ACTUAL identities are real, retainable-openable references.
+  for (const window of [windowA, windowB]) {
+    const rows = await window.client.remote.session.list({}, new AbortController().signal)
+    assert.ok(rows.ok)
+    assert.ok(rows.value.items.some(item => String(item.sessionId) === idA))
+    assert.ok(rows.value.items.some(item => String(item.sessionId) === idB))
+  }
+  const refA = windowA.client.sessions.retain(SessionId(idA), { source: 'tuiMainView' })
+  const refB = windowB.client.sessions.retain(SessionId(idB), { source: 'tuiMainView' })
+  await Promise.all([refA.ready, refB.ready])
+  assert.equal((refA.binding as unknown as { session: { getSnapshot(): { openState?: string } } }).session.getSnapshot().openState, 'open')
+  assert.equal((refB.binding as unknown as { session: { getSnapshot(): { openState?: string } } }).session.getSnapshot().openState, 'open')
+  refA.release()
+  refB.release()
+})
+
+test('a candidate that started a Turn after the proof is declined for a fresh actual id and never claimed', async t => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-raced-candidate-preset')
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const workspaceId = await seedWorkspace(host)
+  const candidateId = 'session-rbs-raced-candidate'
+  await seedBlank(host, workspaceId, candidateId)
+
+  const controller = host.ctx.get('sessionController') as unknown as {
+    create(request: unknown): Promise<{ readonly sessionId: string }>
+  }
+  const requests: unknown[] = []
+  const originalCreate = controller.create
+  controller.create = async function recorded(this: unknown, request: unknown) {
+    requests.push(request)
+    return await originalCreate.call(this, request)
+  }
+  life.defer(() => { controller.create = originalCreate })
+
+  const helper = await startHelper(life)
+  const window = await mountWindow(life, hostRuntime.carrier, helper.identity)
+  const capture = window.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  await window.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture)
+  // The candidate becomes nonblank AFTER the proof but before the Host create:
+  // the official create must decline the named candidate and mint another id.
+  const candidate = host.ctx.sessions.get(SessionId(candidateId)) as unknown as {
+    append(type: string, data: unknown): void
+  }
+  candidate.append('turn/start', { turn: 1 })
+  candidate.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  const created = await window.lifecycle.create({ workspaceId, capture })
+  assert.equal(created.outcome.kind, 'created', `raced candidate create: ${created.ownership}/${created.outcome.kind}`)
+  if (created.outcome.kind !== 'created') return
+  const actualId = created.outcome.handle.session.id
+  assert.notEqual(actualId, candidateId, 'the started candidate must be declined for another actual Session')
+  assert.equal(requests.length, 1, 'exactly one official create dispatch')
+  assert.deepEqual(requests[0], { workspaceId, sessionId: candidateId },
+    'the Host passed the original candidate to the official create (which declined it)')
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
+  }
+  const claims = [...(allocationService.recordOf(helper.identity.pid)?.claims.values() ?? [])]
+  assert.deepEqual(claims, [actualId], 'the actual claim is registered on the actual id only')
+  assert.equal(claims.includes(candidateId), false, 'the declined candidate was never claimed')
+  created.outcome.handle.client?.release()
+})
+
+test('an unclaimed blank is reused, while an explicitly shared blank is never an automatic candidate', async t => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-share-preset')
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const workspaceId = await seedWorkspace(host)
+  const sharedId = 'session-rbs-explicit-share'
+  const freeId = 'session-rbs-free-blank'
+  await seedBlank(host, workspaceId, sharedId)
+  await seedBlank(host, workspaceId, freeId)
+
+  const windowA = await mountWindow(life, hostRuntime.carrier, (await startHelper(life)).identity)
+  const windowB = await mountWindow(life, hostRuntime.carrier, (await startHelper(life)).identity)
+  const windowC = await mountWindow(life, hostRuntime.carrier, (await startHelper(life)).identity)
+
+  // Two windows explicitly share one blank (the existing explicit-open contract).
+  const openA = await windowA.lifecycle.open({ sessionId: sharedId })
+  assert.equal(openA.outcome.kind, 'opened', `explicit share A: ${openA.ownership}/${openA.outcome.kind}`)
+  const openB = await windowB.lifecycle.open({ sessionId: sharedId })
+  assert.equal(openB.outcome.kind, 'opened', `explicit share B: ${openB.ownership}/${openB.outcome.kind}`)
+  if (openA.outcome.kind !== 'opened' || openB.outcome.kind !== 'opened') return
+
+  // Window C captured a proof that still lists the shared blank first; the Host
+  // must skip it because two other windows claim it, then reuse the free blank.
+  const capture = windowC.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  await windowC.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture)
+  const created = await windowC.lifecycle.create({ workspaceId, capture })
+  assert.equal(created.outcome.kind, 'created', `window C create: ${created.ownership}/${created.outcome.kind}`)
+  if (created.outcome.kind !== 'created') return
+  assert.equal(created.outcome.handle.session.id, freeId, 'an unclaimed eligible blank is still reused')
+  assert.notEqual(created.outcome.handle.session.id, sharedId, 'the explicitly shared blank is not automatically reused')
+  created.outcome.handle.client?.release()
+  openA.outcome.handle.client?.release()
+  openB.outcome.handle.client?.release()
+})
+
+test('real process termination lazily reclaims its blank; a live window claim is never reclaimed', async t => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-reclaim-preset')
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const workspaceId = await seedWorkspace(host)
+  const blankId = 'session-rbs-reclaim-blank'
+  await seedBlank(host, workspaceId, blankId)
+
+  const holderHelper = await startHelper(life)
+  const holder = await mountWindow(life, hostRuntime.carrier, holderHelper.identity)
+  const held = await holder.lifecycle.open({ sessionId: blankId })
+  assert.equal(held.outcome.kind, 'opened')
+
+  // A second live window must NOT reuse the held blank.
+  const contenderHelper = await startHelper(life)
+  const contender = await mountWindow(life, hostRuntime.carrier, contenderHelper.identity)
+  const capture1 = contender.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture1 !== undefined)
+  await contender.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture1)
+  const whileHeld = await contender.lifecycle.create({ workspaceId, capture: capture1 })
+  assert.equal(whileHeld.outcome.kind, 'created')
+  if (whileHeld.outcome.kind !== 'created') return
+  assert.notEqual(whileHeld.outcome.handle.session.id, blankId, 'a live main-view claim keeps the blank occupied')
+  // The contender's fresh Session is no longer an eligible blank: start one
+  // real Turn so the reclaim assertion below can only reuse the held blank.
+  const contenderSession = host.ctx.sessions.get(SessionId(whileHeld.outcome.handle.session.id)) as unknown as {
+    append(type: string, data: unknown): void
+  }
+  contenderSession.append('turn/start', { turn: 1 })
+  contenderSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  whileHeld.outcome.handle.client?.release()
+
+  // Real OS termination is the reclaim proof: kill the holder process and wait
+  // for its actual exit, then a new window reuses the same blank.
+  holderHelper.child.kill('SIGKILL')
+  await once(holderHelper.child, 'exit')
+  await waitFor('the Host observes the dead holder identity', () => {
+    const observation = readKernelProcess(holderHelper.identity.pid)
+    return observation.kind === 'gone'
+  }, 10_000)
+
+  const nextHelper = await startHelper(life)
+  const next = await mountWindow(life, hostRuntime.carrier, nextHelper.identity)
+  const capture2 = next.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture2 !== undefined)
+  await next.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture2)
+  const reclaimed = await next.lifecycle.create({ workspaceId, capture: capture2 })
+  assert.equal(reclaimed.outcome.kind, 'created')
+  if (reclaimed.outcome.kind !== 'created') return
+  assert.equal(reclaimed.outcome.handle.session.id, blankId, 'the dead window\'s blank is reusable again')
+  reclaimed.outcome.handle.client?.release()
+})
+
+test('a reexec handoff transfers the exact parent claim to the real kernel child only', async t => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-handoff-preset')
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const workspaceId = await seedWorkspace(host)
+  const blankId = 'session-rbs-handoff-blank'
+  await seedBlank(host, workspaceId, blankId)
+
+  // A real parent process that spawns and keeps a real child: the Host derives
+  // the handoff parent from these kernel facts, never from a wire field.
+  const parentScript = [
+    "const { spawn } = require('node:child_process')",
+    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })",
+    'process.stdout.write(String(child.pid) + "\\n")',
+    'setInterval(() => {}, 1000)',
+  ].join(';')
+  const parent = spawn(process.execPath, ['-e', parentScript], { stdio: ['ignore', 'pipe', 'ignore'] })
+  life.defer(async () => {
+    if (parent.exitCode === null && parent.signalCode === null) {
+      parent.kill('SIGKILL')
+      await once(parent, 'exit')
+    }
+  })
+  const childPid = await new Promise<number>((resolve, reject) => {
+    let buffered = ''
+    parent.stdout!.on('data', (chunk: Buffer) => {
+      buffered += chunk.toString('utf8')
+      const newline = buffered.indexOf('\n')
+      if (newline < 0) return
+      const parsed = Number(buffered.slice(0, newline))
+      if (Number.isSafeInteger(parsed) && parsed > 0) resolve(parsed)
+      else reject(new Error('the parent helper printed no usable child pid'))
+    })
+    parent.once('exit', () => reject(new Error('the parent helper exited before printing its child pid')))
+  })
+  life.defer(async () => {
+    try { process.kill(childPid, 'SIGKILL') } catch { /* already gone */ }
+  })
+  await waitFor('the parent and child helper processes are alive', () =>
+    readKernelProcess(parent.pid!).kind === 'alive' && readKernelProcess(childPid).kind === 'alive', 10_000)
+  const parentObservation = readKernelProcess(parent.pid!)
+  const childObservation = readKernelProcess(childPid)
+  if (parentObservation.kind !== 'alive' || childObservation.kind !== 'alive') {
+    throw new Error('the handoff helpers have no real kernel identity')
+  }
+  assert.equal((childObservation.identity as { readonly ppid: number }).ppid, parent.pid,
+    'the helper child really is the parent process child')
+
+  // The parent window owns the blank explicitly, then holds its exact claim
+  // across the simulated parent teardown (the reexec accepted-hook state).
+  const parentWindow = await mountWindow(life, hostRuntime.carrier, parentObservation.identity)
+  const parentOpen = await parentWindow.lifecycle.open({ sessionId: blankId })
+  assert.equal(parentOpen.outcome.kind, 'opened', `parent explicit open: ${parentOpen.ownership}/${parentOpen.outcome.kind}`)
+  if (parentOpen.outcome.kind !== 'opened') return
+  assert.equal(parentWindow.allocation.holdForHandoff(blankId), true, 'the parent held no bound claim to hand off')
+  parentOpen.outcome.handle.client?.release()
+
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string>; readonly handedOff: boolean } | undefined
+  }
+  const parentRecordBefore = allocationService.recordOf(parentObservation.identity.pid)
+  assert.deepEqual([...(parentRecordBefore?.claims.values() ?? [])], [blankId],
+    'the handoff hold kept the exact parent claim')
+
+  // The REAL kernel child restores the same Session through the only transfer
+  // path; the Host moves the claim in one commit and marks the parent handed off.
+  const childWindow = await mountWindow(life, hostRuntime.carrier, childObservation.identity)
+  const childOpen = await childWindow.lifecycle.open({ sessionId: blankId, handoffRestore: true })
+  assert.equal(childOpen.outcome.kind, 'opened', `child handoff open: ${childOpen.ownership}/${childOpen.outcome.kind}`)
+  if (childOpen.outcome.kind !== 'opened') return
+  const parentRecordAfter = allocationService.recordOf(parentObservation.identity.pid)
+  const childRecordAfter = allocationService.recordOf(childObservation.identity.pid)
+  assert.equal(parentRecordAfter?.handedOff, true, 'the parent record was not marked handed off')
+  assert.equal([...(parentRecordAfter?.claims.values() ?? [])].includes(blankId), false,
+    'the parent kept the transferred claim')
+  assert.equal([...(childRecordAfter?.claims.values() ?? [])].includes(blankId), true,
+    'the child never received the parent claim')
+
+  // A process that is not the real kernel child cannot take the same handoff.
+  const foreign = await startHelper(life)
+  const foreignWindow = await mountWindow(life, hostRuntime.carrier, foreign.identity)
+  const foreignHandoff = await foreignWindow.lifecycle.open({ sessionId: blankId, handoffRestore: true })
+  assert.equal(foreignHandoff.outcome.kind, 'unavailable',
+    'a non-child process must not be able to use the handoff transfer')
+
+  // A spoofed claimed parent (valid real birth, foreign ppid copied from the
+  // parent record) must not steal another window's claim: the Host derives the
+  // parent from the fresh kernel observation.
+  const spoofedWindow = await mountWindow(
+    life,
+    hostRuntime.carrier,
+    claimedParentIdentity(foreign.identity, parentObservation.identity),
+  )
+  const spoofedHandoff = await spoofedWindow.lifecycle.open({ sessionId: blankId, handoffRestore: true })
+  assert.equal(spoofedHandoff.outcome.kind, 'unavailable',
+    'a claimed foreign ppid must not authorize the handoff transfer')
+  childOpen.outcome.handle.client?.release()
+})
+
+test('the real wire refuses a foreign process birth, a stale revision, an unheld keep token and an unprovable handoff', async t => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-refusal-preset')
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const workspaceId = await seedWorkspace(host)
+  const helper = await startHelper(life)
+  const other = await startHelper(life)
+  const window = await mountWindow(life, hostRuntime.carrier, helper.identity)
+  const remote = window.client.remote.piTuiSessionAllocation
+  const signal = new AbortController().signal
+
+  // A claimed identity whose pid now belongs to a DIFFERENT kernel birth is a
+  // definite owner refusal (PID reuse) with zero create.
+  const foreign = await remote.allocate({
+    kind: 'workspace-new',
+    workspaceId,
+    candidateIds: [],
+    identity: identityFor(helper.identity, other.identity.pid),
+    revision: 1,
+    keep: [],
+  }, signal)
+  assert.equal(foreign.ok, false)
+  assert.equal(foreign.ok === false ? foreign.error.code : undefined, 'session/allocation-owner-invalid')
+
+  // One real claim, then the closed refusal vocabulary on the same record.
+  const first = await remote.allocate({
+    kind: 'workspace-new',
+    workspaceId,
+    candidateIds: [],
+    identity: helper.identity,
+    revision: 1,
+    keep: [],
+  }, signal)
+  assert.equal(first.ok, true)
+  const stale = await remote.sync({ identity: helper.identity, revision: 1, keep: [] }, signal)
+  assert.equal(stale.ok, false)
+  assert.equal(stale.ok === false ? stale.error.code : undefined, 'session/allocation-stale')
+  const unheld = await remote.sync({ identity: helper.identity, revision: 2, keep: [999] }, signal)
+  assert.equal(unheld.ok, false)
+  assert.equal(unheld.ok === false ? unheld.error.code : undefined, 'session/allocation-claim-invalid')
+  // A handoff from a process with no recorded parent claim is refused.
+  const handoff = await remote.reserve({
+    identity: helper.identity,
+    revision: 3,
+    keep: [],
+    sessionId: 'session-rbs-handoff-target',
+    handoff: true,
+  }, signal)
+  assert.equal(handoff.ok, false)
+  assert.equal(handoff.ok === false ? handoff.error.code : undefined, 'session/allocation-handoff-invalid')
+
+  // A named fresh identity already claimed by ANOTHER live window is a
+  // definite pre-create refusal with zero additional official create.
+  const freshId = 'session-rbs-fresh-conflict'
+  const firstFresh = await remote.allocate({
+    kind: 'fresh',
+    workspaceId,
+    sessionId: freshId,
+    identity: helper.identity,
+    revision: 4,
+    // The first allocation's token is still held.
+    keep: [1],
+  }, signal)
+  assert.equal(firstFresh.ok, true)
+  const hostRowsWithFresh = (): number =>
+    host.ctx.sessions.list().filter(session => String(session.id) === freshId).length
+  assert.equal(hostRowsWithFresh(), 1)
+  const otherWindow = await mountWindow(life, hostRuntime.carrier, other.identity)
+  const conflict = await otherWindow.client.remote.piTuiSessionAllocation.allocate({
+    kind: 'fresh',
+    workspaceId,
+    sessionId: freshId,
+    identity: other.identity,
+    revision: 1,
+    keep: [],
+  }, signal)
+  assert.equal(conflict.ok, false)
+  assert.equal(conflict.ok === false ? conflict.error.code : undefined, 'session/allocation-occupied')
+  assert.equal(hostRowsWithFresh(), 1, 'the occupied fresh identity dispatches no second official create')
+  assert.equal(otherWindow.client.sessions.binding(SessionId(freshId)), undefined,
+    'the refused window never gains the other window\'s Session binding')
+})
+
+test('allocation liveness classification keeps unknown records and reclaims proven terminal births', () => {
+  const base = { pid: 7, identity: { platform: 'linux', pid: 7, startTicks: '100', ppid: 1, pgid: 7, sid: 7, state: 'S' }, highWaterRevision: 1, claims: new Map<number, string>(), handedOff: false } as const
+  const record: SessionAllocationRecord = { ...base, claims: new Map(base.claims) }
+  const read = (observation: KernelObservation) => () => observation
+  const alive: KernelObservation = { kind: 'alive', identity: { ...base.identity } }
+  assert.equal(classifyAllocationRecord(record, read(alive)), 'alive')
+  assert.equal(classifyAllocationRecord(record, read({ kind: 'unknown', code: 'ACCESS_DENIED' })), 'unknown')
+  assert.equal(classifyAllocationRecord(record, read({ kind: 'gone' })), 'dead')
+  const reused: KernelObservation = { kind: 'alive', identity: { ...base.identity, startTicks: '101' } }
+  assert.equal(classifyAllocationRecord(record, read(reused)), 'dead')
+  const zombie: KernelObservation = { kind: 'alive', identity: { ...base.identity, state: 'Z' } }
+  assert.equal(classifyAllocationRecord(record, read(zombie)), 'dead')
+  assert.equal(isTerminalKernelObservation(alive), false)
+  assert.equal(isTerminalKernelObservation(zombie), true)
+})

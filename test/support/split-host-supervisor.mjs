@@ -12747,7 +12747,7 @@ function assertPublicHostRecord(host, registry, launch) {
   if (registry.scopeId !== processScope.scopeId) throw new Error('the public Host registry names another scope')
   if (registry.buildId !== processScope.buildId) throw new Error('the public Host registry names another build')
   if (registry.profileRealpath !== processScope.profileRealpath) throw new Error('the public Host registry names another profile')
-  if (registry.protocol !== 'dsh-pi-tui/local/2') throw new Error(`the public Host registry carries an unexpected protocol: ${String(registry.protocol)}`)
+  if (registry.protocol !== 'dsh-pi-tui/local/3') throw new Error(`the public Host registry carries an unexpected protocol: ${String(registry.protocol)}`)
   if (launch === null || typeof launch !== 'object') throw new Error('the public Host launch record is not an object')
   const launchKeys = Object.keys(launch).sort().join(',')
   if (launchKeys !== 'connectUrl,instanceId,schema') throw new Error(`the public Host launch record has unexpected keys: ${launchKeys}`)

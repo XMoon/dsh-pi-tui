@@ -864,7 +864,7 @@ test('refuses unsafe or forged Host discovery facts without killing or replacing
     }, restoreFiles)
 
     await runRefusal('protocol', 'HOST_PROTOCOL_INCOMPATIBLE', () => {
-      writeRegistry({ protocol: 'dsh-pi-tui/local/1' })
+      writeRegistry({ protocol: 'dsh-pi-tui/local/2' })
     }, restoreFiles)
 
     const forgedBuild = 'a'.repeat(64)

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import { test } from 'vitest'
 
@@ -32,6 +33,33 @@ import {
 } from './reload-observation.ts'
 
 const ZERO_OWNERS = { typert: 0, connection: 0, remote: 0, fileUpload: 0, sessions: 0, jobs: 0 }
+
+/** The replacement Client's first decisive record: an authenticated compatible
+ *  build, or the parent's observed nonzero child exit (the accepted
+ *  cross-protocol handoff refusal). */
+async function waitForHandoffOutcome(
+  client: import('../../support/split-upgrade-fixture.ts').UpgradeClientHandle,
+  oldPid: number,
+  replacementPid: number,
+  label: string,
+): Promise<
+  | { readonly kind: 'restored' }
+  | { readonly kind: 'refused'; readonly parentExit: Record<string, any> }
+> {
+  const started = Date.now()
+  for (;;) {
+    const records = client.readRecords()
+    if (records.some(record => record.m4a0 === 'host-authenticated' && record.pid === replacementPid)) {
+      return { kind: 'restored' }
+    }
+    const parentExit = records.find(record => record.m4r === 'handoff-parent-exit' && record.pid === oldPid)
+    if (parentExit !== undefined) return { kind: 'refused', parentExit }
+    if (Date.now() - started >= 180_000) {
+      throw new Error(`${label}: neither replacement authentication nor a parent-observed replacement exit appeared`)
+    }
+    await sleep(25) // eslint-disable-line no-await-in-loop -- bounded test polling for a real record
+  }
+}
 
 async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<void> {
   let scene: UpgradeScene | undefined
@@ -149,35 +177,69 @@ test('the production /reload-client command keeps the peer Session and held Turn
     assert.equal(closed.sessionOpen, false, 'Client A2 still reported its old Session open')
     assert.equal(closed.surfaceMounted, false, 'Client A2 still reported its old surface mounted')
 
-    const replacement = await waitForReplacement(clientA2, a2Pid, 'Client A2 replacement')
-    assert.equal(assertReexecRecordOrder(clientA2, a2Pid, boundary, 'Client A2 ordered reexec'), replacement.pid,
-      'the ordered record ledger names another replacement PID')
-    assert.notEqual(replacement.pid, a2Pid, 'the replacement reused the old business PID')
-    assert.equal(replacement.hostAuthenticated.host?.instanceId, hostIdentity.instanceId,
-      'the replacement authenticated another Host instance')
-    assert.equal(replacement.restored.sessionId, sessionId, 'the replacement restored another Session')
-    assert.equal(replacement.restored.sessionOpen, true, 'the replacement did not open the original Session')
-    assert.equal(replacement.restored.sessionHistoryOpen, true, 'the replacement did not restore the Session history')
-    assert.equal(replacement.restored.surfaceMounted, true, 'the replacement did not mount its surface')
-    assert.equal(replacement.restored.transport, 'connected', 'the replacement transport is not connected')
-    assert.equal(replacement.restored.clientBuildId, newProfile.buildId, 'the replacement did not run the new build')
-    assert.equal(replacement.ready.openSessionId, sessionId, 'the replacement ready record carries another Session')
-    await waitForPaintedText(clientA2, holdPrompt, 'the replacement painted the original prompt')
+    const replacementStart = await clientA2.waitForRecord(
+      record => record.m4a0 === 'client-started' && record.pid !== a2Pid,
+      'Client A2 replacement started',
+      180_000,
+    )
+    const replacementPid = replacementStart.pid as number
+    assert.ok(Number.isInteger(replacementPid) && replacementPid !== a2Pid,
+      'the replacement carries no new business PID')
+    const outcome = await waitForHandoffOutcome(clientA2, a2Pid, replacementPid, 'Client A2 replacement')
 
-    assertPeerSurfaceKept(clientB, peerIndex, peerBoundary, hostIdentity, 'Client B across the replacement')
-    await assertHostArtifactsKept(current, host, artifactsBefore, 'replacement handoff')
-    assert.equal(c1WorkHadRelease(host.workRoot), false, 'the replacement handoff released the held Turn')
-    assert.deepEqual(sessionLogFiles(current), sessionLogsBeforeReload, 'the replacement created a new Session log')
-    assert.equal(turnEndCount(current, sessionId), 0, 'the replacement observed a turn/end before the barrier release')
-    assert.equal(userPromptCount(current, sessionId, holdPrompt), 1, 'the admitted prompt was duplicated')
+    if (outcome.kind === 'restored') {
+      // Same-protocol builds (both >= local/3): the accepted P2 handoff.
+      const replacement = await waitForReplacement(clientA2, a2Pid, 'Client A2 replacement')
+      assert.equal(assertReexecRecordOrder(clientA2, a2Pid, boundary, 'Client A2 ordered reexec'), replacement.pid,
+        'the ordered record ledger names another replacement PID')
+      assert.equal(replacement.pid, replacementPid)
+      assert.equal(replacement.hostAuthenticated.host?.instanceId, hostIdentity.instanceId,
+        'the replacement authenticated another Host instance')
+      assert.equal(replacement.restored.sessionId, sessionId, 'the replacement restored another Session')
+      assert.equal(replacement.restored.sessionOpen, true, 'the replacement did not open the original Session')
+      assert.equal(replacement.restored.sessionHistoryOpen, true, 'the replacement did not restore the Session history')
+      assert.equal(replacement.restored.surfaceMounted, true, 'the replacement did not mount its surface')
+      assert.equal(replacement.restored.transport, 'connected', 'the replacement transport is not connected')
+      assert.equal(replacement.restored.clientBuildId, newProfile.buildId, 'the replacement did not run the new build')
+      assert.equal(replacement.ready.openSessionId, sessionId, 'the replacement ready record carries another Session')
+      await waitForPaintedText(clientA2, holdPrompt, 'the replacement painted the original prompt')
 
-    await clientA2.close()
-    await waitForPidGone(a2Pid, 'Client A2 old parent')
-    await waitForPidGone(replacement.pid, 'Client A2 replacement')
-    await current.refreshClientBusinessPids(clientA2)
-    assert.equal(await clientB.isAlive(), true, 'Client B died when Client A2 exited')
-    assertPeerSurfaceKept(clientB, peerIndex, peerBoundary, hostIdentity, 'Client B across the A2 exit')
-    await assertHostArtifactsKept(current, host, artifactsBefore, 'Client A2 exit')
+      assertPeerSurfaceKept(clientB, peerIndex, peerBoundary, hostIdentity, 'Client B across the replacement')
+      await assertHostArtifactsKept(current, host, artifactsBefore, 'replacement handoff')
+      assert.equal(c1WorkHadRelease(host.workRoot), false, 'the replacement handoff released the held Turn')
+      assert.deepEqual(sessionLogFiles(current), sessionLogsBeforeReload, 'the replacement created a new Session log')
+      assert.equal(turnEndCount(current, sessionId), 0, 'the replacement observed a turn/end before the barrier release')
+      assert.equal(userPromptCount(current, sessionId, holdPrompt), 1, 'the admitted prompt was duplicated')
+
+      await clientA2.close()
+      await waitForPidGone(a2Pid, 'Client A2 old parent')
+      await waitForPidGone(replacement.pid, 'Client A2 replacement')
+    } else {
+      // Cross-protocol pair (old local/2 Host, new local/3 Client): the accepted
+      // §8.2 path is a truthful non-migration. The replacement authenticates
+      // NOTHING; the old Host, peer and held Turn stay untouched, and the user
+      // is told to stop the old Host and start a compatible build.
+      assert.equal(outcome.parentExit.signal, null, 'the refused replacement ended by a signal')
+      assert.notEqual(outcome.parentExit.code, 0, 'the refused replacement exited zero')
+      const exit = await clientA2.waitForExit(120_000)
+      assert.notEqual(exit.code, 0, 'the old Client exited zero after the refused handoff')
+      assert.equal(exit.signal, null, 'the old Client ended by a signal after the refused handoff')
+      assert.equal(
+        clientA2.readRecords().some(record => record.m4a0 === 'host-authenticated' && record.pid === replacementPid),
+        false,
+        'the cross-protocol replacement authenticated the old Host before refusing',
+      )
+      await waitForPidGone(replacementPid, 'cross-protocol replacement')
+      await clientA2.closeAfterHandoffFailure(exit.code!)
+      await current.refreshClientBusinessPids(clientA2)
+      assert.equal(await clientB.isAlive(), true, 'Client B died when the refused handoff closed A2')
+      assertPeerSurfaceKept(clientB, peerIndex, peerBoundary, hostIdentity, 'Client B across the refused handoff')
+      await assertHostArtifactsKept(current, host, artifactsBefore, 'cross-protocol handoff refusal')
+      assert.equal(c1WorkHadRelease(host.workRoot), false, 'the refused handoff released the held Turn')
+      assert.deepEqual(sessionLogFiles(current), sessionLogsBeforeReload, 'the refused handoff changed the Session logs')
+      assert.equal(turnEndCount(current, sessionId), 0, 'the refused handoff settled the held Turn')
+      assert.equal(userPromptCount(current, sessionId, holdPrompt), 1, 'the refused handoff duplicated the prompt')
+    }
 
     const releaseBoundary = hostSessionEvents(current, sessionId)?.length ?? 0
     await current.releaseHeldTurn(host)

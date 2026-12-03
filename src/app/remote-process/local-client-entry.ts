@@ -364,9 +364,10 @@ function readClientLaunchEnvelope(): ClientLaunchEnvelope | undefined {
 export function surfaceStartupFacts(
   options: LocalClientEntryOptions,
   envelope: ClientLaunchEnvelope | undefined,
-): { sessionId?: string; presetId?: string; sessionLaunch?: CliSessionLaunchIntent } {
+): { sessionId?: string; presetId?: string; sessionLaunch?: CliSessionLaunchIntent; handoffRestore?: true } {
   const sessionId = process.env.SPLIT_PROCESS_CLIENT_SESSION
   const presetId = process.env.SPLIT_PROCESS_CLIENT_PRESET
+  const expectedHostInstanceId = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
   if (options.mode !== 'surface') return {}
   if (sessionId !== undefined && sessionId.trim() === '') {
     throw new Error('local client entry: SPLIT_PROCESS_CLIENT_SESSION must be non-empty when set')
@@ -386,6 +387,14 @@ export function surfaceStartupFacts(
     ...(sessionId === undefined || sessionId === '' ? {} : { sessionId }),
     ...(effectivePreset === undefined ? {} : { presetId: effectivePreset }),
     ...(envelope?.sessionLaunch === undefined ? {} : { sessionLaunch: envelope.sessionLaunch }),
+    // The ONLY handoff-restore marker: a real reexec child carries BOTH the
+    // expected Host instance and the confirmed exact Session. A public
+    // `--session`/`-c` launch never sets the expected instance and therefore
+    // can never masquerade as a transfer.
+    ...(sessionId !== undefined && sessionId !== ''
+      && expectedHostInstanceId !== undefined && expectedHostInstanceId !== ''
+      ? { handoffRestore: true as const }
+      : {}),
   }
 }
 
@@ -605,6 +614,10 @@ export interface PrepareClientReexecOptions {
   readonly currentBuildId: string
   /** Qualification-only side-by-side root, already a legal installed package. */
   readonly targetPackageRootOverride?: string
+  /** Whether the Client root still holds a REAL bound main-surface claim for
+   *  the captured Session. A reexec may only promise a claim the child can
+   *  prove a transfer from; without it the old Client keeps running. */
+  hasMainSurfaceClaim(sessionId: string): boolean
 }
 
 /**
@@ -638,6 +651,9 @@ export function prepareClientReexec(options: PrepareClientReexecOptions): Client
       throw new ClientReexecRefusal('not-ready', 'local client reexec: the open Session has no authoritative id')
     }
     sessionId = open
+    if (!options.hasMainSurfaceClaim(sessionId)) {
+      throw new ClientReexecRefusal('not-ready', 'local client reexec: the open Session has no current main-surface claim')
+    }
   }
   const target = options.targetPackageRootOverride === undefined
     ? resolveProfileInstalledClientTarget(options.profileDir, options.dshVersion)
@@ -2471,6 +2487,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
           profile: options.profile,
           dshVersion: scope.dshVersion,
           currentBuildId: scope.buildId,
+          hasMainSurfaceClaim: sessionId => handle?.hasMainSurfaceClaim(sessionId) === true,
           ...(source === 'qualification' && reexecProbe && targetOverride !== undefined && targetOverride !== ''
             ? { targetPackageRootOverride: targetOverride }
             : {}),
@@ -2482,6 +2499,14 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
         canRequest: () => stopping === undefined,
         onAccepted: accepted => {
           reexecIntent = accepted
+          // The synchronous accepted hook runs BEFORE the stop request: hold
+          // the exact main-view claims across the parent teardown so the child
+          // can prove the handoff transfer. The preflight read the same bound
+          // claim in the same synchronous call stack, so a failure here is an
+          // invariant break, never a user-input outcome.
+          if (accepted.sessionId !== undefined && handle?.holdSessionForHandoff(accepted.sessionId) !== true) {
+            throw new Error('local client reexec: the open Session claim disappeared between preflight and acceptance')
+          }
           // A replacement that cannot consume v1 must not leave the old
           // supervisor record pointing at a Session the old build can no
           // longer report. This runs at ACCEPTANCE while the old surface still

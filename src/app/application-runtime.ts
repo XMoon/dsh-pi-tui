@@ -110,6 +110,9 @@ export interface ClientUiStartupFacts {
    * stays transport-neutral and never pulls the startup row's runtime deps.
    */
   readonly sessionLaunch?: import('../startup.ts').CliSessionLaunchIntent
+  /** True ONLY for a real Client reexec child restoring the confirmed exact
+   *  Session: the lifecycle performs the private handoff transfer. */
+  readonly handoffRestore?: true
 }
 
 /**

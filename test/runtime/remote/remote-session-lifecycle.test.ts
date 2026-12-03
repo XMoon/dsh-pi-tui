@@ -15,7 +15,13 @@ import {
   type RemoteSessionListRowLike,
 } from '../../../src/runtime/remote/session-lifecycle-remote.ts'
 import type { RemoteReadResult } from '../../../src/runtime/remote/session-reader-remote.ts'
-import type { RemoteSessionReferenceLike, TuiSessionReferenceSource } from '../../../src/runtime/remote/session-reference.ts'
+import type { MainSurfaceReference, RemoteSessionReferenceLike, TuiSessionReferenceSource } from '../../../src/runtime/remote/session-reference.ts'
+import type {
+  SessionAllocationAcquisition,
+  SessionAllocationClientPort,
+  SessionAllocationGrant,
+  SessionAllocationIntent,
+} from '../../../src/runtime/remote/session-allocation-port.ts'
 import { clientOwnerOf, directAgentOf, ownerHandleOf, WorkspaceSelectionError } from '../../../src/runtime/session-lifecycle-port.ts'
 
 interface RetainCall {
@@ -28,7 +34,12 @@ interface RetainCall {
  * same-id re-retain after full release yields a NEW binding object. */
 function harness() {
   const calls = {
+    /** Every private allocation intent the lifecycle dispatched. */
+    allocations: [] as SessionAllocationIntent[],
+    /** The official Host create request the fake allocator performed. */
     creates: [] as unknown[],
+    /** Official Client catalogue refreshes. */
+    refreshes: 0,
     forks: [] as unknown[],
     retains: [] as RetainCall[],
     releases: [] as string[],
@@ -67,6 +78,12 @@ function harness() {
   let readyMode: 'resolve' | 'hold' = 'resolve'
   let resolveReady: (() => void) | undefined
   let rejectReady: ((error: unknown) => void) | undefined
+  /** A queued resolve/reject requested before the reference exists (the open
+   *  path awaits the Host reservation before creating it). */
+  let readyResolveRequested = false
+  let readyRejectRequested: { readonly error: unknown } | undefined
+  /** Runs inside the ready settlement, AFTER the settlement is published. */
+  let readyAction: (() => void) | undefined
   let workspaceRows: RemoteWorkspaceViewLike[] = []
   let workspaceCreateReply: RemoteReadResult<{ readonly workspace: RemoteWorkspaceViewLike; readonly created: boolean }> | undefined
   let workspaceCreateFailure: unknown
@@ -78,16 +95,29 @@ function harness() {
   let sessionListReply: RemoteReadResult<{ readonly items: readonly RemoteSessionListRowLike[] }> | undefined
   let sessionListFailure: unknown
   let sessionListHook: (() => void) | undefined
+  // The Client catalogue the lifecycle must admit actual ids through. The fast
+  // path simulates the official `api-session/added` event; the `on-refresh`
+  // mode simulates a publication the Client only sees through `refresh()`.
+  let catalogueMode: 'immediate' | 'on-refresh' = 'immediate'
+  let refreshesBeforeReveal = 0
+  let refreshCount = 0
+  const pendingCatalogue = new Set<string>()
+  let claimSequence = 0
+  let allocationHook: (() => void) | undefined
+  let allocationError: unknown
+  let allocationActualId: string | undefined
+  let candidateChoice: ((candidateIds: readonly string[]) => string | undefined) | undefined
   const sessions: RemoteLifecycleSessions = {
-    create: async (options = {}) => {
-      calls.creates.push(options)
-      createHook?.()
-      if (createError !== undefined) throw createError
-      // The Host owns the returned identity: a blank reuse returns the named
-      // id, a nonblank create allocates another one.
-      const id = createResult ?? String(options.sessionId)
-      catalogued.add(id)
-      return id
+    list: {
+      getSnapshot: () => ({ ids: [...catalogued] as readonly string[] }),
+    },
+    refresh: async () => {
+      calls.refreshes += 1
+      refreshCount += 1
+      if (refreshCount > refreshesBeforeReveal) {
+        for (const id of pendingCatalogue) catalogued.add(id)
+        pendingCatalogue.clear()
+      }
     },
     refreshProjections: async (sessionId: string) => {
       calls.projectionRefreshes.push(sessionId)
@@ -119,10 +149,35 @@ function harness() {
       const ready = new Promise<unknown>((resolve, reject) => {
         if (readyMode === 'resolve') {
           resolve(undefined)
+          if (readyAction !== undefined) {
+            const action = readyAction
+            readyAction = undefined
+            action()
+          }
           return
         }
         resolveReady = () => { resolve(undefined) }
-        rejectReady = reject
+        rejectReady = (error) => { reject(error) }
+        if (readyResolveRequested) {
+          readyResolveRequested = false
+          resolve(undefined)
+        }
+        if (readyRejectRequested !== undefined) {
+          const error = readyRejectRequested.error
+          readyRejectRequested = undefined
+          reject(error)
+        }
+        if (readyAction !== undefined) {
+          const action = readyAction
+          readyAction = undefined
+          // Resolve inside a microtask and then run the action in the SAME
+          // microtask, so the lifecycle's own `await ready` continuation runs
+          // AFTER the action and observes the post-settlement change.
+          queueMicrotask(() => {
+            resolve(undefined)
+            action()
+          })
+        }
       })
       const abortSignal = options.signal
       if (abortSignal !== undefined) {
@@ -204,10 +259,71 @@ function harness() {
   }
   let archiveState: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility = () => 'current'
   let archiveTerminal = false
+  /**
+   * The test-local Client allocation port: it records the exact intent the
+   * lifecycle builds and simulates the Host's official create (identity choice,
+   * published/declined actual id and error propagation). The real Host FIFO and
+   * kernel lifecycle are owned by the allocation service wire tests.
+   */
+  const allocation: SessionAllocationClientPort = {
+    beginAcquisition(signal?: AbortSignal): SessionAllocationAcquisition {
+      let grant: SessionAllocationGrant | undefined
+      const claimSeq = (): number => ++claimSequence
+      return {
+        async allocate(intent: SessionAllocationIntent): Promise<SessionAllocationGrant> {
+          calls.allocations.push(intent)
+          allocationHook?.()
+          signal?.throwIfAborted()
+          if (allocationError !== undefined) throw allocationError
+          const chosen = intent.kind === 'workspace-new'
+            ? (candidateChoice?.(intent.candidateIds) ?? intent.candidateIds[0])
+            : intent.sessionId
+          // Host create request as the official controller receives it.
+          calls.creates.push({
+            workspaceId: intent.workspaceId,
+            ...(chosen === undefined ? {} : { sessionId: chosen }),
+            ...(intent.agentPreset === undefined ? {} : { agentPreset: intent.agentPreset }),
+          })
+          createHook?.()
+          if (createError !== undefined) throw createError
+          const actualId = allocationActualId ?? createResult ?? chosen ?? String(`session-host-new-${calls.creates.length}`)
+          if (catalogueMode === 'immediate') catalogued.add(actualId)
+          else pendingCatalogue.add(actualId)
+          grant = {
+            sessionId: actualId,
+            claimId: claimSeq(),
+            ...(chosen === undefined ? {} : { requestedSessionId: chosen }),
+          }
+          return grant
+        },
+        async reserve(sessionId: string): Promise<SessionAllocationGrant> {
+          signal?.throwIfAborted()
+          grant = { sessionId, claimId: claimSeq() }
+          return grant
+        },
+        bind(_grant: SessionAllocationGrant, reference: MainSurfaceReference): MainSurfaceReference {
+          return {
+            sessionId: reference.sessionId,
+            bindingIdentity: reference.bindingIdentity,
+            ready: reference.ready,
+            openState: () => reference.openState(),
+            release: () => reference.release(),
+          }
+        },
+        abort(): void {},
+        end(): void {},
+      }
+    },
+    hasBoundClaim: () => true,
+    holdForHandoff: () => true,
+    beginRevisionGap: () => {},
+    endRevisionGap: () => {},
+    dispose: async () => {},
+  }
   const lifecycle = new RemoteSessionLifecycle(sessions, {
     getSnapshot: () => generation,
     subscribe: () => () => {},
-  }, workspace, sessionList, sessionId => archiveState(sessionId), listener => {
+  }, workspace, sessionList, allocation, sessionId => archiveState(sessionId), listener => {
     archiveListeners.add(listener)
     return () => { archiveListeners.delete(listener) }
   }, () => archiveTerminal)
@@ -218,6 +334,15 @@ function harness() {
     bindingOf: (id: string) => generations.get(id),
     setGeneration: (id: number | undefined) => { generation = id === undefined ? undefined : { id } },
     setCreateResult: (id: string | undefined) => { createResult = id },
+    /** The actual Host-created identity when it differs from the requested one. */
+    setAllocationActualId: (id: string | undefined) => { allocationActualId = id },
+    setAllocationError: (error: unknown) => { allocationError = error },
+    setAllocationHook: (hook: () => void) => { allocationHook = hook },
+    /** Script the Host's candidate choice (default: the first candidate). */
+    setCandidateChoice: (choice: ((candidateIds: readonly string[]) => string | undefined) | undefined) => { candidateChoice = choice },
+    /** Whether the actual id is already visible (added event) or only after a refresh. */
+    setCatalogueMode: (mode: 'immediate' | 'on-refresh') => { catalogueMode = mode },
+    setRefreshesBeforeReveal: (count: number) => { refreshesBeforeReveal = count },
     setCreateError: (error: unknown) => { createError = error },
     setCreateHook: (hook: () => void) => { createHook = hook },
     setForkResult: (id: string) => { forkResult = id },
@@ -227,8 +352,17 @@ function harness() {
     setRetainHook: (hook: () => void) => { retainHook = hook },
     /** Hold the next reference's `ready` until resolved/rejected by the test. */
     setReadyHold: () => { readyMode = 'hold' },
-    resolveReady: () => { resolveReady?.() },
-    rejectReadyWith: (error: unknown) => { rejectReady?.(error) },
+    resolveReady: () => {
+      if (resolveReady === undefined) readyResolveRequested = true
+      else resolveReady()
+    },
+    rejectReadyWith: (error: unknown) => {
+      if (rejectReady === undefined) readyRejectRequested = { error }
+      else rejectReady(error)
+    },
+    /** Run this action inside the ready settlement, after it is published (a
+     *  deterministic post-settlement currentness change for open tests). */
+    setReadyAction: (action: () => void) => { readyAction = action },
     /** The official open settlement the retained generation reports. */
     setOpenState: (state: 'cold' | 'loading' | 'open' | 'error' | undefined, error?: unknown) => {
       openState = state
@@ -556,6 +690,37 @@ test('a current create retains the published Session exactly once for the visibl
   assert.equal(owner.bindingIdentity, h.bindingOf('session-a'))
 })
 
+test('create admits an already visible actual id without an extra catalogue refresh', async () => {
+  const h = harness()
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'created')
+  assert.equal(h.calls.refreshes, 0, 'the official added-event visibility is the fast path')
+  assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
+})
+
+test('create admits an actual id through ONE bounded refresh when the added event is still absent', async () => {
+  const h = harness()
+  h.setCatalogueMode('on-refresh')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'created')
+  assert.equal(h.calls.refreshes, 1, 'a real old in-flight pull is joined once')
+  assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
+})
+
+test('create keeps a bounded two-refresh admission and reports published-with-error when the id never appears', async () => {
+  const h = harness()
+  h.setCatalogueMode('on-refresh')
+  h.setRefreshesBeforeReveal(Number.MAX_SAFE_INTEGER)
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'published-with-error')
+  assert.equal(result.outcome.kind === 'published-with-error' ? result.outcome.sessionId : undefined, 'session-a')
+  assert.equal(result.outcome.kind === 'published-with-error' ? result.outcome.error.code : undefined,
+    'session/reconcile-failed')
+  assert.equal(h.calls.refreshes, 2, 'catalogue admission is bounded to two sequential official refreshes')
+  assert.equal(h.calls.creates.length, 1, 'an unaddressable publication is never re-created')
+  assert.deepEqual(h.calls.retains, [], 'a missing catalogue row never retains the published id')
+})
+
 test('create does not await the reference ready promise', async () => {
   const h = harness()
   // The harness ready promise never settles; a resolved create proves no gate.
@@ -566,11 +731,7 @@ test('create does not await the reference ready promise', async () => {
 test('create success superseded by a reconnect is a real child without Client ownership', async () => {
   const h = harness()
   h.setGeneration(1)
-  const original = h.sessions.create
-  h.sessions.create = async options => {
-    h.setGeneration(2)
-    return original(options)
-  }
+  h.setAllocationHook(() => h.setGeneration(2))
   const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
   assert.equal(result.ownership, 'superseded')
   assert.equal(result.outcome.kind, 'created')
@@ -717,9 +878,8 @@ test('open reports opened+superseded when the generation is lost after a real op
   const h = harness()
   h.setCatalogued('session-a', true)
   h.setReadyHold()
+  h.setReadyAction(() => h.setGeneration(2))
   const pending = h.lifecycle.open({ sessionId: 'session-a' })
-  h.resolveReady()
-  h.setGeneration(2)
   const result = await pending
   assert.deepEqual(result, {
     ownership: 'superseded',
@@ -850,9 +1010,8 @@ test('a Connection rollover while open waits for readiness reports opened+supers
   const h = harness()
   h.setCatalogued('session-a', true)
   h.setReadyHold()
+  h.setReadyAction(() => h.setGeneration(2))
   const pending = h.lifecycle.open({ sessionId: 'session-a' })
-  h.setGeneration(2)
-  h.resolveReady()
   assert.deepEqual(await pending, {
     ownership: 'superseded',
     outcome: { kind: 'opened', handle: { session: { id: 'session-a' } } },
@@ -868,7 +1027,10 @@ test('an abort before the official open settles is superseded and releases once'
   h.setReadyHold()
   const controller = new AbortController()
   const pending = h.lifecycle.open({ sessionId: 'session-a', signal: controller.signal })
+  // Let the Host reservation + retain reach the readiness wait, then abort.
+  await new Promise<void>(resolve => setImmediate(resolve))
   controller.abort()
+  h.resolveReady()
   assert.deepEqual(await pending, { ownership: 'superseded', outcome: { kind: 'cancelled' } })
   assert.equal(h.calls.releases.length, 1)
   assert.equal(h.bindingOf('session-a'), undefined)
@@ -880,9 +1042,8 @@ test('an abort after the official open settled but before continuation is opened
   h.setReadyHold()
   h.setOpenState('open')
   const controller = new AbortController()
+  h.setReadyAction(() => controller.abort())
   const pending = h.lifecycle.open({ sessionId: 'session-a', signal: controller.signal })
-  h.resolveReady()
-  controller.abort()
   assert.deepEqual(await pending, {
     ownership: 'superseded',
     outcome: { kind: 'opened', handle: { session: { id: 'session-a' } } },

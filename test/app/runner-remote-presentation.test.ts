@@ -191,36 +191,58 @@ async function waitForHostText(
     hostEventTexts(host, sessionId, type).some(value => value.includes(text)), 20_000)
 }
 
+/** Patch the REAL official Host controller create (the ONE create the Host
+ *  allocation service delegates). The Client no longer calls
+ *  `ClientSessions.create`, so a create-control must observe/mutate THIS seam. */
+function patchHostSessionCreate(
+  life: TestLifecycle,
+  host: RemoteRunnerFixture['host'],
+  onCall: (request: unknown) => void | Promise<void>,
+): void {
+  const controller = host.ctx.get('sessionController') as unknown as {
+    create(request: unknown): Promise<{ readonly sessionId: string }>
+  }
+  const original = controller.create
+  controller.create = async function patched(this: unknown, request: unknown) {
+    await onCall(request)
+    return await original.call(this, request)
+  }
+  life.defer(() => { controller.create = original })
+}
+
 function countOfficialSessionCalls(life: TestLifecycle, fixture: RemoteRunnerFixture): {
   readonly creates: unknown[]
   readonly retains: unknown[]
-  readonly createFailures: unknown[]
 } {
+  // RBS blank allocation: the Client no longer calls ClientSessions.create; the
+  // ONE official create is delegated by the Host allocation service. Observe
+  // the real official Host controller instance (same composition, same wire),
+  // never a stub allocator. The private generated namespace is a traceable
+  // Cordis proxy and deliberately not monkey-patchable, so a Client-side
+  // failure is observed through its settled surface notice instead.
+  const controller = fixture.host.ctx.get('sessionController') as unknown as {
+    create(options?: unknown): Promise<unknown>
+  }
   const sessions = fixture.aggregate.wire.client.sessions as unknown as {
-    create(options?: unknown): Promise<string>
     retain(target: unknown, options: unknown): unknown
   }
   const creates: unknown[] = []
   const retains: unknown[] = []
-  const createFailures: unknown[] = []
-  const originalCreate = sessions.create
+  const originalCreate = controller.create
   const originalRetain = sessions.retain
-  sessions.create = function countedCreate(this: unknown, options?: unknown): Promise<string> {
+  controller.create = function countedCreate(this: unknown, options?: unknown): Promise<unknown> {
     creates.push(options)
-    return originalCreate.call(this, options).catch(error => {
-      createFailures.push(error)
-      throw error
-    })
+    return originalCreate.call(this, options)
   }
   sessions.retain = function countedRetain(this: unknown, target: unknown, options: unknown): unknown {
     retains.push({ target, options })
     return originalRetain.call(this, target, options)
   }
   life.defer(() => {
-    sessions.create = originalCreate
+    controller.create = originalCreate
     sessions.retain = originalRetain
   })
-  return { creates, retains, createFailures }
+  return { creates, retains }
 }
 
 function mountedEditor(fixture: RemoteRunnerFixture): {
@@ -3415,14 +3437,14 @@ test('explicit Remote New adopts the actual Host id and closes pre-retain and hy
       listEntered.open()
       await listRelease.promise
     }
-    if (armCreate && pathname.endsWith('/session/create')) {
+    if (armCreate && pathname.endsWith('/piTuiSessionAllocation/allocate')) {
       armCreate = false
       const envelope = await response.clone().json() as {
         readonly result?: { readonly ok?: boolean; readonly value?: { readonly sessionId?: unknown } }
       }
       const published = envelope.result?.value?.sessionId
       if (envelope.result?.ok !== true || typeof published !== 'string' || published === '') {
-        throw new Error('the real session/create response did not name its published Session')
+        throw new Error('the real allocation response did not name its published Session')
       }
       actualId = published
       createEntered.open()
@@ -3692,16 +3714,17 @@ test('a controlled create response loss is indeterminate, never replayed on reco
   let loseCreateResponse = false
   let publishedWitness: string | undefined
   observeSharedFetch(life, async (pathname, response) => {
-    if (loseCreateResponse && pathname.endsWith('/session/create')) {
+    if (loseCreateResponse && pathname.endsWith('/piTuiSessionAllocation/allocate')) {
       loseCreateResponse = false
       const envelope = await response.clone().json() as {
-        readonly result?: { readonly ok?: boolean; readonly value?: { readonly sessionId?: unknown } }
+        readonly result?: { readonly ok?: boolean; readonly value?: { readonly sessionId?: unknown; readonly requestedSessionId?: unknown } }
       }
       const published = envelope.result?.value?.sessionId
+      const requested = envelope.result?.value?.requestedSessionId
       if (envelope.result?.ok !== true || typeof published !== 'string' || published === '') {
-        throw new Error('the real session/create response did not name its published Session')
+        throw new Error('the real allocation response did not name its published Session')
       }
-      publishedWitness = published
+      publishedWitness = typeof requested === 'string' ? requested : published
       throw new Error('controlled create response loss after Host publication')
     }
     return response
@@ -3720,9 +3743,9 @@ test('a controlled create response loss is indeterminate, never replayed on reco
   loseCreateResponse = true
   editor.setDraft('/new')
   editor.submitDraft()
-  await waitFor('the official Client create rejects after the controlled response loss', () =>
-    calls.createFailures.length === 1, 20_000)
-  assert.match(String(calls.createFailures[0]), /controlled create response loss after Host publication/u)
+  await waitFor('the Client settles the lost allocation reply as indeterminate', () =>
+    fixture.vt.getViewport().join('').includes('do not retry')
+    || editor.notifyTextForTest().includes('do not retry'), 20_000)
   assert.equal(publishedWitness, blankId, 'the real Host published/reused the requested blank before its reply was lost')
   assert.equal(calls.creates.length, 1, 'the lost reply causes no automatic second create')
   assert.strictEqual(sessions.binding(SessionId(oldId)), oldBinding, 'the prior owner is not replaced by an unproven result')
@@ -3742,6 +3765,14 @@ test('a controlled create response loss is indeterminate, never replayed on reco
   await waitFor('the official Client list is ready after reconnect', () =>
     sessions.list.getSnapshot().phase === 'ready', 20_000)
   assert.equal(calls.creates.length, 1, 'reconnect alone never replays the indeterminate create')
+  // The same-Host reconnect sync removes the token the Client never adopted:
+  // the Host must observe the blank as unoccupied again before the next
+  // deliberately retried gesture can reuse it.
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
+  }
+  await waitFor('the reconnect sync revokes the un-adopted claim', () =>
+    ![...(allocationService.recordOf(process.pid)?.claims.values() ?? [])].includes(blankId), 20_000)
 
   await waitFor('the main composer is ready for the deliberate retry', () =>
     fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
@@ -6166,17 +6197,11 @@ test('normal public Remote launch joins the first prompt while the model-directo
       startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
       launchWorkspace: launchProof(host.anchorDir),
       beforeRunnerMount: (_presentation, aggregate) => {
-        const sessions = aggregate.wire.client.sessions as unknown as {
-          create(input: unknown): Promise<unknown>
-        }
-        const origCreate = sessions.create
-        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        patchHostSessionCreate(life, host, async () => {
           officialCreateDispatches += 1
           createEntered.open()
           await createRelease.promise
-          return origCreate.call(this, input)
-        }
-        life.defer(() => { sessions.create = origCreate })
+        })
 
         const models = aggregate.selected.backend.catalog.models
         const origLoadDirectory = models.loadDirectory
@@ -6260,15 +6285,7 @@ test('a held Remote activation refuses the model UI entry, waits the typed model
         }
         life.defer(() => { commandSource.readCommands = origRead })
 
-        const sessions = aggregate.wire.client.sessions as unknown as {
-          create(input: unknown): Promise<unknown>
-        }
-        const origCreate = sessions.create
-        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
-          officialCreateDispatches += 1
-          return origCreate.call(this, input)
-        }
-        life.defer(() => { sessions.create = origCreate })
+        patchHostSessionCreate(life, host, () => { officialCreateDispatches += 1 })
 
         const models = aggregate.selected.backend.catalog.models
         const origLoadDirectory = models.loadDirectory
@@ -6384,15 +6401,7 @@ test('a held accepted sessionless /new refuses the reachable model UI entry befo
         }
         life.defer(() => { lifecycle.resolveWorkspace = origResolve })
 
-        const sessions = aggregate.wire.client.sessions as unknown as {
-          create(input: unknown): Promise<unknown>
-        }
-        const origCreate = sessions.create
-        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
-          creates += 1
-          return origCreate.call(this, input)
-        }
-        life.defer(() => { sessions.create = origCreate })
+        patchHostSessionCreate(life, host, () => { creates += 1 })
 
         const models = aggregate.selected.backend.catalog.models
         const origLoad = models.loadDirectory
@@ -6487,19 +6496,14 @@ test('a typed /model waiting on an unknown activation settlement refuses instead
       startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
       launchWorkspace: launchProof(host.anchorDir),
       beforeRunnerMount: (_presentation, aggregate) => {
-        const sessions = aggregate.wire.client.sessions as unknown as {
-          create(input: unknown): Promise<unknown>
-        }
-        const origCreate = sessions.create
-        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        patchHostSessionCreate(life, host, async () => {
           officialCreateDispatches += 1
           createEntered.open()
           await createRelease.promise
-          // A DISPATCHED create can never be classified as a proven pre-create
-          // refusal: the activation settlement is `unknown`, not `refused`.
+          // A DISPATCHED official create can never be classified as a
+          // proven pre-create refusal: the settlement is `unknown`.
           throw new Error('controlled post-dispatch create failure')
-        }
-        life.defer(() => { sessions.create = origCreate })
+        })
 
         const models = aggregate.selected.backend.catalog.models
         const origLoad = models.loadDirectory
@@ -6580,15 +6584,7 @@ test('a typed /model captured during a held activation is the SAME gesture that 
         }
         life.defer(() => { lifecycle.resolveWorkspace = origResolve })
 
-        const sessions = aggregate.wire.client.sessions as unknown as {
-          create(input: unknown): Promise<unknown>
-        }
-        const origCreate = sessions.create
-        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
-          creates += 1
-          return origCreate.call(this, input)
-        }
-        life.defer(() => { sessions.create = origCreate })
+        patchHostSessionCreate(life, host, () => { creates += 1 })
 
         const models = aggregate.selected.backend.catalog.models
         const origSave = models.saveDefaultSelection
@@ -6734,17 +6730,17 @@ test('normal public Remote launch activates an unselected workspace zero times a
     productionSerializer: true,
     startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
     launchWorkspace: launchProof(host.anchorDir),
-    beforeRunnerMount: (_presentation, aggregate) => {
-      const sessions = aggregate.wire.client.sessions as unknown as {
-        create(input: unknown): Promise<unknown>
+    beforeRunnerMount: () => {
+      const controller = host.ctx.get('sessionController') as unknown as {
+        create(request: unknown): Promise<{ readonly sessionId: string }>
       }
-      const origCreate = sessions.create
-      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
-        const result = await origCreate.call(this, input)
-        warmCreates.push({ input, result })
+      const original = controller.create
+      controller.create = async function patched(this: unknown, request: unknown) {
+        const result = await original.call(this, request)
+        warmCreates.push({ input: request, result: result.sessionId })
         return result
       }
-      life.defer(() => { sessions.create = origCreate })
+      life.defer(() => { controller.create = original })
     },
   })
   await waitFor('warm normal launch finishes its activation create', () => warmCreates.length > 0, 20_000)
@@ -6864,17 +6860,11 @@ test('immediate /exit and global /keybindings bypass a pending normal Remote act
     startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
     launchWorkspace: launchProof(host.anchorDir),
     onExit: (code) => { exits.push(code) },
-    beforeRunnerMount: (_presentation, aggregate) => {
-      const sessions = aggregate.wire.client.sessions as unknown as {
-        create(input: unknown): Promise<unknown>
-      }
-      const origCreate = sessions.create
-      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+    beforeRunnerMount: () => {
+      patchHostSessionCreate(life, host, async () => {
         createEntered.open()
         await createRelease.promise
-        return origCreate.call(this, input)
-      }
-      life.defer(() => { sessions.create = origCreate })
+      })
     },
   })
   // Register AFTER mountRemoteRunner so LIFO teardown releases the gate BEFORE runnerFiber.dispose().
@@ -6913,23 +6903,23 @@ test('competing explicit /new during a pending normal Remote launch supersedes t
     productionSerializer: true,
     startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
     launchWorkspace: launchProof(host.anchorDir),
-    beforeRunnerMount: (_presentation, aggregate) => {
-      const sessions = aggregate.wire.client.sessions as unknown as {
-        create(input: unknown): Promise<unknown>
+    beforeRunnerMount: () => {
+      const controller = host.ctx.get('sessionController') as unknown as {
+        create(request: unknown): Promise<{ readonly sessionId: string }>
       }
-      const origCreate = sessions.create
+      const original = controller.create
       let callIndex = 0
-      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+      controller.create = async function patched(this: unknown, request: unknown) {
         callIndex += 1
         if (callIndex === 1) {
           firstEntered.open()
           await firstRelease.promise
         }
-        const id = await origCreate.call(this, input)
-        if (typeof id === 'string') createdIds.push(id)
-        return id
+        const result = await original.call(this, request)
+        if (typeof result.sessionId === 'string') createdIds.push(result.sessionId)
+        return result
       }
-      life.defer(() => { sessions.create = origCreate })
+      life.defer(() => { controller.create = original })
     },
   })
   life.defer(() => firstRelease.open())
@@ -6963,14 +6953,8 @@ test('explicit CLI launch intents and non-public launches do not eagerly activat
     productionSerializer: true,
     startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: false },
     launchWorkspace: launchProof(host1.anchorDir),
-    beforeRunnerMount: (_presentation, aggregate) => {
-      const sessions = aggregate.wire.client.sessions as unknown as { create(input: unknown): Promise<unknown> }
-      const origCreate = sessions.create
-      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
-        nonPublicCreates += 1
-        return origCreate.call(this, input)
-      }
-      life.defer(() => { sessions.create = origCreate })
+    beforeRunnerMount: () => {
+      patchHostSessionCreate(life, host1, () => { nonPublicCreates += 1 })
     },
   })
   await waitFor('non-public composer paints', () => nonPublic.vt.getViewport().join('\n').includes('❯'), 20_000)
@@ -6989,14 +6973,8 @@ test('explicit CLI launch intents and non-public launches do not eagerly activat
     startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
     sessionLaunch: { kind: 'browse' },
     launchWorkspace: launchProof(host2.anchorDir),
-    beforeRunnerMount: (_presentation, aggregate) => {
-      const sessions = aggregate.wire.client.sessions as unknown as { create(input: unknown): Promise<unknown> }
-      const origCreate = sessions.create
-      sessions.create = async function patchedCreate(this: unknown, input: unknown) {
-        browseCreates += 1
-        return origCreate.call(this, input)
-      }
-      life.defer(() => { sessions.create = origCreate })
+    beforeRunnerMount: () => {
+      patchHostSessionCreate(life, host2, () => { browseCreates += 1 })
     },
   })
   await waitFor('browse launch opens Session Browser', () => browseLaunch.vt.getViewport().join('\n').includes('Sessions'), 20_000)

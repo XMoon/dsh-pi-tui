@@ -51,6 +51,7 @@ import {
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { createRemoteApplicationHostFixture, waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { createSessionAllocationClient } from '../../src/app/remote/session-allocation.ts'
 
 const FIXTURE_V1 = new URL('../fixtures/session-format/released-v1-real-shapes.jsonl', import.meta.url)
 const CURRENT_SUFFIX = '.zstd'
@@ -117,7 +118,12 @@ test('a migration-required generation is listed over the official Host/Client an
   assert.equal(listed?.formatStatus, 'migration-required',
     'the official Client reports the released artifact as needing migration')
 
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session)
+  const allocation = createSessionAllocationClient({
+    remote: runtime.client.remote.piTuiSessionAllocation,
+    generation: runtime.client.connection.generation,
+  })
+  life.defer(() => allocation.dispose())
+  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
   // The TUI fork always refuses implicit migration, and the official Host then
   // refuses a fork of a source that needs migration.
   const forked = await lifecycle.fork({ sourceSessionId: String(id) })
@@ -169,7 +175,12 @@ test('a failed Remote open never replaces the current Session, its draft, or rep
   assert.equal(sessions.list.getSnapshot().byId[migrationId]?.formatStatus, 'migration-required',
     'the target is the real migration-required artifact')
 
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session)
+  const allocation = createSessionAllocationClient({
+    remote: runtime.client.remote.piTuiSessionAllocation,
+    generation: runtime.client.connection.generation,
+  })
+  life.defer(() => allocation.dispose())
+  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
   const currentId = 'session-open-failure-current'
   const created = await lifecycle.create({ sessionId: currentId, workspaceId: (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId })
   assert.equal(created.outcome.kind, 'created', `the current Session must be created: ${created.ownership}/${created.outcome.kind}`)
@@ -347,7 +358,12 @@ test('the Remote owner cancel reaches the real official Host and settles committ
   life.defer(() => runtime.dispose().catch(() => {}))
   const sessions = runtime.client.sessions
   await sessions.refresh()
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session)
+  const allocation = createSessionAllocationClient({
+    remote: runtime.client.remote.piTuiSessionAllocation,
+    generation: runtime.client.connection.generation,
+  })
+  life.defer(() => allocation.dispose())
+  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
   const id = 'remote-owner-cancel-wire'
   const created = await lifecycle.create({ sessionId: id, workspaceId: (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId })
   assert.equal(created.outcome.kind, 'created', `the official create must commit: ${created.ownership}/${created.outcome.kind}`)

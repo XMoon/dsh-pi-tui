@@ -168,6 +168,11 @@ export interface OpenSessionRequest {
   sessionId: string
   /** Client-local open cancellation; never serialized. */
   signal?: AbortSignal
+  /** True ONLY for a real Client reexec child restoring the confirmed exact
+   *  Session. The Daemon adapter then performs the private handoff transfer
+   *  instead of an ordinary explicit-share reservation; no public
+   *  `--session`/`-c`/`--preset` launch may set it. */
+  handoffRestore?: true
 }
 
 /** A Remote-only Client Session generation owner: one official
