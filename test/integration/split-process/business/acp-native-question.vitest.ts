@@ -10,7 +10,6 @@
 
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 
 import * as acp from '@agentclientprotocol/sdk'
 import { expect, test } from 'vitest'
@@ -277,9 +276,10 @@ test('the native Question Form lifecycle keeps blocking, timed, decline and load
     expectStandardForm(newForm, continued.sessionId, continuedCallId, 'load-continued Form')
     oldForm.settle({ action: 'accept', content: { q0: 'Proceed' } })
     const repliesBefore = questionReplies(scene, continued.sessionId).length
-    // The old owner has no wire path after its real terminal; this bounded
-    // window proves the local resolver never grants the current Host call.
-    await sleep(1_000)
+    // The old View's carrier already reached its real socket terminal and its
+    // SDK connection is closed: no frame can reach the Host, so the settle
+    // cannot grant the current call. The later exactly-one-reply assertion is
+    // the positive control.
     expect(questionReplies(scene, continued.sessionId), 'the detached resolver granted the continued answer')
       .toHaveLength(repliesBefore)
     newForm.settle({ action: 'accept', content: { q0: 'Cancel' } })

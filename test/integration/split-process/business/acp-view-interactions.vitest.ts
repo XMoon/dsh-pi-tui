@@ -898,13 +898,18 @@ test('an idle or queued scoped cancel never touches the foreign TUI Turn', async
     const opened = await openView(scene, host, 'scoped-p')
     carrier = opened.carrier
     view = opened.view
-    await resumeSession(view, sessionId, makeProjectRoot(join(scene.workDir, 'scoped-cwd')))
+    const scopedCwd = makeProjectRoot(join(scene.workDir, 'scoped-cwd'))
+    await resumeSession(view, sessionId, scopedCwd)
 
     // Idle cancel is a no-op while the TUI Turn runs.
     const idleHeld = await beginHeldTurn(scene, host, sessionId, 'scoped-idle', 'idle TUI Turn',
       () => client!.submit('scoped-idle'))
     await view.notify(acp.methods.agent.session.cancel, { sessionId })
-    await sleep(500)
+    // The SDK dispatches one inbound message per task and awaits each handler's
+    // promise callbacks before reading the next message: a legal same-connection
+    // reattach is therefore processed AFTER the cancel handler took effect and
+    // is the causal barrier for this negative fact (no wall-clock window).
+    await resumeSession(view, sessionId, scopedCwd)
     expect((scene.sessionEvents(sessionId) ?? []).slice(idleHeld.boundary).some(event => event.type === 'turn/end'),
       'the idle ACP cancel ended the TUI Turn').toBe(false)
     await finishHeldTurn(scene, host, sessionId, idleHeld, 'idle TUI Turn')
@@ -1180,7 +1185,8 @@ test('approval ownership, late answers and the never policy stay with their owne
     const opened = await openView(scene, host, 'approval-p')
     carrier = opened.carrier
     view = opened.view
-    await resumeSession(view, sessionA, makeProjectRoot(join(scene.workDir, 'approval-cwd')))
+    const approvalCwd = makeProjectRoot(join(scene.workDir, 'approval-cwd'))
+    await resumeSession(view, sessionA, approvalCwd)
 
     // ── ACP-owned allow-once: the reverse request and the official audit are
     //    bound to the exact Session/callId. ─────────────────────────────────
@@ -1262,9 +1268,11 @@ test('approval ownership, late answers and the never policy stay with their owne
     const lateEnd = await waitForTurnEnd(scene, sessionD, lateBoundary, undefined, 'late approval cancelled Turn end')
     expect(lateEnd.data?.reason?.kind, 'the late-approval Turn is user-aborted').toBe('aborted')
     latePermission.settle('allow-once')
-    // The old resolver is local after the real terminal; a bounded window is
-    // required because the Host must not receive another decision at all.
-    await sleep(1_000)
+    // The late response is enqueued on the same FIFO connection; the following
+    // legal same-connection request is processed only after the Host's SDK ran
+    // the response continuation, so it is the causal barrier for this negative
+    // (no wall-clock window).
+    await resumeSession(view, sessionA, approvalCwd)
     expect((scene.sessionEvents(sessionD) ?? []).some(event =>
       event.type === 'approval/decided' && event.data?.id === lateAsked.data?.id
       && event.data?.outcome === 'allowed-once'), 'the late resolver granted the cancelled approval').toBe(false)
@@ -1353,7 +1361,10 @@ test('approval ownership, late answers and the never policy stay with their owne
     expect(claimedTurn(scene.sessionEvents(sessionF) ?? [], steeredClaim, 'reverse-steer claim').turn,
       'the steered occurrence joined another Turn').toBe(held.turn.turn)
     await view.notify(acp.methods.agent.session.cancel, { sessionId: sessionF })
-    await sleep(500)
+    // Same single-connection FIFO barrier on the settled Session A: the cancel
+    // handler for F ran before this resume is processed, so the immediate
+    // durable read below has no wall-clock window.
+    await resumeSession(view, sessionA, approvalCwd)
     expect((scene.sessionEvents(sessionF) ?? []).slice(steerBoundary).some(event => event.type === 'turn/end'),
       'the scoped ACP cancel killed the TUI-owned Turn').toBe(false)
     // The flight's own later settlement is not this case's subject: the TUI
