@@ -131,6 +131,10 @@ async function waitForComposer(client: SplitProcessClient, label: string): Promi
   )
 }
 
+function selectedRowMarker(frame: string): string | undefined {
+  return frame.split('\n').find(line => line.includes('> '))
+}
+
 async function selectRow(
   client: SplitProcessClient,
   predicate: (frame: string) => boolean,
@@ -140,18 +144,19 @@ async function selectRow(
   let frame = await client.text()
   if (predicate(frame)) return frame
   // The initial selection is not assumed: walk to the top, then down through
-  // the live candidates. A key that does not repaint is a clamped/inert move,
-  // so the search switches direction instead of pressing into the same clamp.
+  // the live candidates. Only a REAL selected-row change authorizes the next
+  // step; an unrelated repaint with the same selected row is not progress.
   for (const direction of ['Up', 'Down'] as const) {
     for (let step = 0; step < limit; step += 1) {
-      const before = frame
+      const beforeMarker = selectedRowMarker(frame)
       await client.press(direction)
       let changed = false
       const deadline = Date.now() + 2_000
       for (;;) {
         frame = await client.text()
         if (predicate(frame)) return frame
-        if (frame !== before) {
+        const marker = selectedRowMarker(frame)
+        if (marker !== undefined && marker !== beforeMarker) {
           changed = true
           break
         }
@@ -252,14 +257,19 @@ async function chooseBackendCandidate(
   expect(saved.includes('Saved'), `${label}: the save was not painted as Saved`).toBe(true)
 }
 
+/**
+ * The verified Direct→Daemon save offers the optional OS-supervision follow-up.
+ * Wait for its actual painted state, dismiss it with the safe `Not now` (or the
+ * contract Esc), and prove it closed. Daemon→Direct never offers this follow-up,
+ * so its caller must not wait for an impossible frame.
+ */
 async function dismissServiceInstallFollowUp(client: SplitProcessClient, label: string): Promise<void> {
   const followUp = await waitForFrame(
     client,
     frame => frame.includes('Optional OS supervision'),
     `${label}: optional service follow-up`,
-    10_000,
-  ).catch(() => undefined)
-  if (followUp === undefined) return
+    15_000,
+  )
   if (selected(followUp, 'Not now')) {
     await client.press('Enter')
   } else {
@@ -275,16 +285,42 @@ async function dismissServiceInstallFollowUp(client: SplitProcessClient, label: 
   )
 }
 
+function settingsLevel(frame: string): string | undefined {
+  return frame.split('\n').find(line => line.includes('Settings ·'))
+}
+
+function settingsChoiceOpen(frame: string): boolean {
+  return frame.includes('Enter confirm')
+}
+
 async function closeSettings(client: SplitProcessClient, label: string): Promise<void> {
   const deadline = Date.now() + 60_000
   for (;;) {
-    const frame = await client.text().catch(() => '')
+    const frame = await client.text()
     if (!frame.includes('Settings ·')) break
+    const level = settingsLevel(frame)
+    if (level === undefined) {
+      throw new Error(`${label}: Settings header is not paintable; tail=${JSON.stringify(frame.slice(-1500))}`)
+    }
     if (Date.now() >= deadline) {
       throw new Error(`${label}: Settings did not close; tail=${JSON.stringify(frame.slice(-1500))}`)
     }
+    const choiceOpen = settingsChoiceOpen(frame)
     await client.press('Escape')
-    await sleep(100)
+    // The next Esc is authorized only by a REAL level/seat change: a shallower
+    // Settings level, a closed choice, or the restored screen. An unrelated
+    // repaint with the same level never advances the ladder.
+    await waitForFrame(
+      client,
+      next => {
+        if (!next.includes('Settings ·')) return true
+        const nextLevel = settingsLevel(next)
+        if (nextLevel !== level) return true
+        return choiceOpen && !settingsChoiceOpen(next)
+      },
+      `${label}: Settings level change`,
+      10_000,
+    )
   }
   // The Settings fullscreen lease can paint the ordinary composer one frame
   // before the restored main screen/input route. A `/exit` submitted then is
@@ -326,7 +362,7 @@ async function saveBackendThroughUi(
   assertBackendDetail(detail, current, label)
   await openBackendChoice(client, label)
   await chooseBackendCandidate(client, target, label)
-  await dismissServiceInstallFollowUp(client, label)
+  if (target === 'Daemon') await dismissServiceInstallFollowUp(client, label)
   await closeSettings(client, label)
 }
 
@@ -485,13 +521,13 @@ test.skipIf(process.platform !== 'linux')(
       seedStartupBackend(sceneS, 'daemon')
       const hostH1 = await sceneS.startHost({ daemonUiControl: true })
       expect(hostH1.daemonUiControl, 'S Host did not record the daemonUiControl admission').toBe(true)
-      const h1Before = await authenticateHost(sceneS, hostH1, 'Case A H1')
+      const h1Before = await authenticateHost(sceneS, hostH1, 'shared Host')
       await sceneS.hostStatus(hostH1)
 
       // T: an independent Profile Host that must survive H1's product stop.
       sceneT = await createSplitProcessScene()
       const hostH2 = await sceneT.startHost()
-      const h2Before = await authenticateHost(sceneT, hostH2, 'Case A H2')
+      const h2Before = await authenticateHost(sceneT, hostH2, 'isolated Host')
       await sceneT.hostStatus(hostH2)
       expect(sceneS.scope.scopeId, 'S and T share one Host scope').not.toBe(sceneT.scope.scopeId)
       expect(sceneS.installation.dshHome, 'S and T share one DSH home').not.toBe(sceneT.installation.dshHome)
@@ -499,112 +535,112 @@ test.skipIf(process.platform !== 'linux')(
       expect(hostH1.ready.localHost.hostPid, 'S and T share one Host PID').not.toBe(hostH2.ready.localHost.hostPid)
       // Both Hosts are REALLY live in the same interval: H1's exact identity is
       // authenticated again while H2 is live.
-      const h1Concurrent = await authenticateHost(sceneS, hostH1, 'Case A H1 concurrent with H2')
-      assertSameHostKernel(h1Before, h1Concurrent, 'Case A H1 concurrent with H2')
+      const h1Concurrent = await authenticateHost(sceneS, hostH1, 'shared Host concurrent with H2')
+      assertSameHostKernel(h1Before, h1Concurrent, 'shared Host concurrent with H2')
 
       // B starts first and stays attached to H1; A is the ordinary Client that
       // performs the real Settings and exit journey.
       const clientB = await sceneS.startClient({
-        label: 'case-a-b',
+        label: 'sibling',
         terminal: 'host-stop-disconnect',
-        ...clientDirectories(sceneS, 'case-a-b'),
+        ...clientDirectories(sceneS, 'sibling'),
       })
       expect(clientB.terminalKind).toBe('host-stop-disconnect')
-      assertClientReadyOnHost(clientB, hostH1, 'Case A B')
-      await waitForComposer(clientB, 'Case A B')
+      assertClientReadyOnHost(clientB, hostH1, 'sibling Client')
+      await waitForComposer(clientB, 'sibling Client')
 
       const clientA = await sceneS.startClient({
-        label: 'case-a-a',
-        ...clientDirectories(sceneS, 'case-a-a'),
+        label: 'leaving',
+        ...clientDirectories(sceneS, 'leaving'),
       })
-      assertClientReadyOnHost(clientA, hostH1, 'Case A A')
-      await waitForComposer(clientA, 'Case A A')
+      assertClientReadyOnHost(clientA, hostH1, 'leaving Client')
+      await waitForComposer(clientA, 'leaving Client')
 
       // A: verified daemon -> direct, then Leave. The shared Host, B and H2 must
       // all survive with their exact identities.
-      await saveBackendThroughUi(clientA, 'Direct', 'Case A A daemon->direct')
-      const h1AfterSave = await authenticateHost(sceneS, hostH1, 'Case A H1 after A save')
-      assertSameHostKernel(h1Before, h1AfterSave, 'Case A H1 after A save')
-      expect((await clientB.state()).exited, 'Case A B exited after A save').toBe(false)
-      await waitForComposer(clientB, 'Case A B after A save')
-      const h2AfterLeave = await authenticateHost(sceneT, hostH2, 'Case A H2 after A save')
-      assertSameHostKernel(h2Before, h2AfterLeave, 'Case A H2 after A save')
+      await saveBackendThroughUi(clientA, 'Direct', 'leaving Client daemon->direct')
+      const h1AfterSave = await authenticateHost(sceneS, hostH1, 'shared Host after the leaving save')
+      assertSameHostKernel(h1Before, h1AfterSave, 'shared Host after the leaving save')
+      expect((await clientB.state()).exited, 'sibling Client exited after the leaving save').toBe(false)
+      await waitForComposer(clientB, 'sibling Client after the leaving save')
+      const h2AfterLeave = await authenticateHost(sceneT, hostH2, 'isolated Host after the leaving save')
+      assertSameHostKernel(h2Before, h2AfterLeave, 'isolated Host after the leaving save')
 
-      await exitThroughHostStopConfirm(clientA, 'leave', 'Case A A')
+      await exitThroughHostStopConfirm(clientA, 'leave', 'leaving Client')
       const aExit = await clientA.waitForExit(EXIT_TIMEOUT_MS)
-      expect(aExit.code, 'Case A A native exit').toBe(0)
-      expect(aExit.signal, 'Case A A native exit signal').toBeNull()
+      expect(aExit.code, 'leaving Client native exit').toBe(0)
+      expect(aExit.signal, 'leaving Client native exit signal').toBeNull()
       const aClosed = await clientA.close({ observeExitHint: true })
-      expect(aClosed.exitHint, 'Case A A post-exit hint').toBe('left-running')
-      assertNoClientFailureRecords(clientA, 'Case A A')
+      expect(aClosed.exitHint, 'leaving Client post-exit hint').toBe('left-running')
+      assertNoClientFailureRecords(clientA, 'leaving Client')
       expect(
-        requireClientLog(sceneS, clientA, 'Case A A').includes(RELEASE_BEFORE_STOP),
-        'Case A A ran a Stop transport release on the Leave path',
+        requireClientLog(sceneS, clientA, 'leaving Client').includes(RELEASE_BEFORE_STOP),
+        'leaving Client ran a Stop transport release on the Leave path',
       ).toBe(false)
 
-      const h1AfterLeave = await authenticateHost(sceneS, hostH1, 'Case A H1 after A Leave')
-      assertSameHostKernel(h1Before, h1AfterLeave, 'Case A H1 after A Leave')
+      const h1AfterLeave = await authenticateHost(sceneS, hostH1, 'shared Host after the leaving exit')
+      assertSameHostKernel(h1Before, h1AfterLeave, 'shared Host after the leaving exit')
       await sceneS.hostStatus(hostH1)
-      expect((await clientB.state()).exited, 'Case A B exited after A Leave').toBe(false)
-      await waitForComposer(clientB, 'Case A B after A Leave')
-      const h2AfterA = await authenticateHost(sceneT, hostH2, 'Case A H2 after A Leave')
-      assertSameHostKernel(h2Before, h2AfterA, 'Case A H2 after A Leave')
+      expect((await clientB.state()).exited, 'sibling Client exited after the leaving exit').toBe(false)
+      await waitForComposer(clientB, 'sibling Client after the leaving exit')
+      const h2AfterA = await authenticateHost(sceneT, hostH2, 'isolated Host after the leaving exit')
+      assertSameHostKernel(h2Before, h2AfterA, 'isolated Host after the leaving exit')
 
       // A2: fresh Client on the SAME H1; restore Daemon (Not now) and then save
       // Direct again so THIS Client earns the real conversion intent.
       const clientA2 = await sceneS.startClient({
-        label: 'case-a-a2',
-        ...clientDirectories(sceneS, 'case-a-a2'),
+        label: 'confirming',
+        ...clientDirectories(sceneS, 'confirming'),
       })
-      assertClientReadyOnHost(clientA2, hostH1, 'Case A A2')
-      await openFreshBackendDetail(clientA2, 'Direct', 'Case A A2 fresh Direct')
-      await saveBackendThroughUi(clientA2, 'Daemon', 'Case A A2 direct->daemon')
-      await saveBackendThroughUi(clientA2, 'Direct', 'Case A A2 daemon->direct')
-      const h1BeforeStop = await authenticateHost(sceneS, hostH1, 'Case A H1 before A2 Stop')
-      assertSameHostKernel(h1Before, h1BeforeStop, 'Case A H1 before A2 Stop')
-      expect((await clientB.state()).exited, 'Case A B exited before A2 Stop').toBe(false)
-      const h2BeforeStop = await authenticateHost(sceneT, hostH2, 'Case A H2 before A2 Stop')
-      assertSameHostKernel(h2Before, h2BeforeStop, 'Case A H2 before A2 Stop')
+      assertClientReadyOnHost(clientA2, hostH1, 'confirming Client')
+      await openFreshBackendDetail(clientA2, 'Direct', 'confirming Client fresh Direct')
+      await saveBackendThroughUi(clientA2, 'Daemon', 'confirming Client direct->daemon')
+      await saveBackendThroughUi(clientA2, 'Direct', 'confirming Client daemon->direct')
+      const h1BeforeStop = await authenticateHost(sceneS, hostH1, 'shared Host before the confirming Stop')
+      assertSameHostKernel(h1Before, h1BeforeStop, 'shared Host before the confirming Stop')
+      expect((await clientB.state()).exited, 'sibling Client exited before the confirming Stop').toBe(false)
+      const h2BeforeStop = await authenticateHost(sceneT, hostH2, 'isolated Host before the confirming Stop')
+      assertSameHostKernel(h2Before, h2BeforeStop, 'isolated Host before the confirming Stop')
 
-      await exitThroughHostStopConfirm(clientA2, 'stop', 'Case A A2')
+      await exitThroughHostStopConfirm(clientA2, 'stop', 'confirming Client')
       const a2Exit = await clientA2.waitForExit(EXIT_TIMEOUT_MS)
-      expect(a2Exit.code, 'Case A A2 native exit').toBe(0)
-      expect(a2Exit.signal, 'Case A A2 native exit signal').toBeNull()
+      expect(a2Exit.code, 'confirming Client native exit').toBe(0)
+      expect(a2Exit.signal, 'confirming Client native exit signal').toBeNull()
       const a2Closed = await clientA2.close({ observeExitHint: true })
-      expect(a2Closed.exitHint, 'Case A A2 post-exit hint').toBe('stopped')
-      assertNoClientFailureRecords(clientA2, 'Case A A2')
-      const a2Log = requireClientLog(sceneS, clientA2, 'Case A A2')
+      expect(a2Closed.exitHint, 'confirming Client post-exit hint').toBe('stopped')
+      assertNoClientFailureRecords(clientA2, 'confirming Client')
+      const a2Log = requireClientLog(sceneS, clientA2, 'confirming Client')
       expect(
         a2Log.includes(RELEASE_BEFORE_STOP),
-        'Case A A2 did not release the Remote transport before the real admin stop',
+        'confirming Client did not release the Remote transport before the real admin stop',
       ).toBe(true)
       expect(
         a2Log.includes('remote transport release failed before the daemon host stop'),
-        'Case A A2 transport release failed before the admin stop',
+        'confirming Client transport release failed before the admin stop',
       ).toBe(false)
 
       // The Host terminal is observed, never performed, by the test owner.
       const stoppedFacts = await sceneS.observeUiStoppedHost(hostH1, clientA2)
-      assertUiStoppedHostFacts(stoppedFacts, 'Case A H1')
-      expect(stoppedFacts.hostId, 'Case A observed Host identity').toBe(hostH1.hostId)
+      assertUiStoppedHostFacts(stoppedFacts, 'shared Host')
+      expect(stoppedFacts.hostId, 'the observed shared Host identity').toBe(hostH1.hostId)
 
       // B is the unsolicited sibling: the Host disappearance is a REAL failure,
       // never a confirmed Stop.
       const bExit = await clientB.waitForExit(90_000)
-      expect(bExit.code, 'Case A B native exit').toBe(1)
-      expect(bExit.signal, 'Case A B native exit signal').toBeNull()
+      expect(bExit.code, 'sibling Client native exit').toBe(1)
+      expect(bExit.signal, 'sibling Client native exit signal').toBeNull()
       const bClosed = await clientB.close()
-      expect(bClosed.code, 'Case A B close').toBe(1)
-      expect(bClosed.signal, 'Case A B close signal').toBeNull()
+      expect(bClosed.code, 'sibling Client close').toBe(1)
+      expect(bClosed.signal, 'sibling Client close signal').toBeNull()
       const bFailure = clientB.readRecords().find(record => record.m4a0 === 'failure')
-      expect(bFailure?.code, 'Case A B terminal failure').toBe('LOCAL_FILE_UNSAFE')
+      expect(bFailure?.code, 'sibling Client terminal failure').toBe('LOCAL_FILE_UNSAFE')
 
       // T's H2 never moved: same scope, instance, build, PID and kernel birth.
-      const h2AfterStop = await authenticateHost(sceneT, hostH2, 'Case A H2 after H1 Stop')
-      assertSameHostKernel(h2Before, h2AfterStop, 'Case A H2 after H1 Stop')
+      const h2AfterStop = await authenticateHost(sceneT, hostH2, 'isolated Host after the shared Host Stop')
+      assertSameHostKernel(h2Before, h2AfterStop, 'isolated Host after the shared Host Stop')
       await sceneT.hostStatus(hostH2)
 
-      await sceneS.report('p4-a-case-a', {
+      await sceneS.report('daemon-ui-leave-stop', {
         h1: {
           scopeId: h1Before.scopeId,
           instanceId: h1Before.instanceId,
@@ -646,10 +682,12 @@ test.skipIf(process.platform !== 'linux')(
         }
       }
       if (primary !== undefined) {
-        throw new AggregateError([primary, ...errors], 'the daemon-control UI case failed and its Scene cleanup also failed')
-      }
-      if (errors.length > 0) {
-        throw new AggregateError(errors, 'the daemon-control UI case passed but its Scene cleanup failed')
+        if (errors.length > 0) {
+          throw new AggregateError([primary, ...errors], 'the leave-stop journey failed and its Scene cleanup also failed')
+        }
+        // Keep the original primary error; there is no cleanup failure to add.
+      } else if (errors.length > 0) {
+        throw new AggregateError(errors, 'the leave-stop journey passed but its Scene cleanup failed')
       }
     }
   },
@@ -663,127 +701,130 @@ test.skipIf(process.platform !== 'linux')(
     try {
       seedStartupBackend(scene, 'direct')
       const host = await scene.startHost({ daemonUiControl: true })
-      expect(host.daemonUiControl, 'Case B Host did not record the daemonUiControl admission').toBe(true)
-      const before = await authenticateHost(scene, host, 'Case B H3')
+      expect(host.daemonUiControl, 'the shared Host did not record the daemonUiControl admission').toBe(true)
+      const before = await authenticateHost(scene, host, 'shared Host')
       await scene.hostStatus(host)
 
       const clientA = await scene.startClient({
-        label: 'case-b-a',
+        label: 'stale-before-offer',
         settingsFault: 'backend-stale-event',
-        ...clientDirectories(scene, 'case-b-a'),
+        ...clientDirectories(scene, 'stale-before-offer'),
       })
-      assertClientReadyOnHost(clientA, host, 'Case B A')
+      assertClientReadyOnHost(clientA, host, 'stale-before-offer Client')
       const clientB = await scene.startClient({
-        label: 'case-b-b',
-        ...clientDirectories(scene, 'case-b-b'),
+        label: 'peer',
+        ...clientDirectories(scene, 'peer'),
       })
-      assertClientReadyOnHost(clientB, host, 'Case B B')
+      assertClientReadyOnHost(clientB, host, 'peer Client')
 
       // A earns the real conversion intent while its own mirror follows its own
       // writes: Direct -> Daemon (Not now) -> Direct.
-      await saveBackendThroughUi(clientA, 'Daemon', 'Case B A direct->daemon')
-      await saveBackendThroughUi(clientA, 'Direct', 'Case B A daemon->direct')
+      await saveBackendThroughUi(clientA, 'Daemon', 'stale-before-offer Client direct->daemon')
+      await saveBackendThroughUi(clientA, 'Direct', 'stale-before-offer Client daemon->direct')
       expect(
-        requireClientLog(scene, clientA, 'Case B A initial').includes(FRESH_READ_REFUSAL),
-        'Case B A recorded a refusal before any stale setting existed',
+        requireClientLog(scene, clientA, 'stale-before-offer Client initial').includes(FRESH_READ_REFUSAL),
+        'stale-before-offer Client recorded a refusal before any stale setting existed',
       ).toBe(false)
 
       // PRE-OPEN CUT: B's real verified Daemon save is visible to the Host but
       // suppressed from A's mirror. A's re-opened Backend Detail must still paint
       // Direct and stay editable; no Refresh is allowed.
-      await saveBackendThroughUi(clientB, 'Daemon', 'Case B B daemon')
-      const staleDetail = await openFreshBackendDetail(clientA, 'Direct', 'Case B A stale pre-open')
+      await saveBackendThroughUi(clientB, 'Daemon', 'peer Client daemon')
+      const staleDetail = await openFreshBackendDetail(clientA, 'Direct', 'stale-before-offer Client stale pre-open')
       expect(
         /Enter choose|Change \[Enter\]/u.test(staleDetail),
-        'Case B A stale Backend Detail is not editable',
+        'stale-before-offer Client stale Backend Detail is not editable',
       ).toBe(true)
 
       await clientA.submit('/exit')
       const aExit = await clientA.waitForExit(EXIT_TIMEOUT_MS)
-      expect(aExit.code, 'Case B A refused-Stop native exit').toBe(0)
-      expect(aExit.signal, 'Case B A refused-Stop native exit signal').toBeNull()
+      expect(aExit.code, 'stale-before-offer Client refused-Stop native exit').toBe(0)
+      expect(aExit.signal, 'stale-before-offer Client refused-Stop native exit signal').toBeNull()
       const aClosed = await clientA.close({ observeExitHint: true })
-      expect(aClosed.exitHint, 'Case B A post-exit hint').toBe('left-running')
-      assertNoClientFailureRecords(clientA, 'Case B A')
-      const aLog = requireClientLog(scene, clientA, 'Case B A refusal')
+      expect(aClosed.exitHint, 'stale-before-offer Client post-exit hint').toBe('left-running')
+      assertNoClientFailureRecords(clientA, 'stale-before-offer Client')
+      const aLog = requireClientLog(scene, clientA, 'stale-before-offer Client refusal')
       expect(
         aLog.includes(FRESH_READ_REFUSAL),
-        'Case B A did not perform the positive fresh-read refusal',
+        'stale-before-offer Client did not perform the positive fresh-read refusal',
       ).toBe(true)
       expect(
         aLog.includes(RELEASE_BEFORE_STOP),
-        'Case B A ran a Stop transport release after the pre-open refusal',
+        'stale-before-offer Client ran a Stop transport release after the pre-open refusal',
       ).toBe(false)
 
-      const afterPreOpen = await authenticateHost(scene, host, 'Case B H3 after pre-open refusal')
-      assertSameHostKernel(before, afterPreOpen, 'Case B H3 after pre-open refusal')
-      expect((await clientB.state()).exited, 'Case B B exited after A pre-open refusal').toBe(false)
-      await waitForComposer(clientB, 'Case B B after A pre-open refusal')
+      const afterPreOpen = await authenticateHost(scene, host, 'shared Host after pre-open refusal')
+      assertSameHostKernel(before, afterPreOpen, 'shared Host after pre-open refusal')
+      expect((await clientB.state()).exited, 'peer Client exited after the stale-before-offer refusal').toBe(false)
+      await waitForComposer(clientB, 'peer Client after the stale-before-offer refusal')
+      // The live no-stop negative: a correlated official status read on the
+      // opted Host must still see NO stop-requested admission for its PID.
+      await scene.hostStatus(host)
 
       // ACCEPT-TIME CUT: a fresh stale-mirror A2 saves Direct, so its `/exit`
       // confirm MUST open on a real Direct fresh read; only then B reverts the
       // Profile to Daemon. The already-open confirm stays the old decision and
       // the accept-time fresh read refuses it.
       const clientA2 = await scene.startClient({
-        label: 'case-b-a2',
+        label: 'stale-at-accept',
         settingsFault: 'backend-stale-event',
-        ...clientDirectories(scene, 'case-b-a2'),
+        ...clientDirectories(scene, 'stale-at-accept'),
       })
-      assertClientReadyOnHost(clientA2, host, 'Case B A2')
-      await openFreshBackendDetail(clientA2, 'Daemon', 'Case B A2 fresh Daemon')
-      await saveBackendThroughUi(clientA2, 'Direct', 'Case B A2 daemon->direct')
+      assertClientReadyOnHost(clientA2, host, 'stale-at-accept Client')
+      await openFreshBackendDetail(clientA2, 'Daemon', 'stale-at-accept Client fresh Daemon')
+      await saveBackendThroughUi(clientA2, 'Direct', 'stale-at-accept Client daemon->direct')
 
       await clientA2.submit('/exit')
-      const confirm = await waitForHostStopConfirm(clientA2, 'Case B A2')
+      const confirm = await waitForHostStopConfirm(clientA2, 'stale-at-accept Client')
       expect(
         selected(confirm, 'Leave daemon Host running and exit'),
-        'Case B A2 confirm lost its safe default',
+        'stale-at-accept Client confirm lost its safe default',
       ).toBe(true)
-      expect(confirm.includes('Stop daemon Host and exit'), 'Case B A2 confirm lost the Stop action').toBe(true)
+      expect(confirm.includes('Stop daemon Host and exit'), 'stale-at-accept Client confirm lost the Stop action').toBe(true)
 
       // Positive control is now on screen: B really reverts the Host to Daemon.
-      await saveBackendThroughUi(clientB, 'Daemon', 'Case B B daemon revert')
+      await saveBackendThroughUi(clientB, 'Daemon', 'peer Client daemon revert')
       const stillOpen = await waitForFrame(
         clientA2,
         frame => frame.includes('Leave daemon Host running and exit')
           && frame.includes('Stop daemon Host and exit'),
-        'Case B A2 confirm after B revert',
+        'stale-at-accept Client confirm after the peer revert',
         10_000,
       )
-      expect(selected(stillOpen, 'Leave daemon Host running and exit'), 'Case B A2 confirm default changed').toBe(true)
+      expect(selected(stillOpen, 'Leave daemon Host running and exit'), 'stale-at-accept Client confirm default changed').toBe(true)
       await clientA2.press('Down')
       const stopFocus = await waitForFrame(
         clientA2,
         frame => selected(frame, 'Stop daemon Host and exit'),
-        'Case B A2 Stop focus',
+        'stale-at-accept Client Stop focus',
         10_000,
       )
-      expect(stopFocus.includes('Stop daemon Host and exit'), 'Case B A2 Stop label').toBe(true)
+      expect(stopFocus.includes('Stop daemon Host and exit'), 'stale-at-accept Client Stop label').toBe(true)
       await clientA2.press('Enter')
 
       const a2Exit = await clientA2.waitForExit(EXIT_TIMEOUT_MS)
-      expect(a2Exit.code, 'Case B A2 refused-Stop native exit').toBe(0)
-      expect(a2Exit.signal, 'Case B A2 refused-Stop native exit signal').toBeNull()
+      expect(a2Exit.code, 'stale-at-accept Client refused-Stop native exit').toBe(0)
+      expect(a2Exit.signal, 'stale-at-accept Client refused-Stop native exit signal').toBeNull()
       const a2Closed = await clientA2.close({ observeExitHint: true })
-      expect(a2Closed.exitHint, 'Case B A2 post-exit hint').toBe('left-running')
-      assertNoClientFailureRecords(clientA2, 'Case B A2')
-      const a2Log = requireClientLog(scene, clientA2, 'Case B A2 refusal')
+      expect(a2Closed.exitHint, 'stale-at-accept Client post-exit hint').toBe('left-running')
+      assertNoClientFailureRecords(clientA2, 'stale-at-accept Client')
+      const a2Log = requireClientLog(scene, clientA2, 'stale-at-accept Client refusal')
       expect(
         a2Log.includes(FRESH_READ_REFUSAL),
-        'Case B A2 did not refuse the accept-time stale stop on a fresh read',
+        'stale-at-accept Client did not refuse the accept-time stale stop on a fresh read',
       ).toBe(true)
       expect(
         a2Log.includes(RELEASE_BEFORE_STOP),
-        'Case B A2 ran a Stop transport release after the accept-time refusal',
+        'stale-at-accept Client ran a Stop transport release after the accept-time refusal',
       ).toBe(false)
 
-      const afterAcceptTime = await authenticateHost(scene, host, 'Case B H3 after accept-time refusal')
-      assertSameHostKernel(before, afterAcceptTime, 'Case B H3 after accept-time refusal')
+      const afterAcceptTime = await authenticateHost(scene, host, 'shared Host after accept-time refusal')
+      assertSameHostKernel(before, afterAcceptTime, 'shared Host after accept-time refusal')
       await scene.hostStatus(host)
-      expect((await clientB.state()).exited, 'Case B B exited after A2 accept-time refusal').toBe(false)
-      await waitForComposer(clientB, 'Case B B after A2 accept-time refusal')
+      expect((await clientB.state()).exited, 'peer Client exited after the stale-at-accept refusal').toBe(false)
+      await waitForComposer(clientB, 'peer Client after the stale-at-accept refusal')
 
-      await scene.report('p4-a-case-b', {
+      await scene.report('daemon-ui-stale-refusal', {
         h3: {
           scopeId: before.scopeId,
           instanceId: before.instanceId,
@@ -797,7 +838,7 @@ test.skipIf(process.platform !== 'linux')(
       // B only performed direct -> daemon saves, so it has no Stop intent and
       // leaves normally; then the test owner shuts down the still-live H3.
       await clientB.exitGracefully()
-      expect(clientB.closed, 'Case B B did not close through its normal detach').toBe(true)
+      expect(clientB.closed, 'peer Client did not close through its normal detach').toBe(true)
       await scene.stopHost(host)
     } catch (error) {
       primary = error
@@ -809,7 +850,7 @@ test.skipIf(process.platform !== 'linux')(
         if (primary !== undefined) {
           throw new AggregateError(
             [primary, cleanupError],
-            'the stale daemon-control UI case failed and its Scene cleanup also failed',
+            'the stale-refusal journey failed and its Scene cleanup also failed',
           )
         }
         throw cleanupError

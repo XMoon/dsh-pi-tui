@@ -6491,7 +6491,6 @@ async function handleStartHost(message) {
     spawnError: undefined,
     pgid: child.pid ?? null,
     uiStoppedFacts: undefined,
-    uiStoppedActor: undefined,
   }
   activeHost = handle
   hosts.push(handle)
@@ -6660,7 +6659,19 @@ async function queryHostStatus(handle) {
 async function handleHostStatus(message) {
   const handle = activeHost
   if (handle === undefined || handle.hostId !== message.hostId) throw new Error('HOST_STATUS: unknown hostId')
-  return await queryHostStatus(handle)
+  const status = await queryHostStatus(handle)
+  if (handle.daemonUiControl === true) {
+    // The real stop admission writes `stop-requested` synchronously, before the
+    // asynchronous stop; the live status observation must still see NONE for
+    // this exact registered Host. This is the accepted no-stop negative, not a
+    // separate E2E count of the in-process admin call.
+    const stopAdmissions = handle.records.filter(record => record?.m4a0 === 'stop-requested'
+      && record.processRole === 'host' && record.pid === handle.child.pid)
+    if (stopAdmissions.length > 0) {
+      throw new Error('HOST_STATUS: the live daemonUiControl Host already admitted a stop request')
+    }
+  }
+  return status
 }
 
 function requireAccountSceneHost(message, label) {
@@ -9427,7 +9438,7 @@ function assertHostReplacementRefusal(handle, reason) {
  * terminal; this Client never sent a stop.
  */
 function assertHostStopDisconnectTerminal(handle, reason) {
-  if (handle.hostStopObserved !== true) {
+  if (hosts.find(candidate => candidate.hostId === handle.hostId)?.uiStoppedFacts === undefined) {
     throw new Error(`${reason}: ${handle.label} closed before the old Host terminal was observed`)
   }
   const records = readOfficialClientRecords(handle.recordFile, handle.label)
@@ -10449,7 +10460,6 @@ async function handleStartProcessClient(message) {
     businessKillSent: false,
     businessHangupSent: false,
     replacementRefusalFacts: undefined,
-    hostStopObserved: false,
     exitHint: undefined,
     holdBarrier,
     herdr,
@@ -11604,7 +11614,8 @@ async function handleCloseProcessClient(message) {
   }
   handle.closeSettlement = Promise.withResolvers()
   try {
-    if (handle.terminalMode === 'host-stop-disconnect' && handle.hostStopObserved !== true) {
+    if (handle.terminalMode === 'host-stop-disconnect'
+      && hosts.find(candidate => candidate.hostId === handle.hostId)?.uiStoppedFacts === undefined) {
       const failure = new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} cannot close before the old Host terminal was observed`)
       handle.closeFailure = failure
       syncProcessClientsReceipt()
@@ -11761,7 +11772,7 @@ async function handleObserveUiStoppedHost(message) {
     throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client did not prove the confirmed Host stop')
   }
   if (host.uiStoppedFacts !== undefined) {
-    if (host.uiStoppedActor !== actor.clientId) {
+    if (host.uiStoppedFacts.actorClientId !== actor.clientId) {
       throw new Error('OBSERVE_UI_STOPPED_HOST: another actor already proved this Host terminal')
     }
     return host.uiStoppedFacts
@@ -11807,16 +11818,10 @@ async function handleObserveUiStoppedHost(message) {
     adminSeatHeld: false,
     service: 'absent',
   }
+  // ONE per-Host proof, committed only after every read-only exit/signal/
+  // identity/group/material/seat/service check passed. A Client resolves this
+  // fact through its own registered hostId; no per-Client copy exists.
   host.uiStoppedFacts = facts
-  host.uiStoppedActor = actor.clientId
-  // The observed terminal is a per-HOST fact: every Client that was attached
-  // to THIS Host (the normal actor and the unsolicited sibling) may now close
-  // under its own declared terminal. The sibling never performed the stop; it
-  // observed the same old Host terminal, so this does not relax its own
-  // failure/owner checks.
-  for (const client of processClients) {
-    if (client.hostId === host.hostId) client.hostStopObserved = true
-  }
   syncHostReceipt({ phase: 'UI_STOPPED_HOST_OBSERVED' })
   return facts
 }
