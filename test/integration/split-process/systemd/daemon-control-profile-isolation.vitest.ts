@@ -107,8 +107,8 @@ test(TEST_TITLE, async () => {
     const ownUnitA = readFileSync(unitAPath, 'utf8')
     const foreign = `[Unit]\nDescription=foreign qualification unit\nX-DshPiTuiOwner=foreign-qualification\nX-DshPiTuiScopeId=${'f'.repeat(64)}\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n`
     writeFileSync(unitAPath, foreign, { mode: 0o600 })
-    expect(systemctlUser(['daemon-reload'], environment).status).toBe(0)
     try {
+      expect(systemctlUser(['daemon-reload'], environment).status).toBe(0)
       const refused = await sceneA.runProfileDaemon('status', { expectExitFailure: true })
       expect(refused.exitCode, 'a foreign unit must be refused with a nonzero identity refusal').toBe(3)
       expect(readFileSync(unitAPath, 'utf8'), 'the foreign unit was rewritten').toBe(foreign)

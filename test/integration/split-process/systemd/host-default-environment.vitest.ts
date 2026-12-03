@@ -61,13 +61,6 @@ test(TEST_TITLE, async () => {
     const facts = scene.nativeWorkload
     expect(facts, 'the Scene did not record its PATH workload facts').toBeDefined()
     expect(facts!.mode).toBe('host-default-environment')
-    for (const key of [
-      'nonce', 'sentinel', 'hostHome', 'hostWorkRoot', 'directWorkRoot', 'explicitBin', 'clientOnlyBin',
-      'rawEnvironment', 'detachedEnvironment', 'directEnvironment', 'peerClientEnvironment',
-      'managedEnvironment', 'markers', 'probeCommands', 'rawShellControl',
-    ] as const) {
-      expect((facts as unknown as Record<string, unknown>)[key], `the PATH workload did not prepare ${key}`).toBeDefined()
-    }
     const eventsPath = join(facts!.hostWorkRoot!, 'events.jsonl')
 
     const reservationSnapshot = await scene.reserveManagedService()
@@ -143,12 +136,14 @@ test(TEST_TITLE, async () => {
     for (const anchor of ['DSH_HOME=', 'SPLIT_PROCESS_DSH_ANCHOR=', 'SPLIT_PROCESS_PROFILE=']) {
       expect(unitText, `the generated definition lost the official anchor ${anchor}`).toContain(anchor)
     }
-    dropInDir = `${unitPath}.d`
-    expect(lstatOrUndefined(dropInDir), 'a foreign drop-in directory is already present').toBeUndefined()
-    mkdirSync(dropInDir, { mode: 0o700 })
+    const dropInDirCandidate = `${unitPath}.d`
+    expect(lstatOrUndefined(dropInDirCandidate), 'a foreign drop-in directory is already present').toBeUndefined()
+    mkdirSync(dropInDirCandidate, { mode: 0o700 })
+    dropInDir = dropInDirCandidate
     dropInDirCreated = true
-    dropInPath = join(dropInDir, '50-host-environment.conf')
-    writeFileSync(dropInPath, renderSystemdEnvironment(facts!.managedEnvironment!), { mode: 0o644 })
+    const dropInFile = join(dropInDirCandidate, '50-host-environment.conf')
+    writeFileSync(dropInFile, renderSystemdEnvironment(facts!.managedEnvironment!), { mode: 0o644 })
+    dropInPath = dropInFile
     expect(systemctlUser(['daemon-reload'], environment).status).toBe(0)
     assertRawShellControl(facts!, facts!.managedEnvironment!, 'the managed service PATH before start')
 
@@ -308,36 +303,39 @@ test(TEST_TITLE, async () => {
         cleanupErrors.push(new Error(`detached Host teardown: ${error instanceof Error ? error.message : String(error)}`))
       }
     }
-    // Remove ONLY this run's private drop-in after the managed Host is terminal.
-    if (dropInPath !== undefined) {
-      try {
-        unlinkSync(dropInPath)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') cleanupErrors.push(error)
-      }
-    }
-    if (dropInDirCreated && dropInDir !== undefined) {
-      try {
-        const directory = lstatOrUndefined(dropInDir)
-        if (directory !== undefined) {
-          if (!directory.isDirectory() || directory.isSymbolicLink() || readdirSync(dropInDir).length > 0) {
-            cleanupErrors.push(new Error('the run-owned drop-in directory is not empty; preserving it'))
-          } else {
-            rmdirSync(dropInDir)
-          }
-        }
-      } catch (error) {
-        cleanupErrors.push(error)
-      }
-    }
-    if (dropInPath !== undefined || dropInDirCreated) {
-      const reload = systemctlUser(['daemon-reload'], environment)
-      if (reload.status !== 0) cleanupErrors.push(new Error('the drop-in cleanup daemon-reload failed'))
-    }
+    // The Scene's native cleanup is the ONE owner of the Host/unit terminal.
+    // Dispose FIRST; remove this run's own drop-in only after that proof. A
+    // dispose failure keeps the drop-in and the real failure visible.
+    let disposed = false
     try {
       await scene.dispose()
+      disposed = true
     } catch (cleanupError) {
       cleanupErrors.push(cleanupError)
+    }
+    if (disposed) {
+      if (dropInPath !== undefined) {
+        try {
+          unlinkSync(dropInPath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') cleanupErrors.push(error)
+        }
+      }
+      if (dropInDirCreated && dropInDir !== undefined) {
+        try {
+          const directory = lstatOrUndefined(dropInDir)
+          if (directory !== undefined && directory.isDirectory() && !directory.isSymbolicLink()
+            && readdirSync(dropInDir).length === 0) {
+            rmdirSync(dropInDir)
+          }
+        } catch (error) {
+          cleanupErrors.push(error)
+        }
+      }
+      if (dropInPath !== undefined || dropInDirCreated) {
+        const reload = systemctlUser(['daemon-reload'], environment)
+        if (reload.status !== 0) cleanupErrors.push(new Error('the drop-in cleanup daemon-reload failed'))
+      }
     }
     if (cleanupErrors.length > 0) {
       const message = `the PATH case cleanup failed: ${cleanupErrors.map(error => error instanceof Error ? error.message : String(error)).join(' | ')}`

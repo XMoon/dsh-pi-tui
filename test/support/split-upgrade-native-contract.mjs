@@ -577,32 +577,6 @@ export function allowNativeMutation({ reservation, observation, verb, cliBusy = 
 }
 
 /**
- * The Supervisor-side admission for a single-candidate Process Scene, which has
- * no seed Host and no old/new pair. It proves the same preconditions the
- * Upgrade assertion checks where they actually apply: this run's installed
- * scope/build, an empty Host ledger, a free seat and the selected manager.
- */
-export function assertProcessNativeReservationScene(sceneFacts) {
-  const source = requireObject(sceneFacts, 'process reservation scene facts', 'NATIVE_RESERVATION_SCENE_INVALID')
-  if (source.kind !== 'process') fail('NATIVE_RESERVATION_SCENE_INVALID', 'this admission is the Process native scene')
-  if (source.policy !== 'single-candidate') {
-    fail('NATIVE_RESERVATION_SCENE_INVALID', 'a Process native reservation requires the single-candidate policy')
-  }
-  if (source.manager !== source.selectedManager) {
-    fail('NATIVE_RESERVATION_SCENE_INVALID', 'the reservation manager must match the selected manager')
-  }
-  if (source.activeHost !== false) fail('NATIVE_HOST_STILL_ACTIVE', 'a Host is still active')
-  if (!Array.isArray(source.hosts) || source.hosts.length !== 0) {
-    fail('NATIVE_SEED_HOST_UNEXPECTED', 'a single-candidate Process Scene records no Host generation')
-  }
-  if (source.seatFree !== true) fail('NATIVE_HOST_SEAT_STILL_HELD', 'the Host seat is still held')
-  if (source.profileBuildIdMatch !== true) {
-    fail('NATIVE_INSTALLED_BUILD_UNVERIFIED', 'the installed Profile build does not match this run receipt')
-  }
-  return Object.freeze({ kind: 'process' })
-}
-
-/**
  * The Supervisor-side seed-Host/seat/profile gate that must pass BEFORE a
  * reservation exists. `hosts` carries the Supervisor's real generation facts.
  */

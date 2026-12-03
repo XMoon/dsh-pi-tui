@@ -118,24 +118,26 @@ test(TEST_TITLE, async () => {
     expect(Number(afterInstall.pid)).toBe(independentHost.pid)
     expect(afterInstall.instance).toBe(coldStatus.instance)
 
-    // ── a warm public Client still reuses that same Host ────────────────────
-    const warm = await scene.startPublicDaemon({ label: 'independent-warm', backend: 'daemon' })
-    launches.push(warm)
-    expect(warm.ready, 'the warm public Client never reached a usable surface').toBe(true)
-    expect(warm.host!.pid).toBe(independentHost.pid)
-    expect(warm.host!.instanceId).toBe(independentHost.instanceId)
+    // ── the official warm CLI start reuses that same Host; the installed unit
+    //    stays inactive and does not take it over ─────────────────────────────
+    const warmStart = requireStatusFields(await scene.runProfileDaemon('start'), {
+      host: 'ready',
+      compatibility: 'compatible',
+      pid: String(independentHost.pid),
+      instance: coldStatus.instance,
+    }, 'the official warm CLI start beside the independent Host')
+    expect(warmStart.instance).toBe(coldStatus.instance)
     const warmStatus = requireStatusFields(await scene.runProfileDaemon('status'), {
       host: 'ready',
       manager: 'process',
       unit: reservation.unitName,
-    }, 'the warm status after install')
+      'unit-state': 'inactive',
+    }, 'the status after the warm CLI start')
     expect(Number(warmStatus.pid)).toBe(independentHost.pid)
-    await warm.submit('/exit')
-    expect((await warm.waitForExit(120_000)).code, 'the warm Client did not exit 0').toBe(0)
-    await warm.close()
+    expect(warmStatus.instance).toBe(coldStatus.instance)
 
     // ── the explicit public daemon stop ends the detached Host only ─────────
-    await warm.stopHost()
+    await cold.stopHost()
     await waitForKernelTerminal(independentHost.pid, independentHost.birth, 'the stopped independent Host')
     const afterPublicStop = requireStatusFields(await scene.runProfileDaemon('status'), {
       host: 'stopped',

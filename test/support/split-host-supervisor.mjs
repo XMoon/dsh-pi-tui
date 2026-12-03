@@ -43,7 +43,6 @@ import {
   assertManagedReservationScene,
   assertNativeManagedProfileInstall,
   assertNativeRollbackAdmission,
-  assertProcessNativeReservationScene,
   classifyCurrentProfile,
   classifyKernelLiveness,
   classifyManagedInspection,
@@ -4538,7 +4537,7 @@ async function handleBootstrapProcess(message) {
       },
     }),
     ...(nativeIntent ? { native: { manager: nativeAdmission.manager } } : {}),
-    ...(nativeProcessWorkload === undefined ? {} : { nativeWorkload: nativeProcessWorkload }),
+    ...(nativeProcessWorkload === undefined ? {} : { nativeWorkload: nativeProcessWorkerWorkload(nativeProcessWorkload) }),
   }
 }
 
@@ -4945,25 +4944,24 @@ async function handleNativeReserveManagedService() {
   const installedBuildId = productionBuildId(packageRoot, targetDshVersion)
   const installedPayload = installedPayloadHash(packageRoot)
   const profileBuildIdMatch = installedBuildId === current.buildId && installedPayload === current.payloadHash
-  const hostFacts = hosts.map(handle => ({
-    generation: handle.generation,
-    exited: handle.exited,
-    exitCode: handle.exitResult?.code ?? null,
-    exitSignal: handle.exitResult?.signal ?? null,
-    groupGone: !processGroupAlive(hostPgid(handle)),
-  }))
   if (nativeProcess) {
-    assertProcessNativeReservationScene({
-      kind: 'process',
-      policy: 'single-candidate',
-      manager: runtime.manager,
-      selectedManager: runtime.manager,
-      activeHost: activeHost !== undefined,
-      hosts: hostFacts,
-      seatFree: true,
-      profileBuildIdMatch,
-    })
+    // Real Process admission only: no active Host and the installed Profile
+    // build/payload must match the bootstrap receipt. The seat is already read
+    // by assertSceneHostSeatFree above; no synthetic scene projection.
+    if (activeHost !== undefined) {
+      throw new Error('NATIVE_HOST_STILL_ACTIVE: a Host is still active before the Process native reservation')
+    }
+    if (!profileBuildIdMatch) {
+      throw new Error('NATIVE_INSTALLED_BUILD_UNVERIFIED: the installed Profile build does not match this run receipt')
+    }
   } else {
+    const hostFacts = hosts.map(handle => ({
+      generation: handle.generation,
+      exited: handle.exited,
+      exitCode: handle.exitResult?.code ?? null,
+      exitSignal: handle.exitResult?.signal ?? null,
+      groupGone: !processGroupAlive(hostPgid(handle)),
+    }))
     assertManagedReservationScene({
       kind: scene.kind,
       policy: scene.pair.policy,
@@ -5025,6 +5023,7 @@ async function handleNativeRunProfileDaemon(message) {
   if (previousFence.state !== 'clear') {
     throw new Error(`NATIVE_CLI_NOT_QUIESCED: a previous daemon child is not proven reaped (${previousFence.state}, pid ${String(previousFence.pid)})`)
   }
+  const nativeProcess = scene.kind === 'process'
   const readOnly = verb === 'status' || verb === 'logs'
   if (!readOnly) {
     const verified = await observeNativeService({ runStatus: false })
@@ -5045,6 +5044,9 @@ async function handleNativeRunProfileDaemon(message) {
     // before the Worker receives the exit facts; a pure read already is its own
     // observation.
     if (!readOnly) await observeNativeService({ runStatus: true })
+    // Restore the original Upgrade status -> raw receipt observation. The new
+    // Process status and the bounded logs read do not take this extra step.
+    else if (verb === 'status' && !nativeProcess) await observeNativeService({ runStatus: false })
     return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr }
   } catch (error) {
     const unquiesced = isNativeDaemonUnquiesced(error)
@@ -14734,6 +14736,28 @@ function mountHostPathWorkRows(installation, patchPath) {
 }
 
 /**
+ * The Worker-facing workload facts. Supervisor-internal launch environments and
+ * private path construction inputs stay in the Supervisor process.
+ */
+function nativeProcessWorkerWorkload(workload) {
+  if (workload === undefined) return undefined
+  if (workload.mode === 'held-work') return workload
+  return {
+    mode: workload.mode,
+    nonce: workload.nonce,
+    sentinel: workload.sentinel,
+    hostHome: workload.hostHome,
+    hostWorkRoot: workload.hostWorkRoot,
+    explicitBin: workload.explicitBin,
+    rawEnvironment: workload.rawEnvironment,
+    managedEnvironment: workload.managedEnvironment,
+    markers: workload.markers,
+    probeCommands: workload.probeCommands,
+    rawShellControl: workload.rawShellControl,
+  }
+}
+
+/**
  * Prepare the REAL PATH workload for ONE native Process Scene: the legacy C1
  * scenario (fixed per-Session foreground/background/subprocess markers) plus
  * the private synthetic HOME, explicit/client-only probe bins and work roots.
@@ -14744,12 +14768,10 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
   const nonce = randomUUID().slice(0, 10)
   const sentinel = `pr1-fake-api-key-${nonce}`
   const hostHome = join(root, 'pr1-host-home')
-  const clientHomeA = join(root, 'pr1-client-home-a')
   const clientHomeB = join(root, 'pr1-client-home-b')
-  const workspace = join(root, 'pr1-workspace')
   const hostWorkRoot = join(root, 'pr1-host-work')
   const directWorkRoot = join(root, 'pr1-direct-work')
-  for (const dir of [hostHome, clientHomeA, clientHomeB, workspace, hostWorkRoot, directWorkRoot]) {
+  for (const dir of [hostHome, clientHomeB, hostWorkRoot, directWorkRoot]) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(dir, 0o700)
   }
@@ -14771,12 +14793,7 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
     ...detachedEnvironment,
     XDG_DATA_HOME: join(hostHome, '.local', 'share'),
     MISE_SHIMS_DIR: probes.miseShims,
-    MISE_DATA_DIR: join(hostHome, '.local', 'share', 'mise'),
-    ASDF_DATA_DIR: join(hostHome, '.asdf'),
     CARGO_HOME: join(hostHome, '.cargo'),
-    GOBIN: join(hostHome, 'go', 'bin'),
-    VOLTA_HOME: join(hostHome, '.volta'),
-    BUN_INSTALL: join(hostHome, '.bun'),
     PNPM_HOME: probes.pnpmDir,
   }
   return {
@@ -14784,9 +14801,7 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
     nonce,
     sentinel,
     hostHome,
-    clientHomeA,
     clientHomeB,
-    workspace,
     hostWorkRoot,
     directWorkRoot,
     explicitBin: probes.explicitBin,
@@ -14802,10 +14817,6 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
       cargo: `PR1_CARGO=${nonce}`,
       pnpm: `PR1_PNPM=${nonce}`,
       explicitShadow: `PR1_SHADOW=EXPLICIT_FIRST:${nonce}`,
-      defaultShadow: 'DEFAULT_SHADOWED',
-      clientOnly: `PR1_CLIENT_ONLY=${nonce}`,
-      managedShell: 'PR1_SHELL=1',
-      secretUnset: 'PR1_SECRET=unset',
     },
     probeCommands: {
       user: 'dsh-pr1-user-probe',

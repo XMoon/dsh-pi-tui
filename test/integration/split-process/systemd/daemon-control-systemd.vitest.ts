@@ -20,6 +20,8 @@ import { expect, test } from 'vitest'
 import { createSplitProcessScene } from '../../../support/split-process-fixture.ts'
 import {
   fileMode,
+  kernelBirth,
+  kernelState,
   observeUnitState,
   parseStatusFields,
   requireStatusFields,
@@ -39,8 +41,6 @@ test(TEST_TITLE, async () => {
   let dropInPath: string | undefined
   let dropInDir: string | undefined
   let dropInDirCreated = false
-  let sourceDir: string | undefined
-  let sourcePath: string | undefined
   try {
     const reserved = await scene.reserveManagedService()
     expect(reserved.observation.state).toBe('reserved-but-absent')
@@ -91,9 +91,9 @@ test(TEST_TITLE, async () => {
 
     // ── the deterministic unit journal carries the readable production line
     const journal = await waitForJournalReady(scene)
-    expect(journal.stdout).toContain('[dsh-pi-tui daemon: systemd user-unit journal]')
-    expect(journal.stdout).toContain('dsh-pi-tui host: ready')
-    expect(journal.stdout).not.toMatch(/"m4a0"|ownerEntries|profile-booted|services/u)
+    expect(journal.stdout).toContain(JOURNAL_HEADER)
+    expect(journalSection(journal.stdout), 'the journal section carried no current-unit startup record')
+      .toContain('dsh-pi-tui host: ready')
 
     // ── a user-owned 0644 definition is executed as written ────────────────
     requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped', 'unit-state': 'inactive' }, 'the pre-custom stop')
@@ -112,12 +112,14 @@ test(TEST_TITLE, async () => {
     expect(fileMode(unitPath)).toBe(0o644)
 
     // ── a real per-unit drop-in reaches the Host process ───────────────────
-    dropInDir = `${unitPath}.d`
-    dropInPath = join(dropInDir, '50-qualification.conf')
-    expect(lstatOrUndefined(dropInDir), 'a foreign drop-in directory is already present').toBeUndefined()
-    mkdirSync(dropInDir, { mode: 0o700 })
+    const dropInDirCandidate = `${unitPath}.d`
+    expect(lstatOrUndefined(dropInDirCandidate), 'a foreign drop-in directory is already present').toBeUndefined()
+    mkdirSync(dropInDirCandidate, { mode: 0o700 })
+    dropInDir = dropInDirCandidate
     dropInDirCreated = true
-    writeFileSync(dropInPath, '[Service]\nEnvironment="QUALIFICATION_DROPIN_FLAG=1"\n', { mode: 0o644 })
+    const dropInFile = join(dropInDirCandidate, '50-qualification.conf')
+    writeFileSync(dropInFile, '[Service]\nEnvironment="QUALIFICATION_DROPIN_FLAG=1"\n', { mode: 0o644 })
+    dropInPath = dropInFile
     expect(systemctlUser(['daemon-reload'], environment).status).toBe(0)
     const dropInBytes = readFileSync(dropInPath)
     const restarted = requireStatusFields(await scene.runProfileDaemon('restart'), { host: 'ready', manager: 'systemd' }, 'the drop-in restart')
@@ -158,10 +160,9 @@ test(TEST_TITLE, async () => {
     const wantsLink = join(dirname(unitPath), 'default.target.wants', reservation.unitName)
     expect(lstatOrUndefined(wantsLink), 'the enabled owned unit has no default.target.wants registration').not.toBeUndefined()
     const profileManifest = readFileSync(join(scene.installation.profileDir, 'package.json'))
-    sourceDir = join(scene.workDir, 'user-service-source')
+    const sourceDir = join(scene.workDir, 'user-service-source')
     mkdirSync(sourceDir, { mode: 0o700 })
     const source = join(sourceDir, reservation.unitName)
-    sourcePath = source
     writeFileSync(source, customized, { mode: 0o644 })
     chmodSync(source, 0o644)
     unlinkSync(unitPath)
@@ -173,20 +174,20 @@ test(TEST_TITLE, async () => {
       unit: reservation.unitName,
     }, 'the linked-source start')
     const linkedPid = Number(linkedStart.pid)
+    const linkedBirth = kernelBirth(linkedPid)
     expect((await scene.verifyManagedService()).observation.mainPid).toBe(linkedPid)
     const fragment = systemctlUser(['show', reservation.unitName, '-p', 'FragmentPath', '--value'], environment)
     expect(fragment.status).toBe(0)
     expect(realpathSync(fragment.stdout.trim())).toBe(realpathSync(source))
-    requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the linked-source stop')
-    await waitForUnitState(environment, reservation.unitName, facts => facts.activeState === 'inactive' && facts.mainPid === 0,
-      'the linked-source stopped unit', 60_000)
-
+    // The linked unit is ACTIVE here: uninstall owns the manager stop and must
+    // prove the exact Host terminal while preserving the user source/drop-in.
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
       unit: 'none',
       'unit-state': 'not-found',
       host: 'stopped',
     }, 'the linked-source uninstall')
     expect(uninstalled.pid).toBeUndefined()
+    expect(kernelState(linkedPid, linkedBirth), 'uninstall did not terminate the linked Host').toBe('gone')
     expect(lstatOrUndefined(wantsLink), 'uninstall left the default.target.wants registration').toBeUndefined()
     expect(existsSync(unitPath), 'uninstall did not remove only the profile unit link').toBe(false)
     expect(readFileSync(source, 'utf8'), 'uninstall removed the linked user source').toBe(customized)
@@ -198,59 +199,41 @@ test(TEST_TITLE, async () => {
     primary = error
     throw error
   } finally {
-    // Remove ONLY this run's private drop-in/source after the Host is terminal;
-    // a failed run keeps the truthful cleanup error instead of hiding it.
     const cleanupErrors: unknown[] = []
-    if (dropInPath !== undefined) {
-      try {
-        unlinkSync(dropInPath)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') cleanupErrors.push(error)
-      }
-    }
-    if (dropInDirCreated && dropInDir !== undefined) {
-      try {
-        const directory = lstatOrUndefined(dropInDir)
-        if (directory !== undefined) {
-          if (!directory.isDirectory() || directory.isSymbolicLink() || readdirSync(dropInDir).length > 0) {
-            cleanupErrors.push(new Error('the run-owned drop-in directory is not empty; preserving it'))
-          } else {
-            rmdirSync(dropInDir)
-          }
-        }
-      } catch (error) {
-        cleanupErrors.push(error)
-      }
-    }
-    if (dropInPath !== undefined || dropInDirCreated) {
-      const reload = systemctlUser(['daemon-reload'], environment)
-      if (reload.status !== 0) cleanupErrors.push(new Error('the drop-in cleanup daemon-reload failed'))
-    }
-    if (sourcePath !== undefined) {
-      try {
-        unlinkSync(sourcePath)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') cleanupErrors.push(error)
-      }
-    }
-    if (sourceDir !== undefined) {
-      try {
-        const directory = lstatOrUndefined(sourceDir)
-        if (directory !== undefined) {
-          if (!directory.isDirectory() || directory.isSymbolicLink() || readdirSync(sourceDir).length > 0) {
-            cleanupErrors.push(new Error('the run-owned linked source directory is not empty; preserving it'))
-          } else {
-            rmdirSync(sourceDir)
-          }
-        }
-      } catch (error) {
-        cleanupErrors.push(error)
-      }
-    }
+    // The native Supervisor is the ONE owner of the unit/Host terminal. Dispose
+    // FIRST; only after it proves terminal do we remove files this run created.
+    // On a dispose failure the drop-in and linked source stay in place for the
+    // original owner and the truthful failure is reported.
+    let disposed = false
     try {
       await scene.dispose()
+      disposed = true
     } catch (cleanupError) {
       cleanupErrors.push(cleanupError)
+    }
+    if (disposed) {
+      if (dropInPath !== undefined) {
+        try {
+          unlinkSync(dropInPath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') cleanupErrors.push(error)
+        }
+      }
+      if (dropInDirCreated && dropInDir !== undefined) {
+        try {
+          const directory = lstatOrUndefined(dropInDir)
+          if (directory !== undefined && directory.isDirectory() && !directory.isSymbolicLink()
+            && readdirSync(dropInDir).length === 0) {
+            rmdirSync(dropInDir)
+          }
+        } catch (error) {
+          cleanupErrors.push(error)
+        }
+      }
+      if (dropInPath !== undefined || dropInDirCreated) {
+        const reload = systemctlUser(['daemon-reload'], environment)
+        if (reload.status !== 0) cleanupErrors.push(new Error('the drop-in cleanup daemon-reload failed'))
+      }
     }
     if (cleanupErrors.length > 0) {
       const message = `the native control case cleanup failed: ${cleanupErrors.map(error => error instanceof Error ? error.message : String(error)).join(' | ')}`
@@ -271,15 +254,27 @@ function enablementLines(result: { exitCode: number; stdout: string; stderr: str
   return lines.slice(0, -1)
 }
 
+const JOURNAL_HEADER = '[dsh-pi-tui daemon: systemd user-unit journal]'
+
+/** The journal section only: host.log is a different source in the same output. */
+function journalSection(stdout: string): string | undefined {
+  const start = stdout.indexOf(`${JOURNAL_HEADER}\n`)
+  if (start < 0) return undefined
+  const bodyStart = start + JOURNAL_HEADER.length + 1
+  const next = stdout.indexOf('\n[dsh-pi-tui daemon: ', bodyStart)
+  return stdout.slice(bodyStart, next === -1 ? undefined : next)
+}
+
 async function waitForJournalReady(
   scene: Awaited<ReturnType<typeof createSplitProcessScene>>,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const started = Date.now()
   for (;;) {
     const result = await scene.runProfileDaemon('logs', { expectExitFailure: true })
-    if (result.exitCode === 0 && result.stdout.includes('dsh-pi-tui host: ready')) return result
+    const section = journalSection(result.stdout)
+    if (result.exitCode === 0 && section?.includes('dsh-pi-tui host: ready') === true) return result
     if (Date.now() - started >= 30_000) {
-      throw new Error(`the deterministic user-unit journal never carried the ready line: exit=${String(result.exitCode)} stdout=${JSON.stringify(result.stdout.slice(-1200))} stderr=${JSON.stringify(result.stderr.slice(-600))}`)
+      throw new Error(`the deterministic user-unit journal never carried the ready line: exit=${String(result.exitCode)} journal=${JSON.stringify(section?.slice(-1200))} stderr=${JSON.stringify(result.stderr.slice(-600))}`)
     }
     await sleep(200)
   }

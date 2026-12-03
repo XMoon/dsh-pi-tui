@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { readOfficialClientRecords } from './split-process-client.ts'
 import { SupervisorClient } from './split-supervisor-client.ts'
+import type { NativeServiceSnapshot } from './split-upgrade-fixture.ts'
 
 const SUPPORT_DIR = fileURLToPath(new URL('.', import.meta.url))
 const REPO_ROOT = realpathSync(join(SUPPORT_DIR, '..', '..'))
@@ -97,46 +98,8 @@ export type ProcessNativeManager = 'systemd'
 /** The two fixed Process work loads the native project may declare. */
 export type ProcessNativeWorkloadMode = 'held-work' | 'host-default-environment'
 
-/** One raw supervisor-normalized native service observation. */
-export interface ProcessNativeObservation {
-  state: 'reserved-but-absent' | 'installed-inactive' | 'managed-active' | 'removed' | 'unverifiable'
-  file: 'absent' | 'owned' | 'foreign' | 'unverifiable'
-  managerState: 'not-loaded' | 'inactive' | 'active' | 'unknown'
-  ownerVerified: boolean
-  managerObserved: boolean
-  unitName: string
-  unitPath: string
-  fragmentPath: string | null
-  mainPid: number | null
-  loadState: string | null
-  activeState: string | null
-  unitFileState: string | null
-  authenticatedHostReady: boolean
-  authenticatedHostPid: number | null
-  verifiedAt: string
-  reason: string | null
-}
-
-/** The immutable run-owned reservation of one native service. */
-export interface ProcessNativeReservationFacts {
-  manager: ProcessNativeManager
-  uid: number
-  accountHome: string
-  profile: 'pi-tui'
-  profileRealpath: string
-  dshHome: string
-  scopeId: string
-  unitName: string
-  unitPath: string
-  parentRunId: string | null
-  sceneId: string
-  oldBuildId: string
-}
-
-export interface ProcessNativeServiceSnapshot {
-  reservation: Readonly<ProcessNativeReservationFacts>
-  observation: ProcessNativeObservation
-}
+/** The shared native IPC snapshot; the Process project adds no second schema. */
+export type ProcessNativeServiceSnapshot = NativeServiceSnapshot
 
 /** The fixed native work-load inputs the Supervisor prepared for this Scene. */
 export interface ProcessNativeWorkloadFacts {
@@ -148,17 +111,9 @@ export interface ProcessNativeWorkloadFacts {
   nonce?: string
   sentinel?: string
   hostHome?: string
-  clientHomeA?: string
-  clientHomeB?: string
-  workspace?: string
   hostWorkRoot?: string
-  directWorkRoot?: string
   explicitBin?: string
-  clientOnlyBin?: string
   rawEnvironment?: Record<string, string>
-  detachedEnvironment?: Record<string, string>
-  directEnvironment?: Record<string, string>
-  peerClientEnvironment?: Record<string, string>
   managedEnvironment?: Record<string, string>
   markers?: Record<string, string>
   probeCommands?: Record<string, string>
