@@ -62,6 +62,13 @@ export type SessionWorkspaceMembership =
   | { readonly kind: 'ambiguous'; readonly workspaceIds: readonly string[] }
   | { readonly kind: 'assigned'; readonly workspaceIds: readonly string[] }
 
+/** The ONE ordinary Recent predicate shared by the view, Show more and the
+ *  automatic history growth: a known pin is always visible and never consumes
+ *  the ordinary quiet-history quota. */
+export function isOrdinaryRecentRow(fact: SessionWorkspaceRowFact): boolean {
+  return fact.priority === 'recent' && fact.pin !== 'pinned'
+}
+
 /** One row's truthful pinned fact. `unknown` is never `unpinned`: it asserts
  *  nothing and admits no pin action. A known archived row is `unknown` here
  *  because archive takes precedence over any stale pin frame. */
@@ -318,7 +325,7 @@ export function visibleWorkspaceBrowserRows(
       .filter(fact => fact.priority === 'recent' && fact.pin === 'pinned')
       .map(fact => fact.sessionId)
     const recentIds = facts
-      .filter(fact => fact.priority === 'recent' && fact.pin !== 'pinned')
+      .filter(isOrdinaryRecentRow)
       .map(fact => fact.sessionId)
     const defaultLimit = group.workspaceId === model.currentWorkspaceId || group.workspaceId === model.nextCreateWorkspaceId ? 8 : 0
     const limit = display.historyLimit.get(group.workspaceId) ?? defaultLimit

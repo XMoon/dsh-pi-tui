@@ -78,6 +78,7 @@ import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import {
   buildSessionWorkspaceView,
   currentWorkspaceOf,
+  isOrdinaryRecentRow,
   visibleWorkspaceBrowserRows,
   type SessionWorkspacePriority,
   type SessionWorkspaceGroupView,
@@ -1215,6 +1216,42 @@ export class SessionWorkspacePanel implements Component {
       : this.view().listIds.includes(sessionId)
   }
 
+  /** Whether this captured page actually paints a pin/unpin verb. Pages whose
+   *  pin fact was unknown (or whose capability is absent) keep the existing
+   *  archive-only page behavior. */
+  private pinOfferedBy(page: SessionActionsPage): boolean {
+    if (page.pin === 'pinned') return this.host.onUnpinSession !== undefined
+    if (page.pin === 'unpinned') return this.host.onPinSession !== undefined
+    return false
+  }
+
+  /** A non-busy pin page belongs to the exact accepted view revision and pin
+   *  fact it captured. A newer revision, lost proof, or changed archive/pin
+   *  fact makes the painted verb stale. */
+  private stalePinPage(view: SessionWorkspaceView, page: SessionActionsPage): boolean {
+    if (page.busy || !this.pinOfferedBy(page)) return false
+    const workspace = this.snapshot.workspace
+    if (workspace === undefined || !workspace.baselineProven) return true
+    if (workspace.revision !== page.viewRevision) return true
+    const fact = view.rowsById.get(page.sessionId)
+    if (fact === undefined) return false
+    return fact.archive !== page.archive || fact.pin !== page.pin
+  }
+
+  /** Final synchronous admission after the busy repaint: the page, seat,
+   *  captured revision, corpus target and both metadata facts must still be
+   *  exactly the ones the user committed. This never promotes a newer live
+   *  revision as proof for the earlier painted row. */
+  private pinAdmissionCurrent(page: SessionActionsPage): boolean {
+    if (this.disposed || this.actionsPage !== page || this.focus !== 'actions') return false
+    const workspace = this.snapshot.workspace
+    if (workspace === undefined || !workspace.baselineProven || workspace.revision !== page.viewRevision) return false
+    const fact = this.view().rowsById.get(page.sessionId)
+    if (fact === undefined) return false
+    if (fact.archive !== page.archive || fact.pin !== page.pin) return false
+    return this.actionTargetAdmitted(page.sessionId, page.returnFocus)
+  }
+
   private archiveOutcomeStatus(outcome: SessionArchiveActionOutcome): string {
     if (outcome.kind === 'stale') return 'Archive unavailable — view changed'
     if (outcome.kind === 'needs-confirmation') return 'Not archived · Session is still active'
@@ -1231,6 +1268,17 @@ export class SessionWorkspacePanel implements Component {
       && !this.actionTargetAdmitted(confirmPage.sessionId, confirmPage.returnFocus)) {
       this.confirmPage = undefined
       if (this.focus === 'confirm') this.focus = confirmPage.returnFocus
+    }
+    // SB-4A: a non-busy pin/unpin page is a snapshot of the accepted root
+    // revision and pin fact. Once a newer accepted view (or a lost proof)
+    // makes that offer stale, retire the page back to its legal context
+    // instead of painting the old verb as still legal. The selection survives;
+    // a pending request keeps its page until its own settlement.
+    const stalePin = this.actionsPage
+    if (stalePin !== undefined && this.stalePinPage(view, stalePin)) {
+      this.actionsPage = undefined
+      this.confirmPage = undefined
+      if (this.focus === 'actions' || this.focus === 'confirm') this.focus = stalePin.returnFocus
     }
     const actionsPage = this.actionsPage
     if (actionsPage !== undefined
@@ -1782,6 +1830,22 @@ export class SessionWorkspacePanel implements Component {
     page.busy = true
     page.pending = item
     this.host.requestRender()
+    // The busy repaint can synchronously run editor/renderer reconciliation.
+    // Pin/unpin therefore re-admits the exact page, seat, captured revision,
+    // corpus target and both facts in ONE synchronous cut immediately before
+    // the callback; a reentrant retirement/seat change dispatches nothing.
+    if ((item === 'pin' || item === 'unpin') && !this.pinAdmissionCurrent(page)) {
+      if (this.actionsPage === page) {
+        page.busy = false
+        page.pending = undefined
+        this.actionsPage = undefined
+        this.confirmPage = undefined
+        if (this.focus === 'actions') this.focus = page.returnFocus
+        this.statusMessage = item === 'pin' ? 'Pin unavailable — view changed' : 'Unpin unavailable — view changed'
+        this.host.requestRender()
+      }
+      return
+    }
     let pending: Promise<SessionArchiveActionOutcome>
     try {
       pending = run(page.sessionId, page.viewRevision)
@@ -2467,7 +2531,7 @@ export class SessionWorkspacePanel implements Component {
       .find(group => group.workspaceId === workspaceId)?.ids
       .filter((id) => {
         const fact = view.rowsById.get(id)
-        return fact?.priority === 'recent' && fact.pin !== 'pinned'
+        return fact !== undefined && isOrdinaryRecentRow(fact)
       }) ?? []
     const old = this.effectiveHistoryLimit(view, workspaceId)
     const batch = Math.max(5, this.lastPaintedListRows)
@@ -3219,7 +3283,7 @@ export class SessionWorkspacePanel implements Component {
       // history quota, so it is excluded from the grown sequence.
       const ids = group.ids.filter((id) => {
         const fact = view.rowsById.get(id)
-        return fact?.priority === 'recent' && fact.pin !== 'pinned'
+        return fact !== undefined && isOrdinaryRecentRow(fact)
       })
       if (this.effectiveHistoryLimit(view, group.workspaceId) < ids.length) {
         recentIds.set(group.workspaceId, ids)

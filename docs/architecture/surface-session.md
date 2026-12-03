@@ -60,7 +60,9 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   and an absent blank fact remain ordinary rows; a non-current or current quiet blank stays
   hidden even when it has a Client-local completion-unread bit, and selection or
   title enrichment never force a hidden row back into the list. Within each folder,
-  visible active priorities are Needs, Working, Completed unread, then ordinary
+  a proven registry-global pin set leads in official MRU order ahead of the
+  ordinary priority order, without changing a row's real Activity classification;
+  visible active priorities are then Needs, Working, Completed unread, then ordinary
   history, each ordered by official `updatedAt` with the previous order as the
   tie-break. Working is the parent's official running OR a proven direct local
   child running count; a positive count is shown whole and `0` is never painted
@@ -70,7 +72,10 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   current Workspace (and a Host-confirmed next-create destination) and zero for
   every other Workspace; a non-current Workspace with confirmed Needs/Working/Completed unread
   starts expanded with those active rows and zero ordinary history; every other
-  Workspace starts as its Folder row only. A real Folder with zero visible rows
+  Workspace starts as its Folder row only, EXCEPT that a legal pinned row makes
+  its Folder default-open with that pinned row and zero ordinary history. A pin
+  never consumes the ordinary watermark and never changes an explicit manual
+  collapse. A real Folder with zero visible rows
   keeps its existing `+ New session` action. Explicit manual collapse hides EVERY
   child row, active and current ones included, and leaves the Folder row with
   its trustworthy right-aligned `N Needs`/`M Working`/`K Unread` counts; a non-zero count

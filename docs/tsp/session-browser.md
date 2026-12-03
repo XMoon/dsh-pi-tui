@@ -51,11 +51,15 @@ production default; TSP keeps the experimental opt-in described in
 - The current Workspace starts expanded with eight ordinary rows; a
   non-current Workspace with confirmed Needs/Working/Completed unread starts expanded with those
   active rows and no ordinary history; an inactive non-current Workspace starts
-  as its Folder item only. Explicit expansion of a non-current Workspace starts
-  at five ordinary rows, and `Show more` adds five more until exhausted. A
-  sessionless, Host-confirmed next-create Workspace is ordered first, labelled
-  `Next`, and receives the same eight-row watermark without ever becoming
-  `Current`.
+  as its Folder item only, except that a legal pinned row default-opens it with
+  that row and zero ordinary history. Explicit manual collapse wins. Pinned rows
+  lead their Folder in official MRU order without changing Activity/status; the
+  shared projection (see [surface-session.md](../architecture/surface-session.md))
+  owns the exact order, watermark and quota rule. Explicit expansion of a
+  non-current Workspace starts at five ordinary rows, and `Show more` adds five
+  more until exhausted. A sessionless, Host-confirmed next-create Workspace is
+  ordered first, labelled `Next`, and receives the same eight-row watermark
+  without ever becoming `Current`.
 - A missing or failed Workspace baseline keeps the eligible listed roster usable
   as a flat fallback and states the single unavailable membership annotation; the
   same panel restores membership from the next fresh official baseline after a

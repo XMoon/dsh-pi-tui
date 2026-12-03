@@ -765,7 +765,49 @@ function capturedMenuTargetGone(panel: SessionBrowserPanel): boolean {
   return false
 }
 
+/** Whether the captured page actually paints a pin/unpin verb. A page whose
+ *  pin fact was unknown keeps the existing archive-only behavior. */
+function pinPageOffered(page: ActionsPage): boolean {
+  return page.items.includes('pin') || page.items.includes('unpin')
+}
+
+/** A non-busy pin page is a snapshot of the accepted root revision and pin
+ *  fact it captured. A newer revision, lost proof, or changed archive/pin fact
+ *  makes the painted verb stale; the page is retired to its legal context
+ *  without remapping its index or reversing the verb. */
+function stalePinPage(panel: SessionBrowserPanel, page: ActionsPage): boolean {
+  if (page.busy || !pinPageOffered(page)) return false
+  const workspace = panel.snapshot.workspace
+  if (workspace === undefined || !workspace.baselineProven) return true
+  if (workspace.revision !== page.target.viewRevision) return true
+  if (page.target.sessionId === undefined) return false
+  const row = visibleRows(panel).find(candidate => candidate.id === page.target.sessionId)
+  if (row === undefined) return false
+  return pinFactOf(panel, row) !== page.target.pin || (row.archive ?? 'current') !== page.target.archive
+}
+
 function normalize(panel: SessionBrowserPanel): void {
+  // SB-4A: withdraw a stale pin/unpin offer as soon as the accepted root view
+  // no longer matches the captured revision/fact. The surviving selection is
+  // kept; only the page returns to Browse. A pending request keeps its own
+  // page until settlement.
+  const actions = panel.actionsPage
+  if (panel.page === 'actions' && actions !== undefined && stalePinPage(panel, actions)) {
+    panel.actionsPage = undefined
+    panel.viewPage = undefined
+    panel.confirmPage = undefined
+    panel.page = 'browse'
+    panel.zone = 'list'
+    panel.footerFocus = 'close'
+    panel.pageVisit += 1
+    // Keep the surviving typed row selected after the page retires. The
+    // captured target was the browse row the page was opened from; the picker
+    // item must name that Session, not the retired action index.
+    if (actions.target.sessionId !== undefined) {
+      panel.selected = actions.target.sessionId
+      panel.selectedItem = `session:${actions.target.sessionId}`
+    }
+  }
   if ((panel.page === 'actions' || panel.page === 'confirm') && capturedMenuTargetGone(panel)) {
     // The captured parent page is a snapshot of an earlier Browse corpus. If
     // its exact Session/Folder target left the current visible corpus, retire
@@ -1719,6 +1761,18 @@ export class TspSessionBrowser {
     page.busy = true
     page.pending = item
     this.change(panel)
+    // `change`/`render` may synchronously retire the page, suspend the seat or
+    // report a selection callback. Re-admit the exact page, captured revision,
+    // target and pin/archive facts in ONE synchronous cut immediately before
+    // dispatch; a reentrant retirement/seat change dispatches nothing.
+    if (!this.pinAdmissionCurrent(panel, page)) {
+      if (this.current() === panel && panel.actionsPage === page) {
+        page.busy = false
+        page.pending = undefined
+        this.finishMenuPage(panel, item === 'pin' ? 'Pin unavailable — view changed' : 'Unpin unavailable — view changed', 'error')
+      }
+      return
+    }
     let pending: Promise<SessionArchiveActionOutcome>
     try {
       pending = run(page.target.sessionId, page.target.viewRevision)
@@ -1730,6 +1784,17 @@ export class TspSessionBrowser {
       (outcome) => this.settleArchiveOutcome(panel, page, outcome, item),
       (error: unknown) => this.failMenuPage(panel, page, error),
     )
+  }
+
+  private pinAdmissionCurrent(panel: SessionBrowserPanel, page: ActionsPage): boolean {
+    if (this.current() !== panel || !this.canInteract()) return false
+    if (panel.page !== 'actions' || panel.actionsPage !== page || page.target.sessionId === undefined) return false
+    const workspace = panel.snapshot.workspace
+    if (workspace === undefined || !workspace.baselineProven) return false
+    if (workspace.revision !== page.target.viewRevision) return false
+    const row = visibleRows(panel).find(candidate => candidate.id === page.target.sessionId)
+    if (row === undefined) return false
+    return pinFactOf(panel, row) === page.target.pin && (row.archive ?? 'current') === page.target.archive
   }
 
   private runCopyItem(panel: SessionBrowserPanel, page: ActionsPage): void {

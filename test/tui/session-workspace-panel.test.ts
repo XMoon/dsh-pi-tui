@@ -7685,31 +7685,65 @@ test('F3 pins and unpins the exact painted row through [P], and the proven marke
   h.dispose()
 })
 
-test('a stale pin result reports the pin verb wording and never reopens the page', async () => {
+test('an accepted pin frame retires a stale PiTUI pin page, and the fresh offer dispatches once', async () => {
+  const pins: string[] = []
+  const unpins: string[] = []
   const h = harness({
-    onPinSession: async () => ({ kind: 'stale' }),
+    onPinSession: async (sessionId) => {
+      pins.push(sessionId)
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onUnpinSession: async (sessionId) => {
+      unpins.push(sessionId)
+      return { kind: 'unpinned', notice: 'Session unpinned' }
+    },
     onCopySessionId: async () => true,
   })
+  const workspace = {
+    revision: 2, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [] as readonly string[], baselineProven: true,
+    answerEligibility: undefined,
+  }
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
-    workspace: {
-      revision: 2, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
-      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
-      answerEligibility: undefined,
-    },
+    workspace,
   }))
   await h.paint()
-  h.vt.sendInput('\x1b[B')
+  h.vt.sendInput('[B')
   await h.paint()
-  h.vt.sendInput('\x1b[B')
+  h.vt.sendInput('[B')
   await h.paint()
-  h.vt.sendInput('\x1bOR')
+  h.vt.sendInput('OR')
   await h.paint()
+  assert.ok(h.view().includes('Pin session [P]'))
+
+  // A newer accepted snapshot changes the proven pin fact while the row lives.
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: { ...workspace, revision: 3, pinnedSessionIds: [OTHER] },
+  }))
+  await h.paint()
+  assert.ok(!h.view().includes('Session Actions'), 'the stale page retires instead of showing a captured Pin')
+  assert.match(h.view(), /Other session \[pinned\]/u, 'the surviving row paints the accepted pin fact')
+  assert.deepEqual(pins, [], 'the retired page never dispatches pin')
+
+  // The old p is Browse/Search text, never a hidden action.
   h.vt.sendInput('p')
   await h.paint()
-  assert.ok(h.view().includes('Pin unavailable — view changed'),
-    `a stale pin verb states its own destination:\n${h.view()}`)
-  assert.ok(!h.view().includes('Session Actions'), 'the stale pin page returns instead of offering a second write')
+  assert.deepEqual(pins, [], 'Browse p is ordinary query text')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+
+  // Positive control: the fresh page reads the accepted fact and offers Unpin.
+  h.vt.sendInput('OR')
+  await h.paint()
+  assert.ok(h.view().includes('Unpin session [P]'), 'the fresh page offers the accepted Unpin verb')
+  assert.ok(!h.view().includes('Pin session [P]'), 'the stale Pin verb is never reversed in place')
+  h.vt.sendInput('p')
+  await h.paint()
+  assert.deepEqual(unpins, [OTHER], 'the fresh Unpin dispatches once through the same local key')
+  assert.deepEqual(pins, [])
   h.dispose()
 })
 
@@ -7903,4 +7937,70 @@ test('the pin feed and the ACK settle independently in both orders with no optim
   await h.paint()
   assert.match(h.view(), /Other session \[pinned\]/u, 'the later official feed paints the accepted chip')
   h.dispose()
+})
+
+test('a reentrant snapshot during the busy repaint revokes the PiTUI pin dispatch; a fresh page still pins', () => {
+  const pins: string[] = []
+  let inject: (() => void) | undefined
+  let panel!: SessionWorkspacePanel
+  const readSnapshot = (revision: number, pinned: readonly string[]): SessionBrowserReadSnapshot => snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session' }),
+      row(OTHER, 2_000, { title: 'Other session' }),
+    ],
+    workspace: {
+      revision,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: pinned,
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  })
+  const host: SessionWorkspacePanelHost = {
+    rows: () => 30,
+    columns: () => 100,
+    requestRender: () => {
+      const run = inject
+      inject = undefined
+      run?.()
+    },
+    notice: () => undefined,
+    onQueryChange: () => {},
+    onResume: () => {},
+    readMarkdown: async () => ({ kind: 'unavailable' }),
+    onClose: () => {},
+    onPinSession: async (sessionId) => {
+      pins.push(sessionId)
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onCopySessionId: async () => true,
+  }
+  panel = new SessionWorkspacePanel(host, { initialMode: 'browse', initialBrowseScope: 'all', currentSessionId: CURRENT })
+  panel.setSnapshot(readSnapshot(4, []))
+  const paint = (): string => stripTerminalSequences(panel.render(100).join('\n'))
+  for (let step = 0; step < 6 && !/^> .*Other session/m.test(paint()); step += 1) {
+    panel.handleInput('\x1b[B')
+  }
+  assert.match(paint(), /^> .*Other session/m, 'Other is the painted selected row')
+  panel.handleInput('\x1bOR')
+  assert.ok(paint().includes('Session Actions') && paint().includes('Pin session [P]'))
+
+  // The busy repaint synchronously accepts a newer root revision. The page's
+  // final admission must re-check the exact captured revision/fact and stop
+  // before the sink, even though the page itself was busy and not auto-retired.
+  inject = () => panel.setSnapshot(readSnapshot(5, [OTHER]))
+  panel.handleInput('p')
+  const after = paint()
+  assert.deepEqual(pins, [], 'the reentrant retirement never dispatches the pin sink')
+  assert.ok(!after.includes('Session Actions'), 'the revoked page returns to its legal context')
+  assert.ok(after.includes('Pin unavailable — view changed'), 'the stale attempt is stated truthfully')
+
+  // Positive control: the fresh accepted view offers Pin and dispatches once.
+  panel.setSnapshot(readSnapshot(6, []))
+  panel.handleInput('\x1bOR')
+  assert.ok(paint().includes('Pin session [P]'), 'the fresh page offers the legal Pin verb')
+  panel.handleInput('p')
+  assert.deepEqual(pins, [OTHER], 'the fresh page dispatches exactly once')
 })

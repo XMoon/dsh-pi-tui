@@ -330,7 +330,7 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
   const registry = fixture.ctx.get('workspaceRegistry') as unknown as {
     readonly pinnedSessionIds: readonly string[]
     readonly archivedSessionIds: readonly string[]
-    list(): readonly { readonly sessionIds: readonly string[] }[]
+    list(): readonly { readonly id: string; readonly sessionIds: readonly string[] }[]
     pinSession(sessionId: string): Promise<void>
     unpinSession(sessionId: string): Promise<void>
     archiveSession(sessionId: string): Promise<void>
@@ -339,29 +339,67 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
   const persistence = fixture.ctx.get('sessionPersistence') as unknown as {
     list(): Promise<readonly { readonly header: { readonly id: string } }[]>
     open(id: never, access: 'read'): Promise<{
-      read(): Promise<{ readonly events: readonly { readonly type: string }[] }>
+      read(): Promise<{ readonly events: readonly { readonly type: string; readonly seq?: number }[] }>
       close(): Promise<void>
     }>
   }
   const agents = fixture.ctx.get('agents') as unknown as {
-    list(): readonly { readonly session: { readonly id: string } }[]
+    list(): readonly AgentInfo[]
+    resume(options: unknown): Promise<unknown>
+    create(options: unknown): Promise<unknown>
   }
+  const commands = fixture.ctx.get('commands') as unknown as {
+    execute(agent: unknown, line: string, attachments: readonly unknown[], signal?: AbortSignal): Promise<unknown>
+  }
+  type AgentInfo = { readonly session: { readonly id: string } }
   const sessionIds = async (): Promise<string[]> =>
     (await persistence.list()).map(entry => entry.header.id)
   const waitForSessionCount = async (count: number): Promise<void> =>
     await waitForAsync(`the ${count} persisted Sessions`,
       async () => (await sessionIds()).length === count)
+  const readEvents = async (sessionId: string): Promise<readonly { readonly type: string; readonly seq?: number }[]> => {
+    const handle = await persistence.open(sessionId as never, 'read')
+    try {
+      return (await handle.read()).events
+    } finally {
+      await handle.close()
+    }
+  }
+  const eventCut = async (sessionId: string): Promise<string> => {
+    const events = await readEvents(sessionId)
+    const last = events.at(-1)
+    return `${events.length}:${last?.seq ?? last?.type ?? ''}`
+  }
   const waitForTurnEnd = async (sessionId: string): Promise<void> =>
     await waitForAsync(`the ${sessionId} turn/end is durable`,
-      async () => {
-        const handle = await persistence.open(sessionId as never, 'read')
-        try {
-          const { events } = await handle.read()
-          return events.some((event: { readonly type: string }) => event.type === 'turn/end')
-        } finally {
-          await handle.close()
-        }
-      })
+      async () => (await readEvents(sessionId)).some(event => event.type === 'turn/end'))
+  const listRow = (sessionId: string): Record<string, unknown> | undefined =>
+    (props(pane).items as Array<Record<string, unknown>>).find(item => item.id === `session:${sessionId}`)
+  const badgeOf = (sessionId: string): readonly { readonly text?: unknown }[] => {
+    const row = listRow(sessionId)
+    return (row?.badges ?? []) as readonly { readonly text?: unknown }[]
+  }
+  // A narrow test-local call-through over the REAL agents service: the /new
+  // acquisition below is the positive control; no mutation verb may acquire,
+  // retain or stop an Agent. Restore the exact original methods in finally.
+  const originalResume = agents.resume
+  const originalCreate = agents.create
+  let setupAcquire = 0
+  let mutationAcquire = 0
+  let phase: 'setup' | 'mutation' = 'setup'
+  const recordAcquire = async (
+    receiver: unknown,
+    original: (this: unknown, ...args: unknown[]) => Promise<unknown>,
+    args: unknown[],
+  ): Promise<unknown> => {
+    if (phase === 'mutation') mutationAcquire += 1
+    const value = await original.apply(receiver, args)
+    if (phase === 'setup') setupAcquire += 1
+    return value
+  }
+  agents.resume = function (this: unknown, ...args: unknown[]) { return recordAcquire(this, originalResume, args) }
+  agents.create = function (this: unknown, ...args: unknown[]) { return recordAcquire(this, originalCreate, args) }
+
   try {
     await waitForInputDelivery(pane)
     // Seed B, then retire it by creating the current A: both are REAL durable
@@ -375,10 +413,12 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
     await waitForTurnEnd(sessionB)
     await submitCommand(pane, '/new')
     await waitForSessionCount(2)
+    assert.ok(setupAcquire > 0, 'the real /new path proves the recorder observes a live Agent acquisition')
     const afterNew = await sessionIds()
     const sessionA = afterNew.find(id => id !== sessionB)!
     await waitFor('the fresh Session owns its live Agent', () =>
       agents.list().some(agent => agent.session.id === sessionA))
+    await waitForInputDelivery(pane)
     await submitCommand(pane, 'seed the current session')
     await waitFor('the second seed turn completes', () => fixture.modelCalls() === 2)
     await waitForTurnEnd(sessionA)
@@ -386,14 +426,24 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
     assert.equal(afterA.length, 2)
     assert.deepEqual(agents.list().map(agent => agent.session.id), [sessionA],
       'A is the single live current owner; B is parked/persisted')
-    const membersBefore = registry.list().map(workspace => [...workspace.sessionIds])
+    const currentAgent = agents.list().find(agent => agent.session.id === sessionA)
+    assert.ok(currentAgent, 'the live current Agent is observable')
+    phase = 'mutation'
+    const workspaceWith = (): { readonly id: string; readonly sessionIds: readonly string[] } | undefined =>
+      registry.list().find(workspace => workspace.sessionIds.includes(sessionB) && workspace.sessionIds.includes(sessionA))
+    const membersBefore = workspaceWith()
+    assert.ok(membersBefore, 'A and B are members of one official Workspace')
+    const memberOrder = [...membersBefore.sessionIds]
+    const membersSnapshot = registry.list().map(workspace => [...workspace.sessionIds])
 
+    const waitForRows = async (): Promise<void> => {
+      await waitFor('both persisted Sessions are listed', () =>
+        [sessionA, sessionB].every(id => listRow(id) !== undefined))
+    }
     const openBrowser = async (): Promise<void> => {
       await submitCommand(pane, '/sessions')
       await waitFor('the production /sessions Browser opens', () => pickerNode(pane, BROWSER) !== undefined)
-      await waitFor('both persisted Sessions are listed', () =>
-        [sessionA, sessionB].every(id => (props(pane).items as Array<{ id?: string }>)
-          .some(item => item.id === `session:${id}`)))
+      await waitForRows()
     }
     const selectRow = async (sessionId: string): Promise<void> => {
       sendSelect(pane, `session:${sessionId}`, pickerNode(pane, BROWSER)!.id)
@@ -412,6 +462,9 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
     }
 
     await openBrowser()
+    assert.ok((props(pane).items as Array<{ id?: string }>).some(item => item.id === `workspace:${membersBefore.id}`),
+      'the Browser paints the one official Workspace identity containing both Sessions')
+    const cutB = await eventCut(sessionB)
     await selectRow(sessionB)
     await openActionsPage()
     assert.ok((props(pane).items as Array<{ id?: string }>).some(item => item.id === 'action:pin'),
@@ -419,14 +472,13 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
     await choose('action:pin')
     await waitFor('the official registry durably pins B', () => registry.pinnedSessionIds.includes(sessionB))
     await waitFor('the accepted root follow repaints B leading with the Pinned badge', () => {
+      const b = listRow(sessionB)
+      const a = listRow(sessionA)
       const items = props(pane).items as Array<Record<string, unknown>>
-      const b = items.find(item => item.id === `session:${sessionB}`)
-      const a = items.find(item => item.id === `session:${sessionA}`)
-      const badges = (b?.badges ?? []) as Array<{ text?: unknown }>
-      return badges.some(badge => badge.text === 'Pinned')
-        && items.indexOf(b!) < items.indexOf(a!)
+      return badgeOf(sessionB).some(badge => badge.text === 'Pinned')
+        && b !== undefined && a !== undefined && items.indexOf(b) < items.indexOf(a)
     })
-    assert.deepEqual(registry.list().map(workspace => [...workspace.sessionIds]), membersBefore,
+    assert.deepEqual(registry.list().map(workspace => [...workspace.sessionIds]), membersSnapshot,
       'pin never changes official membership or folder/session order')
     assert.deepEqual(agents.list().map(agent => agent.session.id), [sessionA],
       'pin acquires no Session writer, owner or navigation')
@@ -446,15 +498,11 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
     // External official writes reach the open Browser through the ONE root
     // follow; the UI does not need a second read or a reopen.
     await registry.pinSession(sessionB)
-    await waitFor('an external official pin repaints B with the badge', () => {
-      const b = (props(pane).items as Array<Record<string, unknown>>).find(item => item.id === `session:${sessionB}`)
-      return ((b?.badges ?? []) as Array<{ text?: unknown }>).some(badge => badge.text === 'Pinned')
-    })
+    await waitFor('an external official pin repaints B with the badge', () =>
+      badgeOf(sessionB).some(badge => badge.text === 'Pinned'))
     await registry.unpinSession(sessionB)
-    await waitFor('an external official unpin retires the badge', () => {
-      const b = (props(pane).items as Array<Record<string, unknown>>).find(item => item.id === `session:${sessionB}`)
-      return !((b?.badges ?? []) as Array<{ text?: unknown }>).some(badge => badge.text === 'Pinned')
-    })
+    await waitFor('an external official unpin retires the badge', () =>
+      !badgeOf(sessionB).some(badge => badge.text === 'Pinned'))
 
     // Archive removes the pin through the official registry, and Unarchive
     // never restores it.
@@ -463,17 +511,34 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
     await registry.archiveSession(sessionB)
     await waitFor('archive clears the pin set', () => registry.pinnedSessionIds.length === 0
       && registry.archivedSessionIds.includes(sessionB))
-    await waitFor('the archived row leaves the default Hide corpus', () =>
-      !(props(pane).items as Array<{ id?: string }>).some(item => item.id === `session:${sessionB}`))
+    await waitFor('the archived row leaves the default Hide corpus', () => listRow(sessionB) === undefined)
     await assert.rejects(registry.pinSession(sessionB), (error: unknown) =>
       (error as { name?: unknown }).name === 'WorkspaceArchivedSessionPinError',
     'the Host archived-pin rejection is the official typed refusal')
     await registry.unarchiveSession(sessionB)
     await waitFor('unarchive restores B without any pin', () =>
       !registry.archivedSessionIds.includes(sessionB) && registry.pinnedSessionIds.length === 0)
+    assert.equal(await eventCut(sessionB), cutB, 'B log/event cut is unchanged across pin/unpin/archive')
+    assert.deepEqual(workspaceWith()?.sessionIds, memberOrder,
+      'all official mutations leave the same Workspace membership and member order')
 
     // The actual Direct current Session still admits Pin even though its
-    // Archive remains capability-limited.
+    // Archive remains capability-limited. Open the Browser through the real
+    // registered /sessions command while a nonempty composer draft is retained;
+    // the command route deliberately does not touch the composer.
+    pane.key('\x1b')
+    await waitFor('the Browser closes before the current-draft segment', () => pickerNode(pane, BROWSER) === undefined)
+    const draft = 'draft that must survive current pin'
+    pane.input.type(draft)
+    await waitFor('the composer retains the nonempty draft', () => composerText(pane)?.includes(draft) === true)
+    const commandDonesBefore = (await readEvents(sessionA)).filter(event => event.type === 'command/done').length
+    await commands.execute(currentAgent, '/sessions', [], new AbortController().signal)
+    await waitFor('the registered /sessions entry opens the Browser with the draft retained', () =>
+      pickerNode(pane, BROWSER) !== undefined)
+    await waitForRows()
+    await waitForAsync('the registered command/run + command/done pair is durable before the pin cut',
+      async () => (await readEvents(sessionA)).filter(event => event.type === 'command/done').length > commandDonesBefore)
+    const cutA = await eventCut(sessionA)
     await selectRow(sessionA)
     await openActionsPage()
     assert.ok((props(pane).items as Array<{ id?: string }>).some(item => item.id === 'action:pin'),
@@ -483,16 +548,39 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
     await choose('action:pin')
     await waitFor('the current Session pins through the official registry', () =>
       registry.pinnedSessionIds.includes(sessionA))
-    assert.deepEqual(agents.list().map(agent => agent.session.id), [sessionA],
-      'pinning the current Session does not acquire a second owner or stop it')
+    assert.equal(agents.list().find(agent => agent.session.id === sessionA), currentAgent,
+      'pinning the current Session keeps the exact same Agent object')
     await selectRow(sessionA)
     await openActionsPage()
     await choose('action:unpin')
     await waitFor('the current Session unpins', () => registry.pinnedSessionIds.length === 0)
+    assert.equal(mutationAcquire, 0, 'pin/unpin/archive never acquire, retain or stop an Agent')
+    assert.equal(await eventCut(sessionA), cutA, 'A log/event cut is unchanged across current pin/unpin')
+    assert.deepEqual(workspaceWith()?.sessionIds, memberOrder,
+      'current pin/unpin leaves the same official Workspace membership and order')
     assert.equal(fixture.modelCalls(), 2, 'the whole pin/unpin/archive round trip dispatched no model work')
     pane.key('\x1b')
     await waitFor('the Browser closes', () => pickerNode(pane, BROWSER) === undefined)
+    await waitFor('the retained draft survives the whole current-pin segment', () =>
+      composerText(pane)?.includes(draft) === true)
+    // A real post-pin turn on the SAME Agent is the positive control that pin
+    // did not stop, replace, acquire or retain it. The draft is genuinely usable
+    // and the event cut above already proved the metadata verbs did not append
+    // a turn.
+    const pinRoundEvents = (await readEvents(sessionA)).length
+    pane.input.type('\r')
+    await waitFor('the retained draft dispatches one real turn on the same current Agent', () =>
+      fixture.modelCalls() === 3)
+    await waitForAsync('the post-pin turn is durable on A', async () => {
+      const events = await readEvents(sessionA)
+      return events.length > pinRoundEvents && events.some(event => event.type === 'turn/end')
+    })
+    assert.equal(mutationAcquire, 0, 'the post-pin turn reuses the Agent without any acquire/stop')
+    assert.deepEqual(agents.list().map(agent => agent.session.id), [sessionA],
+      'the post-pin turn leaves the same single live current Agent')
   } finally {
+    agents.resume = originalResume
+    agents.create = originalCreate
     await fixture.settle()
   }
 })
