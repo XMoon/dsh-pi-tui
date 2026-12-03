@@ -78,6 +78,10 @@ import {
   PI_TUI_HISTORY_SEARCH_READ_TEXT,
   PI_TUI_HISTORY_SEARCH_SESSION_RECALL,
 } from './pi-tui-history-search-contract.ts'
+import {
+  PI_TUI_NATIVE_HOLD_MCP,
+  PI_TUI_NATIVE_HOLD_SYSTEM_PROMPT,
+} from './pi-tui-native-contributions-contract.ts'
 
 /** The npm package that owns every private Remote invocation here. A test
  *  guards that it equals each contract module's own package constant. */
@@ -117,6 +121,8 @@ export const PI_TUI_HOST_CONTRIBUTION: TypertContribution = {
     PI_TUI_HISTORY_SEARCH_READ_TEXT,
     PI_TUI_HISTORY_SEARCH_SESSION_RECALL,
     PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL,
+    PI_TUI_NATIVE_HOLD_SYSTEM_PROMPT,
+    PI_TUI_NATIVE_HOLD_MCP,
   ],
 }
 
@@ -151,5 +157,7 @@ export const PI_TUI_CLIENT_CONTRIBUTION: TypertRemoteContribution = {
     PI_TUI_HISTORY_SEARCH_READ_TEXT,
     PI_TUI_HISTORY_SEARCH_SESSION_RECALL,
     PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL,
+    PI_TUI_NATIVE_HOLD_SYSTEM_PROMPT,
+    PI_TUI_NATIVE_HOLD_MCP,
   ],
 }

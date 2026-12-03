@@ -444,6 +444,11 @@ const REMOTE_BRANCH_SUBSCRIPTIONS: ReadonlyArray<readonly [string, string]> = [
   ['agent/created', 'src/app/host/features/agent-prompt.ts'],
   ['agent/disposed', 'src/app/host/features/agent-prompt.ts'],
   ['session/event', 'src/app/host/features/agent-prompt.ts'],
+  // PR4: the private native-contributions facade ends an opt-in hold on the
+  // exact Agent terminal event; the Host entry owner re-checks a disposed
+  // Agent's scoped-MCP retirement through the same official global event.
+  ['agent/disposed', 'src/app/host/features/native-contributions.ts'],
+  ['agent/disposed', 'src/app/remote-process/local-host-entry.ts'],
   // The private Host accepted-input history search observes the official
   // durable lifecycle planes ONCE: the event stream fills its bounded live
   // buffer, `session/created` registers a new live id and `session/disposed`

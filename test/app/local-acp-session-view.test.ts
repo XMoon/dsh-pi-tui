@@ -62,6 +62,7 @@ import {
 } from '../../src/app/remote-process/local-acp-commands.ts'
 import { AcpModelError, type AcpModelCurrentness, type AcpModelOptionRequest } from '../../src/app/remote-process/local-acp-model-selection.ts'
 import { AcpScopedMcpError, type AcpScopedMcpCurrentness, type AcpScopedMcpLease } from '../../src/app/remote-process/local-acp-scoped-mcp.ts'
+import type { ScopedMcpReservation } from '../../src/app/remote-process/local-scoped-contributions.ts'
 import type {
   AcpHistoryHeader,
   AcpNegotiatedCapabilities,
@@ -89,6 +90,28 @@ function makeAgent(id: string, cwd: string): AgentLike {
 /** One test-only lease handle; the View never inspects its Fiber internals. */
 function makeScopedLease(agent: LiveAgentViewIdentity, session: object, serverName = 's1'): AcpScopedMcpLease {
   return { agent: agent as never, session, serverNames: [serverName], fibers: [] }
+}
+
+/** The shared-owner reservation seam a fake Host access exposes to the View. */
+interface FakeScopedReservation extends ScopedMcpReservation {
+  readonly lease: AcpScopedMcpLease
+}
+
+/**
+ * Build the exact reservation surface the View consumes: mount settlement,
+ * synchronous retirement intent and the real confirmed terminal.
+ */
+function makeScopedReservation(lease: AcpScopedMcpLease, options: {
+  readonly ready?: Promise<void>
+  readonly retired?: Promise<void>
+  readonly onRetire?: () => void
+} = {}): FakeScopedReservation {
+  return {
+    lease,
+    ready: options.ready ?? Promise.resolve(),
+    retired: options.retired ?? Promise.resolve(),
+    retire: () => { options.onRetire?.() },
+  }
 }
 
 interface Deferred<T> {
@@ -153,17 +176,20 @@ class FakeAccess implements HostAcpSessionAccess {
     }
 
   readonly mountScopedMcpCalls: Array<{ readonly sessionId: string; readonly servers: readonly unknown[] }> = []
-  readonly retireScopedMcpCalls: AcpScopedMcpLease[] = []
+  readonly retireScopedMcpCalls: FakeScopedReservation[] = []
   mountScopedMcpImpl: (
     agent: LiveAgentViewIdentity,
     session: object,
     servers: readonly unknown[],
     stillCurrent: () => AcpScopedMcpCurrentness,
     signal?: AbortSignal,
-  ) => Promise<AcpScopedMcpLease | undefined> = async () => {
-    throw new Error('mountScopedMcp is not configured for this test')
+  ) => ScopedMcpReservation = () => {
+    throw new Error('reserveScopedMcp is not configured for this test')
   }
-  retireScopedMcpImpl: (lease: AcpScopedMcpLease) => Promise<void> = async () => {}
+  retireScopedMcpImpl: (reservation: FakeScopedReservation) => Promise<void> = async reservation => {
+    reservation.retire()
+    await reservation.retired
+  }
 
   private readonly agents = new Map<string, AgentLike>()
 
@@ -195,26 +221,20 @@ class FakeAccess implements HostAcpSessionAccess {
     return this.agents.get(sessionId)?.session
   }
 
-  async mountScopedMcp(
+  reserveScopedMcp(
     agent: LiveAgentViewIdentity,
     session: object,
     servers: readonly unknown[],
     stillCurrent: () => AcpScopedMcpCurrentness,
     signal?: AbortSignal,
-  ): Promise<AcpScopedMcpLease | undefined> {
+  ): ScopedMcpReservation {
     this.mountScopedMcpCalls.push({ sessionId: agent.id, servers })
-    return await this.mountScopedMcpImpl(agent, session, servers, stillCurrent, signal)
+    return this.mountScopedMcpImpl(agent, session, servers, stillCurrent, signal)
   }
 
-  async requestRetireScopedMcp(lease: AcpScopedMcpLease): Promise<void> {
-    this.retireScopedMcpCalls.push(lease)
-    const active = lease.retirePromise ??= this.retireScopedMcpImpl(lease)
-    try {
-      return await active
-    } catch (error) {
-      if (lease.retirePromise === active) lease.retirePromise = undefined
-      throw error
-    }
+  async requestRetireScopedMcp(reservation: ScopedMcpReservation): Promise<void> {
+    this.retireScopedMcpCalls.push(reservation as FakeScopedReservation)
+    await this.retireScopedMcpImpl(reservation as FakeScopedReservation)
   }
 
   readonly stageCalls: Array<{ readonly agent: LiveAgentViewIdentity; readonly session: object; readonly data: string; readonly name?: string }> = []
@@ -1090,9 +1110,8 @@ test('a failed append after a real MCP mount keeps the exact lease fence until i
     return { kind: 'created', sessionId: 'S47' }
   }
   const lease = makeScopedLease(agent, agent.session)
-  access.mountScopedMcpImpl = async () => lease
   const retired = deferred<void>()
-  access.retireScopedMcpImpl = async () => await retired.promise
+  access.mountScopedMcpImpl = () => makeScopedReservation(lease, { retired: retired.promise })
   access.registerSystemPromptAppendImpl = () => {
     throw new AcpSystemPromptAppendError('registration-failed', 'injected append registration failure')
   }
@@ -1111,7 +1130,7 @@ test('a failed append after a real MCP mount keeps the exact lease fence until i
   )
   assert.equal(access.mountScopedMcpCalls.length, 1)
   assert.equal(access.retireScopedMcpCalls.length, 1, 'the real lease is retired through its official terminal')
-  assert.equal(access.retireScopedMcpCalls[0], lease)
+  assert.equal(access.retireScopedMcpCalls[0]?.lease, lease)
   assert.equal(registry.claimCount(), 1, 'the exact MCP lease keeps the failed attach fenced')
   assert.equal(registry.phaseOf(conn), 'idle')
   retired.resolve()
@@ -1985,7 +2004,7 @@ function promptView(sessionId = 'P1', options: { readonly mcp?: boolean; readonl
   const mcpServers = options.mcp === true
     ? [{ name: 's1', command: '/bin/true', args: [], env: [] }]
     : []
-  if (options.mcp === true) access.mountScopedMcpImpl = async (_agent, session) => makeScopedLease(agent, session)
+  if (options.mcp === true) access.mountScopedMcpImpl = (_agent, session) => makeScopedReservation(makeScopedLease(agent, session))
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   registry.bindAccess(access)
   const conn = registry.createConnection()
@@ -5606,7 +5625,7 @@ test('a physical release keeps the policy claim fenced until the original write 
   assert.equal(registry.claimCount(), 0)
 })
 
-test('session/new mounts one scoped MCP lease before attached and close releases the claim only after retirement', async () => {
+test('session/new holds one scoped MCP reservation before attached and close releases the claim only after its terminal', async () => {
   const access = new FakeAccess()
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   const conn = registry.createConnection()
@@ -5615,8 +5634,7 @@ test('session/new mounts one scoped MCP lease before attached and close releases
   access.createSessionImpl = async () => ({ kind: 'created', sessionId: agent.id })
   const retire = deferred<void>()
   const lease = makeScopedLease(agent, agent.session)
-  access.mountScopedMcpImpl = async () => lease
-  access.retireScopedMcpImpl = async () => await retire.promise
+  access.mountScopedMcpImpl = () => makeScopedReservation(lease, { retired: retire.promise })
 
   assert.deepEqual(await registry.newSession(conn, access, { cwd: '/work/mcp', mcpServers: [{ name: 's1', command: '/bin/true', args: [], env: [] }] }), { sessionId: agent.id })
   assert.equal(access.mountScopedMcpCalls.length, 1)
@@ -5624,21 +5642,24 @@ test('session/new mounts one scoped MCP lease before attached and close releases
 
   assert.deepEqual(await registry.closeSession(conn, access, agent.id), {})
   assert.equal(access.retireScopedMcpCalls.length, 1)
-  assert.equal(registry.claimCount(), 1, 'the claim stays fenced while the exact lease is retiring')
+  assert.equal(registry.claimCount(), 1, 'the claim stays fenced while the exact reservation is retiring')
   retire.resolve()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(registry.claimCount(), 0)
   assert.equal(registry.phaseOf(conn), 'idle')
 })
 
-test('session/new returns the authoritative created session id when its MCP mount fails after the Host create', async () => {
+test('session/new returns the authoritative created session id when its MCP reservation fails after the Host create', async () => {
   const access = new FakeAccess()
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   const conn = registry.createConnection()
   const agent = makeAgent('mcp-fail', '/work/mcp')
   access.seed(agent)
   access.createSessionImpl = async () => ({ kind: 'created', sessionId: agent.id })
-  access.mountScopedMcpImpl = async () => { throw new AcpScopedMcpError('START_FAILED', 'start failed') }
+  const lease = makeScopedLease(agent, agent.session)
+  access.mountScopedMcpImpl = () => makeScopedReservation(lease, {
+    ready: Promise.reject(new AcpScopedMcpError('START_FAILED', 'start failed')),
+  })
 
   await assert.rejects(
     registry.newSession(conn, access, { cwd: '/work/mcp', mcpServers: [{ name: 's1', command: '/bin/true', args: [], env: [] }] }),
@@ -5647,11 +5668,12 @@ test('session/new returns the authoritative created session id when its MCP moun
       && error.data.sessionId === agent.id,
   )
   assert.equal(access.createSessionCalls.length, 1, 'a failed mount never retries the Host create')
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(registry.claimCount(), 0)
   assert.equal(registry.phaseOf(conn), 'idle')
 })
 
-test('a busy MCP mount refuses session/resume without attaching, and the later retry succeeds on the same Agent', async () => {
+test('a busy MCP reservation refuses session/resume without attaching, and the later retry succeeds on the same Agent', async () => {
   const access = new FakeAccess()
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   const conn = registry.createConnection()
@@ -5659,10 +5681,10 @@ test('a busy MCP mount refuses session/resume without attaching, and the later r
   access.seed(agent)
   const lease = makeScopedLease(agent, agent.session)
   let attempt = 0
-  access.mountScopedMcpImpl = async () => {
+  access.mountScopedMcpImpl = () => {
     attempt += 1
     if (attempt === 1) throw new AcpScopedMcpError('AGENT_BUSY', 'busy')
-    return lease
+    return makeScopedReservation(lease)
   }
 
   await assert.rejects(
@@ -5677,53 +5699,67 @@ test('a busy MCP mount refuses session/resume without attaching, and the later r
   assert.equal(registry.phaseOf(conn), 'attached')
 })
 
-test('a close during a pending MCP mount keeps the reservation and retires the late lease instead of attaching it', async () => {
+test('a close during a pending MCP reservation keeps the claim and retires the same reservation instead of attaching it', async () => {
   const access = new FakeAccess()
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   const conn = registry.createConnection()
   const agent = makeAgent('mcp-close-pending', '/work/mcp')
   access.seed(agent)
   access.createSessionImpl = async () => ({ kind: 'created', sessionId: agent.id })
-  const mounted = deferred<AcpScopedMcpLease>()
-  const retire = deferred<void>()
+  const ready = deferred<void>()
+  const retired = deferred<void>()
   const lease = makeScopedLease(agent, agent.session)
-  access.mountScopedMcpImpl = async () => await mounted.promise
-  access.retireScopedMcpImpl = async () => await retire.promise
+  access.mountScopedMcpImpl = (_agent, _session, _servers, _stillCurrent, signal) => {
+    const reservation = makeScopedReservation(lease, {
+      ready: ready.promise,
+      retired: retired.promise,
+      onRetire: () => { ready.reject(new AcpScopedMcpError('STALE', 'the shared reservation was retired during mount')) },
+    })
+    // The real shared owner latches retirement from the caller/close abort.
+    signal?.addEventListener('abort', () => reservation.retire(), { once: true })
+    return reservation
+  }
 
   const attaching = registry.newSession(conn, access, { cwd: '/work/mcp', mcpServers: [{ name: 's1', command: '/bin/true', args: [], env: [] }] })
   while (access.mountScopedMcpCalls.length === 0) await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(await registry.closeSession(conn, access, agent.id), {})
-  mounted.resolve(lease)
   await assert.rejects(attaching, (error: unknown) => error instanceof LocalAcpViewError && error.code === 'LOCAL_ACP_MCP_STALE')
   assert.equal(access.retireScopedMcpCalls.length, 1)
   assert.equal(registry.claimCount(), 1)
-  retire.resolve()
+  retired.resolve()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(registry.claimCount(), 0)
 })
 
-test('a physical disconnect during a pending MCP mount retires the late lease and never resurrects the closed view', async () => {
+test('a physical disconnect during a pending MCP reservation retires the same reservation and never resurrects the closed view', async () => {
   const access = new FakeAccess()
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   const conn = registry.createConnection()
   const agent = makeAgent('mcp-eof', '/work/mcp')
   access.seed(agent)
   access.createSessionImpl = async () => ({ kind: 'created', sessionId: agent.id })
-  const mounted = deferred<AcpScopedMcpLease>()
-  const retire = deferred<void>()
+  const ready = deferred<void>()
+  const retired = deferred<void>()
   const lease = makeScopedLease(agent, agent.session)
-  access.mountScopedMcpImpl = async () => await mounted.promise
-  access.retireScopedMcpImpl = async () => await retire.promise
+  access.mountScopedMcpImpl = (_agent, _session, _servers, _stillCurrent, signal) => {
+    const reservation = makeScopedReservation(lease, {
+      ready: ready.promise,
+      retired: retired.promise,
+      onRetire: () => { ready.reject(new AcpScopedMcpError('STALE', 'the shared reservation was retired during mount')) },
+    })
+    // The real shared owner latches retirement from the caller/close abort.
+    signal?.addEventListener('abort', () => reservation.retire(), { once: true })
+    return reservation
+  }
 
   const attaching = registry.newSession(conn, access, { cwd: '/work/mcp', mcpServers: [{ name: 's1', command: '/bin/true', args: [], env: [] }] })
   while (access.mountScopedMcpCalls.length === 0) await new Promise(resolve => setImmediate(resolve))
   registry.releaseConnection(conn, access)
-  mounted.resolve(lease)
   await assert.rejects(attaching, (error: unknown) => error instanceof LocalAcpViewError && error.code === 'LOCAL_ACP_MCP_STALE')
   assert.equal(registry.phaseOf(conn), 'closed')
   assert.equal(access.retireScopedMcpCalls.length, 1)
   assert.equal(registry.claimCount(), 1)
-  retire.resolve()
+  retired.resolve()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(registry.claimCount(), 0)
 })
@@ -5737,10 +5773,7 @@ test('an unconfirmed MCP cleanup keeps the exact claim fenced so a second connec
   access.seed(agent)
   access.createSessionImpl = async () => ({ kind: 'created', sessionId: agent.id })
   const lease = makeScopedLease(agent, agent.session)
-  access.mountScopedMcpImpl = async () => lease
-  access.retireScopedMcpImpl = async () => {
-    throw new AcpScopedMcpError('CLEANUP_UNCONFIRMED', 'cleanup unconfirmed', lease)
-  }
+  access.mountScopedMcpImpl = () => makeScopedReservation(lease, { retired: new Promise<void>(() => {}) })
 
   await registry.newSession(first, access, { cwd: '/work/mcp', mcpServers: [{ name: 's1', command: '/bin/true', args: [], env: [] }] })
   assert.deepEqual(await registry.closeSession(first, access, agent.id), {})
@@ -5752,7 +5785,7 @@ test('an unconfirmed MCP cleanup keeps the exact claim fenced so a second connec
   )
 })
 
-test('an unconfirmed MCP retirement is retried on a later real terminal instead of fencing the Session forever', async () => {
+test('an unconfirmed MCP retirement keeps the claim fenced until the shared owner confirms its real terminal', async () => {
   const access = new FakeAccess()
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   registry.bindAccess(access)
@@ -5761,23 +5794,17 @@ test('an unconfirmed MCP retirement is retried on a later real terminal instead 
   access.seed(agent)
   access.createSessionImpl = async () => ({ kind: 'created', sessionId: agent.id })
   const lease = makeScopedLease(agent, agent.session)
-  access.mountScopedMcpImpl = async () => lease
-  let attempts = 0
-  access.retireScopedMcpImpl = async () => {
-    attempts += 1
-    if (attempts === 1) throw new AcpScopedMcpError('CLEANUP_UNCONFIRMED', 'cleanup unconfirmed', lease)
-  }
+  const retire = deferred<void>()
+  access.mountScopedMcpImpl = () => makeScopedReservation(lease, { retired: retire.promise })
 
   await registry.newSession(conn, access, { cwd: '/work/mcp', mcpServers: [{ name: 's1', command: '/bin/true', args: [], env: [] }] })
   assert.deepEqual(await registry.closeSession(conn, access, agent.id), {})
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(attempts, 1)
-  assert.equal(registry.claimCount(), 1, 'the failed attempt keeps the exact claim fenced')
-  // The Agent disposal is a new real terminal fact; the same lease must be
-  // retried instead of accepting the rejected retirePromise as final.
-  registry.onAgentDisposed(agent)
+  assert.equal(registry.claimCount(), 1, 'the unconfirmed cleanup keeps the exact claim fenced')
+  // The shared Host-entry owner performs the later authoritative recheck; the
+  // View only releases the claim when that confirmed terminal arrives.
+  retire.resolve()
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(attempts, 2)
   assert.equal(registry.claimCount(), 0)
 })
 
@@ -5794,7 +5821,7 @@ test('an Agent disposal releases an attached claim with no other obligation', as
   assert.equal(registry.phaseOf(conn), 'idle', 'only the disposed View slot becomes idle')
 })
 
-test('an Agent disposal releases an attached claim after its MCP lease retires', async () => {
+test('an Agent disposal releases an attached claim after its MCP reservation retires', async () => {
   const access = new FakeAccess()
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   registry.bindAccess(access)
@@ -5803,8 +5830,7 @@ test('an Agent disposal releases an attached claim after its MCP lease retires',
   access.seed(agent)
   access.createSessionImpl = async () => ({ kind: 'created', sessionId: agent.id })
   const lease = makeScopedLease(agent, agent.session)
-  access.mountScopedMcpImpl = async () => lease
-  access.retireScopedMcpImpl = async () => {}
+  access.mountScopedMcpImpl = () => makeScopedReservation(lease)
 
   await registry.newSession(conn, access, { cwd: '/work/mcp', mcpServers: [{ name: 's1', command: '/bin/true', args: [], env: [] }] })
   assert.equal(registry.phaseOf(conn), 'attached')
@@ -8549,11 +8575,12 @@ test('a failed command result notification is OUTPUT_FAILED, never a business ca
 test('Close during a held command never retires the scoped MCP lease before the original Promise', async () => {
   const view = projectionView('CMD6', { mcpServers: [{ name: 's1', command: '/bin/true', args: [], env: [] }] })
   view.access.readCommandCatalogImpl = () => commandCatalog(['feedback'])
-  view.access.mountScopedMcpImpl = async (agent, session) => makeScopedLease(agent, session)
+  view.access.mountScopedMcpImpl = (agent, session) => makeScopedReservation(makeScopedLease(agent, session))
   const retireCalls: string[] = []
   const retire = deferred<void>()
-  view.access.retireScopedMcpImpl = async lease => {
-    retireCalls.push(lease.serverNames.join(','))
+  view.access.retireScopedMcpImpl = async reservation => {
+    retireCalls.push(reservation.lease.serverNames.join(','))
+    reservation.retire()
     await retire.promise
   }
   const entered = deferred<void>()
@@ -9686,7 +9713,7 @@ test('a claim still fenced by an MCP retirement answers the retryable busy class
   const view = promptView('RE9', { mcp: true })
   await view.attach()
   const retireGate = deferred<void>()
-  view.access.retireScopedMcpImpl = async () => { await retireGate.promise }
+  view.access.retireScopedMcpImpl = async reservation => { reservation.retire(); await retireGate.promise }
   assert.deepEqual(await view.registry.closeSession(view.conn, view.access, 'RE9'), {})
   assert.equal(view.registry.claimCount(), 1, 'the fenced claim is retained until its exact Host terminal')
   await assert.rejects(

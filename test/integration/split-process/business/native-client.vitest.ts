@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -17,6 +17,7 @@ import {
   type SplitProcessScene,
   type SessionEvent,
 } from '../../../support/split-process-fixture.ts'
+import { AcpRawPeer } from '../../../support/split-acp-client.ts'
 import type {
   NativeAttachOptions,
   NativeCancellableReadResult,
@@ -31,6 +32,7 @@ import type {
   NativeJobChunk,
   NativeJobFollowFrame,
   NativeModelSelection,
+  NativeOpenResult,
   NativePermissionSelection,
   NativePlanProjection,
   NativePromptResult,
@@ -46,6 +48,7 @@ import type {
   NativeSessionSummary,
   NativeSessionView,
   NativeSessionWaitResult,
+  NativeScopedMcpServer,
   NativeSubagentModelSettings,
   NativeSubagentSnapshot,
   NativeWorkspaceRoster,
@@ -7862,5 +7865,810 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       evidence.status = 'PASS'
       save()
     }
+  }
+})
+
+
+// ---------------------------------------------------------------------------
+// PR4 scoped contributions (S/M): real installed Host + Native Client.
+// The four aggregate cases above remain the accepted native regressions; each
+// case below owns ONE complete scoped-contribution lifecycle.
+// ---------------------------------------------------------------------------
+
+const PR4_TIMEOUT_MS = 900_000
+const PR4_S_A_MARKER = 'NATIVE_S_A_MARKER'
+const PR4_S_B_MARKER = 'NATIVE_S_B_MARKER'
+const PR4_S_LITERAL = 'NATIVE_S_LITERAL_MARKER'
+const PR4_B1_SERVER_TAG = 'b1scope'
+
+/** Restore the process environment after ONE Scene-owned Native test. */
+function preserveNativeEnvironment(): () => void {
+  const saved = {
+    HOME: process.env.HOME,
+    DSH_HOME: process.env.DSH_HOME,
+    SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
+  }
+  return () => {
+    if (saved.HOME === undefined) delete process.env.HOME
+    else process.env.HOME = saved.HOME
+    if (saved.DSH_HOME === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = saved.DSH_HOME
+    if (saved.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
+    else process.env.SPLIT_PROCESS_DSH_ANCHOR = saved.SPLIT_PROCESS_DSH_ANCHOR
+  }
+}
+
+async function loadInstalledNative(
+  scene: SplitProcessScene,
+): Promise<{ readonly attach: (options: NativeAttachOptions) => Promise<NativeClient>; readonly entry: string }> {
+  process.env.HOME = scene.installation.base.env.HOME
+  process.env.DSH_HOME = scene.installation.dshHome
+  process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
+  const entry = join(scene.installation.profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'native-client.mjs')
+  expect(existsSync(entry), `installed Native entry is absent: ${entry}`).toBe(true)
+  const module = await import(pathToFileURL(entry).href) as {
+    attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
+  }
+  return { attach: module.attachNativeClient, entry }
+}
+
+async function startPr4B1Host(scene: SplitProcessScene): Promise<SplitProcessHostHandle> {
+  return await scene.startHost({ scenario: 'acp-scoped-mcp-b1' })
+}
+
+async function attachInstalled(
+  scene: SplitProcessScene,
+  host: SplitProcessHostHandle,
+  attach: (options: NativeAttachOptions) => Promise<NativeClient>,
+): Promise<NativeClient> {
+  return await attach({
+    dshAnchor: scene.installation.anchor,
+    profile: 'pi-tui',
+    expectedScopeId: scene.scope.scopeId,
+    expectedInstanceId: host.ready.localHost.instanceId,
+  })
+}
+
+async function createPr4WorkspaceSession(
+  scene: SplitProcessScene,
+  client: NativeClient,
+  label: string,
+): Promise<{ readonly sessionId: string; readonly cwd: string; readonly workspaceId: string }> {
+  const cwd = join(scene.workDir, `pr4-workspace-${label}`)
+  mkdirSync(cwd, { recursive: true, mode: 0o700 })
+  const workspace = committed(await client.createWorkspace(cwd), `${label}: createWorkspace`)
+  const created = committed(
+    await client.createSession({ workspaceId: workspace.workspace.workspaceId, agentPreset: 'standard' }),
+    `${label}: createSession`,
+  )
+  return { sessionId: created.sessionId, cwd, workspaceId: workspace.workspace.workspaceId }
+}
+
+async function waitB1ModelRecord(
+  host: SplitProcessHostHandle,
+  sessionId: string,
+  marker: string,
+  nonce: string,
+  label: string,
+): Promise<Record<string, any>> {
+  return await fixtureHelpers.waitForC1WorkEvent(
+    host.workloadRoot!,
+    event => event.kind === 'b1-model-tools'
+      && event.sessionId === sessionId
+      && event.marker === marker
+      && event.nonce === nonce,
+    label,
+    180_000,
+  )
+}
+
+async function promptAndSettle(
+  scene: SplitProcessScene,
+  sessionId: string,
+  session: NativeSession,
+  text: string,
+  label: string,
+): Promise<string> {
+  const request = accepted(await session.prompt({ content: [{ type: 'text', text }] }), `${label}: prompt accepted`)
+  await waitForPromptTerminal(scene, sessionId, request.requestId, `${label}: prompt terminal`)
+  return request.requestId
+}
+
+function readJsonLines(path: string): Record<string, any>[] {
+  if (!existsSync(path)) return []
+  return readFileSync(path, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, any>)
+}
+
+async function b1Control(
+  host: SplitProcessHostHandle,
+  action: string,
+  fields: Record<string, unknown> = {},
+): Promise<Record<string, any>> {
+  const controlPath = join(host.workloadRoot!, 'b1-control.json')
+  const actionId = `pr4-b1-${randomUUID()}`
+  const temporary = `${controlPath}.tmp-${actionId}`
+  writeFileSync(temporary, JSON.stringify({ actionId, action, ...fields }), { mode: 0o600 })
+  renameSync(temporary, controlPath)
+  return await fixtureHelpers.waitForC1WorkEvent(
+    host.workloadRoot!,
+    event => event.kind === 'b1-fact' && event.actionId === actionId,
+    `B1 control ${action}`,
+    180_000,
+  )
+}
+
+function b1ServerDeclaration(
+  host: SplitProcessHostHandle,
+  name: string,
+  nonce: string,
+  proofPath: string,
+  extraEnv: readonly { readonly name: string; readonly value: string }[] = [],
+): NativeScopedMcpServer {
+  expect(host.scopedMcpServerPath, 'the B1 Host exposes the real scoped MCP stdio server path').toBeTruthy()
+  return {
+    name,
+    command: process.execPath,
+    args: [host.scopedMcpServerPath!],
+    env: [
+      { name: 'B0_FIXTURE_PROOF', value: proofPath },
+      { name: 'B0_SERVER_TAG', value: name },
+      { name: 'B0_RUN_NONCE', value: nonce },
+      ...extraEnv,
+    ],
+  }
+}
+
+async function waitForDurableToolResult(
+  scene: SplitProcessScene,
+  sessionId: string,
+  toolName: string,
+  nonce: string,
+): Promise<readonly SessionEvent[]> {
+  return await waitFor(`durable ${toolName} result`, () => scene.sessionEvents(sessionId) ?? [], events => {
+    const call = events.find(event => event.type === 'tool/call'
+      && (event.data as Record<string, any>)?.name === toolName
+      && JSON.stringify((event.data as Record<string, any>)?.arguments ?? '').includes(nonce))
+    if (call === undefined) return false
+    const callId = (call.data as Record<string, any>)?.id
+    return events.some(event => event.type === 'tool/result'
+      && (event.data as Record<string, any>)?.callId === callId)
+  })
+}
+
+test('PR4 scoped S reaches only the exact Agent, conflicts with ACP by the official section and is reacquirable after close', { timeout: PR4_TIMEOUT_MS }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  const clients: NativeClient[] = []
+  let peer: AcpRawPeer | undefined
+  let qualification: Awaited<ReturnType<SplitProcessScene['startQualificationClients']>>[number] | undefined
+  let primary: unknown
+  try {
+    const { attach } = await loadInstalledNative(scene)
+    const host = await startPr4B1Host(scene)
+    const client = await attachInstalled(scene, host, attach)
+    clients.push(client)
+    const a = await createPr4WorkspaceSession(scene, client, 'c1-a')
+    const b = await createPr4WorkspaceSession(scene, client, 'c1-b')
+    const sHandle = ok(await client.openSession(a.sessionId, {
+      systemPromptAppend: `${PR4_S_A_MARKER} ${PR4_S_LITERAL}`,
+    }), 'A: opt-in S open')
+    const sibling = ok(await client.openSession(a.sessionId), 'A: ordinary sibling open')
+    const bHandle = ok(await client.openSession(b.sessionId), 'B: ordinary open')
+
+    const aNonce = `pr4c1a-${randomUUID().slice(0, 8)}`
+    const bNonce = `pr4c1b-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, sHandle, `B1_PLAIN_A ${aNonce}`, 'A: S prompt')
+    await promptAndSettle(scene, b.sessionId, bHandle, `B1_PLAIN_A ${bNonce}`, 'B: plain prompt')
+    const aFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', aNonce, 'A: S model facts')
+    const bFacts = await waitB1ModelRecord(host, b.sessionId, 'B1_PLAIN_A', bNonce, 'B: plain model facts')
+    expect(aFacts.nativeSystemPrompt?.markers?.a, 'the exact A Agent receives ONE S append').toBe(1)
+    expect(aFacts.nativeSystemPrompt?.literalPreserved, 'literal append bytes are preserved').toBe(true)
+    expect(bFacts.nativeSystemPrompt?.markers, 'another Agent receives no append').toEqual({ a: 0, b: 0 })
+
+    // Enable the real local ACP front door and prove the official same-section
+    // conflict: another ingress cannot obtain a second S append on the SAME Agent.
+    qualification = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
+    expect(await scene.acpAccess(qualification, true), 'enable the ACP listener').toMatchObject({ ok: true, status: 'enabled' })
+    peer = new AcpRawPeer(await scene.openAcpRaw(host))
+    const initialized = await peer.initialize()
+    expect(initialized.result?.protocolVersion, 'ACP initialize').toBe(1)
+    const conflict = await peer.request('session/resume', {
+      sessionId: a.sessionId,
+      cwd: a.cwd,
+      systemPrompt: { mode: 'append', content: [{ type: 'text', text: PR4_S_B_MARKER }] },
+    })
+    expect(conflict.result, 'the same-section ACP append must not attach').toBeUndefined()
+    expect(conflict.error?.data?.sessionId, 'the refusal preserves the requested Session id').toBe(a.sessionId)
+    expect(conflict.error?.data?.code, 'the conflict uses the stable ACP View classification').toBe('LOCAL_ACP_VIEW_HOST_ERROR')
+    expect(conflict.error?.data?.reason, 'the official same-section registration failed').toBe('system-prompt-registration-failed')
+    // A plain ACP resume on the same Session succeeds and leaves the Native S
+    // contribution intact (different kind / no append request).
+    const plainResume = await peer.request('session/resume', { sessionId: a.sessionId, cwd: a.cwd })
+    expect(plainResume.error, 'ordinary ACP resume must attach').toBeUndefined()
+    expect(plainResume.result, 'ordinary ACP resume answers the attached config cut').toBeTypeOf('object')
+    const closed = await peer.request('session/close', { sessionId: a.sessionId })
+    expect(closed.error, 'ACP close must settle').toBeUndefined()
+
+    // Explicit close retires the Native S; a fresh Native S on the same Agent
+    // succeeds and the retired marker never reappears.
+    await sHandle.close()
+    const reacquired = ok(await client.openSession(a.sessionId, { systemPromptAppend: PR4_S_B_MARKER }), 'A: reacquire S')
+    const reNonce = `pr4c1c-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, reacquired, `B1_PLAIN_A ${reNonce}`, 'A: reacquired S prompt')
+    const reFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', reNonce, 'A: reacquired model facts')
+    expect(reFacts.nativeSystemPrompt?.markers, 'the retired append is gone and only the successor is present').toEqual({ a: 0, b: 1 })
+    // The ordinary sibling handle is still live on the same Session.
+    const siblingNonce = `pr4c1d-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, sibling, `B1_PLAIN_A ${siblingNonce}`, 'A: sibling prompt')
+    expect((await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', siblingNonce, 'A: sibling model facts'))
+      .nativeSystemPrompt?.markers?.b, 'the sibling handle sees the shared Agent contribution').toBe(1)
+    primary = { sessionId: a.sessionId, siblingSessionId: b.sessionId }
+    await reacquired.close()
+    await sibling.close()
+    await bHandle.close()
+    await client.close()
+  } finally {
+    try { await peer?.close() } catch { /* carrier already gone */ }
+    for (const client of clients.reverse()) {
+      try { await client.close() } catch { /* already closed */ }
+    }
+    if (qualification !== undefined) {
+      try { await scene.signalEntry(qualification, 'SIGTERM') } catch { /* already gone */ }
+      try { await scene.finishEntry(qualification) } catch { /* already gone */ }
+    }
+    restoreEnv()
+    await scene.dispose()
+  }
+  expect(primary).toMatchObject({ sessionId: expect.any(String) })
+})
+
+test('PR4 scoped M coexists with ACP S, survives the S owner close and retires before a successor', { timeout: PR4_TIMEOUT_MS }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  const clients: NativeClient[] = []
+  let acp: AcpRawPeer | undefined
+  let qualification: Awaited<ReturnType<SplitProcessScene['startQualificationClients']>>[number] | undefined
+  let primary: unknown
+  try {
+    const { attach } = await loadInstalledNative(scene)
+    const host = await startPr4B1Host(scene)
+    const client = await attachInstalled(scene, host, attach)
+    clients.push(client)
+    const a = await createPr4WorkspaceSession(scene, client, 'c2-a')
+    const b = await createPr4WorkspaceSession(scene, client, 'c2-b')
+    const bHandle = ok(await client.openSession(b.sessionId), 'B: ordinary open')
+
+    // The real local ACP View holds S on A; the Native Client holds M.
+    qualification = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
+    expect(await scene.acpAccess(qualification, true), 'enable the ACP listener').toMatchObject({ ok: true, status: 'enabled' })
+    acp = new AcpRawPeer(await scene.openAcpRaw(host))
+    await acp.initialize()
+    const acpS = await acp.request('session/resume', {
+      sessionId: a.sessionId,
+      cwd: a.cwd,
+      systemPrompt: { mode: 'append', content: [{ type: 'text', text: PR4_S_B_MARKER }] },
+    })
+    expect(acpS.error, 'the ACP S View attaches').toBeUndefined()
+
+    const nativeNonce = `pr4c2a-${randomUUID().slice(0, 8)}`
+    const nativeProof = join(host.workloadRoot!, 'b1-native-server.jsonl')
+    const mHandle = ok(await client.openSession(a.sessionId, {
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', nativeNonce, nativeProof)],
+    }), 'A: Native M open')
+
+    const echoNonce = `pr4c2-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, mHandle, `B1_ECHO_A ${echoNonce}`, 'A: Native M echo')
+    const echoFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', echoNonce, 'A: MCP model facts')
+    expect(echoFacts.hasEchoTool, 'the exact Agent sees the Native scoped MCP echo tool').toBe(true)
+    await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', echoNonce)
+    const serverStart = await waitFor('Native MCP server start proof', () => readJsonLines(nativeProof), events => {
+      return events.some(event => event.kind === 'server-start')
+    })
+    const started = serverStart.find(event => event.kind === 'server-start')!
+    expect(realpathSync(String(started.cwd)), 'stdio MCP runs in the exact Host Session cwd').toBe(realpathSync(a.cwd))
+
+    const plainNonce = `pr4c2b-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, b.sessionId, bHandle, `B1_PLAIN_A ${plainNonce}`, 'B: plain prompt')
+    const plainFacts = await waitB1ModelRecord(host, b.sessionId, 'B1_PLAIN_A', plainNonce, 'B: plain model facts')
+    expect(plainFacts.hasEchoTool, 'another Agent never sees the MCP tool').toBe(false)
+
+    // Closing the ACP S owner must not affect the Native M hold.
+    expect((await acp.request('session/close', { sessionId: a.sessionId })).error, 'ACP S close settles').toBeUndefined()
+    const echoAfterSClose = `pr4c2c-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, mHandle, `B1_ECHO_A ${echoAfterSClose}`, 'A: M after S close')
+    expect((await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', echoAfterSClose, 'A: M still live'))
+      .hasEchoTool, 'the Native M hold survives the ACP S close').toBe(true)
+
+    // A same-kind M from the ACP ingress must be refused while Native owns M.
+    const conflict = await acp.request('session/resume', {
+      sessionId: a.sessionId,
+      cwd: a.cwd,
+      mcpServers: [b1ServerDeclaration(host, 'b1other', `pr4c2d-${randomUUID().slice(0, 8)}`,
+        join(host.workloadRoot!, 'b1-conflict-server.jsonl'))],
+    })
+    expect(conflict.result, 'the second M reservation must not attach').toBeUndefined()
+    expect(conflict.error?.data?.code, 'the same-kind conflict uses the stable ACP busy family').toBe('LOCAL_ACP_MCP_AGENT_BUSY')
+    const recovered = await acp.request('session/resume', { sessionId: a.sessionId, cwd: a.cwd })
+    expect(recovered.error, 'a plain ACP resume recovers after the M refusal').toBeUndefined()
+    await acp.request('session/close', { sessionId: a.sessionId })
+
+    // The Native close is local; the Host retires the exact M set at the real
+    // maintenance terminal before a successor may reserve it.
+    await mHandle.close()
+    const absent = await waitFor('Native M tool absence after Host retirement', async () => {
+      const probe = await b1Control(host!, 'probe', { sessionId: a.sessionId })
+      return Array.isArray(probe.toolNames) ? probe.toolNames as string[] : []
+    }, names => !names.includes('mcp__b1scope__echo'), 120_000)
+    expect(absent, 'the Host confirms exact tool absence').toBeTruthy()
+
+    const acpNonce = `pr4c2e-${randomUUID().slice(0, 8)}`
+    const acpProof = join(host.workloadRoot!, 'b1-acp-server.jsonl')
+    const acpM = await acp.request('session/resume', {
+      sessionId: a.sessionId,
+      cwd: a.cwd,
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', acpNonce, acpProof)],
+    })
+    expect(acpM.error, 'the ACP M successor attaches after the confirmed terminal').toBeUndefined()
+    const acpPromptNonce = `pr4c2f-${randomUUID().slice(0, 8)}`
+    const acpPrompt = await acp.request('session/prompt', {
+      sessionId: a.sessionId,
+      prompt: [{ type: 'text', text: `B1_ECHO_A ${acpPromptNonce}` }],
+    }, 180_000)
+    expect(acpPrompt.error, 'the ACP prompt settles').toBeUndefined()
+    expect(acpPrompt.result?.stopReason, 'the ACP prompt reaches end_turn').toBe('end_turn')
+    await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', acpPromptNonce)
+    expect((await waitFor('ACP MCP server start proof', () => readJsonLines(acpProof), events => {
+      return events.some(event => event.kind === 'server-start')
+    })).length, 'the ACP-owned M started a real stdio child').toBeGreaterThan(0)
+
+    // Cross-kind coexistence in the other direction: a Native S sibling and the
+    // ACP-owned M on the same Agent. The sibling's real turn executes the tool.
+    const nativeS = ok(await client.openSession(a.sessionId, { systemPromptAppend: PR4_S_A_MARKER }), 'A: Native S sibling')
+    const siblingEcho = `pr4c2g-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, nativeS, `B1_ECHO_A ${siblingEcho}`, 'A: Native S with ACP M')
+    const siblingFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', siblingEcho, 'A: S + M model facts')
+    expect(siblingFacts.hasEchoTool, 'the Native turn sees the ACP-owned M tool').toBe(true)
+    expect(siblingFacts.nativeSystemPrompt?.markers?.a, 'the Native S append is present on that turn').toBe(1)
+    await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', siblingEcho)
+
+    primary = { sessionId: a.sessionId, bSessionId: b.sessionId }
+    await nativeS.close()
+    await bHandle.close()
+    await client.close()
+  } finally {
+    try { await acp?.close() } catch { /* carrier already gone */ }
+    for (const client of clients.reverse()) {
+      try { await client.close() } catch { /* already closed */ }
+    }
+    if (qualification !== undefined) {
+      try { await scene.signalEntry(qualification, 'SIGTERM') } catch { /* already gone */ }
+      try { await scene.finishEntry(qualification) } catch { /* already gone */ }
+    }
+    restoreEnv()
+    await scene.dispose()
+  }
+  expect(primary).toMatchObject({ sessionId: expect.any(String) })
+})
+
+function processAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
+  }
+}
+
+test('PR4 scoped M pending startup is exclusive, aborts honestly on root close and leaves no tool', { timeout: PR4_TIMEOUT_MS }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  const clients: NativeClient[] = []
+  let acp: AcpRawPeer | undefined
+  let qualification: Awaited<ReturnType<SplitProcessScene['startQualificationClients']>>[number] | undefined
+  try {
+    const { attach } = await loadInstalledNative(scene)
+    const host = await startPr4B1Host(scene)
+    const client = await attachInstalled(scene, host, attach)
+    clients.push(client)
+    const a = await createPr4WorkspaceSession(scene, client, 'c3a')
+    qualification = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
+    await scene.acpAccess(qualification, true)
+    acp = new AcpRawPeer(await scene.openAcpRaw(host))
+    await acp.initialize()
+
+    const hangProof = join(host.workloadRoot!, 'b1-hang-server.jsonl')
+    const hang = b1ServerDeclaration(host, 'b1scope', `pr4c3a-${randomUUID().slice(0, 8)}`, hangProof,
+      [{ name: 'B0_HANG_STARTUP', value: '1' }])
+    const opening = client.openSession(a.sessionId, { mcpServers: [hang] })
+    await waitFor('hung MCP startup child', () => readJsonLines(hangProof), records => {
+      return records.some(record => record.kind === 'startup-hang')
+    })
+    const pendingConflict = await acp.request('session/resume', {
+      sessionId: a.sessionId,
+      cwd: a.cwd,
+      mcpServers: [b1ServerDeclaration(host, 'b1other', `pr4c3b-${randomUUID().slice(0, 8)}`,
+        join(host.workloadRoot!, 'b1-pending-conflict.jsonl'))],
+    })
+    expect(pendingConflict.error?.data?.code, 'a pending reservation is exclusive across ingress').toBe('LOCAL_ACP_MCP_AGENT_BUSY')
+    const closing = client.close()
+    const openingResult = await opening
+    expect(openingResult.kind, 'the root close aborts the pending open honestly').not.toBe('ok')
+    await closing
+    clients.pop()
+    const hangPid = Number(readJsonLines(hangProof).find(record => record.kind === 'server-start')?.pid)
+    expect(Number.isInteger(hangPid) && hangPid > 0, 'the hung child has a real PID').toBe(true)
+    await waitFor('hung MCP child exit after root close', () => processAlive(hangPid), alive => !alive, 120_000)
+    const probeAfterHang = await b1Control(host, 'probe', { sessionId: a.sessionId })
+    expect(probeAfterHang.toolNames ?? [], 'the hung child never publishes a tool').not.toContain('mcp__b1scope__echo')
+  } finally {
+    try { await acp?.close() } catch { /* carrier already gone */ }
+    for (const client of clients.reverse()) {
+      try { await client.close() } catch { /* already closed */ }
+    }
+    if (qualification !== undefined) {
+      try { await scene.signalEntry(qualification, 'SIGTERM') } catch { /* already gone */ }
+      try { await scene.finishEntry(qualification) } catch { /* already gone */ }
+    }
+    restoreEnv()
+    await scene.dispose()
+  }
+})
+
+test('PR4 scoped partial mount rolls back its own S and keeps the existing ACP M reservation live', { timeout: PR4_TIMEOUT_MS }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  const clients: NativeClient[] = []
+  let acp: AcpRawPeer | undefined
+  let qualification: Awaited<ReturnType<SplitProcessScene['startQualificationClients']>>[number] | undefined
+  const openClearedAppend = async (client: NativeClient, sessionId: string): Promise<NativeSession> => {
+    const deadline = Date.now() + 60_000
+    for (;;) {
+      const opened = await client.openSession(sessionId, { systemPromptAppend: PR4_S_LITERAL })
+      if (opened.kind === 'ok') return opened.value
+      if (Date.now() >= deadline) throw new Error(`the retired S section did not clear: ${resultSummary(opened)}`)
+      await sleep(50)
+    }
+  }
+  let a: Awaited<ReturnType<typeof createPr4WorkspaceSession>>
+  try {
+    const { attach } = await loadInstalledNative(scene)
+    const host = await startPr4B1Host(scene)
+    const client = await attachInstalled(scene, host, attach)
+    clients.push(client)
+    a = await createPr4WorkspaceSession(scene, client, 'c3b')
+
+    const goodProof = join(host.workloadRoot!, 'b1-partial-good.jsonl')
+    const failProof = join(host.workloadRoot!, 'b1-partial-fail.jsonl')
+    const partial = await client.openSession(a.sessionId, {
+      systemPromptAppend: PR4_S_A_MARKER,
+      mcpServers: [
+        b1ServerDeclaration(host, 'b1scope', `pr4c3c-${randomUUID().slice(0, 8)}`, goodProof),
+        b1ServerDeclaration(host, 'b1scope-fail', `pr4c3d-${randomUUID().slice(0, 8)}`, failProof,
+          [{ name: 'B0_BOOT_FAIL', value: '1' }]),
+      ],
+    })
+    expect(partial.kind, 'a partial set never publishes an ok handle').toBe('unavailable')
+    assert(partial.kind === 'unavailable')
+    expect(partial.code, 'a failed MCP start keeps the stable public refusal code').toBe('NATIVE_CONTRIBUTION_START_FAILED')
+    const firstStart = readJsonLines(goodProof).find(record => record.kind === 'server-start')
+    if (firstStart !== undefined) {
+      const goodPid = Number(firstStart.pid)
+      await waitFor('first MCP child terminal after partial rollback', () => processAlive(goodPid), alive => !alive, 120_000)
+    }
+    const partialProbe = await b1Control(host, 'probe', { sessionId: a.sessionId })
+    expect(partialProbe.toolNames ?? [], 'the failed partial set publishes no tool').not.toContain('mcp__b1scope__echo')
+    // A successor same-section hold can only become ready after the failed
+    // open's S was really retired; it then proves the old marker is absent.
+    const cleared = await openClearedAppend(client, a.sessionId)
+    const rollbackNonce = `pr4c3e-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, cleared, `B1_PLAIN_A ${rollbackNonce}`, 'A: rollback S prompt')
+    const rollbackFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', rollbackNonce, 'A: rollback model facts')
+    expect(rollbackFacts.nativeSystemPrompt?.markers?.a, 'the failed open rolled back its exact S append').toBe(0)
+    expect(rollbackFacts.hasEchoTool, 'the failed open rolled back its tool set').toBe(false)
+    await cleared.close()
+
+    qualification = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
+    await scene.acpAccess(qualification, true)
+    acp = new AcpRawPeer(await scene.openAcpRaw(host))
+    await acp.initialize()
+    // A fresh Agent proves the conflict classification without a lingering S
+    // from the previous phase: the request's own S registers cleanly, then the
+    // ACP-owned M reservation refuses it.
+    const freshA = await createPr4WorkspaceSession(scene, client, 'c3b-acp')
+    const acpMProof = join(host.workloadRoot!, 'b1-c3-acp-server.jsonl')
+    const acpM = await acp.request('session/resume', {
+      sessionId: freshA.sessionId,
+      cwd: freshA.cwd,
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c3f-${randomUUID().slice(0, 8)}`, acpMProof)],
+    })
+    expect(acpM.error, 'the ACP M View attaches').toBeUndefined()
+    // M-only first proves the cross-kind reservation is seen by the Native
+    // facade; the S+M request then proves its own S is rolled back.
+    const mOnly = await client.openSession(freshA.sessionId, {
+      mcpServers: [b1ServerDeclaration(host, 'b1other', `pr4c3m-${randomUUID().slice(0, 8)}`,
+        join(host.workloadRoot!, 'b1-c3-native-m-only.jsonl'))],
+    })
+    expect(mOnly.kind, 'the ACP-owned M reservation is visible to the Native facade').toBe('unavailable')
+    assert(mOnly.kind === 'unavailable')
+    expect(mOnly.code, 'the Native M-only conflict keeps the fixed public code').toBe('NATIVE_CONTRIBUTION_CONFLICT')
+    const ownSiblingConflict = await client.openSession(freshA.sessionId, {
+      systemPromptAppend: PR4_S_B_MARKER,
+      mcpServers: [b1ServerDeclaration(host, 'b1other', `pr4c3g-${randomUUID().slice(0, 8)}`,
+        join(host.workloadRoot!, 'b1-c3-native-conflict.jsonl'))],
+    })
+    expect(ownSiblingConflict.kind, 'the Native S+M conflict refuses the open').toBe('unavailable')
+    assert(ownSiblingConflict.kind === 'unavailable')
+    expect(ownSiblingConflict.code, 'the reservation conflict keeps the fixed public code').toBe('NATIVE_CONTRIBUTION_CONFLICT')
+    // The refused open's own S must be gone before the next ACP model request.
+    const clearedAfterConflict = await openClearedAppend(client, freshA.sessionId)
+    const acpEchoNonce = `pr4c3h-${randomUUID().slice(0, 8)}`
+    const acpPrompt = await acp.request('session/prompt', {
+      sessionId: freshA.sessionId,
+      prompt: [{ type: 'text', text: `B1_PLAIN_A ${acpEchoNonce}` }],
+    }, 180_000)
+    expect(acpPrompt.result?.stopReason, 'the ACP turn settles after the refused Native request').toBe('end_turn')
+    const acpFacts = await waitB1ModelRecord(host, freshA.sessionId, 'B1_PLAIN_A', acpEchoNonce, 'fresh Agent: ACP-after-refusal facts')
+    expect(acpFacts.nativeSystemPrompt?.markers, 'the refused Native S was rolled back').toEqual({ a: 0, b: 0 })
+    expect(acpFacts.hasEchoTool, 'the ACP-owned M remains live').toBe(true)
+    await clearedAfterConflict.close()
+    expect((await acp.request('session/close', { sessionId: freshA.sessionId })).error).toBeUndefined()
+  } finally {
+    try { await acp?.close() } catch { /* carrier already gone */ }
+    for (const client of clients.reverse()) {
+      try { await client.close() } catch { /* already closed */ }
+    }
+    if (qualification !== undefined) {
+      try { await scene.signalEntry(qualification, 'SIGTERM') } catch { /* already gone */ }
+      try { await scene.finishEntry(qualification) } catch { /* already gone */ }
+    }
+    restoreEnv()
+    await scene.dispose()
+  }
+})
+
+test('PR4 facade withdrawal stales only the opt-in handle, keeps the root current and retires its Host M set', { timeout: PR4_TIMEOUT_MS }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  const clients: NativeClient[] = []
+  try {
+    const { attach } = await loadInstalledNative(scene)
+    const host = await startPr4B1Host(scene)
+    const client = await attachInstalled(scene, host, attach)
+    clients.push(client)
+    const a = await createPr4WorkspaceSession(scene, client, 'c5-a')
+    const sibling = ok(await client.openSession(a.sessionId), 'A: ordinary sibling')
+    const proof = join(host.workloadRoot!, 'b1-c5-server.jsonl')
+    const optIn = ok(await client.openSession(a.sessionId, {
+      systemPromptAppend: PR4_S_A_MARKER,
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c5-${randomUUID().slice(0, 8)}`, proof)],
+    }), 'A: opt-in S+M')
+    const nonce = `pr4c5a-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, optIn, `B1_ECHO_A ${nonce}`, 'A: opt-in echo')
+    expect((await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', nonce, 'A: opt-in facts')).hasEchoTool).toBe(true)
+    const serverPid = Number(readJsonLines(proof).find(record => record.kind === 'server-start')?.pid)
+
+    const withdraw = await b1Control(host, 'facade-withdraw')
+    expect(withdraw.ok, 'the exact facade child was withdrawn').toBe(true)
+    expect(withdraw.serviceAfter, 'the facade service is gone after withdrawal').toBe(false)
+    expect(withdraw.ownerFiberUidAfter, 'the root runtime owner fiber is unchanged').toBe(withdraw.ownerFiberUid)
+    expect(withdraw.hostPidAfter, 'the Host process is unchanged').toBe(withdraw.hostPid)
+    expect(withdraw.facadeFiberUidAfter, 'the facade fiber really terminated').toBeNull()
+
+    const lost = await waitFor('opt-in handle contribution loss', () => optIn.snapshot(), result => {
+      return result.kind === 'stale' && result.code === 'NATIVE_CONTRIBUTION_LOST'
+    })
+    expect(lost.kind).toBe('stale')
+    expect(ok(client.status(), 'root status after facade withdrawal').sessionAccess, 'the root generation stays current').toBe('current')
+    const siblingNonce = `pr4c5b-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, sibling, `B1_PLAIN_A ${siblingNonce}`, 'A: sibling after facade withdrawal')
+    expect((await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', siblingNonce, 'A: sibling facts'))
+      .nativeSystemPrompt?.markers, 'the sibling turn has no lost append').toEqual({ a: 0, b: 0 })
+    const freshOptIn = await client.openSession(a.sessionId, { systemPromptAppend: PR4_S_B_MARKER })
+    expect(freshOptIn.kind, 'a withdrawn facade cannot publish a new opt-in handle').not.toBe('ok')
+    const plain = ok(await client.openSession(a.sessionId), 'a plain handle still opens after facade withdrawal')
+    await waitFor('MCP child exit after facade withdrawal', () => processAlive(serverPid), alive => !alive, 120_000)
+    await plain.close()
+    await sibling.close()
+    await client.close()
+  } finally {
+    for (const client of clients.reverse()) {
+      try { await client.close() } catch { /* already closed */ }
+    }
+    restoreEnv()
+    await scene.dispose()
+  }
+})
+
+test('PR4 forced Agent scope unwind leaves Host business and a successor Agent intact (official terminal observation NOT_VERIFIED)', { timeout: PR4_TIMEOUT_MS }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  const clients: NativeClient[] = []
+  let host: SplitProcessHostHandle | undefined
+  try {
+    const { attach } = await loadInstalledNative(scene)
+    host = await startPr4B1Host(scene)
+    const client = await attachInstalled(scene, host, attach)
+    clients.push(client)
+    const a = await createPr4WorkspaceSession(scene, client, 'c6-a')
+    const proof = join(host.workloadRoot!, 'b1-c6-server.jsonl')
+    const optIn = ok(await client.openSession(a.sessionId, {
+      systemPromptAppend: PR4_S_A_MARKER,
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c6-${randomUUID().slice(0, 8)}`, proof)],
+    }), 'A: opt-in S+M')
+    const nonce = `pr4c6a-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, optIn, `B1_ECHO_A ${nonce}`, 'A: echo before scope unwind')
+    const facts = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', nonce, 'A: scoped facts')
+    expect(facts.hasEchoTool, 'the opt-in M is live before the forced unwind').toBe(true)
+    const serverPid = Number(readJsonLines(proof).filter(record => record.kind === 'server-start').at(-1)?.pid)
+
+    // The official public Host surface exposes no client-triggerable Agent
+    // close; this test-only action forces the Agent scope's fiber. It proves the
+    // exact scoped MCP set dies with that scope, but it cannot prove the
+    // registry-removal `agent/disposed` terminal: that event is emitted by the
+    // owning AgentHandle, which no public Client surface can dispose yet.
+    const disposed = await b1Control(host, 'agent-dispose', { sessionId: a.sessionId })
+    expect(disposed.ok, 'the exact Agent scope was unwound').toBe(true)
+    expect(disposed.fiberTerminal, 'the forced Agent Fiber reached its terminal').toBe(true)
+    await waitFor('MCP child exit after forced scope unwind', () => processAlive(serverPid), alive => !alive, 120_000)
+
+    const successor = await createPr4WorkspaceSession(scene, client, 'c6-successor')
+    const successorProof = join(host.workloadRoot!, 'b1-c6-successor.jsonl')
+    const successorHandle = ok(await client.openSession(successor.sessionId, {
+      systemPromptAppend: PR4_S_B_MARKER,
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c6c-${randomUUID().slice(0, 8)}`, successorProof)],
+    }), 'successor: opt-in S+M')
+    const successorNonce = `pr4c6b-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, successor.sessionId, successorHandle, `B1_ECHO_A ${successorNonce}`, 'successor: echo')
+    const successorFacts = await waitB1ModelRecord(host, successor.sessionId, 'B1_ECHO_A', successorNonce, 'successor: facts')
+    expect(successorFacts.hasEchoTool, 'the successor Agent owns its own scoped MCP set').toBe(true)
+    expect(successorFacts.nativeSystemPrompt?.markers, 'the successor append is the exact new Agent section').toEqual({ a: 0, b: 1 })
+    await successorHandle.close()
+    await client.close()
+    clients.pop()
+    // The forced internal unwind can make the Host's own shutdown non-zero;
+    // the clean-stop contract is qualified by the Host-stop case below.
+    try { await scene.stopHost(host) } catch { /* forced-unwind consequence */ }
+    host = undefined
+  } finally {
+    for (const client of clients.reverse()) {
+      try { await client.close() } catch { /* already closed */ }
+    }
+    if (host !== undefined && !host.exited) {
+      try { await scene.stopHost(host) } catch { /* forced-unwind consequence */ }
+    }
+    restoreEnv()
+    try {
+      await scene.dispose()
+    } catch (error) {
+      console.warn(`PR4 forced Agent scope unwind cleanup: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+})
+
+test('PR4 Host stop quiesces an active scoped MCP set without leaving a child or tool', { timeout: PR4_TIMEOUT_MS }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  const clients: NativeClient[] = []
+  let host: SplitProcessHostHandle | undefined
+  try {
+    const { attach } = await loadInstalledNative(scene)
+    host = await startPr4B1Host(scene)
+    const client = await attachInstalled(scene, host, attach)
+    clients.push(client)
+    const a = await createPr4WorkspaceSession(scene, client, 'c7-a')
+    const proof = join(host.workloadRoot!, 'b1-c7-server.jsonl')
+    const optIn = ok(await client.openSession(a.sessionId, {
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c7-${randomUUID().slice(0, 8)}`, proof)],
+    }), 'A: opt-in M before Host stop')
+    const nonce = `pr4c7a-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, optIn, `B1_ECHO_A ${nonce}`, 'A: echo before Host stop')
+    const serverPid = Number(readJsonLines(proof).find(record => record.kind === 'server-start')?.pid)
+    const exit = await scene.stopHost(host)
+    expect(exit, 'the Host stop settles through the official driver').toMatchObject({ code: 0 })
+    clients.pop()
+    await client.close()
+    await waitFor('MCP child exit after Host stop', () => processAlive(serverPid), alive => !alive, 120_000)
+    const terminal = await waitFor('MCP child terminal proof after Host stop', () => readJsonLines(proof),
+      records => records.some(record => record.kind === 'server-sigterm' || record.kind === 'server-stdin-closed'))
+    expect(terminal.length).toBeGreaterThan(0)
+  } finally {
+    for (const client of clients.reverse()) {
+      try { await client.close() } catch { /* already closed */ }
+    }
+    restoreEnv()
+    await scene.dispose()
+  }
+})
+
+test('PR4 carrier loss stales the old root and its opt-in handle while one Host retirement owner survives to the successor', { timeout: PR4_TIMEOUT_MS }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  const clients: NativeClient[] = []
+  let acp: AcpRawPeer | undefined
+  let qualification: Awaited<ReturnType<SplitProcessScene['startQualificationClients']>>[number] | undefined
+  let mux: Awaited<ReturnType<typeof installNativeMuxControl>> | undefined
+  try {
+    const { attach, entry } = await loadInstalledNative(scene)
+    const host = await startPr4B1Host(scene)
+    const origin = defined(host.ready.localHost.origin, 'Host origin')
+    mux = await installNativeMuxControl(entry, origin, { observeEndpoints: ['piTuiNativeContributions/holdMcp'] })
+    const client = await attachInstalled(scene, host, attach)
+    clients.push(client)
+    const a = await createPr4WorkspaceSession(scene, client, 'c4-a')
+    const proof = join(host.workloadRoot!, 'b1-c4-server.jsonl')
+    const holdArm = join(host.workloadRoot!, 'b1-c4-hold.arm')
+    const holdRelease = join(host.workloadRoot!, 'b1-c4-hold.release')
+    const optIn = ok(await client.openSession(a.sessionId, {
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c4-${randomUUID().slice(0, 8)}`, proof, [
+        { name: 'B0_HOLD_ARM', value: holdArm },
+        { name: 'B0_HOLD_RELEASE', value: holdRelease },
+      ])],
+    }), 'A: M with hold tool')
+    const holdNonce = `pr4c4a-${randomUUID().slice(0, 8)}`
+    const heldPrompt = accepted(await optIn.prompt({ content: [{ type: 'text', text: `B1_HOLD_A ${holdNonce}` }] }), 'A: held prompt accepted')
+    await waitFor('held MCP tool call', () => readJsonLines(proof), records => records.some(record => record.kind === 'tools/call'))
+    // The first carrier gap: the old root generation is lost; the Server slot is
+    // still held by the live retirement obligation.
+    mux.terminate()
+    await waitFor('old root generation expiry', () => client.status(), result => {
+      return result.kind === 'ok' && result.value.sessionAccess === 'expired'
+    })
+    const stale = await waitFor('old opt-in handle stale after carrier loss', () => optIn.snapshot(), result => {
+      return result.kind === 'stale'
+    })
+    expect(stale.kind).toBe('stale')
+    await client.close()
+    clients.pop()
+    const fresh = await attachInstalled(scene, host, attach)
+    clients.push(fresh)
+    // A retirement still owns the exact Agent: another ingress cannot reserve
+    // the same kind while the held turn keeps the set alive.
+    qualification = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
+    await scene.acpAccess(qualification, true)
+    acp = new AcpRawPeer(await scene.openAcpRaw(host))
+    await acp.initialize()
+    const conflict = await acp.request('session/resume', {
+      sessionId: a.sessionId,
+      cwd: a.cwd,
+      mcpServers: [b1ServerDeclaration(host, 'b1other', `pr4c4b-${randomUUID().slice(0, 8)}`,
+        join(host.workloadRoot!, 'b1-c4-conflict.jsonl'))],
+    })
+    expect(conflict.error?.data?.code, 'the retiring exact-Agent set stays exclusive').toBe('LOCAL_ACP_MCP_AGENT_BUSY')
+    // Release the held tool; the old responsibility settles before a successor.
+    writeFileSync(holdArm, 'armed\n', { mode: 0o600 })
+    writeFileSync(holdRelease, 'release\n', { mode: 0o600 })
+    const eventsBefore = (scene.sessionEvents(a.sessionId) ?? []).length
+    await waitFor('held prompt turn end', () => (scene.sessionEvents(a.sessionId) ?? []).slice(eventsBefore),
+      events => events.some(event => event.type === 'turn/end'), 180_000)
+    await waitFor('retired MCP tool absence', async () => {
+      const probe = await b1Control(host!, 'probe', { sessionId: a.sessionId })
+      return Array.isArray(probe.toolNames) ? probe.toolNames as string[] : []
+    }, names => !names.includes('mcp__b1scope__echo'), 120_000)
+    // The fresh root owns an independent Session/Agent and a real MCP effect.
+    const successorSession = await createPr4WorkspaceSession(scene, fresh, 'c4-successor')
+    const successorProof = join(host.workloadRoot!, 'b1-c4-successor.jsonl')
+    const successor = ok(await fresh.openSession(successorSession.sessionId, {
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c4c-${randomUUID().slice(0, 8)}`, successorProof)],
+    }), 'fresh root: successor M')
+    const nonce = `pr4c4d-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, successorSession.sessionId, successor, `B1_ECHO_A ${nonce}`, 'fresh root: echo')
+    expect((await waitB1ModelRecord(host, successorSession.sessionId, 'B1_ECHO_A', nonce, 'fresh root: facts')).hasEchoTool).toBe(true)
+    await successor.close()
+    await fresh.close()
+    clients.pop()
+    expect(heldPrompt.requestId.length).toBeGreaterThan(0)
+  } finally {
+    try { mux?.dispose() } catch { /* patched prototype already restored */ }
+    try { await acp?.close() } catch { /* carrier already gone */ }
+    for (const client of clients.reverse()) {
+      try { await client.close() } catch { /* already closed */ }
+    }
+    if (qualification !== undefined) {
+      try { await scene.signalEntry(qualification, 'SIGTERM') } catch { /* already gone */ }
+      try { await scene.finishEntry(qualification) } catch { /* already gone */ }
+    }
+    restoreEnv()
+    await scene.dispose()
   }
 })

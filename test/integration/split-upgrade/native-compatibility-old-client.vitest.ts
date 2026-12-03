@@ -1,0 +1,92 @@
+/**
+ * Same-SemVer local/2 compatibility — old package Client on the old Host.
+ *
+ * Kept in its OWN test file so the old installed Native entry is the only
+ * Native Client module graph loaded in this realm; mixing the old and new
+ * Native entries in one process would exercise an unsupported dual-module
+ * composition rather than the real compatibility contract.
+ */
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+import { test } from 'vitest'
+
+import { createUpgradeScene, type OpaqueHostHandle, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
+import type { NativeAttachOptions, NativeClient, NativeSession } from '../../../src/app/remote-process/native-client.ts'
+
+interface NativeModule {
+  attachNativeClient(options: NativeAttachOptions): Promise<NativeClient>
+}
+
+function setSceneEnvironment(scene: UpgradeScene): void {
+  process.env.HOME = scene.installation.base.env.HOME
+  process.env.DSH_HOME = scene.installation.dshHome
+  process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
+}
+
+async function importNative(packageRoot: string): Promise<NativeModule> {
+  const entry = join(packageRoot, 'dist', 'native-client.mjs')
+  assert(existsSync(entry), `the installed Native entry is absent: ${entry}`)
+  return await import(pathToFileURL(entry).href) as NativeModule
+}
+
+async function attach(scene: UpgradeScene, module: NativeModule, host: OpaqueHostHandle): Promise<NativeClient> {
+  const status = await scene.hostStatus(host)
+  assert(status.localHost !== undefined, 'the old Host published no local identity')
+  return await module.attachNativeClient({
+    dshAnchor: scene.installation.anchor,
+    profile: 'pi-tui',
+    expectedScopeId: status.localHost.scopeId,
+    expectedInstanceId: status.localHost.instanceId,
+  })
+}
+
+function ok<T>(result: { readonly kind: string; readonly code?: string; readonly message?: string; readonly value?: T }, label: string): T {
+  assert(result.kind === 'ok', `${label}: ${JSON.stringify({ kind: result.kind, code: result.code, message: result.message })}`)
+  return result.value as T
+}
+
+function committed<T>(result: { readonly kind: string; readonly code?: string; readonly message?: string; readonly value?: T }, label: string): T {
+  assert(result.kind === 'committed', `${label}: ${JSON.stringify({ kind: result.kind, code: result.code, message: result.message })}`)
+  return result.value as T
+}
+
+test('the old package Native Client owns an ordinary Session on the old Host across the same-SemVer pair', { timeout: 900_000 }, async () => {
+  const scene = await createUpgradeScene({ policy: 'compatibility' })
+  let host: OpaqueHostHandle | undefined
+  let client: NativeClient | undefined
+  try {
+    setSceneEnvironment(scene)
+    const module = await importNative(scene.initialOldProfile.packageRoot)
+    host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
+    client = await attach(scene, module, host)
+    const cwd = join(scene.workRoot, 'native-old-client-workspace')
+    mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    const workspace = committed<{ readonly workspace: { readonly workspaceId: string } }>(
+      await client.createWorkspace(cwd),
+      'old client: createWorkspace',
+    )
+    const created = committed<{ readonly sessionId: string }>(
+      await client.createSession({ workspaceId: workspace.workspace.workspaceId, agentPreset: 'standard' }),
+      'old client: createSession',
+    )
+    const session = ok<NativeSession>(await client.openSession(created.sessionId), 'old client: openSession')
+    const snapshot = ok(await session.snapshot(), 'old client: snapshot')
+    assert.equal(snapshot.projections.state.length >= 0, true)
+    assert.equal(ok(await session.history({ maxMessages: 10 }), 'old client: history').records.length >= 0, true)
+    await session.close()
+    await client.close()
+    client = undefined
+    const exit = await scene.stopHost(host)
+    host = undefined
+    assert.equal(exit.code, 0, `the old Host did not stop cleanly: ${JSON.stringify(exit)}`)
+  } finally {
+    try { await client?.close() } catch { /* already closed */ }
+    if (host !== undefined) {
+      try { await scene.stopHost(host) } catch { /* already gone */ }
+    }
+    await scene.dispose()
+  }
+})

@@ -106,6 +106,16 @@ import {
   type NativeSubagentActivityDeps,
   type PreparedNativeSubagentActivity,
 } from './native-client-subagents.ts'
+import {
+  MAX_SCOPED_SYSTEM_PROMPT_APPEND_BYTES,
+  parseNativeContributionFrame,
+  parseNativeScopedMcpServers,
+  type NativeContributionFrame,
+  type NativeContributionRefusalCode,
+  type NativeScopedMcpServer,
+} from '../../runtime/remote/pi-tui-native-contributions-contract.ts'
+
+export type { NativeScopedMcpEntry, NativeScopedMcpServer } from '../../runtime/remote/pi-tui-native-contributions-contract.ts'
 
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
@@ -197,10 +207,24 @@ export type NativeCreateResult =
 
 export type NativeOpenResult =
   | { readonly kind: 'ok'; readonly value: NativeSession }
+  | NativeUnsupportedFailure
   | NativeUnavailableFailure
   | NativeStaleFailure
   | NativeClosedFailure
   | NativeUnknownRequestedFailure
+
+/**
+ * One explicit scoped-contribution request for ONE owned Session open.
+ * Undefined/empty values request no contribution. The Host remains the
+ * authority for the complete MCP declaration; the Client only captures the
+ * public shape synchronously.
+ */
+export interface NativeOpenSessionOptions {
+  /** One ordinary literal SystemPrompt append; preserves the exact bytes. */
+  readonly systemPromptAppend?: string
+  /** One exact-Agent scoped MCP server set (stdio or Streamable HTTP). */
+  readonly mcpServers?: readonly NativeScopedMcpServer[]
+}
 
 export type NativePromptFailure =
   | NativeNotDispatchedFailure
@@ -962,7 +986,7 @@ export interface NativeClient {
   setSessionArchived(sessionId: string, archived: boolean): Promise<NativeMutationResult<NativeSessionArchiveResult>>
   readSubagentModelSettings(options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSubagentModelSettings>>
   setSubagentModelSettings(input: NativeSubagentModelSettingsInput): Promise<NativeSubagentModelSettingsMutationResult>
-  openSession(sessionId: string): Promise<NativeOpenResult>
+  openSession(sessionId: string, options?: NativeOpenSessionOptions): Promise<NativeOpenResult>
   readConfiguration(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionConfiguration>>
   readSessionPolicy(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionPolicyRead>>
   modelCatalog(): Promise<NativeReadResult<NativeModelCatalog>>
@@ -3224,35 +3248,324 @@ function imageRefOf(value: unknown): NativeImageAttachmentRef | undefined {
   }
 }
 
+/** The failure half of an open result. */
+type NativeOpenFailure = Exclude<NativeOpenResult, { readonly kind: 'ok' }>
+
+/** The handle-local terminal failure of a lost scoped contribution. */
+function contributionLostResult(): NativeStaleFailure {
+  return {
+    kind: 'stale',
+    code: 'NATIVE_CONTRIBUTION_LOST',
+    message: 'The owned scoped contribution ended without an explicit close.',
+  }
+}
+
+/** The exact captured public contribution request of ONE open. */
+interface CapturedContributionOptions {
+  readonly systemPromptAppend?: string
+  readonly mcpServers?: readonly NativeScopedMcpServer[]
+}
+
+/**
+ * Capture the complete public contribution request synchronously before the
+ * first await: the caller's arrays/entries are copied, never retained, and the
+ * literal append budget is enforced before retain or dispatch.
+ */
+function captureContributionOptions(options: NativeOpenSessionOptions | undefined): CapturedContributionOptions {
+  if (options === undefined) return {}
+  if (typeof options !== 'object' || options === null) {
+    throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'openSession options must be an object')
+  }
+  let systemPromptAppend: string | undefined
+  if (options.systemPromptAppend !== undefined) {
+    if (typeof options.systemPromptAppend !== 'string') {
+      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'systemPromptAppend must be a string')
+    }
+    if (options.systemPromptAppend !== '') {
+      if (Buffer.byteLength(options.systemPromptAppend, 'utf8') > MAX_SCOPED_SYSTEM_PROMPT_APPEND_BYTES) {
+        throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'systemPromptAppend exceeds the 1 MiB UTF-8 budget')
+      }
+      systemPromptAppend = options.systemPromptAppend
+    }
+  }
+  let mcpServers: readonly NativeScopedMcpServer[] | undefined
+  if (options.mcpServers !== undefined) {
+    if (!Array.isArray(options.mcpServers)) {
+      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'mcpServers must be an array')
+    }
+    if (options.mcpServers.length > 0) {
+      mcpServers = parseNativeScopedMcpServers(options.mcpServers)
+    }
+  }
+  return {
+    ...systemPromptAppend === undefined ? {} : { systemPromptAppend },
+    ...mcpServers === undefined ? {} : { mcpServers },
+  }
+}
+
+/** One acquired private hold: ready settlement, real terminal and local release. */
+interface NativeContributionHold {
+  readonly ready: Promise<void>
+  readonly terminal: Promise<void>
+  dispose(): Promise<void>
+}
+
+/** The acquired hold scope of ONE open; `revoke` is the local withdrawal intent. */
+interface NativeContributionAcquisition {
+  readonly holds: readonly NativeContributionHold[]
+  revoke(): void
+}
+
+/** A classified acquisition failure carrying the exact open result. */
+class NativeContributionAcquireError extends Error {
+  readonly failure: NativeOpenFailure
+
+  constructor(failure: NativeOpenFailure) {
+    super(failure.message)
+    this.name = 'NativeContributionAcquireError'
+    this.failure = failure
+  }
+}
+
+/** The fixed refusal failure arm for one Host refusal code. */
+function contributionRefusalFailure(code: NativeContributionRefusalCode): NativeUnavailableFailure {
+  return unavailableResult(code, 'The Host refused the requested scoped contribution.')
+}
+
+/** Classify one stream open failure without guessing support from a string. */
+function classifyContributionOpenFailure(
+  state: NativeClientState,
+  error: unknown,
+  sessionId: string,
+): NativeOpenFailure {
+  const code = remoteFailureCode(error)
+  if (code === 'gateway/invocation-unavailable') {
+    return unsupportedResult(
+      'NATIVE_CONTRIBUTION_UNSUPPORTED',
+      'The Host does not serve the requested scoped contribution.',
+    )
+  }
+  return unknownResult({
+    code: code ?? 'NATIVE_CONTRIBUTION_UNKNOWN',
+    message: 'The scoped contribution outcome could not be determined.',
+  }, { requestedSessionId: sessionId })
+}
+
+/**
+ * Start ONE private hold stream and consume its SINGLE async iterator. The
+ * generated handle primes its first pull in its constructor, so the returned
+ * `dispose()` must be safe even when the caller revoked before any frame.
+ */
+function startNativeContributionHold(
+  state: NativeClientState,
+  sessionId: string,
+  callerSignal: AbortSignal,
+  open: (signal: AbortSignal) => import('@deepseek-ai/dsh-typert-protocol').RemoteStreamHandle<NativeContributionFrame, never>,
+): NativeContributionHold {
+  const cancel = new AbortController()
+  const handle = open(AbortSignal.any([callerSignal, cancel.signal]))
+  const ready = Promise.withResolvers<void>()
+  let opened = false
+  let readySettled = false
+  const terminal = Promise.withResolvers<void>()
+  const consume = (async () => {
+    try {
+      for await (const item of handle) {
+        const frame = parseNativeContributionFrame(item)
+        if (opened) return
+        if (frame.kind === 'refused') {
+          if (!readySettled) {
+            readySettled = true
+            ready.reject(new NativeContributionAcquireError(contributionRefusalFailure(frame.code)))
+          }
+          return
+        }
+        opened = true
+        readySettled = true
+        ready.resolve()
+      }
+      if (!opened && !readySettled) {
+        readySettled = true
+        ready.reject(new NativeContributionAcquireError(unknownResult({
+          code: 'NATIVE_CONTRIBUTION_UNKNOWN',
+          message: 'The scoped contribution hold ended before it became ready.',
+        }, { requestedSessionId: sessionId })))
+      }
+    } catch (error) {
+      if (!readySettled) {
+        readySettled = true
+        ready.reject(new NativeContributionAcquireError(classifyContributionOpenFailure(state, error, sessionId)))
+      }
+    } finally {
+      terminal.resolve()
+    }
+  })()
+  return {
+    ready: ready.promise,
+    terminal: terminal.promise,
+    async dispose() {
+      // Abort the caller signal FIRST: the Host `cancellableStream` awaits the
+      // generator's own `finally` (the exact S disposer / M retirement intent)
+      // before it ends this downlink, so awaiting the real stream end is the
+      // acknowledgement that this hold's Host responsibility was withdrawn.
+      cancel.abort(new Error('native-client: the scoped contribution hold was disposed'))
+      await consume
+      await terminal.promise
+      handle.dispose()
+    },
+  }
+}
+
+/** Release every acquired hold exactly once (local settlement only). */
+async function disposeContributionHolds(holds: readonly NativeContributionHold[]): Promise<unknown[]> {
+  const errors: unknown[] = []
+  for (const hold of holds) {
+    try { await hold.dispose() } catch (error) { errors.push(error) }
+  }
+  return errors
+}
+
+/**
+ * Acquire the requested contributions in the FIXED S -> M order. Each hold is
+ * started only after the previous one became ready; any termination during
+ * acquisition aborts the whole scope, disposes every already-created hold and
+ * never publishes a half-acquired handle.
+ */
+async function acquireNativeContributions(
+  state: NativeClientState,
+  sessionId: string,
+  options: CapturedContributionOptions,
+  captured: Generation,
+  binding: SessionBinding,
+): Promise<NativeContributionAcquisition> {
+  const holds: NativeContributionHold[] = []
+  const scope = new AbortController()
+  const offs: Array<() => void> = []
+  let settled = false
+  const cleanup = (): void => {
+    for (const off of offs.splice(0)) off()
+  }
+  const abortScope = (reason: string): void => {
+    if (!scope.signal.aborted) scope.abort(new Error(reason))
+  }
+  const check = (): void => {
+    if (state.closed || !isInitialGenerationCurrent(state)) {
+      abortScope('native-client: the root or its first generation is no longer current')
+      return
+    }
+    if (!Object.is(captured, currentGeneration(state))) {
+      abortScope('native-client: the Connection generation was replaced')
+      return
+    }
+    if (state.sessions.binding(sessionId as SessionId) !== binding) {
+      abortScope('native-client: the owned Session binding was replaced')
+    }
+  }
+  const onRootAbort = (): void => { abortScope('native-client: the Client root closed') }
+  state.lifetime.signal.addEventListener('abort', onRootAbort, { once: true })
+  offs.push(() => state.lifetime.signal.removeEventListener('abort', onRootAbort))
+  offs.push(state.generation.subscribe(check))
+  const watch = (hold: NativeContributionHold): void => {
+    void hold.terminal.then(() => {
+      if (!settled) abortScope('native-client: a held scoped contribution ended')
+    })
+  }
+  try {
+    check()
+    if (scope.signal.aborted) throw new NativeContributionAcquireError(state.closed ? closedResult() : staleResult())
+    if (options.systemPromptAppend !== undefined) {
+      const hold = startNativeContributionHold(state, sessionId, scope.signal, signal => state.remote.piTuiNativeContributions.holdSystemPrompt(
+        sessionId,
+        options.systemPromptAppend as string,
+        signal,
+      ))
+      holds.push(hold)
+      watch(hold)
+      await hold.ready
+      check()
+      if (scope.signal.aborted) throw new NativeContributionAcquireError(staleResult())
+    }
+    if (options.mcpServers !== undefined) {
+      const hold = startNativeContributionHold(state, sessionId, scope.signal, signal => state.remote.piTuiNativeContributions.holdMcp(
+        sessionId,
+        options.mcpServers as readonly NativeScopedMcpServer[],
+        signal,
+      ))
+      holds.push(hold)
+      watch(hold)
+      await hold.ready
+    }
+    check()
+    if (scope.signal.aborted) throw new NativeContributionAcquireError(state.closed ? closedResult() : staleResult())
+    settled = true
+    return {
+      holds,
+      revoke() {
+        abortScope('native-client: the owned Session retired its scoped contribution')
+        cleanup()
+      },
+    }
+  } catch (error) {
+    settled = true
+    cleanup()
+    await disposeContributionHolds(holds)
+    if (error instanceof NativeContributionAcquireError) throw error
+    if (state.closed) throw new NativeContributionAcquireError(closedResult())
+    if (!Object.is(captured, currentGeneration(state)) || !isInitialGenerationCurrent(state)) {
+      throw new NativeContributionAcquireError(staleResult())
+    }
+    throw new NativeContributionAcquireError(unknownResult({
+      code: remoteFailureCode(error) ?? 'NATIVE_CONTRIBUTION_UNKNOWN',
+      message: 'The scoped contribution outcome could not be determined.',
+    }, { requestedSessionId: sessionId }))
+  }
+}
+
 class OwnedNativeSession implements NativeSession {
   private readonly lifetime = new AbortController()
   private readonly subscriptions = new Set<() => void>()
   private readonly operations = new Set<Promise<unknown>>()
   private closed = false
   private closePromise: Promise<void> | undefined
+  /** One latched handle-local contribution failure; never a second state machine. */
+  private contributionLost: NativeStaleFailure | undefined
+  /** The explicit local retirement intent (close OR contribution invalidation). */
+  private contributionsRevoked = false
 
   private readonly state: NativeClientState
   private readonly reference: SessionReference
   private readonly binding: SessionBinding
   private readonly historyAddress: SessionAddress
+  private readonly contributionScope: NativeContributionAcquisition | undefined
 
   constructor(
     state: NativeClientState,
     reference: SessionReference,
     binding: SessionBinding,
     historyAddress: SessionAddress,
+    contributionScope?: NativeContributionAcquisition,
   ) {
     this.state = state
     this.reference = reference
     this.binding = binding
     this.historyAddress = historyAddress
+    this.contributionScope = contributionScope
+    for (const hold of contributionScope?.holds ?? []) {
+      // The hold's real end after ready is a handle-local loss. The callback
+      // never awaits this handle's settlement (the consume task must not join
+      // its own teardown).
+      void hold.terminal.then(() => { this.onContributionEnded() })
+    }
   }
 
   get sessionId(): string { return this.reference.sessionId }
   get isClosed(): boolean { return this.closed }
   matchesSession(session: unknown): boolean { return this.binding.session === session }
   bindingIdentity(): object { return this.binding }
-  isCurrentBinding(): boolean { return this.state.sessions.binding(this.sessionId as SessionId) === this.binding }
+  isCurrentBinding(): boolean {
+    return !this.closed && !this.state.closed && this.contributionLost === undefined
+      && this.state.sessions.binding(this.sessionId as SessionId) === this.binding
+  }
   lifetimeSignal(): AbortSignal { return this.lifetime.signal }
   continuedCalls(): readonly { readonly callId: string; readonly questions: unknown; readonly state: 'open' | 'continued' }[] {
     if (this.closed || this.state.closed || !isInitialGenerationCurrent(this.state) || !this.isCurrentBinding()) return []
@@ -3299,6 +3612,7 @@ class OwnedNativeSession implements NativeSession {
     if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
       return { kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }
     }
+    if (this.contributionLost !== undefined) return this.contributionLost
     return undefined
   }
 
@@ -3311,6 +3625,7 @@ class OwnedNativeSession implements NativeSession {
     if (this.state.sessions.binding(this.sessionId as SessionId) !== this.binding) {
       return { kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }
     }
+    if (this.contributionLost !== undefined) return this.contributionLost
     return { signal: this.signal(signal), generation: currentGeneration(this.state) }
   }
 
@@ -3442,6 +3757,12 @@ class OwnedNativeSession implements NativeSession {
       }
     }
     try {
+      // A contribution invalidation aborts the handle lifetime; the observer
+      // publishes its ONE terminal frame through the same notify/recheck owner.
+      // A normal close has already latched `closed`, so this emits nothing.
+      const onLifetimeAbort = (): void => { notify() }
+      this.lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true })
+      offs.push(() => this.lifetime.signal.removeEventListener('abort', onLifetimeAbort))
       offs.push(this.binding.session.subscribe(notify))
       for (const key of NATIVE_PROJECTION_KEYS) {
         offs.push(this.binding.session.projections.faceOf(key).subscribe(notify))
@@ -4122,6 +4443,12 @@ class OwnedNativeSession implements NativeSession {
     }
     offs.push(this.state.sessions.list.subscribe(read))
     offs.push(jobs.state.subscribe(read))
+    const onLifetimeAbort = (): void => {
+      if (released) return
+      terminal(this.contributionLost ?? staleResult())
+    }
+    this.lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true })
+    offs.push(() => this.lifetime.signal.removeEventListener('abort', onLifetimeAbort))
     offs.push(this.state.generation.subscribe(() => {
       if (released || this.closed || this.state.closed) return
       terminal(staleResult())
@@ -4132,6 +4459,22 @@ class OwnedNativeSession implements NativeSession {
   }
 
   close(): Promise<void> {
+    return this.beginSettlement('closed')
+  }
+
+  /**
+   * ONE handle-local contribution ended after ready without an explicit close:
+   * latch the stale fact, publish it to the existing observers through their
+   * normal terminal path, and run the SAME settlement as an explicit close.
+   * The consuming task never awaits this settlement (that would join its own
+   * teardown).
+   */
+  private onContributionEnded(): void {
+    if (this.closed || this.state.closed || this.contributionLost !== undefined || this.contributionsRevoked) return
+    void this.beginSettlement('lost')
+  }
+
+  private beginSettlement(kind: 'closed' | 'lost'): Promise<void> {
     if (this.closePromise !== undefined) return this.closePromise
     let settle!: () => void
     let fail!: (error: unknown) => void
@@ -4139,26 +4482,17 @@ class OwnedNativeSession implements NativeSession {
       settle = resolve
       fail = reject
     })
-    runOwned('native-client: Session close', async () => {
-      this.closed = true
-      this.lifetime.abort(new Error('native-client: Session closed'))
-      const errors: unknown[] = []
-      for (const release of [...this.subscriptions]) {
-        try { release() } catch (error) { errors.push(error) }
-      }
-      this.subscriptions.clear()
-      await Promise.allSettled([...this.operations])
-      try { this.reference.release() } catch (error) { errors.push(error) }
-      this.state.handles.delete(this)
-      const siblings = this.state.handlesBySession.get(this.sessionId)
-      siblings?.delete(this)
-      if (siblings?.size === 0) this.state.handlesBySession.delete(this.sessionId)
-      this.state.notifyHandles()
-      if (errors.length > 0) {
-        const primary = errors[0] instanceof Error ? errors[0] : new Error(String(errors[0]))
-        for (const error of errors.slice(1)) mergeCause(primary, error)
-        throw primary
-      }
+    if (kind === 'closed') this.closed = true
+    else this.contributionLost = contributionLostResult()
+    this.contributionsRevoked = true
+    // The abort is the ONE synchronous invalidation owner: a contribution loss
+    // publishes its single stale terminal to existing observers here, while a
+    // normal close keeps them silent because `closed` was latched first.
+    this.lifetime.abort(new Error(kind === 'closed'
+      ? 'native-client: Session closed'
+      : 'native-client: scoped contribution ended'))
+    runOwned(kind === 'closed' ? 'native-client: Session close' : 'native-client: Session contribution settlement', async () => {
+      await this.settleOwnedSession()
     }, {
       diag: this.state.diag,
       sessionId: () => this.sessionId,
@@ -4166,6 +4500,36 @@ class OwnedNativeSession implements NativeSession {
       onError: error => fail(error),
     })
     return this.closePromise
+  }
+
+  /**
+   * The ONE local settlement: release observers, join/dispose the actual hold
+   * streams, drain this handle's operations, then release the exact reference
+   * exactly once and remove the handle sets. It never waits for the Host MCP
+   * terminal; that responsibility belongs to the Host-entry owner.
+   */
+  private async settleOwnedSession(): Promise<void> {
+    const errors: unknown[] = []
+    for (const release of [...this.subscriptions]) {
+      try { release() } catch (error) { errors.push(error) }
+    }
+    this.subscriptions.clear()
+    // Withdraw the hold scope FIRST (it aborts the private streams), then join
+    // their real local consumption. Never waits for Host MCP retirement.
+    this.contributionScope?.revoke()
+    errors.push(...await disposeContributionHolds(this.contributionScope?.holds ?? []))
+    await Promise.allSettled([...this.operations])
+    try { this.reference.release() } catch (error) { errors.push(error) }
+    this.state.handles.delete(this)
+    const siblings = this.state.handlesBySession.get(this.sessionId)
+    siblings?.delete(this)
+    if (siblings?.size === 0) this.state.handlesBySession.delete(this.sessionId)
+    this.state.notifyHandles()
+    if (errors.length > 0) {
+      const primary = errors[0] instanceof Error ? errors[0] : new Error(String(errors[0]))
+      for (const error of errors.slice(1)) mergeCause(primary, error)
+      throw primary
+    }
   }
 }
 
@@ -4803,8 +5167,10 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           error => classifySessionArchiveFailure(error, archived),
         )
       })()),
-      openSession: sessionId => trackClientOperation(activeState, (async () => {
+      openSession: (sessionId, options) => trackClientOperation(activeState, (async () => {
         requireNonEmpty(sessionId, 'sessionId')
+        // Full public options capture happens before retain or any dispatch.
+        const contributions = captureContributionOptions(options)
         if (activeState.closed) return closedResult()
         if (!isInitialGenerationCurrent(activeState)) return staleResult()
         const captured = currentGeneration(activeState)
@@ -4813,35 +5179,40 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           source: 'controllerOperation',
           signal: activeState.lifetime.signal,
         })
+        let acquisition: NativeContributionAcquisition | undefined
+        let referenceTransferred = false
         try {
           await abortable(reference.ready, activeState.lifetime.signal)
           const binding = reference.binding
           const snapshot = binding.session.getSnapshot()
-          if (activeState.closed) {
-            reference.release()
-            return closedResult()
-          }
+          if (activeState.closed) return closedResult()
           if (!Object.is(captured, currentGeneration(activeState)) || !isInitialGenerationCurrent(activeState)) {
-            reference.release()
             return staleResult()
           }
           if (activeState.sessions.binding(sessionId as SessionId) !== binding) {
-            reference.release()
             return { kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }
           }
           if (snapshot.openState !== 'open') {
-            reference.release()
             return unavailableResult('NATIVE_SESSION_OPEN_FAILED', 'The official Session history open did not complete.')
           }
           const historyAddress = snapshot.subagent === null
             ? ordinaryAddress(sessionId)
             : knownSubagentAddress(snapshot.subagent.address)
-          const handle = new OwnedNativeSession(activeState, reference, binding, historyAddress)
+          if (contributions.systemPromptAppend !== undefined || contributions.mcpServers !== undefined) {
+            acquisition = await acquireNativeContributions(activeState, sessionId, contributions, captured, binding)
+          }
+          const handle = new OwnedNativeSession(activeState, reference, binding, historyAddress, acquisition)
+          // The reference and the exact hold scope now belong to the handle's
+          // ONE settlement; no later failure path may release them separately.
+          referenceTransferred = true
           activeState.handles.add(handle)
           const siblings = activeState.handlesBySession.get(sessionId) ?? new Set<OwnedNativeSession>()
           siblings.add(handle)
           activeState.handlesBySession.set(sessionId, siblings)
           activeState.notifyHandles()
+          acquisition = undefined
+          // The ONE publication sink: the last synchronous currentness check
+          // before returning ok. No later await may turn ok into stale.
           if (activeState.closed || handle.isClosed
             || !Object.is(captured, currentGeneration(activeState))
             || !isInitialGenerationCurrent(activeState)
@@ -4851,13 +5222,19 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           }
           return { kind: 'ok', value: handle }
         } catch (error) {
-          reference.release()
+          if (acquisition !== undefined) {
+            acquisition.revoke()
+            await disposeContributionHolds(acquisition.holds)
+          }
           if (activeState.closed) return closedResult()
           if (!isInitialGenerationCurrent(activeState)) return staleResult()
+          if (error instanceof NativeContributionAcquireError) return error.failure
           return unknownResult(
             failureOf(error, 'NATIVE_SESSION_OPEN_UNKNOWN', 'The Session open outcome could not be determined.', false),
             { requestedSessionId: sessionId },
           )
+        } finally {
+          if (!referenceTransferred) reference.release()
         }
       })()),
       readConfiguration: (sessionId, options) => trackClientOperation(activeState, readRootConfiguration(activeState, sessionId, options?.signal)),

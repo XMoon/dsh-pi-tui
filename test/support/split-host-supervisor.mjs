@@ -274,6 +274,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'skills-catalog', 'skills-recovery',
   'acp-interaction', 'acp-question',
   'acp-content-input', 'acp-content-output', 'acp-stream',
+  'acp-scoped-mcp-b1',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
@@ -982,6 +983,8 @@ function publicHostFacts(handle) {
     scenario: handle.scenario ?? null,
     workloadRoot: handle.workloadRoot ?? null,
     holdReleasePath: handle.holdReleasePath ?? null,
+    lifecycleControlPath: handle.lifecycleControlPath ?? null,
+    scopedMcpServerPath: handle.scopedMcpServerPath ?? null,
     jobWorkRoot: handle.jobWorkRoot ?? null,
     toolReleasePath: handle.toolReleasePath ?? null,
     childReleasePath: handle.childReleasePath ?? null,
@@ -6017,6 +6020,8 @@ async function handleStartHost(message) {
   let shellCompletionLocality = false
   let workloadRoot
   let holdReleasePath
+  let lifecycleControlPath
+  let scopedMcpServerPath
   let jobWorkRoot
   let toolReleasePath
   let childReleasePath
@@ -6285,7 +6290,9 @@ async function handleStartHost(message) {
                 ? 'web-settings-probe'
                 : scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config'
                   ? 'mcp-manager'
-                  : 'default'
+                  : scenario === 'acp-scoped-mcp-b1'
+                    ? 'scoped-mcp-b1'
+                    : 'default'
       if (processC1Work !== undefined && processC1WorkKind !== fixtureKind) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST fixture options (${fixtureKind}) conflict with earlier Host workload (${String(processC1WorkKind)})`)
       }
@@ -6302,6 +6309,8 @@ async function handleStartHost(message) {
                   ? { webSettingsProbe: true }
                   : fixtureKind === 'mcp-manager'
                     ? { mcpManagerProbe: true }
+                    : fixtureKind === 'scoped-mcp-b1'
+                    ? { scopedMcpB1: true }
                     : scenario === 'f7a-authorization' || scenario === 'f7b-credential-records'
                       ? { officialAuthorization: true, officialCredentials: true }
                       : message.enableSessionSearch === true
@@ -6531,6 +6540,18 @@ async function handleStartHost(message) {
         holdReleasePath = join(workloadRoot, 'long-turn.release')
         env.C1_HOLD_LONG_TURN = holdReleasePath
       }
+      if (scenario === 'acp-scoped-mcp-b1') {
+        lifecycleControlPath = join(workloadRoot, 'lifecycle-control')
+        mkdirSync(lifecycleControlPath, { recursive: true, mode: 0o700 })
+        holdReleasePath = join(workloadRoot, 'b1-long-turn.release')
+        env.C1_HOLD_LONG_TURN = holdReleasePath
+        env.C1_LIFECYCLE_CONTROL = lifecycleControlPath
+        env.C1_B1_CONTROL = join(workloadRoot, 'b1-control.json')
+        scopedMcpServerPath = processC1Work.scopedMcpServerPath
+        if (typeof scopedMcpServerPath !== 'string' || scopedMcpServerPath === '') {
+          throw new Error('START_HOST: acp-scoped-mcp-b1 requires the real scoped MCP server fixture')
+        }
+      }
       if (message.holdTool === true) {
         toolReleasePath = join(workloadRoot, 'tool.release')
         env.C1_HOLD_TOOL = toolReleasePath
@@ -6706,6 +6727,8 @@ async function handleStartHost(message) {
     shellCompletionLocality,
     workloadRoot,
     holdReleasePath,
+    lifecycleControlPath,
+    scopedMcpServerPath,
     jobWorkRoot,
     toolReleasePath,
     childReleasePath,
@@ -6861,6 +6884,8 @@ async function handleStartHost(message) {
     crashSignal: handle.crashSignal ?? null,
     workloadRoot: handle.workloadRoot ?? null,
     holdReleasePath: handle.holdReleasePath ?? null,
+    lifecycleControlPath: handle.lifecycleControlPath ?? null,
+    scopedMcpServerPath: handle.scopedMcpServerPath ?? null,
     jobWorkRoot: handle.jobWorkRoot ?? null,
     toolReleasePath: handle.toolReleasePath ?? null,
     childReleasePath: handle.childReleasePath ?? null,
