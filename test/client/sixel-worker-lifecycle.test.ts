@@ -189,6 +189,7 @@ test('the lane waits for the REAL worker termination before starting the next jo
   const originalOnce: Once = workerThreads.Worker.prototype.once
   const originalTerminate: Terminate = workerThreads.Worker.prototype.terminate
   const created: unknown[] = []
+  let firstWorkerName: unknown
   const terminations: { worker: unknown; resolved: boolean }[] = []
   const SLOW_TERMINATE_MS = 300
 
@@ -197,7 +198,10 @@ test('the lane waits for the REAL worker termination before starting the next jo
     event: string,
     listener: (...args: unknown[]) => void,
   ): InstanceType<typeof workerThreads.Worker> {
-    if (!created.includes(this)) created.push(this)
+    if (!created.includes(this)) {
+      if (created.length === 0) firstWorkerName = Reflect.get(this, 'threadName')
+      created.push(this)
+    }
     return originalOnce.call(this, event, listener)
   } as Once
   // Slow down ONLY the resolution of terminate(): the worker still terminates,
@@ -234,6 +238,7 @@ test('the lane waits for the REAL worker termination before starting the next jo
     const raster = await following
     assert.notEqual(raster, null, 'the following job must still produce a raster')
 
+    assert.equal(firstWorkerName, 'xmdsh-sixel', 'the real encoding worker has its diagnostic name')
     const record = terminations.find((entry) => entry.worker === abortedWorker)
     assert.ok(record !== undefined, 'the aborted job must have terminated its own worker')
     assert.equal(

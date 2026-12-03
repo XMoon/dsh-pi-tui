@@ -170,6 +170,25 @@ test('starts one real public daemon Client and Host from the installed CLI', asy
     expect(launch.hostAttempt?.winner).toBe(true)
     expect(launch.hostAttempt?.published).toBe(true)
 
+    if (process.platform === 'linux') {
+      const host = launch.host!
+      const client = launch.client!
+      const beforeNames = await launch.kernelState()
+      expect(beforeNames.hostState).toBe('alive')
+      expect(beforeNames.clientState).toBe('alive')
+      expect(beforeNames.hostPid).toBe(host.pid)
+      expect(beforeNames.hostBirth).toBe(host.birth)
+      expect(beforeNames.clientPid).toBe(client.pid)
+      expect(readFileSync(`/proc/${host.pid}/task/${host.pid}/comm`, 'utf8').trimEnd()).toBe('xmdsh-host')
+      expect(readFileSync(`/proc/${client.pid}/task/${client.pid}/comm`, 'utf8').trimEnd()).toBe('xmdsh-client')
+      const afterNames = await launch.kernelState()
+      expect(afterNames.hostState).toBe('alive')
+      expect(afterNames.clientState).toBe('alive')
+      expect(afterNames.hostPid).toBe(host.pid)
+      expect(afterNames.hostBirth).toBe(host.birth)
+      expect(afterNames.clientPid).toBe(client.pid)
+    }
+
     const sessionId = await scene.waitForNewSessionId(before, 'public cold activated Session')
     const header = await scene.waitForHostSessionHeader(sessionId, 'public cold Session header')
     expect(header.type, 'the durable Session header').toBe('session')
