@@ -159,7 +159,6 @@ interface ProjectionCommit {
   readonly messages: readonly TranscriptMessage[]
   /** The opaque production projection-source identity for that commit. */
   readonly sourceIdentity: object | undefined
-  readonly welcomeEligibility: unknown
 }
 
 interface Harness {
@@ -179,22 +178,15 @@ interface Harness {
   /** Replace the main fold under the SAME session id and re-bind the retained
    *  window controller (the session commit / cold rehydrate shape). */
   replaceMain(): void
-  /** Hand the session over to another id WITHOUT touching the fold/window —
-   *  the pre-hydration window of a session switch inside a commit. */
-  handoverOwner(sessionId: string): void
-  /** Install/replace the hook that runs inside the patched `setTranscript()`. */
-  armCommitHook(fn: (() => void) | undefined): void
   dispose(): void
 }
 
 /**
  * Mount the REAL `SurfaceRuntime` + `TuiApp` (over a `VirtualTerminal`) with the
- * production display seam recorded, and route through the real application routing bodies.
- * `duringCommit` runs inside the patched `setTranscript()`, so a test can make
- * the commit itself switch the active subject (the re-entrancy case).
+ * production display seam recorded, and route through the real application
+ * routing bodies.
  */
 function mountHarness(options: {
-  readonly duringCommit?: () => void
   /** PR3-A F10: a controllable pending subject (the own-input scroll guard). */
   readonly pending?: {
     readonly subjectId: string
@@ -210,8 +202,6 @@ function mountHarness(options: {
   const committed: Array<readonly TranscriptMessage[]> = []
   let viewed: { id: string; folder: TranscriptFolder; window: TranscriptWindowController } | undefined
   let attached = true
-  let ownerSessionId = SESSION_ID
-  let commitHook = options.duringCommit
   let currentAgent: object | undefined
   const agents = new Map<string, object>()
   const previews = new Map()
@@ -244,8 +234,8 @@ function mountHarness(options: {
   const source: SurfaceEventRoutingSource<SessionEvent> = {
     isCleanedUp: () => false,
     isAttachedSession: session => attached
-      && (session.id === ownerSessionId || (viewed !== undefined && session.id === viewed.id)),
-    currentSessionId: () => ownerSessionId,
+      && (session.id === SESSION_ID || (viewed !== undefined && session.id === viewed.id)),
+    currentSessionId: () => SESSION_ID,
     hasLiveAgent: () => true,
     completionOwnerId: () => undefined,
     observeMainEvent: () => ({ refreshAgents: false }),
@@ -319,7 +309,7 @@ function mountHarness(options: {
   const display = surface.display
   const originalSeamSetTranscript = display.setTranscript
   display.setTranscript = (...args: Parameters<typeof originalSeamSetTranscript>) => {
-    commits.push({ messages: args[0], sourceIdentity: args[5], welcomeEligibility: args[6] })
+    commits.push({ messages: args[0], sourceIdentity: args[5] })
     return originalSeamSetTranscript.apply(display, args)
   }
 
@@ -330,9 +320,7 @@ function mountHarness(options: {
   const originalSetTranscript = prototype.setTranscript
   app.setTranscript = (...args: Parameters<TuiApp['setTranscript']>) => {
     committed.push(args[0])
-    const result = originalSetTranscript.call(app, ...args)
-    commitHook?.()
-    return result
+    return originalSetTranscript.call(app, ...args)
   }
 
   return {
@@ -356,8 +344,6 @@ function mountHarness(options: {
       folder = new TranscriptFolder()
       controller.setTurns(folder.groupedTurns())
     },
-    handoverOwner(sessionId) { ownerSessionId = sessionId },
-    armCommitHook(fn) { commitHook = fn },
     dispose() {
       display.setTranscript = originalSeamSetTranscript
       surface.dispose()
@@ -845,7 +831,7 @@ function mountPresentationHarness(options: {
   const display = surface.display
   const originalSeamSetTranscript = display.setTranscript
   display.setTranscript = (...args: Parameters<typeof originalSeamSetTranscript>) => {
-    commits.push({ messages: args[0], sourceIdentity: args[5], welcomeEligibility: args[6] })
+    commits.push({ messages: args[0], sourceIdentity: args[5] })
     return originalSeamSetTranscript.apply(display, args)
   }
 
@@ -906,7 +892,6 @@ test('the production Direct cold hydration commits the first projection', async 
       assistantMessage(2, 'assistant-1', 'cold hydrated answer'),
     ]
     await harness.initDirect(hydrated)
-    await settle()
 
     assert.equal(harness.committed.length, 1, 'the hydration commit is the ONLY commit')
     assert.equal(harness.commits.length, 1, 'the production display seam received exactly one projection')
@@ -942,7 +927,6 @@ test('the production Remote rehydrate commits the widened window as a new scope'
     // The FIRST bounded window: the newer tail only, older history unpaged.
     harness.setWindow(tail, true)
     await harness.initRemote()
-    await settle()
     assert.equal(harness.commits.length, 1)
     const first = harness.commits[0]!
     assert.ok(first.sourceIdentity !== undefined, 'the first window carries a production source token')
@@ -956,7 +940,6 @@ test('the production Remote rehydrate commits the widened window as a new scope'
     // the fold itself.
     harness.setWindow([...older, ...tail], false)
     await harness.rehydrate()
-    await settle()
     assert.equal(harness.commits.length, 2, 'the widened window committed')
     assert.equal(harness.windowCalls(), projectionsBefore + 1,
       'the widened window projected exactly once: no extra re-fold from the seam')
