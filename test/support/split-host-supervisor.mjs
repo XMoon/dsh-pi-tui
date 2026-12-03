@@ -11747,6 +11747,11 @@ async function handleObserveUiStoppedHost(message) {
   if (actor.hostId !== host.hostId) {
     throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client is not attached to this Host')
   }
+  if (actor.readyHost === undefined
+    || actor.readyHost.hostPid !== host.ready.localHost.hostPid
+    || actor.readyHost.instanceId !== host.ready.localHost.instanceId) {
+    throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client is not authenticated to this exact Host')
+  }
   if (actor.terminalMode !== 'normal' || actor.closed !== true
     || actor.verifiedTerminal?.kind !== 'native'
     || actor.verifiedTerminal.code !== 0 || actor.verifiedTerminal.signal !== null) {
