@@ -7758,12 +7758,6 @@ async function handleOpenAcpCarrierRaw(message) {
   const { target, release } = acpRawConnectTarget(endpoint, scopeDir)
   let released = false
   const releaseOnce = () => { if (released) return; released = true; release() }
-  try {
-    captureAcpEndpointReservation(scopeId, endpoint, `${label}: pre-connect`)
-  } catch (error) {
-    releaseOnce()
-    throw error
-  }
   const candidate = netConnect(target)
   const pendingSettlement = Promise.withResolvers()
   const pending = { socket: candidate, release: releaseOnce, settled: false, done: pendingSettlement.promise }
@@ -7772,9 +7766,18 @@ async function handleOpenAcpCarrierRaw(message) {
   let socket
   try {
     socket = await new Promise((resolve, reject) => {
-      const failed = error => { reject(new Error(`${label}: ${boundedError(error)}`)) }
-      candidate.once('connect', () => { candidate.off('error', failed); resolve(candidate) })
+      let settled = false
+      const cleanup = () => {
+        candidate.off('connect', connected)
+        candidate.off('error', failed)
+        candidate.off('close', closed)
+      }
+      const connected = () => { if (settled) return; settled = true; cleanup(); resolve(candidate) }
+      const failed = error => { if (settled) return; settled = true; cleanup(); reject(new Error(`${label}: ${boundedError(error)}`)) }
+      const closed = () => { if (settled) return; settled = true; cleanup(); reject(new Error(`${label}: the ACP socket closed before connect`)) }
+      candidate.once('connect', connected)
       candidate.once('error', failed)
+      candidate.once('close', closed)
     })
   } catch (error) {
     try { candidate.destroy() } catch { /* already gone */ }
@@ -7786,13 +7789,33 @@ async function handleOpenAcpCarrierRaw(message) {
     releaseOnce()
     throw error
   }
+  if (lifecycleClosed) {
+    try { socket.destroy() } catch { /* already gone */ }
+    await Promise.race([pending.done, sleep(5_000).then(() => {
+      throw new Error(`${label}: the late ACP connect did not close`)
+    })])
+    pending.settled = true
+    acpPendingConnects.delete(pending)
+    releaseOnce()
+    throw new Error(`${label}: the carrier lifecycle closed during connect`)
+  }
+  try {
+    const facts = acpPathFacts(endpoint)
+    rememberAcpEndpointReservation(scopeId, endpoint, facts, `${label}: admitted producer`)
+    acpScopeReservation.producer = { hostId: handle.hostId, hostBirth: handle.birth, hostPid: handle.child.pid }
+  } catch (error) {
+    try { socket.destroy() } catch { /* already gone */ }
+    await Promise.race([pending.done, sleep(5_000).then(() => {
+      throw new Error(`${label}: the failed producer capture did not close`)
+    })])
+    pending.settled = true
+    acpPendingConnects.delete(pending)
+    releaseOnce()
+    throw error
+  }
   pending.settled = true
   acpPendingConnects.delete(pending)
   releaseOnce()
-  if (lifecycleClosed) {
-    try { socket.destroy() } catch { /* already gone */ }
-    throw new Error(`${label}: the carrier lifecycle closed during connect`)
-  }
   const carrier = createAcpCarrier({
     kind: 'raw',
     label: message.label,
@@ -8421,8 +8444,15 @@ async function handleReplaceAcpPath(message) {
   try {
     writeFileSync(endpoint, ACP_FOREIGN_FILE_BYTES, { mode: 0o600, flag: 'wx' })
   } catch (error) {
-    acpPathReplacement = undefined
-    renameSync(saved, endpoint)
+    try {
+      renameSync(saved, endpoint)
+      acpPathReplacement = undefined
+    } catch (rollbackError) {
+      throw new AggregateError([
+        new Error(`${label}: the sentinel could not be created: ${boundedError(error)}`),
+        new Error(`${label}: the saved socket rollback failed: ${boundedError(rollbackError)}`),
+      ], `${label}: sentinel and rollback both failed`)
+    }
     throw new Error(`${label}: the sentinel could not be created: ${boundedError(error)}`)
   }
   const sentinel = acpPathFacts(endpoint)
@@ -8430,9 +8460,17 @@ async function handleReplaceAcpPath(message) {
   if (!sentinel.isFile || sentinel.isSymbolicLink || !savedFacts.isSocket
     || savedFacts.dev !== facts.dev || savedFacts.ino !== facts.ino) {
     try {
-      unlinkSync(endpoint)
+      // Only the sentinel actually created above may be removed; an unknown
+      // pathname is retained with the transaction for diagnosis.
+      if (sentinel.isFile && !sentinel.isSymbolicLink) unlinkSync(endpoint)
       renameSync(saved, endpoint)
-    } catch { /* the primary identity failure is retained */ }
+      acpPathReplacement = undefined
+    } catch (rollbackError) {
+      throw new AggregateError([
+        new Error(`${label}: the replaced path does not carry the exact saved socket/sentinel identity`),
+        new Error(`${label}: the saved socket rollback failed: ${boundedError(rollbackError)}`),
+      ], `${label}: identity and rollback both failed`)
+    }
     throw new Error(`${label}: the replaced path does not carry the exact saved socket/sentinel identity`)
   }
   acpPathReplacement = {
@@ -8802,19 +8840,23 @@ function assertAcpNormalTerminal(reason) {
 }
 
 async function closeAcpCarriers(reason) {
-  for (const pending of acpPendingConnects) {
+  const failures = []
+  for (const pending of [...acpPendingConnects]) {
     if (pending.settled) continue
-    pending.settled = true
-    try { pending.socket.destroy() } catch { /* already gone */ }
-    pending.release()
-    await Promise.race([pending.done, sleep(5_000).then(() => {
-      throw new Error(`${reason}: a pending ACP connect did not close`)
-    })])
+    try {
+      try { pending.socket.destroy() } catch { /* already gone */ }
+      await Promise.race([pending.done, sleep(5_000).then(() => {
+        throw new Error(`${reason}: a pending ACP connect did not close`)
+      })])
+      pending.settled = true
+      acpPendingConnects.delete(pending)
+      pending.release()
+    } catch (error) {
+      failures.push(new Error(`pending ACP connect: ${boundedError(error)}`))
+    }
   }
-  acpPendingConnects.clear()
   const allCarriers = [...acpCarriers.values()]
   const live = allCarriers.filter(carrier => carrier.terminalSettled !== true)
-  const failures = []
   for (const carrier of live) {
     carrier.closed = true
     try {
@@ -17769,9 +17811,20 @@ async function validateQualificationClientTerminal(handle, exit) {
     return { outcome: 'normal-exit', readyEmitted: true, generationId: ready.generationId ?? null }
   }
   if (QUALIFICATION_SUCCESS_MODES.has(mode)) {
+    const stoppedHost = hosts.find(candidate => candidate.hostId === handle.expectedHostId)
+    const launchAbsent = processScope !== undefined && !acpPathFacts(join(processScope.dir, 'launch.json')).present
     const exactStoppedPeer = mode === 'peer-acp'
+      && stoppedHost !== undefined
+      && stoppedHost.signalIntent === 'SIGTERM'
+      && (stoppedHost.exited === true || stoppedHost.finished === true)
       && ready !== undefined && ready.phase === 'peer-ready'
+      && ready.hostPid === stoppedHost.child.pid
+      && ready.hostInstanceId === stoppedHost.ready?.localHost?.instanceId
       && failure?.code === 'LOCAL_FILE_UNSAFE'
+      && failure?.phase === 'after-context'
+      && typeof failure?.error === 'string'
+      && failure.error.includes('instance.json has no matching launch.json')
+      && launchAbsent
     if (exactStoppedPeer && exit.code === 1 && exit.signal === null
       && cleanupCompleted.length === 1 && cleanupFailures.length === 0) {
       // Only the exact stopped generation may consume its actual recorded fatal
