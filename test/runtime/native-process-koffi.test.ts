@@ -22,6 +22,7 @@ import test, { type TestContext } from 'node:test'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { copyKoffiPackage } from '../support/darwin-koffi-fixture.ts'
 import { resolveDshKoffi } from '../../src/runtime/native-process/darwin.ts'
+import { nameMainThread } from '../../src/runtime/process/thread-name.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const KOFFI_VERSION = JSON.parse(readFileSync(join(dirname(createRequire(import.meta.url).resolve('koffi')), 'package.json'), 'utf8')).version as string
@@ -234,4 +235,73 @@ test('a Direct launcher entry wins over an inherited Split anchor', { skip: DARW
   assert.match(diagnostic, /^[0-9A-F-]{36}:\d+:\d+\.\d+$/u)
   assert.ok(direct.marker !== undefined && existsSync(direct.marker), 'the Direct installation Koffi must be the loaded module')
   assert.ok(inherited.marker === undefined || !existsSync(inherited.marker), 'the inherited Split anchor Koffi must never load')
+})
+
+const NATIVE_NAMING_ONLY = process.platform !== 'darwin' && process.platform !== 'win32'
+  ? 'native thread naming requires macOS or Windows' : false
+
+test('names the calling native thread through the installed DSH Koffi owner', { skip: NATIVE_NAMING_ONLY, timeout: 60_000 }, t => {
+  const value = fixture(t, { wrapped: true })
+  const naming = pathToFileURL(join(ROOT, 'src', 'runtime', 'process', 'thread-name.ts')).href
+  const resolver = pathToFileURL(join(ROOT, 'src', 'runtime', 'native-process', 'installed-dsh.ts')).href
+  const script = `
+    import assert from 'node:assert/strict';
+    import { existsSync } from 'node:fs';
+    import { createRequire } from 'node:module';
+    import { nameMainThread } from ${JSON.stringify(naming)};
+    import { resolveDshKoffi } from ${JSON.stringify(resolver)};
+    const anchor = ${JSON.stringify(value.anchor)};
+    const warnings = [];
+    const diag = { warn: (message, fields) => warnings.push({ message, fields }) };
+    const argv = [...process.argv];
+    nameMainThread('xmdsh-host', anchor, diag);
+    assert.deepEqual(warnings, []);
+    // Check the actual owner before the independent reader loads its binding.
+    assert.ok(existsSync(${JSON.stringify(value.marker)}));
+    const koffi = createRequire(anchor)(resolveDshKoffi(anchor));
+    function readName() {
+      if (process.platform === 'darwin') {
+        const lib = koffi.load('/usr/lib/libSystem.B.dylib');
+        const self = lib.func('pthread_self', 'void *', []);
+        const getName = lib.func('pthread_getname_np', 'int', ['void *', 'void *', 'size_t']);
+        const buffer = Buffer.alloc(64);
+        assert.equal(getName(self(), buffer, buffer.length), 0);
+        return buffer.toString('utf8').split('\\0', 1)[0];
+      }
+      const lib = koffi.load('kernel32.dll');
+      const currentThread = lib.func('__stdcall', 'GetCurrentThread', 'void *', []);
+      const getDescription = lib.func('__stdcall', 'GetThreadDescription', 'int32', ['void *', 'void *']);
+      const localFree = lib.func('__stdcall', 'LocalFree', 'void *', ['void *']);
+      const output = Buffer.alloc(koffi.sizeof('void *'));
+      assert.ok(getDescription(currentThread(), output) >= 0);
+      const pointer = koffi.decode(output, 'void *');
+      assert.ok(pointer);
+      try {
+        return koffi.decode(pointer, 'const char16_t *');
+      } finally {
+        assert.equal(localFree(pointer), null);
+      }
+    }
+    assert.equal(readName(), 'xmdsh-host');
+    nameMainThread('xmdsh-client', anchor, diag);
+    assert.deepEqual(warnings, []);
+    assert.equal(readName(), 'xmdsh-client');
+    assert.deepEqual(process.argv, argv);
+  `
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    timeout: 30_000,
+    env: { ...process.env, NODE_PATH: '' },
+  })
+  assert.equal(result.status, 0, result.stderr)
+})
+
+test('missing native naming dependency reports unavailability without throwing', { skip: NATIVE_NAMING_ONLY }, t => {
+  const value = fixture(t, { koffi: false })
+  const warnings: unknown[] = []
+  assert.doesNotThrow(() => nameMainThread('xmdsh-host', value.anchor, {
+    warn: (_message, fields) => { warnings.push(fields?.code) },
+  }))
+  assert.deepEqual(warnings, ['NATIVE_UNAVAILABLE'])
 })

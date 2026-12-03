@@ -52,6 +52,7 @@ import {
 } from './local-scope.ts'
 import { createWin32StopWaiter, type Win32StopWaiter } from '../../runtime/native-process/win32.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
+import { nameMainThread } from '../../runtime/process/thread-name.ts'
 import type { ProfileConfigEditorLike } from '../config/profile-preferences-migration.ts'
 import type { SettingsFormsLike } from '../../runtime/config-port.ts'
 import type { RootRuntimeOwnerFacts } from './host-bootstrap.ts'
@@ -2979,6 +2980,7 @@ function optionsFromEnvironment(): LocalHostEntryOptions {
 if (import.meta.main) {
   try {
     const options = optionsFromEnvironment()
+    nameMainThread('xmdsh-host', options.dshAnchor, createEntryDiag('host'))
     // The Host inherits the OS manager's environment, not an interactive
     // shell's. Append the common tool directories that already exist before
     // the official profile boot snapshots this process environment; the mode

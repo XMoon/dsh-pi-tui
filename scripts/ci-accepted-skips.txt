@@ -58,3 +58,8 @@ the launchd public-start route requires macOS
 the native launchd lifecycle requires macOS
 the launchd manager uses the macOS native plist decoder
 the native plist decoder is macOS-only
+
+# Native thread naming uses pthread_setname_np on Darwin and
+# SetThreadDescription on Windows. Neither platform API can run on the
+# Linux product runner; actual native readback remains platform qualification.
+^native thread naming requires macOS or Windows$

@@ -546,6 +546,7 @@ export class SixelEncoder {
   async #quantize(job: Job, palettized: Palettized): Promise<SixelRaster> {
     const { plan, rgba, palette } = palettized
     const worker = new Worker(SIXEL_WORKER_SOURCE, {
+      name: 'xmdsh-sixel',
       eval: true,
       workerData: {
         modulePath: resolveCodecModulePath(),
