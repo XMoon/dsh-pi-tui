@@ -60,6 +60,8 @@ async function openInitialized(scene: SplitProcessScene): Promise<{ carrier: Acp
     clientCapabilities: {},
   })
   expect(initialized.protocolVersion, 'the public SDK initializes ACP v1').toBe(1)
+  expect(initialized.agentInfo?.name, 'the public SDK sees the installed agent name').toBe('dsh-pi-tui')
+  expect(initialized.agentInfo?.version, 'the public SDK sees the installed bundle version').toBe(scene.scope.bundleVersion)
   return { carrier, connection }
 }
 
@@ -201,6 +203,7 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     expect(hostStill?.instanceId).toBe(startedInstanceId)
 
     const offRefusal = await scene.openAcpStdio()
+    await offRefusal.drainOutput()
     const offTerminal = await offRefusal.waitTerminal(60_000)
     expect(offTerminal.kind).toBe('exit')
     expect(offTerminal.code).toBe(3)

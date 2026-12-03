@@ -34,6 +34,7 @@ export class AcpRawPeer {
   readonly #queue: Record<string, any>[] = []
   #waiter: PendingRequest | undefined
   #buffer = ''
+  #decoder = new TextDecoder('utf-8', { fatal: true })
   #sequence = 1
   #closed = false
   #failure: Error | undefined
@@ -49,8 +50,12 @@ export class AcpRawPeer {
     try {
       for (;;) {
         const { value, done } = await reader.read()
-        if (done) break
-        this.#buffer += Buffer.from(value).toString('utf8')
+        if (done) {
+          this.#buffer += this.#decoder.decode()
+          if (this.#buffer.trim() !== '') this.#fail(new Error('ACP raw peer: the carrier ended with an incomplete frame'))
+          break
+        }
+        this.#buffer += this.#decoder.decode(value, { stream: true })
         this.#drainLines()
       }
     } catch (error) {
@@ -65,14 +70,28 @@ export class AcpRawPeer {
     for (;;) {
       const newline = this.#buffer.indexOf('\n')
       if (newline < 0) return
-      const line = this.#buffer.slice(0, newline).trim()
+      const line = this.#buffer.slice(0, newline)
       this.#buffer = this.#buffer.slice(newline + 1)
-      if (line === '') continue
+      if (line === '') {
+        this.#fail(new Error('ACP raw peer: the carrier emitted an empty NDJSON line'))
+        return
+      }
       let message: Record<string, any>
       try {
         message = JSON.parse(line) as Record<string, any>
       } catch {
         this.#fail(new Error(`ACP raw peer: malformed complete line ${JSON.stringify(line.slice(0, 200))}`))
+        return
+      }
+      if (message === null || typeof message !== 'object' || Array.isArray(message)
+        || message.jsonrpc !== '2.0'
+        || (!Object.prototype.hasOwnProperty.call(message, 'id') && typeof message.method !== 'string')
+        || (Object.prototype.hasOwnProperty.call(message, 'id')
+          && (message.id !== null && typeof message.id !== 'number'
+            || (!Object.prototype.hasOwnProperty.call(message, 'result')
+              && !Object.prototype.hasOwnProperty.call(message, 'error'))))
+        || (message.id === null && !Object.prototype.hasOwnProperty.call(message, 'error'))) {
+        this.#fail(new Error('ACP raw peer: malformed JSON-RPC line'))
         return
       }
       this.#dispatch(message)
@@ -168,8 +187,8 @@ export class AcpRawPeer {
 
   async close(): Promise<void> {
     if (this.#closed) return
+    await this.carrier.close()
     this.#closed = true
-    await this.carrier.close().catch(() => undefined)
     await this.#readerDone.catch(() => undefined)
   }
 }

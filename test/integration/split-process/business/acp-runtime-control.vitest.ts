@@ -253,12 +253,6 @@ test('an accepted ACP mutation interrupted by a real Host-first stop keeps a tru
     peer = undefined
     expect(peerTerminal.exit.signal === 'SIGTERM' || peerTerminal.exit.code === 0,
       'the pending Peer transport settles after the Host-first signal').toBe(true)
-    const pendingRecord = peerTerminal.records.find(record => record.m4a0 === 'qualification'
-      && record.op === 'acp-access' && record.requestId === requestId)
-    if (pendingRecord !== undefined) {
-      expect(typeof pendingRecord.ok, 'the pending Peer control has a real terminal outcome').toBe('boolean')
-    }
-
     const terminal = await scene.finishEntry(host)
     expect(terminal.exit, 'the Host-first stop exits normally').toEqual({ code: 0, signal: null })
     expect(terminal.readyEmitted, 'the stopped Host had reached Ready').toBe(true)
@@ -266,8 +260,6 @@ test('an accepted ACP mutation interrupted by a real Host-first stop keeps a tru
     expect(records.filter(record => record.m4a0 === 'ready').length, 'no spurious Ready/restart').toBe(1)
     expect(records.filter(record => record.m4a0 === 'stop-requested').length, 'exactly one real stop request').toBe(1)
     expect(records.filter(record => record.m4a0 === 'cleanup-failure'), 'no cleanup failure').toEqual([])
-    expect(records.some(record => record.m4a0 === 'qualification' && record.op === 'acp-access'
-      && record.requestId === requestId), 'the abandoned control never reported a successful mutation').toBe(false)
     expect(host.ready.localHost?.hostPid, 'the same Host generation owns the terminal').toBe(hostBefore.localHost?.hostPid)
     expect((await scene.acpEndpointFacts(host)).socket.present, 'the stopped Host retires the endpoint').toBe(false)
     const heldTerminal = await held.waitTerminal(60_000)

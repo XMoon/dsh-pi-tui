@@ -844,6 +844,8 @@ export interface AcpCarrier {
   readonly readable: ReadableStream<Uint8Array>
   readonly writable: WritableStream<Uint8Array>
   waitTerminal(timeoutMs?: number): Promise<AcpCarrierTerminal>
+  /** Drain the one Worker-readable stream to EOF when no SDK owns it. */
+  drainOutput(): Promise<void>
   endInput(): Promise<void>
   close(): Promise<void>
   breakOutput(): Promise<void>
@@ -2516,6 +2518,7 @@ class ProcessScene implements SplitProcessScene {
     const scene = this
     let terminal: Promise<AcpCarrierTerminal> | undefined
     let closed = false
+    let closePromise: Promise<void> | undefined
     const readable = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
@@ -2559,13 +2562,27 @@ class ProcessScene implements SplitProcessScene {
         terminal ??= scene.request('ACP_CARRIER_WAIT', { carrierId }, timeoutMs) as Promise<AcpCarrierTerminal>
         return await terminal
       },
+      async drainOutput() {
+        const reader = readable.getReader()
+        try {
+          for (;;) {
+            const { done } = await reader.read()
+            if (done) return
+          }
+        } finally {
+          reader.releaseLock()
+        }
+      },
       async endInput() {
         await scene.request('ACP_CARRIER_END', { carrierId }, 60_000)
       },
       async close() {
         if (closed) return
-        closed = true
-        await scene.request('ACP_CARRIER_CLOSE', { carrierId }, 240_000)
+        closePromise ??= scene.request('ACP_CARRIER_CLOSE', { carrierId }, 240_000).then(
+          () => { closed = true },
+          error => { closePromise = undefined; throw error },
+        )
+        await closePromise
       },
       async breakOutput() {
         await scene.request('ACP_CARRIER_OUTPUT_BREAK', { carrierId }, 60_000)

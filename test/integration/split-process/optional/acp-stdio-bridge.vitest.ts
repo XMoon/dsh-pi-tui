@@ -87,7 +87,7 @@ async function waitForFrame(
   }
 }
 
-async function initializeBridge(bridge: AcpCarrier, label: string) {
+async function initializeBridge(bridge: AcpCarrier, label: string, expectedVersion: string) {
   const app = acp.client({ name: 'dsh-pi-tui-acp-transport-control' })
   const connection = app.connect(acp.ndJsonStream(bridge.writable, bridge.readable))
   const initialized = await connection.agent.request(acp.methods.agent.initialize, {
@@ -95,6 +95,8 @@ async function initializeBridge(bridge: AcpCarrier, label: string) {
     clientCapabilities: {},
   })
   expect(initialized.protocolVersion, `${label}: the public bridge speaks ACP v1`).toBe(1)
+  expect(initialized.agentInfo?.name, `${label}: the installed agentInfo name`).toBe('dsh-pi-tui')
+  expect(initialized.agentInfo?.version, `${label}: the installed agentInfo version`).toBe(expectedVersion)
   const facts = await waitForRelay(bridge, label)
   expectRealRelay(facts, label)
   return { connection, facts }
@@ -102,7 +104,7 @@ async function initializeBridge(bridge: AcpCarrier, label: string) {
 
 async function orderlyBridge(scene: SplitProcessScene, host: Parameters<SplitProcessScene['openAcpStdio']>[0], label: string): Promise<AcpCarrierFacts> {
   const bridge = await scene.openAcpStdio(host)
-  const { facts } = await initializeBridge(bridge, label)
+  const { facts } = await initializeBridge(bridge, label, scene.scope.bundleVersion)
   await bridge.endInput()
   const terminal = await bridge.waitTerminal(180_000)
   expect(exitOf(terminal), `${label}: orderly EOF exits 0`).toEqual({ code: 0, signal: null })
@@ -137,6 +139,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     // ── No Host: the command refuses before spawning the relay, with zero
     // stdout and the fixed missing-Host code. ──────────────────────────────
     const noHost = await scene.openAcpStdio()
+    await noHost.drainOutput()
     const noHostTerminal = await noHost.waitTerminal(120_000)
     expect(exitOf(noHostTerminal), 'missing Host exit code').toEqual({ code: 3, signal: null })
     expect(stderrOf(noHostTerminal), 'missing Host refusal code').toContain('ACP_STDIO_HOST_NOT_READY')
@@ -147,6 +150,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     // ── Ready Host with the default-Off listener: no relay, fixed refusal. ──
     const host = await scene.startHost()
     const off = await scene.openAcpStdio(host)
+    await off.drainOutput()
     const offTerminal = await off.waitTerminal(120_000)
     expect(exitOf(offTerminal), 'disabled listener exit code').toEqual({ code: 3, signal: null })
     expect(stderrOf(offTerminal), 'disabled listener refusal code').toContain('ACP_STDIO_LISTENER_DISABLED')
@@ -158,6 +162,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     // its OWN missing Host; it never borrows the sibling Scene's Host.
     foreignScene = await createSplitProcessScene()
     const foreign = await foreignScene.openAcpStdio()
+    await foreign.drainOutput()
     const foreignTerminal = await foreign.waitTerminal(120_000)
     expect(exitOf(foreignTerminal), 'foreign Profile missing Host exit code').toEqual({ code: 3, signal: null })
     expect(stderrOf(foreignTerminal), 'foreign Profile reports HOST_NOT_READY').toContain('ACP_STDIO_HOST_NOT_READY')
@@ -175,6 +180,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const fault = await scene.setInstallationFault('acp-stdio-entry-absent')
     expect(fault.target, 'the fault targets the installed ACP stdio entry').toContain('dist/acp-stdio.mjs')
     const missing = await scene.openAcpStdio(host)
+    await missing.drainOutput()
     const missingTerminal = await missing.waitTerminal(120_000)
     expect(exitOf(missingTerminal), 'missing installed entry exits 4').toEqual({ code: 4, signal: null })
     expect(stderrOf(missingTerminal), 'missing installed entry reports ENTRY_MISSING').toContain('ACP_STDIO_ENTRY_MISSING')
@@ -202,8 +208,23 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const sessionsBefore = new Set(await scene.sessionIds())
     const hostBefore = await scene.hostStatus(host)
 
+    // A delayed Worker read must not lose the real bytes already written by the
+    // Host: the one paused readable owner retains them until demand arrives.
+    const delayedCarrier = await scene.openAcpRaw(host)
+    const delayedWriter = delayedCarrier.writable.getWriter()
+    await delayedWriter.write(Buffer.from(`${JSON.stringify({
+      jsonrpc: '2.0', id: 77, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} },
+    })}\n`))
+    delayedWriter.releaseLock()
+    await sleep(250)
+    const delayedPeer = new AcpRawPeer(delayedCarrier)
+    const delayedResponse = await delayedPeer.nextMessage(30_000)
+    expect(delayedResponse.id, 'the delayed read receives the exact response id').toBe(77)
+    expect(delayedResponse.result?.protocolVersion, 'the delayed read preserves the real ACP response').toBe(1)
+    await delayedPeer.close()
+
     const bridge = await scene.openAcpStdio(host)
-    const { facts: bridgeFacts } = await initializeBridge(bridge, 'the first public bridge')
+    const { facts: bridgeFacts } = await initializeBridge(bridge, 'the first public bridge', scene.scope.bundleVersion)
     const rawCarrier = await scene.openAcpRaw(host)
     const rawPeer = new AcpRawPeer(rawCarrier)
     expect((await rawPeer.initialize()).result?.protocolVersion, 'the sibling raw peer initializes ACP v1').toBe(1)
@@ -231,7 +252,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     // an orderly EOF: the public command exits 4 with the fixed disconnect
     // class, and the unchanged Host still serves after re-enable. ────────────
     const held = await scene.openAcpStdio(host)
-    const { connection: heldConnection, facts: heldFacts } = await initializeBridge(held, 'the held public bridge')
+    const { connection: heldConnection, facts: heldFacts } = await initializeBridge(held, 'the held public bridge', scene.scope.bundleVersion)
     expect(await scene.acpAccess(peer, false), 'the listener is disabled under a held bridge').toMatchObject({
       ok: true,
       status: 'disabled',
@@ -255,7 +276,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     // ── A real downstream stdout failure exits 4 with the fixed EPIPE class,
     // leaves the Host/TUI untouched, and needs a fresh command afterward. ───
     const epipe = await scene.openAcpStdio(host)
-    const { connection: epipeConnection } = await initializeBridge(epipe, 'the EPIPE public bridge')
+    const { connection: epipeConnection } = await initializeBridge(epipe, 'the EPIPE public bridge', scene.scope.bundleVersion)
     await epipe.breakOutput()
     await Promise.race([
       epipeConnection.agent.request(acp.methods.agent.initialize, {
@@ -275,7 +296,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     // ── A parent-only SIGTERM is a real process terminal, never a fabricated
     // successful bridge; the Host/TUI are untouched. ───────────────────────
     const signalled = await scene.openAcpStdio(host)
-    await initializeBridge(signalled, 'the signalled public bridge')
+    await initializeBridge(signalled, 'the signalled public bridge', scene.scope.bundleVersion)
     await signalled.signalParent('SIGTERM')
     const signalledTerminal = await signalled.waitTerminal(180_000)
     const signalledExit = exitOf(signalledTerminal)
@@ -297,6 +318,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const replaced = await scene.replaceAcpPath(host)
     expect(replaced.socket.isFile, 'the replaced logical path is a regular file').toBe(true)
     const unavailable = await scene.openAcpStdio(host)
+    await unavailable.drainOutput()
     const unavailableTerminal = await unavailable.waitTerminal(120_000)
     expect(exitOf(unavailableTerminal), 'a non-socket logical path exits 3').toEqual({ code: 3, signal: null })
     expect(stderrOf(unavailableTerminal), 'the non-socket refusal is the fixed unavailable class').toContain('ACP_STDIO_LISTENER_UNAVAILABLE')
@@ -317,7 +339,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const sessionsAfter = new Set(await scene.sessionIds())
     expect([...sessionsAfter].filter(id => !sessionsBefore.has(id)), 'the stdio journeys create no Session').toEqual([])
     const stopBridge = await scene.openAcpStdio(host)
-    await initializeBridge(stopBridge, 'the Host-stop public bridge')
+    await initializeBridge(stopBridge, 'the Host-stop public bridge', scene.scope.bundleVersion)
     await scene.stopHost(host)
     const stopTerminal = await stopBridge.waitTerminal(180_000)
     expect(exitOf(stopTerminal).code, 'the Host stop closes the public bridge with exit 4').toBe(4)

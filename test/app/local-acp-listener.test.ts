@@ -15,7 +15,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { closeSync, openSync } from 'node:fs'
 import { connect, createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
@@ -5900,6 +5900,7 @@ test('the live ACP status route reports changing while a real controller mutatio
   let controller: AcpControlController | undefined
   let released = false
   t.after(async () => {
+    let closed = false
     try {
       if (controller !== undefined) {
         if (!released) {
@@ -5908,13 +5909,30 @@ test('the live ACP status route reports changing while a real controller mutatio
         }
         await controller.close()
         controller.cleanupSync()
+        closed = true
       }
     } finally {
       if (previousBarrier === undefined) delete process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER
       else process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER = previousBarrier
       rmSync(barrier, { force: true })
-      if (IS_DARWIN) {
-        rmSync(darwinAcpSocketPaths(scope, process.getuid?.() as number).privateRoot, { recursive: true, force: true })
+      if (closed && IS_DARWIN) {
+        const root = darwinAcpSocketPaths(scope, process.getuid?.() as number).privateRoot
+        if (pathExists(root)) {
+          const facts = lstatSync(root)
+          if (!facts.isDirectory() || facts.isSymbolicLink() || facts.uid !== process.getuid?.() || (facts.mode & 0o777) !== 0o700) {
+            throw new Error('the test-owned Darwin ACP root is not the expected owned 0700 directory')
+          }
+          const priv = join(root, '.acp-priv')
+          if (pathExists(priv)) {
+            const privFacts = lstatSync(priv)
+            if (!privFacts.isDirectory() || privFacts.isSymbolicLink() || readdirSync(priv).length !== 0) {
+              throw new Error('the test-owned Darwin private ACP directory is not empty and owned')
+            }
+            rmdirSync(priv)
+          }
+          if (readdirSync(root).length !== 0) throw new Error('the test-owned Darwin ACP root is not empty')
+          rmdirSync(root)
+        }
       }
     }
   })
