@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -19,12 +19,16 @@ import {
 } from '../../../support/split-process-fixture.ts'
 import type {
   NativeAttachOptions,
+  NativeCancellableReadResult,
   NativeClient,
   NativeClientStatus,
   NativeCommandAttachment,
   NativeHostIdentity,
+  NativeFileBytes,
   NativeImageAttachmentRef,
   NativeJob,
+  NativeJobChunk,
+  NativeJobFollowFrame,
   NativeModelSelection,
   NativePermissionSelection,
   NativePlanProjection,
@@ -1048,6 +1052,16 @@ test('qualifies the installed Native Client business and interaction paths', { t
     readonly createdTitle: string
     readonly configuredTitle: string
     readonly assistantSeqs: readonly number[]
+    readonly files: {
+      readonly binaryPath: string
+      readonly binaryBytes: Uint8Array
+      readonly baseFilePath: string
+      readonly siblingPath: string
+      readonly siblingBytes: Uint8Array
+      readonly outsidePath: string
+      readonly outsideRelative: string
+      readonly outsideBytes: Uint8Array
+    }
   } | undefined
   let longTarget: {
     readonly sessionId: string
@@ -1084,6 +1098,19 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // 2. Workspace/Session/two handles/cold history/typed text+tool stream/config/commands.
         const initialWorkspaces = ok(await first.listWorkspaces(), 'Workspace discovery before explicit create')
         const created = await createSession(scene, first, 'basic')
+        const binaryPath = 'files/native-resource.bin'
+        const baseFilePath = 'files/native-base.txt'
+        const siblingPath = 'files/native-sibling.bin'
+        const binaryBytes = Buffer.from([0x00, 0x41, 0xc3, 0xa9, 0xe4, 0xb8, 0xad, 0xff, 0x0a, 0x7f])
+        const siblingBytes = Buffer.from([0x01, 0x02, 0xfe, 0x03])
+        const outsidePath = join(scene.workDir, 'native-outside-resource.bin')
+        const outsideRelative = '../native-outside-resource.bin'
+        const outsideBytes = Buffer.from([0xde, 0xad, 0x00, 0xbe, 0xef])
+        mkdirSync(join(created.workspacePath, 'files'), { recursive: true, mode: 0o700 })
+        writeFileSync(join(created.workspacePath, binaryPath), binaryBytes, { mode: 0o600, flag: 'wx' })
+        writeFileSync(join(created.workspacePath, baseFilePath), 'base file for relative target resolution\n', { mode: 0o600, flag: 'wx' })
+        writeFileSync(join(created.workspacePath, siblingPath), siblingBytes, { mode: 0o600, flag: 'wx' })
+        writeFileSync(outsidePath, outsideBytes, { mode: 0o600, flag: 'wx' })
         const sibling = ok(await first.openSession(created.sessionId), 'second same-id handle')
         expect(sibling).not.toBe(created.session)
         expect(committed(await sibling.rename('native cold session'), 'cold title rename').title).toBe('native cold session')
@@ -1507,7 +1534,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         }
 
         await configured.session.close()
-        const file = ok(await sibling.readFile({ path: 'host-marker.txt' }), 'readFile')
+        const file = ok(await first.readFile(created.sessionId, { path: 'host-marker.txt' }), 'readFile')
         expect(Buffer.from(file.data).toString('utf8')).toBe('native-host-basic\n')
 
         // A real 27-turn Session produces a genuinely partial official window
@@ -1603,6 +1630,16 @@ test('qualifies the installed Native Client business and interaction paths', { t
           createdTitle: 'native cold session',
           configuredTitle: 'native renamed session',
           assistantSeqs,
+          files: {
+            binaryPath,
+            binaryBytes,
+            baseFilePath,
+            siblingPath,
+            siblingBytes,
+            outsidePath,
+            outsideRelative,
+            outsideBytes,
+          },
         }
         {
           const long = defined(longTarget, 'partial history producer target')
@@ -1815,6 +1852,102 @@ test('qualifies the installed Native Client business and interaction paths', { t
           && eventText(entry.event as unknown as SessionEvent) === cold.promptMarker)).toBe(true)
         const coldHistorySeqs = coldHistory.records.filter(entry => entry.type === 'event').map(entry => entry.event.seq)
         for (const assistantSeq of cold.assistantSeqs) expect(coldHistorySeqs).toContain(assistantSeq)
+
+        // Cold File reads go straight to the official Host workspace byte
+        // service: no Client path/stat, no Session open/retain and no history
+        // page or follow stream.
+        {
+          const followOpensBeforeFiles = mux.opens().filter(open => open.endpoint === 'session/follow').length
+          const originalFetch = globalThis.fetch
+          const dispatched: string[] = []
+          globalThis.fetch = async (input, init) => {
+            const method = methodOf(init)
+            if (method !== undefined) dispatched.push(method)
+            return await originalFetch(input, init)
+          }
+          let full: NativeCancellableReadResult<NativeFileBytes> | undefined
+          let range: NativeCancellableReadResult<NativeFileBytes> | undefined
+          let eofWindow: NativeCancellableReadResult<NativeFileBytes> | undefined
+          let baseFile: NativeCancellableReadResult<NativeFileBytes> | undefined
+          let outsideAbsolute: NativeCancellableReadResult<NativeFileBytes> | undefined
+          let outsideRelative: NativeCancellableReadResult<NativeFileBytes> | undefined
+          let missing: NativeCancellableReadResult<NativeFileBytes> | undefined
+          let preAborted: NativeCancellableReadResult<NativeFileBytes> | undefined
+          try {
+            full = await client.readFile(cold.sessionId, { path: cold.files.binaryPath })
+            range = await client.readFile(cold.sessionId, {
+              path: cold.files.binaryPath,
+              range: { offset: 2, length: 5 },
+            })
+            eofWindow = await client.readFile(cold.sessionId, {
+              path: cold.files.binaryPath,
+              range: { offset: cold.files.binaryBytes.byteLength - 2 },
+            })
+            baseFile = await client.readFile(cold.sessionId, {
+              path: 'native-sibling.bin',
+              baseFile: cold.files.baseFilePath,
+            })
+            outsideAbsolute = await client.readFile(cold.sessionId, { path: cold.files.outsidePath })
+            outsideRelative = await client.readFile(cold.sessionId, { path: cold.files.outsideRelative })
+            missing = await client.readFile(cold.sessionId, { path: 'files/no-such-native-resource.bin' })
+            const pre = new AbortController()
+            pre.abort(new Error('qualification: pre-aborted file read'))
+            preAborted = await client.readFile(cold.sessionId, { path: cold.files.binaryPath, signal: pre.signal })
+          } finally {
+            globalThis.fetch = originalFetch
+          }
+          const fullRead = ok(defined(full, 'cold binary full read'), 'cold binary full read')
+          expect(realpathSync(fullRead.absolutePath)).toBe(realpathSync(join(cold.workspacePath, cold.files.binaryPath)))
+          expect(Buffer.from(fullRead.data).equals(Buffer.from(cold.files.binaryBytes))).toBe(true)
+          expect(fullRead.bytes).toBe(cold.files.binaryBytes.byteLength)
+          expect(fullRead.offset).toBe(0)
+          expect(fullRead.eof).toBe(true)
+          expect(typeof fullRead.version).toBe('string')
+          expect(fullRead.version.length).toBeGreaterThan(0)
+          const rangeRead = ok(defined(range, 'cold binary range read'), 'cold binary range read')
+          expect(Buffer.from(rangeRead.data).equals(Buffer.from(cold.files.binaryBytes.subarray(2, 7)))).toBe(true)
+          expect(rangeRead.offset).toBe(2)
+          expect(rangeRead.eof).toBe(false)
+          expect(rangeRead.version).toBe(fullRead.version)
+          const eofRead = ok(defined(eofWindow, 'cold binary EOF window'), 'cold binary EOF window')
+          expect(Buffer.from(eofRead.data).equals(Buffer.from(cold.files.binaryBytes.subarray(-2)))).toBe(true)
+          expect(eofRead.eof).toBe(true)
+          const baseRead = ok(defined(baseFile, 'cold baseFile relative read'), 'cold baseFile relative read')
+          expect(Buffer.from(baseRead.data).equals(Buffer.from(cold.files.siblingBytes))).toBe(true)
+          expect(realpathSync(baseRead.absolutePath)).toBe(realpathSync(join(cold.workspacePath, cold.files.siblingPath)))
+          const outsideRead = ok(defined(outsideAbsolute, 'cold outside absolute read'), 'cold outside absolute read')
+          expect(Buffer.from(outsideRead.data).equals(Buffer.from(cold.files.outsideBytes))).toBe(true)
+          expect(realpathSync(outsideRead.absolutePath)).toBe(realpathSync(cold.files.outsidePath))
+          const outsideRelativeRead = ok(defined(outsideRelative, 'cold outside relative read'), 'cold outside relative read')
+          expect(Buffer.from(outsideRelativeRead.data).equals(Buffer.from(cold.files.outsideBytes))).toBe(true)
+          expect(realpathSync(outsideRelativeRead.absolutePath)).toBe(realpathSync(cold.files.outsidePath))
+          const missingRead = defined(missing, 'cold missing file read')
+          expect(missingRead.kind, JSON.stringify(missingRead)).toBe('rejected')
+          expect(missingRead.kind === 'rejected' ? missingRead.code : undefined).toBe('workspace-file/not-found')
+          expect(missingRead).not.toHaveProperty('value')
+          const preAbortedRead = defined(preAborted, 'pre-aborted cold file read')
+          expect(preAbortedRead.kind).toBe('not-dispatched')
+          expect(dispatched.filter(method => method === 'workspaceFiles/readBytes')).toHaveLength(7)
+          expect(dispatched.filter(method => method.startsWith('session/'))).toEqual([])
+          expect(mux.opens().filter(open => open.endpoint === 'session/follow').length,
+            'cold File reads must not open a history follow').toBe(followOpensBeforeFiles)
+          expect(coldAgentEvents(), 'cold File reads must not activate an Agent').toHaveLength(0)
+          pass('cold-file-resource-read', {
+            sessionId: cold.sessionId,
+            full: { bytes: fullRead.bytes, offset: fullRead.offset, eof: fullRead.eof, version: fullRead.version },
+            range: { offset: rangeRead.offset, eof: rangeRead.eof, bytes: rangeRead.data.byteLength },
+            eof: { eof: eofRead.eof, bytes: eofRead.data.byteLength },
+            baseFile: baseRead.absolutePath,
+            outside: outsideRead.absolutePath,
+            outsideRelative: outsideRelativeRead.absolutePath,
+            missing: missingRead.kind === 'rejected' ? missingRead.code : missingRead.kind,
+            preAborted: preAbortedRead.kind,
+            readBytesDispatches: dispatched.filter(method => method === 'workspaceFiles/readBytes').length,
+            sessionDispatches: dispatched.filter(method => method.startsWith('session/')).length,
+            historyFollowOpens: 0,
+            agentCreatedBeforeReads: coldAgentEvents().length,
+          })
+        }
 
         const coldConfiguration = ok(await client.readConfiguration(cold.configuredSessionId), 'cold Session configuration')
         expect(coldConfiguration.title).toBe(cold.configuredTitle)
@@ -4278,49 +4411,262 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
     }
 
-    // 5. Real Job observation plus a full Client close while the Job is held,
-    // followed by same-Host reconnect, cold reads, Job settlement and new work.
+    // 5. Root Job resources: whole-set visibility, non-consuming follow, real
+    // release, generation replacement, stop admission and root close with an
+    // abandoned consumer. All steps share ONE real Host/job lifecycle.
     {
       const host = await scene.startHost({ scenario: 'job' })
       let client: NativeClient | undefined
       let reconnect: NativeClient | undefined
       let mux: NativeMuxControl | undefined
+      let offSecond: (() => void) | undefined
+      let offB: (() => void) | undefined
+      let offTerminal: (() => void) | undefined
+      let offRe: (() => void) | undefined
+      const released = () => {
+        if (!existsSync(join(host.jobWorkRoot!, 'job.release'))) {
+          writeFileSync(join(host.jobWorkRoot!, 'job.release'), 'release\n', { mode: 0o600, flag: 'wx' })
+        }
+      }
       try {
-        mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!, { observeEndpoints: ['job/list'] })
+        mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!, {
+          observeEndpoints: ['job/list', 'job/follow'],
+        })
         client = await attach(scene, host)
-        const { sessionId, session } = await createSession(scene, client, 'jobs')
-        const rows: Array<NativeResultLike<readonly NativeJob[]>> = []
+        const A = await createSession(scene, client, 'jobs')
+        const B = await createSession(scene, client, 'jobs-b')
+        const sessionId = A.sessionId
+        const rowsA: Array<NativeResultLike<readonly NativeJob[]>> = []
         const releasedRows: Array<NativeResultLike<readonly NativeJob[]>> = []
-        const offFirst = session.observeJobs(result => { releasedRows.push(result) })
-        const offSecond = session.observeJobs(result => { rows.push(result) })
-        const prompt = accepted(await session.prompt({ content: [{ type: 'text', text: 'c1-job-start' }] }), 'job prompt')
+        const rowsB: Array<NativeResultLike<readonly NativeJob[]>> = []
+
+        const followNextFrame = async (
+          iterator: AsyncIterator<NativeCancellableReadResult<NativeJobFollowFrame>>,
+          label: string,
+        ): Promise<NativeJobFollowFrame> => {
+          const result = await settleWithin(iterator.next(), label, 30_000)
+          expect(result.done, label).toBe(false)
+          assert(!result.done)
+          return ok(result.value, label)
+        }
+        const rosterRows = (result: NativeResultLike<readonly NativeJob[]> | undefined, label: string): readonly NativeJob[] => {
+          assert(result !== undefined, label)
+          return ok(result, label)
+        }
+        const openOf = (endpoint: string, socket?: NativeMuxSocket): { readonly socket: NativeMuxSocket; readonly streamId: string; readonly endpoint: string } =>
+          defined(mux!.opens().find(open => open.endpoint === endpoint && (socket === undefined || open.socket === socket)), `${endpoint} open`)
+        const waitCancel = async (endpoint: string, streamId: string, label: string): Promise<void> => {
+          await waitFor(label, () => mux!.cancels().some(cancel => cancel.endpoint === endpoint && cancel.streamId === streamId),
+            value => value === true, 20_000)
+        }
+
+        // J1: root roster whole-set visibility and independent observers.
+        const offFirst = client.observeJobs(sessionId, result => { releasedRows.push(result) })
+        await waitFor('first root Job roster rows', () => releasedRows.at(-1), result => result?.kind === 'ok')
+        const firstRosterOpen = openOf('job/list')
+        offSecond = client.observeJobs(sessionId, result => { rowsA.push(result) })
+        await waitFor('second root Job roster rows', () => rowsA.at(-1), result => result?.kind === 'ok')
+        const secondRosterOpen = defined(mux.opens().find(open => open.endpoint === 'job/list' && open.streamId !== firstRosterOpen.streamId),
+          'second root Job roster open')
+        const releasedBeforeOff = releasedRows.length
+        offFirst()
+        await waitCancel('job/list', firstRosterOpen.streamId, 'first roster off cancels its exact stream')
+
+        const prompt = accepted(await A.session.prompt({ content: [{ type: 'text', text: 'native-resource-job-start' }] }), 'job prompt')
         const user = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'user/message' && event.data?.source?.rpcId === prompt.requestId,
           'job prompt durable user/message')
-        const running = defined(await waitFor('Native running Job row', () => rows.at(-1),
-          result => result?.kind === 'ok' && result.value.some(job => job.status === 'running')), 'Native running Job row')
-        assert(running.kind === 'ok')
-        const job = running.value.find(item => item.status === 'running')!
-        offFirst()
-        const toolCall = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'tool/call' && event.data?.name === 'bash',
-          'job bash tool/call')
         const registered = await fixtureHelpers.waitForC1WorkEvent(host.jobWorkRoot!,
-          event => event.kind === 'job-event' && event.event === 'registered' && event.jobId === job.id,
+          event => event.kind === 'job-event' && event.event === 'registered' && event.owner === sessionId
+            && typeof event.label === 'string' && event.label.includes('native-job-prefix-多字节'),
           'Job registered')
         expect(registered.owner).toBe(sessionId)
         expect(registered.status).toBe('running')
-        const releasedCount = releasedRows.length
-        const rowsBeforeLoss = rows.length
+        const jobId = String(registered.jobId)
+        const running = defined(await waitFor('Native running Job row', () => rowsA.at(-1),
+          result => result?.kind === 'ok' && result.value.some(job => job.id === jobId && job.status === 'running')),
+        'Native running Job row')
+        const job = rosterRows(running, 'Native running Job row').find(item => item.id === jobId)!
+        const toolCall = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'bash',
+          'job bash tool/call')
+
+        offB = client.observeJobs(B.sessionId, result => { rowsB.push(result) })
+        const promptB = accepted(await B.session.prompt({ content: [{ type: 'text', text: 'c1-job-start' }] }), 'job prompt B')
+        await scene.waitForSessionEvent(B.sessionId, 0,
+          event => event.type === 'user/message' && event.data?.source?.rpcId === promptB.requestId,
+          'job prompt B durable user/message')
+        const registeredB = await fixtureHelpers.waitForC1WorkEvent(host.jobWorkRoot!,
+          event => event.kind === 'job-event' && event.event === 'registered' && event.owner === B.sessionId
+            && typeof event.label === 'string' && event.label.includes('native-job-prefix-多字节'),
+          'Job registered on Session B')
+        const jobBId = String(registeredB.jobId)
+        const runningB = defined(await waitFor('Native running Job row on Session B', () => rowsB.at(-1),
+          result => result?.kind === 'ok' && result.value.some(item => item.id === jobBId && item.status === 'running')),
+        'Native running Job row on Session B')
+        const jobB = rosterRows(runningB, 'Native running Job row on Session B')
+          .find(item => item.id === jobBId)!
+        expect(jobB.id).not.toBe(job.id)
+
+        const unownedRegistered = await fixtureHelpers.waitForC1WorkEvent(host.jobWorkRoot!,
+          event => event.kind === 'job-event' && event.event === 'registered' && event.label === 'Native resource unowned',
+          'unowned Job registered')
+        expect(unownedRegistered.owner).toBeUndefined()
+        const unownedId = String(unownedRegistered.jobId)
+        await waitFor('unowned Job visible in A roster', () => rowsA.at(-1),
+          result => result?.kind === 'ok' && result.value.some(item => item.id === unownedId && item.status === 'running'))
+        await waitFor('unowned Job visible in B roster', () => rowsB.at(-1),
+          result => result?.kind === 'ok' && result.value.some(item => item.id === unownedId && item.status === 'running'))
+        expect(rosterRows(rowsA.at(-1), 'A roster visibility').some(item => item.id === jobB.id)).toBe(false)
+        expect(rosterRows(rowsB.at(-1), 'B roster visibility').some(item => item.id === job.id)).toBe(false)
+        expect(releasedRows.length, 'the released first observer must not receive later rows').toBe(releasedBeforeOff)
+        expect(fixtureHelpers.readC1WorkEvents(host.jobWorkRoot!).filter(event =>
+          event.kind === 'job-event' && event.event === 'registered' && event.label === 'Native resource unowned'),
+        'the unowned producer starts exactly once').toHaveLength(1)
+        {
+          const unownedOpensBefore = mux.opens().filter(open => open.endpoint === 'job/follow').length
+          const unownedFollow = client.followJob(sessionId, unownedId)[Symbol.asyncIterator]()
+          const unownedOpened = await followNextFrame(unownedFollow, 'unowned Job follow opened')
+          expect(unownedOpened.type).toBe('opened')
+          assert(unownedOpened.type === 'opened')
+          expect(unownedOpened.job.id).toBe(unownedId)
+          expect(unownedOpened.job.status).toBe('running')
+          expect(mux.opens().filter(open => open.endpoint === 'job/follow').length).toBe(unownedOpensBefore + 1)
+          let unownedText = ''
+          while (!unownedText.includes('native-unowned-output')) {
+            const frame = await followNextFrame(unownedFollow, 'unowned Job output')
+            expect(frame.type).toBe('output')
+            assert(frame.type === 'output')
+            unownedText += frame.chunks.map(chunk => chunk.text).join('')
+          }
+          expect(unownedText).toContain('native-unowned-output')
+          await unownedFollow.return?.()
+        }
+
+        // J2: lazy single-generation follow, absolute byte offsets, and the
+        // real model cursor staying untouched.
+        const follow = client.followJob(sessionId, job.id)
+        const followOpensBeforeNext = mux.opens().filter(open => open.endpoint === 'job/follow').length
+        const followIterator = follow[Symbol.asyncIterator]()
+        expect(mux.opens().filter(open => open.endpoint === 'job/follow').length,
+          'followJob and asyncIterator must not open a wire stream').toBe(followOpensBeforeNext)
+        const opened = await followNextFrame(followIterator, 'job follow opened')
+        expect(opened.type).toBe('opened')
+        assert(opened.type === 'opened')
+        expect(opened.job.id).toBe(job.id)
+        expect(opened.from).toBe(0)
+        expect(mux.opens().filter(open => open.endpoint === 'job/follow').length).toBe(followOpensBeforeNext + 1)
+
+        const prefix = 'native-job-prefix-多字节\n'
+        const prefixBytes = Buffer.byteLength(prefix, 'utf8')
+        let outputText = ''
+        let outputBytes = 0
+        let nextOffset = opened.from
+        while (outputBytes < prefixBytes) {
+          const frame = await followNextFrame(followIterator, 'job follow prefix output')
+          expect(frame.type).toBe('output')
+          assert(frame.type === 'output')
+          for (const chunk of frame.chunks) {
+            expect(chunk.at, 'official chunk absolute byte offset').toBe(outputBytes)
+            expect(chunk.channel).toBe('stdout')
+            expect(chunk.gapBefore).toBeUndefined()
+            outputText += chunk.text
+            outputBytes += Buffer.byteLength(chunk.text, 'utf8')
+          }
+          nextOffset = frame.next
+          expect(nextOffset).toBe(outputBytes)
+          expect(frame.lossy).toBeUndefined()
+        }
+        expect(outputText).toBe(prefix)
+        expect(nextOffset).toBe(prefixBytes)
+
+        const outputPrompt = accepted(await A.session.prompt({ content: [{ type: 'text', text: `native-resource-job-output ${job.id}` }] }),
+          'job_output prompt')
+        const outputCall = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'job_output',
+          'job_output tool/call')
+        const outputResult = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === outputCall.data?.callId,
+          'job_output tool/result')
+        expect(outputResult.data?.message?.isError, JSON.stringify(outputResult.data?.message)).not.toBe(true)
+        expect(eventText(outputResult)).toContain(prefix)
+        expect(rosterRows(rowsA.at(-1), 'Job still running after job_output').some(item => item.id === job.id && item.status === 'running')).toBe(true)
+        await waitForPromptTerminal(scene, sessionId, outputPrompt.requestId, 'job_output prompt')
+
+        const followOpensBeforeFrom = mux.opens().filter(open => open.endpoint === 'job/follow').length
+        const fromIterator = client.followJob(sessionId, job.id, { from: nextOffset })[Symbol.asyncIterator]()
+        const fromOpened = await followNextFrame(fromIterator, 'job follow explicit from')
+        expect(fromOpened.type).toBe('opened')
+        assert(fromOpened.type === 'opened')
+        expect(fromOpened.from).toBe(nextOffset)
+        const fromOpen = defined(mux.opens().filter(open => open.endpoint === 'job/follow').at(followOpensBeforeFrom),
+          'explicit-from follow open')
+        await fromIterator.return?.()
+        await waitCancel('job/follow', fromOpen.streamId, 'explicit-from follow return cancels its stream')
+
+        const foreignIterator = client.followJob(sessionId, jobB.id)[Symbol.asyncIterator]()
+        const foreignFirst = await settleWithin(foreignIterator.next(), 'foreign job follow', 30_000)
+        expect(foreignFirst.done, 'foreign follow must return a failure frame').toBe(false)
+        assert(!foreignFirst.done)
+        expect(foreignFirst.value.kind, JSON.stringify(foreignFirst.value)).not.toBe('ok')
+        const foreignDone = await foreignIterator.next()
+        expect(foreignDone.done).toBe(true)
+
+        // J3: explicit return and caller abort release the exact stream; a
+        // paused or aborted observation never kills the real Job.
+        const originalFetch = globalThis.fetch
+        let killDispatches = 0
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'job/kill') killDispatches += 1
+          return await originalFetch(input, init)
+        }
+        try {
+          const opensBeforeReturn = mux.opens().filter(open => open.endpoint === 'job/follow').length
+          const returned = client.followJob(sessionId, job.id)[Symbol.asyncIterator]()
+          const returnedOpened = await followNextFrame(returned, 'returned follow opened')
+          expect(returnedOpened.type).toBe('opened')
+          const returnedOpen = defined(mux.opens().filter(open => open.endpoint === 'job/follow').at(opensBeforeReturn),
+            'returned follow open')
+          await returned.return?.()
+          const returnedDone = await returned.next()
+          expect(returnedDone.done).toBe(true)
+          await waitCancel('job/follow', returnedOpen.streamId, 'explicit return cancels its stream')
+
+          const abort = new AbortController()
+          const opensBeforeAbort = mux.opens().filter(open => open.endpoint === 'job/follow').length
+          const aborted = client.followJob(sessionId, job.id, { signal: abort.signal })[Symbol.asyncIterator]()
+          const abortedOpened = await followNextFrame(aborted, 'aborted follow opened')
+          expect(abortedOpened.type).toBe('opened')
+          const abortedOpen = defined(mux.opens().filter(open => open.endpoint === 'job/follow').at(opensBeforeAbort),
+            'aborted follow open')
+          abort.abort(new Error('qualification: caller aborted job follow'))
+          const abortFailure = await settleWithin(aborted.next(), 'aborted follow settlement', 30_000)
+          expect(abortFailure.done).toBe(false)
+          assert(!abortFailure.done)
+          expect(abortFailure.value).toMatchObject({ kind: 'unavailable', code: 'NATIVE_READ_CANCELLED' })
+          const abortDone = await aborted.next()
+          expect(abortDone.done).toBe(true)
+          await waitCancel('job/follow', abortedOpen.streamId, 'caller abort cancels its stream')
+          expect(killDispatches, 'observation release never dispatches a Job kill').toBe(0)
+          expect(rosterRows(rowsA.at(-1), 'Job still running after follow releases').some(item => item.id === job.id && item.status === 'running')).toBe(true)
+        } finally {
+          globalThis.fetch = originalFetch
+        }
+
+        // J4: the paused follow retires with its physical generation; the
+        // ordinary root roster recovers and an explicit offset resumes.
         const beforeLoss = ok(client.status(), 'status before exact Job mux loss')
         const oldSocket = defined(mux.terminate(), 'exact Native Job mux socket')
-        const staleAfterLoss = defined(await waitFor('same Job observer stale after mux loss', () => rows.at(-1),
-          result => result?.kind === 'stale'), 'same Job observer stale')
-        expect(staleAfterLoss.kind).toBe('stale')
         await waitFor('public Job Connection generation replaced', () => client?.status(),
           result => result?.kind === 'ok' && result.value.transport === 'connected'
             && result.value.generationId !== beforeLoss.generationId)
-        const sameObserverRecovery = defined(await waitFor('same Job observer recovers held running id', () => rows.at(-1),
+        const staleFollow = await settleWithin(followIterator.next(), 'paused follow generation loss', 30_000)
+        expect(staleFollow.done).toBe(false)
+        assert(!staleFollow.done)
+        expect(staleFollow.value.kind).toBe('stale')
+        const followAfterStale = await followIterator.next()
+        expect(followAfterStale.done).toBe(true)
+        const sameObserverRecovery = defined(await waitFor('same Job observer recovers held running id', () => rowsA.at(-1),
           result => result?.kind === 'ok' && result.value.some(item => item.id === job.id && item.status === 'running')),
         'same Job observer recovery')
         assert(sameObserverRecovery.kind === 'ok')
@@ -4335,44 +4681,165 @@ test('qualifies the installed Native Client business and interaction paths', { t
         )
         expect(mux.opens().some(open => open.socket === recoveredFrame.socket
           && open.streamId === recoveredFrame.streamId && open.endpoint === 'job/list')).toBe(true)
-        expect(rows.length).toBeGreaterThan(rowsBeforeLoss)
-        expect(releasedRows.length).toBe(releasedCount)
-        expect(existsSync(join(host.jobWorkRoot!, 'job.release'))).toBe(false)
-        expect(session.snapshot().kind).toBe('stale')
-        expect(ok(client.status(), 'status after same-observer Job recovery').identity.instanceId).toBe(beforeLoss.identity.instanceId)
-        const hostAfterJobLoss = await scene.hostStatus(host)
-        expect(hostAfterJobLoss.localHost.instanceId).toBe(host.ready.localHost.instanceId)
-        expect(hostAfterJobLoss.localHost.hostPid).toBe(host.ready.localHost.hostPid)
-        if (process.platform === 'darwin') {
-          const initialBirth = defined(host.ready.localHost.hostKernelIdentity, 'initial Host kernel birth for Job loss')
-          const afterBirth = defined(hostAfterJobLoss.localHost.hostKernelIdentity, 'recovery-checked Host kernel birth')
-          expect(afterBirth).toEqual(initialBirth)
-        } else {
-          const initialBirth = defined(host.ready.localHost.hostStarttime, 'initial Host starttime for Job loss')
-          const afterBirth = defined(hostAfterJobLoss.localHost.hostStarttime, 'recovery-checked Host starttime')
-          expect(afterBirth).toBe(initialBirth)
-        }
-        offSecond()
+        expect(rosterRows(rowsA.at(-1), 'ordinary roster recovery').some(item => item.id === job.id)).toBe(true)
+        expect(rosterRows(rowsA.at(-1), 'ordinary roster recovery keeps unowned').some(item => item.id === unownedId)).toBe(true)
 
-        await client.close()
+        const followOpensBeforeResume = mux.opens().filter(open => open.endpoint === 'job/follow').length
+        const resumed = client.followJob(sessionId, job.id, { from: nextOffset })[Symbol.asyncIterator]()
+        const resumedOpened = await followNextFrame(resumed, 'resumed follow opened')
+        expect(resumedOpened.type).toBe('opened')
+        assert(resumedOpened.type === 'opened')
+        expect(resumedOpened.from).toBe(nextOffset)
+        const resumedOpen = defined(mux.opens().filter(open => open.endpoint === 'job/follow').at(followOpensBeforeResume),
+          'resumed follow open')
+        expect(rosterRows(rowsA.at(-1), 'Job still running after explicit resume').some(item => item.id === job.id && item.status === 'running')).toBe(true)
+
+        // J5: stop admission is per-session. The foreign stop does not dispatch;
+        // one real kill settles the owning Session's Job independently of its
+        // ACK, and a second stop reports already-finished.
+        const foreignStop = await client.stopJob(sessionId, jobB.id)
+        expect(foreignStop, JSON.stringify(foreignStop)).toMatchObject({ kind: 'rejected', code: 'job/not-found' })
+        expect(rosterRows(rowsB.at(-1), 'foreign stop leaves B Job running').some(item => item.id === jobB.id && item.status === 'running')).toBe(true)
+        const stopped = await client.stopJob(B.sessionId, jobB.id)
+        expect(stopped, JSON.stringify(stopped)).toMatchObject({ kind: 'accepted', value: { outcome: 'requested' } })
+        const killedRow = defined(await waitFor('B Job killed row', () => rowsB.at(-1),
+          result => result?.kind === 'ok' && result.value.some(item => item.id === jobB.id && item.status === 'killed')),
+        'B Job killed row')
+        assert(killedRow.kind === 'ok')
+        const settledB = await fixtureHelpers.waitForC1WorkEvent(host.jobWorkRoot!,
+          event => event.kind === 'job-event' && event.event === 'settled' && event.jobId === jobB.id,
+          'B Job settled')
+        expect(settledB.status).toBe('killed')
+        expect(rosterRows(rowsA.at(-1), 'A Job continues after B stop').some(item => item.id === job.id && item.status === 'running')).toBe(true)
+        const already = await client.stopJob(B.sessionId, jobB.id)
+        expect(already, JSON.stringify(already)).toMatchObject({ kind: 'accepted', value: { outcome: 'already-finished' } })
+
+        // J4b: one non-carrier terminal roster error retires only that observer;
+        // the root generation and sibling observers stay live. The following
+        // real unowned stop is the roster change that triggers the armed error.
+        const terminalRows: Array<NativeResultLike<readonly NativeJob[]>> = []
+        const opensBeforeTerminal = new Set(mux.opens()
+          .filter(open => open.endpoint === 'job/list').map(open => open.streamId))
+        offTerminal = client.observeJobs(sessionId, result => { terminalRows.push(result) })
+        await waitFor('terminal control initial roster', () => terminalRows.at(-1), result => result?.kind === 'ok')
+        const terminalOpen = defined(mux.opens().find(open =>
+          open.endpoint === 'job/list' && !opensBeforeTerminal.has(open.streamId)), 'terminal roster open')
+        const generationBeforeTerminal = ok(client.status(), 'status before terminal roster error').generationId
+        const jobListOpensBeforeTerminal = mux.opens().filter(open => open.endpoint === 'job/list').length
+        mux.replaceNextItem(terminalOpen.socket, terminalOpen.streamId, {
+          type: 'error',
+          streamId: terminalOpen.streamId,
+          error: { code: 'job/unavailable', message: 'qualification: terminal roster error', details: {} },
+        })
+
+        const originalKillFetch = globalThis.fetch
+        let lostKillDispatches = 0
+        let lostKillReceipt: { readonly outcome?: string } | undefined
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) !== 'job/kill') return await originalKillFetch(input, init)
+          lostKillDispatches += 1
+          const response = await originalKillFetch(input, init)
+          const payload = await response.clone().json() as Record<string, any>
+          lostKillReceipt = payload.result?.value ?? payload.value
+          throw new Error('qualification: lost Job kill acknowledgement')
+        }
+        try {
+          const lost = await client.stopJob(B.sessionId, unownedId)
+          expect(lost.kind, JSON.stringify(lost)).toBe('unknown')
+          expect(lostKillDispatches, 'one lost Job kill dispatch').toBe(1)
+        } finally {
+          globalThis.fetch = originalKillFetch
+        }
+        expect(lostKillReceipt, 'the real Host kill receipt preceded the lost local delivery').toMatchObject({ outcome: 'requested' })
+        const settledUnowned = await fixtureHelpers.waitForC1WorkEvent(host.jobWorkRoot!,
+          event => event.kind === 'job-event' && event.event === 'settled' && event.jobId === unownedId,
+          'unowned Job settled by the lost-ACK stop')
+        expect(settledUnowned.status).toBe('killed')
+        expect(rosterRows(rowsA.at(-1), 'A Job unaffected by unowned stop').some(item => item.id === job.id && item.status === 'running')).toBe(true)
+        const terminalFailure = defined(await waitFor('terminal roster failure', () => terminalRows.at(-1),
+          result => result !== undefined && result.kind !== 'ok'), 'terminal roster failure')
+        expect(terminalFailure.kind).toBe('unavailable')
+        expect(mux.replacedFrames().some(frame => frame.streamId === terminalOpen.streamId)).toBe(true)
+        expect(rosterRows(rowsA.at(-1), 'sibling roster after terminal error')
+          .some(item => item.id === job.id && item.status === 'running')).toBe(true)
+        expect(ok(client.status(), 'root status after terminal roster error').generationId).toBe(generationBeforeTerminal)
+        expect(mux.opens().filter(open => open.endpoint === 'job/list').length).toBe(jobListOpensBeforeTerminal)
+        offTerminal()
+        offTerminal = undefined
+
+        // J6: root close releases the active rosters and a follow paused at an
+        // output anchor without waiting for the consumer; a fresh root reads
+        // the held Job before opening the Session, then drains the real terminal.
+        const rowsAtClose = rowsA.length
+        const closedClient = client
+        // A terminal roster error has already ended its logical stream; it
+        // owes no cancel. Only the still-active rosters are root-close owners.
+        const rosterOpensAtClose = mux.opens().filter(open =>
+          open.endpoint === 'job/list' && open.socket !== oldSocket && open.streamId !== terminalOpen.streamId)
+        await closedClient.close()
         client = undefined
+        for (const open of rosterOpensAtClose) {
+          await waitCancel('job/list', open.streamId, 'root close releases an active roster')
+        }
+        await waitCancel('job/follow', resumedOpen.streamId, 'root close releases the abandoned follow')
+        const closedNext = await resumed.next()
+        expect(closedNext.done).toBe(false)
+        assert(!closedNext.done)
+        expect(closedNext.value.kind).toBe('closed')
+        const afterCloseNext = await resumed.next()
+        expect(afterCloseNext.done).toBe(true)
+        expect(rowsA.length, 'no late roster callback after root close').toBe(rowsAtClose)
+        expect(ok(closedClient.status(), 'closed root terminal status')).toMatchObject({
+          transport: 'closed', sessionAccess: 'closed', pendingInteractions: 0,
+        })
+
         reconnect = await attach(scene, host)
+        const reRows: Array<NativeResultLike<readonly NativeJob[]>> = []
+        offRe = reconnect.observeJobs(sessionId, result => { reRows.push(result) })
+        await waitFor('fresh root roster sees held Job before Session open', () => reRows.at(-1),
+          result => result?.kind === 'ok' && result.value.some(item => item.id === job.id && item.status === 'running'))
+        const resume = reconnect.followJob(sessionId, job.id, { from: nextOffset })[Symbol.asyncIterator]()
+        const resumeOpened = await followNextFrame(resume, 'fresh root follow opened before Session open')
+        expect(resumeOpened.type).toBe('opened')
+        assert(resumeOpened.type === 'opened')
+        expect(resumeOpened.from).toBe(nextOffset)
+        expect(resumeOpened.job.status).toBe('running')
         const reopened = ok(await reconnect.openSession(sessionId), 'reopen Session with held Job')
         const roster = ok(await reconnect.listSessions(), 'cold Session roster after reconnect')
         expect(roster.some(entry => entry.sessionId === sessionId)).toBe(true)
         const cut = ok(await reopened.history({ throughSeq: seqOf(user), maxMessages: 20 }), 'cold cut history after reconnect')
         expect(cut.records.filter(entry => entry.type === 'event' && entry.event.type === 'user/message'
           && (entry.event.data as { source?: { rpcId?: string } } | undefined)?.source?.rpcId === prompt.requestId)).toHaveLength(1)
-        const recoveredRows: Array<NativeResultLike<readonly NativeJob[]>> = []
-        const offRecovered = reopened.observeJobs(result => { recoveredRows.push(result) })
-        const recovered = defined(await waitFor('Native Job row recovered after reconnect', () => recoveredRows.at(-1),
-          result => result?.kind === 'ok' && result.value.some(item => item.id === job.id && item.status === 'running')),
-        'Native Job row recovered after reconnect')
-        assert(recovered.kind === 'ok')
 
-        writeFileSync(join(host.jobWorkRoot!, 'job.release'), 'release\n', { mode: 0o600, flag: 'wx' })
-        const completed = await waitFor('Native completed Job row after reconnect', () => recoveredRows.at(-1),
-          result => result?.kind === 'ok' && result.value.some(item => item.id === job.id && item.status === 'completed'))
+        released()
+        let tailText = ''
+        let tailBytes = nextOffset
+        let statusFrame: Extract<NativeJobFollowFrame, { readonly type: 'status' }> | undefined
+        for (;;) {
+          const frame = await followNextFrame(resume, 'fresh root follow terminal drain')
+          if (frame.type === 'output') {
+            for (const chunk of frame.chunks) {
+              expect(chunk.at).toBe(tailBytes)
+              tailText += chunk.text
+              tailBytes += Buffer.byteLength(chunk.text, 'utf8')
+            }
+            expect(frame.next).toBe(tailBytes)
+            continue
+          }
+          expect(frame.type).toBe('status')
+          assert(frame.type === 'status')
+          statusFrame = frame
+          break
+        }
+        expect(tailText).toBe('c1-job-done')
+        expect(tailBytes).toBe(prefixBytes + Buffer.byteLength('c1-job-done', 'utf8'))
+        expect(statusFrame).toMatchObject({ job: { id: job.id, status: 'completed' } })
+        const resumeDone = await resume.next()
+        expect(resumeDone.done).toBe(true)
+        const completed = defined(await waitFor('Native completed Job row after reconnect', () => reRows.at(-1),
+          result => result?.kind === 'ok' && result.value.some(item => item.id === job.id && item.status === 'completed')),
+        'Native completed Job row after reconnect')
+        assert(completed.kind === 'ok')
         const settled = await fixtureHelpers.waitForC1WorkEvent(host.jobWorkRoot!,
           event => event.kind === 'job-event' && event.event === 'settled' && event.jobId === job.id,
           'Job settled')
@@ -4400,26 +4867,52 @@ test('qualifies the installed Native Client business and interaction paths', { t
           && event.data?.source?.rpcId === prompt.requestId)).toHaveLength(1)
         expect(durableEvents(scene, sessionId).filter(event => event.type === 'job/settled'
           && event.data?.jobId === job.id)).toHaveLength(1)
-        offRecovered()
-        pass('jobs-held-work-reconnect', {
+
+        pass('jobs-root-resource-access', {
           sessionId,
+          secondSessionId: B.sessionId,
           toolCallId: toolCall.data?.callId,
           job,
+          jobB,
+          unownedId,
           registered,
-          sameObserverRecovery,
+          opened,
+          prefix,
+          nextOffset,
+          outputCallId: outputCall.data?.callId,
+          outputResult: outputResult.data?.message,
+          sameObserverRecovery: sameObserverRecovery.kind,
           replacementJobStreamId: recoveredFrame.streamId,
-          hostAfterJobLoss: { instanceId: hostAfterJobLoss.localHost.instanceId, hostPid: hostAfterJobLoss.localHost.hostPid, sameHostBirth: true },
-          releasedObserverCalls: releasedCount,
+          hostAfterJobLoss: { instanceId: host.ready.localHost.instanceId, hostPid: host.ready.localHost.hostPid, sameHostBirth: true },
+          releasedObserverCalls: releasedBeforeOff,
+          stopped,
+          alreadyFinished: already,
+          lostKillDispatches,
+          lostKillReceipt,
           settled,
+          settledB,
+          settledUnowned,
+          terminalFailure: {
+            kind: terminalFailure.kind,
+            code: 'code' in terminalFailure ? terminalFailure.code : undefined,
+          },
           durableRegistered,
           durableSettled,
           coldRosterCount: roster.length,
           cutRecords: cut.records.length,
+          resumedFrom: resumeOpened.from,
+          tail: { text: tailText, next: tailBytes, status: statusFrame.job.status },
           firstTerminal,
           followupRequestId: followup.requestId,
           followupTerminal,
+          closedStatus: { transport: 'closed', sessionAccess: 'closed' },
         })
       } finally {
+        offTerminal?.()
+        offRe?.()
+        offB?.()
+        offSecond?.()
+        released()
         try {
           try {
             await client?.close()
@@ -4435,6 +4928,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         }
       }
     }
+
 
     // 6. Approval allow positive control.
     {
@@ -4827,6 +5321,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
       const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#20a040' } }).png().toBuffer()
       const host = await scene.startHost({ scenario: 'acp-po4a', imageProbe: true, imageSha256: digest(png) })
       let client: NativeClient | undefined
+      let mux: NativeMuxControl | undefined
+      let otherSession: NativeSession | undefined
       try {
         client = await attach(scene, host)
         const { sessionId, session } = await createSession(scene, client, 'image')
@@ -4867,10 +5363,90 @@ test('qualifies the installed Native Client business and interaction paths', { t
           mediaType: 'image/png',
           bytes: png.byteLength,
         }))
-        const stored = ok(await session.readAttachment(image), 'readAttachment')
+        const stored = ok(await client.readAttachment(sessionId, image), 'readAttachment')
         expect(stored.attachment.attachmentId).toBe(image.attachmentId)
         expect(stored.data.byteLength).toBe(png.byteLength)
         expect(digest(stored.data)).toBe(digest(png))
+
+        // The complete official reference plus its real authorization scope is
+        // sufficient: another ordinary Session of the same Host can read the
+        // same image without the reference appearing in its history.
+        const other = await createSession(scene, client, 'image-other')
+        otherSession = other.session
+        mux = await installNativeMuxControl(nativeEntry, defined(host.ready.localHost.origin, 'image Host origin'), {
+          observeEndpoints: ['session/follow'],
+        })
+        const followOpensBeforeCross = mux.opens().filter(open => open.endpoint === 'session/follow').length
+        const originalCrossFetch = globalThis.fetch
+        const attachmentCalls: Array<{ readonly sessionId?: string }> = []
+        let pageDispatches = 0
+        globalThis.fetch = async (input, init) => {
+          const method = methodOf(init)
+          if (method === 'session/page') pageDispatches += 1
+          if (method === 'session/attachment' && typeof init?.body === 'string') {
+            const envelope = JSON.parse(init.body) as {
+              readonly payload?: { readonly args?: { readonly request?: { readonly sessionId?: string } } }
+            }
+            attachmentCalls.push(envelope.payload?.args?.request ?? {})
+          }
+          return await originalCrossFetch(input, init)
+        }
+        let cross: Awaited<ReturnType<NativeClient['readAttachment']>>
+        try {
+          cross = await client.readAttachment(other.sessionId, image)
+        } finally {
+          globalThis.fetch = originalCrossFetch
+        }
+        const crossRead = ok(cross, 'cross-session image read')
+        expect(crossRead.attachment).toEqual(stored.attachment)
+        expect(crossRead.data.byteLength).toBe(png.byteLength)
+        expect(digest(crossRead.data)).toBe(digest(png))
+        expect(attachmentCalls).toHaveLength(1)
+        expect(attachmentCalls[0]?.sessionId).toBe(other.sessionId)
+        expect(pageDispatches, 'the direct image reference read scans no Session history').toBe(0)
+        expect(mux.opens().filter(open => open.endpoint === 'session/follow').length,
+          'the direct image reference read opens no Session follow').toBe(followOpensBeforeCross)
+
+        const invalidRef = await client.readAttachment(sessionId, { ...image, bytes: image.bytes + 1 })
+        expect(invalidRef.kind, JSON.stringify(invalidRef)).toBe('rejected')
+        expect(invalidRef).not.toHaveProperty('value')
+
+        // The image RPC has no official business signal; the local wrapper
+        // settles the caller cancellation after the real Host response has
+        // already succeeded, then releases that held response.
+        const gate = Promise.withResolvers<void>()
+        const realRequest = Promise.withResolvers<void>()
+        let heldResponse = false
+        const heldFetch = globalThis.fetch
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) !== 'session/attachment') return await heldFetch(input, init)
+          const response = await heldFetch(input, init)
+          heldResponse = true
+          await gate.promise
+          realRequest.resolve()
+          return response
+        }
+        const cancel = new AbortController()
+        const heldRead = client.readAttachment(sessionId, image, { signal: cancel.signal })
+        let cancelledRead: Awaited<typeof heldRead> | undefined
+        try {
+          await waitFor('image read response held after real Host success', () => heldResponse, value => value === true, 20_000)
+          cancel.abort(new Error('qualification: caller aborted image read'))
+          cancelledRead = await settleWithin(heldRead, 'image caller cancellation', 30_000)
+        } finally {
+          gate.resolve()
+          await realRequest.promise
+          await heldRead.catch(() => {})
+          globalThis.fetch = heldFetch
+        }
+        expect(defined(cancelledRead, 'cancelled image read')).toMatchObject({
+          kind: 'unavailable',
+          code: 'NATIVE_READ_CANCELLED',
+        })
+        const freshRead = ok(await client.readAttachment(sessionId, image), 'fresh image read after cancellation')
+        expect(digest(freshRead.data)).toBe(digest(png))
+        expect((await scene.hostStatus(host)).localHost.instanceId).toBe(host.ready.localHost.instanceId)
+
         const terminal = await waitForPromptTerminal(scene, sessionId, prompt.requestId, 'image prompt')
         const imageProbePath = defined(host.imageProbePath, 'Host image probe path')
         const hostImageProbe = await waitFor<Record<string, any>[]>('Host image probe digest', () => {
@@ -4894,11 +5470,34 @@ test('qualifies the installed Native Client business and interaction paths', { t
           hostImageProbePath: host.imageProbePath,
           hostImageProbe,
           textOnlyNegative: negative,
+          crossScope: {
+            sessionId: other.sessionId,
+            attachmentId: crossRead.attachment.attachmentId,
+            bytes: crossRead.data.byteLength,
+            sha256: digest(crossRead.data),
+            attachmentSessionId: attachmentCalls[0]?.sessionId,
+            pageDispatches,
+            followOpens: 0,
+          },
+          invalidRef: { kind: invalidRef.kind, code: invalidRef.kind === 'rejected' ? invalidRef.code : undefined },
+          cancellation: {
+            kind: defined(cancelledRead, 'cancelled image read').kind,
+            code: 'code' in defined(cancelledRead, 'cancelled image read') ? (defined(cancelledRead, 'cancelled image read') as { code?: string }).code : undefined,
+            freshSha256: digest(freshRead.data),
+          },
           terminal,
         })
       } finally {
-        await client?.close()
-        await scene.stopHost(host)
+        try {
+          await otherSession?.close()
+        } finally {
+          await client?.close()
+          try {
+            mux?.dispose()
+          } finally {
+            await scene.stopHost(host)
+          }
+        }
       }
     }
 
@@ -4928,13 +5527,23 @@ test('qualifies the installed Native Client business and interaction paths', { t
           }
           return await childOriginalFetch(input, init)
         }
-        mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!, { observeEndpoints: ['job/list', '$events'] })
+        mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!, {
+          observeEndpoints: ['job/list', '$events', 'session/follow'],
+        })
         client = await attach(scene, host)
-        const { sessionId, session } = await createSession(scene, client, 'child')
+        const { sessionId, session, workspacePath } = await createSession(scene, client, 'child')
+        const childPng = await sharp({
+          create: { width: 3, height: 2, channels: 3, background: '#c04080' },
+        }).png().toBuffer()
+        const childPngPath = join(workspacePath, 'native-child-image.png')
+        writeFileSync(childPngPath, childPng, { mode: 0o600, flag: 'wx' })
+        const childImageMarker = `native-resource-child-image:${encodeURIComponent(childPngPath)}:end`
         const snapshots: Array<NativeResultLike<NativeSubagentSnapshot>> = []
         const offFirst = session.observeSubagents(result => { snapshots.push(result) })
         const offSecond = session.observeSubagents(result => { snapshots.push(result) })
-        const parentPrompt = accepted(await session.prompt({ content: [{ type: 'text', text: 'native child parent' }] }), 'child parent prompt')
+        const parentPrompt = accepted(await session.prompt({
+          content: [{ type: 'text', text: `native child parent ${childImageMarker}` }],
+        }), 'child parent prompt')
         const running = defined(await waitFor('Native running child', () => snapshots.at(-1),
           result => result?.kind === 'ok' && result.value.descendants.some(entry => entry.kind === 'child' && entry.activity === 'running')), 'Native running child')
         assert(running.kind === 'ok')
@@ -5029,6 +5638,20 @@ test('qualifies the installed Native Client business and interaction paths', { t
         offFirst()
         const notificationStart = mux!.rows().length
         writeFileSync(host.childReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
+        const childImageCall = await scene.waitForSessionEvent(child.id, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'read_image',
+          'child read_image tool/call', 30_000)
+        const childImageResult = await scene.waitForSessionEvent(child.id, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === childImageCall.data?.callId,
+          'child read_image tool/result', 30_000)
+        expect(childImageResult.data?.message?.isError, JSON.stringify(childImageResult.data?.message)).not.toBe(true)
+        const childImageContent = (childImageResult.data?.message?.content ?? []) as Record<string, any>[]
+        const childImagePart = childImageContent.find(part => part.type === 'image' && part.attachment !== undefined)
+        const childToolImage = childImagePart?.attachment as NativeImageAttachmentRef | undefined
+        expect(childToolImage, JSON.stringify(childImageContent)).toBeDefined()
+        assert(childToolImage !== undefined)
+        expect(childToolImage.mediaType).toBe('image/png')
+        expect(childToolImage.bytes).toBe(childPng.byteLength)
         const inactive = await waitFor('Native inactive child', () => snapshots.at(-1),
           result => result?.kind === 'ok' && result.value.descendants.some(entry => entry.kind === 'child' && entry.id === child.id && entry.activity === 'inactive'))
         const childEnd = await scene.waitForSessionEvent(child.id, 0,
@@ -5057,6 +5680,34 @@ test('qualifies the installed Native Client business and interaction paths', { t
         await childOpened.close()
         const childStreamCount = fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
           .filter(event => event.kind === 'child-stream-held').length
+        const followOpensBeforeChildImage = mux.opens().filter(open => open.endpoint === 'session/follow').length
+        const pagesBeforeChildImage = childPageRequests.length
+        const childImageFetch = globalThis.fetch
+        const childImageRequests: Array<{ readonly sessionId?: string }> = []
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'session/attachment' && typeof init?.body === 'string') {
+            const envelope = JSON.parse(init.body) as {
+              readonly payload?: { readonly args?: { readonly request?: { readonly sessionId?: string } } }
+            }
+            childImageRequests.push(envelope.payload?.args?.request ?? {})
+          }
+          return await childImageFetch(input, init)
+        }
+        let childStored: Awaited<ReturnType<NativeClient['readAttachment']>>
+        try {
+          childStored = await client.readAttachment(child.id, defined(childToolImage, 'child tool image'))
+        } finally {
+          globalThis.fetch = childImageFetch
+        }
+        const childImageRead = ok(childStored, 'root child tool image read')
+        expect(childImageRead.attachment.attachmentId).toBe(childToolImage.attachmentId)
+        expect(childImageRead.data.byteLength).toBe(childPng.byteLength)
+        expect(digest(childImageRead.data)).toBe(digest(childPng))
+        expect(childImageRequests).toHaveLength(1)
+        expect(childImageRequests[0]?.sessionId).toBe(child.id)
+        expect(childPageRequests.length, 'a child image read requests no history page').toBe(pagesBeforeChildImage)
+        expect(mux.opens().filter(open => open.endpoint === 'session/follow').length,
+          'a child image read opens no history follow').toBe(followOpensBeforeChildImage)
         const coldRead = ok(await client.readSession(child.id), 'cold public child read')
         expect(coldRead.records.some(entry => entry.type === 'event' && entry.event.seq === seqOf(childMessage))).toBe(true)
         expect(childPageRequests.at(-1)?.address).toEqual(childAddress)
@@ -5166,7 +5817,14 @@ test('qualifies the installed Native Client business and interaction paths', { t
         offStatusB()
         offReentrant()
         const freshClient = await attach(scene, host)
-        let freshRediscovery: { readonly childId: string; readonly records: number } | undefined
+        let freshRediscovery: {
+          readonly childId: string
+          readonly records: number
+          readonly imageBytes: number
+          readonly staleImage: string
+          readonly staleImageDispatches: number
+          readonly ordinaryImageBytes: number
+        } | undefined
         try {
           const freshStatus = ok(freshClient.status(), 'fresh root after child generation loss')
           expect(freshStatus.identity.scopeId).toBe(scene.scope.scopeId)
@@ -5181,9 +5839,44 @@ test('qualifies the installed Native Client business and interaction paths', { t
           assert(freshChild.kind === 'ok')
           const freshRead = ok(await freshClient.readSession(child.id), 'fresh child read after generation loss')
           expect(freshRead.records.length).toBeGreaterThan(0)
-          freshRediscovery = { childId: child.id, records: freshRead.records.length }
+          const freshImage = ok(await freshClient.readAttachment(child.id, defined(childToolImage, 'child tool image')),
+            'fresh child image read after generation loss')
+          expect(freshImage.data.byteLength).toBe(childPng.byteLength)
+          expect(digest(freshImage.data)).toBe(digest(childPng))
           offFresh()
           await freshSession.close()
+
+          const beforeFreshLoss = ok(freshClient.status(), 'fresh root status before child resource loss')
+          defined(mux.terminate(), 'fresh child resource mux socket')
+          await waitFor('fresh child resource generation replaced', () => freshClient.status(),
+            result => result?.kind === 'ok' && result.value.transport === 'connected'
+              && result.value.generationId !== beforeFreshLoss.generationId)
+          const freshOldFetch = globalThis.fetch
+          let staleImageDispatches = 0
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'session/attachment') staleImageDispatches += 1
+            return await freshOldFetch(input, init)
+          }
+          let staleImage: Awaited<ReturnType<NativeClient['readAttachment']>>
+          try {
+            staleImage = await freshClient.readAttachment(child.id, defined(childToolImage, 'child tool image'))
+          } finally {
+            globalThis.fetch = freshOldFetch
+          }
+          expect(staleImage.kind, JSON.stringify(staleImage)).toBe('stale')
+          expect(staleImage).not.toHaveProperty('value')
+          expect(staleImageDispatches, 'an expired known child dispatches no resource read').toBe(0)
+          const ordinaryImage = ok(await freshClient.readAttachment(sessionId, defined(childToolImage, 'child tool image')),
+            'ordinary root image read after child resource loss')
+          expect(digest(ordinaryImage.data)).toBe(digest(childPng))
+          freshRediscovery = {
+            childId: child.id,
+            records: freshRead.records.length,
+            imageBytes: freshImage.data.byteLength,
+            staleImage: staleImage.kind,
+            staleImageDispatches,
+            ordinaryImageBytes: ordinaryImage.data.byteLength,
+          }
         } finally {
           await freshClient.close()
         }
@@ -5202,6 +5895,17 @@ test('qualifies the installed Native Client business and interaction paths', { t
           childSeeded: false,
           olderChildPageSeq: olderEvent.type === 'event' ? olderEvent.event.seq : undefined,
           childStatusNotification: true,
+          childImage: {
+            callId: childImageCall.data?.callId,
+            resultCallId: childImageResult.data?.message?.toolCallId,
+            attachment: defined(childToolImage, 'child tool image'),
+            storeBytes: childImageRead.data.byteLength,
+            storeSha256: digest(childImageRead.data),
+            expectedSha256: digest(childPng),
+            requests: childImageRequests,
+            pageDispatches: 0,
+            followOpens: 0,
+          },
           childPromptResolution: { kind: childResolutionUnsupported.kind, code: 'NATIVE_PROMPT_RESOLUTION_SUBAGENT_UNSUPPORTED', pageDispatches: 0 },
           coldRead: coldRead.records.length,
           coldHistory: coldHistoryPage.records.length,

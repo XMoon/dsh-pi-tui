@@ -1439,6 +1439,7 @@ class C1Model extends LlmAdapter {
     this.probeRegistry = probeRegistry
     this.subprocessProbe = subprocessProbe
     this.toolIssued = new Set()
+    this.childImageToolIssued = new Set()
     this.longTurnCount = new Map()
     this.failflowStep = new Map()
     // G-ACP2-PR2: the real provider step counter of the protocol-projection
@@ -1482,6 +1483,9 @@ class C1Model extends LlmAdapter {
 
   async resolveModel(provider, model) {
     const po4a = this.scenario === 'acp-po4a' && process.env.C1_PO4A_IMAGE_CAPABLE === '1'
+    // The Native resource child image case uses the official read_image tool in
+    // the child's real model step; only that scenario declares the image route.
+    const childImage = this.scenario === 'child' && model === 'c1'
     // Model-S1's second offline route must be switchable by a real TUI turn:
     // the official compaction pressure check needs context capacity on the
     // target route. C1_MODEL_S1_ROUTE is a dedicated Model-S1-only switch set
@@ -1510,12 +1514,18 @@ class C1Model extends LlmAdapter {
       ...modelS1Reasoning,
       ...nativeReasoning,
       ...(po4a && model === 'c1' ? { inputModalities: ['text', 'image'] } : {}),
+      ...(childImage ? { inputModalities: ['text', 'image'] } : {}),
       ...(po4a && model === 'c1-text-only' ? { inputModalities: ['text'] } : {}),
     }
   }
 
   async listModels() {
-    const models = [{ provider: 'c1-qualification', id: 'c1', name: 'c1' }]
+    const models = [{
+      provider: 'c1-qualification',
+      id: 'c1',
+      name: 'c1',
+      ...(this.scenario === 'child' ? { inputModalities: ['text', 'image'] } : {}),
+    }]
     if (this.scenario === 'acp-po4a' && process.env.C1_PO4A_IMAGE_CAPABLE === '1') {
       models.push({ provider: 'c1-qualification', id: 'c1-text-only', name: 'c1-text-only', inputModalities: ['text'] })
     }
@@ -2384,10 +2394,18 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'job') {
+      const outputRequest = /native-resource-job-output\s+(\S+)/u.exec(phaseText)
+      if (outputRequest !== null && afterTool !== true) {
+        yield* this.toolCall('job_output', `c1-job-output-${sessionId}`, {
+          job_id: outputRequest[1],
+          wait: false,
+        })
+        return
+      }
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
         const release = join(this.root, 'job.release')
-        const command = `while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done; printf 'c1-job-done'`
+        const command = `printf 'native-job-prefix-多字节\n'; while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done; printf 'c1-job-done'`
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield {
           type: 'block-end',
@@ -2396,7 +2414,7 @@ class C1Model extends LlmAdapter {
             type: 'tool-call',
             id: `c1-job-${sessionId}`,
             name: 'bash',
-            arguments: JSON.stringify({ command, description: 'Hold the M4-C1 background job', run_in_background: true }),
+            arguments: JSON.stringify({ command, description: 'Native resource held job', run_in_background: true }),
           },
         }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
@@ -2410,7 +2428,23 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'child') {
+      const resourceImage = /native-resource-child-image:([^:\s]+):end/u.exec(userText)
       if (userText.includes('c1-child-task')) {
+        if (resourceImage !== null) {
+          if (!this.childImageToolIssued.has(sessionId)) {
+            this.childHeld = true
+            this.record('child-stream-held', { sessionId, userText })
+            await waitForBarrier(process.env.C1_HOLD_CHILD, signal)
+            this.record('child-stream-released', { sessionId })
+            this.childImageToolIssued.add(sessionId)
+            yield* this.toolCall('read_image', `c1-child-image-${sessionId}`, {
+              file_path: decodeURIComponent(resourceImage[1]),
+            })
+            return
+          }
+          yield* this.textAnswer(`child answer ${token}`)
+          return
+        }
         this.childHeld = true
         this.record('child-stream-held', { sessionId, userText })
         await waitForBarrier(process.env.C1_HOLD_CHILD, signal)
@@ -2423,6 +2457,7 @@ class C1Model extends LlmAdapter {
       }
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
+        const marker = /native-resource-child-image:[^\s]+/u.exec(phaseText)?.[0]
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield {
           type: 'block-end',
@@ -2431,7 +2466,7 @@ class C1Model extends LlmAdapter {
             type: 'tool-call',
             id: `c1-child-${sessionId}`,
             name: 'subagent',
-            arguments: JSON.stringify({ description: 'C1 child work', prompt: `c1-child-task ${token}` }),
+            arguments: JSON.stringify({ description: 'C1 child work', prompt: `c1-child-task ${token}${marker === undefined ? '' : ` ${marker}`}` }),
           },
         }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
@@ -4297,8 +4332,42 @@ export async function apply(ctx) {
 
   // Job registry lifecycle facts. The proof carries the official job id,
   // owner, kind and the registry status; it never constructs a fake job.
+  let unownedJobController
+  let unownedJobStarted = false
+  ctx.effect(() => () => { unownedJobController?.() })
+  const startUnownedResourceJob = () => {
+    if (unownedJobStarted) return
+    unownedJobStarted = true
+    // The fixture's own controller is the official admission that lets this
+    // one real unowned producer start without an Agent owner.
+    unownedJobController = ctx.jobs.attachController('native-resource-unowned')
+    const id = ctx.jobs.start({
+      kind: 'bash',
+      label: 'Native resource unowned',
+      run(handle) {
+        handle.append('native-unowned-output\n')
+        let settle
+        const done = new Promise(resolve => { settle = resolve })
+        let cancelled = false
+        return {
+          done,
+          cancel() {
+            if (cancelled) return
+            cancelled = true
+            settle({ status: 'killed', detail: 'cancelled by the user' })
+          },
+        }
+      },
+    })
+    record('unowned-job-started', { jobId: String(id) })
+  }
   ctx.jobs.events.subscribe({ owners: 'all' }, event => {
     if (event.type === 'output') return
+    // The registry's label is the real bash command; its fixed prefix is the
+    // unique marker that identifies the Native resource main Job.
+    const startUnownedAfterRecord = event.type === 'registered'
+      && typeof event.job?.label === 'string' && event.job.label.includes('native-job-prefix-多字节')
+      && event.job?.owner !== undefined
     let output
     if (event.type === 'settled' && event.job !== undefined) {
       try {
@@ -4318,6 +4387,7 @@ export async function apply(ctx) {
       cause: event.type === 'settled' ? event.cause : undefined,
       output,
     })
+    if (startUnownedAfterRecord) startUnownedResourceJob()
   })
 
   ctx.on('subagent/start', info => {

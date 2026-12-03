@@ -122,6 +122,39 @@ stops the Host. `close()` is idempotent and returns the same settlement; a
 failed Client-owned cleanup keeps the realm reservation occupied rather than
 allowing a second composition over a partially disposed resolver.
 
+## Root resource access
+
+File, image and Job access address the real Session id and do not need an owned
+handle:
+
+```ts
+const file = await client.readFile(sessionId, {
+  path: 'reports/summary.bin',
+  range: { offset: 0, length: 4096 },
+  signal,
+})
+if (file.kind !== 'ok') throw new Error(file.code)
+
+const image = await client.readAttachment(sessionId, imageRef, { signal })
+if (image.kind !== 'ok') throw new Error(image.code)
+
+let from = 0
+for await (const frame of client.followJob(sessionId, jobId, { from, signal })) {
+  if (frame.kind !== 'ok') break
+  if (frame.value.type === 'output') from = frame.value.next
+  if (frame.value.type === 'status') break
+}
+
+const stopped = await client.stopJob(sessionId, jobId)
+if (stopped.kind === 'accepted') console.log(stopped.value.outcome)
+```
+
+`followJob` is lazy: it opens no stream until the first `next()`, yields one
+`opened` anchor, then output and one real terminal `status`. The `from` offset
+is an absolute UTF-8 byte offset; use the previous frame's `output.next` to
+continue. `return`, caller abort and root close release the stream; none of
+them stop the Job. `stopJob` alone sends the official human kill.
+
 The public operations are:
 
 - `status`, `subscribeStatus`, `close`
@@ -130,11 +163,11 @@ The public operations are:
   `resolvePrompt`
 - `listWorkspaces`, `createWorkspace`, `createSession`, `openSession`
 - `modelCatalog`, `listPresets`, `permissionCatalog`
+- `readFile`, `readAttachment`, `observeJobs`, `followJob`, `stopJob`
 - `NativeSession.snapshot`, `history`, `subscribe`
 - `prompt`, `cancel`, `updateQueue`, `rename`
 - `selectModel`, `selectPreset`, `selectPermissionPreset`, `selectPlanMode`
-- `commands`, `command`, `skills`, `readFile`, `readAttachment`
-- `observeJobs`, `observeSubagents`
+- `commands`, `command`, `skills`, `observeSubagents`
 
 The root passive reads never open, retain or activate a Session.
 `readSessionInfo` consumes one real official `follow` opening as metadata: its
@@ -160,8 +193,18 @@ late result. Cancelling a read never cancels or stops the Agent.
 
 `prompt` accepts ordered text, image and file bytes. Staging uses the official
 Host upload/receipt path inside the same authorized request; there is no public
-generic upload-receipt maker. Attachment reads accept only references from the
-current Host Session's native content.
+generic upload-receipt maker.
+
+`client.readFile(sessionId, { path, baseFile?, range?, signal? })` reads bytes
+through the Host's official workspace file service. The Host resolves the
+workspace path, `baseFile`, byte range, regular-file check, cap and version; the
+Client never resolves or stats a Client path and never opens, retains or
+activates the Session. `client.readAttachment(sessionId, ref, { signal? })`
+reads one complete official image reference under the Session's authorization
+scope. The reference need not appear in that Session's history; the official
+Attachment Store validates the id/format/bytes/dimensions. A known native child
+uses its real id directly, and a known expired child is `stale` with no
+parent fallback.
 
 `command({ line, attachments?, signal? })` dispatches one explicit Host command
 on the owned Session. `line` is the complete slash command line; the Client
@@ -344,10 +387,19 @@ in Host order, including each Workspace's official Session membership. That
 membership is not a running, writable, or unarchived-Session list. Select a
 returned `workspaceId` and pass it to the existing `createSession()` when a new
 Session is needed. Loss or Client close never publishes an older Workspace
-roster as a fresh success. A Job observer that loses its Connection generation
-reports stale and recovers from the official replacement roster; a non-carrier
-terminal failure remains a failure. Job recovery does not revive a stale
-Session aggregate.
+roster as a fresh success. `client.observeJobs(sessionId, listener)` observes the official whole-set roster
+of that Session's own jobs plus every unowned job. A carrier gap reports
+`stale` and recovers from the replacement generation's first whole-set frame; a
+non-carrier terminal failure retires that observer and remains a failure. Job
+recovery does not revive a stale Session aggregate. `client.followJob(sessionId,
+jobId, { from?, signal? })` is a lazy single-generation `AsyncIterable` of
+`opened` / `output` / `status` frames over absolute UTF-8 byte offsets; the
+caller resumes with the prior `output.next`, and `lossy`/`gapBefore` are the
+Host's real retention facts. It never consumes the model cursor and never
+auto-resumes. `client.stopJob(sessionId, jobId)` is one human kill admission:
+`requested` or `already-finished`, never a claim that execution already
+stopped. `return`, caller abort and root close release the actual observation
+stream without stopping the Job.
 
 Question requests use the official `question/detail/header/options/multiSelect/
 intent` fields and answers use `selected` plus optional `custom`. Approval
@@ -370,5 +422,6 @@ revokes late delivery.
   selection was accepted, not that the global default save succeeded. PiTUI does
   not add a no-save option, restore the old default or perform unrelated global
   writes.
-- Job and subagent APIs are read-only observations. They do not expose arbitrary
-  job/child control, global subagent-settings writes or a new administration API.
+- Subagent APIs are read-only observations. The root Job APIs expose only the
+  official roster, non-consuming follow and human kill vocabulary; they add no
+  Job store, poll, arbitrary process control or administration API.
