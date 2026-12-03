@@ -43,6 +43,8 @@ const CONTENT_UPDATE_KINDS = new Set(['agent_message_chunk', 'agent_thought_chun
 
 interface StreamDecodedRecord {
   method?: string
+  responseId?: string | number
+  errored: boolean
   sessionId?: string
   sessionUpdate?: string
 }
@@ -50,6 +52,8 @@ interface StreamDecodedRecord {
 function streamDecodedRecord(message: Record<string, any>): StreamDecodedRecord {
   return {
     ...(typeof message.method === 'string' ? { method: message.method } : {}),
+    ...(typeof message.id === 'string' || typeof message.id === 'number' ? { responseId: message.id } : {}),
+    errored: message.error !== undefined,
     ...(typeof message.params?.sessionId === 'string' ? { sessionId: message.params.sessionId } : {}),
     ...(typeof message.params?.update?.sessionUpdate === 'string'
       ? { sessionUpdate: message.params.update.sessionUpdate } : {}),
@@ -109,6 +113,8 @@ async function openView(
 
 interface ClaimedPrompt {
   readonly start: number
+  readonly fromUpdates: number
+  readonly fromDecoded: number
   readonly requestId: string
   readonly messageId: string
   readonly turn: number
@@ -118,11 +124,14 @@ interface ClaimedPrompt {
 async function startPrompt(
   scene: SplitProcessScene,
   view: SplitAcpViewClient,
+  decoded: StreamDecodedRecord[],
   sessionId: string,
   text: string,
   label: string,
 ): Promise<ClaimedPrompt> {
   const start = scene.sessionEvents(sessionId)?.length ?? 0
+  const fromUpdates = view.updates().length
+  const fromDecoded = decoded.length
   const pending = view.request(acp.methods.agent.session.prompt, {
     sessionId,
     prompt: [{ type: 'text', text }],
@@ -147,6 +156,8 @@ async function startPrompt(
   expect(turnStart, `${label}: real claiming turn`).toBeDefined()
   return {
     start,
+    fromUpdates,
+    fromDecoded,
     requestId: String(admitted.source.rpcId),
     messageId: String(durable.data!.id),
     turn: Number(turnStart!.data?.turn),
@@ -154,17 +165,87 @@ async function startPrompt(
   }
 }
 
-function chunkTexts(view: SplitAcpViewClient, sessionId: string, from = 0): string[] {
-  const chunks = view.updates(sessionId).slice(from)
-    .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
-  for (const chunk of chunks) {
-    expect(chunk.update.content?.type, 'streamed chunk is standard text content').toBe('text')
-  }
-  return chunks.map(update => String(update.update.content.text))
+interface StreamReplyCut {
+  readonly response: StreamDecodedRecord
+  readonly typedCut: number
 }
 
-function contentUpdates(view: SplitAcpViewClient, sessionId?: string): readonly { sessionId: string; update: Record<string, any> }[] {
-  return view.updates(sessionId).filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate)))
+function streamReplyCut(
+  decoded: StreamDecodedRecord[],
+  view: SplitAcpViewClient,
+  fromDecoded: number,
+  fromUpdates: number,
+  label: string,
+): StreamReplyCut {
+  const responseIndex = decoded.findIndex((record, index) => index >= fromDecoded
+    && record.method === undefined
+    && (typeof record.responseId === 'string' || typeof record.responseId === 'number'))
+  expect(responseIndex, `${label}: the actual request reply was decoded`).toBeGreaterThanOrEqual(fromDecoded)
+  const response = decoded[responseIndex]!
+  const notifications = decoded.slice(fromDecoded, responseIndex)
+    .filter(record => typeof record.method === 'string')
+  expect(notifications.every(record => record.method === acp.methods.client.session.update),
+    `${label}: only standard session updates precede the reply`).toBe(true)
+  const typedCut = fromUpdates + notifications.length
+  const typedPrefix = view.updates().slice(fromUpdates, typedCut)
+  expect(typedPrefix.length, `${label}: the typed prefix reaches the reply boundary`).toBe(notifications.length)
+  for (let index = 0; index < notifications.length; index += 1) {
+    const notification = notifications[index]!
+    const typed = typedPrefix[index]!
+    expect(typed.sessionId, `${label}: typed prefix Session agrees with the decoded prefix`)
+      .toBe(notification.sessionId)
+    expect(typed.update.sessionUpdate, `${label}: typed prefix update kind agrees with the decoded prefix`)
+      .toBe(notification.sessionUpdate)
+  }
+  return { response, typedCut }
+}
+
+/**
+ * Every business update in the actual response window must be a standard text
+ * chunk under one real nonempty ACP message id.
+ */
+function businessChunks(
+  view: SplitAcpViewClient,
+  sessionId: string,
+  from: number,
+  to: number,
+  label: string,
+): readonly { update: Record<string, any> }[] {
+  const fullWindow = view.updates().slice(from, to)
+  for (const update of fullWindow) {
+    expect(update.sessionId, `${label}: every window update belongs to the exact Session`).toBe(sessionId)
+  }
+  const content = fullWindow.filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate)))
+  for (const update of content) {
+    expect(update.update.sessionUpdate, `${label}: only agent message chunks`).toBe('agent_message_chunk')
+    expect(update.update.content?.type, `${label}: only text content`).toBe('text')
+    expect(typeof update.update.messageId, `${label}: message id is a string`).toBe('string')
+    expect(String(update.update.messageId).length, `${label}: message id is nonempty`).toBeGreaterThan(0)
+  }
+  if (content.length > 0) {
+    expect(new Set(content.map(update => update.update.messageId)).size,
+      `${label}: one stable attempt message id`).toBe(1)
+  }
+  return content
+}
+
+function assertStreamRawTyped(
+  records: StreamDecodedRecord[],
+  view: SplitAcpViewClient,
+  label: string,
+): void {
+  const notifications = records.filter(record => record.method !== undefined)
+  const typed = view.updates()
+  expect(notifications.length, `${label}: every typed update has one decoded notification`).toBe(typed.length)
+  for (let index = 0; index < notifications.length; index += 1) {
+    const notification = notifications[index]!
+    const update = typed[index]!
+    expect(notification.method, `${label}: only standard session updates are decoded`)
+      .toBe(acp.methods.client.session.update)
+    expect(notification.sessionId, `${label}: raw and typed Session identities agree`).toBe(update.sessionId)
+    expect(notification.sessionUpdate, `${label}: raw and typed update kinds agree`)
+      .toBe(update.update.sessionUpdate)
+  }
 }
 
 test('real ACP streams settle only on the exact durable commit and reject a rewritten attempt without leaking to the sibling Session', async () => {
@@ -217,165 +298,131 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
 
     // ── S1: the first delta really precedes the durable commit ──────────────
     const streamText = 'ts-consistent stream'
-    const flight = await startPrompt(scene, viewA, sessionA, streamText, 'streamed prompt')
+    const flight = await startPrompt(scene, viewA, incomingA, sessionA, streamText, 'streamed prompt')
     let flightSettled = false
     void flight.pending.then(() => { flightSettled = true }, () => { flightSettled = true })
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'acp-transient-held'
       && event.sessionId === sessionA, 'provider held between deltas')
     expect((await scene.sessionEvents(sessionA) ?? []).some(event => event.type === 'assistant/message'
       && event.data?.turn === flight.turn), 'the durable assistant append must not exist in the held window').toBe(false)
-    const firstChunks = await waitForChunks(viewA, sessionA, chunks => chunks.join('').includes('acp-transient first '),
-      'first transient chunk')
+    const firstChunks = await waitForFirstDelta(viewA, sessionA, flight.fromUpdates,
+      chunks => chunks.join('').includes('acp-transient first '), 'first transient chunk')
     expect(firstChunks.length, 'the first delta was delivered').toBeGreaterThan(0)
-    expect(firstChunks.join(''), 'the first delta is the provider text').toContain('acp-transient first ')
+    expect(firstChunks.map(chunk => String(chunk.update.content.text)).join(''),
+      'the first delta is the provider text').toContain('acp-transient first ')
     await Promise.resolve()
     expect(flightSettled, 'the owned prompt is not settled at the real held cut').toBe(false)
-    const heldChunkUpdates = viewA.updates(sessionA)
-      .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
-    for (const update of heldChunkUpdates) {
-      expect(update.update.content?.type, 'held attempt emits standard text content').toBe('text')
-      expect(typeof update.update.messageId, 'held attempt message id is a string').toBe('string')
-      expect(String(update.update.messageId).length, 'held attempt message id is nonempty').toBeGreaterThan(0)
-    }
-    const attemptIds = new Set(heldChunkUpdates.map(update => update.update.messageId))
+    const heldChunks = businessChunks(viewA, sessionA, flight.fromUpdates, viewA.updates().length, 'held attempt')
+    const attemptIds = new Set(heldChunks.map(update => update.update.messageId))
     expect(attemptIds.size, 'the held attempt uses one ACP message id').toBe(1)
     const attemptId = String([...attemptIds][0])
     expect(attemptId.length, 'non-empty attempt message id').toBeGreaterThan(0)
-    expect(contentUpdates(viewB, sessionA), 'the sibling connection never sees Session A content').toHaveLength(0)
+    expect(viewB.updates().filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate))),
+      'the sibling connection never sees Session A content').toHaveLength(0)
     expect(viewB.permissionRequests(), 'no reverse request reached the sibling').toHaveLength(0)
-    expect(incomingA.filter(record => typeof record.method === 'string')
-      .every(record => record.method === acp.methods.client.session.update),
+    expect(incomingA.every(record => record.method === undefined
+      || record.method === acp.methods.client.session.update),
     'the raw decoded A stream carries only standard session updates').toBe(true)
-    expect(incomingB.filter(record => typeof record.method === 'string')
-      .every(record => record.method === acp.methods.client.session.update),
+    expect(incomingB.every(record => record.method === undefined
+      || record.method === acp.methods.client.session.update),
     'the raw decoded B stream carries only standard session updates').toBe(true)
-    expect(contentUpdates(viewB), 'the sibling connection has no content at this cut').toHaveLength(0)
-    expect(chunkTexts(viewA, sessionA).join(''), 'no byte before the hold belongs to another attempt')
-      .not.toContain('acp-transient second ')
+    expect(heldChunks.map(update => String(update.update.content.text)).join(''),
+      'no byte before the hold belongs to another attempt').not.toContain('acp-transient second ')
 
     // ── S2: release commits exactly the streamed canonical bytes ────────────
     writeFileSync(releasePath, 'release\n', { mode: 0o600 })
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'acp-transient-released'
       && event.sessionId === sessionA, 'provider released')
-    const [end, settled] = await Promise.all([
-      scene.waitForSessionEvent(sessionA, flight.start, event => event.type === 'turn/end'
-        && event.data?.turn === flight.turn, 'streamed turn/end'),
-      flight.pending,
-    ])
-    expect(end.data?.reason?.kind, 'real completed turn').toBe('completed')
+    const settled = await flight.pending
+    const settledCut = streamReplyCut(incomingA, viewA, flight.fromDecoded, flight.fromUpdates, 'streamed prompt')
+    expect(settled.ok, 'the streamed request outcome agrees with the actual reply').toBe(!settledCut.response.errored)
     if (!settled.ok) throw settled.error
     expect(settled.value.stopReason, 'SDK end_turn').toBe('end_turn')
+    const end = await scene.waitForSessionEvent(sessionA, flight.start, event => event.type === 'turn/end'
+      && event.data?.turn === flight.turn, 'streamed turn/end')
+    expect(end.data?.reason?.kind, 'real completed turn').toBe('completed')
     const committed = assistantText(scene.sessionEvents(sessionA) ?? [], flight.turn)
-    const settledChunks = viewA.updates(sessionA)
-      .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
-    for (const update of settledChunks) {
-      expect(update.update.content?.type, 'settled attempt emits standard text content').toBe('text')
-      expect(update.update.messageId, 'settled attempt keeps one string message id').toBe(attemptId)
+    const settledChunks = businessChunks(viewA, sessionA, flight.fromUpdates, settledCut.typedCut, 'streamed attempt')
+    for (const chunk of settledChunks) {
+      expect(chunk.update.messageId, 'the settled attempt keeps its stable message id').toBe(attemptId)
     }
-    const delivered = settledChunks.map(update => String(update.update.content.text))
+    const delivered = settledChunks.map(chunk => String(chunk.update.content.text))
     expect(delivered.join(''), 'delivered text equals the committed bytes exactly').toBe(committed)
-    expect(delivered.join(''), 'both provider deltas keep their order')
-      .toContain('acp-transient first ')
+    expect(delivered.join(''), 'both provider deltas keep their order').toContain('acp-transient first ')
     expect(delivered.join(''), 'the second delta is present').toContain('acp-transient second ')
     const settledChunkCount = settledChunks.length
-    expect(viewA.updates(sessionA).filter(update => update.update?.sessionUpdate === 'agent_message_chunk'
-      && update.update.messageId !== attemptId), 'no chunk of the settled attempt switched message id').toHaveLength(0)
 
     // ── S3: a provider rewrite fails closed on the real Host terminal ───────
     const inconsistentText = 'ts-inconsistent please'
-    const inconsistent = await startPrompt(scene, viewA, sessionA, inconsistentText, 'divergent prompt')
-    const [inconsistentEnd, inconsistentOutcome] = await Promise.all([
-      scene.waitForSessionEvent(sessionA, inconsistent.start, event => event.type === 'turn/end'
-        && event.data?.turn === inconsistent.turn, 'divergent turn/end'),
-      inconsistent.pending,
-    ])
-    expect(inconsistentEnd.data?.reason?.kind, 'the Host turn keeps its real completed terminal').toBe('completed')
+    const inconsistent = await startPrompt(scene, viewA, incomingA, sessionA, inconsistentText, 'divergent prompt')
+    const inconsistentOutcome = await inconsistent.pending
+    const divergentCut = streamReplyCut(incomingA, viewA, inconsistent.fromDecoded, inconsistent.fromUpdates,
+      'divergent prompt')
     expect(inconsistentOutcome.ok, 'the divergent request fails closed').toBe(false)
+    expect(divergentCut.response.errored, 'the actual divergent reply carries the error').toBe(true)
     const error = (inconsistentOutcome as { ok: false; error: any }).error
     expect(error, 'official SDK RequestError').toBeInstanceOf(acp.RequestError)
     expect(error.data?.code, 'stable divergence code').toBe('LOCAL_ACP_PROMPT_STREAM_DIVERGENCE')
+    const inconsistentEnd = await scene.waitForSessionEvent(sessionA, inconsistent.start,
+      event => event.type === 'turn/end' && event.data?.turn === inconsistent.turn, 'divergent turn/end')
+    expect(inconsistentEnd.data?.reason?.kind, 'the Host turn keeps its real completed terminal').toBe('completed')
     const inconsistentEvents = scene.sessionEvents(sessionA) ?? []
     const inconsistentCommitted = inconsistentEvents.filter(event => event.type === 'assistant/message'
       && event.data?.turn === inconsistent.turn)
     expect(inconsistentCommitted, 'the Host committed the rewritten block exactly once').toHaveLength(1)
-    expect(assistantText(inconsistentEvents, inconsistent.turn), 'the durable rewritten bytes are real')
-      .toContain('acp-transient committed')
-    const divergentChunks = chunkTexts(viewA, sessionA).slice(settledChunkCount)
-    expect(divergentChunks.length, 'the provisional delta was delivered before the failure').toBeGreaterThan(0)
     const divergentDurable = assistantText(inconsistentEvents, inconsistent.turn)
     expect(divergentDurable, 'the controlled provider actually committed the rewritten block')
       .toContain('acp-transient committed ')
+    const divergentChunks = businessChunks(viewA, sessionA, inconsistent.fromUpdates, divergentCut.typedCut,
+      'divergent provisional')
+    expect(divergentChunks.length, 'the provisional delta was delivered before the failure').toBeGreaterThan(0)
     const expectedProvisional = divergentDurable.replace('acp-transient committed ', 'acp-transient provisional ')
-    expect(divergentChunks.join(''), 'the complete provisional bytes match the only known prefix substitution')
-      .toBe(expectedProvisional)
-    expect(divergentChunks.join(''), 'the rewritten bytes are never appended as a chunk')
-      .not.toContain('acp-transient committed')
+    expect(divergentChunks.map(chunk => String(chunk.update.content.text)).join(''),
+      'the complete provisional bytes match the only known prefix substitution').toBe(expectedProvisional)
 
     // ── S4: the authored marker recovers; each sibling sees only itself ─────
     const recoveryText = 'ts-consistent recovery'
-    const recoveryFrom = viewA.updates(sessionA).length
-    const recovery = await startPrompt(scene, viewA, sessionA, recoveryText, 'recovery prompt')
-    const [recoveryEnd, recoverySettled] = await Promise.all([
-      scene.waitForSessionEvent(sessionA, recovery.start, event => event.type === 'turn/end'
-        && event.data?.turn === recovery.turn, 'recovery turn/end'),
-      recovery.pending,
-    ])
-    expect(recoveryEnd.data?.reason?.kind, 'recovery turn completes').toBe('completed')
+    const recovery = await startPrompt(scene, viewA, incomingA, sessionA, recoveryText, 'recovery prompt')
+    const recoverySettled = await recovery.pending
+    const recoveryCut = streamReplyCut(incomingA, viewA, recovery.fromDecoded, recovery.fromUpdates, 'recovery prompt')
+    expect(recoverySettled.ok, 'the recovery request succeeds').toBe(true)
     if (!recoverySettled.ok) throw recoverySettled.error
     expect(recoverySettled.value.stopReason, 'recovery stop reason').toBe('end_turn')
+    const recoveryEnd = await scene.waitForSessionEvent(sessionA, recovery.start, event => event.type === 'turn/end'
+      && event.data?.turn === recovery.turn, 'recovery turn/end')
+    expect(recoveryEnd.data?.reason?.kind, 'recovery turn completes').toBe('completed')
     const recoveredDurable = assistantText(scene.sessionEvents(sessionA) ?? [], recovery.turn)
     expect(recoveredDurable, 'recovered canonical bytes').toContain('acp-transient first ')
     expect(recoveredDurable, 'no stale rewrite in recovery').not.toContain('committed')
-    const recoveredChunks = viewA.updates(sessionA).slice(recoveryFrom)
-      .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
-    for (const update of recoveredChunks) {
-      expect(update.update.content?.type, 'recovery emits standard text content').toBe('text')
-      expect(typeof update.update.messageId, 'recovery keeps a string message id').toBe('string')
-      expect(String(update.update.messageId).length, 'recovery message id is nonempty').toBeGreaterThan(0)
-    }
-    expect(new Set(recoveredChunks.map(update => update.update.messageId)).size,
-      'recovery owns one stable attempt message id').toBe(1)
-    expect(recoveredChunks.map(update => String(update.update.content.text)).join(''),
+    const recoveredChunks = businessChunks(viewA, sessionA, recovery.fromUpdates, recoveryCut.typedCut,
+      'recovery attempt')
+    expect(recoveredChunks.map(chunk => String(chunk.update.content.text)).join(''),
       'recovery SDK text equals its own durable bytes').toBe(recoveredDurable)
 
     const siblingText = 'ts-consistent sibling'
-    const siblingFrom = viewB.updates(sessionB).length
-    const sibling = await startPrompt(scene, viewB, sessionB, siblingText, 'sibling prompt')
-    const [siblingEnd, siblingSettled] = await Promise.all([
-      scene.waitForSessionEvent(sessionB, sibling.start, event => event.type === 'turn/end'
-        && event.data?.turn === sibling.turn, 'sibling turn/end'),
-      sibling.pending,
-    ])
-    expect(siblingEnd.data?.reason?.kind, 'sibling turn completes').toBe('completed')
+    const sibling = await startPrompt(scene, viewB, incomingB, sessionB, siblingText, 'sibling prompt')
+    const siblingSettled = await sibling.pending
+    const siblingCut = streamReplyCut(incomingB, viewB, sibling.fromDecoded, sibling.fromUpdates, 'sibling prompt')
+    expect(siblingSettled.ok, 'the sibling request succeeds').toBe(true)
     if (!siblingSettled.ok) throw siblingSettled.error
     expect(siblingSettled.value.stopReason, 'sibling stop reason').toBe('end_turn')
+    const siblingEnd = await scene.waitForSessionEvent(sessionB, sibling.start, event => event.type === 'turn/end'
+      && event.data?.turn === sibling.turn, 'sibling turn/end')
+    expect(siblingEnd.data?.reason?.kind, 'sibling turn completes').toBe('completed')
     const siblingDurable = assistantText(scene.sessionEvents(sessionB) ?? [], sibling.turn)
     expect(siblingDurable, 'the sibling turn committed its own canonical bytes').toContain('acp-transient first ')
-    const siblingChunks = viewB.updates(sessionB).slice(siblingFrom)
-      .filter(update => update.update?.sessionUpdate === 'agent_message_chunk')
-    for (const update of siblingChunks) {
-      expect(update.update.content?.type, 'sibling emits standard text content').toBe('text')
-      expect(typeof update.update.messageId, 'sibling keeps a string message id').toBe('string')
-      expect(String(update.update.messageId).length, 'sibling message id is nonempty').toBeGreaterThan(0)
-    }
-    expect(new Set(siblingChunks.map(update => update.update.messageId)).size,
-      'sibling owns one stable attempt message id').toBe(1)
-    expect(siblingChunks.map(update => String(update.update.content.text)).join(''),
+    const siblingChunks = businessChunks(viewB, sessionB, sibling.fromUpdates, siblingCut.typedCut, 'sibling attempt')
+    expect(siblingChunks.map(chunk => String(chunk.update.content.text)).join(''),
       'sibling SDK text equals its own durable bytes').toBe(siblingDurable)
-    expect(viewA.updates(sessionB), 'connection A never receives Session B content').toHaveLength(0)
-    expect(viewB.updates(sessionA), 'connection B never receives Session A content').toHaveLength(0)
+
+    assertStreamRawTyped(incomingA, viewA, 'stream A')
+    assertStreamRawTyped(incomingB, viewB, 'stream B')
+    expect(viewA.updates().every(update => update.sessionId === sessionA),
+      'every raw decoded A update belongs to Session A').toBe(true)
+    expect(viewB.updates().every(update => update.sessionId === sessionB),
+      'every raw decoded B update belongs to Session B').toBe(true)
     expect(viewA.permissionRequests(), 'no reverse request reached connection A').toHaveLength(0)
     expect(viewB.permissionRequests(), 'no reverse request reached connection B').toHaveLength(0)
-    const rawAUpdates = incomingA.filter(record => record.method === acp.methods.client.session.update)
-    const rawBUpdates = incomingB.filter(record => record.method === acp.methods.client.session.update)
-    expect(rawAUpdates.every(record => record.sessionId === sessionA),
-      'every raw decoded A update belongs to Session A').toBe(true)
-    expect(rawBUpdates.every(record => record.sessionId === sessionB),
-      'every raw decoded B update belongs to Session B').toBe(true)
-    expect(incomingA.every(record => record.method === undefined || record.method === acp.methods.client.session.update),
-      'the complete raw A observation carries only standard update methods').toBe(true)
-    expect(incomingB.every(record => record.method === undefined || record.method === acp.methods.client.session.update),
-      'the complete raw B observation carries only standard update methods').toBe(true)
     expect(viewA.updates(sessionA).filter(update => update.update?.sessionUpdate === 'agent_message_chunk'
       && update.update.messageId === attemptId).length,
     'the settled committed attempt was never re-sent after its response').toBe(settledChunkCount)
@@ -424,17 +471,18 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
   }
 })
 
-async function waitForChunks(
+async function waitForFirstDelta(
   view: SplitAcpViewClient,
   sessionId: string,
+  from: number,
   predicate: (chunks: string[]) => boolean,
   label: string,
   timeoutMs = 120_000,
-): Promise<string[]> {
+): Promise<readonly { update: Record<string, any> }[]> {
   const started = Date.now()
   for (;;) {
-    const chunks = chunkTexts(view, sessionId)
-    if (predicate(chunks)) return chunks
+    const chunks = businessChunks(view, sessionId, from, view.updates().length, label)
+    if (predicate(chunks.map(chunk => String(chunk.update.content.text)))) return chunks
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: no matching streamed chunk within ${String(timeoutMs)}ms`)
     }

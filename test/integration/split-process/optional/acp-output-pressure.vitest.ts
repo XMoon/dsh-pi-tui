@@ -261,6 +261,8 @@ function assertCleanTextFlight(
   for (const update of updates) {
     expect(update.update.sessionUpdate, `${label}: only agent message chunks`).toBe('agent_message_chunk')
     expect(update.update.content?.type, `${label}: only text content`).toBe('text')
+    expect(typeof update.update.messageId, `${label}: attempt message id is a string`).toBe('string')
+    expect(String(update.update.messageId).length, `${label}: attempt message id is nonempty`).toBeGreaterThan(0)
   }
   const ids = new Set(updates.map(update => update.update.messageId))
   expect(ids.size, `${label}: one stable attempt message id`).toBe(1)
@@ -417,7 +419,7 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
     const vRecovery = await openView(scene, host, 'acp-pressure-v-recovery')
     carriers.push(vRecovery.carrier)
     views.push(vRecovery.view)
-    const vFrom = vRecovery.view.updates().length
+    const vFrom = 0
     await resumeBounded(vRecovery.view, sessionV, ensureWorkspace(scene, 'acp-pressure-v'), 'slow reader recovery')
     const vHealth = await startPrompt(scene, vRecovery.view, sessionV, healthyMarker, 'slow reader clean health')
     const vEnd = await waitForTurnEnd(scene, sessionV, vHealth, 'slow reader clean health')
@@ -484,7 +486,7 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
     const lateEnd = await scene.waitForSessionEvent(tuiSession, lateStart.start, event => event.type === 'turn/end'
       && event.data?.turn === lateStart.turn, 'late read original turn terminal')
     expect(lateEnd.data?.reason?.kind, 'the original turn reaches its real terminal').toBe('completed')
-    const rFrom = r.view.updates().length
+    const rFrom = 0
     await resumeBounded(r.view, tuiSession, tuiCwd, 'late read claim recovery')
     const rHealth = await startPrompt(scene, r.view, tuiSession, healthyMarker, 'late read fresh health')
     const rEnd = await waitForTurnEnd(scene, tuiSession, rHealth, 'late read fresh health')

@@ -778,7 +778,10 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
       event => event.sessionId === sessionId, 'held real upload')
     let closeResolved = false
     const closeAttempt = view.request(acp.methods.agent.session.close, { sessionId }).then(
-      value => ({ ok: true as const, value }),
+      value => {
+        closeResolved = true
+        return { ok: true as const, value }
+      },
       error => {
         closeResolved = true
         return { ok: false as const, error }
@@ -863,11 +866,19 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     }
     await tui.waitForSurfaceStatus(record => record.sessionOpen === true && record.openSessionId === sessionId
       && record.surfaceMounted === true && record.transport === 'connected', 'the original TUI Session is unchanged')
-    expect(decoded.every(record => record.method === undefined
-      || record.method === acp.methods.client.session.update),
-    'the complete raw input observation carries only standard session updates').toBe(true)
-    expect(decoded.filter(record => record.sessionId !== undefined).every(record => record.sessionId === sessionId),
-      'every raw input notification belongs to the exact Session').toBe(true)
+    const rawInputNotifications = decoded.filter(record => record.method !== undefined)
+    const typedInputUpdates = view.updates()
+    expect(rawInputNotifications.length, 'every typed input update has one decoded notification')
+      .toBe(typedInputUpdates.length)
+    for (let index = 0; index < rawInputNotifications.length; index += 1) {
+      const raw = rawInputNotifications[index]!
+      const typed = typedInputUpdates[index]!
+      expect(raw.method, 'the complete raw input observation carries only standard session updates')
+        .toBe(acp.methods.client.session.update)
+      expect(raw.sessionId, 'raw and typed input Session identities agree').toBe(typed.sessionId)
+      expect(typed.sessionId, 'every raw input notification belongs to the exact Session').toBe(sessionId)
+      expect(raw.sessionUpdate, 'raw and typed input update kinds agree').toBe(typed.update.sessionUpdate)
+    }
     expect(decoded.some(record => record.leaksReportBody || record.leaksPrivateBody),
       'no decoded input notification carried the Host report or private file body').toBe(false)
     const finalStatus = await scene.hostStatus(host)

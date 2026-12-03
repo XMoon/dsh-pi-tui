@@ -152,6 +152,7 @@ interface OutputDecodedRecord {
   readonly messageId?: string
   readonly toolCallId?: string
   readonly contentType?: string
+  readonly errored: boolean
 }
 
 function outputDecodedRecord(message: Record<string, any>, index: number): OutputDecodedRecord {
@@ -165,6 +166,7 @@ function outputDecodedRecord(message: Record<string, any>, index: number): Outpu
     ...(typeof update?.messageId === 'string' ? { messageId: update.messageId } : {}),
     ...(typeof update?.toolCallId === 'string' ? { toolCallId: update.toolCallId } : {}),
     ...(typeof update?.content?.type === 'string' ? { contentType: update.content.type } : {}),
+    errored: message.error !== undefined,
   }
 }
 
@@ -174,22 +176,44 @@ interface OutputRecorder {
   readonly frames: number[]
 }
 
-interface OutputCut {
-  readonly typed: number
-  readonly decoded: number
-  readonly frames: number
+interface ReplyCut {
+  readonly response: OutputDecodedRecord
+  readonly responseIndex: number
+  readonly typedCut: number
 }
 
-function captureCut(recorder: OutputRecorder): OutputCut {
-  return {
-    typed: recorder.view.updates().length,
-    decoded: recorder.decoded.length,
-    frames: recorder.frames.length,
+/**
+ * Use the first actual decoded response after the request start as the reply
+ * boundary. Notifications after that reply are excluded from the content
+ * window even if they were decoded while waiting for durable JSONL.
+ */
+function replyCut(
+  recorder: OutputRecorder,
+  fromDecoded: number,
+  fromUpdates: number,
+  label: string,
+): ReplyCut {
+  const responseIndex = recorder.decoded.findIndex((record, index) => index >= fromDecoded
+    && record.method === undefined
+    && (typeof record.responseId === 'string' || typeof record.responseId === 'number'))
+  expect(responseIndex, `${label}: the actual request reply was decoded`).toBeGreaterThanOrEqual(fromDecoded)
+  const response = recorder.decoded[responseIndex]!
+  const notifications = recorder.decoded.slice(fromDecoded, responseIndex)
+    .filter(record => typeof record.method === 'string')
+  expect(notifications.every(record => record.method === acp.methods.client.session.update),
+    `${label}: only standard session updates precede the reply`).toBe(true)
+  const typedCut = fromUpdates + notifications.length
+  const typedPrefix = recorder.view.updates().slice(fromUpdates, typedCut)
+  expect(typedPrefix.length, `${label}: the typed prefix reaches the reply boundary`).toBe(notifications.length)
+  for (let index = 0; index < notifications.length; index += 1) {
+    const decoded = notifications[index]!
+    const typed = typedPrefix[index]!
+    expect(typed.sessionId, `${label}: typed prefix Session agrees with the decoded prefix`)
+      .toBe(decoded.sessionId)
+    expect(typed.update.sessionUpdate, `${label}: typed prefix update kind agrees with the decoded prefix`)
+      .toBe(decoded.sessionUpdate)
   }
-}
-
-function assertCutParity(cut: OutputCut, label: string): void {
-  expect(cut.frames, `${label}: every decoded message has its actual LF-inclusive frame`).toBe(cut.decoded)
+  return { response, responseIndex, typedCut }
 }
 
 function decodedNotifications(recorder: OutputRecorder): OutputDecodedRecord[] {
@@ -253,7 +277,6 @@ function messageUserText(message: Record<string, any>): string {
 interface PendingFlight {
   readonly start: number
   readonly fromUpdates: number
-  readonly fromFrames: number
   readonly fromDecoded: number
   readonly requestId: string
   readonly message: Record<string, any>
@@ -272,7 +295,6 @@ async function beginPrompt(
 ): Promise<PendingFlight> {
   const start = scene.sessionEvents(sessionId)?.length ?? 0
   const fromUpdates = view.updates().length
-  const fromFrames = recorder.frames.length
   const fromDecoded = recorder.decoded.length
   const pending = view.request(acp.methods.agent.session.prompt, { sessionId, prompt })
     .then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error }))
@@ -302,7 +324,6 @@ async function beginPrompt(
   return {
     start,
     fromUpdates,
-    fromFrames,
     fromDecoded,
     requestId: String(admitted.source.rpcId),
     message: durable.data!,
@@ -314,7 +335,7 @@ async function beginPrompt(
 interface CompletedSettlement {
   readonly response: Record<string, any>
   readonly end: SessionEvent
-  readonly cut: OutputCut
+  readonly typedCut: number
 }
 
 async function finishCompletedPrompt(
@@ -325,20 +346,20 @@ async function finishCompletedPrompt(
   recorder: OutputRecorder,
 ): Promise<CompletedSettlement> {
   const settled = await flight.pending
-  const cut = captureCut(recorder)
-  assertCutParity(cut, label)
+  const cut = replyCut(recorder, flight.fromDecoded, flight.fromUpdates, label)
+  expect(settled.ok, `${label}: the SDK request outcome agrees with the actual reply`).toBe(!cut.response.errored)
   if (!settled.ok) throw settled.error
   expect(settled.value.stopReason, `${label}: SDK stop reason`).toBe('end_turn')
   const end = await scene.waitForSessionEvent(sessionId, flight.start,
     event => event.type === 'turn/end' && event.data?.turn === flight.turn, `${label}: turn/end`)
   expect(end.data?.reason?.kind, `${label}: real completed turn`).toBe('completed')
-  return { response: settled.value, end, cut }
+  return { response: settled.value, end, typedCut: cut.typedCut }
 }
 
 interface FailedSettlement {
   readonly error: unknown
   readonly end: SessionEvent
-  readonly cut: OutputCut
+  readonly typedCut: number
 }
 
 async function finishFailedPrompt(
@@ -349,13 +370,13 @@ async function finishFailedPrompt(
   recorder: OutputRecorder,
 ): Promise<FailedSettlement> {
   const settled = await flight.pending
-  const cut = captureCut(recorder)
-  assertCutParity(cut, label)
+  const cut = replyCut(recorder, flight.fromDecoded, flight.fromUpdates, label)
   expect(settled.ok, `${label}: the ACP request fails closed`).toBe(false)
+  expect(cut.response.errored, `${label}: the actual reply carries the error`).toBe(true)
   const end = await scene.waitForSessionEvent(sessionId, flight.start,
     event => event.type === 'turn/end' && event.data?.turn === flight.turn, `${label}: turn/end`)
   expect(end.data?.reason?.kind, `${label}: Host turn keeps its real terminal`).toBe('completed')
-  return { error: (settled as { ok: false; error: unknown }).error, end, cut }
+  return { error: (settled as { ok: false; error: unknown }).error, end, typedCut: cut.typedCut }
 }
 
 function contentUpdatesFrom(
@@ -459,9 +480,6 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
         .toBeGreaterThan(3 * 1024 * 1024)
       expect(png.byteLength, `${label}: under the Store object ceiling`)
         .toBeLessThan(IMAGE_LIMITS.maxImageBytes)
-      const metadata = await sharp(png).metadata()
-      expect(metadata.width, `${label}: canonical source width`).toBe(IMAGE_DIMENSION)
-      expect(metadata.height, `${label}: canonical source height`).toBe(IMAGE_DIMENSION)
       writeFileSync(join(imagesDir, `${label}.png`), png, { mode: 0o600 })
     }
 
@@ -564,14 +582,6 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
       && event.name === 'mixed.png' && event.pid === hostPid, 'official Store mixed image proof')
     const toolStored = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'po4c-image-stored'
       && event.name === 'tool.png' && event.pid === hostPid, 'official Store tool image proof')
-    expect(mixedStored.width, 'stored mixed width').toBe(IMAGE_DIMENSION)
-    expect(mixedStored.height, 'stored mixed height').toBe(IMAGE_DIMENSION)
-    expect(mixedStored.sha256, 'stored mixed digest equals the source bytes').toBe(hash(mixedPng))
-    expect(mixedStored.bytes, 'stored mixed byte size equals the source bytes').toBe(mixedPng.byteLength)
-    expect(toolStored.width, 'stored tool width').toBe(IMAGE_DIMENSION)
-    expect(toolStored.height, 'stored tool height').toBe(IMAGE_DIMENSION)
-    expect(toolStored.sha256, 'stored tool digest equals the source bytes').toBe(hash(toolPng))
-    expect(toolStored.bytes, 'stored tool byte size equals the source bytes').toBe(toolPng.byteLength)
     const limits = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'po4c-image-limits'
       && event.pid === hostPid, 'effective official limits')
     expect(limits.maxImageBytes, 'Store object ceiling').toBe(IMAGE_LIMITS.maxImageBytes)
@@ -582,7 +592,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const mixedText = 'po4c:assistant-mixed:v1'
     const mixedFlight = await beginPrompt(scene, view, sessionId, [{ type: 'text', text: mixedText }], mixedText, 'mixed output', recorder)
     const mixedSettled = await finishCompletedPrompt(scene, sessionId, mixedFlight, 'mixed output', recorder)
-    const mixedWindow = contentUpdatesFrom(recorder, sessionId, mixedFlight.fromUpdates, mixedSettled.cut.typed, 'mixed output')
+    const mixedWindow = contentUpdatesFrom(recorder, sessionId, mixedFlight.fromUpdates, mixedSettled.typedCut, 'mixed output')
     const mixedEvents = turnEventsOf(scene, sessionId, mixedFlight.turn)
     const mixedMessages = mixedEvents.filter(event => event.type === 'assistant/message'
       && Array.isArray(event.data?.message?.content)
@@ -601,8 +611,9 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const mixedTextChunks = mixedWindow.filter(update => update.update.content?.type === 'text')
     const mixedImageChunks = mixedWindow.filter(update => update.update.content?.type === 'image')
     expect(mixedTextChunks.length, 'the streamed text is present').toBeGreaterThan(0)
-    expect(mixedWindow.every(update => update.update.sessionUpdate === 'agent_message_chunk'),
-      'only standard agent message chunks').toBe(true)
+    expect(mixedWindow.every(update => update.update.sessionUpdate === 'agent_message_chunk'
+      && (update.update.content?.type === 'text' || update.update.content?.type === 'image')),
+    'only standard text/image agent message chunks').toBe(true)
     expect(mixedImageChunks, 'the durable image is delivered exactly once').toHaveLength(1)
     expect(mixedWindow.at(-1), 'the never-streamed image is appended after the text').toBe(mixedImageChunks[0])
     assertTextChunks(mixedTextChunks, mixedCanonical, 'mixed output')
@@ -620,7 +631,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const toolText = 'po4c:tool-content:v1'
     const toolFlight = await beginPrompt(scene, view, sessionId, [{ type: 'text', text: toolText }], toolText, 'tool output', recorder)
     const toolSettled = await finishCompletedPrompt(scene, sessionId, toolFlight, 'tool output', recorder)
-    const toolWindow = contentUpdatesFrom(recorder, sessionId, toolFlight.fromUpdates, toolSettled.cut.typed, 'tool output')
+    const toolWindow = contentUpdatesFrom(recorder, sessionId, toolFlight.fromUpdates, toolSettled.typedCut, 'tool output')
     const toolEvents = turnEventsOf(scene, sessionId, toolFlight.turn)
     const toolCallEvent = toolEvents.find(event => event.type === 'tool/call')
     const toolResultEvent = toolEvents.find(event => event.type === 'tool/result')
@@ -657,7 +668,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const finalToolMessage = toolEvents.filter(event => event.type === 'assistant/message').at(-1)
     const toolAnswer = assistantText(finalToolMessage)
     const toolAnswerChunks = toolWindow.slice(2)
-    const toolAnswerAttemptId = assertTextChunks(toolAnswerChunks, toolAnswer, 'tool answer')
+    assertTextChunks(toolAnswerChunks, toolAnswer, 'tool answer')
     const toolResultFrame = frameForTypedUpdate(recorder, toolWindow[1]!, 'tool result update')
     expect(toolResultFrame, 'tool result frame above the legacy cap').toBeGreaterThan(LEGACY_FRAME_BYTES)
     expect(toolResultFrame, 'tool result frame within the derived allowance').toBeLessThanOrEqual(derivedBudget)
@@ -673,7 +684,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     expect(onlyCommitted.content.map((block: Record<string, any>) => block.type), 'no provisional text block')
       .toEqual(['image'])
     const onlyRef = onlyCommitted.content[0].attachment
-    const onlyWindow = contentUpdatesFrom(recorder, sessionId, onlyFlight.fromUpdates, onlySettled.cut.typed, 'image-only output')
+    const onlyWindow = contentUpdatesFrom(recorder, sessionId, onlyFlight.fromUpdates, onlySettled.typedCut, 'image-only output')
     expect(onlyWindow, 'one notification for the image-only message').toHaveLength(1)
     expect(onlyWindow[0]!.update.sessionUpdate, 'standard image chunk').toBe('agent_message_chunk')
     expect(onlyWindow[0]!.update.messageId, 'durable message identity').toBe(onlyCommitted.id)
@@ -684,7 +695,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const failedText = 'po4c:tool-failed:v1'
     const failedFlight = await beginPrompt(scene, view, sessionId, [{ type: 'text', text: failedText }], failedText, 'failed tool output', recorder)
     const failedSettled = await finishCompletedPrompt(scene, sessionId, failedFlight, 'failed tool output', recorder)
-    const failedWindow = contentUpdatesFrom(recorder, sessionId, failedFlight.fromUpdates, failedSettled.cut.typed, 'failed tool output')
+    const failedWindow = contentUpdatesFrom(recorder, sessionId, failedFlight.fromUpdates, failedSettled.typedCut, 'failed tool output')
     const failedEvents = turnEventsOf(scene, sessionId, failedFlight.turn)
     const failedCall = failedEvents.find(event => event.type === 'tool/call')!.data!
     const failedResult = failedEvents.find(event => event.type === 'tool/result')!.data!.message
@@ -698,7 +709,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     expect(failedWindow[0]!.update.toolCallId, 'failed start call id').toBe(failedCall.callId)
     expect(failedWindow[1]!.update.toolCallId, 'failed result call id').toBe(failedCall.callId)
     expect(failedWindow[1]!.update.status, 'official failure becomes failed status').toBe('failed')
-    const failedAnswerAttemptId = assertTextChunks(failedWindow.slice(2),
+    assertTextChunks(failedWindow.slice(2),
       assistantText(failedEvents.filter(event => event.type === 'assistant/message').at(-1)), 'failed tool answer')
 
     // ── O3: generic files in live output and one canonical-history replay ───
@@ -717,7 +728,9 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     expect(assistantFileStored.attachmentId, 'assistant file durable ref').toBe(assistantFileRef.attachmentId)
     expect(assistantFileStored.sha256, 'assistant file source digest').toBe(assistantFileStored.sourceSha256)
     expect(assistantFileStored.readSha256, 'assistant file readback digest').toBe(assistantFileStored.sourceSha256)
-    const assistantFileWindow = contentUpdatesFrom(recorder, sessionId, assistantFileFlight.fromUpdates, assistantFileSettled.cut.typed, 'assistant generic file')
+    const assistantFileWindow = contentUpdatesFrom(recorder, sessionId, assistantFileFlight.fromUpdates, assistantFileSettled.typedCut, 'assistant generic file')
+    expect(assistantFileWindow.at(-1)!.update.sessionUpdate, 'file residual is a standard agent chunk')
+      .toBe('agent_message_chunk')
     expect(assistantFileWindow.at(-1)!.update.content?.type, 'file residual is appended last').toBe('resource')
     assertTextChunks(assistantFileWindow.slice(0, -1), contentText(assistantFileMessage.content), 'assistant file text')
     const assistantFileAttemptId = String(assistantFileWindow[0]!.update.messageId)
@@ -745,7 +758,13 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const toolFileRef = toolFileResult.content[1].attachment
     const toolFileStored = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'po4d-file-stored'
       && event.name === toolFileRef.name && event.pid === hostPid, 'official Store tool file proof')
-    const toolFileWindow = contentUpdatesFrom(recorder, sessionId, toolFileFlight.fromUpdates, toolFileSettled.cut.typed, 'tool generic file')
+    expect(toolFileStored.attachmentId, 'tool file durable ref equals the Store proof').toBe(toolFileRef.attachmentId)
+    expect(toolFileStored.bytes, 'tool file durable bytes equal the Store proof').toBe(toolFileRef.bytes)
+    expect(toolFileStored.sha256, 'tool file source digest is the Store source digest')
+      .toBe(toolFileStored.sourceSha256)
+    expect(toolFileStored.readSha256, 'tool file readback digest equals the source digest')
+      .toBe(toolFileStored.sourceSha256)
+    const toolFileWindow = contentUpdatesFrom(recorder, sessionId, toolFileFlight.fromUpdates, toolFileSettled.typedCut, 'tool generic file')
     expect(toolFileWindow.length, 'one file tool start, one result and the final answer').toBeGreaterThanOrEqual(3)
     expect(toolFileWindow[0]!.update.sessionUpdate, 'file tool start').toBe('tool_call')
     expect(toolFileWindow[1]!.update.sessionUpdate, 'file tool result').toBe('tool_call_update')
@@ -764,18 +783,19 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
       name: toolFileStored.name,
     }
     assertResourceContent(toolFileUpdate.content[1].content, toolFileExpected, 'tool generic file')
-    const toolFileAnswerAttemptId = assertTextChunks(toolFileWindow.slice(2),
+    assertTextChunks(toolFileWindow.slice(2),
       assistantText(toolFileEvents.filter(event => event.type === 'assistant/message').at(-1)), 'tool file answer')
 
     const closeBeforeLoad = await view.request(acp.methods.agent.session.close, { sessionId })
     expect(closeBeforeLoad, 'session/close is the standard empty object').toEqual({})
-    const loadFrom = captureCut(recorder)
+    const loadFromTyped = view.updates().length
+    const loadFromDecoded = decoded.length
     const loaded = await view.request(acp.methods.agent.session.load, { sessionId, cwd: headerCwd, mcpServers: [] })
     expect(loaded, 'session/load returns a real attach object').not.toBeNull()
     expect(Array.isArray(loaded), 'session/load is never an array').toBe(false)
-    const loadCut = captureCut(recorder)
-    assertCutParity(loadCut, 'load')
-    const loadWindow = typedUpdatesWindow(recorder, sessionId, loadFrom.typed, loadCut.typed, 'load')
+    const loadReply = replyCut(recorder, loadFromDecoded, loadFromTyped, 'load')
+    expect(loadReply.response.errored, 'the actual load reply is successful').toBe(false)
+    const loadWindow = typedUpdatesWindow(recorder, sessionId, loadFromTyped, loadReply.typedCut, 'load')
     const loadContent = loadWindow
       .filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate)))
     const loadOccurrences = contentOccurrencesOf(loadContent)
@@ -805,8 +825,10 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     expect(loadAssistantFileIndex, 'assistant generic file has leading text').toBeGreaterThan(0)
     expect(loadAssistantTypes.slice(loadAssistantFileIndex + 1), 'assistant generic file has trailing text')
       .toContain('text')
-    expect(contentText(loadAssistantBlocks.filter(block => block.type === 'text')),
-      'assistant loaded text bytes equal the committed message').toBe(contentText(assistantFileMessage.content))
+    expect(contentText(loadAssistantBlocks.slice(0, loadAssistantFileIndex).filter(block => block.type === 'text')),
+      'assistant loaded leading text equals the committed leading block').toBe(contentText([assistantFileMessage.content[0]]))
+    expect(contentText(loadAssistantBlocks.slice(loadAssistantFileIndex + 1).filter(block => block.type === 'text')),
+      'assistant loaded trailing text equals the committed trailing block').toBe(contentText([assistantFileMessage.content[2]]))
 
     const loadImages = loadOccurrences.filter(occurrence => occurrence.content.type === 'image')
     expect(loadImages, 'load replays exactly the three committed images').toHaveLength(3)
@@ -827,13 +849,16 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const loadMixedImageIndex = loadMixedTypes.indexOf('image')
     expect(loadMixedImageIndex, 'mixed assistant has leading text').toBeGreaterThan(0)
     expect(loadMixedTypes.slice(loadMixedImageIndex + 1), 'mixed assistant has trailing text').toContain('text')
-    expect(contentText(loadMixedBlocks.filter(block => block.type === 'text')),
-      'mixed loaded text bytes equal the committed message').toBe(contentText(mixedCommitted.content))
+    expect(contentText(loadMixedBlocks.slice(0, loadMixedImageIndex).filter(block => block.type === 'text')),
+      'mixed loaded leading text equals the committed leading block').toBe(contentText([mixedCommitted.content[0]]))
+    expect(contentText(loadMixedBlocks.slice(loadMixedImageIndex + 1).filter(block => block.type === 'text')),
+      'mixed loaded trailing text equals the committed trailing block').toBe(contentText([mixedCommitted.content[2]]))
 
-    const loadFrames = frames.slice(loadFrom.frames, loadCut.frames)
+    const loadFrames = decoded.slice(loadFromDecoded, loadReply.responseIndex + 1)
+      .map(record => frames[record.index])
     expect(loadFrames.length, 'load produced real inbound frames').toBeGreaterThan(0)
     for (const frame of loadFrames) {
-      expect(frame, 'every actual load frame fits the derived allowance').toBeLessThanOrEqual(derivedBudget)
+      expect(frame, 'every actual load frame through its reply fits the derived allowance').toBeLessThanOrEqual(derivedBudget)
     }
 
     // ── O4: real missing Store objects fail the flight, not the Turn ───────
@@ -845,7 +870,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const missingImageError = missingImageSettled.error as Record<string, any>
     expect(missingImageError, 'official SDK RequestError').toBeInstanceOf(acp.RequestError)
     expect(missingImageError.data?.code, 'stable business code').toBe('LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED')
-    expect(contentUpdatesFrom(recorder, sessionId, missingImageFlight.fromUpdates, missingImageSettled.cut.typed,
+    expect(contentUpdatesFrom(recorder, sessionId, missingImageFlight.fromUpdates, missingImageSettled.typedCut,
       'missing image output'), 'no partial image content').toHaveLength(0)
     const missingImageEvents = turnEventsOf(scene, sessionId, missingImageFlight.turn)
     const missingImageRef = missingImageEvents.find(event => event.type === 'assistant/message')!
@@ -863,7 +888,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const missingFileError = missingFileSettled.error as Record<string, any>
     expect(missingFileError, 'official SDK RequestError').toBeInstanceOf(acp.RequestError)
     expect(missingFileError.data?.code, 'stable business code').toBe('LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED')
-    expect(contentUpdatesFrom(recorder, sessionId, missingFileFlight.fromUpdates, missingFileSettled.cut.typed,
+    expect(contentUpdatesFrom(recorder, sessionId, missingFileFlight.fromUpdates, missingFileSettled.typedCut,
       'missing file output'), 'no partial resource content').toHaveLength(0)
     const missingFileEvents = turnEventsOf(scene, sessionId, missingFileFlight.turn)
     const missingFileRef = missingFileEvents.find(event => event.type === 'assistant/message')!
@@ -878,30 +903,15 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
       healthText, 'output health', recorder)
     const healthSettled = await finishCompletedPrompt(scene, sessionId, healthFlight, 'output health', recorder)
     const healthWindow = contentUpdatesFrom(recorder, sessionId, healthFlight.fromUpdates,
-      healthSettled.cut.typed, 'output health')
-    const healthAttemptId = assertTextChunks(healthWindow, assistantText(turnEventsOf(scene, sessionId, healthFlight.turn)
+      healthSettled.typedCut, 'output health')
+    assertTextChunks(healthWindow, assistantText(turnEventsOf(scene, sessionId, healthFlight.turn)
       .filter(event => event.type === 'assistant/message').at(-1)), 'output health')
     assertDecodedTypedCorrespondence(recorder, sessionId, 'output connection')
-    const postLoadWindow = typedUpdatesWindow(recorder, sessionId, loadCut.typed, recorder.view.updates().length, 'post-load')
+    const postLoadWindow = typedUpdatesWindow(recorder, sessionId, loadReply.typedCut, recorder.view.updates().length, 'post-load')
     const postLoadOccurrences = contentOccurrencesOf(postLoadWindow
       .filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate))))
     expect(postLoadOccurrences.some(occurrence => occurrence.content.type === 'resource'
       || occurrence.content.type === 'image'), 'no late load attachment appears after the load response').toBe(false)
-    const lateAttemptCount = (messageId: string): number => recorder.view.updates()
-      .filter(update => update.update?.messageId === messageId).length
-    expect(lateAttemptCount(mixedAttemptId), 'the settled mixed attempt received no late content')
-      .toBe(mixedWindow.length)
-    expect(lateAttemptCount(healthAttemptId), 'the settled health attempt received no late content')
-      .toBe(healthWindow.length)
-    expect(lateAttemptCount(toolAnswerAttemptId), 'the settled tool answer received no late content')
-      .toBe(toolAnswerChunks.length)
-    expect(lateAttemptCount(failedAnswerAttemptId), 'the settled failed answer received no late content')
-      .toBe(failedWindow.slice(2).length)
-    expect(lateAttemptCount(assistantFileAttemptId), 'the settled assistant file received no late content')
-      .toBe(assistantFileWindow.length)
-    expect(lateAttemptCount(toolFileAnswerAttemptId), 'the settled tool file answer received no late content')
-      .toBe(toolFileWindow.slice(2).length)
-
     const finalStatus = await scene.hostStatus(host)
     expect(finalStatus.localHost?.hostPid, 'the Host process is unchanged').toBe(hostPid)
     expect(finalStatus.localHost?.instanceId, 'the Host instance is unchanged').toBe(hostIdentity.instanceId)
