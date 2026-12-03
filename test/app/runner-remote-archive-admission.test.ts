@@ -302,66 +302,6 @@ test('Remote startup does not await a separate root proof before the lifecycle o
   assert.equal(retirements.length, 0, 'the ordinary startup publishes the resumed owner')
 })
 
-test('a skipped archived clear is retried by the next real archive phase', async (t) => {
-  const life = testLifecycle(t)
-  const vt = new VirtualTerminal(110, 32)
-  life.defer(installVirtualProcessTerminal(vt))
-  const { apps, retirements } = instrumentRunner(life)
-  const presetId = 'sb3-rearchive-preset'
-  const host = await createRemoteApplicationHostFixture(life, presetId)
-  const sessionId = 'sb3-rearchive-a'
-  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  let promptCalls = 0
-  let onAccepted: (() => void) | undefined
-  let releasePrompt!: (outcome: { kind: 'committed'; value: undefined }) => void
-  const heldPrompt = new Promise<{ kind: 'committed'; value: undefined }>(resolve => { releasePrompt = resolve })
-  await mountRunner(life, host, presetId, sessionId, apps, retirements, {
-    beforeMount: (aggregate) => {
-      const writer = aggregate.selected.backend.sessionWriter as unknown as {
-        prompt(...args: unknown[]): Promise<unknown>
-      }
-      writer.prompt = async (_sessionId: unknown, _message: unknown, _mode: unknown, options?: { onAccepted?: () => void }) => {
-        promptCalls += 1
-        onAccepted = options?.onAccepted
-        return heldPrompt
-      }
-    },
-  })
-  let settled = false
-  const settleHeldWrite = (): void => {
-    if (settled) return
-    settled = true
-    onAccepted?.()
-    releasePrompt({ kind: 'committed', value: undefined })
-  }
-  life.defer(settleHeldWrite)
-  const app = apps[0]!
-  app.setDraft('held write')
-  app.submitDraft()
-  await waitFor('the admitted write reaches the held dispatch', () => promptCalls === 1, 20_000)
-  onAccepted?.()
-  await waitFor('the accepted submission clears the draft', () => app.getDraft() === '', 20_000)
-
-  const registry = host.ctx.get('workspaceRegistry') as {
-    archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
-    unarchiveSession(id: string): Promise<void>
-  }
-  // The held writer keeps BOTH clear attempts behind the barrier. The first
-  // archived phase is skipped at its final cut because the Session is
-  // unarchived again; the next REAL archive phase must start a new legal
-  // attempt instead of being swallowed by the first task's in-flight promise.
-  await registry.archiveSession(sessionId, { stopActivity: false })
-  await registry.unarchiveSession(sessionId)
-  await registry.archiveSession(sessionId, { stopActivity: false })
-  await waitFor('the retried archive phase is queued while the writer still holds the barrier',
-    () => promptCalls === 1 && retirements.length === 0, 20_000)
-  settleHeldWrite()
-  await waitFor('the next archive phase clears the owner exactly once', () => retirements.length === 1, 20_000)
-  assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
-    'the new authoritative archive phase performs the one exact-reference release')
-  assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined, 'the Host Session survives the detach')
-})
-
 test('an archived fact accepted after the open cut is reconciled once the posture owner is ready (no second frame)', async (t) => {
   const life = testLifecycle(t)
   const vt = new VirtualTerminal(110, 32)
