@@ -280,11 +280,11 @@ const PROCESS_HOST_CRASH_SIGNALS = new Set(['SIGHUP', 'SIGKILL'])
 const PROCESS_CLIENT_HMR_MODES = new Set(['replace', 'mount-failure', 'hold'])
 const PROCESS_CLIENT_TERMINAL_MODES = new Set([
   'normal', 'sigint', 'hmr-failure', 'terminal-owner-loss', 'business-kill',
-  'business-hangup', 'host-replacement-refusal',
+  'business-hangup', 'host-replacement-refusal', 'host-stop-disconnect',
 ])
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
 const PROCESS_STARTUP_STOP_STAGES = new Set(['domain', 'surface', 'loader-gate', 'before-start'])
-const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss', 'preset-roster-read'])
+const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss', 'preset-roster-read', 'backend-stale-event'])
 const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences', 'peer-acp'])
 let EXPECTED_PACKAGE_NAME
 let hostStatusSequence = 0
@@ -5792,6 +5792,23 @@ async function handleStartHost(message) {
   if (scene.kind !== 'process' && message.herdr !== undefined) {
     throw new Error('START_HOST: only a process Scene accepts the Herdr fixture')
   }
+  if (message.daemonUiControl !== undefined) {
+    if (message.daemonUiControl !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST daemonUiControl may only be true when set')
+    }
+    if (scene.kind !== 'process') {
+      throw new Error('START_HOST: only a process Scene accepts daemonUiControl')
+    }
+    const conflicting = [
+      'scenario', 'browser', 'crashSignal', 'shellCompletionLocality', 'holdTool', 'holdChild',
+      'questionEligibility', 'timedQuestion', 'cancelAgent', 'imageProbe', 'imageSha256',
+      'commandCancel', 'reasoningEffort', 'webUi', 'webFault', 'enableSessionSearch',
+      'extensionFixtures', 'herdr', 'acpMutationBarrier', 'extraEnv',
+    ].filter(name => message[name] !== undefined)
+    if (conflicting.length > 0) {
+      throw new Error(`INPUT_UNQUALIFIED: START_HOST daemonUiControl excludes other startup options (${conflicting.join(', ')})`)
+    }
+  }
 
   let source = 'profile'
   let entry
@@ -5819,6 +5836,7 @@ async function handleStartHost(message) {
   let webChangesNonce
   let herdr
   let acpMutationBarrierPath
+  let daemonUiControl = false
   const webFault = message.webFault
   if (scene.kind === 'process') {
     scenario = message.scenario
@@ -5960,6 +5978,13 @@ async function handleStartHost(message) {
     buildId = facts.buildId
     expectedVersion = facts.version
     expectedScopeId = processScope.scopeId
+    daemonUiControl = message.daemonUiControl === true
+    if (daemonUiControl) {
+      const service = inspectPublicProfileService('pi-tui', expectedScopeId)
+      if (service.kind !== 'absent') {
+        throw new Error(`START_HOST: daemonUiControl requires an absent Profile service definition (${String(service.filePath)})`)
+      }
+    }
     const generationLabel = String(hosts.length + 1)
     workRoot = join(scene.workDir, `host-${generationLabel}`)
     mkdirSync(workRoot, { recursive: true, mode: 0o700 })
@@ -6438,6 +6463,7 @@ async function handleStartHost(message) {
     webUi: webUiMode ?? null,
     webFault: webFault ?? null,
     webChangesNonce,
+    daemonUiControl,
     herdr,
     child,
     records,
@@ -6464,6 +6490,7 @@ async function handleStartHost(message) {
     exitResult: undefined,
     spawnError: undefined,
     pgid: child.pid ?? null,
+    uiStoppedFacts: undefined,
   }
   activeHost = handle
   hosts.push(handle)
@@ -6590,6 +6617,7 @@ async function handleStartHost(message) {
     webUi: handle.webUi ?? null,
     webFault: handle.webFault ?? null,
     webChangesNonce: handle.webChangesNonce ?? null,
+    daemonUiControl: handle.daemonUiControl === true,
     hostBirth: handle.birth ?? null,
     hostStarttime: handle.starttime ?? null,
     promptEvidencePath: typeof env?.SPLIT_PROCESS_PROMPT_EVIDENCE === 'string'
@@ -6631,7 +6659,19 @@ async function queryHostStatus(handle) {
 async function handleHostStatus(message) {
   const handle = activeHost
   if (handle === undefined || handle.hostId !== message.hostId) throw new Error('HOST_STATUS: unknown hostId')
-  return await queryHostStatus(handle)
+  const status = await queryHostStatus(handle)
+  if (handle.daemonUiControl === true) {
+    // The real stop admission writes `stop-requested` synchronously, before the
+    // asynchronous stop; the live status observation must still see NONE for
+    // this exact registered Host. This is the accepted no-stop negative, not a
+    // separate E2E count of the in-process admin call.
+    const stopAdmissions = handle.records.filter(record => record?.m4a0 === 'stop-requested'
+      && record.processRole === 'host' && record.pid === handle.child.pid)
+    if (stopAdmissions.length > 0) {
+      throw new Error('HOST_STATUS: the live daemonUiControl Host already admitted a stop request')
+    }
+  }
+  return status
 }
 
 function requireAccountSceneHost(message, label) {
@@ -9392,6 +9432,62 @@ function assertHostReplacementRefusal(handle, reason) {
 }
 
 /**
+ * The unsolicited-disconnect terminal of one sibling Client after the real UI
+ * stopped its Host: the product's own local-discovery refusal, one clean
+ * shutdown inventory and no successor Host adoption. The Host is already
+ * terminal; this Client never sent a stop.
+ */
+function assertHostStopDisconnectTerminal(handle, reason) {
+  if (hosts.find(candidate => candidate.hostId === handle.hostId)?.uiStoppedFacts === undefined) {
+    throw new Error(`${reason}: ${handle.label} closed before the old Host terminal was observed`)
+  }
+  const records = readOfficialClientRecords(handle.recordFile, handle.label)
+  const failures = records.filter(record => record?.m4a0 === 'failure' && record.code === 'LOCAL_FILE_UNSAFE')
+  if (failures.length !== 1) {
+    throw new Error(`${reason}: ${handle.label} has no unique LOCAL_FILE_UNSAFE failure`)
+  }
+  if (records.some(record => record?.m4a0 === 'cleanup-failure')) {
+    throw new Error(`${reason}: ${handle.label} recorded a cleanup failure`)
+  }
+  const cleanups = records.filter(record => record?.m4a0 === 'shutdown-stage' && record.phase === 'cleanup-complete')
+  if (cleanups.length !== 1 || cleanups[0].failure !== true || cleanups[0].errors !== 0) {
+    throw new Error(`${reason}: ${handle.label} has no unique clean shutdown cleanup-complete record after the disconnect`)
+  }
+  const closedRecords = records.filter(record => record?.m4b2s === 'client-closed')
+  if (closedRecords.length !== 1) throw new Error(`${reason}: ${handle.label} has no unique final owner inventory`)
+  const closed = closedRecords[0]
+  if (closed.sessionOpen !== false || closed.surfaceMounted !== false || closed.openSessionId !== undefined) {
+    throw new Error(`${reason}: ${handle.label} final inventory still owns a Session or surface`)
+  }
+  for (const owner of ['typert', 'connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
+    if (closed.owners?.[owner] !== 0) {
+      throw new Error(`${reason}: ${handle.label} left ${owner} owner alive after the disconnect`)
+    }
+  }
+  const failureIndex = records.indexOf(failures[0])
+  if (records.slice(failureIndex + 1).some(record => record?.m4b2s === 'surface-status'
+    && (record.sessionOpen === true || record.surfaceMounted === true))) {
+    throw new Error(`${reason}: ${handle.label} kept a Session or surface mounted after the disconnect`)
+  }
+  const hostInstanceId = handle.readyHost?.instanceId
+  if (typeof hostInstanceId !== 'string' || hostInstanceId === '') {
+    throw new Error(`${reason}: ${handle.label} has no authenticated original Host identity`)
+  }
+  if (records.some(record => record?.m4b2s === 'surface-status' && record.transport === 'connected'
+    && record.host?.instanceId !== undefined && record.host.instanceId !== hostInstanceId)) {
+    throw new Error(`${reason}: ${handle.label} adopted a connected generation of another Host`)
+  }
+  const businessPid = handle.businessPids[0]
+  if (!Number.isInteger(businessPid)
+    || records.filter(record => record?.m4a0 === 'client-started' && record.pid === businessPid).length !== 1) {
+    throw new Error(`${reason}: ${handle.label} does not carry exactly one client-started record for its business PID`)
+  }
+  if (failures[0].pid !== businessPid) {
+    throw new Error(`${reason}: ${handle.label} failure belongs to another business PID`)
+  }
+}
+
+/**
  * The common terminal-resource proof of one process Client: its exact native
  * session is gone and every captured shell/business identity is gone or a
  * provably different PID. A live identity, or an unverifiable one, fails.
@@ -9441,6 +9537,13 @@ function assertProcessClientTerminalContract(handle, reason, terminal = handle.v
       throw new Error(`${reason}: ${handle.label} refusal terminal ${JSON.stringify(terminal)} is not code 1 with no signal`)
     }
     assertHostReplacementRefusal(handle, reason)
+    return
+  }
+  if (handle.terminalMode === 'host-stop-disconnect') {
+    if (terminal.code !== 1 || terminal.signal !== null) {
+      throw new Error(`${reason}: ${handle.label} unsolicited-disconnect terminal ${JSON.stringify(terminal)} is not code 1 with no signal`)
+    }
+    assertHostStopDisconnectTerminal(handle, reason)
     return
   }
   const expected = handle.terminalMode === 'sigint'
@@ -10101,7 +10204,8 @@ async function handleStartProcessClient(message) {
       || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT business-kill excludes every other fault/probe mode')
   }
-  if ((terminalMode === 'business-hangup' || terminalMode === 'host-replacement-refusal')
+  if ((terminalMode === 'business-hangup' || terminalMode === 'host-replacement-refusal'
+    || terminalMode === 'host-stop-disconnect')
     && (hmr !== undefined || dropPromptAck || startupStop !== undefined || expectedFailure !== undefined
       || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)) {
     throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT ${terminalMode} excludes every other fault/probe mode`)
@@ -10211,6 +10315,14 @@ async function handleStartProcessClient(message) {
     }
     if (settingsFault === 'preset-roster-read' && (host.scenario !== undefined || message.sessionId !== undefined)) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT preset-roster-read requires a sessionless Client on an ordinary Host')
+    }
+    if (settingsFault === 'backend-stale-event'
+      && (host.daemonUiControl !== true || host.scenario !== undefined || message.sessionId !== undefined)) {
+      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT backend-stale-event requires a sessionless Client on the daemonUiControl ordinary Host')
+    }
+    if (terminalMode === 'host-stop-disconnect'
+      && (host.daemonUiControl !== true || host.scenario !== undefined || message.sessionId !== undefined)) {
+      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT host-stop-disconnect requires a sessionless Client on the daemonUiControl ordinary Host')
     }
   }
   if (settingsFault !== undefined && (fallbackProbe || recovery || attach)) {
@@ -10348,6 +10460,7 @@ async function handleStartProcessClient(message) {
     businessKillSent: false,
     businessHangupSent: false,
     replacementRefusalFacts: undefined,
+    exitHint: undefined,
     holdBarrier,
     herdr,
     catalogLogPath,
@@ -10457,6 +10570,7 @@ async function handleStartProcessClient(message) {
     ...(hmr === 'hold' ? { SPLIT_PROCESS_CLIENT_HMR_HOLD: `surface@${String(holdBarrier)}` } : {}),
     ...(dropPromptAck ? { SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: '1' } : {}),
     ...(settingsFault === 'model-default-ack-loss' ? { SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK: '1' } : {}),
+    ...(settingsFault === 'backend-stale-event' ? { SPLIT_PROCESS_CLIENT_SUPPRESS_SETTINGS_EVENT: '1' } : {}),
     ...(presetRosterFaultDir === undefined ? {} : { SPLIT_PROCESS_CLIENT_FAIL_PRESET_ROSTER: presetRosterFaultDir }),
     ...(startupStop === 'domain' || startupStop === 'surface'
       ? { SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY: `${startupStop}@${String(startupBarrier)}` }
@@ -10498,6 +10612,7 @@ async function handleStartProcessClient(message) {
   }
   if (clientCompletionBin !== undefined) delete env.WORKSPACE_COMPLETION_HOST
   if (settingsFault !== 'model-default-ack-loss') delete env.SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK
+  if (settingsFault !== 'backend-stale-event') delete env.SPLIT_PROCESS_CLIENT_SUPPRESS_SETTINGS_EVENT
   if (presetRosterFaultDir === undefined) delete env.SPLIT_PROCESS_CLIENT_FAIL_PRESET_ROSTER
   let opened
   try {
@@ -11448,12 +11563,43 @@ async function handleProcessClientTerminalLoss(message) {
   }
 }
 
+const POST_EXIT_LEFT_RUNNING = 'The daemon Host was not stopped by this action.'
+const POST_EXIT_STOPPED = 'Daemon Host stopped for this Profile.'
+
+/**
+ * Classify the ONE real post-exit production hint from the full final output.
+ * Exactly one of the two fixed complete lines must be present; an unconfirmed
+ * stop is never an ordinary detach, and an ambiguous/absent hint fails.
+ */
+function classifyPostExitHint(text, label) {
+  const lines = text.split(/\r?\n/u).map(line => line.trimEnd())
+  const left = lines.filter(line => line === POST_EXIT_LEFT_RUNNING).length
+  const stopped = lines.filter(line => line === POST_EXIT_STOPPED).length
+  if (lines.some(line => line.startsWith('Daemon Host stop was not confirmed'))) {
+    throw new Error(`${label}: the post-exit output carries an unconfirmed Host stop`)
+  }
+  if ((left > 0) === (stopped > 0)) {
+    throw new Error(`${label}: the post-exit output carries no unique production Host-stop hint`)
+  }
+  return stopped > 0 ? 'stopped' : 'left-running'
+}
+
 async function handleCloseProcessClient(message) {
   requireProcessScene('CLOSE_PROCESS_CLIENT')
   assertLifecycleOpen('CLOSE_PROCESS_CLIENT')
   const handle = processClientById(message.clientId, 'CLOSE_PROCESS_CLIENT')
+  const observeExitHint = message.observeExitHint === true
+  if (message.observeExitHint !== undefined && message.observeExitHint !== true) {
+    throw new Error('INPUT_UNQUALIFIED: CLOSE_PROCESS_CLIENT observeExitHint may only be true when set')
+  }
+  if (observeExitHint && handle.terminalMode !== 'normal') {
+    throw new Error(`INPUT_UNQUALIFIED: CLOSE_PROCESS_CLIENT observeExitHint requires the ordinary exit terminal (${handle.terminalMode})`)
+  }
   if (handle.closeFailure !== undefined) throw handle.closeFailure
   if (handle.closed) {
+    if (observeExitHint && handle.exitHint === undefined) {
+      throw new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} can no longer observe its post-exit hint`)
+    }
     return {
       clientId: handle.clientId,
       kind: handle.verifiedTerminal?.kind ?? 'native',
@@ -11462,11 +11608,20 @@ async function handleCloseProcessClient(message) {
       ownerPid: handle.owner?.pid ?? null,
       ownerExit: handle.owner?.exit ?? null,
       terminal: handle.verifiedTerminal ?? null,
+      ...(handle.exitHint === undefined ? {} : { exitHint: handle.exitHint }),
       closedAt: handle.closedAt,
     }
   }
   handle.closeSettlement = Promise.withResolvers()
   try {
+    if (handle.terminalMode === 'host-stop-disconnect'
+      && hosts.find(candidate => candidate.hostId === handle.hostId)?.uiStoppedFacts === undefined) {
+      const failure = new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} cannot close before the old Host terminal was observed`)
+      handle.closeFailure = failure
+      syncProcessClientsReceipt()
+      writeReceipt({ phase: 'NOT_QUIESCED', errorName: boundedError(failure) })
+      throw failure
+    }
     if (handle.terminalMode === 'terminal-owner-loss') {
       if (handle.ownerLossTerminal === undefined || handle.ownerLossAttempted !== true) {
         const failure = new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} has no verified terminal-owner-loss fact`)
@@ -11515,6 +11670,21 @@ async function handleCloseProcessClient(message) {
     } catch (error) {
       failure = error
     }
+    if (observeExitHint && failure === undefined) {
+      try {
+        if (exit === undefined || exit.code !== 0 || exit.signal !== null) {
+          throw new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} cannot read a post-exit hint from ${JSON.stringify(exit ?? null)}`)
+        }
+        // The real final output is read BEFORE the native handle is closed, on
+        // the same ONE close transaction. The raw text is never retained in the
+        // receipt; only the classified enum is cached.
+        const text = await withProcessNativeOperation('client-close-text', handle.clientId,
+          () => handle.terminal.text({ full: true }))
+        handle.exitHint = classifyPostExitHint(text, `CLOSE_PROCESS_CLIENT: ${handle.label}`)
+      } catch (error) {
+        failure = error
+      }
+    }
     try {
       await withProcessNativeOperation('client-close-native', handle.clientId, () => handle.terminal.closeQuiet())
     } catch (error) {
@@ -11547,11 +11717,113 @@ async function handleCloseProcessClient(message) {
       exitCode: handle.exitResult?.code ?? null,
       exitSignal: handle.exitResult?.signal ?? null,
       terminal: handle.verifiedTerminal ?? null,
+      ...(handle.exitHint === undefined ? {} : { exitHint: handle.exitHint }),
       closedAt: handle.closedAt,
     }
   } finally {
     handle.closeSettlement.resolve()
   }
+}
+
+/**
+ * Observe (never perform) the exact terminal of one ordinary Host stopped by
+ * the REAL exit UI. Only the registered actor Client that requested the stop
+ * and whose post-exit hint proved it may address this Host; the Host must be an
+ * ordinary `daemonUiControl` generation that did not crash and is not a public,
+ * independent or native owner. One read-only observation after the real close:
+ * exact SIGTERM admission, kernel identity terminal, group terminal, scope
+ * material/seat free, admin seat free, no service definition.
+ */
+async function handleObserveUiStoppedHost(message) {
+  requireProcessScene('OBSERVE_UI_STOPPED_HOST')
+  assertLifecycleOpen('OBSERVE_UI_STOPPED_HOST')
+  assertNoIndependentDaemonMode('OBSERVE_UI_STOPPED_HOST')
+  assertNoBootstrapCliPatch('OBSERVE_UI_STOPPED_HOST')
+  if (nativeRuntime !== undefined) {
+    throw new Error('OBSERVE_UI_STOPPED_HOST: a native managed owner owns this Scene')
+  }
+  const host = hosts.find(value => value.hostId === message.hostId)
+  if (host === undefined) throw new Error('OBSERVE_UI_STOPPED_HOST: unknown hostId')
+  if (host.daemonUiControl !== true || host.scenario !== undefined || host.crashSignal !== undefined
+    || host.mode !== undefined || host.acceptedHost === true) {
+    throw new Error('OBSERVE_UI_STOPPED_HOST: the Host is not the ordinary daemonUiControl generation')
+  }
+  if (!Number.isInteger(host.child.pid) || host.ready?.localHost === undefined) {
+    throw new Error('OBSERVE_UI_STOPPED_HOST: the Host carries no authenticated identity')
+  }
+  if (publicHosts.some(candidate => candidate.pid === host.child.pid)) {
+    throw new Error('OBSERVE_UI_STOPPED_HOST: the Host is a public-ledger owner')
+  }
+  const actor = processClientById(message.clientId, 'OBSERVE_UI_STOPPED_HOST')
+  if (actor.hostId !== host.hostId) {
+    throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client is not attached to this Host')
+  }
+  if (actor.readyHost === undefined
+    || actor.readyHost.hostPid !== host.ready.localHost.hostPid
+    || actor.readyHost.instanceId !== host.ready.localHost.instanceId) {
+    throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client is not authenticated to this exact Host')
+  }
+  if (actor.terminalMode !== 'normal' || actor.closed !== true
+    || actor.verifiedTerminal?.kind !== 'native'
+    || actor.verifiedTerminal.code !== 0 || actor.verifiedTerminal.signal !== null) {
+    throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client did not close normally')
+  }
+  if (actor.exitHint !== 'stopped') {
+    throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client did not prove the confirmed Host stop')
+  }
+  if (host.uiStoppedFacts !== undefined) {
+    if (host.uiStoppedFacts.actorClientId !== actor.clientId) {
+      throw new Error('OBSERVE_UI_STOPPED_HOST: another actor already proved this Host terminal')
+    }
+    return host.uiStoppedFacts
+  }
+  const reason = `OBSERVE_UI_STOPPED_HOST ${host.hostId}`
+  const exit = await waitForHostClose(host, `${reason} Host close`, 60_000)
+  if (exit.code !== 0 || exit.signal !== null) {
+    throw new Error(`${reason}: the Host close was not code 0 with no signal (${JSON.stringify(exit)})`)
+  }
+  host.exited = true
+  host.exitResult = exit
+  if (activeHost === host) activeHost = undefined
+  await assertHostGroupGone(host, `${reason} group`)
+  const groupMembers = kernelGroupLiveMemberPids(processKernelReaders(), hostPgid(host), `${reason} group`)
+  if (groupMembers.length > 0) {
+    throw new Error(`${reason}: the Host group still has live members: ${JSON.stringify(groupMembers)}`)
+  }
+  const identity = publishedKernelIdentity(host.ready.localHost)
+  const identityState = await waitForProcessIdentityTerminal(identity, `${reason} identity`, 60_000)
+  const stopRequests = host.records.filter(record => record?.m4a0 === 'stop-requested'
+    && record.processRole === 'host' && record.pid === host.child.pid && record.signal === 'SIGTERM')
+  if (stopRequests.length !== 1) {
+    throw new Error(`${reason}: the Host carries no unique official SIGTERM stop-requested record (${String(stopRequests.length)})`)
+  }
+  await assertStoppedScopeMaterialAndSeats(reason)
+  const scopeId = host.ready.localHost.scopeId
+  const adminSeatHeld = await hostSeatHeld(adminSeatDescriptor(scopeId), `${reason} admin seat`)
+  if (adminSeatHeld) throw new Error(`${reason}: the admin seat is still held`)
+  const service = inspectPublicProfileService('pi-tui', scopeId)
+  if (service.kind !== 'absent') {
+    throw new Error(`${reason}: the Profile service definition is present (${String(service.filePath)})`)
+  }
+  const facts = {
+    hostId: host.hostId,
+    actorClientId: actor.clientId,
+    exit: { code: exit.code, signal: exit.signal },
+    stopRequested: { signal: 'SIGTERM', records: stopRequests.length },
+    identityState,
+    groupMembers: groupMembers.length,
+    registry: 'absent',
+    launch: 'absent',
+    hostSeatHeld: false,
+    adminSeatHeld: false,
+    service: 'absent',
+  }
+  // ONE per-Host proof, committed only after every read-only exit/signal/
+  // identity/group/material/seat/service check passed. A Client resolves this
+  // fact through its own registered hostId; no per-Client copy exists.
+  host.uiStoppedFacts = facts
+  syncHostReceipt({ phase: 'UI_STOPPED_HOST_OBSERVED' })
+  return facts
 }
 
 /**
@@ -14258,13 +14530,13 @@ async function assertPublicHostStoppable(host, reason) {
   }
 }
 
-/** The ONE post-stop terminal proof shared by PTY and headless control. */
-async function assertStoppedPublicHostTerminal(host, reason) {
-  await waitForPublicHostTerminal(host, reason, 60_000)
-  if (Number.isInteger(host.pgid)) {
-    const remaining = kernelGroupLiveMemberPids(processKernelReaders(), host.pgid, `${reason} group after stop`)
-    if (remaining.length > 0) throw new Error(`${reason}: the Host group still has live members after stop: ${JSON.stringify(remaining)}`)
-  }
+/**
+ * The shared post-stop scope/material/seat proof: the exact Profile registry and
+ * launch material are gone, the Host kernel seat and the qualification Client
+ * seat are free. The caller owns the process-level terminal wait and the group
+ * check that precede it.
+ */
+async function assertStoppedScopeMaterialAndSeats(reason) {
   const registryPath = join(processScope.dir, 'instance.json')
   const launchPath = join(processScope.dir, 'launch.json')
   const registryPresence = publicPathPresence(registryPath, `${reason} registry`)
@@ -14274,6 +14546,16 @@ async function assertStoppedPublicHostTerminal(host, reason) {
   }
   await assertSceneHostSeatFree(reason)
   await assertClientSeatFree(scene.installation, processScope.scopeId, reason)
+}
+
+/** The ONE post-stop terminal proof shared by PTY and headless control. */
+async function assertStoppedPublicHostTerminal(host, reason) {
+  await waitForPublicHostTerminal(host, reason, 60_000)
+  if (Number.isInteger(host.pgid)) {
+    const remaining = kernelGroupLiveMemberPids(processKernelReaders(), host.pgid, `${reason} group after stop`)
+    if (remaining.length > 0) throw new Error(`${reason}: the Host group still has live members after stop: ${JSON.stringify(remaining)}`)
+  }
+  await assertStoppedScopeMaterialAndSeats(reason)
 }
 
 function markIndependentDaemonHostStopped(host, outcome) {
@@ -19336,6 +19618,11 @@ async function dispatch(message) {
       }
       case 'CLOSE_PROCESS_CLIENT': {
         const payload = await handleCloseProcessClient(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'OBSERVE_UI_STOPPED_HOST': {
+        const payload = await handleObserveUiStoppedHost(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }
