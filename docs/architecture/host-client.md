@@ -18,8 +18,9 @@ configuration and preserves the same semantic Host/Client contract. The former i
 `@xmoon76/dsh-pi-tui/native-client` is the public headless Client entry for
 same-user programmatic consumers on Linux and macOS. It uses the same installed
 DSH Client modules, authenticated transport, Store closure and Session/Writer
-authority as the Daemon TUI Client; it adds no Host RPC, no second composition
-root and no TUI/Surface state. `attachNativeClient` is attach-only: callers own
+authority as the Daemon TUI Client; beyond its explicit optional scoped-contribution
+holds it adds no Host RPC, and it adds no second composition root or TUI/Surface
+state. `attachNativeClient` is attach-only: callers own
 the Host lifecycle, and `close()` releases only the Client-owned resources and
 an officially claimed connection. The current DSH host may leave an unclaimed
 lightweight Peer issued before a lost `/connect` response until Host shutdown;

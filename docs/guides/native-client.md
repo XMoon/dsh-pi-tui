@@ -170,9 +170,12 @@ sibling holds are retired, and ordinary handles, other ingresses and the root's
 `sessionAccess` are unaffected. A normal explicit close is silent to the owned
 observers. A standard stdio declaration starts from the exact Host Session
 `header.cwd`; HTTP does not read that directory. Existing ACP HTTP redirect/TLS
-and remote-process limitations are unchanged.
+and remote-process limitations are unchanged. A same-generation local
+contribution loss is not a carrier generation loss: the root `sessionAccess`
+stays `current`, while a real Connection generation loss keeps the existing
+session-wide `NATIVE_GENERATION_STALE` / expired behavior.
 
-
+## Root resource access
 
 File, image and Job access address the real Session id and do not need an owned
 handle:

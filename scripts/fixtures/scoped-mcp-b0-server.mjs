@@ -21,6 +21,7 @@
 import { appendFileSync, chmodSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { createInterface } from 'node:readline'
+import { spawnSync } from 'node:child_process'
 
 const proofPath = process.env.B0_FIXTURE_PROOF
 if (typeof proofPath !== 'string' || proofPath === '') {
@@ -51,10 +52,19 @@ if (process.env.B0_BOOT_FAIL === '1') {
   process.exit(23)
 }
 
+function processBirth(pid) {
+  const result = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' })
+  return result.status === 0 && typeof result.stdout === 'string' && result.stdout.trim() !== ''
+    ? result.stdout.trim()
+    : undefined
+}
+
 record('server-start', {
   argv: ['scoped-mcp-b0-server.mjs'],
   cwd: process.cwd(),
   envSentinel: process.env.B0_ENV_SENTINEL,
+  ppid: process.ppid,
+  birth: processBirth(process.pid),
 })
 const hangStartup = process.env.B0_HANG_STARTUP === '1'
 if (hangStartup) record('startup-hang')

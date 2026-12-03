@@ -7920,12 +7920,17 @@ async function attachInstalled(
   scene: SplitProcessScene,
   host: SplitProcessHostHandle,
   attach: (options: NativeAttachOptions) => Promise<NativeClient>,
+  callbacks: {
+    readonly onQuestion?: NonNullable<NativeAttachOptions['onQuestion']>
+    readonly onApproval?: NonNullable<NativeAttachOptions['onApproval']>
+  } = {},
 ): Promise<NativeClient> {
   return await attach({
     dshAnchor: scene.installation.anchor,
     profile: 'pi-tui',
     expectedScopeId: scene.scope.scopeId,
     expectedInstanceId: host.ready.localHost.instanceId,
+    ...callbacks,
   })
 }
 
@@ -8334,14 +8339,26 @@ function readChildProcessFacts(pid: number): ChildProcessFacts | undefined {
 /** A PID is the same live child only while its OS birth and command agree. */
 function sameChildProcessAlive(facts: ChildProcessFacts): boolean {
   const current = readChildProcessFacts(facts.pid)
-  return current !== undefined && current.birth === facts.birth && current.command === facts.command
+  return current !== undefined && current.birth === facts.birth
+    && (facts.command === '' || current.command.includes(facts.command))
 }
 
 async function childProcessFactsFromProof(proofPath: string, kind = 'server-start'): Promise<ChildProcessFacts> {
   const deadline = Date.now() + 2_000
   for (;;) {
     const record = readJsonLines(proofPath).filter(entry => entry.kind === kind).at(-1)
-    const facts = readChildProcessFacts(Number(record?.pid))
+    const pid = Number(record?.pid)
+    // The B0 server records its own OS birth at startup, so the identity is
+    // available even when the child already exited during rollback.
+    if (Number.isInteger(pid) && pid > 0 && typeof record?.birth === 'string' && record.birth !== '') {
+      return {
+        pid,
+        ppid: Number(record.ppid),
+        birth: record.birth,
+        command: Array.isArray(record.argv) ? String(record.argv[0] ?? '') : 'scoped-mcp-b0-server.mjs',
+      }
+    }
+    const facts = readChildProcessFacts(pid)
     if (facts !== undefined) return facts
     if (Date.now() >= deadline) {
       throw new Error(`the ${kind} proof names no live MCP child: record=${JSON.stringify(record)}`)
@@ -8596,7 +8613,13 @@ test('PR4 facade withdrawal stales only the opt-in handle, keeps the root curren
   try {
     const { attach } = await loadInstalledNative(scene)
     const host = await startPr4B1Host(scene)
-    const client = await attachInstalled(scene, host, attach)
+    let approvals = 0
+    const client = await attachInstalled(scene, host, attach, {
+      onApproval: async () => {
+        approvals += 1
+        return 'allowed-once'
+      },
+    })
     clients.push(client)
     const a = await createPr4WorkspaceSession(scene, client, 'c5-a')
     const b = await createPr4WorkspaceSession(scene, client, 'c5-b')
@@ -8649,6 +8672,11 @@ test('PR4 facade withdrawal stales only the opt-in handle, keeps the root curren
     await promptAndSettle(scene, a.sessionId, sibling, `B1_PLAIN_A ${siblingNonce}`, 'A: sibling after facade withdrawal')
     expect((await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', siblingNonce, 'A: sibling facts'))
       .nativeSystemPrompt?.markers, 'the sibling turn has no lost append').toEqual({ a: 0, b: 0 })
+    // A real forwarded Approval after the loss must bind to the CURRENT sibling,
+    // never to the still-settling stale opt-in handle.
+    const approvalNonce = `pr4c5-approval-${randomUUID().slice(0, 8)}`
+    await promptAndSettle(scene, a.sessionId, sibling, `B1_APPROVAL_A ${approvalNonce}`, 'A: approval after loss')
+    expect(approvals, 'the live sibling receives the forwarded Approval').toBe(1)
     const freshOptIn = await client.openSession(a.sessionId, { systemPromptAppend: PR4_S_B_MARKER })
     expect(freshOptIn.kind, 'a withdrawn facade cannot publish a new opt-in handle').not.toBe('ok')
     assert(freshOptIn.kind !== 'ok')

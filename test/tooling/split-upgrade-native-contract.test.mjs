@@ -310,7 +310,9 @@ test('the rollback admission allows a verified inactive Linux unit but never an 
 
 test('a default bootstrap admission never selects a native manager', () => {
   assert.deepEqual(nativeBootstrapAdmission({ policy: 'default' }), { native: false, manager: null })
+  assert.deepEqual(nativeBootstrapAdmission({ policy: 'compatibility' }), { native: false, manager: null })
   expectContractError(() => nativeBootstrapAdmission({ policy: 'default', manager: 'systemd' }), 'INPUT_UNQUALIFIED')
+  expectContractError(() => nativeBootstrapAdmission({ policy: 'compatibility', manager: 'systemd' }), 'INPUT_UNQUALIFIED')
   expectContractError(() => nativeBootstrapAdmission({ policy: 'forced' }), 'INPUT_UNQUALIFIED')
   expectContractError(() => nativeBootstrapAdmission({ policy: 'native', manager: 'upstart', platform: 'linux', uid: 501 }), 'NATIVE_MANAGER_KIND_INVALID')
 })
