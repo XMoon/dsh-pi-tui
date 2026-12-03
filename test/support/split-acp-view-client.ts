@@ -139,6 +139,29 @@ async function sleep(milliseconds: number): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, milliseconds))
 }
 
+/** Optional narrow observations of the ONE SDK carrier; no second transport. */
+export interface SplitAcpViewClientOptions {
+  name?: string
+  /**
+   * Receive every message the official SDK decoder produced, in wire order,
+   * before the typed SDK application consumes it. Used by ACP-C to prove no
+   * unexpected/private method crossed the connection.
+   */
+  observeIncoming?: (message: Record<string, any>) => void
+  /**
+   * Receive the exact UTF-8 byte length (including LF) of every complete
+   * inbound NDJSON line. Used by ACP-C capacity assertions; the original bytes
+   * remain the only parser input.
+   */
+  observeFrameBytes?: (lineBytes: number) => void
+  /**
+   * Await this before each inbound carrier chunk is handed to the SDK parser.
+   * Defaults to no gate; ACP-C pressure arms one releasable promise to stop
+   * the single real reader.
+   */
+  beforeReadChunk?: () => Promise<void>
+}
+
 /** One real official SDK client over a Scene-owned ACP carrier. */
 export class SplitAcpViewClient {
   readonly carrier: AcpCarrier
@@ -148,7 +171,7 @@ export class SplitAcpViewClient {
   readonly #forms: AcpViewFormRequest[] = []
   #ordinal = 0
 
-  constructor(carrier: AcpCarrier, options: { name?: string } = {}) {
+  constructor(carrier: AcpCarrier, options: SplitAcpViewClientOptions = {}) {
     this.carrier = carrier
     const app = acp.client({ name: options.name ?? 'dsh-pi-tui-acp-view' })
     app.onNotification(acp.methods.client.session.update, ({ params }) => {
@@ -168,7 +191,50 @@ export class SplitAcpViewClient {
       this.#forms.push(new FormRequest(params, ++this.#ordinal, pending.resolve))
       return pending.promise
     })
-    this.connection = app.connect(acp.ndJsonStream(carrier.writable, carrier.readable))
+    const observedReadable = this.#observeCarrierReads(carrier.readable, options)
+    let stream = acp.ndJsonStream(carrier.writable, observedReadable)
+    if (options.observeIncoming !== undefined) {
+      const observeIncoming = options.observeIncoming
+      // The official public stream transform used by the existing SDK
+      // qualification: observe the already-decoded message, then hand the
+      // SAME message to the typed SDK application. No second decoder exists.
+      stream = {
+        ...stream,
+        readable: stream.readable.pipeThrough(new TransformStream({
+          transform(message, controller) {
+            observeIncoming(message as Record<string, any>)
+            controller.enqueue(message)
+          },
+        })),
+      }
+    }
+    this.connection = app.connect(stream)
+  }
+
+  #observeCarrierReads(
+    readable: ReadableStream<Uint8Array>,
+    options: SplitAcpViewClientOptions,
+  ): ReadableStream<Uint8Array> {
+    if (options.beforeReadChunk === undefined && options.observeFrameBytes === undefined) return readable
+    const gate = options.beforeReadChunk
+    const observeFrameBytes = options.observeFrameBytes
+    let lineBytes = 0
+    return readable.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      async transform(chunk, controller) {
+        if (gate !== undefined) await gate()
+        if (observeFrameBytes !== undefined) {
+          for (const byte of chunk) {
+            if (byte === 0x0a) {
+              observeFrameBytes(lineBytes + 1)
+              lineBytes = 0
+            } else {
+              lineBytes += 1
+            }
+          }
+        }
+        controller.enqueue(chunk)
+      },
+    }))
   }
 
   /** Perform the ACP v1 initialize handshake with the exact declared capabilities. */

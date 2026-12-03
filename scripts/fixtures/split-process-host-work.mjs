@@ -37,6 +37,13 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 export const name = 'm4-c1-host-work'
 export const inject = ['llm', 'tools', 'jobs', 'subagents', 'agents', 'sessions', 'sessionQuery', 'workingDirectory', 'typertGateway', 'connection', 'commands', 'attachments']
 
+/**
+ * ACP-C selects this fixture through three fixed new scenarios. The flag
+ * enables ONLY the new-selector corrections; every legacy ACP scenario keeps
+ * its original marker matching, probe shape and tool command.
+ */
+const ACP_CONTENT_VITEST = process.env.C1_ACP_CONTENT_VITEST === '1'
+
 const SCENARIOS = new Set([
   'long-turn',
   'foreground-tool',
@@ -1663,7 +1670,11 @@ class C1Model extends LlmAdapter {
       // accumulate to exactly the block-end block. The hold between them lets a
       // case observe the first ACP chunk BEFORE the durable `assistant/message`
       // append, which is the whole transient-stream settlement contract.
-      if (userText.includes('ts-inconsistent')) {
+      // The new ACP-C selector decides the divergent branch from THIS step's
+      // authored prompt only; the legacy whole-history match would keep every
+      // later turn divergent after one inconsistent prompt.
+      const markerText = ACP_CONTENT_VITEST ? phaseText : userText
+      if (markerText.includes('ts-inconsistent')) {
         // Deliberate negative control: the provider rewrites the block it
         // already streamed. ACP v1 cannot retract the provisional bytes, so the
         // View must fail the request closed instead of pretending the rewritten
@@ -1714,8 +1725,15 @@ class C1Model extends LlmAdapter {
             yield* this.textAnswer('po4e file handle missing')
             return
           }
+          // The new ACP-C selector must run on Darwin too. The Host's own Node
+          // runtime computes the digest of the official generated handle, so
+          // the proof never assumes a GNU `sha256sum`; the legacy branch keeps
+          // its original command byte-for-byte.
+          const command = ACP_CONTENT_VITEST
+            ? `${shellQuote(process.execPath)} -e ${shellQuote("const { createHash } = process.getBuiltinModule('node:crypto'); const { readFileSync } = process.getBuiltinModule('node:fs'); const p = process.argv[1]; process.stdout.write(p + ' ' + createHash('sha256').update(readFileSync(p)).digest('hex') + '\\n')")} ${shellQuote(paths[0])}`
+            : `sha256sum -- ${JSON.stringify(paths[0])}`
           yield* this.toolCall('bash', `po4e-file-${sessionId}`, {
-            command: `sha256sum -- ${JSON.stringify(paths[0])}`,
+            command,
             description: 'Read the official saved ACP file handle for the PR-A proof',
           })
           return
@@ -1744,7 +1762,11 @@ class C1Model extends LlmAdapter {
       const latestUserText = (latestUser?.content ?? [])
         .map(part => typeof part?.text === 'string' ? part.text : '')
         .join('')
-      if (latestUserText.includes('po4a-held-tui')) {
+      // The new ACP-C selector matches the TUI hold marker against THIS step's
+      // newest authored user occurrence; the legacy scenario keeps its original
+      // whole-history/last-user match.
+      const holdMarkerText = ACP_CONTENT_VITEST ? authoredUserText : latestUserText
+      if (holdMarkerText.includes('po4a-held-tui')) {
         this.record('po4a-tui-turn-held', { sessionId })
         await waitForBarrier(process.env.C1_PO4A_TUI_HOLD, signal)
         this.record('po4a-tui-turn-released', { sessionId })
@@ -3305,6 +3327,31 @@ export async function apply(ctx) {
         rpcId: String(message.source.rpcId ?? ''),
       })
     }), 'po4a-discarded-observer')
+    // ACP-C input admission ceiling: the official Store limits are boot-frozen
+    // configuration. The new selector requests the SAME official limit object
+    // the production admission reads, so the >2 MiB negative is a real Store
+    // refusal instead of a source-size assertion. Legacy scenarios stay
+    // untouched (and keep the installed defaults).
+    const limitsJson = process.env.C1_PO4A_IMAGE_LIMITS_JSON
+    if (ACP_CONTENT_VITEST && typeof limitsJson === 'string' && limitsJson !== '') {
+      const requested = JSON.parse(limitsJson)
+      const current = ctx.attachments.imageLimits
+      const limits = {
+        maxImageBytes: Number(requested.maxImageBytes),
+        maxImagesPerMessage: Number(requested.maxImagesPerMessage ?? current.maxImagesPerMessage),
+        maxMessageImageBytes: Number(requested.maxMessageImageBytes ?? current.maxMessageImageBytes),
+        maxImagePixels: Number(requested.maxImagePixels ?? current.maxImagePixels),
+        maxImageDimension: Number(requested.maxImageDimension ?? current.maxImageDimension),
+        mediaTypes: current.mediaTypes,
+      }
+      for (const key of ['maxImageBytes', 'maxImagesPerMessage', 'maxMessageImageBytes', 'maxImagePixels', 'maxImageDimension']) {
+        if (!Number.isSafeInteger(limits[key]) || limits[key] <= 0) {
+          throw new Error(`m4-c1-host-work: ACP-C input requested an invalid attachment limit ${key}`)
+        }
+      }
+      ctx.attachments.imageLimits = Object.freeze(limits)
+      record('po4a-image-limits', { ...limits, mediaTypes: [...limits.mediaTypes] })
+    }
   }
 
   const imageProbe = scenario === 'acp-po4a'
@@ -3331,6 +3378,7 @@ export async function apply(ctx) {
         }
         appendFileSync(join(probeDir, 'image-probe.jsonl'), `${JSON.stringify({
           sessionId,
+          ...(ACP_CONTENT_VITEST ? { messageId: message.id, rpcId: message.source?.rpcId } : {}),
           attachmentId: stored.ref.attachmentId,
           mediaType: stored.ref.mediaType,
           bytes: stored.ref.bytes,
@@ -3349,8 +3397,11 @@ export async function apply(ctx) {
         if (expected === undefined || expected === '') {
           throw new Error('m4-c1-host-work: the PO-4B file probe requires C1_PO4B_EXPECTED_WORKSPACE')
         }
-        if (process.platform !== 'linux' || process.geteuid() === 0) {
-          throw new Error(`m4-c1-host-work: the PO-4B permission proof requires a non-root Linux Host (platform=${process.platform}, euid=${String(process.geteuid())})`)
+        if (process.platform !== 'linux' && !(ACP_CONTENT_VITEST && process.platform === 'darwin')) {
+          throw new Error(`m4-c1-host-work: the PO-4B permission proof requires non-root Linux (or the ACP-C non-root Darwin selector); platform=${process.platform}`)
+        }
+        if (process.geteuid() === 0) {
+          throw new Error(`m4-c1-host-work: the PO-4B permission proof requires a non-root Host (platform=${process.platform}, euid=${String(process.geteuid())})`)
         }
         const agent = ctx.agents.get(sessionId)
         if (agent === undefined) throw new Error('m4-c1-host-work: the PO-4B file probe could not resolve the live Agent')
@@ -3615,6 +3666,18 @@ export async function apply(ctx) {
       if (typeof arm === 'string' && arm !== '' && existsSync(arm) && ref?.attachmentId === po4c.mixed.attachmentId) {
         record('po4c-read-held', { attachmentId: ref.attachmentId })
         await waitForBarrier(process.env.C1_PO4C_READ_RELEASE, new AbortController().signal)
+        if (ACP_CONTENT_VITEST) {
+          // The new selector must observe the REAL original read success. The
+          // legacy event is recorded before the await, so it cannot prove that
+          // the held Store read already returned its verified bytes.
+          const verified = await readImage.call(this, ref)
+          record('po4c-read-released', {
+            attachmentId: ref.attachmentId,
+            bytes: verified.data.byteLength,
+            sha256: createHash('sha256').update(verified.data).digest('hex'),
+          })
+          return verified
+        }
         record('po4c-read-released', { attachmentId: ref.attachmentId })
         return await readImage.call(this, ref)
       }
