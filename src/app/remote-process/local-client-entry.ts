@@ -93,7 +93,7 @@ import {
 } from './client-interaction-delivery.ts'
 import { createLocalClientSurfaceBridge } from './local-client-surface.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
-import { nameLinuxMainThread } from '../../runtime/process/thread-name.ts'
+import { nameMainThread } from '../../runtime/process/thread-name.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { ClientReloadProcessRefusal, ClientReloadRequestResult } from '../application-runtime.ts'
 
@@ -1446,7 +1446,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
     return run
   }
   const diag = createEntryDiag('client', recordSink?.emit ?? (options.mode === 'surface' ? () => {} : undefined))
-  if (import.meta.main) nameLinuxMainThread('xmdsh-client', diag)
+  if (import.meta.main) nameMainThread('xmdsh-client', options.dshAnchor, diag)
   /** Monotonic process-relative stamp for the shutdown qualification records.
    *  Surface mode writes these ONLY to its private 0600 JSONL sink; the real
    *  terminal never carries timing JSON. */

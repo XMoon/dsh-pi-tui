@@ -22,8 +22,8 @@ import { testLifecycle } from './temp-lifecycle.ts'
 
 let fixtureRoot: string | undefined
 
-/** Copy the checkout's pinned Koffi package (and, on Darwin, the matching
- * platform prebuild) into a fixture `node_modules` directory. The production
+/** Copy the checkout's pinned Koffi package (and, on Darwin or Windows,
+ * the matching platform prebuild) into a fixture `node_modules` directory. The production
  * resolver proves both live inside the fixture's module tree, so a symlink to
  * the checkout would not exercise the same path. */
 export function copyKoffiPackage(nodeModules: string): string {
@@ -31,10 +31,10 @@ export function copyKoffiPackage(nodeModules: string): string {
   const koffiEntry = requireFromTest.resolve('koffi')
   const koffiVersion = JSON.parse(readFileSync(join(dirname(koffiEntry), 'package.json'), 'utf8')).version as string
   cpSync(dirname(koffiEntry), join(nodeModules, 'koffi'), { recursive: true, dereference: true })
-  if (process.platform === 'darwin') {
-    const platformName = `@koromix/koffi-darwin-${process.arch}`
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    const platformName = `@koromix/koffi-${process.platform}-${process.arch}`
     const platformRoot = dirname(realpathSync(createRequire(koffiEntry).resolve(`${platformName}/package.json`)))
-    cpSync(platformRoot, join(nodeModules, '@koromix', `koffi-darwin-${process.arch}`), { recursive: true, dereference: true })
+    cpSync(platformRoot, join(nodeModules, platformName), { recursive: true, dereference: true })
   }
   return koffiVersion
 }
