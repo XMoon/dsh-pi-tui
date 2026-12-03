@@ -649,6 +649,13 @@ test('native transcript copy emits each current message\'s authoritative text wi
   const payloadsAfter = (offset: number): string[] =>
     [...fixture.pane.output.text().slice(offset).matchAll(/\x1b\]52;c;([A-Za-z0-9+/=]*)\x07/g)]
       .map(match => match[1]!)
+  /** The EXACT success settlement published after `since`: the notice node's
+   *  own monotonic id AND its own text, so a previous same-text notice can
+   *  never stand in for a later gesture's settlement. */
+  const copiedNoticeSince = (since: number): boolean => wireNodes(fixture.pane).some(node => {
+    const match = /^dock\.notice-n(\d+)$/u.exec(node.id)
+    return match !== null && Number(match[1]) > since && node.p['text'] === 'Copied message'
+  })
   const textOfBlocks = (content: unknown): string => {
     if (!Array.isArray(content)) return ''
     return content.map(block => block !== null && typeof block === 'object'
@@ -718,9 +725,8 @@ test('native transcript copy emits each current message\'s authoritative text wi
     const outputStart = fixture.pane.output.text().length
     const userNoticeBefore = lastNoticeSeq(fixture)
     fixture.pane.event({ ev: 'action', sf: firstCopy.sf, id: firstCopy.user.id, act: 'dsh-transcript-copy' })
-    await waitFor('the User copy success notice', () =>
-      lastNoticeSeq(fixture) > userNoticeBefore
-      && dockNotices(fixture).some(text => text.includes('Copied message')), 25_000)
+    await waitFor('the User copy success settlement', () =>
+      copiedNoticeSince(userNoticeBefore) && payloadsAfter(outputStart).length === 1, 25_000)
     assert.deepEqual(payloadsAfter(outputStart), [encoded(userText)],
       'the User action emitted exactly ONE OSC52 payload of its own authoritative text')
     assert.equal(composerText(fixture), draft, 'the User copy did not submit or clear the draft')
@@ -729,9 +735,8 @@ test('native transcript copy emits each current message\'s authoritative text wi
     const assistantNoticeBefore = lastNoticeSeq(fixture)
     const assistantOutputStart = fixture.pane.output.text().length
     fixture.pane.event({ ev: 'action', sf: assistantCopy.sf, id: assistantCopy.assistant.id, act: 'dsh-transcript-copy' })
-    await waitFor('the Assistant copy success notice', () =>
-      lastNoticeSeq(fixture) > assistantNoticeBefore
-      && dockNotices(fixture).some(text => text.includes('Copied message')), 25_000)
+    await waitFor('the Assistant copy success settlement', () =>
+      copiedNoticeSince(assistantNoticeBefore) && payloadsAfter(assistantOutputStart).length === 1, 25_000)
     assert.deepEqual(payloadsAfter(assistantOutputStart), [encoded(answerText)],
       'the Assistant action emitted exactly ONE OSC52 payload of its own authoritative text')
 

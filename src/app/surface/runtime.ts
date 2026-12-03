@@ -1002,15 +1002,6 @@ export interface SurfaceRuntimeOptions {
    */
   readonly clientExtensionObservation?: () => import('../client-extensions/mount-owner.ts').ClientExtensionObservationSource | undefined
   /**
-   * PR2 (experimental, absent on the production path): a READ-ONLY observer of
-   * the active transcript projection the surface has ALREADY selected and
-   * committed. It is not an event/fold/window owner and must not drive the
-   * application: it only reads the frame the mounted app just received. The
-   * production composition root does not inject it, so `dsh --profile pi-tui`
-   * keeps its exact behaviour and no TSP code enters the product build graph.
-   */
-  readonly onTranscriptProjected?: (frame: TranscriptProjectionFrame) => void
-  /**
    * The ONE read-only visual-event supply the transcript projection consults.
    *
    * The composition root implements it from the exact live Direct Session
@@ -1100,39 +1091,6 @@ interface ProjectionTarget {
   readonly controller: TranscriptWindowController
   readonly subjectKind: 'main' | 'viewed-child'
   readonly subjectId: string | undefined
-}
-
-/**
- * PR2: one already-SELECTED, already-windowed transcript projection, published
- * to the optional {@link SurfaceRuntimeOptions.onTranscriptProjected} observer
- * AFTER the mounted app received it.
- *
- * The frame is a READ-ONLY snapshot of existing authorities: the messages are
- * the exact array `setTranscript()` was called with, `subjectId`/`subjectKind`
- * come from the SAME active-target selection the repaint used, and
- * `sourceIdentity` is an opaque per-source token, for `===` comparison only.
- * It carries no generation of its own and is never a Host/Session identity.
- */
-export interface TranscriptProjectionFrame {
-  /** The presentation subject the projection was selected for. */
-  readonly subjectKind: 'main' | 'viewed-child'
-  /**
-   * The active display subject id: the mounted viewed child, else the live
-   * main session. Undefined while the surface has no session yet — the frame's
-   * key scope is {@link sourceIdentity}, not this id.
-   */
-  readonly subjectId: string | undefined
-  /**
-   * The OPAQUE identity of the projection source: the SAME bare object for
-   * every frame projected from one `TranscriptFolder`, a DIFFERENT one once
-   * that fold is replaced (session commit, cold rehydrate, viewer switch).
-   * Compare with `===` only. It is deliberately not the fold instance — the
-   * read-only observer can reach no application method through it — and it is
-   * not a Host generation.
-   */
-  readonly sourceIdentity: object
-  /** The windowed messages, exactly as committed to the mounted app. */
-  readonly messages: readonly TranscriptMessage[]
 }
 
 /** The surface owner the runner/bootstrap consumes. */
@@ -2134,16 +2092,10 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
   }
 
   /**
-   * PR2: the optional read-only projection observer. Absent on the production
-   * path; released by {@link dispose} before the mounted app dies.
-   */
-  let projectionObserver = options.onTranscriptProjected
-  /**
-   * PR2: the opaque per-source identity tokens handed to the observer. One bare
-   * object per projection source: the SAME fold always maps to the SAME token
-   * (so the observer can re-scope its keys by `===`), and the weak map lets a
-   * replaced fold's token be collected. This deliberately does NOT give the
-   * read-only observer the mutable fold instance.
+   * PR2: the opaque per-source identity tokens handed to the display seam. One
+   * bare object per projection source: the SAME fold always maps to the SAME
+   * token, and the weak map lets a replaced fold's token be collected. This
+   * deliberately does NOT give a renderer the mutable fold instance.
    */
   const projectionTokens = new WeakMap<object, object>()
   const projectionTokenFor = (source: object): object => {
@@ -2286,30 +2238,6 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         && (minted.subjectKind !== target.subjectKind || minted.subjectId !== target.subjectId)) return undefined
       return target.folder.searchRevision()
     },
-  }
-
-  /**
-   * PR2: publish ONE already-computed projection to the optional read-only
-   * observer. It never re-windows, re-folds or re-reads the log: it hands over
-   * the SAME messages the mounted app just received. The CAPTURED target must
-   * still be the live one in ALL FOUR parts — the source instances AND the
-   * subject identity: `setTranscript()` can synchronously run plugin/modal
-   * callbacks that hand the session over to another owner while the previous
-   * subject's fold/window are still mounted, and those messages must never be
-   * relabelled with the new subject's id. The frame carries the CAPTURED
-   * identity, never a re-read one; a torn-down surface publishes nothing.
-   */
-  const publishProjected = (target: ProjectionTarget, messages: readonly TranscriptMessage[]): void => {
-    if (projectionObserver === undefined || isCleanedUp()) return
-    const current = captureProjectionTarget(activeFolder(), activeWindow())
-    if (current.folder !== target.folder || current.controller !== target.controller
-      || current.subjectKind !== target.subjectKind || current.subjectId !== target.subjectId) return
-    projectionObserver({
-      subjectKind: target.subjectKind,
-      subjectId: target.subjectId,
-      sourceIdentity: projectionTokenFor(target.folder),
-      messages,
-    })
   }
 
   /**
@@ -2632,9 +2560,8 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         }
     onProjected?.()
     // Capture the subject identity and its source at ONE instant BEFORE the
-    // commit; both the visual sidecars and the read-only observer are scoped to
-    // this exact selection.
-    const needsTarget = projectionObserver !== undefined || options.visualEventSnapshotFor !== undefined
+    // commit; the visual sidecars are scoped to this exact selection.
+    const needsTarget = options.visualEventSnapshotFor !== undefined
     const target = needsTarget ? captureProjectionTarget(folder, controller) : undefined
     const activities = folder.turnActivities()
     const visualRows = target === undefined
@@ -2678,7 +2605,6 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     } else {
       for (const message of visualRows) clearAssistantVisualPresentation(message)
     }
-    publishProjected(target, projection.messages)
   }
   /** Repaint the ACTIVE target (main or the mounted viewed child). */
   const repaintActive = (
@@ -4087,10 +4013,6 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     dispose() {
       if (disposed) return
       disposed = true
-      // PR2: drop the optional read-only projection observer BEFORE the mounted
-      // app dies, so no synchronous teardown callback can publish another frame
-      // to a sink that is about to be released.
-      projectionObserver = undefined
       // PR3-A: retire the non-PiTui renderer's disposer slot (it is STARTED
       // below, after the interaction owner's logical cancellation); the seam
       // object itself stays readable so a late scheduled repaint after dispose

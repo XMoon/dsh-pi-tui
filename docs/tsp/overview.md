@@ -140,15 +140,6 @@ SurfaceRuntime.repaintTarget()  -- the ONE application writer
   is terminal specialization for the Tern terminal emulator. It is not a TSP
   capability probe and does not depend on a TSP session.
 
-The optional observer (`SurfaceRuntimeOptions.onTranscriptProjected`) is
-synchronous and read-only, and the production composition root never injects
-it. A frame carries `subjectKind`/`subjectId` sampled from the same selection
-the repaint used, an opaque `===`-only `sourceIdentity`, and the exact
-`messages` array the mounted app received. It captures the active
-folder/window/subject before the commit and publishes only if all are still
-live afterwards; a session switch, viewer open/exit or teardown drops the stale
-frame, and `dispose()` releases the observer before the app dies.
-
 ### Native card disclosure
 
 The mapper owns the final presentation shape of every Main row; no row is
