@@ -180,7 +180,8 @@ async function openHostCategory(client: SplitProcessClient, label: string): Prom
 
 async function openBackendDetail(client: SplitProcessClient, label: string): Promise<string> {
   await selectRow(client, frame => selected(frame, 'Backend'), `${label}: Backend row`)
-  await client.press('Enter')
+  // The Rows level paints the selected row's Detail preview; Enter on the
+  // editable row opens the CHOICE, so the preview must be read before it.
   return await waitForText(client, 'Which backend a new launch runs', `${label}: Backend detail`)
 }
 
@@ -193,15 +194,17 @@ async function waitForBackendDetailValue(
   return await waitForFrame(
     client,
     frame => new RegExp(`Value\\s+${value}(?:\\s|$)`, 'u').test(frame)
-      && frame.includes('Applies on next launch; current TUI/Host remains unchanged'),
+      && frame.includes('Which backend a new launch runs')
+      && frame.includes('Applies on next launch; current TUI/Host remains'),
     `${label}: ${value} current value`,
     timeoutMs,
   )
 }
 
 function assertBackendDetail(frame: string, value: 'Direct' | 'Daemon', label: string): void {
+  expect(frame, `${label}: the Backend detail identifier`).toContain('Which backend a new launch runs')
   expect(frame, `${label}: the next-launch lifetime fact`).toContain(
-    'Applies on next launch; current TUI/Host remains unchanged',
+    'Applies on next launch; current TUI/Host remains',
   )
   expect(new RegExp(`Value\\s+${value}(?:\\s|$)`, 'u').test(frame), `${label}: the current stored backend`).toBe(true)
   expect(/Enter choose|Change \[Enter\]/u.test(frame), `${label}: the explicit writable action`).toBe(true)
@@ -326,7 +329,7 @@ async function openFreshBackendDetail(
 }
 
 async function waitForHostStopConfirm(client: SplitProcessClient, label: string): Promise<string> {
-  return await waitForFrame(
+  const confirm = await waitForFrame(
     client,
     frame => frame.includes('Leave daemon Host running and exit')
       && frame.includes('Stop daemon Host and exit')
@@ -334,6 +337,13 @@ async function waitForHostStopConfirm(client: SplitProcessClient, label: string)
     `${label}: whole-Host stop confirm`,
     90_000,
   )
+  expect(confirm, `${label}: the whole-Host stop confirm title`).toContain(
+    'Exit this daemon Client · Backend preference is now Direct',
+  )
+  expect(confirm, `${label}: the whole-Host stop risk statement`).toContain(
+    'Stopping the Profile Host interrupts work',
+  )
+  return confirm
 }
 
 async function exitThroughHostStopConfirm(
